@@ -275,12 +275,13 @@ impl Switcher {
             } else {
                 self.entries()
             };
-            if entries.len() < 2 {
+            let focused = self.windows.borrow().iter().any(|window| window.activated);
+            let Some(first) = first_selection(entries.len(), focused, delta) else {
                 return;
-            }
+            };
             self.build(&entries);
             *self.entries.borrow_mut() = entries;
-            self.selected.set(0);
+            self.selected.set(first);
             self.open.set(true);
             self.epoch.set(self.epoch.get().wrapping_add(1));
             self.panel.add_css_class("waiting");
@@ -294,10 +295,11 @@ impl Switcher {
                     switcher.commit();
                 }
             });
-        } else {
-            // Moving on shows the row at once.
-            self.panel.remove_css_class("waiting");
+            self.select();
+            return;
         }
+        // Moving on shows the row at once.
+        self.panel.remove_css_class("waiting");
         let count = self.entries.borrow().len() as isize;
         self.selected
             .set((self.selected.get() as isize + delta).rem_euclid(count) as usize);
@@ -401,4 +403,34 @@ fn alt_held() -> bool {
                 .modifier_state()
                 .contains(gdk::ModifierType::ALT_MASK)
         })
+}
+
+/// Which tile the first press selects, or none when there is nothing to switch to. The first tile is the focused app,
+/// so with one focused the press moves off it and needs a second tile; with none focused (every window minimised) the
+/// first tile is the one to bring back, even when it is the only one.
+fn first_selection(count: usize, focused: bool, delta: isize) -> Option<usize> {
+    match (count, focused) {
+        (0, _) | (1, true) => None,
+        (_, true) => Some(delta.rem_euclid(count as isize) as usize),
+        (_, false) => Some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_only_window_comes_back_when_nothing_has_focus() {
+        assert_eq!(first_selection(1, false, 1), Some(0));
+        assert_eq!(first_selection(3, false, -1), Some(0));
+    }
+
+    #[test]
+    fn with_a_focused_app_the_first_press_moves_off_it() {
+        assert_eq!(first_selection(1, true, 1), None);
+        assert_eq!(first_selection(3, true, 1), Some(1));
+        assert_eq!(first_selection(3, true, -1), Some(2));
+        assert_eq!(first_selection(0, false, 1), None);
+    }
 }

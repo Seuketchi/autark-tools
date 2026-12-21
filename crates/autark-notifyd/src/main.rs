@@ -580,13 +580,19 @@ impl Daemon {
                     .find(|(open, _)| open == key)
                     .map(|(_, uri)| uri.clone())
             });
+        let context = WidgetExt::display(&self.banner_window).app_launch_context();
         if let Some(uri) = uri {
-            let context = WidgetExt::display(&self.banner_window).app_launch_context();
             autark_common::launch::open_uri_later("notifyd", &uri, &context);
         }
+        // A token from the compositor for the click, so the sender's window may take focus: without one Wayfire keeps
+        // a browser or chat app that is behind another window where it is.
+        let token = context.startup_notify_id(None::<&gtk::gio::AppInfo>, &[]);
         let (connection, key) = (self.connection.clone(), key.to_owned());
         glib::spawn_future_local(async move {
             if let Ok(emitter) = SignalEmitter::new(&connection, server::PATH) {
+                if let Some(token) = token {
+                    let _ = Server::activation_token(&emitter, id, &token).await;
+                }
                 let _ = Server::action_invoked(&emitter, id, &key).await;
             }
         });

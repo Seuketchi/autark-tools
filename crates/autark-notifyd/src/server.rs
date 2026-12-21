@@ -278,6 +278,15 @@ impl Server {
         reason: u32,
     ) -> zbus::Result<()>;
 
+    /// Sent just before `ActionInvoked` (spec 1.2): an XDG activation token the sender passes to its window, so the
+    /// compositor lets that window come to the front.
+    #[zbus(signal)]
+    pub async fn activation_token(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        activation_token: &str,
+    ) -> zbus::Result<()>;
+
     #[zbus(signal)]
     pub async fn action_invoked(
         emitter: &SignalEmitter<'_>,
@@ -462,6 +471,15 @@ mod tests {
             vec![0u8; 20000]
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clicks_hand_the_sender_an_activation_token_so_its_window_can_come_forward() {
+        use zbus::object_server::Interface;
+        let (events, _received) = async_channel::unbounded();
+        let mut xml = String::new();
+        Server::new(events).introspect_to_writer(&mut xml, 0);
+        assert!(xml.contains(r#"<signal name="ActivationToken">"#), "{xml}");
     }
 
     #[test]
