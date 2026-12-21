@@ -1,6 +1,7 @@
 //! Keyboard: key repeat, what Caps Lock does, the layouts (Alt+Shift switches between them), and the
 //! desktop's shortcuts. All of it is Wayfire's, set live over its IPC and kept in `wayfire.ini`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -642,8 +643,48 @@ impl Keyboard {
         column.append(&hint);
         let problem = ui::note("");
         problem.add_css_class("error");
+        problem.set_wrap(true);
         problem.set_visible(false);
         column.append(&problem);
+        // The keys pressed that something else already has, and what has them, while the pane offers to take them over.
+        let pending: Rc<RefCell<Option<(String, wayfire::Clash)>>> = Rc::new(RefCell::new(None));
+        let name = command_name(&read(), command, fallback);
+        let save = {
+            let keyboard = self.clone();
+            let weak = window.downgrade();
+            let name = name.clone();
+            move |binding: String, from: Option<wayfire::Clash>| {
+                // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
+                let mut options = Vec::new();
+                if let Some(clash) = &from {
+                    options.push((clash.option.clone(), clash.without(&binding)));
+                }
+                options.push((format!("command/binding_{name}"), binding));
+                options.push((format!("command/command_{name}"), command.to_owned()));
+                let options: Vec<(&str, String)> = options
+                    .iter()
+                    .map(|(option, value)| (option.as_str(), value.clone()))
+                    .collect();
+                keyboard.report(wayfire::write(&options));
+                keyboard.show_shortcuts();
+                if let Some(window) = weak.upgrade() {
+                    window.close();
+                }
+            }
+        };
+        let replace = ui::button("Replace it", {
+            let pending = pending.clone();
+            let save = save.clone();
+            move |_| {
+                if let Some((binding, clash)) = pending.borrow_mut().take() {
+                    save(binding, Some(clash));
+                }
+            }
+        });
+        replace.add_css_class("danger");
+        replace.set_halign(gtk::Align::Start);
+        replace.set_visible(false);
+        column.append(&replace);
         let cancel = ui::button("Cancel", {
             let window = window.downgrade();
             move |_| {
@@ -658,7 +699,6 @@ impl Keyboard {
 
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let keyboard = self.clone();
         let weak = window.downgrade();
         keys.connect_key_pressed(move |_, _, keycode, state| {
             let code = keycode.saturating_sub(8);
@@ -672,34 +712,19 @@ impl Keyboard {
             let Some(binding) = binding_of(code, state) else {
                 return glib::Propagation::Stop;
             };
-            let ini = read();
-            let name = command_name(&ini, command, fallback);
-            let taken = SHORTCUTS.iter().find(|(_, other, other_fallback)| {
-                *other != command
-                    && ini
-                        .get(
-                            "command",
-                            &format!("binding_{}", command_name(&ini, other, other_fallback)),
-                        )
-                        .as_deref()
-                        == Some(binding.as_str())
-            });
-            if let Some((other, ..)) = taken {
-                problem.set_label(&format!(
-                    "{} is already “{other}”",
-                    keycaps(&binding).join("+")
-                ));
-                problem.set_visible(true);
-                return glib::Propagation::Stop;
-            }
-            // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
-            keyboard.report(wayfire::write(&[
-                (&format!("command/binding_{name}"), binding),
-                (&format!("command/command_{name}"), command.to_owned()),
-            ]));
-            keyboard.show_shortcuts();
-            if let Some(window) = weak.upgrade() {
-                window.close();
+            // Every binding in wayfire.ini counts, in whatever order its modifiers are written.
+            match wayfire::find_clash(&read(), &binding, Some(&name)) {
+                Some(clash) => {
+                    problem.set_label(&format!(
+                        "{} already {}. Press other keys, or replace it.",
+                        keycaps(&binding).join("+"),
+                        clash.does
+                    ));
+                    problem.set_visible(true);
+                    replace.set_visible(true);
+                    *pending.borrow_mut() = Some((binding, clash));
+                }
+                None => save(binding, None),
             }
             glib::Propagation::Stop
         });
@@ -803,6 +828,36 @@ mod tests {
             binding_of(88, gdk::ModifierType::empty()).as_deref(),
             Some("KEY_F12")
         );
+    }
+
+    #[test]
+    fn a_shortcut_taken_by_another_app_is_a_clash_in_any_modifier_order() {
+        let ini = Ini::parse(
+            "[command]\nbinding_files = <super> KEY_E\ncommand_files = autark-launch --app autark-files -- autark-files\n\
+             binding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n",
+        );
+        // Launcher (name `l`) set to Super+E: Files has it.
+        let clash = wayfire::find_clash(&ini, "<super> KEY_E", Some("l")).unwrap();
+        assert_eq!(clash.does, "opens Files");
+        assert_eq!(
+            format!(
+                "{} already {}",
+                keycaps("<super> KEY_E").join("+"),
+                clash.does
+            ),
+            "Super+E already opens Files"
+        );
+        // The keys captured come out in the pane's own order (ctrl, alt, shift, super); the file may have another.
+        let ini = Ini::parse(
+            "[command]\nbinding_a = <super> <shift> KEY_3\ncommand_a = autark-shot screen\n",
+        );
+        let captured = binding_of(
+            4,
+            gdk::ModifierType::SUPER_MASK | gdk::ModifierType::SHIFT_MASK,
+        )
+        .unwrap();
+        assert_eq!(captured, "<shift> <super> KEY_3");
+        assert!(wayfire::find_clash(&ini, &captured, Some("b")).is_some());
     }
 
     #[test]
