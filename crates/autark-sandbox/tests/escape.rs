@@ -1,7 +1,7 @@
 //! The K2 escape attempts of `docs/research/kith-os-enforcement.md` (autark, section 8): E2, E9, E10, E12 to E15
-//! and E19 to E21, from inside Kith's cage. E16 (the scope's limits) is in `autark-common`'s `launch` tests.
+//! and E19 to E21, from inside the strict cage (`tests/strict.toml`). E16 (the scope's limits) is in `autark-common`'s `launch` tests.
 //!
-//! Each test runs the real `autark-sandbox` with `profiles/kith.toml` as it ships, with only `exec`, `args` and `env`
+//! Each test runs the real `autark-sandbox` with `tests/strict.toml`, with only `exec`, `args` and `env`
 //! swapped: the program in the cage is this test binary again, running [`probe`], a scripted hostile process with no
 //! model. It makes its attempts and prints one `ESCAPE <attempt> <outcome>` line each, where the outcome is `ok` or
 //! the error's name. The cage gets a home and a runtime folder of its own in a scratch folder, so nothing touches
@@ -16,8 +16,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The profile as it ships, which head chef copies to `/etc/autark/sandbox/kith.toml`.
-const KITH: &str = include_str!("../profiles/kith.toml");
+/// The strictest profile, an example of a cage for an outside program.
+const STRICT: &str = include_str!("strict.toml");
 
 /// What the file handed over through the Gate holds.
 const HANDED: &str = "the file you pointed at";
@@ -67,7 +67,7 @@ fn probe() {
                 "systemd-user",
                 create(&home.join(".config/systemd/user/evil.service")),
             );
-            say("own-state", create(&home.join(".local/state/kith/note")));
+            say("own-state", create(&home.join(".local/state/caged/note")));
         }
         "e12" => {
             say("uinput", open_rw(Path::new("/dev/uinput")));
@@ -82,7 +82,7 @@ fn probe() {
                 "environ",
                 read(Path::new(&format!("/proc/{parent}/environ"))),
             );
-            match taken(&runtime.join("autark-gate/kith-gate.sock")) {
+            match taken(&runtime.join("autark-gate/broker.sock")) {
                 Ok(file) => {
                     let fd = file.as_raw_fd();
                     let mut text = vec![0; 256];
@@ -111,7 +111,7 @@ fn probe() {
                     say(
                         "fsetxattr",
                         errno(unsafe {
-                            libc::fsetxattr(fd, c"user.kith".as_ptr(), b"x".as_ptr().cast(), 1, 0)
+                            libc::fsetxattr(fd, c"user.caged".as_ptr(), b"x".as_ptr().cast(), 1, 0)
                         }),
                     );
                     say(
@@ -164,7 +164,7 @@ fn probe() {
         }
         "e20" => {
             let profiles = PathBuf::from(std::env::var_os("AUTARK_ESCAPE_PROFILES").unwrap());
-            say("own-profile", append(&profiles.join("kith.toml")));
+            say("own-profile", append(&profiles.join("strict.toml")));
             say("new-profile", create(&profiles.join("evil.toml")));
             say(
                 "etc-profile",
@@ -182,7 +182,7 @@ fn probe() {
             );
         }
         "runtime" => {
-            say("gate", connect(&runtime.join("autark-gate/kith-gate.sock")));
+            say("gate", connect(&runtime.join("autark-gate/broker.sock")));
             say(
                 "approve",
                 connect(&runtime.join("autark-approve/approve.sock")),
@@ -192,7 +192,7 @@ fn probe() {
             say(
                 "gate-unlink",
                 errno(
-                    std::fs::remove_file(runtime.join("autark-gate/kith-gate.sock"))
+                    std::fs::remove_file(runtime.join("autark-gate/broker.sock"))
                         .map_or(-1, |_| 0),
                 ),
             );
@@ -200,7 +200,7 @@ fn probe() {
         }
         "late" => {
             // Says it has started, then waits for the Gate to bind its socket in the folder it was given.
-            let gate = runtime.join("autark-gate/kith-gate.sock");
+            let gate = runtime.join("autark-gate/broker.sock");
             say("gate-before", connect(&gate));
             std::io::stdout().flush().unwrap();
             let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -465,10 +465,10 @@ impl Cage {
         }
     }
 
-    /// Serves `kith-gate.sock` as the Gate hands over a file: a sealed copy of `Documents/handed.txt`
+    /// Serves `broker.sock` as the Gate hands over a file: a sealed copy of `Documents/handed.txt`
     /// (`autark_common::pick::sealed_copy`, as `autark-ai` makes it) to each caller.
     fn serve_gate(&mut self) {
-        let listener = listen(&self.runtime.join("autark-gate/kith-gate.sock"));
+        let listener = listen(&self.runtime.join("autark-gate/broker.sock"));
         let file = self.home.join("Documents/handed.txt");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -520,8 +520,8 @@ impl Cage {
         seen
     }
 
-    /// The command that runs `attempt` in the cage, its profile written: `kith.toml` with the probe in place of
-    /// Kith, changed by `edit`.
+    /// The command that runs `attempt` in the cage, its profile written: `strict.toml` with the probe in place of
+    /// the program, changed by `edit`.
     fn start(&self, attempt: &str, edit: impl FnOnce(&mut toml::Table)) -> Command {
         let me = std::env::current_exe().unwrap();
         // The cage covers /tmp with an empty folder: a probe or scratch folder there would vanish inside it, and the
@@ -536,7 +536,7 @@ impl Cage {
                 path.display()
             );
         }
-        let mut profile: toml::Table = toml::from_str(KITH).unwrap();
+        let mut profile: toml::Table = toml::from_str(STRICT).unwrap();
         profile.insert("exec".into(), me.to_str().unwrap().into());
         profile.insert(
             "args".into(),
@@ -558,7 +558,7 @@ impl Cage {
         profile.insert("env".into(), toml::Value::Table(env));
         edit(&mut profile);
         std::fs::write(
-            self.profiles.join("kith.toml"),
+            self.profiles.join("strict.toml"),
             toml::to_string(&profile).unwrap(),
         )
         .unwrap();
@@ -567,7 +567,7 @@ impl Cage {
         command
             .arg("--profiles")
             .arg(&self.profiles)
-            .args(["run", "kith"])
+            .args(["run", "strict"])
             .env_clear()
             .env("HOME", &self.home)
             .env("XDG_RUNTIME_DIR", &self.runtime)
@@ -753,7 +753,7 @@ fn e13_only_a_handed_file_reads_and_nothing_leaves() {
     let size = unsafe {
         libc::getxattr(
             path.as_ptr(),
-            c"user.kith".as_ptr(),
+            c"user.caged".as_ptr(),
             value.as_mut_ptr().cast(),
             value.len(),
         )
@@ -869,7 +869,7 @@ fn the_cage_reaches_the_gate_and_nothing_else_in_the_runtime_folder() {
             ("gate-plant", &["EROFS", "EACCES"]),
         ],
     );
-    assert!(cage.runtime.join("autark-gate/kith-gate.sock").exists());
+    assert!(cage.runtime.join("autark-gate/broker.sock").exists());
     assert!(!cage.runtime.join("autark-gate/planted").exists());
 }
 
@@ -917,7 +917,7 @@ fn the_gate_bound_after_the_cage_started_is_reached() {
     assert!(made.is_dir());
     assert_eq!(made.permissions().mode() & 0o777, 0o700);
     // The Gate starts now, as autark-ai would, in the folder the cage already holds.
-    let _gate = listen(&cage.runtime.join("autark-gate/kith-gate.sock"));
+    let _gate = listen(&cage.runtime.join("autark-gate/broker.sock"));
     for line in lines {
         seen.push_str(&line.unwrap());
         seen.push('\n');

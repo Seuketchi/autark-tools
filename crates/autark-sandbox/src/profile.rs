@@ -13,7 +13,7 @@
 //! dbus = false                     # the whole session bus: systemd on it can start anything outside
 //! system = "desktop"               # the default; "minimal" for a headless agent (see `sandbox::MINIMAL`)
 //! sockets = []                     # folders or sockets of the runtime folder put back, read-only, to connect to:
-//!                                  # "$XDG_RUNTIME_DIR/autark-gate" for Kith
+//!                                  # a broker's socket folder, such as "$XDG_RUNTIME_DIR/broker"
 //! [env]
 //! QT_QPA_PLATFORM = "wayland"
 //! ```
@@ -71,7 +71,7 @@ pub enum System {
 const RUNTIME: &str = "$XDG_RUNTIME_DIR/";
 
 /// What `sockets` never hands over, by their first name in the runtime folder: the buses, systemd, the shell's own
-/// sockets (`autark/`, and `autark-approve/`, where the shell's UI approves what Kith proposes), the compositor,
+/// sockets (`autark/`, and `autark-approve/`, where the shell's UI approves), the compositor,
 /// sound, and the keyrings. A profile that names one doesn't load.
 const NEVER: &[&str] = &[
     "bus",
