@@ -14,11 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     # Arch has the GTK layer-shell/session-lock 1.2 libraries these crates link against; Ubuntu 24.04 does not.
     container: archlinux:latest
+    env:
+      # Shared so the test user below uses the same toolchain and build.
+      RUSTUP_HOME: /opt/rustup
+      CARGO_HOME: /opt/cargo
+      CARGO_TARGET_DIR: /opt/target
     steps:
       - name: System libraries and Rust
         run: |
           pacman -Syu --noconfirm --needed base-devel git clang pkgconf rustup \
-            gtk4 gtk4-layer-shell vte4 pipewire cryptsetup pam gstreamer gst-plugins-base wayland libvpx opus
+            gtk4 gtk4-layer-shell vte4 pipewire cryptsetup pam gstreamer gst-plugins-base wayland libvpx opus dbus
           rustup default stable
       - uses: actions/checkout@v4
       - name: Build
@@ -27,8 +32,15 @@ jobs:
         run: |
           rustup component add clippy
           cargo clippy --workspace --locked --all-targets
-      - name: Tests
-        run: cargo test --workspace --locked --no-fail-fast
+      - name: Tests (as a normal user on a private session bus, the way they run on a desktop)
+        run: |
+          useradd -m tester
+          mkdir -p /opt/target /run/user/$(id -u tester)
+          chown -R tester: . /opt/cargo /opt/target /run/user/$(id -u tester)
+          chmod 700 /run/user/$(id -u tester)
+          runuser -u tester -- env PATH=/opt/cargo/bin:$PATH RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME \
+            CARGO_TARGET_DIR=$CARGO_TARGET_DIR XDG_RUNTIME_DIR=/run/user/$(id -u tester) HOME=/home/tester \
+            dbus-run-session -- cargo test --workspace --locked --no-fail-fast
 
   secrets:
     name: secrets
