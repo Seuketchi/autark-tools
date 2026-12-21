@@ -161,11 +161,14 @@ impl Job {
         }
         let cancelling = self.cancel.load(Ordering::Relaxed);
         strip.cancel.set_sensitive(!cancelling);
-        strip.label.set_label(&if cancelling {
+        let said = if cancelling {
             "Cancelling…".to_owned()
         } else {
             describe(verb, &progress, elapsed)
-        });
+        };
+        strip.label.set_label(&said);
+        // The bar says which job it measures: "Copying 3 of 10…", not just "Progress".
+        crate::speak::name(&strip.bar, &said);
         strip.bar.set_fraction(fraction(&progress));
     }
 

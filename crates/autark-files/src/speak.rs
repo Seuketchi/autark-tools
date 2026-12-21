@@ -149,15 +149,21 @@ mod tests {
         }
     }
 
-    /// Needs a display: on a machine with none (CI) it says so and passes, and the way to run it is
-    /// `gtk4-broadwayd :7 &` then `GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 cargo test -p autark-files speak`.
-    /// It is the only test that starts GTK: GTK stays on the thread that started it.
+    /// Opens real windows, so it only runs on a private Broadway display and refuses anything else, the desktop
+    /// you are sitting at included:
+    /// `gtk4-broadwayd :7 &` then
+    /// `GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 cargo test -p autark-files speak -- --ignored`.
+    /// Give it a `HOME` of its own as well, so nothing of yours is read. It is the only test that starts GTK: GTK
+    /// stays on the thread that started it.
     #[test]
+    #[ignore = "needs GDK_BACKEND=broadway"]
     fn every_control_in_the_window_and_its_questions_has_a_name() {
-        if gtk::init().is_err() {
-            eprintln!("no display: the screen reader names are not checked");
-            return;
-        }
+        assert_eq!(
+            std::env::var("GDK_BACKEND").as_deref(),
+            Ok("broadway"),
+            "this test opens windows: run it on a private Broadway display (see its doc comment)"
+        );
+        gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
         let dir = std::env::temp_dir().join(format!("autark-speak-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (into, from) = (dir.join("into"), dir.join("from"));
@@ -187,6 +193,12 @@ mod tests {
 
         let missing = super::tree::unnamed(win.window.upcast_ref());
         assert!(missing.is_empty(), "controls with no name: {missing:#?}");
+
+        // What is built later: the path bar typed over by Go to Folder, and the progress strip once it speaks.
+        crate::nav::go_to(&win);
+        settle();
+        let missing = super::tree::unnamed(win.window.upcast_ref());
+        assert!(missing.is_empty(), "after Go to Folder: {missing:#?}");
 
         // The window fits half of a 1920 px screen: it can be made that narrow, and at that width the preview is
         // out of the way and the sidebar still there; narrower the sidebar goes too, and it comes back. (Broadway's

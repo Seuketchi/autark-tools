@@ -623,7 +623,7 @@ fn complete(text: &str, home: &Path, here: &Path) -> Option<String> {
 
 /// Go to Folder: a path entry over the path bar, starting from where the window is. Tab completes, Enter goes,
 /// Escape or leaving it puts the path bar back.
-fn go_to(win: &Window) {
+pub(crate) fn go_to(win: &Window) {
     if win
         .crumbs
         .first_child()
