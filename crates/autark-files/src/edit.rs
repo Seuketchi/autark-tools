@@ -13,6 +13,7 @@ use autark_common::files;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use crate::clash;
 use crate::entry::Entry;
 use crate::listing::{self, Undo};
 use crate::menus::{self, Ctx, Section};
@@ -1039,44 +1040,6 @@ fn clashes(paths: &[PathBuf], into: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Asks what to do with names that are already taken, then goes on with the answer: for all of
-/// them, as Finder's "Apply to All" does. Cancel stops the whole operation.
-fn ask_clash(win: &Window, taken: &[PathBuf], go_on: impl FnOnce(&Window, Clash) + 'static) {
-    let (question, detail) = match taken {
-        [one] => (
-            format!(
-                "“{}” already exists in this folder.",
-                one.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            "Replace it, keep both, or skip it?",
-        ),
-        _ => (
-            format!("{} items already exist in this folder.", taken.len()),
-            "Replace them, keep both, or skip them?",
-        ),
-    };
-    let dialog = gtk::AlertDialog::builder()
-        .message(question)
-        .detail(detail)
-        .buttons(["Cancel", "Skip", "Keep Both", "Replace"])
-        .cancel_button(0)
-        .default_button(2)
-        .modal(true)
-        .build();
-    let me = win.me.clone();
-    dialog.choose(Some(&win.window), gio::Cancellable::NONE, move |answer| {
-        let clash = match answer {
-            Ok(1) => Clash::Skip,
-            Ok(2) => Clash::KeepBoth,
-            Ok(3) => Clash::Replace,
-            _ => return,
-        };
-        if let Some(this) = me.upgrade() {
-            go_on(&this, clash);
-        }
-    });
-}
-
 /// What the strip says an operation is doing.
 fn verb(op: &Op) -> &'static str {
     match op {
@@ -1142,13 +1105,26 @@ fn proceed(win: &Window, op: Op, then: Then) {
     if taken.is_empty() {
         launch(win, op, Clash::KeepBoth, then);
     } else {
-        ask_clash(win, &taken, move |win, clash| launch(win, op, clash, then));
+        let (into, moving) = match &op {
+            Op::Copy(_, into) => (into.clone(), false),
+            Op::Move(_, into) => (into.clone(), true),
+            _ => unreachable!("only a copy or a move has names to clash"),
+        };
+        clash::ask(win, &into, taken, moving, move |win, choices| {
+            launch_choosing(win, op, Clash::KeepBoth, &choices, then);
+        });
     }
 }
 
 /// Runs `op` off the main thread, with the strip following it and Cancel stopping it, and
 /// reports how it went.
 fn launch(win: &Window, op: Op, clash: Clash, then: Then) {
+    launch_choosing(win, op, clash, &[], then);
+}
+
+/// [`launch`], with an answer of its own for some of the sources (see `Options::choices`).
+fn launch_choosing(win: &Window, op: Op, clash: Clash, choices: &[(PathBuf, Clash)], then: Then) {
+    let choices = choices.to_vec();
     listing::say(win, "Working…", None);
     let what = verb(&op);
     let job = Job::start(win, what);
@@ -1168,6 +1144,7 @@ fn launch(win: &Window, op: Op, clash: Clash, then: Then) {
                     cancel: Some(&*cancel),
                     progress: Some(&mut report),
                     home_trash: None,
+                    choices: &choices,
                 },
             )
         })
@@ -1346,6 +1323,7 @@ mod tests {
             Op::Trash(vec![dir.join("a")], "2026-10-17T18:30:00".into()),
             Options {
                 home_trash: Some(&home),
+                choices: &[],
                 ..Options::default()
             },
         );
@@ -1418,6 +1396,7 @@ mod tests {
         std::fs::write(dir.join("a"), "a").unwrap();
         let options = || ops::Options {
             home_trash: Some(&trash),
+            choices: &[],
             ..ops::Options::default()
         };
         let trashed = ops::run_with(
@@ -1538,6 +1517,7 @@ mod tests {
             Options {
                 clash: Clash::Replace,
                 home_trash: Some(&home),
+                choices: &[],
                 ..Options::default()
             },
         );
