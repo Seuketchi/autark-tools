@@ -199,15 +199,22 @@ impl Backend {
     }
 
     /// Replaces the contact at `resource`, keeping the lines the editor doesn't show (photo, birthday, addresses).
-    pub fn update(&self, resource: &str, mut contact: Contact) -> Result<(), String> {
+    /// `opened_etag` is the version the editor was opened on: it is what the server is asked to replace, and if a
+    /// refresh has since brought a different one, nothing is written.
+    pub fn update(
+        &self,
+        resource: &str,
+        opened_etag: &str,
+        contact: Contact,
+    ) -> Result<(), String> {
         let (book, mut stored) = self.stored(resource)?;
+        let contact = prepare_update(&stored, opened_etag, contact)?;
         let dav = self.dav_for(&book.account)?;
-        contact.carry_over(&stored.contact);
         let etag = dav.put(
             resource,
             &vcard::write(&contact),
             "text/vcard; charset=utf-8",
-            Some(&stored.etag),
+            Some(opened_etag),
         )?;
         stored.etag = etag;
         stored.contact = contact;
@@ -235,6 +242,23 @@ impl Backend {
         Ok(())
     }
 }
+
+/// What the editor's contact becomes as an edit of what is `stored` now, or why nothing may be written: the
+/// copy here is not the version the editor opened (a refresh, or another device, changed it since).
+fn prepare_update(
+    stored: &Stored,
+    opened_etag: &str,
+    mut contact: Contact,
+) -> Result<Contact, String> {
+    if stored.etag != opened_etag {
+        return Err(CHANGED.to_owned());
+    }
+    contact.carry_over(&stored.contact);
+    Ok(contact)
+}
+
+/// What Save says when the contact changed after the editor was opened.
+pub const CHANGED: &str = "Changed since you opened it. Refresh and try again.";
 
 fn fetch(account: &Account) -> Result<Vec<Book>, String> {
     let dav = Dav::new(credentials(account)?);
@@ -272,4 +296,42 @@ fn fetch(account: &Account) -> Result<Vec<Book>, String> {
         });
     }
     Ok(books)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(etag: &str) -> Stored {
+        Stored {
+            url: "https://c/u.vcf".into(),
+            etag: etag.into(),
+            contact: Contact {
+                uid: "u".into(),
+                name: "Ada Lovelace".into(),
+                emails: vec!["a@x.org".into()],
+                email_heads: vec!["EMAIL;TYPE=WORK".into()],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn an_edit_is_refused_when_the_copy_changed_since_it_was_opened() {
+        let edited = Contact {
+            name: "Ada Lovelace".into(),
+            emails: vec!["a@x.org".into()],
+            ..Default::default()
+        };
+        // A refresh brought "v2" while the editor still holds "v1".
+        assert_eq!(
+            prepare_update(&stored("v2"), "v1", edited.clone()).unwrap_err(),
+            CHANGED
+        );
+        let ok = prepare_update(&stored("v1"), "v1", edited).unwrap();
+        assert_eq!(
+            (ok.uid.as_str(), ok.email_heads[0].as_str()),
+            ("u", "EMAIL;TYPE=WORK")
+        );
+    }
 }

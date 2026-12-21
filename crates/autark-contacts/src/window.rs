@@ -685,6 +685,19 @@ impl Contacts {
             row.append(&sure);
             row.append(&keep);
             keep.grab_focus();
+            // Escape is Cancel.
+            let escape = gtk::EventControllerKey::new();
+            let (weak, stored) = (Rc::downgrade(&me), stored_for_delete.clone());
+            escape.connect_key_pressed(move |_, key, _, _| {
+                if key != gtk::gdk::Key::Escape {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(me) = weak.upgrade() {
+                    me.draw_detail(Some(&stored));
+                }
+                glib::Propagation::Stop
+            });
+            row.add_controller(escape);
             let (weak, stored) = (Rc::downgrade(&me), stored_for_delete.clone());
             keep.connect_clicked(move |_| {
                 if let Some(me) = weak.upgrade() {

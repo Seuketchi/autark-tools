@@ -78,10 +78,7 @@ pub fn matches(contact: &Contact, query: &str) -> bool {
 pub fn plain_error(why: &str) -> String {
     if autark_accounts::secrets::is_locked(why) {
         "The keyring is locked.".to_owned()
-    } else if why.contains("ServiceUnknown")
-        || why.contains("NameHasNoOwner")
-        || why.contains("org.autark.Accounts1")
-    {
+    } else if why.contains("ServiceUnknown") || why.contains("NameHasNoOwner") {
         "Accounts isn't running. Try again.".to_owned()
     } else if why.contains("the session bus") {
         "Can't reach the desktop's message bus.".to_owned()
@@ -205,6 +202,9 @@ mod tests {
         let said = plain_error(&long);
         assert!(said.chars().count() <= 81 && said.ends_with('…') && !said.contains('\n'));
         assert_eq!(plain_error("Fastmail: 401"), "Fastmail: 401");
+        // Only the service being absent is "isn't running": any other error that names it says what it says.
+        let other = "org.autark.Accounts1: no account called “x”";
+        assert_eq!(plain_error(other), other);
     }
 
     #[test]
