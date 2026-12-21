@@ -10,6 +10,7 @@ mod fetch;
 mod ops;
 mod repo;
 mod trust;
+mod version;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -31,7 +32,8 @@ const USAGE: &str = "usage: autark-pkg [options] <command> [names…]
   owns <path>          which package owns a file
   install <names>      build (unless a build is cached) and install, dependencies first
   remove <names>       remove, refusing while other packages depend on them
-  upgrade [names]      install the recipe's version of packages that differ from it (all by default)
+  upgrade [names]      install the recipe's version of packages that differ from it (all by default); a recipe older
+                       than what's installed is skipped, unless named, and then asked about (or --yes)
   rollback <name>      go back to the other kept build, and hold it there until installed again
   build <names>        build and sign staged recipes without installing
   import               take over the file lists the phase scripts recorded (/var/lib/autark/files)
@@ -50,7 +52,7 @@ options:
   --recipes <dir>      recipes folder, overriding the settings
   -n, --dry-run        say what would happen, change nothing
   --force              let a package take over files another one owns
-  -y, --yes            import missing packages from Arch Linux without asking
+  -y, --yes            import missing packages from Arch Linux, or go back to an older version, without asking
   --no-arch            never import: a package with no recipe is an error
   --no-repo            don't look for prebuilt packages in the `repo` setting
   --key <file>         the release secret key, for publish
@@ -583,6 +585,46 @@ fn remove(config: &Config, names: &[String], options: &Options) -> Result<()> {
         .try_for_each(|name| ops::remove(config, &db, name))
 }
 
+/// What `upgrade` would do: the packages to install the recipe's version of, and those it leaves alone.
+#[derive(Debug, Default, PartialEq)]
+struct UpgradePlan {
+    due: Vec<String>,
+    /// Named ones whose recipe is older: installed only after asking.
+    back: Vec<String>,
+    /// Not named, recipe older than what's installed: skipped.
+    older: Vec<String>,
+    held: Vec<String>,
+}
+
+fn plan_upgrade(
+    recipes: &BTreeMap<String, Recipe>,
+    candidates: &[&Installed],
+    named: bool,
+) -> UpgradePlan {
+    let mut plan = UpgradePlan::default();
+    for info in candidates {
+        let Some(recipe) = recipes.get(&info.name) else {
+            continue;
+        };
+        if info.version == recipe.full_version() {
+            continue;
+        }
+        let name = info.name.clone();
+        if info.held {
+            plan.held.push(name);
+        } else if version::compare(&recipe.full_version(), &info.version).is_lt() {
+            if named {
+                plan.back.push(name);
+            } else {
+                plan.older.push(name);
+            }
+        } else {
+            plan.due.push(name);
+        }
+    }
+    plan
+}
+
 fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
     let recipes = load_recipes(config)?;
     let db = Db::open_for(config, options.dry_run)?;
@@ -599,31 +641,40 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
             })
             .collect::<Result<_>>()?
     };
-    let (mut due, mut held) = (Vec::new(), 0);
-    for info in candidates {
-        let Some(recipe) = recipes.get(&info.name) else {
-            continue;
-        };
-        if info.version == recipe.full_version() {
-            continue;
-        }
-        if info.held {
-            println!(
-                "{} is held at {} after a rollback; `autark-pkg install {}` takes the recipe's {}",
-                info.name,
-                info.version,
-                info.name,
-                recipe.full_version()
-            );
-            held += 1;
-            continue;
-        }
-        due.push(info.name.clone());
+    let plan = plan_upgrade(&recipes, &candidates, !names.is_empty());
+    let change = |name: &String| {
+        format!(
+            "{name} {} → {}",
+            installed[name].version,
+            recipes[name].full_version()
+        )
+    };
+    for name in &plan.held {
+        println!(
+            "{name} is held at {} after a rollback; `autark-pkg install {name}` takes the recipe's {}",
+            installed[name].version,
+            recipes[name].full_version()
+        );
     }
-    if due.is_empty() {
-        if held == 0 {
-            println!("everything matches its recipe");
+    for name in &plan.older {
+        println!(
+            "skipped, the recipe is older than what's installed: {}; `autark-pkg upgrade {name}` goes back to it",
+            change(name)
+        );
+    }
+    if !plan.back.is_empty() {
+        println!(
+            "to go back to an older version: {}",
+            plan.back.iter().map(change).collect::<Vec<_>>().join(", ")
+        );
+        if !options.dry_run {
+            confirm_going_back(options.yes)?;
         }
+    }
+    let mut due = plan.due.clone();
+    due.extend(plan.back.iter().cloned());
+    if due.is_empty() {
+        println!("nothing to upgrade");
         return Ok(());
     }
     let due = deps::sort(&due, &recipes)?;
@@ -647,6 +698,26 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
         put(config, &db, &recipes[&name], options)?;
     }
     Ok(())
+}
+
+/// Going back a version is only done when the person running it says so, or passed --yes.
+fn confirm_going_back(yes: bool) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return fail("going back to an older version needs --yes");
+    }
+    print!("install the older version? [y/N] ");
+    std::io::stdout().flush().ctx("stdout")?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).ctx("stdin")?;
+    if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        fail("nothing changed")
+    }
 }
 
 fn rollback(config: &Config, name: &str, options: &Options) -> Result<()> {
@@ -816,6 +887,74 @@ fn import(config: &Config, options: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recipe(name: &str, version: &str) -> (String, Recipe) {
+        (
+            name.to_owned(),
+            Recipe {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                release: 1,
+                description: String::new(),
+                sources: vec![],
+                depends: vec![],
+                imports: vec![],
+                mode: recipe::Mode::Staged,
+                group: None,
+                idle_cost: None,
+                permissions: vec![],
+                file: None,
+                imported: false,
+            },
+        )
+    }
+
+    fn installed(name: &str, version: &str, held: bool) -> Installed {
+        Installed {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            depends: vec![],
+            mode: "staged".into(),
+            installed: 0,
+            archive: None,
+            held,
+        }
+    }
+
+    /// The recipes folder on an older commit must not take OpenSSL backwards on a plain `upgrade`.
+    #[test]
+    fn upgrade_skips_a_recipe_older_than_what_is_installed_unless_it_is_named() {
+        let recipes: BTreeMap<String, Recipe> = [
+            recipe("openssl", "3.4.1"),
+            recipe("zlib", "1.3.2"),
+            recipe("curl", "8.10.0"),
+            recipe("xz", "5.6.0"),
+        ]
+        .into();
+        let now = [
+            installed("openssl", "3.5.0-1", false),
+            installed("zlib", "1.3.1-1", false),
+            installed("curl", "8.9.0-1", true),
+            installed("xz", "5.6.0-1", false),
+        ];
+        let all: Vec<&Installed> = now.iter().collect();
+        assert_eq!(
+            plan_upgrade(&recipes, &all, false),
+            UpgradePlan {
+                due: vec!["zlib".into()],
+                back: vec![],
+                older: vec!["openssl".into()],
+                held: vec!["curl".into()],
+            }
+        );
+        assert_eq!(
+            plan_upgrade(&recipes, &all[..1], true),
+            UpgradePlan {
+                back: vec!["openssl".into()],
+                ..Default::default()
+            }
+        );
+    }
 
     /// `build` prunes old builds and has to leave the installed one, however many newer ones came since.
     #[test]

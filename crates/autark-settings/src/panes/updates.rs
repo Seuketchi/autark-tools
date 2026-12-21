@@ -121,13 +121,13 @@ pub fn build() -> gtk::Widget {
                     button_after.set_sensitive(true);
                     match outcome {
                         Ok(text) => {
-                            result_after.set_label(if text.trim().is_empty() {
-                                "Everything is up to date."
-                            } else {
-                                text.trim()
-                            });
+                            let (says, can_install) = check_says(&text);
+                            let age = recipes_changed()
+                                .map(|when| format!("\n\nCompared with the package recipes on this computer, last changed {when}. Newer versions come with newer recipes."))
+                                .unwrap_or_default();
+                            result_after.set_label(&format!("{says}{age}"));
                             *checked_after.borrow_mut() = true;
-                            install_after.set_sensitive(!text.trim().is_empty());
+                            install_after.set_sensitive(can_install);
                             status_failed.set_visible(false);
                         }
                         Err(error) => {
@@ -222,6 +222,44 @@ fn fill_watch(watch: &gtk::Box, status: &gtk::Label) {
     watch.append(&ui::section("Security watch", None, &group));
 }
 
+/// What a check found, and whether there is anything to install: only a "to upgrade:" line from `autark-pkg -n upgrade`
+/// is. Its other lines (held packages, older recipes it skips) are shown, but are not updates.
+fn check_says(text: &str) -> (String, bool) {
+    let can_install = text.lines().any(|line| line.starts_with("to upgrade:"));
+    if can_install {
+        return (text.trim().to_owned(), true);
+    }
+    let notes: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && *line != "nothing to upgrade")
+        .collect();
+    let mut says = "No updates: every package matches its recipe.".to_owned();
+    for note in notes {
+        says.push('\n');
+        says.push_str(note);
+    }
+    (says, false)
+}
+
+/// When the recipes were last changed, as a date: updates are only as new as they are.
+fn recipes_changed() -> Option<String> {
+    let newest = std::fs::read_dir(RECIPES)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok()?.modified().ok())
+        .max()?;
+    let seconds = newest.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    glib::DateTime::from_unix_local(seconds as i64)
+        .ok()?
+        .format("%-d %B %Y")
+        .ok()
+        .map(Into::into)
+}
+
+/// Where the root helper reads the recipes from.
+const RECIPES: &str = "/usr/src/autark/scripts/pkg";
+
 fn row_end(text: &str, button: &gtk::Button) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     line.append(&ui::value(text));
@@ -239,4 +277,31 @@ fn row(line: &str) -> Option<(String, String, String)> {
     let counts = counts.split(" CVE-").next().unwrap_or(counts).trim();
     let counts = counts.split(" [").next().unwrap_or(counts).trim();
     Some((name, version, counts.replace("1 CVEs", "1 CVE")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_says;
+
+    #[test]
+    fn nothing_to_upgrade_offers_no_install() {
+        let (says, can_install) = check_says("nothing to upgrade\n");
+        assert!(!can_install);
+        assert_eq!(says, "No updates: every package matches its recipe.");
+    }
+
+    #[test]
+    fn skipped_and_held_packages_are_shown_but_are_not_updates() {
+        let text = "skipped, the recipe is older than what's installed: openssl 3.5.0-1 → 3.4.1-1; `autark-pkg upgrade openssl` goes back to it\nnothing to upgrade\n";
+        let (says, can_install) = check_says(text);
+        assert!(!can_install);
+        assert!(says.contains("openssl 3.5.0-1 → 3.4.1-1"), "{says}");
+    }
+
+    #[test]
+    fn a_planned_upgrade_offers_install() {
+        let (says, can_install) = check_says("to upgrade: zlib 1.3.1-1 → 1.3.2-1\n");
+        assert!(can_install);
+        assert_eq!(says, "to upgrade: zlib 1.3.1-1 → 1.3.2-1");
+    }
 }

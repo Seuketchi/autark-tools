@@ -42,10 +42,18 @@ pub fn install(config: &Config, db: &Db, how: &Install) -> Result<()> {
     let owners = db.owners()?;
 
     let mut entries = Vec::new();
-    archive::walk(how.archive, &mut |entry: &Entry, _: &mut dyn Read| {
-        entries.push(entry.clone());
-        Ok(())
-    })?;
+    let mut unowned = Vec::new();
+    archive::walk(
+        how.archive,
+        &mut |entry: &Entry, contents: &mut dyn Read| {
+            entries.push(entry.clone());
+            if how.extract && unowned_in_the_way(config, entry, contents, &owners)? {
+                unowned.push(entry.path.clone());
+            }
+            Ok(())
+        },
+    )?;
+    unowned.sort();
     let mut taken: HashMap<&str, Vec<String>> = HashMap::new();
     for entry in entries.iter().filter(|entry| entry.kind != EntryKind::Dir) {
         if let Some(owner) = owners.get(&entry.path).filter(|owner| **owner != info.name) {
@@ -54,6 +62,25 @@ pub fn install(config: &Config, db: &Db, how: &Install) -> Result<()> {
                 .or_default()
                 .push(entry.path.clone());
         }
+    }
+    if !unowned.is_empty() && !how.force {
+        let mut lines: Vec<String> = unowned.iter().map(|path| format!("  {path}")).collect();
+        let more = lines.len().saturating_sub(10);
+        lines.truncate(10);
+        let tail = if more > 0 {
+            format!("\n  … and {more} more")
+        } else {
+            String::new()
+        };
+        return fail(format!(
+            "{} {} would replace files no package owns (put there by hand or by another installer):\n{}{tail}\n--force replaces them.",
+            info.name,
+            info.version,
+            lines.join("\n")
+        ));
+    }
+    if !unowned.is_empty() {
+        println!("   replaces {} file(s) no package owned", unowned.len());
     }
     if !taken.is_empty() && how.extract && !how.force {
         let mut lines: Vec<String> = taken
@@ -189,6 +216,10 @@ pub fn install(config: &Config, db: &Db, how: &Install) -> Result<()> {
         .collect();
     remove_items(config, db, &info.name, &leftovers)?;
 
+    // The database is synced as it's saved; the new files must reach the disk before it, or a power cut can leave
+    // an empty library under a package that reads as installed.
+    // SAFETY: sync takes no arguments and cannot fail.
+    unsafe { libc::sync() };
     let installed = Installed {
         name: info.name.clone(),
         version: info.version.clone(),
@@ -256,6 +287,39 @@ fn remove_items(config: &Config, db: &Db, name: &str, items: &[Item]) -> Result<
         let _ = std::fs::remove_dir(config.path(&item.path));
     }
     Ok(())
+}
+
+/// Whether this archive entry would replace something no package owns that differs from what the archive has.
+/// Folders are shared and never count; a file in /etc is kept anyway (the package's goes beside it).
+fn unowned_in_the_way(
+    config: &Config,
+    entry: &Entry,
+    contents: &mut dyn Read,
+    owners: &HashMap<String, String>,
+) -> Result<bool> {
+    if entry.kind == EntryKind::Dir || owners.contains_key(&entry.path) || is_config(&entry.path) {
+        return Ok(false);
+    }
+    let target = config.path(&entry.path);
+    let Ok(meta) = std::fs::symlink_metadata(&target) else {
+        return Ok(false);
+    };
+    let same = match &entry.kind {
+        EntryKind::Link(link) => {
+            meta.file_type().is_symlink()
+                && std::fs::read_link(&target).is_ok_and(|now| now == *link)
+        }
+        EntryKind::File => {
+            meta.is_file()
+                && fetch::digest::<sha2::Sha256>(contents).ctx(entry.path.as_str())?
+                    == fetch::digest::<sha2::Sha256>(
+                        &mut std::fs::File::open(&target).ctx(&target)?,
+                    )
+                    .ctx(&target)?
+        }
+        EntryKind::Dir => true,
+    };
+    Ok(!same)
 }
 
 /// Drops `paths` from another package's file list, when a newer package takes them over.
@@ -841,5 +905,109 @@ mod clean_tests {
             Some(config.cache.join("zlib-1.3.0-1.tar.zst"))
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+    use crate::archive::PkgInfo;
+
+    /// A system of its own under the build folder, with a signing key and a signed `hello 1.0-1` holding
+    /// /usr/bin/hello and the link /usr/bin/hi → hello.
+    fn system(test: &str) -> (PathBuf, Config, PathBuf) {
+        let top = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("install-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let config = Config::load(&top.join("root"), None, Some(&top)).unwrap();
+        archive::keygen(&config).unwrap();
+        let from = top.join("from");
+        std::fs::create_dir_all(from.join("usr/bin")).unwrap();
+        std::fs::write(from.join("usr/bin/hello"), "new\n").unwrap();
+        std::os::unix::fs::symlink("hello", from.join("usr/bin/hi")).unwrap();
+        std::fs::create_dir_all(&config.cache).unwrap();
+        let info = PkgInfo {
+            name: "hello".into(),
+            version: "1.0-1".into(),
+            depends: vec![],
+            mode: "staged".into(),
+            built: 100,
+        };
+        let out = config.cache.join(info.file_name());
+        archive::pack(
+            &config,
+            &from,
+            &[
+                "/usr".into(),
+                "/usr/bin".into(),
+                "/usr/bin/hello".into(),
+                "/usr/bin/hi".into(),
+            ],
+            &info,
+            false,
+            &out,
+        )
+        .unwrap();
+        (top, config, out)
+    }
+
+    fn install(config: &Config, archive: &Path, force: bool) -> Result<()> {
+        let db = Db::open(config)?;
+        super::install(
+            config,
+            &db,
+            &Install {
+                archive,
+                extract: true,
+                held: false,
+                force,
+            },
+        )
+    }
+
+    #[test]
+    fn a_file_no_package_owns_is_not_replaced_without_force() {
+        let (top, config, archive) = system("unowned");
+        std::fs::create_dir_all(config.path("/usr/bin")).unwrap();
+        std::fs::write(config.path("/usr/bin/hello"), "put here by hand\n").unwrap();
+        let error = install(&config, &archive, false).unwrap_err().to_string();
+        assert!(
+            error.contains("no package owns") && error.contains("/usr/bin/hello"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config.path("/usr/bin/hello")).unwrap(),
+            "put here by hand\n"
+        );
+        assert!(Db::open(&config).unwrap().get("hello").unwrap().is_none());
+        install(&config, &archive, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config.path("/usr/bin/hello")).unwrap(),
+            "new\n"
+        );
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn an_identical_unowned_file_or_link_is_no_reason_to_stop() {
+        let (top, config, archive) = system("identical");
+        std::fs::create_dir_all(config.path("/usr/bin")).unwrap();
+        std::fs::write(config.path("/usr/bin/hello"), "new\n").unwrap();
+        std::os::unix::fs::symlink("hello", config.path("/usr/bin/hi")).unwrap();
+        install(&config, &archive, false).unwrap();
+        // And installing again over its own files is fine too.
+        install(&config, &archive, false).unwrap();
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn an_unowned_link_pointing_elsewhere_counts() {
+        let (top, config, archive) = system("link");
+        std::fs::create_dir_all(config.path("/usr/bin")).unwrap();
+        std::os::unix::fs::symlink("other", config.path("/usr/bin/hi")).unwrap();
+        let error = install(&config, &archive, false).unwrap_err().to_string();
+        assert!(error.contains("/usr/bin/hi"), "{error}");
+        std::fs::remove_dir_all(&top).unwrap();
     }
 }
