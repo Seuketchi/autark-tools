@@ -27,6 +27,7 @@ mod quicklook;
 mod recents;
 mod search;
 mod sidebar;
+mod speak;
 mod state;
 mod templates;
 mod thumbnails;

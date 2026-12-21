@@ -48,6 +48,7 @@ impl Default for Strip {
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let bar = gtk::ProgressBar::new();
         bar.set_valign(gtk::Align::Center);
+        crate::speak::name(&bar, "Progress");
         let cancel = gtk::Button::with_label("Cancel");
         cancel.add_css_class("cancel");
         cancel.add_css_class("flat");

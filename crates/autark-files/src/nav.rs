@@ -10,7 +10,7 @@ use gtk::{gdk, gio, glib};
 
 use crate::menus::{self, Ctx, Section};
 use crate::window::Window;
-use crate::{drives, edit, entry, inbox, listing, sidebar};
+use crate::{drives, edit, entry, inbox, listing, sidebar, speak};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Location {
@@ -484,6 +484,7 @@ fn refresh_toolbar(win: &Window) {
                 crumb.add_css_class("crumb");
                 if at == last {
                     crumb.add_css_class("current");
+                    speak::describe(&crumb, "Current folder");
                 } else if let Some(to) = all[at].to.clone() {
                     let me = win.me.clone();
                     crumb.connect_clicked(move |_| {
@@ -503,13 +504,15 @@ fn refresh_toolbar(win: &Window) {
 fn folded(win: &Window, hidden: &[Crumb]) -> gtk::Button {
     let button = gtk::Button::with_label("…");
     button.add_css_class("crumb");
-    button.set_tooltip_text(Some(
-        &hidden
-            .iter()
-            .map(|crumb| crumb.name.as_str())
-            .collect::<Vec<_>>()
-            .join(" › "),
-    ));
+    let hidden_names = hidden
+        .iter()
+        .map(|crumb| crumb.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" › ");
+    button.set_tooltip_text(Some(&hidden_names));
+    // "…" says nothing aloud.
+    speak::name(&button, "Folders in between");
+    speak::describe(&button, &hidden_names);
     // Each crumb keeps its own location, so a folder in the past opens in the past.
     let menu = gio::Menu::new();
     let mut folded = Vec::new();
@@ -644,6 +647,7 @@ fn go_to(win: &Window) {
         .placeholder_text("Go to folder, such as ~/Documents")
         .build();
     field.add_css_class("go-to");
+    speak::name(&field, "Go to folder");
     win.crumbs.append(&field);
     // All of it chosen, so typing a new path replaces it and an arrow key keeps it.
     field.grab_focus();

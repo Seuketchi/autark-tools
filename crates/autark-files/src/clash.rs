@@ -9,6 +9,7 @@ use gtk::{gdk, glib};
 
 use crate::entry::{self, Entry};
 use crate::ops::Clash;
+use crate::speak;
 use crate::window::Window;
 
 /// What it says about one side: "1.2 MB · Today 14:32", or for a folder "3 items · 16 Oct 2026".
@@ -131,7 +132,7 @@ fn next(
 
 /// One question: `later` is how many more are waiting behind it. `answer` is called with the choice and whether it
 /// is for all of them; it isn't called when the question is cancelled.
-fn show(
+pub(crate) fn show(
     win: &Window,
     into: &Path,
     source: &Path,
@@ -223,6 +224,25 @@ fn show(
         "Put what is in the folder into the one already there. A file with the same name is replaced.",
     ));
     replace.set_tooltip_text(Some("The old one goes to the Trash."));
+    // Spoken after the button's name, so "Skip" and "Replace" say which file they are about.
+    let (verb, gerund) = if moving { ("move", "moving") } else { ("copy", "copying") };
+    speak::describe(&cancel, &format!("Stop {gerund} “{shown}”"));
+    speak::describe(
+        &skip,
+        &format!("Leave the one already here, and don’t {verb} “{shown}”"),
+    );
+    speak::describe(
+        &both,
+        &format!("Keep the one already here and put “{shown}” beside it under another name"),
+    );
+    speak::describe(
+        &join,
+        "Put what is in the folder into the one already there. A file with the same name is replaced.",
+    );
+    speak::describe(
+        &replace,
+        &format!("Put “{shown}” in place of the one already here. The old one goes to the Trash."),
+    );
     both.add_css_class("suggested-action");
     for button in [&cancel, &skip, &both, &join, &replace] {
         buttons.append(button);

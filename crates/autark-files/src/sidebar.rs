@@ -22,7 +22,7 @@ use crate::drives::{self, Drive};
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
 use crate::window::Window;
-use crate::{edit, entry, icons, inbox, state};
+use crate::{edit, entry, icons, inbox, speak, state};
 
 pub const ACTIONS: &[&str] = &["add-favourite", "remove-favourite", "toggle-section"];
 pub const RESERVED: &[&str] = &[];
@@ -459,7 +459,7 @@ pub fn refresh(win: &Window) {
                     content.append(&mark);
                 }
                 // The name may be cut short beside the branch and the badge.
-                row.set_tooltip_text(Some(&if place.glyph == Glyph::Inbox {
+                let said = if place.glyph == Glyph::Inbox {
                     format!("{} ({badge} older than a week)", place.name)
                 } else {
                     format!(
@@ -471,12 +471,25 @@ pub fn refresh(win: &Window) {
                             .map(|note| format!(" ({note}, {badge})"))
                             .unwrap_or_default()
                     )
-                }));
+                };
+                row.set_tooltip_text(Some(&said));
+                // The badge is a small drawing or a few letters: say what it means.
+                speak::describe(
+                    &row,
+                    &if place.glyph == Glyph::Inbox {
+                        format!("{badge} older than a week")
+                    } else {
+                        badge.clone()
+                    },
+                );
             }
             if location == place.location {
                 row.add_css_class("current");
+                // Not the same as a description set above: "current" is what the highlight says to the eye.
+                row.update_state(&[gtk::accessible::State::Selected(Some(true))]);
             }
             if let Kind::Unmounted { device } = &place.kind {
+                speak::describe(&row, "Not mounted. Activating it mounts it and opens it.");
                 let device = device.clone();
                 row.connect_clicked(move |row| {
                     let _ = row.activate_action("win.mount", Some(&device.to_variant()));
