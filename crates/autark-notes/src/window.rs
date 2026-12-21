@@ -1759,10 +1759,15 @@ pub fn display(path: &Path) -> String {
 
 /// Today's notes show the time, this year's the day, older ones the year too.
 fn short_date(time: SystemTime) -> String {
+    short_date_as(time, autark_common::hours::twelve())
+}
+
+fn short_date_as(time: SystemTime, twelve: bool) -> String {
     let time = chrono::DateTime::<chrono::Local>::from(time);
     let now = chrono::Local::now();
     if time.date_naive() == now.date_naive() {
-        time.format("%H:%M").to_string()
+        time.format(autark_common::hours::pattern(twelve))
+            .to_string()
     } else if time.format("%Y").to_string() == now.format("%Y").to_string() {
         time.format("%-d %b").to_string()
     } else {
@@ -1848,6 +1853,17 @@ mod tests {
             title_problem("Plan", true),
             Some("another note already has that name")
         );
+    }
+
+    #[test]
+    fn todays_notes_show_the_time_as_the_clock_setting_says() {
+        let now = SystemTime::now();
+        let twelve = short_date_as(now, true);
+        assert!(
+            twelve.ends_with(" AM") || twelve.ends_with(" PM"),
+            "{twelve}"
+        );
+        assert_eq!(short_date_as(now, false).len(), 5);
     }
 
     #[test]

@@ -794,9 +794,13 @@ const RATE: u32 = 48_000;
 
 /// Plays `effect` unless `sound.toml` turns effects off. It returns at once.
 pub fn play(effect: Effect) {
-    if !crate::config::load::<Sound>("sound").effects {
-        return;
+    if crate::config::load::<Sound>("sound").effects {
+        play_anyway(effect);
     }
+}
+
+/// Plays `effect` even with interface sounds off: an alarm is not an interface sound. It returns at once.
+pub fn play_anyway(effect: Effect) {
     std::thread::spawn(move || {
         // The first buffers can go before the stream is linked, so it starts with 50 ms of quiet.
         let mut padded = vec![0.0; RATE as usize / 20];

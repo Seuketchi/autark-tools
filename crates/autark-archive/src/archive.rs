@@ -163,6 +163,23 @@ fn parse(line: &str) -> Option<Entry> {
     })
 }
 
+/// An entry's `modified` as the clock setting shows it: bsdtar writes `Oct 19 12:00` (or the year for an old one), and
+/// with the 12-hour clock that reads `Oct 19 12:00 PM`.
+pub fn modified_as(modified: &str, twelve: bool) -> String {
+    let Some((date, when)) = modified.rsplit_once(' ') else {
+        return modified.to_owned();
+    };
+    let time = when
+        .split_once(':')
+        .and_then(|(hour, minute)| Some((hour.parse::<u32>().ok()?, minute.parse::<u32>().ok()?)));
+    match time {
+        Some((hour, minute)) if twelve && hour < 24 && minute < 60 => {
+            format!("{date} {}", autark_common::hours::hm(hour, minute, true))
+        }
+        _ => modified.to_owned(),
+    }
+}
+
 /// What bsdtar complained of, one line each, without the line that only says it complained before.
 fn complaints(stderr: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(stderr)
@@ -593,6 +610,14 @@ mod tests {
                 state as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn times_follow_the_clock_setting_and_years_stay() {
+        assert_eq!(modified_as("Oct 19 12:00", false), "Oct 19 12:00");
+        assert_eq!(modified_as("Oct 19 12:00", true), "Oct 19 12:00 PM");
+        assert_eq!(modified_as("Oct 19 07:05", true), "Oct 19 7:05 AM");
+        assert_eq!(modified_as("Oct 19  2019", true), "Oct 19  2019");
     }
 
     #[test]

@@ -1550,7 +1550,10 @@ fn now_text() -> (String, String) {
             .map(|text| text.to_string())
             .unwrap_or_default()
     };
-    (format("%Y-%m-%d"), format("%H:%M"))
+    (
+        format("%Y-%m-%d"),
+        format(autark_common::hours::pattern(autark_common::hours::twelve())),
+    )
 }
 
 /// What was copied last, as text (a snippet's `{clipboard}`): nothing when it was an image or there is no history.

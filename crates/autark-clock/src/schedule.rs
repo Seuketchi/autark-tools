@@ -28,6 +28,9 @@ pub fn quote(text: &str) -> String {
 }
 
 /// When the alarm rings, as `OnCalendar` says it.
+///
+/// Its timer asks to wake the laptop from sleep (`WakeSystem`; whether a user's timer may do that is up to systemd and
+/// the hardware) and to ring at once when the laptop comes back on after missing it (`Persistent`).
 pub fn on_calendar(alarm: &Alarm) -> String {
     let time = format!("{:02}:{:02}:00", alarm.hour, alarm.minute);
     match (&alarm.date, alarm.days.is_empty()) {
@@ -44,16 +47,17 @@ pub fn service_text(alarm: &Alarm, exe: &Path) -> String {
         alarm.label.trim()
     };
     format!(
-        "# Written by autark-clock.\n[Unit]\nDescription=Alarm: {}\n\n[Service]\nType=oneshot\nExecStart={} ring {} alarm\n",
+        "# Written by autark-clock.\n[Unit]\nDescription=Alarm: {}\n\n[Service]\nType=oneshot\nExecStart={} ring {} alarm {}\n",
         label.replace('\n', " ").replace('%', "%%"),
         quote(&exe.to_string_lossy()),
-        quote(label)
+        quote(label),
+        alarm.id
     )
 }
 
 pub fn timer_text(alarm: &Alarm) -> String {
     format!(
-        "# Written by autark-clock.\n[Unit]\nDescription=Alarm at {:02}:{:02}\n\n[Timer]\nOnCalendar={}\nAccuracySec=1s\nUnit=autark-alarm-{}.service\n\n[Install]\nWantedBy=timers.target\n",
+        "# Written by autark-clock.\n[Unit]\nDescription=Alarm at {:02}:{:02}\n\n[Timer]\nOnCalendar={}\nAccuracySec=1s\nWakeSystem=true\nPersistent=true\nUnit=autark-alarm-{}.service\n\n[Install]\nWantedBy=timers.target\n",
         alarm.hour,
         alarm.minute,
         on_calendar(alarm),
@@ -98,6 +102,14 @@ pub fn apply(alarm: &Alarm, exe: &Path) -> Result<(), String> {
     }
 }
 
+/// Whether the alarm's units on disk are the ones this version writes (older ones did not wake the laptop).
+pub fn up_to_date(alarm: &Alarm, exe: &Path) -> bool {
+    let dir = units_dir();
+    let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    read(format!("autark-alarm-{}.service", alarm.id)) == service_text(alarm, exe)
+        && read(format!("autark-alarm-{}.timer", alarm.id)) == timer_text(alarm)
+}
+
 /// Stops an alarm for good and removes its units.
 pub fn remove(id: u64) -> Result<(), String> {
     let timer = format!("autark-alarm-{id}.timer");
@@ -121,16 +133,9 @@ pub fn start_timer(seconds: u64, exe: &Path) -> Result<Timer, String> {
 pub fn start_timer_as(seconds: u64, exe: &Path, label: &str, kind: &str) -> Result<Timer, String> {
     // In milliseconds: the next phase of a Pomodoro can start in the same second as the last one ends.
     let unit = format!("autark-timer-{}", now_ms());
+    let end = now() + seconds;
     let output = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--collect",
-            &format!("--unit={unit}"),
-            &format!("--on-active={seconds}s"),
-            "--timer-property=AccuracySec=1s",
-            "--quiet",
-            "--",
-        ])
+        .args(countdown_args(&unit, end))
         .arg(exe)
         .args(["ring", label, kind])
         .output()
@@ -145,11 +150,34 @@ pub fn start_timer_as(seconds: u64, exe: &Path, label: &str, kind: &str) -> Resu
     }
     Ok(Timer {
         unit,
-        end: now() + seconds,
+        end,
         total: seconds,
         label: label.to_owned(),
         paused_left: None,
     })
+}
+
+/// `systemd-run`'s options for a countdown that ends at `end` (seconds since 1970). It is a wall-clock time, not
+/// `--on-active`: a monotonic timer pauses while the laptop sleeps, so a 25-minute timer with 10 minutes of sleep in it
+/// would ring 10 minutes late. A wall-clock one that passed in sleep rings as the laptop wakes.
+pub fn countdown_args(unit: &str, end: u64) -> Vec<String> {
+    vec![
+        "--user".to_owned(),
+        "--collect".to_owned(),
+        format!("--unit={unit}"),
+        format!("--on-calendar={}", calendar_at(end)),
+        "--timer-property=AccuracySec=1s".to_owned(),
+        "--quiet".to_owned(),
+        "--".to_owned(),
+    ]
+}
+
+/// A moment (seconds since 1970) as `OnCalendar` takes it, in UTC so the zone can't be read wrong.
+pub fn calendar_at(seconds: u64) -> String {
+    gtk::glib::DateTime::from_unix_utc(seconds as i64)
+        .and_then(|time| time.format("%Y-%m-%d %H:%M:%S UTC"))
+        .map(String::from)
+        .unwrap_or_default()
 }
 
 pub fn stop_timer(unit: &str) {
@@ -225,13 +253,29 @@ mod tests {
     fn unit_files_name_each_other() {
         let a = alarm(&["Mon"], None);
         let service = service_text(&a, Path::new("/usr/bin/autark-clock"));
-        assert!(service.contains("ExecStart=\"/usr/bin/autark-clock\" ring \"Wake up\" alarm"));
+        assert!(service.contains("ExecStart=\"/usr/bin/autark-clock\" ring \"Wake up\" alarm 5"));
         let timer = timer_text(&a);
         assert!(
             timer.contains("Unit=autark-alarm-5.service")
                 && timer.contains("OnCalendar=Mon *-*-* 07:05:00")
                 && timer.contains("WantedBy=timers.target")
         );
+    }
+
+    #[test]
+    fn a_countdown_ends_at_a_wall_clock_time_so_sleep_does_not_delay_it() {
+        assert_eq!(calendar_at(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(calendar_at(1_798_200_000), "2026-12-25 12:00:00 UTC");
+        let args = countdown_args("autark-timer-1", 0);
+        assert!(args.contains(&"--on-calendar=1970-01-01 00:00:00 UTC".to_owned()));
+        assert!(!args.iter().any(|arg| arg.starts_with("--on-active")));
+    }
+
+    #[test]
+    fn an_alarm_wakes_the_laptop_and_one_missed_while_it_was_off_still_rings() {
+        let timer = timer_text(&alarm(&["Mon"], None));
+        assert!(timer.contains("WakeSystem=true"), "{timer}");
+        assert!(timer.contains("Persistent=true"), "{timer}");
     }
 
     /// Whether a user systemd is there to try things on.

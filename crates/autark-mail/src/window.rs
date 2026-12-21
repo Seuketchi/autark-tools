@@ -513,7 +513,11 @@ impl Mail {
                 .build();
             from.add_css_class("from");
             let date = gtk::Label::builder()
-                .label(logic::short_date(&summary.date, today))
+                .label(logic::short_date(
+                    &summary.date,
+                    today,
+                    autark_common::hours::twelve(),
+                ))
                 .build();
             date.add_css_class("date");
             top.append(&from);
@@ -621,7 +625,10 @@ impl Mail {
             ("From", people(&message.from)),
             ("To", people(&message.to)),
             ("Cc", people(&message.cc)),
-            ("Date", logic::long_date(&message.date)),
+            (
+                "Date",
+                logic::long_date(&message.date, autark_common::hours::twelve()),
+            ),
         ] {
             if text.is_empty() {
                 continue;

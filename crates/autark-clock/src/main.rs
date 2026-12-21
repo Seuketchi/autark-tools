@@ -1,6 +1,7 @@
 //! Clock: alarms, a timer, a Pomodoro and a stopwatch. The window sets them up; systemd's user timers ring them, so they
-//! go off with the window shut. `autark-clock ring <label> [alarm|timer|pomodoro]` is what those timers run: it shows a
-//! notification and plays the alert a few times (a Pomodoro's goes on to its next phase first).
+//! go off with the window shut. `autark-clock ring <label> [alarm <id>|timer|pomodoro]` is what those timers run: it
+//! shows a notification and plays the alert, an alarm's until Stop or Snooze (a Pomodoro's goes on to its next phase
+//! first).
 //!
 //! The same things can be done from the command line, which is how the Island's Timer page does them, and the state they
 //! leave is the `clock.toml` that the window reads too:
@@ -28,6 +29,11 @@ fn main() -> glib::ExitCode {
     if args.first().map(String::as_str) == Some("ring") {
         let label = args.get(1).map_or("Alarm", String::as_str);
         let kind = args.get(2).map_or("alarm", String::as_str);
+        if kind == "alarm" {
+            let id = args.get(3).and_then(|id| id.parse().ok());
+            ring_alarm(label, id);
+            return glib::ExitCode::SUCCESS;
+        }
         // A Pomodoro goes on to its next phase before the alert, so that the next countdown does not wait for it.
         let body = (kind == "pomodoro").then(pomodoro_rang);
         ring(label, kind, body.as_deref());
@@ -59,8 +65,46 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
-/// Says it's time, loud enough to notice: a notification that stays, and the alert four times. `body` is what the
-/// notification says, where the kind does not say it.
+/// How long an alarm rings when nobody stops it, and how long a snooze is.
+const RING_FOR: Duration = Duration::from_secs(10 * 60);
+const SNOOZE_SECONDS: u64 = 10 * 60;
+
+/// Shows a notification that stays, with these actions (key, label), and says its id.
+fn notify(bus: &gio::DBusConnection, label: &str, body: &str, actions: &[&str]) -> Option<u32> {
+    let hints = HashMap::<&str, glib::Variant>::from([("urgency", 2u8.to_variant())]);
+    let args = (
+        "Clock",
+        0u32,
+        "autark-clock",
+        label,
+        body,
+        actions.to_vec(),
+        hints,
+        0i32,
+    )
+        .to_variant();
+    let sent = bus.call_sync(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        Some(&args),
+        Some(glib::VariantTy::new("(u)").expect("a type")),
+        gio::DBusCallFlags::NONE,
+        2000,
+        gio::Cancellable::NONE,
+    );
+    match sent {
+        Ok(reply) => reply.get::<(u32,)>().map(|(id,)| id),
+        Err(error) => {
+            eprintln!("clock: notification: {error}");
+            None
+        }
+    }
+}
+
+/// Says a timer or a Pomodoro phase is up: a notification that stays, and the alert four times, even with interface
+/// sounds off. `body` is what the notification says, where the kind does not say it.
 fn ring(label: &str, kind: &str, body: Option<&str>) {
     let body = body.unwrap_or(if kind == "timer" {
         "Time’s up"
@@ -68,37 +112,133 @@ fn ring(label: &str, kind: &str, body: Option<&str>) {
         "Alarm"
     });
     if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
-        let hints = HashMap::<&str, glib::Variant>::from([("urgency", 2u8.to_variant())]);
-        let args = (
-            "Clock",
-            0u32,
-            "autark-clock",
-            label,
-            body,
-            Vec::<&str>::new(),
-            hints,
-            -1i32,
-        )
-            .to_variant();
-        let sent = bus.call_sync(
+        notify(&bus, label, body, &[]);
+    }
+    for _ in 0..4 {
+        autark_common::audio::play_anyway(autark_common::audio::Effect::Alert);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+}
+
+/// Rings an alarm until it is stopped or snoozed from its notification, or for [`RING_FOR`] (even with interface sounds
+/// off). An alarm that rings late, because the laptop was off or asleep, says it was missed; a one-time alarm is
+/// switched off once it has rung.
+fn ring_alarm(label: &str, id: Option<u64>) {
+    let body = id
+        .and_then(alarm_rang)
+        .unwrap_or_else(|| "Alarm".to_owned());
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        ring(label, "alarm", Some(&body));
+        return;
+    };
+    let main = glib::MainLoop::new(None, false);
+    let chosen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let shown = std::rc::Rc::new(std::cell::Cell::new(None::<u32>));
+    #[allow(deprecated)]
+    let subscription = bus.signal_subscribe(
+        Some("org.freedesktop.Notifications"),
+        Some("org.freedesktop.Notifications"),
+        None,
+        Some("/org/freedesktop/Notifications"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        {
+            let (main, chosen, shown) = (main.clone(), chosen.clone(), shown.clone());
+            move |_, _, _, _, signal, parameters| {
+                let ours = |id: u32| shown.get() == Some(id);
+                match signal {
+                    "ActionInvoked" => {
+                        if let Some((id, key)) = parameters.get::<(u32, String)>()
+                            && ours(id)
+                        {
+                            *chosen.borrow_mut() = key;
+                            main.quit();
+                        }
+                    }
+                    "NotificationClosed" => {
+                        if let Some((id, _)) = parameters.get::<(u32, u32)>()
+                            && ours(id)
+                        {
+                            main.quit();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+    );
+    shown.set(notify(
+        &bus,
+        label,
+        &body,
+        &["stop", "Stop", "snooze", "Snooze 10 min"],
+    ));
+    autark_common::audio::play_anyway(autark_common::audio::Effect::Alert);
+    let beat = glib::timeout_add_local(Duration::from_secs(2), || {
+        autark_common::audio::play_anyway(autark_common::audio::Effect::Alert);
+        glib::ControlFlow::Continue
+    });
+    glib::timeout_add_local_once(RING_FOR, {
+        let main = main.clone();
+        move || main.quit()
+    });
+    main.run();
+    beat.remove();
+    #[allow(deprecated)]
+    bus.signal_unsubscribe(subscription);
+    if chosen.borrow().as_str() == "snooze" {
+        let started = std::env::current_exe()
+            .map_err(|error| error.to_string())
+            .and_then(|exe| schedule::start_timer_as(SNOOZE_SECONDS, &exe, label, "alarm"));
+        if let Err(error) = started {
+            eprintln!("clock: snooze: {error}");
+        }
+    }
+    if let Some(id) = shown.get() {
+        let _ = bus.call_sync(
             Some("org.freedesktop.Notifications"),
             "/org/freedesktop/Notifications",
             "org.freedesktop.Notifications",
-            "Notify",
-            Some(&args),
+            "CloseNotification",
+            Some(&(id,).to_variant()),
             None,
             gio::DBusCallFlags::NONE,
             2000,
             gio::Cancellable::NONE,
         );
-        if let Err(error) = sent {
-            eprintln!("clock: notification: {error}");
+    }
+}
+
+/// The alarm `id` is ringing: what its notification says (late or on time), and a one-time alarm is switched off.
+fn alarm_rang(id: u64) -> Option<String> {
+    let now = glib::DateTime::now_local().ok()?;
+    let today = format!(
+        "{:04}-{:02}-{:02}",
+        now.year(),
+        now.month(),
+        now.day_of_month()
+    );
+    let minutes = (now.hour() * 60 + now.minute()) as u32;
+    let mut state = State::load();
+    let alarm = state.alarms.iter_mut().find(|alarm| alarm.id == id)?;
+    let set = autark_common::hours::hm(
+        u32::from(alarm.hour),
+        u32::from(alarm.minute),
+        autark_common::hours::twelve(),
+    );
+    let body = if alarm.missed(&today, minutes) {
+        format!("Missed alarm: it was set for {set}")
+    } else {
+        format!("Alarm · {set}")
+    };
+    if alarm.days.is_empty() && alarm.enabled {
+        alarm.enabled = false;
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = schedule::apply(alarm, &exe);
         }
+        state.save();
     }
-    for _ in 0..4 {
-        autark_common::audio::play(autark_common::audio::Effect::Alert);
-        std::thread::sleep(Duration::from_millis(1500));
-    }
+    Some(body)
 }
 
 /// What a command line asks for.

@@ -13,6 +13,7 @@ pub mod config;
 pub mod desktop;
 pub mod files;
 pub mod frames;
+pub mod hours;
 #[cfg(feature = "launch")]
 pub mod launch;
 pub mod motion;

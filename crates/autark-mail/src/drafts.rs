@@ -53,7 +53,7 @@ impl Draft {
                     .first()
                     .map(|a| a.email.clone())
                     .unwrap_or_default(),
-                logic::long_date(&message.date),
+                logic::long_date(&message.date, autark_common::hours::twelve()),
                 message.subject,
                 logic::body_text(message)
             ),
