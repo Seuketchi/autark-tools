@@ -484,7 +484,8 @@ do_dry_run() {
   say "The programs are separate: ./install.sh --root prints the one command."
 }
 
-# Is $ROOT_FS/usr/bin/<name> the root-owned plain file the Gate wants? (not a link, root's, writable by no one else)
+# Is $ROOT_FS/usr/bin/<name> the root-owned plain file the Gate wants (not a link, root's, writable by no one else), and the very
+# build ./install.sh --root put there (its sha256 is in installed-root.toml)? An older copy, say from the OS image, is not.
 sysbin_state() { # <name>: ok, or why not
   local p=$ROOT_FS/usr/bin/$1
   if [ -L "$p" ]; then echo "a link"
@@ -492,6 +493,8 @@ sysbin_state() { # <name>: ok, or why not
   elif [ ! -f "$p" ]; then echo "not a plain file"
   elif [ "$(stat -c %u "$p")" != "$ROOT_UID" ]; then echo "not owned by root"
   elif [ $(( 0$(stat -c %a "$p") & 022 )) != 0 ]; then echo "writable by others"
+  elif ! grep -qxF "  { path = \"/usr/bin/$1\", sha256 = \"$(sha_of "$p")\" }," "$STATE_ROOT/installed-root.toml" 2> /dev/null; then
+    echo "not the build ./install.sh --root installed"   # an older one, from the OS image or by hand: keep the copy here
   else echo ok; fi
 }
 sysbin_why() { # <name> <state>

@@ -139,7 +139,13 @@ inst() { (cd "$R" && env AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT="$FAKEROOT" .
 rawinst() { (cd "$R" && ./install.sh "$@" 2>&1); }
 mkfakeroot() { # dir: /usr/bin with every program, root's (this user's, in a test) and 0755
   local b; mkdir -p "$1/usr/bin"
-  for b in autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-settings autark-stats; do printf 'system %s\n' "$b" > "$1/usr/bin/$b"; chmod 755 "$1/usr/bin/$b"; done
+  mkdir -p "$1/var/lib/autark-tools"
+  { echo 'files = ['
+    for b in autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-settings autark-stats; do
+      printf 'system %s\n' "$b" > "$1/usr/bin/$b"; chmod 755 "$1/usr/bin/$b"
+      printf '  { path = "/usr/bin/%s", sha256 = "%s" },\n' "$b" "$(sha256sum < "$1/usr/bin/$b" | cut -d' ' -f1)"
+    done
+    echo ']'; } > "$1/var/lib/autark-tools/installed-root.toml"
 }
 mkfakeroot "$FAKEROOT"
 tree_of() { (cd "$1" && find . -mindepth 1 | sort); }
@@ -241,7 +247,7 @@ out=$(inst --list)
 has "list: the commit" "$out" "commit $SHA"
 lacks "list: no binaries of its own any more" "$out" "in all:"
 has "list: the backup is offered" "$out" "$RUN1  3 moved aside, 1 pointed at /usr/bin; can be rolled back"
-has "list: root pieces are not installed yet" "$out" "root pieces: not installed"
+has "list: the root pieces are listed" "$out" "ok       /usr/bin/autark-alpha"
 
 # ---- a second install changes nothing ----------------------------------------------------------------------------------------------
 sleep 1
@@ -302,6 +308,11 @@ lacks "shadow, nothing in /usr/bin: nothing is moved" "$out" "moved"
 check "shadow, nothing in /usr/bin: the D-Bus file still runs the copy" "$dbus_before" "$(cat "$D")"
 out=$(FAKEROOT=$TMP/emptyroot inst --dry-run)
 has "shadow: dry-run says it would keep the dock copy" "$out" "would keep        autark-dock"
+# an older root-owned copy in /usr/bin (from the OS image, say) is not the build --root installed: the copy here stays
+OLDROOT=$TMP/oldroot; rm -rf "$OLDROOT"; mkfakeroot "$OLDROOT"; echo 'october dock' > "$OLDROOT/usr/bin/autark-dock"; chmod 755 "$OLDROOT/usr/bin/autark-dock"
+out=$(FAKEROOT=$OLDROOT inst --dry-run)
+has "shadow, an older /usr/bin copy: says why it keeps the copy" "$out" "would keep        autark-dock in ~/.local/bin (/usr/bin/autark-dock is not the build ./install.sh --root installed)"
+check "shadow, an older /usr/bin copy: the dock copy stays" "dev dock" "$(cat "$HOME/.local/bin/autark-dock")"
 # with a good /usr/bin a dry run says what it would do, and does nothing
 out=$(inst --dry-run)
 has "shadow: dry-run says it would move the dock copy" "$out" "would move aside  autark-dock"
