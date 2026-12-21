@@ -66,6 +66,16 @@ const LOCK_AFTER: [(&str, &str); 4] = [
     ("-1", "Never"),
 ];
 
+/// Minutes idle until it locks (`power.toml`'s `lock_idle`), whatever the screens do.
+const LOCK_IDLE: [(&str, &str); 6] = [
+    ("2", "2 minutes"),
+    ("5", "5 minutes"),
+    ("10", "10 minutes"),
+    ("15", "15 minutes"),
+    ("30", "30 minutes"),
+    ("0", "Never"),
+];
+
 struct Fingerprints {
     group: gtk::Box,
     status: gtk::Label,
@@ -136,6 +146,22 @@ pub fn build() -> gtk::Widget {
     column.append(&unlocking);
 
     let locking = ui::group();
+    let idle = config::get_int(&config::read("power"), "lock_idle").unwrap_or(10);
+    let idle_choice = ui::choice(&LOCK_IDLE, &idle.to_string(), {
+        let report = report.clone();
+        move |value| {
+            let minutes: i64 = value.parse().unwrap_or(10);
+            report(config::edit("power", |document| {
+                config::set_in(document, "lock_idle", minutes)
+            }));
+        }
+    });
+    idle_choice.update_property(&[gtk::accessible::Property::Label("Lock when idle for")]);
+    locking.append(&ui::row(
+        "Lock when idle for",
+        Some("Even when the screen stays on"),
+        &idle_choice,
+    ));
     let after = config::get_int(&config::read("power"), "lock_after").unwrap_or(0);
     let choice = ui::choice(&LOCK_AFTER, &after.to_string(), {
         let report = report.clone();
