@@ -462,8 +462,15 @@ fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::
         .unwrap_or("no")
         .to_owned();
 
+    let own_slot = ui::Slot::default();
     let own = ui::field(&servers, 38, {
-        let (body, status, tls) = (body.clone(), status.clone(), tls.clone());
+        let (body, status, tls, slot, servers) = (
+            body.clone(),
+            status.clone(),
+            tls.clone(),
+            own_slot.clone(),
+            servers.clone(),
+        );
         move |text| {
             let words: Vec<String> = text
                 .split([' ', ','])
@@ -487,18 +494,21 @@ fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::
             }
             let mut args: Vec<&str> = vec!["resolved-dns", "custom"];
             args.extend(words.iter().map(String::as_str));
-            let (body, status_for_after) = (body.clone(), status.clone());
-            privileged::apply(
+            let (body, status_for_after, slot, servers) =
+                (body.clone(), status.clone(), slot.clone(), servers.clone());
+            privileged::apply_or(
                 &body.clone(),
                 "change the DNS servers",
                 &args,
                 None,
                 &status,
                 move |_| refill(&body, &status_for_after),
+                move || slot.put_back(|own: &gtk::Entry| own.set_text(&servers)),
             );
             true
         }
     });
+    own_slot.set(&own);
     own.set_widget_name("dns-own");
     own.set_placeholder_text(Some("9.9.9.9 149.112.112.112"));
     own.set_sensitive(mode == "custom" || mode == "default");
@@ -516,9 +526,29 @@ fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::
     ];
     options.extend(PRESETS.iter().map(|(id, name, _)| (*id, *name)));
     options.push(("custom", "My own servers"));
+    let servers_slot = ui::Slot::default();
     let servers_dropdown = ui::choice(&options, &mode, {
-        let (body, status, tls, own) = (body.clone(), status.clone(), tls.clone(), own.clone());
+        let (body, status, tls, own, slot) = (
+            body.clone(),
+            status.clone(),
+            tls.clone(),
+            own.clone(),
+            servers_slot.clone(),
+        );
+        let owned: Vec<(String, String)> = options
+            .iter()
+            .map(|(value, label)| (value.to_string(), label.to_string()))
+            .collect();
+        let mode = mode.clone();
         move |choice| {
+            let (slot_back, owned_back, mode_back) = (slot.clone(), owned.clone(), mode.clone());
+            let put_back = move || {
+                let options: Vec<(&str, &str)> = owned_back
+                    .iter()
+                    .map(|(value, label)| (value.as_str(), label.as_str()))
+                    .collect();
+                slot_back.put_back_choice(&options, &mode_back, &mode_back);
+            };
             let preset = PRESETS.iter().find(|(id, _, _)| *id == choice);
             let mut args: Vec<&str> = vec!["resolved-dns"];
             match (choice, preset) {
@@ -538,19 +568,22 @@ fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::
             if choice == "network" && tls == "yes" {
                 status.set_label("Required encryption needs servers with a name, which the network's don't have. Choose “When the server can” first.");
                 status.set_visible(true);
+                put_back();
                 return;
             }
             let (body, status_for_after) = (body.clone(), status.clone());
-            privileged::apply(
+            privileged::apply_or(
                 &body.clone(),
                 "change the DNS servers",
                 &args,
                 None,
                 &status,
                 move |_| refill(&body, &status_for_after),
+                put_back,
             );
         }
     });
+    servers_slot.set(&servers_dropdown);
     servers_dropdown.set_widget_name("dns-servers");
     group.append(&ui::row(
         "DNS servers",
@@ -570,25 +603,37 @@ fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::
             &value(text),
         ));
     } else {
+        let tls_slot = ui::Slot::default();
         let tls_dropdown = ui::choice(&TLS, &tls, {
-            let (body, status, mode) = (body.clone(), status.clone(), mode.clone());
+            let (body, status, mode, slot, tls) = (
+                body.clone(),
+                status.clone(),
+                mode.clone(),
+                tls_slot.clone(),
+                tls.clone(),
+            );
             move |choice| {
+                let (slot, tls) = (slot.clone(), tls.clone());
+                let put_back = move || slot.put_back_choice(&TLS, &tls, &tls);
                 if choice == "yes" && mode == "network" {
                     status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick Quad9, Cloudflare or your own first.");
                     status.set_visible(true);
+                    put_back();
                     return;
                 }
                 let (body, status_for_after) = (body.clone(), status.clone());
-                privileged::apply(
+                privileged::apply_or(
                     &body.clone(),
                     "change whether DNS is encrypted",
                     &["resolved-tls", choice],
                     None,
                     &status,
                     move |_| refill(&body, &status_for_after),
+                    put_back,
                 );
             }
         });
+        tls_slot.set(&tls_dropdown);
         group.append(&ui::row(
             "Encrypted DNS",
             Some("DNS over TLS: lookups can't be read or changed on the way"),

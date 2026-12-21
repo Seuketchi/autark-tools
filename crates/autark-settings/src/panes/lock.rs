@@ -163,7 +163,13 @@ pub fn build() -> gtk::Widget {
         &idle_choice,
     ));
     let after = config::get_int(&config::read("power"), "lock_after").unwrap_or(0);
-    let choice = ui::choice(&LOCK_AFTER, &after.to_string(), {
+    // A value set by hand shows in words, not as "Immediately".
+    let (after_text, words) = (after.to_string(), after_words(after));
+    let mut after_options = LOCK_AFTER.to_vec();
+    if !LOCK_AFTER.iter().any(|(value, _)| *value == after_text) {
+        after_options.push((after_text.as_str(), words.as_str()));
+    }
+    let choice = ui::choice(&after_options, &after_text, {
         let report = report.clone();
         move |value| {
             let seconds: i64 = value.parse().unwrap_or(0);
@@ -578,6 +584,16 @@ fn sudo_switch(report: impl Fn(Result<(), String>) + Clone + 'static) -> gtk::Sw
     switch
 }
 
+/// A `lock_after` the drop-down doesn't list, in words: "After 2 minutes", "After 90 seconds".
+fn after_words(seconds: i64) -> String {
+    match seconds {
+        ..0 => "Never".to_owned(),
+        60 => "After 1 minute".to_owned(),
+        seconds if seconds % 60 == 0 => format!("After {} minutes", seconds / 60),
+        seconds => format!("After {seconds} seconds"),
+    }
+}
+
 async fn run_helper(on: bool, password: Zeroizing<String>) -> Result<(), String> {
     match privileged::sudo(
         HELPER,
@@ -596,6 +612,13 @@ async fn run_helper(on: bool, password: Zeroizing<String>) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_delay_that_is_not_listed_is_said_in_words() {
+        assert_eq!(after_words(120), "After 2 minutes");
+        assert_eq!(after_words(90), "After 90 seconds");
+        assert_eq!(after_words(60), "After 1 minute");
+    }
 
     #[test]
     fn fingers_are_named() {

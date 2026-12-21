@@ -32,26 +32,39 @@ pub fn build() -> gtk::Widget {
         .collect();
 
     let group = ui::group();
+    let slot = ui::Slot::default();
     let language = ui::choice(&options, &current, {
-        let (status, current) = (
+        // The current locale is always one of `locales`, so a drop-down row is its place there.
+        let (status, shown, slot, locales) = (
             status.clone(),
             std::rc::Rc::new(std::cell::RefCell::new(current.clone())),
+            slot.clone(),
+            locales.clone(),
         );
         move |locale| {
-            if *current.borrow() == locale {
+            if *shown.borrow() == locale {
                 return;
             }
-            let (current, wanted) = (current.clone(), locale.to_owned());
-            privileged::apply(
+            let (after, wanted, slot) = (shown.clone(), locale.to_owned(), slot.clone());
+            let back = locales.iter().position(|known| *known == *shown.borrow());
+            privileged::apply_or(
                 &status.clone(),
                 "change the system language",
                 &["locale", locale],
                 None,
                 &status,
-                move |_| *current.borrow_mut() = wanted,
+                move |_| *after.borrow_mut() = wanted,
+                move || {
+                    if let Some(back) = back {
+                        slot.put_back(|dropdown: &gtk::DropDown| {
+                            dropdown.set_selected(back as u32)
+                        });
+                    }
+                },
             );
         }
     });
+    slot.set(&language);
     group.append(&ui::row(
         "Language and formats",
         Some("Dates, numbers and messages"),

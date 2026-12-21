@@ -114,10 +114,17 @@ pub fn build() -> gtk::Widget {
 /// A drop-down of the apps that handle `mimes[0]`, the current default selected; choosing one makes it the default for
 /// every type in `mimes`.
 fn chooser(mimes: &'static [&'static str], status: &gtk::Label) -> gtk::Widget {
-    let apps: Vec<gio::AppInfo> = gio::AppInfo::all_for_type(mimes[0])
+    let default = gio::AppInfo::default_for_type(mimes[0], false);
+    let mut apps: Vec<gio::AppInfo> = gio::AppInfo::all_for_type(mimes[0])
         .into_iter()
         .filter(|app| app.should_show())
         .collect();
+    // The default, even one hidden from menus, so the drop-down doesn't show another app as chosen.
+    if let Some(default) = &default
+        && !apps.iter().any(|app| app.id() == default.id())
+    {
+        apps.push(default.clone());
+    }
     if apps.is_empty() {
         return ui::note("Nothing installed handles this").upcast();
     }
@@ -126,7 +133,7 @@ fn chooser(mimes: &'static [&'static str], status: &gtk::Label) -> gtk::Widget {
         .map(|app| app.id().map(|id| id.to_string()).unwrap_or_default())
         .collect();
     let names: Vec<String> = apps.iter().map(|app| app.name().to_string()).collect();
-    let current = gio::AppInfo::default_for_type(mimes[0], false)
+    let current = default
         .and_then(|app| app.id())
         .map(|id| id.to_string())
         .unwrap_or_default();

@@ -51,6 +51,18 @@ trait Device {
     fn charge_cycles(&self) -> zbus::Result<i32>;
 }
 
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait Login {
+    fn list_inhibitors(&self) -> zbus::Result<Vec<Inhibitor>>;
+}
+
+/// logind's inhibitor: what it holds back (`sleep:idle:handle-lid-switch`), who, why, `block` or `delay`, uid, pid.
+type Inhibitor = (String, String, String, String, u32, u32);
+
 const UPOWER: &str = "UPower";
 /// UPower's device states and the battery type.
 const CHARGING: u32 = 1;
@@ -160,6 +172,27 @@ pub fn build() -> gtk::Widget {
     health.add_css_class("value");
     group.append(&ui::row("Battery health", None, &health));
     column.append(&group);
+    // A lock that blocks sleep (a "keep awake" for remote work, say) makes the timers and the lid do nothing: say so.
+    let blocked = ui::note("");
+    blocked.set_wrap(true);
+    blocked.set_visible(false);
+    column.append(&blocked);
+    glib::spawn_future_local({
+        let blocked = blocked.downgrade();
+        async move {
+            let Ok(connection) = bus::system().await else {
+                return;
+            };
+            let Ok(login) = LoginProxy::new(&connection).await else {
+                return;
+            };
+            let found = login.list_inhibitors().await.unwrap_or_default();
+            if let (Some(blocked), Some(text)) = (blocked.upgrade(), blocking(&found)) {
+                blocked.set_label(&text);
+                blocked.set_visible(true);
+            }
+        }
+    });
 
     let document = config::read("power");
     let timers = |section: &'static str,
@@ -289,6 +322,47 @@ pub fn build() -> gtk::Widget {
     });
     glib::spawn_future_local(watch(battery));
     page.upcast()
+}
+
+/// What the pane says when an inhibitor that blocks (not one that only delays) holds back sleep, idle or the lid:
+/// "Sleep and the lid are blocked by always-on (Remote work over SSH)".
+fn blocking(inhibitors: &[Inhibitor]) -> Option<String> {
+    let mut sleep = false;
+    let mut lid = false;
+    let mut who: Vec<String> = Vec::new();
+    for (what, name, why, mode, _, _) in inhibitors {
+        if mode != "block" {
+            continue;
+        }
+        let holds: Vec<&str> = what.split(':').collect();
+        let (this_sleep, this_lid) = (
+            holds.iter().any(|word| matches!(*word, "sleep" | "idle")),
+            holds.contains(&"handle-lid-switch"),
+        );
+        if !this_sleep && !this_lid {
+            continue;
+        }
+        sleep |= this_sleep;
+        lid |= this_lid;
+        let named = if why.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} ({why})")
+        };
+        if !who.contains(&named) {
+            who.push(named);
+        }
+    }
+    let held = match (sleep, lid) {
+        (true, true) => "Sleep and the lid are",
+        (true, false) => "Sleep is",
+        (false, true) => "The lid is",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "{held} blocked by {}, so the timers below may not take effect.",
+        who.join(", ")
+    ))
 }
 
 /// Which of `LID` a drop-in is: the one that sets all three lid keys to one action, else logind's own.
@@ -706,6 +780,46 @@ mod tests {
         assert_eq!(
             word(&document, "plugged_in_profile", &PROFILES, "balanced"),
             "balanced"
+        );
+    }
+
+    #[test]
+    fn a_blocking_inhibitor_is_named_and_a_delaying_one_is_not() {
+        let inhibitor = |what: &str, who: &str, why: &str, mode: &str| {
+            (
+                what.to_owned(),
+                who.to_owned(),
+                why.to_owned(),
+                mode.to_owned(),
+                1000,
+                1,
+            )
+        };
+        let found = [
+            inhibitor("sleep", "UPower", "Pause device polling", "delay"),
+            inhibitor(
+                "sleep:idle:handle-power-key:handle-lid-switch",
+                "always-on",
+                "Remote work over SSH",
+                "block",
+            ),
+            inhibitor(
+                "sleep",
+                "autark-lock",
+                "Lock the screen before sleep",
+                "delay",
+            ),
+        ];
+        assert_eq!(
+            blocking(&found).as_deref(),
+            Some(
+                "Sleep and the lid are blocked by always-on (Remote work over SSH), so the timers below may not take effect."
+            )
+        );
+        assert_eq!(blocking(&found[..1]), None);
+        assert_eq!(
+            blocking(&[inhibitor("handle-lid-switch", "x", "", "block")]).as_deref(),
+            Some("The lid is blocked by x, so the timers below may not take effect.")
         );
     }
 
