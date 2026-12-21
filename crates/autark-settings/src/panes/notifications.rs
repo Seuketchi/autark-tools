@@ -91,9 +91,10 @@ pub fn build() -> gtk::Widget {
     let set = {
         let report = report.clone();
         Rc::new(move |key: &'static str, value: toml_edit::Value| {
-            report(config::edit("notifyd", |document| {
-                config::set_in(document, key, value)
-            }))
+            ui::kept(
+                config::edit("notifyd", |document| config::set_in(document, key, value)),
+                &*report,
+            )
         })
     };
     let seconds = config::get_int(&document, "banner_seconds")
@@ -104,7 +105,7 @@ pub fn build() -> gtk::Widget {
     shown.set_width_chars(6);
     shown.set_xalign(1.0);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let debounce = ui::Debounce::default();
+    let debounce = ui::Debounce::saving();
     line.append(&ui::slider(1.0, 30.0, 1.0, seconds as f64, "", "", {
         let (shown, set) = (shown.clone(), set.clone());
         move |seconds| {
@@ -148,9 +149,10 @@ pub fn build() -> gtk::Widget {
     let set = {
         let report = report.clone();
         Rc::new(move |key: &'static str, value: toml_edit::Value| {
-            report(config::edit("alerts", |document| {
-                config::set_in(document, key, value)
-            }))
+            ui::kept(
+                config::edit("alerts", |document| config::set_in(document, key, value)),
+                &*report,
+            )
         })
     };
     let number = |key: &str, default: i64, low: i64, high: i64| {
@@ -235,7 +237,7 @@ pub fn build() -> gtk::Widget {
         ),
     ));
     column.append(&ui::section("System alerts", None, &alerts));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

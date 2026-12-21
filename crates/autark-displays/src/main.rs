@@ -14,8 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::future::{Either, select};
 
-use layout::{Head, Saved};
+use layout::{Head, Store};
 use server::Displays;
+
+/// How often the daemon looks whether displays.toml was changed by hand.
+const FILE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 const USAGE: &str = "usage: autark-displays daemon
        autark-displays list
@@ -173,21 +176,25 @@ async fn project() -> Result<(), String> {
     Ok(())
 }
 
-fn save(saved: &Saved) {
-    if let Err(error) = saved.save() {
+/// Remembers `heads` for their set and saves; a file that can't be saved over is said on stderr (and the owner was
+/// told when it was read).
+fn remember(store: &mut Store, heads: &[Head], lid_closed: bool) {
+    if let Err(error) = store.remember(heads, lid_closed) {
         eprintln!("displays: saving {}: {error}", layout::path().display());
     }
 }
 
 enum Event {
     Wayland(Result<(), String>),
+    /// A while passed: time to look at the file again.
+    Tick,
     Lid(bool),
     Request((server::Request, server::Reply)),
 }
 
 async fn daemon() -> Result<(), String> {
     let mut outputs = heads::Outputs::connect()?;
-    let mut saved = Saved::load();
+    let mut store = Store::open();
     let shared = Arc::new(Mutex::new(String::from("[]")));
     // Both senders are kept here too, so neither channel closes when the lid watcher or the bus lets go.
     let (lid_changes, lid_changed) = async_channel::unbounded();
@@ -232,7 +239,7 @@ async fn daemon() -> Result<(), String> {
                     last_key = Some(key.clone());
                     tries = 0;
                 }
-                match layout::plan(&saved, &heads, lid_closed) {
+                match layout::plan(&store.saved, &heads, lid_closed) {
                     Ok(plan) if layout::differs(&heads, &plan) => {
                         if tries < 3 {
                             tries += 1;
@@ -243,8 +250,8 @@ async fn daemon() -> Result<(), String> {
                     }
                     Ok(_) => {
                         tries = 0;
-                        if saved.find(&key).is_none() && saved.remember(&heads, lid_closed) {
-                            save(&saved);
+                        if store.saved.find(&key).is_none() {
+                            remember(&mut store, &heads, lid_closed);
                         }
                     }
                     Err(error) => eprintln!("displays: {error}"),
@@ -257,18 +264,27 @@ async fn daemon() -> Result<(), String> {
                 let wayland = pin!(outputs.dispatch());
                 let lid = pin!(lid_changed.recv());
                 let request = pin!(requested.recv());
-                match select(select(wayland, lid), request).await {
-                    Either::Left((Either::Left((result, _)), _)) => Event::Wayland(result),
-                    Either::Left((Either::Right((closed, _)), _)) => {
+                let tick = pin!(async_io::Timer::after(FILE_CHECK));
+                match select(select(select(wayland, lid), request), tick).await {
+                    Either::Left((Either::Left((Either::Left((result, _)), _)), _)) => {
+                        Event::Wayland(result)
+                    }
+                    Either::Left((Either::Left((Either::Right((closed, _)), _)), _)) => {
                         Event::Lid(closed.unwrap_or(false))
                     }
-                    Either::Right((request, _)) => match request {
+                    Either::Left((Either::Right((request, _)), _)) => match request {
                         Ok(request) => Event::Request(request),
                         Err(_) => continue,
                     },
+                    Either::Right(_) => Event::Tick,
                 }
             };
+            // A hand edit of displays.toml is taken in, and its layout put on if it is for these monitors.
+            if store.refresh() {
+                react = true;
+            }
             match event {
+                Event::Tick => {}
                 Event::Wayland(result) => result?,
                 Event::Lid(closed) => {
                     react = closed != lid_closed;
@@ -280,7 +296,7 @@ async fn daemon() -> Result<(), String> {
                     let wanted = match request {
                         server::Request::Apply(wanted) => Ok((wanted, String::new())),
                         server::Request::Project => {
-                            project::next(&heads, &saved).map(|(way, wanted)| {
+                            project::next(&heads, &store.saved).map(|(way, wanted)| {
                                 (
                                     wanted,
                                     way.title(heads.iter().filter(|head| !head.internal()).count())
@@ -294,11 +310,11 @@ async fn daemon() -> Result<(), String> {
                             Ok(settings) => match outputs.apply(&settings).await {
                                 Ok(true) => {
                                     // Remembered as asked for, not as next reported: Wayfire may reset it first.
-                                    if saved
-                                        .remember(&layout::applied(&heads, &settings), lid_closed)
-                                    {
-                                        save(&saved);
-                                    }
+                                    remember(
+                                        &mut store,
+                                        &layout::applied(&heads, &settings),
+                                        lid_closed,
+                                    );
                                     tries = 0;
                                     Ok(said)
                                 }

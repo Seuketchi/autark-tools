@@ -57,7 +57,7 @@ pub fn build() -> gtk::Widget {
     });
     column.append(&bluetooth.top);
     column.append(&bluetooth.lists);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.connect_map({
         let bluetooth = bluetooth.clone();
         move |_| {

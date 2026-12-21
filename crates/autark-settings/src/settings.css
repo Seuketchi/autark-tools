@@ -152,6 +152,11 @@ button.result .pane-name {
   color: @danger;
 }
 
+/* Over the open pane, clear of the window buttons. */
+.config-problems {
+  margin: 52px 40px 0 40px;
+}
+
 /* Linen's groups; Frost's are the sheet's `app-group` and `app-row`. */
 window.settings:not(.frost) .group {
   border-radius: 12px;

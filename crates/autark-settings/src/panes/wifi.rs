@@ -64,7 +64,7 @@ pub fn build() -> gtk::Widget {
     });
     column.append(&wifi.top);
     column.append(&wifi.lists);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
 
     page.connect_map({
         let wifi = wifi.clone();

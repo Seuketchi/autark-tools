@@ -19,6 +19,8 @@ pub struct Shell {
     browse: gtk::Box,
     results: gtk::Box,
     pages: gtk::Stack,
+    /// Config files with a mistake in them, over the open pane.
+    problems: gtk::Label,
     search: gtk::SearchEntry,
     /// Bumped with each search, so a slow answer to an old one is dropped.
     first: RefCell<Option<&'static str>>,
@@ -103,10 +105,22 @@ impl Shell {
             .transition_type(gtk::StackTransitionType::Crossfade)
             .transition_duration(autark_common::motion::millis(autark_common::motion::FAST))
             .build();
+        let problems = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .selectable(true)
+            .visible(false)
+            .build();
+        problems.add_css_class("unavailable");
+        problems.add_css_class("error");
+        problems.add_css_class("config-problems");
+        let open = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        open.append(&problems);
+        open.append(&pages);
         let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         main.append(&side);
         let content = gtk::WindowHandle::builder()
-            .child(&pages)
+            .child(&open)
             .hexpand(true)
             .build();
         content.add_css_class("content");
@@ -143,8 +157,25 @@ impl Shell {
             browse,
             results,
             pages,
+            problems,
             search,
             first: RefCell::new(None),
+        });
+        // Whatever is pending is saved before the window goes: a slider moved or a snippet typed just before.
+        shell.window.connect_close_request(|_| {
+            ui::flush_pending();
+            glib::Propagation::Proceed
+        });
+        // A file fixed by hand while Settings is open, or broken, shows when the window is next used.
+        shell.window.connect_is_active_notify({
+            let shell = Rc::downgrade(&shell);
+            move |window| {
+                if let Some(shell) = shell.upgrade()
+                    && window.is_active()
+                {
+                    shell.check_files();
+                }
+            }
         });
         // `win.show-pane` with a pane's id opens it, for a pane that points at another (Network at Wi-Fi).
         let open = gio::SimpleAction::new("show-pane", Some(glib::VariantTy::STRING));
@@ -210,9 +241,18 @@ impl Shell {
         shell
     }
 
+    /// Says which config files have a mistake in them, over every pane, so a typo is never silently read as
+    /// "nothing set".
+    fn check_files(&self) {
+        let problems = crate::config::problems();
+        self.problems.set_visible(!problems.is_empty());
+        self.problems.set_label(&problems.join("\n"));
+    }
+
     /// Opens a pane, building it the first time.
     pub fn show(&self, id: &str) {
         let Some(pane) = panes::find(id) else { return };
+        self.check_files();
         if self.pages.child_by_name(pane.id).is_none() {
             self.pages.add_named(&panes::build(pane.id), Some(pane.id));
         }

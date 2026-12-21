@@ -219,9 +219,12 @@ pub fn build() -> gtk::Widget {
     let switch = ui::switch(bar, {
         let report = report.clone();
         move |on| {
-            report(config::edit("bar", |document| {
-                config::set_in(document, "battery_percent", on)
-            }))
+            ui::kept(
+                config::edit("bar", |document| {
+                    config::set_in(document, "battery_percent", on)
+                }),
+                &report,
+            )
         }
     });
     switch.update_property(&[gtk::accessible::Property::Label(
@@ -273,7 +276,7 @@ pub fn build() -> gtk::Widget {
         ),
     ));
     column.append(&more);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
 
     let battery = Rc::new(Battery {
         group,
@@ -411,9 +414,12 @@ fn processor(
     let boost = ui::switch(config::get_bool(document, "focus_boost").unwrap_or(true), {
         let report = report.clone();
         move |on| {
-            report(config::edit("power", |document| {
-                config::set_in(document, "focus_boost", on)
-            }))
+            ui::kept(
+                config::edit("power", |document| {
+                    config::set_in(document, "focus_boost", on)
+                }),
+                &report,
+            )
         }
     });
     boost.update_property(&[gtk::accessible::Property::Label(
@@ -448,11 +454,17 @@ fn processor(
             let on_battery = on_battery.clone();
             let plugged_in = plugged_in.clone();
             move |on| {
-                on_battery.set_sensitive(on);
-                plugged_in.set_sensitive(on);
-                report(config::edit("power", |document| {
-                    config::set_in(document, "power_profiles", on)
-                }))
+                let kept = ui::kept(
+                    config::edit("power", |document| {
+                        config::set_in(document, "power_profiles", on)
+                    }),
+                    &report,
+                );
+                if kept {
+                    on_battery.set_sensitive(on);
+                    plugged_in.set_sensitive(on);
+                }
+                kept
             }
         },
     );

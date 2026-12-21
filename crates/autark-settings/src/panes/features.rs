@@ -186,7 +186,7 @@ pub fn build() -> gtk::Widget {
     status.set_visible(false);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
     column.append(&body);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     style();
     refresh(&body, &status);
     page.upcast()

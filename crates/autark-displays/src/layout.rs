@@ -193,20 +193,169 @@ pub fn path() -> PathBuf {
     config.join("autark/displays.toml")
 }
 
-impl Saved {
-    pub fn load() -> Self {
-        autark_common::config::load("displays")
-    }
+/// The layouts and the file they live in. A file with a mistake in it is never saved over: the daemon runs on what
+/// it had (or the system's file) and tells the owner, and saves again once the file is fixed. The file is read again
+/// whenever it changes, so a hand edit made while the daemon runs is kept, comments and all.
+pub struct Store {
+    path: PathBuf,
+    pub saved: Saved,
+    /// The file as last read or written, to see when it changes.
+    seen: Option<Stamp>,
+    /// Why the file can't be used, while it can't.
+    pub broken: Option<autark_common::config::Broken>,
+}
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+/// What a file looked like: enough to see that it changed.
+type Stamp = (u64, i64, i64, u64);
+
+fn stamp(path: &std::path::Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ino(),
+    ))
+}
+
+impl Store {
+    /// The user's file, or else the system's (`/etc/autark/displays.toml`), or nothing yet.
+    pub fn open() -> Self {
+        let mut store = Self::at(path());
+        if store.broken.is_none() && store.seen.is_none() {
+            store.saved =
+                autark_common::config::load_from(&[PathBuf::from("/etc/autark/displays.toml")]);
         }
-        let text = toml::to_string(self).map_err(std::io::Error::other)?;
-        autark_common::files::write_atomically(&path, text.as_bytes())
+        store
     }
 
+    pub fn at(path: PathBuf) -> Self {
+        let mut store = Self {
+            path,
+            saved: Saved::default(),
+            seen: None,
+            broken: None,
+        };
+        store.refresh();
+        store
+    }
+
+    /// Reads the file again if it changed since it was last read or written; says whether the layouts changed.
+    pub fn refresh(&mut self) -> bool {
+        let now = stamp(&self.path);
+        if now == self.seen {
+            return false;
+        }
+        self.seen = now;
+        match autark_common::config::parse_file::<Saved>(&self.path) {
+            Ok(saved) => {
+                self.broken = None;
+                // A file that was removed leaves what is known; the next save writes it again.
+                let Some(saved) = saved else { return false };
+                let changed = saved != self.saved;
+                self.saved = saved;
+                changed
+            }
+            Err(broken) => {
+                // Tests don't pop notifications up on the desktop they run on.
+                if cfg!(test) {
+                    eprintln!("{broken}");
+                } else {
+                    autark_common::config::tell(&broken);
+                }
+                self.broken = Some(broken);
+                false
+            }
+        }
+    }
+
+    /// Stores `heads` as their set's layout and saves it, on top of the file as it is now (a hand edit made since the
+    /// last look is kept). Says whether anything changed; an error when it couldn't be saved.
+    pub fn remember(&mut self, heads: &[Head], lid_closed: bool) -> Result<bool, String> {
+        self.refresh();
+        if !self.saved.remember(heads, lid_closed) {
+            return Ok(false);
+        }
+        self.save().map(|()| true)
+    }
+
+    /// Writes the layouts, keeping the file's comments and the way each unchanged layout is written. Refused while
+    /// the file has a mistake in it, so it is never replaced by what the daemon happens to know.
+    fn save(&mut self) -> Result<(), String> {
+        if let Some(broken) = &self.broken {
+            return Err(format!(
+                "{broken}; it was left as it is and is saved again once fixed"
+            ));
+        }
+        let old = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let text = render(&old, &self.saved)?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        autark_common::files::write_atomically(&self.path, text.as_bytes())
+            .map_err(|error| format!("{}: {error}", self.path.display()))?;
+        self.seen = stamp(&self.path);
+        Ok(())
+    }
+}
+
+/// The text for `saved`, made from `old` where it can be: what comes before the first `[[layout]]` (comments, say)
+/// stays at the top, and a layout that didn't change is written as it was, with its comments. New and changed
+/// layouts are written fresh.
+fn render(old: &str, saved: &Saved) -> Result<String, String> {
+    let fresh = |layouts: &[Layout]| {
+        toml::to_string(&Saved {
+            layouts: layouts.to_vec(),
+        })
+        .map_err(|error| error.to_string())
+    };
+    // The old file in pieces: the top, then one piece per `[[layout]]`, each with its outputs.
+    let mut top = String::new();
+    let mut pieces: Vec<String> = Vec::new();
+    for line in old.split_inclusive('\n') {
+        if line.trim() == "[[layout]]" {
+            pieces.push(String::new());
+        }
+        pieces.last_mut().unwrap_or(&mut top).push_str(line);
+    }
+    // Each piece must be one whole layout, or the file is written fresh.
+    let mut known: Vec<Option<(Layout, String)>> = Vec::new();
+    for piece in pieces {
+        match toml::from_str::<Saved>(&piece) {
+            Ok(mut one) if one.layouts.len() == 1 => {
+                known.push(Some((one.layouts.remove(0), piece)))
+            }
+            _ => return fresh(&saved.layouts),
+        }
+    }
+    let mut text = top;
+    for layout in &saved.layouts {
+        let kept = known
+            .iter_mut()
+            .find(|piece| piece.as_ref().is_some_and(|(old, _)| old == layout))
+            .and_then(Option::take);
+        let piece = match kept {
+            Some((_, piece)) => piece,
+            None => fresh(std::slice::from_ref(layout))?,
+        };
+        if !text.is_empty() && !text.ends_with("\n\n") {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push('\n');
+        }
+        text.push_str(piece.trim_end());
+        text.push('\n');
+    }
+    // Whatever went wrong in the piecing, the file must say exactly what is saved.
+    match toml::from_str::<Saved>(&text) {
+        Ok(back) if back == *saved => Ok(text),
+        _ => fresh(&saved.layouts),
+    }
+}
+
+impl Saved {
     pub fn find(&self, key: &[String]) -> Option<&Layout> {
         self.layouts
             .iter()
@@ -632,6 +781,89 @@ mod tests {
             Some((165_000, 1.5))
         );
         assert!(differs(&clamshell, &open));
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("autark-displays-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The laptop alone, at another scale than it starts at.
+    fn rescaled(scale: f64) -> Head {
+        let mut head = laptop();
+        head.scale = scale;
+        head
+    }
+
+    #[test]
+    fn a_broken_file_is_never_saved_over_and_is_used_again_once_fixed() {
+        let dir = folder("broken");
+        let file = dir.join("displays.toml");
+        let broken = "# mine\n[[layout]]\nmonitors = [\"a\"\n";
+        std::fs::write(&file, broken).unwrap();
+
+        let mut store = Store::at(file.clone());
+        let why = store.broken.clone().expect("the mistake is seen");
+        assert!(why.reason.starts_with("line "), "{why}");
+        assert_eq!(store.saved, Saved::default());
+        // The daemon carries on, but what it learns isn't written over the file.
+        let error = store.remember(&[rescaled(2.0)], false).unwrap_err();
+        assert!(error.contains("displays.toml"), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+
+        // Fixed by hand: read again, and saving works again.
+        std::fs::write(&file, "# mine\n").unwrap();
+        store.refresh();
+        assert!(store.broken.is_none());
+        assert!(store.remember(&[rescaled(1.5)], false).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# mine\n\n[[layout]]\n"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_hand_edit_made_while_running_and_its_comments_survive_a_save() {
+        let dir = folder("hand-edit");
+        let file = dir.join("displays.toml");
+        let mut store = Store::at(file.clone());
+        assert!(store.remember(&[rescaled(2.0)], false).unwrap());
+
+        // By hand: a comment on top, one on the laptop's layout, and a layout for a set the daemon hasn't seen.
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let edited = format!(
+            "# arranged by hand\n{}# the desk\n\n[[layout]]\nmonitors = [\"Dell U2723QE\"]\n\n[[layout.output]]\nid = \"Dell U2723QE\"\nscale = 1.25 # sharp enough\n",
+            saved.replacen("scale = 2.0", "scale = 2.0 # big text", 1)
+        );
+        std::fs::write(&file, &edited).unwrap();
+
+        // The daemon learns another set: the monitor plugged in.
+        let mut monitor = laptop();
+        monitor.name = "DP-1".into();
+        monitor.make = "Dell".into();
+        assert!(store.remember(&[rescaled(2.0), monitor], false).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        for kept in [
+            "# arranged by hand\n",
+            "scale = 2.0 # big text\n",
+            "# the desk\n",
+            "scale = 1.25 # sharp enough\n",
+        ] {
+            assert!(text.contains(kept), "{kept:?} lost:\n{text}");
+        }
+        let back: Saved = toml::from_str(&text).unwrap();
+        assert_eq!(back.layouts.len(), 3, "{text}");
+        assert_eq!(back, store.saved);
+
+        // Changing the laptop's layout rewrites that one; the others are as they were.
+        assert!(store.remember(&[rescaled(1.0)], false).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# arranged by hand\n"), "{text}");
+        assert!(!text.contains("# big text"), "{text}");
+        assert!(text.contains("scale = 1.25 # sharp enough\n"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

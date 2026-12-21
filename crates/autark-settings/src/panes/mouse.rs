@@ -58,7 +58,7 @@ pub fn build() -> gtk::Widget {
     status.set_visible(false);
     let pane = Rc::new(Mouse {
         status,
-        debounce: ui::Debounce::default(),
+        debounce: ui::Debounce::saving(),
     });
 
     let mouse = ui::group();
@@ -189,12 +189,15 @@ pub fn build() -> gtk::Widget {
 }
 
 impl Mouse {
-    fn set(&self, option: &'static str, value: String) {
+    /// Says whether it went through.
+    fn set(&self, option: &'static str, value: String) -> bool {
         let result = wayfire::set(&[(option, value)]);
         self.status.set_visible(result.is_err());
+        let kept = result.is_ok();
         if let Err(error) = result {
             self.status.set_label(&error);
         }
+        kept
     }
 
     fn toggle(self: &Rc<Self>, option: &'static str, on: bool) -> gtk::Switch {

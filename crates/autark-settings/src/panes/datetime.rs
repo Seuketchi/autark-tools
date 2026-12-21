@@ -127,13 +127,16 @@ pub fn build() -> gtk::Widget {
         {
             let report = report.clone();
             move |on| {
-                report(config::edit("bar", |document| {
-                    config::set_in(
-                        document,
-                        "clock_format",
-                        if on { TWELVE } else { TWENTY_FOUR },
-                    )
-                }))
+                ui::kept(
+                    config::edit("bar", |document| {
+                        config::set_in(
+                            document,
+                            "clock_format",
+                            if on { TWELVE } else { TWENTY_FOUR },
+                        )
+                    }),
+                    &*report,
+                )
             }
         },
     );
@@ -143,7 +146,7 @@ pub fn build() -> gtk::Widget {
         &twelve,
     ));
     column.append(&ui::section("Top bar", None, &bar));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

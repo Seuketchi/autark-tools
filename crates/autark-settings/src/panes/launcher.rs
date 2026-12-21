@@ -146,7 +146,7 @@ pub fn build() -> gtk::Widget {
         &end,
     ));
     column.append(&ui::section("Screenshots", None, &group));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 
@@ -255,6 +255,13 @@ fn text_area(text: &str, height: i32, changed: impl Fn(String) + 'static) -> (gt
         .build();
     let frame = gtk::Frame::new(None);
     frame.set_child(Some(&scrolled));
+    // Typing and then closing the window at once still saves.
+    let weak = Rc::downgrade(&flush);
+    ui::on_close(move || {
+        if let Some(flush) = weak.upgrade() {
+            flush();
+        }
+    });
     (frame, flush)
 }
 

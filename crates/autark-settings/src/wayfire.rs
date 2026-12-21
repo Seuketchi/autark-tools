@@ -85,19 +85,54 @@ pub fn set(options: &[(&str, String)]) -> Result<(), String> {
 
 /// Writes options, `section/name`, to `wayfire.ini`.
 pub fn write(options: &[(&str, String)]) -> Result<(), String> {
-    let path = ini_path();
-    let mut ini = Ini::parse(&std::fs::read_to_string(&path).unwrap_or_default());
-    for (option, value) in options {
-        let (section, key) = option
-            .split_once('/')
-            .ok_or_else(|| format!("{option} isn't section/name"))?;
-        ini.set(section, key, value);
-    }
+    write_in(&ini_path(), options)
+}
+
+/// `write` on any file.
+fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), String> {
+    change(path, |ini| {
+        for (option, value) in options {
+            let (section, key) = option
+                .split_once('/')
+                .ok_or_else(|| format!("{option} isn't section/name"))?;
+            ini.set(section, key, value);
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
+/// Reads `path`, changes it and writes it back, keeping the old one as `wayfire.ini.bak`. Only a missing file starts
+/// empty: one that can't be read (no permission, a byte that isn't text) is left alone and the error comes back, so
+/// a change can never replace every shortcut and autostart with one line.
+fn change(
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut Ini) -> Result<(), String>,
+) -> Result<Ini, String> {
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "{} can't be read ({error}), so it was left as it is. Fix it, then try again.",
+                path.display()
+            ));
+        }
+    };
+    let mut ini = Ini::parse(old.as_deref().unwrap_or_default());
+    edit(&mut ini)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    autark_common::files::write_atomically(&path, ini.text().as_bytes())
-        .map_err(|error| format!("{}: {error}", path.display()))
+    if let Some(old) = &old {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".bak");
+        autark_common::files::write_atomically(std::path::Path::new(&backup), old.as_bytes())
+            .map_err(|error| format!("{}: {error}", std::path::Path::new(&backup).display()))?;
+    }
+    autark_common::files::write_atomically(path, ini.text().as_bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(ini)
 }
 
 /// Whether `plugin` is in `core/plugins` as `wayfire.ini` has it. `None` when the file doesn't say (Wayfire then runs
@@ -122,13 +157,10 @@ pub fn set_plugin(plugin: &str, on: bool) -> Result<(), String> {
 
 /// `set_plugin`'s file half, on any file; gives the new list, space separated.
 fn set_plugin_in(path: &std::path::Path, plugin: &str, on: bool) -> Result<String, String> {
-    let mut ini = Ini::parse(&std::fs::read_to_string(path).unwrap_or_default());
-    ini.set_listed("core", "plugins", plugin, on);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    autark_common::files::write_atomically(path, ini.text().as_bytes())
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let ini = change(path, |ini| {
+        ini.set_listed("core", "plugins", plugin, on);
+        Ok(())
+    })?;
     Ok(ini.list("core", "plugins").unwrap_or_default().join(" "))
 }
 
@@ -375,9 +407,29 @@ impl Ini {
         self.lines.splice(span, lines);
     }
 
-    /// Replaces the key's line, or adds it at the end of its section, or adds the section.
+    /// Replaces the key's value (every line of it, when it runs over several), keeping a comment after it, or adds
+    /// it at the end of its section, or adds the section.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
         let entry = format!("{key} = {value}");
+        if let Some(mut span) = self.span(section, key) {
+            // Comment-only and blank lines after the value end it; they stay as they are.
+            while span.len() > 1 && Self::code(&self.lines[span.end - 1]).trim().is_empty() {
+                span.end -= 1;
+            }
+            let comment = [span.end - 1, span.start]
+                .iter()
+                .map(|index| {
+                    let line = &self.lines[*index];
+                    line[Self::code(line).len()..].trim().to_owned()
+                })
+                .find(|comment| !comment.is_empty());
+            let line = match comment {
+                Some(comment) => format!("{entry} {comment}"),
+                None => entry,
+            };
+            self.lines.splice(span, [line]);
+            return;
+        }
         let mut inside = false;
         let mut last_in_section = None;
         for index in 0..self.lines.len() {
@@ -586,6 +638,61 @@ mod tests {
         assert_eq!(describe_binding("<alt> KEY_ESC"), "Alt + Esc");
         assert_eq!(describe_binding("none"), "Not set");
         assert_eq!(describe_binding(""), "Not set");
+    }
+
+    #[test]
+    fn a_value_keeps_its_comment_and_loses_all_its_old_lines() {
+        let mut ini = Ini::parse(
+            "[input]\nkb_repeat_rate = 40 # fast\n\n[command]\nbinding_x = <super> KEY_X \\\n  | <super> KEY_Y\n# next\ncommand_x = foot\n",
+        );
+        ini.set("input", "kb_repeat_rate", "30");
+        ini.set("command", "binding_x", "<super> KEY_Z");
+        assert_eq!(
+            ini.text(),
+            "[input]\nkb_repeat_rate = 30 # fast\n\n[command]\nbinding_x = <super> KEY_Z\n# next\ncommand_x = foot\n"
+        );
+        // A comment on the last line of a value over several lines stays too.
+        let mut ini = Ini::parse("[core]\nvwidth = 3 \\\n  # odd\n[a]\n");
+        ini.set("core", "vwidth", "4");
+        assert_eq!(ini.text(), "[core]\nvwidth = 4\n  # odd\n[a]\n");
+        let mut ini = Ini::parse("[core]\nvwidth = \\\n  3 # three\n");
+        ini.set("core", "vwidth", "4");
+        assert_eq!(ini.text(), "[core]\nvwidth = 4 # three\n");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_replaced_and_a_good_one_is_backed_up() {
+        let dir = std::env::temp_dir().join(format!("autark-wayfire-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("wayfire.ini");
+        // One byte that isn't text, among every shortcut.
+        let unreadable = b"[command]\nbinding_x = <super> KEY_X\ncommand_x = caf\xe9\n".to_vec();
+        std::fs::write(&file, &unreadable).unwrap();
+        let error = write_in(&file, &[("input/kb_repeat_rate", "30".into())]).unwrap_err();
+        assert!(error.contains("wayfire.ini"), "{error}");
+        assert!(set_plugin_in(&file, "zoom", true).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), unreadable);
+
+        // A good file: the change goes in, and the file as it was is kept beside it.
+        std::fs::write(&file, "[input]\nkb_repeat_rate = 40\n").unwrap();
+        write_in(&file, &[("input/kb_repeat_rate", "30".into())]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[input]\nkb_repeat_rate = 30\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("wayfire.ini.bak")).unwrap(),
+            "[input]\nkb_repeat_rate = 40\n"
+        );
+        // A missing file is made, from nothing.
+        std::fs::remove_file(&file).unwrap();
+        write_in(&file, &[("input/kb_repeat_rate", "25".into())]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[input]\nkb_repeat_rate = 25\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

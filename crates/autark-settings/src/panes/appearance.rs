@@ -261,7 +261,7 @@ pub fn build() -> gtk::Widget {
         pane.switches.borrow_mut().push((key, switch));
     }
     column.append(&ui::section("Accessibility", None, &group));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
 
     pane.show(&look);
     // Kept by the listener, as a page once built stays for as long as Settings is open.
@@ -688,10 +688,13 @@ fn set(pane: &std::rc::Weak<Appearance>, key: &'static str, value: &str) {
 
 /// Writes `key` to `theme.toml` unless it's already so, then passes the theme on to GTK's settings. The
 /// pane catches up when the file's watch says it changed.
-fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_edit::Value) {
-    let Some(pane) = pane.upgrade() else { return };
+/// Says whether the change went through (or was not needed).
+fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_edit::Value) -> bool {
+    let Some(pane) = pane.upgrade() else {
+        return true;
+    };
     if pane.syncing.get() {
-        return;
+        return true;
     }
     let document = config::read("theme");
     let same = match (&value, key) {
@@ -705,14 +708,14 @@ fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_ed
         _ => false,
     };
     if same {
-        return;
+        return true;
     }
     let written = config::edit("theme", |document| config::set_in(document, key, value));
     let written = written.and_then(|()| {
         theme::write_gtk_settings(&Theme::load())
             .map_err(|error| format!("GTK’s settings.ini: {error}"))
     });
-    pane.report(written);
+    ui::kept(written, |result| pane.report(result))
 }
 
 /// Switches the look in `theme.toml`, like [`set_value`] for the one key that moves another with it.

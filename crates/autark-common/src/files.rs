@@ -16,11 +16,18 @@ use std::time::{Duration, Instant};
 /// The temporary has a name of its own (made with `O_EXCL`, so two writers, in one process or two, never share
 /// one); it is synced, renamed over `path`, and then the folder is synced so the rename itself survives a
 /// power cut. A failed write removes its temporary.
+///
+/// A link is followed, so the file it points at is replaced and the link stays a link (dotfiles kept in a repo stay
+/// there). The new file keeps the old one's permissions, so a private (0600) file stays private.
 pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = &link_target(path);
+    let mode = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions().mode() & 0o7777);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -40,8 +47,11 @@ pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     };
-    let saved = file
-        .write_all(contents)
+    let saved = mode
+        .map_or(Ok(()), |mode| {
+            ignore_unsupported(file.set_permissions(std::fs::Permissions::from_mode(mode)))
+        })
+        .and_then(|()| file.write_all(contents))
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&temporary, path));
     if let Err(error) = saved {
@@ -60,6 +70,22 @@ pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = std::fs::File::open(folder).and_then(|folder| folder.sync_all());
     }
     Ok(())
+}
+
+/// Where `path` ends up once its links are followed; `path` itself when it isn't a link. A link to a file that isn't
+/// there yet gives that file, so writing makes it. Links are followed up to 40 deep, as the kernel does.
+fn link_target(path: &Path) -> PathBuf {
+    let mut path = path.to_owned();
+    for _ in 0..40 {
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = match path.parent() {
+            Some(parent) if target.is_relative() => parent.join(target),
+            _ => target,
+        };
+    }
+    path
 }
 
 /// `name` in `dir` if it's free, otherwise "name 2", "name 3"… with any extension kept after
@@ -960,6 +986,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_atomic_write_follows_a_link_and_keeps_the_mode() {
+        let dir = scratch("link-mode");
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles/power.toml");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink("dotfiles/power.toml", dir.join("power.toml")).unwrap();
+
+        write_atomically(&dir.join("power.toml"), b"new").unwrap();
+        // Still a link, to the file that now holds the change, which is still private.
+        assert!(
+            dir.join("power.toml")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        assert_eq!(real.metadata().unwrap().mode() & 0o777, 0o600);
+
+        // A link to a file that isn't there yet makes that file.
+        std::os::unix::fs::symlink("dotfiles/new.toml", dir.join("new.toml")).unwrap();
+        write_atomically(&dir.join("new.toml"), b"made").unwrap();
+        assert!(
+            dir.join("new.toml")
+                .symlink_metadata()
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read(dir.join("dotfiles/new.toml")).unwrap(),
+            b"made"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

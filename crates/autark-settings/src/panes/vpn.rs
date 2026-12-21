@@ -62,7 +62,7 @@ pub fn build() -> gtk::Widget {
         page: page.clone(),
     });
     column.append(&ui::section("Profiles", None, &vpn.profiles));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     column.append(&ui::section(
         "Saved logins",
         Some(&gtk::Label::new(Some("Kept in each profile's folder"))),

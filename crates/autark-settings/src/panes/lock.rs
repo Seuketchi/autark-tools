@@ -111,9 +111,12 @@ pub fn build() -> gtk::Widget {
     let unlock = ui::switch(config::get_bool(&lock, "fingerprint").unwrap_or(true), {
         let report = report.clone();
         move |on| {
-            report(config::edit("lock", |document| {
-                config::set_in(document, "fingerprint", on)
-            }))
+            ui::kept(
+                config::edit("lock", |document| {
+                    config::set_in(document, "fingerprint", on)
+                }),
+                &report,
+            )
         }
     });
     unlock.update_property(&[gtk::accessible::Property::Label(
@@ -150,9 +153,12 @@ pub fn build() -> gtk::Widget {
     let sleep = ui::switch(config::get_bool(&lock, "lock_on_sleep").unwrap_or(true), {
         let report = report.clone();
         move |on| {
-            report(config::edit("lock", |document| {
-                config::set_in(document, "lock_on_sleep", on)
-            }))
+            ui::kept(
+                config::edit("lock", |document| {
+                    config::set_in(document, "lock_on_sleep", on)
+                }),
+                &report,
+            )
         }
     });
     sleep.update_property(&[gtk::accessible::Property::Label(
@@ -168,9 +174,12 @@ pub fn build() -> gtk::Widget {
         {
             let report = report.clone();
             move |on| {
-                report(config::edit("lock", |document| {
-                    config::set_in(document, "notification_text", on)
-                }))
+                ui::kept(
+                    config::edit("lock", |document| {
+                        config::set_in(document, "notification_text", on)
+                    }),
+                    &report,
+                )
             }
         },
     );
@@ -187,7 +196,7 @@ pub fn build() -> gtk::Widget {
     });
     locking.append(&ui::row("Password", None, &password));
     column.append(&locking);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

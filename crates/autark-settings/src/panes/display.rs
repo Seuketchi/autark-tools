@@ -238,7 +238,7 @@ pub fn build() -> gtk::Widget {
     let status = ui::note("");
     status.set_wrap(true);
     status.set_visible(false);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
 
     let display = Rc::new(Display {
         heads: RefCell::default(),

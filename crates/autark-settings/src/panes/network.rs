@@ -72,7 +72,7 @@ pub fn build() -> gtk::Widget {
     column.append(&ui::note(
         "On gives a network a new random address every time you join. Off gives it the same private address each time; the real one is never used.",
     ));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     let refresh = ui::button("Refresh", {
         let (body, status) = (body.clone(), status.clone());
         move |_| fill(&body, &status)

@@ -95,9 +95,11 @@ pub fn build() -> gtk::Widget {
         move |on| {
             let written = config::edit("sound", |document| config::set_in(document, "effects", on));
             status.set_visible(written.is_err());
+            let kept = written.is_ok();
             if let Err(error) = written {
                 status.set_label(&error);
             }
+            kept
         }
     });
     effects.update_property(&[gtk::accessible::Property::Label("Play sound effects")]);
@@ -117,7 +119,7 @@ pub fn build() -> gtk::Widget {
     line.append(&sound.mic);
     sound.inputs.append(&ui::row("Input level", None, &line));
     column.append(&ui::section("Input", None, &sound.inputs));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
 
     sound.connect();
     // Listens to the microphone only while the pane is on screen.
