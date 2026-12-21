@@ -114,25 +114,114 @@ pub fn is_archive(path: &Path) -> bool {
     .any(|ext| name.len() > ext.len() && name.ends_with(ext))
 }
 
-/// Runs `autark-archive` and returns the paths it printed, one a line; what it complained of if it failed.
-fn archive_tool(args: &[&std::ffi::OsStr]) -> Result<Vec<PathBuf>, String> {
-    let output = std::process::Command::new("autark-archive")
-        .args(args)
-        .output()
-        .map_err(|err| format!("autark-archive: {err}"))?;
-    if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr);
-        let line = text
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("it failed");
-        return Err(line.trim_start_matches("autark-archive: ").to_owned());
+#[cfg(test)]
+thread_local! {
+    /// The `autark-archive` the tests run: the one just built, not the one installed.
+    static ARCHIVE_TOOL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn archive_program() -> OsString {
+    #[cfg(test)]
+    if let Some(tool) = ARCHIVE_TOOL.with(|tool| tool.borrow().clone()) {
+        return tool.into_os_string();
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
+    OsString::from("autark-archive")
+}
+
+/// Runs `autark-archive … --progress` as a child: its progress goes into `tracker` (on top of the bytes it
+/// already has), and when the run is cancelled it is told to stop, which it does leaving nothing half made. Returns
+/// the paths it printed (what it made, kept even when part of the job failed) and what it complained of.
+fn archive_tool(args: &[&OsStr], tracker: &mut Tracker) -> (Vec<PathBuf>, Vec<String>) {
+    use std::io::{BufRead, Read, Write};
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    let mut child = match Command::new(archive_program())
+        .args(args)
+        .arg("--progress")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return (Vec::new(), vec![format!("autark-archive: {err}")]),
+    };
+    let (send, lines) = std::sync::mpsc::channel::<Vec<u8>>();
+    let stdout = child.stdout.take();
+    let out_reader = std::thread::spawn(move || {
+        if let Some(stdout) = stdout {
+            for line in std::io::BufReader::new(stdout)
+                .split(b'\n')
+                .map_while(Result::ok)
+            {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    // Read beside it, so a lot of complaints can't block the tool.
+    let stderr = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut text);
+        }
+        text
+    });
+    let (base, base_total) = (tracker.progress.bytes, tracker.progress.total_bytes);
+    let mut made = Vec::new();
+    // When it was told to stop: given a while to clean up, then killed.
+    let mut told: Option<Instant> = None;
+    loop {
+        match lines.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                let text = String::from_utf8_lossy(&line);
+                let numbers: Option<(u64, u64)> = text.strip_prefix("progress ").and_then(|rest| {
+                    let (done, total) = rest.split_once(' ')?;
+                    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+                });
+                if let Some((done, total)) = numbers {
+                    tracker.progress.total_bytes = base_total + total;
+                    let now = base + done;
+                    tracker.advance(now.saturating_sub(tracker.progress.bytes));
+                } else if !line.is_empty() {
+                    made.push(PathBuf::from(OsString::from_vec(line)));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if told.is_none() && tracker.check().is_err() {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(b"cancel\n");
+                let _ = stdin.flush();
+            }
+            told = Some(Instant::now());
+        }
+        if told.is_some_and(|when| when.elapsed() > Duration::from_secs(30)) {
+            let _ = child.kill();
+        }
+    }
+    let status = child.wait();
+    let _ = out_reader.join();
+    let text = err_reader.join().unwrap_or_default();
+    let mut errors: Vec<String> = String::from_utf8_lossy(&text)
         .lines()
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect())
+        .map(|line| {
+            line.trim()
+                .trim_start_matches("autark-archive: ")
+                .to_owned()
+        })
+        .filter(|line| !line.is_empty() && !(tracker.cancelled && line == "cancelled"))
+        .collect();
+    if errors.is_empty() && !tracker.cancelled && !status.is_ok_and(|status| status.success()) {
+        errors.push("it failed".to_owned());
+    }
+    (made, errors)
 }
 
 fn fail(done: &mut Done, verb: &str, path: &Path, err: &dyn std::fmt::Display) {
@@ -264,16 +353,17 @@ pub fn run_with(op: Op, options: Options) -> Done {
             (deleted.len(), format!("Deleted {}", things(&deleted)))
         }
         Op::Compress(paths, tar) => {
+            tracker.set_totals(0, 1);
             let mut args: Vec<&OsStr> = vec!["compress".as_ref()];
             if tar {
                 args.push("--tar".as_ref());
             }
             args.extend(paths.iter().map(|path| path.as_os_str()));
-            match archive_tool(&args) {
-                Ok(made) => results = made,
-                Err(err) => done
-                    .errors
-                    .push(format!("Couldn't compress {}: {err}", things(&paths))),
+            let (made, errors) = archive_tool(&args, &mut tracker);
+            results = made;
+            for err in errors {
+                done.errors
+                    .push(format!("Couldn't compress {}: {err}", things(&paths)));
             }
             done.undo.extend(
                 results
@@ -286,11 +376,19 @@ pub fn run_with(op: Op, options: Options) -> Done {
             )
         }
         Op::Extract(paths) => {
+            tracker.set_totals(0, paths.len());
             for path in &paths {
-                match archive_tool(&["extract".as_ref(), path.as_os_str()]) {
-                    Ok(made) => results.extend(made),
-                    Err(err) => fail(&mut done, "extract", path, &err),
+                if tracker.check().is_err() {
+                    break;
                 }
+                // What did come out is kept, and each part that didn't is named.
+                let (made, errors) =
+                    archive_tool(&["extract".as_ref(), path.as_os_str()], &mut tracker);
+                results.extend(made);
+                for err in errors {
+                    fail(&mut done, "extract", path, &err);
+                }
+                tracker.item_done(path);
             }
             done.undo.extend(
                 results
@@ -619,14 +717,113 @@ mod tests {
         }
     }
 
+    /// Points the runs on this thread at the `autark-archive` built with these tests (`cargo test -p autark-archive
+    /// -p autark-files` builds it); false, with a note, when it isn't built.
+    fn use_built_archive_tool() -> bool {
+        let tool = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.parent()?.join("autark-archive")));
+        match tool.filter(|tool| tool.exists()) {
+            Some(tool) => {
+                ARCHIVE_TOOL.with(|slot| *slot.borrow_mut() = Some(tool));
+                true
+            }
+            None => {
+                eprintln!("autark-archive isn't built: test with -p autark-archive too");
+                false
+            }
+        }
+    }
+
+    /// Bytes that don't pack small, without a random crate.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_u32;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cancelling_a_compress_stops_the_tool_and_leaves_no_archive() {
+        if !use_built_archive_tool() {
+            return;
+        }
+        let dir = scratch("archive-cancel");
+        std::fs::create_dir(dir.join("big")).unwrap();
+        std::fs::write(dir.join("big/noise.bin"), noise(40_000_000)).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut total = 0;
+        let mut raise = |progress: &Progress| {
+            total = progress.total_bytes;
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        };
+        let started = std::time::Instant::now();
+        let done = run_with(
+            Op::Compress(vec![dir.join("big")], false),
+            Options {
+                cancel: Some(&flag),
+                progress: Some(&mut raise),
+                ..Options::default()
+            },
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(done.cancelled);
+        assert_eq!(done.message, "Cancelled");
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert!(done.results.is_empty() && done.undo.is_empty());
+        assert!(!dir.join("big.zip").exists());
+        assert_eq!(total, 40_000_000, "the strip is told the bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn odd_names_and_a_damaged_part_go_through_the_archive_tool() {
+        use std::os::unix::ffi::OsStrExt;
+        if !use_built_archive_tool() {
+            return;
+        }
+        let dir = scratch("archive-odd");
+        let odd = dir.join(OsStr::from_bytes(b"@bad\xff.bin"));
+        std::fs::write(&odd, noise(20_000)).unwrap();
+        std::fs::write(dir.join("-fine.txt"), "fine").unwrap();
+        let packed = run(Op::Compress(
+            vec![odd.clone(), dir.join("-fine.txt")],
+            false,
+        ));
+        assert!(packed.errors.is_empty(), "{:?}", packed.errors);
+        assert_eq!(packed.results, vec![dir.join("Archive.zip")]);
+        let unpacked = run(Op::Extract(packed.results.clone()));
+        assert!(unpacked.errors.is_empty(), "{:?}", unpacked.errors);
+        assert_eq!(
+            std::fs::read(dir.join("Archive").join(odd.file_name().unwrap())).unwrap(),
+            noise(20_000)
+        );
+
+        // A damaged part: the rest still comes out, and the part is named.
+        let mut bytes = std::fs::read(dir.join("Archive.zip")).unwrap();
+        for byte in &mut bytes[2_000..2_010] {
+            *byte ^= 0xff;
+        }
+        std::fs::write(dir.join("Archive.zip"), bytes).unwrap();
+        let damaged = run(Op::Extract(packed.results.clone()));
+        assert_eq!(damaged.results, vec![dir.join("Archive 2")]);
+        assert_eq!(
+            std::fs::read(dir.join("Archive 2/-fine.txt")).unwrap(),
+            b"fine"
+        );
+        assert_eq!(damaged.errors.len(), 1, "{:?}", damaged.errors);
+        assert!(damaged.errors[0].contains("@bad"), "{:?}", damaged.errors);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn packing_and_unpacking_go_through_the_archive_tool() {
-        // Only where the tool is installed; the archive crate's own tests cover how it behaves.
-        if std::process::Command::new("autark-archive")
-            .arg("compress")
-            .output()
-            .is_err()
-        {
+        if !use_built_archive_tool() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("autark-ops-archive-{}", std::process::id()));
