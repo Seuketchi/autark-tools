@@ -1,9 +1,12 @@
 //! Screenshots. The compositor binds Shift+Super+3 to `autark-shot screen`, Shift+Super+4 to `autark-shot area`
 //! (Space there picks a window) and Shift+Super+5 to `autark-shot options`, the bar with Save to, Timer and
 //! the rest. Pictures go to `~/Pictures/Screenshots` and a thumbnail shows for five seconds. `autark-shot record`
-//! records the screen to `~/Videos/Screen Recordings` until it's run again, `record area` an area of it (see `record`).
+//! records the screen to `~/Videos/Screen Recordings` until it's run again, `record area` an area of it (see `record`);
+//! the options bar's Record button records what it has chosen, with the sound as the options menu says.
+//! A capture or save that fails says so in a notice (`fail`), since a key binding has no terminal.
 //! `autark-shot text` picks an area and copies the QR code or the text in it (see `text`).
 
+mod area;
 mod capture;
 mod clipboard;
 mod options;
@@ -18,7 +21,7 @@ mod webm;
 mod windows;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -177,41 +180,29 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
         // The picker reads the screen's own pixels: the pointer is never put into the picture it reads.
         let shots = match capture::all(options.pointer && command != Command::Pick) {
             Ok(shots) => shots,
-            Err(error) => return eprintln!("autark-shot: {error}"),
+            Err(error) => return fail(capture_summary(command), &error),
         };
         if command == Command::Screen {
+            // Several outputs fail for the same reason, as a full disk: one notice says it, not one for each.
+            let mut problems = Vec::new();
             for (index, shot) in shots.iter().enumerate() {
-                deliver(&app, &shot.image, &options, index == 0);
+                problems.extend(deliver(&app, &shot.image, &options, index == 0));
             }
+            report(&problems);
             drop(hold);
             return;
         }
         let shots = Rc::new(shots);
         if command == Command::RecordArea {
-            let (pointer, audio) = (options.pointer, options.record_audio);
             overlay::choose(
                 &app,
                 shots.clone(),
                 windows::list(),
                 options,
                 false,
-                move |choice, _| {
+                move |choice, options| {
                     let _hold = hold;
-                    let (output, area) = match &choice {
-                        Choice::Area(index, x, y, w, h) => {
-                            (shots[*index].name.clone(), Some((*x, *y, *w, *h)))
-                        }
-                        Choice::Screen(index) => (shots[*index].name.clone(), None),
-                        Choice::Cancel | Choice::Pick => return,
-                    };
-                    RECORDER.set(Some(std::thread::spawn(move || {
-                        // The overlay takes a moment to go, and mustn't be in the first frame.
-                        std::thread::sleep(Duration::from_millis(400));
-                        match record::run(Some(&output), area, pointer, audio) {
-                            Ok(path) => println!("{}", path.display()),
-                            Err(error) => eprintln!("autark-shot: {error}"),
-                        }
-                    })));
+                    record_choice(&shots, &choice, &options, 0);
                 },
             );
             return;
@@ -267,6 +258,11 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
                 if choice != Choice::Cancel {
                     options.save();
                 }
+                // Its Record button records what Capture would have taken, after the timer if there is one.
+                if options.record {
+                    record_choice(&shots, &choice, &options, options.timer);
+                    return;
+                }
                 // With a timer the picture is taken afresh once it runs out, so menus opened meanwhile are in it.
                 if command == Command::Options && options.timer > 0 && choice != Choice::Cancel {
                     let names: Vec<String> = shots.iter().map(|shot| shot.name.clone()).collect();
@@ -288,7 +284,7 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
                                     take(&app, &fresh, &choice, index, &options);
                                 }
                             }
-                            Err(error) => eprintln!("autark-shot: {error}"),
+                            Err(error) => fail(capture_summary(command), &error),
                         }
                     });
                     return;
@@ -304,6 +300,64 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
     });
 }
 
+/// Records the chosen screen or area on its own thread, which the process waits for once its windows are gone.
+/// `delay` seconds go by first, on top of the moment the overlay takes to go and mustn't be in the first frame.
+fn record_choice(shots: &[Shot], choice: &Choice, options: &Options, delay: u32) {
+    let (output, area) = match choice {
+        Choice::Area(index, x, y, w, h) => (shots[*index].name.clone(), Some((*x, *y, *w, *h))),
+        Choice::Screen(index) => (shots[*index].name.clone(), None),
+        Choice::Cancel | Choice::Pick => return,
+    };
+    let (pointer, audio) = (options.pointer, options.record_audio);
+    RECORDER.set(Some(std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400) + Duration::from_secs(delay.into()));
+        // `record::run` says why in a notice when it fails.
+        match record::run(Some(&output), area, pointer, audio) {
+            Ok(path) => println!("{}", path.display()),
+            Err(error) => eprintln!("autark-shot: {error}"),
+        }
+    })));
+}
+
+/// What a failed capture of the screen is called in its notice.
+fn capture_summary(command: Command) -> &'static str {
+    match command {
+        Command::Screen | Command::Area | Command::Options => "Screenshot failed",
+        _ => "Couldn't read the screen",
+    }
+}
+
+/// Says that something failed, in the notice recording already uses and on stderr. A key binding has no terminal to
+/// show the error in, so without the notice a failure is a shutter sound, or nothing at all.
+pub(crate) fn fail(summary: &str, error: &str) {
+    eprintln!("autark-shot: {summary}: {error}");
+    record::notify(summary, &glib::markup_escape_text(error));
+}
+
+/// What went wrong saving a picture to `folder`, in words for a notice.
+fn save_problem(folder: &Path, error: &std::io::Error) -> String {
+    let place = record::display(folder);
+    match error.kind() {
+        std::io::ErrorKind::StorageFull => {
+            format!("The disk is full, so nothing was saved to {place}.")
+        }
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            format!("{place} can't be written to.")
+        }
+        _ => format!("Couldn't save to {place}: {error}"),
+    }
+}
+
+/// Writes `png` into `folder` (made if it isn't there) under `name`, numbered if that is taken. Says why not, in
+/// words for a notice.
+fn save_png(folder: &Path, name: &str, png: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|error| save_problem(folder, &error))?;
+    let path = autark_common::files::free_name(folder, name);
+    autark_common::files::write_atomically(&path, png)
+        .map_err(|error| save_problem(folder, &error))?;
+    Ok(path)
+}
+
 /// The colour picker over `shots`: a click copies the colour under the pointer, and a notice says so.
 fn run_pick(
     app: &gtk::Application,
@@ -314,10 +368,10 @@ fn run_pick(
     pick::run(app, shots, format, move |picked| {
         let _hold = hold;
         match picked {
-            pick::Picked::Colour(colour, format) => {
-                let body = copy_text(format.text(colour));
-                record::notify("Colour copied", &glib::markup_escape_text(&body));
-            }
+            pick::Picked::Colour(colour, format) => match copy_text(format.text(colour)) {
+                Ok(body) => record::notify("Colour copied", &glib::markup_escape_text(&body)),
+                Err(error) => fail("Colour not copied", &error),
+            },
             pick::Picked::Cancelled => {}
             pick::Picked::NoPixel => {
                 eprintln!("autark-shot: no pixel was picked");
@@ -352,7 +406,7 @@ fn chosen(shot: &Shot, choice: &Choice) -> Image {
 }
 
 fn take(app: &gtk::Application, shots: &[Shot], choice: &Choice, index: usize, options: &Options) {
-    deliver(app, &chosen(&shots[index], choice), options, true);
+    report(&deliver(app, &chosen(&shots[index], choice), options, true));
 }
 
 /// Reads a QR code or text in `image` away from the main loop (Tesseract can take a few seconds), puts it on the
@@ -370,28 +424,86 @@ fn read_text(image: Image, hold: gio::ApplicationHoldGuard) {
         })
         .await;
         let (summary, body) = match outcome {
-            Ok(text::Outcome::Qr(text)) => ("QR code copied", copy_text(text)),
-            Ok(text::Outcome::Text(text)) => ("Text copied", copy_text(text)),
+            Ok(text::Outcome::Qr(text)) => {
+                copied("QR code copied", "QR code not copied", copy_text(text))
+            }
+            Ok(text::Outcome::Text(text)) => {
+                copied("Text copied", "Text not copied", copy_text(text))
+            }
             Ok(text::Outcome::Nothing(why)) => {
                 eprintln!("autark-shot: {why}");
-                ("Nothing to copy", why)
+                ("Nothing to copy".to_owned(), why)
             }
-            Err(_) => ("Nothing to copy", "Reading the area failed.".to_owned()),
+            Err(_) => (
+                "Nothing to copy".to_owned(),
+                "Reading the area failed.".to_owned(),
+            ),
         };
         // Notices take a little markup, and the text is from the screen: it must not be taken for any.
-        record::notify(summary, &glib::markup_escape_text(&body));
+        record::notify(&summary, &glib::markup_escape_text(&body));
     });
 }
 
-/// Prints `text`, serves it on the clipboard, and gives the line a notice can show of it.
-fn copy_text(text: String) -> String {
+/// Prints `text`, serves it on the clipboard, and gives the line a notice can show of it, or why it could not be copied.
+fn copy_text(text: String) -> Result<String, String> {
     println!("{}", text::printable(&text));
     let shown = text::preview(&text, 80);
     match clipboard::serve_text(text) {
-        Ok(serving) => CLIPBOARD.set(Some(serving)),
-        Err(error) => eprintln!("autark-shot: copying: {error}"),
+        Ok(serving) => {
+            CLIPBOARD.set(Some(serving));
+            Ok(shown)
+        }
+        Err(error) => {
+            eprintln!("autark-shot: copying: {error}");
+            Err(error.to_string())
+        }
     }
-    shown
+}
+
+/// The notice for a copy: `done` and what was copied, or `failed` and why it was not, so a notice never says
+/// "copied" of something that is not on the clipboard.
+fn copied(done: &str, failed: &str, result: Result<String, String>) -> (String, String) {
+    match result {
+        Ok(shown) => (done.to_owned(), shown),
+        Err(error) => (
+            failed.to_owned(),
+            format!("Couldn't use the clipboard: {error}"),
+        ),
+    }
+}
+
+/// Something that went wrong delivering a picture: the notice's summary and what to say.
+type Problem = (&'static str, String);
+
+/// The one notice for `problems`, or none if there are none. The same problem on several outputs is said once;
+/// different ones go in the one notice, a line each.
+fn one_notice(problems: &[Problem]) -> Option<(String, String)> {
+    let mut distinct: Vec<&Problem> = Vec::new();
+    for problem in problems {
+        if !distinct.contains(&problem) {
+            distinct.push(problem);
+        }
+    }
+    let first = distinct.first()?;
+    let summary = if distinct.iter().all(|(summary, _)| *summary == first.0) {
+        first.0
+    } else {
+        "Screenshot not saved or copied"
+    };
+    let body: Vec<&str> = distinct.iter().map(|(_, body)| body.as_str()).collect();
+    Some((summary.to_owned(), body.join("\n")))
+}
+
+/// Says what went wrong in `problems`, once, through `say`: a notice, and stderr.
+fn report_with(problems: &[Problem], say: impl Fn(&str, &str)) {
+    if let Some((summary, body)) = one_notice(problems) {
+        eprintln!("autark-shot: {summary}: {body}");
+        say(&summary, &glib::markup_escape_text(&body));
+    }
+}
+
+fn report(problems: &[Problem]) {
+    report_with(problems, record::notify);
 }
 
 pub fn texture(image: &Image) -> gdk::MemoryTexture {
@@ -410,37 +522,287 @@ pub fn texture(image: &Image) -> gdk::MemoryTexture {
     )
 }
 
-/// Saves, copies and shows one picture as the options say. Only the first of several goes on the clipboard.
-fn deliver(app: &gtk::Application, image: &Image, options: &Options, first: bool) {
+/// Puts `png` where the options say: saved in `folder`, and, if `first`, on the clipboard. Where it was saved, and
+/// what went wrong.
+fn store(
+    png: Vec<u8>,
+    folder: &Path,
+    name: &str,
+    options: &Options,
+    first: bool,
+) -> (Option<PathBuf>, Vec<Problem>) {
+    let mut saved = None;
+    let mut problems = Vec::new();
+    if options.save_to.folder() {
+        match save_png(folder, name, &png) {
+            Ok(path) => saved = Some(path),
+            Err(why) => problems.push(("Screenshot not saved", why)),
+        }
+    }
+    if first && options.save_to.clipboard() {
+        match clipboard::serve(png) {
+            Ok(serving) => CLIPBOARD.set(Some(serving)),
+            Err(error) => problems.push(("Screenshot not copied", error.to_string())),
+        }
+    }
+    (saved, problems)
+}
+
+/// Saves, copies and shows one picture as the options say, and returns what went wrong, for `report`. Only the first
+/// of several goes on the clipboard.
+fn deliver(app: &gtk::Application, image: &Image, options: &Options, first: bool) -> Vec<Problem> {
     if first {
         autark_common::audio::play(autark_common::audio::Effect::Shutter);
     }
     let texture = texture(image);
-    let mut saved: Option<PathBuf> = None;
-    if options.save_to.folder() {
-        let folder = options::folder();
-        let now = glib::DateTime::now_local().expect("local time");
-        let path = autark_common::files::free_name(&folder, &options::file_name(&now));
-        match std::fs::create_dir_all(&folder)
-            .map_err(|error| error.to_string())
-            .and_then(|_| {
-                texture
-                    .save_to_png(&path)
-                    .map_err(|error| error.to_string())
-            }) {
-            Ok(()) => saved = Some(path),
-            Err(error) => eprintln!("autark-shot: saving {}: {error}", path.display()),
-        }
-    }
-    if first && options.save_to.clipboard() {
-        match clipboard::serve(texture.save_to_png_bytes().to_vec()) {
-            Ok(serving) => CLIPBOARD.set(Some(serving)),
-            Err(error) => eprintln!("autark-shot: copying: {error}"),
-        }
-    }
+    let name = glib::DateTime::now_local()
+        .map(|now| options::file_name(&now))
+        .unwrap_or_else(|_| "Screenshot.png".to_owned());
+    let (saved, problems) = store(
+        texture.save_to_png_bytes().to_vec(),
+        &options::folder(),
+        &name,
+        options,
+        first,
+    );
     if options.thumbnail && (saved.is_some() || options.save_to.clipboard()) {
         thumb::show(app, &texture, saved);
     } else if let Some(path) = saved {
         println!("{}", path.display());
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use super::*;
+
+    const NOTIFICATIONS: &str = r#"<node><interface name="org.freedesktop.Notifications">
+        <method name="Notify">
+          <arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/>
+          <arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="as" direction="in"/>
+          <arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="out"/>
+        </method></interface></node>"#;
+
+    /// A stand-in for the notification daemon, on a private peer-to-peer D-Bus connection (no session bus is
+    /// touched): the connection to send notices through, and what the daemon was sent as (summary, body).
+    struct Daemon {
+        client: gio::DBusConnection,
+        notices: mpsc::Receiver<(String, String)>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl Daemon {
+        fn start() -> Self {
+            let (address_tx, address_rx) = mpsc::channel();
+            let (notice_tx, notices) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopping = stop.clone();
+            std::thread::spawn(move || {
+                let context = glib::MainContext::new();
+                let _ = context.with_thread_default(|| {
+                    let server = gio::DBusServer::new_sync(
+                        "unix:tmpdir=/tmp",
+                        gio::DBusServerFlags::AUTHENTICATION_ALLOW_ANONYMOUS,
+                        &gio::dbus_generate_guid(),
+                        None,
+                        gio::Cancellable::NONE,
+                    )
+                    .unwrap();
+                    let kept = Rc::new(RefCell::new(Vec::new()));
+                    let keep = kept.clone();
+                    server.connect_new_connection(move |_, connection| {
+                        let notice_tx = notice_tx.clone();
+                        let node = gio::DBusNodeInfo::for_xml(NOTIFICATIONS).unwrap();
+                        let interface = node
+                            .lookup_interface("org.freedesktop.Notifications")
+                            .unwrap();
+                        connection
+                            .register_object("/org/freedesktop/Notifications", &interface)
+                            .method_call(move |_, _, _, _, method, params, invocation| {
+                                assert_eq!(method, "Notify");
+                                let (_, _, _, summary, body, _, _, _) = params
+                                    .get::<(
+                                        String,
+                                        u32,
+                                        String,
+                                        String,
+                                        String,
+                                        Vec<String>,
+                                        std::collections::HashMap<String, glib::Variant>,
+                                        i32,
+                                    )>()
+                                    .unwrap();
+                                notice_tx.send((summary, body)).unwrap();
+                                invocation.return_value(Some(&(1u32,).to_variant()));
+                            })
+                            .build()
+                            .unwrap();
+                        keep.borrow_mut().push(connection.clone());
+                        true
+                    });
+                    server.start();
+                    address_tx
+                        .send(server.client_address().to_string())
+                        .unwrap();
+                    while !stopping.load(Ordering::Relaxed) {
+                        context.iteration(false);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(server);
+                });
+            });
+            let address = address_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let client = gio::DBusConnection::for_address_sync(
+                &address,
+                gio::DBusConnectionFlags::AUTHENTICATION_CLIENT,
+                None,
+                gio::Cancellable::NONE,
+            )
+            .unwrap();
+            Self {
+                client,
+                notices,
+                stop,
+            }
+        }
+
+        fn say(&self, summary: &str, body: &str) {
+            record::notify_on(&self.client, summary, body);
+        }
+
+        fn next(&self) -> Option<(String, String)> {
+            self.notices.recv_timeout(Duration::from_secs(2)).ok()
+        }
+
+        fn nothing_more(&self) -> bool {
+            self.notices
+                .recv_timeout(Duration::from_millis(300))
+                .is_err()
+        }
+    }
+
+    #[test]
+    fn the_notice_reaches_a_notification_daemon() {
+        let daemon = Daemon::start();
+        daemon.say("Hello", "a <body>");
+        assert_eq!(daemon.next(), Some(("Hello".into(), "a <body>".into())));
+        assert!(daemon.nothing_more());
+    }
+
+    #[test]
+    fn a_save_that_fails_on_every_output_sends_one_notice() {
+        let dir = scratch("notice");
+        // A file where the folder should be, so every save fails the same way.
+        let blocked = dir.join("Screenshots");
+        std::fs::write(&blocked, b"in the way").unwrap();
+        let options = Options::default();
+        // Two outputs, as `autark-shot screen` delivers them: only the first goes on the clipboard.
+        let mut problems = Vec::new();
+        for first in [true, false] {
+            let (saved, found) = store(
+                b"png".to_vec(),
+                &blocked.join("more"),
+                "S.png",
+                &options,
+                first,
+            );
+            assert_eq!(saved, None);
+            problems.extend(found);
+        }
+        assert_eq!(problems.len(), 2);
+        let daemon = Daemon::start();
+        report_with(&problems, |summary, body| daemon.say(summary, body));
+        let (summary, body) = daemon.next().expect("a notice");
+        assert_eq!(summary, "Screenshot not saved");
+        // The body goes out as notice markup, so the apostrophe is escaped.
+        assert!(body.contains("Couldn&apos;t save to"), "{body}");
+        assert!(daemon.nothing_more(), "a second notice was sent");
+        // Nothing wrong, nothing said.
+        report_with(&[], |summary, body| daemon.say(summary, body));
+        assert!(daemon.nothing_more());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn different_problems_share_one_notice_and_markup_is_kept_out_of_it() {
+        let problems = [
+            ("Screenshot not saved", "The disk is full.".to_owned()),
+            ("Screenshot not copied", "no <b>clipboard</b>".to_owned()),
+        ];
+        let daemon = Daemon::start();
+        report_with(&problems, |summary, body| daemon.say(summary, body));
+        let (summary, body) = daemon.next().expect("a notice");
+        assert_eq!(summary, "Screenshot not saved or copied");
+        assert_eq!(body, "The disk is full.\nno &lt;b&gt;clipboard&lt;/b&gt;");
+        assert!(daemon.nothing_more());
+    }
+
+    #[test]
+    fn a_copy_that_failed_is_not_called_copied() {
+        assert_eq!(
+            copied("Text copied", "Text not copied", Ok("hello".into())),
+            ("Text copied".into(), "hello".into())
+        );
+        let (summary, body) = copied(
+            "QR code copied",
+            "QR code not copied",
+            Err("no display".into()),
+        );
+        assert_eq!(summary, "QR code not copied");
+        assert!(body.contains("no display"), "{body}");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("autark-shot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_picture_is_saved_and_a_second_in_the_same_second_is_numbered() {
+        let dir = scratch("saved");
+        let folder = dir.join("Screenshots");
+        let first = save_png(&folder, "Screenshot.png", b"one").unwrap();
+        let second = save_png(&folder, "Screenshot.png", b"two").unwrap();
+        assert_eq!(first, folder.join("Screenshot.png"));
+        assert_eq!(second, folder.join("Screenshot 2.png"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_says_so_for_the_notice() {
+        let dir = scratch("blocked");
+        // A file where the folder should be: nothing can be saved under it, whoever runs this.
+        let file = dir.join("Screenshots");
+        std::fs::write(&file, b"in the way").unwrap();
+        let why = save_png(&file.join("more"), "Screenshot.png", b"x").unwrap_err();
+        assert!(why.contains("Couldn't save to"), "{why}");
+        assert!(why.contains("Screenshots/more"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_and_a_folder_that_cannot_be_written_are_told_apart() {
+        let folder = Path::new("/nowhere/Pictures/Screenshots");
+        let full = save_problem(folder, &Error::from(ErrorKind::StorageFull));
+        assert!(full.starts_with("The disk is full"), "{full}");
+        let denied = save_problem(folder, &Error::from(ErrorKind::PermissionDenied));
+        assert!(denied.ends_with("can't be written to."), "{denied}");
+        let readonly = save_problem(folder, &Error::from(ErrorKind::ReadOnlyFilesystem));
+        assert_eq!(readonly, denied);
     }
 }

@@ -1,5 +1,5 @@
 //! The thumbnail at the bottom right after a capture: click opens the picture, dragging drops the file into
-//! an app. It goes after five seconds, or once the pointer leaves it.
+//! an app. It goes five seconds after it appears, whatever the pointer or the desktop does meanwhile.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -53,6 +53,7 @@ pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<P
     column.append(&label);
     window.set_child(Some(&column));
 
+    let state = Rc::new(RefCell::new(Life::default()));
     if let Some(path) = path {
         let file = gio::File::for_path(&path);
         frame.set_cursor_from_name(Some("pointer"));
@@ -75,7 +76,11 @@ pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<P
             &gdk::FileList::from_array(&[file]).to_value(),
         )));
         let paintable = texture.clone();
-        drag.connect_drag_begin(move |source, _| source.set_icon(Some(&paintable), 24, 24));
+        let life = state.clone();
+        drag.connect_drag_begin(move |source, _| {
+            life.borrow_mut().dragging = true;
+            source.set_icon(Some(&paintable), 24, 24)
+        });
         let weak = window.downgrade();
         drag.connect_drag_end(move |_, _, _| {
             if let Some(window) = weak.upgrade() {
@@ -85,33 +90,39 @@ pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<P
         frame.add_controller(drag);
     }
 
-    // Closing waits while the pointer is over it, then gives a moment more.
-    let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
-    let arm = {
-        let (timer, weak) = (timer.clone(), window.downgrade());
-        move |after: Duration| {
-            if let Some(old) = timer.borrow_mut().take() {
-                old.remove();
-            }
-            let (weak, slot) = (weak.clone(), timer.clone());
-            *timer.borrow_mut() = Some(glib::timeout_add_local_once(after, move || {
-                slot.borrow_mut().take();
-                if let Some(window) = weak.upgrade() {
-                    window.close();
-                }
-            }));
-        }
-    };
-    let hover = gtk::EventControllerMotion::new();
-    let slot = timer.clone();
-    hover.connect_enter(move |_, _, _| {
-        if let Some(old) = slot.borrow_mut().take() {
-            old.remove();
+    // One timer, started now and never put off: a pointer resting where the thumbnail appears, or sent in and out of it by
+    // the desktop's own animations, would otherwise keep it up for good. Only a drag out of it holds it, until it ends.
+    let (held, weak) = (state.clone(), window.downgrade());
+    glib::timeout_add_local_once(SHOWN, move || {
+        if held.borrow_mut().expire()
+            && let Some(window) = weak.upgrade()
+        {
+            window.close();
         }
     });
-    let rearm = arm.clone();
-    hover.connect_leave(move |_| rearm(Duration::from_millis(1500)));
-    column.add_controller(hover);
-    arm(SHOWN);
     window.present();
+}
+
+/// Whether the thumbnail may go when its time is up.
+#[derive(Default)]
+struct Life {
+    dragging: bool,
+}
+
+impl Life {
+    /// The time is up: true if it goes now.
+    fn expire(&mut self) -> bool {
+        !self.dragging
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_goes_when_its_time_is_up_unless_it_is_being_dragged_out() {
+        assert!(Life::default().expire());
+        assert!(!Life { dragging: true }.expire());
+    }
 }
