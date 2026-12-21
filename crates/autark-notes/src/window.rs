@@ -1925,6 +1925,54 @@ mod widgets {
         a_typed_title_is_kept_on_ctrl_n_and_a_refused_one_says_why(&app);
         an_empty_new_note_goes_when_the_window_closes(&app);
         a_save_that_changes_nothing_shown_leaves_the_lists_be(&app);
+        a_note_draws_its_tasks_and_tables_and_fits_half_a_screen(&app);
+    }
+
+    /// Tasks are real check boxes that write back to the text, a table is a grid, a first heading that says what the
+    /// title does is not shown twice, and the window is no wider than half of a 1920 px screen.
+    fn a_note_draws_its_tasks_and_tables_and_fits_half_a_screen(app: &gtk::Application) {
+        let text =
+            "# Shopping\n\n- [x] Milk\n- [ ] Tea\n\n| Item | Qty |\n|---|---|\n| Tea | 2 |\n";
+        // The sizes are the stylesheet's.
+        crate::load_css();
+        let root = vault("drawn", &[("Shopping.md", text)]);
+        let notes = notes(app, &root);
+        notes.open("Shopping.md");
+        settle();
+        let (checks, tables) = notes.editor.drawn();
+        assert_eq!(
+            checks
+                .iter()
+                .map(|check| check.is_active())
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(tables, 1);
+        let buffer = &notes.editor.buffer;
+        let hidden = buffer.tag_table().lookup("hidden").expect("a hidden tag");
+        assert!(
+            buffer.iter_at_offset(5).has_tag(&hidden),
+            "the heading that repeats the title is shown twice"
+        );
+        // Ticking the box rewrites the task; the box stays in step with the text.
+        checks[1].set_active(true);
+        settle();
+        assert!(
+            notes.editor.text().contains("- [x] Tea"),
+            "{}",
+            notes.editor.text()
+        );
+        assert!(notes.editor.drawn().0.iter().all(|check| check.is_active()));
+        // Changing the title to say something else brings the heading back.
+        notes.editor.title.set_text("Groceries");
+        settle();
+        assert!(!buffer.iter_at_offset(5).has_tag(&hidden));
+        let (min, _, _, _) = notes
+            .window
+            .child()
+            .expect("a window with contents")
+            .measure(gtk::Orientation::Horizontal, -1);
+        assert!(min <= 960, "the window is {min} px wide at least");
     }
 
     fn current(notes: &Notes) -> Option<String> {
