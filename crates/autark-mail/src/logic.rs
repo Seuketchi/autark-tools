@@ -52,6 +52,9 @@ pub struct Listing {
     query: String,
     /// Whether the folder (or the search) holds older messages than the ones listed.
     more: bool,
+    /// Whether the list for this folder and search could not be fetched: nothing is listed, and the same search
+    /// is not "already done".
+    failed: bool,
 }
 
 impl Listing {
@@ -61,6 +64,7 @@ impl Listing {
         self.rows.clear();
         self.query.clear();
         self.more = false;
+        self.failed = false;
         self.folder_loads += 1;
         self.message_loads += 1;
         self.folder_loads
@@ -72,6 +76,7 @@ impl Listing {
         self.rows.clear();
         self.query.clear();
         self.more = false;
+        self.failed = false;
         self.folder_loads += 1;
         self.message_loads += 1;
     }
@@ -131,6 +136,8 @@ impl Listing {
     /// of the page's messages were not listed before.
     pub fn refresh(&mut self, page: Page) -> Option<usize> {
         let (account, folder) = self.open.clone()?;
+        // A list that could not be fetched is mended by this one, even when it is as empty as that was.
+        let was_failed = std::mem::take(&mut self.failed);
         let fresh = page.summaries;
         // A page that is not the whole folder reaches down to its last message; what is listed below is kept.
         let edge = if page.more {
@@ -156,7 +163,7 @@ impl Listing {
             && top.iter().zip(&fresh).all(|(old, new)| {
                 old.summary.uid == new.uid && old.summary.is_seen() == new.is_seen()
             });
-        if same && more == self.more {
+        if same && more == self.more && !was_failed {
             return None;
         }
         let arrived = fresh
@@ -204,6 +211,23 @@ impl Listing {
 
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_owned();
+    }
+
+    /// Notes that the list could not be fetched (if `ticket` is still the latest), so the same search can be asked again.
+    pub fn mark_failed(&mut self, ticket: u32) {
+        if ticket == self.folder_loads {
+            self.failed = true;
+        }
+    }
+
+    /// Whether the last fetch of this list failed.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether the list on show is the answer to `query`: a search that failed is not an answer to anything.
+    pub fn shows(&self, query: &str) -> bool {
+        !self.failed && self.query == query
     }
 
     /// The row at `index` to open, with the ticket its message must bring; none while the folder loads.
@@ -579,31 +603,93 @@ pub fn safe_url(raw: &str) -> Option<String> {
     }
 }
 
-/// The host in an address as it is written, whether in full (`https://user@Shop.example.com:8443/x`) or bare
-/// (`www.shop.example.com/x`): lower case, without `www.`, port, userinfo or a closing dot. `None` if the text is
-/// not a web address a person would read as one (no dot, or the ending is not letters).
-fn web_host(text: &str) -> Option<String> {
-    let text = text
-        .trim()
-        .trim_matches(['<', '>', '(', ')', '"', '\'', ',', ';']);
-    let lower = text.to_ascii_lowercase();
-    let rest = lower
+/// Characters that draw nothing and only hide what a link's words say: zero-width and joiner marks, directional
+/// controls, the soft hyphen, the byte-order mark.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// The host of an address as a browser would take it, whatever it looks like: lower case, without `www.`, port,
+/// userinfo or a closing dot, and an IPv6 address in its brackets. A `\` counts as a `/` (a browser reads
+/// `https://evil.example\@paypal.com` as a link to evil.example), and the marks that draw nothing are dropped.
+fn raw_host(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect::<String>()
+        .to_lowercase();
+    let text = text.trim();
+    let rest = text
         .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .unwrap_or(&lower);
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(text);
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     // What stands before the last `@` is a login, not the place the link goes (`https://shop.com@evil.example`).
     let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = match host_port.rsplit_once(':') {
-        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
-        _ => host_port,
+    let host = if host_port.starts_with('[') {
+        // `[::1]` or `[::1]:8080`
+        &host_port[..host_port.find(']').map_or(host_port.len(), |end| end + 1)]
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+            _ => host_port,
+        }
     };
     let host = host.trim_end_matches('.');
     let host = host.strip_prefix("www.").unwrap_or(host);
-    let mut labels = host.split('.');
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// The host in words a person typed or an address as written, if it reads as a web address: a name with dots whose
+/// last part is letters (so not `v1.2`, an IP or `localhost`). Punctuation around it (`(`, `“`, `…`, `[`, `.`) is
+/// not part of it.
+fn web_host(text: &str) -> Option<String> {
+    let text: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let text = text.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '<' | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '…'
+                | '«'
+                | '»'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '‹'
+                | '›'
+                | '„'
+        )
+    });
+    let host = raw_host(text)?;
     let last = host.rsplit('.').next()?;
     let fine = host.contains('.')
-        && labels.all(|label| {
+        && host.split('.').all(|label| {
             !label.is_empty()
                 && label
                     .chars()
@@ -611,24 +697,28 @@ fn web_host(text: &str) -> Option<String> {
         })
         && (2..=24).contains(&last.chars().count())
         && last.chars().all(char::is_alphabetic);
-    fine.then(|| host.to_owned())
+    fine.then_some(host)
 }
 
 /// A hint for a link whose words look like one web address while it goes to another: `Some(what to say)` when
-/// `shown` (the link's visible words) is a single address on a site other than where `url` leads. A link to the
-/// same site, or to a subdomain of it either way round (`paypal.com` and `www.paypal.com`, `mail.example.org` and
-/// `example.org`), is fine, as is any link whose words are no address at all.
+/// `shown` (the link's visible words) is a single address on a site other than where `url` leads, including a
+/// link to a bare IP address, a name with no dot or `[::1]`. A link to the same site, or to a subdomain of it
+/// either way round (`paypal.com` and `www.paypal.com`, `mail.example.org` and `example.org`), is fine, as is any
+/// link whose words are no address at all.
 pub fn link_warning(shown: &str, url: &str) -> Option<String> {
+    let shown: String = shown.chars().filter(|c| !is_invisible(*c)).collect();
     let shown = shown.trim();
+    // Words with a space in them are a sentence, not an address (the break is checked on the words as they stand).
     if shown.is_empty() || shown.chars().any(char::is_whitespace) {
         return None;
     }
     // Only a web link is compared: `mailto:` and the rest have no site to differ.
-    let lower = url.to_ascii_lowercase();
+    let lower = url.trim().to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return None;
     }
-    let (said, goes) = (web_host(shown)?, web_host(url)?);
+    let said = web_host(shown)?;
+    let goes = raw_host(url)?;
     let same =
         said == goes || goes.ends_with(&format!(".{said}")) || said.ends_with(&format!(".{goes}"));
     (!same).then(|| format!("Careful: the words say {said}, but this link goes to {goes}."))
@@ -1282,6 +1372,34 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_failed_can_be_asked_again() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_folder(0, "INBOX");
+        listing.fill_page(ticket, page(&[3, 2, 1], false));
+        assert!(listing.shows(""));
+        // The search is asked for and the server cannot answer.
+        let search = listing.open_folder(0, "INBOX");
+        listing.set_query("tax");
+        assert!(
+            listing.shows("tax"),
+            "while it is on its way it is what is asked"
+        );
+        listing.mark_failed(search);
+        assert!(listing.failed() && listing.rows().is_empty());
+        assert!(!listing.shows("tax"), "the same words must go out again");
+        assert!(
+            !listing.shows(""),
+            "and emptying the box must list the folder"
+        );
+        // A late failure of an older ask says nothing about the newer one.
+        let again = listing.open_folder(0, "INBOX");
+        listing.mark_failed(search);
+        assert!(!listing.failed());
+        assert!(listing.fill_page(again, page(&[2], false)));
+        assert!(listing.shows(""));
+    }
+
+    #[test]
     fn a_size_is_said_in_the_unit_that_fits() {
         assert_eq!(size_text(0), "0 B");
         assert_eq!(size_text(1023), "1023 B");
@@ -1346,6 +1464,58 @@ mod tests {
             ("https://example.org.", "https://example.org/"),
         ] {
             assert_eq!(link_warning(shown, url), None, "{shown} {url}");
+        }
+        // A link to an IP address, a name with no dot or a loopback address is not the site the words name.
+        for url in [
+            "http://192.0.2.7/login",
+            "https://203.0.113.5:8443/",
+            "http://intranet/paypal",
+            "http://localhost:8080/",
+            "http://[::1]/",
+            "http://[2001:db8::1]:8080/x",
+        ] {
+            let said = link_warning("https://paypal.com/login", url);
+            assert!(said.is_some(), "{url}");
+        }
+        let said = link_warning("paypal.com", "http://[::1]:8080/x").unwrap();
+        assert!(said.contains("[::1]"), "{said}");
+        // A backslash is a slash to a browser: this goes to evil.example, whatever stands after it.
+        for url in [
+            "https://evil.example\\@paypal.com/",
+            "https://evil.example\\.paypal.com/",
+            "http://evil.example\\login@paypal.com",
+        ] {
+            let said = link_warning("paypal.com", url);
+            assert!(
+                said.as_deref()
+                    .is_some_and(|text| text.contains("evil.example")),
+                "{url} {said:?}"
+            );
+        }
+        // Marks that draw nothing in the words do not hide the address, and neither does punctuation around it.
+        for shown in [
+            "pay\u{200B}pal.com",
+            "paypal\u{2060}.\u{FEFF}com",
+            "\u{202E}paypal.com",
+            "paypal.com\u{00AD}",
+            "…paypal.com…",
+            "«paypal.com»",
+            "[paypal.com]",
+            "(https://www.paypal.com/login)",
+            "“paypal.com”",
+            "paypal.com:",
+        ] {
+            let said = link_warning(shown, "https://evil.example/");
+            assert!(
+                said.as_deref()
+                    .is_some_and(|text| text.contains("paypal.com")),
+                "{shown:?} {said:?}"
+            );
+            assert_eq!(
+                link_warning(shown, "https://www.paypal.com/x"),
+                None,
+                "{shown:?}"
+            );
         }
         // Words that are no address, or a link that is no web link, say nothing.
         for (shown, url) in [

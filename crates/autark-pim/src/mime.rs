@@ -78,7 +78,8 @@ pub struct Attachment {
 }
 
 /// The type to send a file under, from its name's ending; anything not known goes as `application/octet-stream`,
-/// which a mail app saves instead of trying to show.
+/// which a mail app saves instead of trying to show. Web pages and SVG (which can hold script) are never named as
+/// what they are, for that reason.
 pub fn content_type_for(name: &str) -> &'static str {
     let ending = name
         .rsplit_once('.')
@@ -87,7 +88,6 @@ pub fn content_type_for(name: &str) -> &'static str {
     match ending.as_str() {
         "txt" | "log" | "md" => "text/plain",
         "csv" => "text/csv",
-        "html" | "htm" => "text/html",
         "pdf" => "application/pdf",
         "zip" => "application/zip",
         "json" => "application/json",
@@ -95,7 +95,6 @@ pub fn content_type_for(name: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        "svg" => "image/svg+xml",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xls" => "application/vnd.ms-excel",
@@ -507,7 +506,10 @@ pub fn build(message: &Outgoing) -> String {
     ));
     out.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{text}\r\n"));
     for attachment in &message.attachments {
-        let name = encode_word(&attachment.name).replace('"', "'");
+        // A quote or a backslash in a plain name would end the quoted string early or escape its end.
+        let name = encode_word(&attachment.name)
+            .replace('"', "'")
+            .replace('\\', "_");
         out.push_str(&format!(
             "--{boundary}\r\nContent-Type: {}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
             attachment.content_type,
@@ -529,6 +531,10 @@ mod tests {
         assert_eq!(content_type_for("Makefile"), "application/octet-stream");
         assert_eq!(content_type_for("a.weird"), "application/octet-stream");
         assert_eq!(content_type_for(".png"), "image/png");
+        // Pages and SVG can run script where they are opened: they go as opaque files.
+        for name in ["page.html", "a.HTM", "logo.svg"] {
+            assert_eq!(content_type_for(name), "application/octet-stream", "{name}");
+        }
     }
 
     #[test]
@@ -569,6 +575,18 @@ mod tests {
             ..Outgoing::default()
         });
         assert!(plain.contains("filename=\"a'b.txt\""), "{plain}");
+        // A name ending in a backslash cannot escape the closing quote.
+        let slash = build(&Outgoing {
+            attachments: vec![Attachment {
+                name: "ends\\".into(),
+                content_type: "text/plain".into(),
+                data: b"x".to_vec(),
+            }],
+            message_id: "<4@x>".into(),
+            ..Outgoing::default()
+        });
+        assert!(slash.contains("filename=\"ends_\""), "{slash}");
+        assert!(!slash.contains('\\'), "{slash}");
     }
 
     #[test]

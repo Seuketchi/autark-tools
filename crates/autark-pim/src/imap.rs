@@ -316,13 +316,27 @@ impl<S: Io> Imap<S> {
             .write_all(head.as_bytes())
             .and_then(|()| self.stream.flush())
             .map_err(|err| format!("writing to the server: {err}"))?;
-        let go = self.line()?;
-        if !go.starts_with(b"+") {
-            // The server answered with its refusal (no UTF-8 search, say) instead of waiting for the words.
-            return Err(format!(
-                "the server refused the search: {}",
-                String::from_utf8_lossy(&go).trim()
-            ));
+        // The server may say other things first (`* 3 EXISTS` when mail comes in), and those are not the go-ahead:
+        // read until the `+`, or the tagged answer that is the server turning the search down.
+        loop {
+            let reply = self.line()?;
+            if reply.starts_with(b"+") {
+                break;
+            }
+            if let Some(status) = reply.strip_prefix(format!("{tag} ").as_bytes()) {
+                // A refusal (no UTF-8 search, say) leaves the connection in step: the server is not waiting for the words.
+                return Err(format!(
+                    "the server refused the search: {}",
+                    String::from_utf8_lossy(status).trim()
+                ));
+            }
+            if reply.starts_with(b"* BYE") || !reply.starts_with(b"* ") {
+                // Anything else and the two are out of step: the session must not be used again.
+                return Err(format!(
+                    "the server closed the connection (it said {:?} where a go-ahead was due)",
+                    String::from_utf8_lossy(&reply)
+                ));
+            }
         }
         self.stream
             .write_all(words.as_bytes())
@@ -831,6 +845,38 @@ mod tests {
         imap.select("INBOX").unwrap();
         let why = imap.search_text("naïve").unwrap_err();
         assert!(why.contains("refused the search"), "{why}");
+    }
+
+    #[test]
+    fn mail_arriving_before_the_go_ahead_does_not_end_the_search() {
+        // The server tells of new mail before it says `+`: that is read past, and the search goes on.
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK selected\r\n* 3 EXISTS\r\n* 1 RECENT\r\n+ go on\r\n* SEARCH 4\r\nA3 OK searched\r\n"
+        ));
+        imap.select("INBOX").unwrap();
+        assert_eq!(imap.search_text("café").unwrap(), vec![4]);
+        assert!(sent(&imap).ends_with("café\r\n"));
+    }
+
+    #[test]
+    fn a_go_ahead_that_never_comes_drops_the_session() {
+        let mut imap = session(&format!("{OPEN}A2 OK selected\r\nsomething odd\r\n"));
+        imap.select("INBOX").unwrap();
+        let why = imap.search_text("café").unwrap_err();
+        assert!(is_lost(&why), "{why}");
+        let mut bye = session(&format!("{OPEN}A2 OK selected\r\n* BYE going away\r\n"));
+        bye.select("INBOX").unwrap();
+        assert!(is_lost(&bye.search_text("café").unwrap_err()));
+        // The server turning the search down is not a lost connection: the session stays.
+        let mut no = session(&format!(
+            "{OPEN}A2 OK selected\r\n* 3 EXISTS\r\nA3 BAD no literals here\r\n"
+        ));
+        no.select("INBOX").unwrap();
+        let why = no.search_text("café").unwrap_err();
+        assert!(
+            why.contains("refused the search") && !is_lost(&why),
+            "{why}"
+        );
     }
 
     #[test]

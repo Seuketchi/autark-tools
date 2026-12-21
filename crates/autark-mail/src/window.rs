@@ -312,7 +312,7 @@ impl Mail {
                 // Typing waits for Enter (a server's search can take a while); emptying the box lists the folder.
                 if entry.text().trim().is_empty()
                     && !me.clearing.get()
-                    && !me.listing.borrow().query().is_empty()
+                    && !me.listing.borrow().shows("")
                 {
                     me.run_search();
                 }
@@ -409,7 +409,10 @@ impl Mail {
                 }
                 if me.showing_drafts.get() {
                     me.draw_drafts();
-                } else if me.listing.borrow().rows().is_empty() && !me.entries.borrow().is_empty() {
+                } else if me.listing.borrow().rows().is_empty()
+                    && !me.listing.borrow().failed()
+                    && !me.entries.borrow().is_empty()
+                {
                     me.draw_list();
                 }
             }
@@ -731,8 +734,27 @@ impl Mail {
                     me.draw_list();
                 }
                 Err(why) => {
-                    // Nothing is listed: say why in the list's place too, so a search that failed is not an empty folder.
+                    // Nothing is listed: say why in the list's place too, so a search that failed is not an empty
+                    // folder, and let it be asked again (Enter in the box, or the button here).
+                    me.listing.borrow_mut().mark_failed(ticket);
                     me.say(&why, true);
+                    me.list.remove_all();
+                    let again = gtk::Button::with_label("Try again");
+                    let (weak, account, folder, query) =
+                        (Rc::downgrade(&me), account, folder, query);
+                    again.connect_clicked(move |_| {
+                        if let Some(me) = weak.upgrade() {
+                            me.load_folder(account, folder.clone(), query.clone());
+                        }
+                    });
+                    me.list_state(
+                        "dialog-warning-symbolic",
+                        &logic::plain_error(&why),
+                        Some(&again),
+                    );
+                    if let Some(row) = me.list.last_child() {
+                        row.set_tooltip_text(Some(&why));
+                    }
                 }
             }
         });
@@ -756,8 +778,9 @@ impl Mail {
                 None => return,
             }
         };
+        // Asking for what is listed does nothing; a search that failed is not listed, so Enter asks again.
         let query = self.search.text().trim().to_owned();
-        if query == self.listing.borrow().query() {
+        if self.listing.borrow().shows(&query) {
             return;
         }
         self.load_folder(account, folder, query);

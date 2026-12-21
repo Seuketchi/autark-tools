@@ -2,6 +2,7 @@
 //! closed compose window, a closed Mail or a crash never loses the text. A draft's file goes when it is sent or
 //! discarded. Also how a draft starts: new, a reply, or a forward with the message's attachments.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use autark_pim::mime::{Address, Attachment, Message, Outgoing};
@@ -131,16 +132,28 @@ pub fn read_attachment(path: &Path, attached: usize) -> Result<Attachment, Strin
     if attached.saturating_add(size) > MAX_ATTACHED {
         return Err(too_big(attached.saturating_add(size)));
     }
-    let data = std::fs::read(path).map_err(|err| format!("Couldn't read {name}: {err}"))?;
-    // The file may have grown since it was measured.
-    if attached.saturating_add(data.len()) > MAX_ATTACHED {
-        return Err(too_big(attached.saturating_add(data.len())));
-    }
+    // A file that has grown since it was measured (or a size that lied, as a pipe or a file in /proc does) is
+    // stopped one byte past the room, not read to the end.
+    let room = MAX_ATTACHED.saturating_sub(attached);
+    let file = std::fs::File::open(path).map_err(|err| format!("Couldn't read {name}: {err}"))?;
+    let Some(data) =
+        read_up_to(file, room).map_err(|err| format!("Couldn't read {name}: {err}"))?
+    else {
+        return Err(too_big(attached.saturating_add(room).saturating_add(1)));
+    };
     Ok(Attachment {
         content_type: autark_pim::mime::content_type_for(&name).to_owned(),
         name,
         data,
     })
+}
+
+/// All of `reader` if it holds `room` bytes or fewer; `None` as soon as it holds more, having read one byte past `room`
+/// and no further.
+fn read_up_to(reader: impl Read, room: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    reader.take(room as u64 + 1).read_to_end(&mut data)?;
+    Ok((data.len() <= room).then_some(data))
 }
 
 /// The bytes of the files already attached.
@@ -358,6 +371,21 @@ mod tests {
         let why = read_attachment(&dir.join("two.bin"), MAX_ATTACHED - (2 << 20) + 1).unwrap_err();
         assert!(why.contains("too big") && why.contains("18 MB"), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reading_stops_one_byte_past_the_room() {
+        // A reader with no end is stopped at once; one that fits is read whole.
+        assert_eq!(read_up_to(std::io::repeat(7), 1000).unwrap(), None);
+        assert_eq!(
+            read_up_to(&b"abc"[..], 3).unwrap().as_deref(),
+            Some(&b"abc"[..])
+        );
+        assert_eq!(read_up_to(&b"abcd"[..], 3).unwrap(), None);
+        assert_eq!(read_up_to(&b""[..], 0).unwrap().as_deref(), Some(&b""[..]));
+        // A file with no size to go by (here /dev/zero) is refused before it is read at all.
+        let why = read_attachment(Path::new("/dev/zero"), 0).unwrap_err();
+        assert!(why.contains("isn't a file"), "{why}");
     }
 
     #[test]

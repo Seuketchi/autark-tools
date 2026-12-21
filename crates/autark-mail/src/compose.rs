@@ -43,6 +43,11 @@ pub struct Compose {
     attachments: RefCell<Vec<Attachment>>,
     files: gtk::FlowBox,
     error: gtk::Label,
+    send: gtk::Button,
+    /// Files are being read in: Send waits, so what goes out holds every file picked.
+    reading: Cell<bool>,
+    /// The message is on its way out.
+    sending: Cell<bool>,
     dir: PathBuf,
     /// Edited since the window opened.
     changed: Cell<bool>,
@@ -132,6 +137,10 @@ impl Compose {
 
     /// Reads `paths` and attaches them one by one, the files already attached counting against the limit.
     async fn attach_files(self: &Rc<Self>, paths: Vec<PathBuf>) {
+        if self.reading.replace(true) {
+            return;
+        }
+        self.send.set_sensitive(false);
         let mut said = Vec::new();
         for path in paths {
             let held = drafts::attached_size(&self.attachments.borrow());
@@ -145,6 +154,10 @@ impl Compose {
             }
         }
         self.error.set_text(&said.join("\n"));
+        self.reading.set(false);
+        if !self.sending.get() {
+            self.send.set_sensitive(true);
+        }
     }
 
     /// The attached files, each with a button to take it off.
@@ -287,6 +300,9 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
         attachments: RefCell::new(draft.attachments.clone()),
         files,
         error,
+        send: send.clone(),
+        reading: Cell::new(false),
+        sending: Cell::new(false),
         dir: drafts::dir(),
         changed: Cell::new(false),
         kept: Cell::new(reopened),
@@ -396,6 +412,10 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
         let Some(mail) = me.mail.upgrade() else {
             return;
         };
+        if me.reading.get() {
+            me.error.set_text("Wait for the files to finish attaching.");
+            return;
+        }
         let draft = me.draft();
         let account = me.accounts[draft.account].clone();
         let message = draft.outgoing(&account.email, logic::message_id(&new_id(), &account.email));
@@ -404,6 +424,7 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
             return;
         }
         button.set_sensitive(false);
+        me.sending.set(true);
         me.error.set_text("Sending…");
         let button = button.clone();
         glib::spawn_future_local(async move {
@@ -415,7 +436,8 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
                 }
                 Err(why) => {
                     me.error.set_text(&why);
-                    button.set_sensitive(true);
+                    me.sending.set(false);
+                    button.set_sensitive(!me.reading.get());
                 }
             }
         });
