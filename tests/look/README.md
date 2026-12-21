@@ -42,6 +42,8 @@ identical except for the bar's clock text.
   live. `WIDGETS=1` adds the desktop clock and calendar. For example
   `LOOK=frost NIGHT=0 NAME=auto-flip-night WIDGETS=1 STEPS='night:1;sleep:2' tests/look/shoot.sh desktop auto`
   (it needs `cargo build -p autark-common --example write_gtk_settings` too).
+- `title-bars.sh <name> [light|dark] [decoration.ini]` shoots the title bar Wayfire draws for a window that asks for one
+  (two foot windows), with Wayfire's defaults or with a `[decoration]` file such as `data/wayfire/decoration.ini`.
 - `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
 - `out/` is ignored.
 
