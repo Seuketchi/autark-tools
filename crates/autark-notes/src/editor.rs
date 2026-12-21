@@ -14,6 +14,9 @@ use crate::markdown::{self, Span, Style};
 /// A handler set once by the window.
 pub type Callback<T> = RefCell<Option<Box<dyn Fn(T)>>>;
 
+/// A tag over a stretch of the text: start and end in characters, and the tag's name.
+type Mark = (usize, usize, &'static str);
+
 pub struct Editor {
     pub widget: gtk::ScrolledWindow,
     pub title: gtk::Entry,
@@ -30,6 +33,10 @@ pub struct Editor {
     /// What the find bar looks for, and where it was found, as character ranges.
     query: RefCell<String>,
     matches: RefCell<Vec<(usize, usize)>>,
+    /// The tags the text was last given, and the edits since, so a key restyles only what it changed.
+    painted: RefCell<Vec<Mark>>,
+    edit: Cell<Option<Edit>>,
+    edits: Cell<usize>,
     on_edit: Callback<()>,
     on_link: Callback<(String, bool)>,
     on_rename: Callback<String>,
@@ -70,6 +77,9 @@ impl Editor {
             pressed: RefCell::default(),
             query: RefCell::default(),
             matches: RefCell::default(),
+            painted: RefCell::default(),
+            edit: Cell::default(),
+            edits: Cell::new(0),
             on_edit: RefCell::default(),
             on_link: RefCell::default(),
             on_rename: RefCell::default(),
@@ -79,6 +89,23 @@ impl Editor {
     }
 
     fn connect(self: &Rc<Self>) {
+        // Where each edit is, for the restyle that follows it.
+        let weak = Rc::downgrade(self);
+        self.buffer.connect_insert_text(move |_, at, text| {
+            if let Some(editor) = weak.upgrade() {
+                editor.edited(at.offset() as usize, 0, text.chars().count());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.buffer.connect_delete_range(move |_, start, end| {
+            if let Some(editor) = weak.upgrade() {
+                editor.edited(
+                    start.offset() as usize,
+                    (end.offset() - start.offset()) as usize,
+                    0,
+                );
+            }
+        });
         let weak = Rc::downgrade(self);
         self.buffer.connect_changed(move |_| {
             let Some(editor) = weak.upgrade() else { return };
@@ -203,7 +230,7 @@ impl Editor {
         self.buffer.place_cursor(&self.buffer.start_iter());
         self.loading.set(false);
         self.editing.set(None);
-        self.highlight();
+        self.restyle(true);
         self.widget.vadjustment().set_value(0.0);
     }
 
@@ -215,7 +242,7 @@ impl Editor {
         self.buffer
             .place_cursor(&self.buffer.iter_at_offset(offset));
         self.loading.set(false);
-        self.highlight();
+        self.restyle(true);
     }
 
     pub fn text(&self) -> String {
@@ -223,44 +250,53 @@ impl Editor {
         self.buffer.text(&start, &end, true).into()
     }
 
+    fn edited(&self, at: usize, removed: usize, inserted: usize) {
+        self.edit.set(Some((at, removed, inserted)));
+        self.edits.set(self.edits.get() + 1);
+    }
+
+    /// Restyles what changed since the last time.
     pub fn highlight(&self) {
+        self.restyle(false);
+    }
+
+    /// Styles the text, all of it when `everything` (a note just loaded), otherwise only the part an edit or a move
+    /// of the cursor changed.
+    fn restyle(&self, everything: bool) {
         let (start, end) = self.buffer.bounds();
-        self.buffer.remove_all_tags(&start, &end);
-        let text = self.buffer.text(&start, &end, true);
+        let text: String = self.buffer.text(&start, &end, true).into();
         let spans = markdown::spans(&text, self.editing.get());
-        for span in &spans {
-            let name = match span.style {
-                Style::Heading(1) => "h1",
-                Style::Heading(2) => "h2",
-                Style::Heading(_) => "h3",
-                Style::Bold => "bold",
-                Style::Italic => "italic",
-                Style::Code => "code",
-                Style::Quote => "quote",
-                Style::Link(_) => "link",
-                Style::Tag => "tag",
-                Style::Marker => "marker",
-                Style::Hidden => "hidden",
-                Style::Bullet => "bullet",
-                Style::Checkbox(_) => "checkbox",
-                Style::Done => "done",
-            };
-            let (from, to) = (
-                self.buffer.iter_at_offset(span.start as i32),
-                self.buffer.iter_at_offset(span.end as i32),
+        let matches = find_all(&text, &self.query.borrow());
+        let marks: Vec<Mark> = spans
+            .iter()
+            .map(|span| (span.start, span.end, tag_name(&span.style)))
+            .chain(matches.iter().map(|&(start, end)| (start, end, "match")))
+            .collect();
+        let edits = self.edits.replace(0);
+        let edit = self.edit.take();
+        let range = if everything || edits > 1 {
+            Some((0, text.chars().count()))
+        } else {
+            restyle_range(&self.painted.borrow(), &marks, edit)
+        };
+        if let Some((from, to)) = range {
+            self.buffer.remove_all_tags(
+                &self.buffer.iter_at_offset(from as i32),
+                &self.buffer.iter_at_offset(to as i32),
             );
-            self.buffer.apply_tag_by_name(name, &from, &to);
+            for &(start, end, name) in &marks {
+                if start < end && start <= to && end >= from {
+                    self.buffer.apply_tag_by_name(
+                        name,
+                        &self.buffer.iter_at_offset(start as i32),
+                        &self.buffer.iter_at_offset(end as i32),
+                    );
+                }
+            }
         }
         self.spans.replace(spans);
-        let matches = find_all(&text, &self.query.borrow());
-        for &(start, end) in &matches {
-            self.buffer.apply_tag_by_name(
-                "match",
-                &self.buffer.iter_at_offset(start as i32),
-                &self.buffer.iter_at_offset(end as i32),
-            );
-        }
         self.matches.replace(matches);
+        self.painted.replace(marks);
     }
 
     /// Marks every place `query` appears, ignoring case, and returns how many there are.
@@ -417,6 +453,64 @@ impl Editor {
     }
 }
 
+fn tag_name(style: &Style) -> &'static str {
+    match style {
+        Style::Heading(1) => "h1",
+        Style::Heading(2) => "h2",
+        Style::Heading(_) => "h3",
+        Style::Bold => "bold",
+        Style::Italic => "italic",
+        Style::Code => "code",
+        Style::Quote => "quote",
+        Style::Link(_) => "link",
+        Style::Tag => "tag",
+        Style::Marker => "marker",
+        Style::Hidden => "hidden",
+        Style::Bullet => "bullet",
+        Style::Checkbox(_) => "checkbox",
+        Style::Done => "done",
+    }
+}
+
+/// One edit of the text: where it was, in characters, how many it removed and how many it put there.
+type Edit = (usize, usize, usize);
+
+/// The stretch of the text (in characters) to restyle after `edit`, when it was styled with `old` and is now to have
+/// `new`: the edited text, and every tag that isn't the same on both sides once the text after the edit has moved.
+/// `None` when nothing changed. Tags outside it are already right where they are.
+fn restyle_range(old: &[Mark], new: &[Mark], edit: Option<Edit>) -> Option<(usize, usize)> {
+    let (at, removed, inserted) = edit.unwrap_or((usize::MAX, 0, 0));
+    // Where an old offset is now: before the edit it stays, after it moves with the text, inside it goes to the start.
+    let moved = |offset: usize| {
+        if offset <= at {
+            offset
+        } else if offset >= at + removed {
+            offset - removed + inserted
+        } else {
+            at
+        }
+    };
+    let old: Vec<Mark> = old
+        .iter()
+        .map(|&(start, end, name)| (moved(start), moved(end), name))
+        .collect();
+    let front = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let back = old[front..]
+        .iter()
+        .rev()
+        .zip(new[front..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let changed = old[front..old.len() - back]
+        .iter()
+        .chain(&new[front..new.len() - back]);
+    let mut range = (inserted > 0).then_some((at, at + inserted));
+    for &(start, end, _) in changed {
+        range = Some(range.map_or((start, end), |(from, to)| (from.min(start), to.max(end))));
+    }
+    range
+}
+
 /// Where `query` appears in `text`, ignoring case, as character ranges that don't overlap.
 fn find_all(text: &str, query: &str) -> Vec<(usize, usize)> {
     let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
@@ -538,7 +632,111 @@ fn colour_tags(buffer: &gtk::TextBuffer, palette: &Palette) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Paint, find_all, tag_colours};
+    use super::{Mark, Paint, find_all, restyle_range, tag_colours, tag_name};
+    use crate::markdown;
+    use std::collections::BTreeSet;
+
+    /// The tags each character has, as the buffer keeps them.
+    type Tags = Vec<BTreeSet<&'static str>>;
+
+    fn marks(text: &str, editing: Option<usize>) -> Vec<Mark> {
+        markdown::spans(text, editing)
+            .iter()
+            .map(|span| (span.start, span.end, tag_name(&span.style)))
+            .collect()
+    }
+
+    fn paint(tags: &mut Tags, marks: &[Mark], from: usize, to: usize) {
+        for &(start, end, name) in marks {
+            if start < end && start <= to && end >= from {
+                for set in &mut tags[start..end] {
+                    set.insert(name);
+                }
+            }
+        }
+    }
+
+    fn line_of(text: &str, at: usize) -> usize {
+        text.chars().take(at).filter(|c| *c == '\n').count()
+    }
+
+    /// Every edit, at every place in a note, styled only where `restyle_range` says, ends with the tags a full
+    /// restyle would give, whether inserted text takes the tags around it or none.
+    #[test]
+    fn restyling_what_changed_matches_restyling_everything() {
+        let note = "# Plan\nSome **bold** and *it* with [[Link]] #tag\n- [ ] task\n> quote `code`\n```\nfenced\n```\nend";
+        let chars: Vec<char> = note.chars().collect();
+        for insert in ["x", "*", "**", "\n", "[[", "]", "#", "```", ""] {
+            for at in 0..=chars.len() {
+                for deleted in [0, 1, 3] {
+                    if (insert.is_empty() && deleted == 0) || at + deleted > chars.len() {
+                        continue;
+                    }
+                    let new: String = chars[..at]
+                        .iter()
+                        .chain(insert.chars().collect::<Vec<_>>().iter())
+                        .chain(&chars[at + deleted..])
+                        .collect();
+                    let old_marks = marks(note, Some(line_of(note, at)));
+                    let new_marks = marks(&new, Some(line_of(&new, at + insert.chars().count())));
+                    let mut full: Tags = vec![BTreeSet::new(); new.chars().count()];
+                    paint(&mut full, &new_marks, 0, usize::MAX);
+                    for inherit in [false, true] {
+                        let mut tags: Tags = vec![BTreeSet::new(); chars.len()];
+                        paint(&mut tags, &old_marks, 0, usize::MAX);
+                        let around = if inherit && at > 0 {
+                            tags[at - 1].clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        tags.splice(at..at + deleted, insert.chars().map(|_| around.clone()));
+                        let edit = Some((at, deleted, insert.chars().count()));
+                        if let Some((from, to)) = restyle_range(&old_marks, &new_marks, edit) {
+                            for set in &mut tags[from..to] {
+                                set.clear();
+                            }
+                            paint(&mut tags, &new_marks, from, to);
+                        }
+                        assert_eq!(
+                            tags, full,
+                            "{insert:?} at {at}, {deleted} deleted, inherit {inherit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_long_note_restyles_only_near_it() {
+        let line = "Plain words and a **bold** one.\n";
+        let old = line.repeat(500);
+        let at = old.chars().count() / 2 + 3;
+        let new: String = old
+            .chars()
+            .take(at)
+            .chain(['x'])
+            .chain(old.chars().skip(at))
+            .collect();
+        let editing = line_of(&old, at);
+        let (from, to) = restyle_range(
+            &marks(&old, Some(editing)),
+            &marks(&new, Some(editing)),
+            Some((at, 0, 1)),
+        )
+        .expect("something to restyle");
+        assert!(to - from < 2 * line.len(), "{from}..{to}");
+        // The cursor moves to another line: that line and the one it left.
+        let (from, to) = restyle_range(&marks(&old, Some(3)), &marks(&old, Some(4)), None).unwrap();
+        assert!(
+            from >= 3 * line.len() && to <= 5 * line.len(),
+            "{from}..{to}"
+        );
+        assert_eq!(
+            restyle_range(&marks(&old, None), &marks(&old, None), None),
+            None
+        );
+    }
 
     /// Every colour of the tags goes through the shading (what fades it on a flip), and each tag gets its own.
     #[test]

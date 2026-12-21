@@ -16,6 +16,8 @@ struct File {
     path: PathBuf,
     name: String,
     dirty: Cell<bool>,
+    /// The file's text as last read or written, to tell a change made outside from ours.
+    last_read: RefCell<String>,
     /// The find bar's matches, as character ranges.
     matches: RefCell<Vec<(i32, i32)>>,
 }
@@ -115,6 +117,7 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
         path: path.to_owned(),
         name,
         dirty: Cell::new(false),
+        last_read: RefCell::new(text),
         matches: RefCell::default(),
     });
     let retitle = {
@@ -153,17 +156,35 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
             let text = file
                 .buffer
                 .text(&file.buffer.start_iter(), &file.buffer.end_iter(), true);
-            match write(&file.path, &text) {
-                Ok(()) => {
+            let last_read = file.last_read.borrow().clone();
+            match save_to(&file.path, &text, &last_read, &crate::save::recovery_dir()) {
+                Ok(kept) => {
                     file.dirty.set(false);
+                    file.last_read.replace(text.into());
                     retitle();
+                    if let Some(kept) = kept {
+                        let dialog = gtk::AlertDialog::builder()
+                            .message(format!("“{}” was changed by another program", file.name))
+                            .detail(format!(
+                                "It changed after you opened it. Yours is saved; the other version is kept in {}.",
+                                crate::window::display(&kept)
+                            ))
+                            .build();
+                        dialog.show(Some(&file.window));
+                    }
                     true
                 }
-                Err(err) => {
+                Err((err, copy)) => {
                     eprintln!("notes: saving {}: {err}", file.path.display());
+                    let kept = copy.map_or_else(String::new, |copy| {
+                        format!(
+                            " A copy of your text is in {}.",
+                            crate::window::display(&copy)
+                        )
+                    });
                     let dialog = gtk::AlertDialog::builder()
                         .message("Couldn't save")
-                        .detail(format!("{}: {err}", file.path.display()))
+                        .detail(format!("{}: {err}.{kept}", file.path.display()))
                         .build();
                     dialog.show(Some(&file.window));
                     false
@@ -396,9 +417,42 @@ impl File {
     }
 }
 
+/// Saves `text` to `path`, keeping a version another program wrote since we read `last_read` in `recovery` first.
+/// Returns where that went; on failure, the error and where a copy of `text` was kept.
+fn save_to(
+    path: &Path,
+    text: &str,
+    last_read: &str,
+    recovery: &Path,
+) -> Result<Option<PathBuf>, (std::io::Error, Option<PathBuf>)> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let theirs = || {
+        let _ = std::fs::create_dir_all(recovery);
+        crate::save::copy_path(recovery, &format!("{name} (changed outside)"))
+    };
+    crate::save::save(path, text, last_read, theirs, |at, bytes| {
+        if at == path {
+            write(at, bytes)
+        } else {
+            std::fs::write(at, bytes)
+        }
+    })
+    .map_err(|err| {
+        let copy = crate::save::keep(recovery, &name, text, None)
+            .inspect_err(|copy_err| {
+                eprintln!("notes: keeping a copy of {}: {copy_err}", path.display())
+            })
+            .ok();
+        (err, copy)
+    })
+}
+
 /// Writes through a hidden temporary file and a rename, keeping the file's permissions (a script stays
 /// executable, a private file private) and writing through a symlink to the file it points at.
-fn write(path: &Path, text: &str) -> std::io::Result<()> {
+fn write(path: &Path, text: &[u8]) -> std::io::Result<()> {
     let path = std::fs::canonicalize(path)?;
     let name = path
         .file_name()
@@ -412,4 +466,48 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("autark-notes-file-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_change_made_outside_is_kept_before_ctrl_s_writes() {
+        let dir = temp("outside");
+        let path = dir.join("hosts");
+        std::fs::write(&path, "changed by sync").unwrap();
+        let recovery = dir.join("recovery");
+        let kept = save_to(&path, "typed", "as opened", &recovery)
+            .unwrap()
+            .expect("theirs kept");
+        assert!(kept.starts_with(&recovery));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "changed by sync");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed");
+        // As we left it: nothing to keep.
+        assert_eq!(save_to(&path, "again", "typed", &recovery).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_saved_leaves_a_copy() {
+        let dir = temp("fails");
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, "old").unwrap();
+        // Its folder is moved away by another program.
+        std::fs::rename(&dir, dir.with_extension("moved")).unwrap();
+        let recovery = dir.with_extension("recovery");
+        let (_, copy) = save_to(&path, "typed", "old", &recovery).unwrap_err();
+        assert_eq!(std::fs::read_to_string(copy.unwrap()).unwrap(), "typed");
+        std::fs::remove_dir_all(dir.with_extension("moved")).unwrap();
+        std::fs::remove_dir_all(&recovery).unwrap();
+    }
 }

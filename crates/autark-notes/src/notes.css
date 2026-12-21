@@ -476,6 +476,25 @@ window.notes.file:not(.frost) .find {
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
+/* A failed save, a refused name, a change made outside: a line under the toolbar */
+
+window.notes:not(.frost) .alert {
+  padding: 8px 44px;
+  background-color: alpha(@danger, 0.12);
+  border-bottom: 1px solid alpha(@danger, 0.2);
+  color: @text;
+}
+
+window.notes:not(.frost) .alert button {
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 7px;
+}
+
+window.notes:not(.frost) .alert button:hover {
+  background-color: alpha(@text, 0.06);
+}
+
 /* Frost: the shared app sheet (autark-common's app.css) draws the window, the two header rows (`.app-header`),
    the sidebar's glass, the section labels, Note and Graph (`.app-segmented`), the capsule search, the fields, the
    buttons, menus, tooltips and alerts; this lays Notes out on it. Tokens and var() only. */
@@ -863,4 +882,13 @@ window.notes.file.frost textview.code {
 
 window.notes.file.frost .find {
   padding: var(--space-2) var(--space-3);
+}
+
+/* A failed save, a refused name, a change made outside */
+
+window.notes.frost .alert {
+  padding: var(--space-2) 44px;
+  background-color: alpha(@danger, 0.12);
+  box-shadow: inset 0 -1px alpha(@danger, 0.2);
+  color: @text;
 }

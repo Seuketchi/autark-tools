@@ -12,6 +12,7 @@ use gtk::{gdk, gio, glib, pango};
 
 use crate::editor::Editor;
 use crate::graph::Graph;
+use crate::save;
 use crate::state::State;
 use crate::switcher::{Pick, Switcher};
 use crate::vault::{Note, Vault};
@@ -31,6 +32,20 @@ pub struct Notes {
     fresh: RefCell<Option<String>>,
     /// The editor has text the file doesn't.
     dirty: Cell<bool>,
+    /// The open note's text as we last read or wrote it, to tell a change made outside from ours.
+    last_read: RefCell<String>,
+    /// Where text that can't be saved is kept, and the open note's copy there once it has one.
+    recovery: RefCell<PathBuf>,
+    recovery_copy: RefCell<Option<PathBuf>>,
+    /// Why the open note couldn't be saved; `None` once it can.
+    save_error: RefCell<Option<String>>,
+    /// A line under the toolbar: a failed save, a refused name, a change made outside.
+    alert: gtk::Revealer,
+    alert_label: gtk::Label,
+    alert_generation: Cell<u64>,
+    /// What the list and the sidebar were last built from, so a save that changes neither leaves them be.
+    list_shown: RefCell<Option<(Vec<Row>, &'static str)>>,
+    sidebar_shown: RefCell<Option<SidebarKey>>,
     save_generation: Cell<u64>,
     rescan_pending: Cell<bool>,
     monitors: RefCell<Vec<gio::FileMonitor>>,
@@ -259,12 +274,32 @@ impl Notes {
         let tab_strip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         tab_strip.add_css_class("tab-strip");
         tab_strip.set_visible(false);
+        let alert_label = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .build();
+        let alert_close = gtk::Button::from_icon_name("window-close-symbolic");
+        alert_close.set_tooltip_text(Some("Dismiss"));
+        alert_close.set_valign(gtk::Align::Center);
+        let alert_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        alert_row.add_css_class("alert");
+        alert_row.append(&alert_label);
+        alert_row.append(&alert_close);
+        let alert = gtk::Revealer::builder()
+            .child(&alert_row)
+            .reveal_child(false)
+            .transition_duration(autark_common::motion::millis(
+                autark_common::motion::STANDARD,
+            ))
+            .build();
 
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
         main.add_css_class("main");
         main.set_hexpand(true);
         main.append(&gtk::WindowHandle::builder().child(&toolbar).build());
         main.append(&tab_strip);
+        main.append(&alert);
         main.append(&stack);
 
         let root_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -293,6 +328,15 @@ impl Notes {
             current: RefCell::default(),
             fresh: RefCell::default(),
             dirty: Cell::new(false),
+            last_read: RefCell::default(),
+            recovery: RefCell::new(save::recovery_dir()),
+            recovery_copy: RefCell::default(),
+            save_error: RefCell::default(),
+            alert,
+            alert_label,
+            alert_generation: Cell::new(0),
+            list_shown: RefCell::default(),
+            sidebar_shown: RefCell::default(),
             save_generation: Cell::new(0),
             rescan_pending: Cell::new(false),
             monitors: RefCell::default(),
@@ -335,6 +379,12 @@ impl Notes {
             }
         });
         notes.connect_find(&previous, &next, &close_find, &replace_one, &replace_all);
+        let weak = Rc::downgrade(&notes);
+        alert_close.connect_clicked(move |_| {
+            if let Some(notes) = weak.upgrade() {
+                notes.alert.set_reveal_child(false);
+            }
+        });
 
         let weak = Rc::downgrade(&notes);
         notes.search.connect_search_changed(move |_| {
@@ -394,11 +444,16 @@ impl Notes {
             }
         });
         let weak = Rc::downgrade(&notes);
-        notes.window.connect_close_request(move |_| {
-            if let Some(notes) = weak.upgrade() {
-                notes.save();
+        notes.window.connect_close_request(move |window| {
+            let Some(notes) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if notes.save() {
+                notes.drop_fresh("");
+                return glib::Propagation::Proceed;
             }
-            glib::Propagation::Proceed
+            notes.ask_to_close(window);
+            glib::Propagation::Stop
         });
         notes.add_actions(app);
         notes.start();
@@ -437,7 +492,9 @@ impl Notes {
     fn add_actions(self: &Rc<Self>, app: &gtk::Application) {
         let actions: [(&str, &[&str], Action); 11] = [
             ("new-note", &["<Control>n"], |notes| notes.new_note()),
-            ("save", &["<Control>s"], |notes| notes.save()),
+            ("save", &["<Control>s"], |notes| {
+                notes.save();
+            }),
             ("search", &["<Control><Shift>f"], |notes| {
                 notes.search.grab_focus();
             }),
@@ -508,8 +565,16 @@ impl Notes {
         }
     }
 
-    fn set_vault(self: &Rc<Self>, root: &Path) {
-        self.save();
+    /// The vault's folder.
+    pub fn root(&self) -> PathBuf {
+        self.vault.borrow().root.clone()
+    }
+
+    pub fn set_vault(self: &Rc<Self>, root: &Path) {
+        if !self.save() {
+            return;
+        }
+        self.drop_fresh("");
         crate::config::remember_vault(root);
         *self.vault.borrow_mut() = Vault::scan(root);
         *self.state.borrow_mut() = State::load(root);
@@ -565,9 +630,6 @@ impl Notes {
     }
 
     fn refresh_sidebar(self: &Rc<Self>) {
-        while let Some(child) = self.folders.first_child() {
-            self.folders.remove(&child);
-        }
         let vault = self.vault.borrow();
         let current = self.folder.borrow().clone();
         let mut entries = vec![(None, "All notes".to_owned(), 0, vault.notes.len())];
@@ -580,6 +642,20 @@ impl Notes {
                 .filter(|note| &note.folder == folder)
                 .count();
             entries.push((Some(folder.clone()), name, depth, count));
+        }
+        let tags: Vec<String> = vault.tags().into_iter().map(|(name, _)| name).collect();
+        let key = SidebarKey {
+            entries: entries.clone(),
+            tags: tags.clone(),
+            folder: current.clone(),
+            tag: self.tag.borrow().clone(),
+        };
+        if self.sidebar_shown.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        self.sidebar_shown.replace(Some(key));
+        while let Some(child) = self.folders.first_child() {
+            self.folders.remove(&child);
         }
         for (folder, name, depth, count) in entries {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -614,7 +690,7 @@ impl Notes {
 
         self.tags.remove_all();
         let tag = self.tag.borrow().clone();
-        for (name, _) in vault.tags() {
+        for name in tags {
             let button = gtk::Button::with_label(&format!("#{name}"));
             button.add_css_class("tag");
             if tag
@@ -641,29 +717,61 @@ impl Notes {
     }
 
     fn refresh_list(self: &Rc<Self>) {
+        let shown = self.shown();
+        let empty = if !shown.is_empty() {
+            ""
+        } else if self.search.text().is_empty() {
+            "No notes here yet"
+        } else {
+            "No notes match"
+        };
+        let rows: Vec<Row> = {
+            let vault = self.vault.borrow();
+            let state = self.state.borrow();
+            let current = self.current.borrow();
+            shown
+                .into_iter()
+                .filter_map(|path| {
+                    let note = vault.get(&path)?;
+                    Some(Row {
+                        pinned: state.is_pinned(&path),
+                        current: current.as_deref() == Some(path.as_str()),
+                        title: note.title.clone(),
+                        date: short_date(note.modified),
+                        preview: note.preview.clone(),
+                        path,
+                    })
+                })
+                .collect()
+        };
+        if self
+            .list_shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|shown| shown.0 == rows && shown.1 == empty)
+        {
+            return;
+        }
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
-        let shown = self.shown();
-        if shown.is_empty() {
-            let empty = gtk::Label::new(Some(if self.search.text().is_empty() {
-                "No notes here yet"
-            } else {
-                "No notes match"
-            }));
+        self.list_shown.replace(Some((rows.clone(), empty)));
+        if rows.is_empty() {
+            let empty = gtk::Label::new(Some(empty));
             empty.add_css_class("empty");
             self.list.append(&empty);
             return;
         }
-        let vault = self.vault.borrow();
-        let state = self.state.borrow();
-        let current = self.current.borrow().clone();
         let mut group = None;
-        for path in shown {
-            let Some(note) = vault.get(&path) else {
-                continue;
-            };
-            let pinned = state.is_pinned(&path);
+        for row in rows {
+            let Row {
+                path,
+                title,
+                date,
+                preview,
+                pinned,
+                current,
+            } = row;
             if group != Some(pinned) {
                 group = Some(pinned);
                 let heading = gtk::Label::builder()
@@ -679,16 +787,16 @@ impl Notes {
                 title_row.append(&gtk::Image::from_icon_name("view-pin-symbolic"));
             }
             let title = gtk::Label::builder()
-                .label(&note.title)
+                .label(&title)
                 .xalign(0.0)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
             title.add_css_class("note-title");
             title_row.append(&title);
-            let date = gtk::Label::new(Some(&short_date(note.modified)));
+            let date = gtk::Label::new(Some(&date));
             date.add_css_class("date");
             let preview = gtk::Label::builder()
-                .label(&note.preview)
+                .label(&preview)
                 .xalign(0.0)
                 .hexpand(true)
                 .ellipsize(pango::EllipsizeMode::End)
@@ -702,7 +810,7 @@ impl Notes {
             content.append(&sub);
             let button = gtk::Button::builder().child(&content).build();
             button.add_css_class("note");
-            if current.as_deref() == Some(path.as_str()) {
+            if current {
                 button.add_css_class("current");
             }
             let weak = Rc::downgrade(self);
@@ -776,7 +884,8 @@ impl Notes {
 
     fn trash(self: &Rc<Self>, path: &str) {
         if self.current.borrow().as_deref() == Some(path) {
-            self.save();
+            // Going to the trash anyway; a failed save has kept its copy.
+            self.save_text();
         }
         let file = gio::File::for_path(self.vault.borrow().full_path(path));
         if let Err(err) = file.trash(gio::Cancellable::NONE) {
@@ -818,7 +927,9 @@ impl Notes {
     /// Opens a note in the current tab, or a new one. A note already open in a tab switches
     /// to that tab instead.
     pub fn show(self: &Rc<Self>, path: &str, new_tab: bool) {
-        self.save();
+        if !self.save() {
+            return;
+        }
         self.drop_fresh(path);
         if self.vault.borrow().get(path).is_none() {
             return;
@@ -842,6 +953,7 @@ impl Notes {
             (note.title.clone(), note.text.clone())
         };
         self.current.replace(Some(path.to_owned()));
+        self.last_read.replace(text.clone());
         {
             let mut state = self.state.borrow_mut();
             state.open = Some(path.to_owned());
@@ -909,7 +1021,9 @@ impl Notes {
         if self.tabs.borrow().len() < 2 || index >= self.tabs.borrow().len() {
             return;
         }
-        self.save();
+        if !self.save() {
+            return;
+        }
         self.tabs.borrow_mut().remove(index);
         let current = self.tab.get();
         let next = if index < current {
@@ -1141,30 +1255,167 @@ impl Notes {
         });
     }
 
-    pub fn save(self: &Rc<Self>) {
-        if !self.dirty.replace(false) {
-            return;
+    /// Saves the open note, its title first. False when its text couldn't be written: the note stays open with
+    /// the reason shown and a copy kept, so nothing typed is lost.
+    pub fn save(self: &Rc<Self>) -> bool {
+        self.commit_title();
+        self.save_text()
+    }
+
+    /// Renames the note to the title as typed, if it was changed and not yet renamed (the title still has focus).
+    fn commit_title(self: &Rc<Self>) {
+        let typed = self.editor.title.text().trim().to_owned();
+        let changed = self.current.borrow().as_ref().is_some_and(|path| {
+            self.vault
+                .borrow()
+                .get(path)
+                .is_some_and(|note| note.title != typed)
+        });
+        if changed {
+            self.rename(&typed);
+        }
+    }
+
+    fn save_text(self: &Rc<Self>) -> bool {
+        if !self.dirty.get() {
+            return true;
         }
         let Some(path) = self.current.borrow().clone() else {
-            return;
+            self.dirty.set(false);
+            return true;
         };
         let text = self.editor.text();
-        let full = self.vault.borrow().full_path(&path);
-        if let Err(err) = write(&full, &text) {
-            eprintln!("notes: saving {path}: {err}");
-            self.dirty.set(true);
-            return;
+        let (full, title, theirs) = {
+            let vault = self.vault.borrow();
+            let (title, folder) = vault
+                .get(&path)
+                .map(|note| (note.title.clone(), note.folder.clone()))
+                .unwrap_or_default();
+            let theirs = vault.free_path(&folder, &format!("{title} (changed outside)"));
+            (vault.full_path(&path), title, theirs)
+        };
+        let theirs_full = self.vault.borrow().full_path(&theirs);
+        let last_read = self.last_read.borrow().clone();
+        let saved = save::save(
+            &full,
+            &text,
+            &last_read,
+            || theirs_full.clone(),
+            autark_common::files::write_atomically,
+        );
+        let kept = match saved {
+            Ok(kept) => kept,
+            Err(err) => {
+                eprintln!("notes: saving {path}: {err}");
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                let copy = save::keep(
+                    &self.recovery.borrow(),
+                    &name,
+                    &text,
+                    self.recovery_copy.borrow().as_deref(),
+                );
+                let message = match copy {
+                    Ok(copy) => {
+                        let message = format!(
+                            "Couldn't save “{title}”: {err}. Your text stays here, and a copy is in {}.",
+                            display(&copy)
+                        );
+                        self.recovery_copy.replace(Some(copy));
+                        message
+                    }
+                    Err(copy_err) => {
+                        eprintln!("notes: keeping a copy of {path}: {copy_err}");
+                        format!(
+                            "Couldn't save “{title}”: {err}. Your text stays here until it can be."
+                        )
+                    }
+                };
+                self.save_error.replace(Some(message.clone()));
+                self.show_alert(&message, true);
+                return false;
+            }
+        };
+        self.dirty.set(false);
+        self.last_read.replace(text.clone());
+        self.recovery_copy.replace(None);
+        if self.save_error.take().is_some() {
+            self.alert.set_reveal_child(false);
         }
         if let Some(note) = self.vault.borrow_mut().get_mut(&path) {
             note.set_text(text);
             note.modified = SystemTime::now();
         }
+        if let Some(kept) = kept {
+            let outside = std::fs::read_to_string(&kept).unwrap_or_default();
+            self.add_note(&theirs, &outside);
+            let name = theirs
+                .rsplit('/')
+                .next()
+                .unwrap_or(&theirs)
+                .trim_end_matches(".md");
+            self.show_alert(
+                &format!(
+                    "“{title}” was changed by another program while you wrote. Yours is saved here; the other version is kept as “{name}”."
+                ),
+                true,
+            );
+        }
         self.refresh_sidebar();
         self.refresh_list();
+        true
+    }
+
+    /// Shows `text` under the toolbar: until dismissed when `lasting`, otherwise for a few seconds.
+    fn show_alert(self: &Rc<Self>, text: &str, lasting: bool) {
+        self.alert_label.set_label(text);
+        self.alert.set_reveal_child(true);
+        let generation = self.alert_generation.get() + 1;
+        self.alert_generation.set(generation);
+        if lasting {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_secs(8), move || {
+            if let Some(notes) = weak.upgrade()
+                && notes.alert_generation.get() == generation
+            {
+                notes.alert.set_reveal_child(false);
+            }
+        });
+    }
+
+    /// Closing when the note couldn't be saved: stay, or close and leave the text to its recovery copy.
+    fn ask_to_close(self: &Rc<Self>, window: &gtk::ApplicationWindow) {
+        let title = self.editor.title.text();
+        let detail = self
+            .save_error
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "Your changes are lost if you close now.".to_owned());
+        let dialog = gtk::AlertDialog::builder()
+            .message(format!("Couldn't save “{title}”"))
+            .detail(detail)
+            .buttons(["Stay", "Close anyway"])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        let (weak, window) = (Rc::downgrade(self), window.clone());
+        dialog.choose(
+            Some(&window.clone()),
+            gio::Cancellable::NONE,
+            move |choice| {
+                if let (Ok(1), Some(notes)) = (choice, weak.upgrade()) {
+                    notes.dirty.set(false);
+                    window.close();
+                }
+            },
+        );
     }
 
     pub fn new_note(self: &Rc<Self>) {
-        self.save();
+        if !self.save() {
+            return;
+        }
         let folder = self.folder.borrow().clone().unwrap_or_default();
         let path = self.vault.borrow().free_path(&folder, "Untitled");
         if !self.create(&path, "") {
@@ -1206,12 +1457,19 @@ impl Notes {
     }
 
     /// Writes a new note to disk and adds it to the vault.
-    fn create(&self, path: &str, text: &str) -> bool {
+    fn create(self: &Rc<Self>, path: &str, text: &str) -> bool {
         let full = self.vault.borrow().full_path(path);
         if let Err(err) = write(&full, text) {
             eprintln!("notes: creating {path}: {err}");
+            self.show_alert(&format!("Couldn't make “{path}”: {err}."), true);
             return false;
         }
+        self.add_note(path, text);
+        true
+    }
+
+    /// Adds a note just written to the vault.
+    fn add_note(&self, path: &str, text: &str) {
         let title = path
             .rsplit('/')
             .next()
@@ -1229,13 +1487,14 @@ impl Notes {
             SystemTime::now(),
             text.to_owned(),
         ));
-        true
     }
 
     /// Opens the note a link points at, creating it in the vault's top folder if it doesn't
     /// exist yet, as Obsidian does.
     pub fn follow(self: &Rc<Self>, target: &str, new_tab: bool) {
-        self.save();
+        if !self.save() {
+            return;
+        }
         let found = self
             .vault
             .borrow()
@@ -1273,16 +1532,22 @@ impl Notes {
         let taken = new_path != old_path
             && (self.vault.borrow().get(&new_path).is_some()
                 || self.vault.borrow().full_path(&new_path).exists());
-        if title == old_title
-            || title.is_empty()
-            || title.contains('/')
-            || title.starts_with('.')
-            || taken
-        {
+        if title == old_title {
             self.editor.title.set_text(&old_title);
             return;
         }
-        self.save();
+        if let Some(problem) = title_problem(title, taken) {
+            self.editor.title.set_text(&old_title);
+            self.show_alert(
+                &format!("Couldn't rename “{old_title}” to “{title}”: {problem}."),
+                false,
+            );
+            return;
+        }
+        if !self.save_text() {
+            self.editor.title.set_text(&old_title);
+            return;
+        }
         let (old_full, new_full) = (
             self.vault.borrow().full_path(&old_path),
             self.vault.borrow().full_path(&new_path),
@@ -1290,7 +1555,15 @@ impl Notes {
         if let Err(err) = std::fs::rename(&old_full, &new_full) {
             eprintln!("notes: renaming {old_path}: {err}");
             self.editor.title.set_text(&old_title);
+            self.show_alert(
+                &format!("Couldn't rename “{old_title}” to “{title}”: {err}."),
+                false,
+            );
             return;
+        }
+        // A new note with a name of its own is kept, written in or not.
+        if self.fresh.borrow().as_deref() == Some(old_path.as_str()) {
+            self.fresh.replace(None);
         }
         let linking: Vec<String> = self
             .vault
@@ -1419,15 +1692,36 @@ impl Notes {
 
     fn rescan(self: &Rc<Self>) {
         let root = self.vault.borrow().root.clone();
-        *self.vault.borrow_mut() = Vault::scan(&root);
         let current = self.current.borrow().clone();
+        // A note with unsaved text stays open even if its file went away (moved, deleted): the next save puts it
+        // back, or says why it can't.
+        let unsaved = current
+            .as_ref()
+            .filter(|_| self.dirty.get())
+            .and_then(|path| {
+                let mut vault = self.vault.borrow_mut();
+                let index = vault.notes.iter().position(|note| note.path == *path)?;
+                Some(vault.notes.swap_remove(index))
+            });
+        *self.vault.borrow_mut() = Vault::scan(&root);
+        let mut gone = false;
+        if let Some(note) = unsaved
+            && self.vault.borrow().get(&note.path).is_none()
+        {
+            self.vault.borrow_mut().notes.push(note);
+            gone = true;
+        }
         if let Some(path) = current {
             let text = self.vault.borrow().get(&path).map(|note| note.text.clone());
             match text {
-                Some(text) if !self.dirty.get() && text != self.editor.text() => {
-                    self.editor.reload(&text)
+                // Text being written isn't replaced: the save keeps both.
+                Some(_) if self.dirty.get() => {}
+                Some(text) => {
+                    if text != self.editor.text() {
+                        self.editor.reload(&text);
+                    }
+                    self.last_read.replace(text);
                 }
-                Some(_) => {}
                 None => {
                     self.current.replace(None);
                     self.dirty.set(false);
@@ -1442,6 +1736,9 @@ impl Notes {
         self.refresh_backlinks();
         if self.graph_view.is_active() {
             self.show_view(true);
+        }
+        if gone {
+            self.save_text();
         }
     }
 }
@@ -1491,6 +1788,41 @@ fn place_controls(controls: &gtk::WindowControls, bar: &gtk::Box, last: bool) {
     }
 }
 
+/// One row of the note list, as it was built.
+#[derive(Clone, PartialEq)]
+struct Row {
+    path: String,
+    title: String,
+    date: String,
+    preview: String,
+    pinned: bool,
+    current: bool,
+}
+
+/// What the sidebar was built from: the folders with their counts, the tags, and which is picked.
+#[derive(PartialEq)]
+struct SidebarKey {
+    entries: Vec<(Option<String>, String, usize, usize)>,
+    tags: Vec<String>,
+    folder: Option<String>,
+    tag: Option<String>,
+}
+
+/// Why `title` can't name a note, or `None` when it can. `taken`: another note has that name.
+fn title_problem(title: &str, taken: bool) -> Option<&'static str> {
+    if title.is_empty() {
+        Some("a note needs a name")
+    } else if title.contains('/') {
+        Some("a name can't have “/” in it")
+    } else if title.starts_with('.') {
+        Some("a name starting with “.” would hide the note")
+    } else if taken {
+        Some("another note already has that name")
+    } else {
+        None
+    }
+}
+
 fn header_align(design: Design) -> gtk::Align {
     if design == Design::Frost {
         gtk::Align::Center
@@ -1504,8 +1836,239 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_name_says_why() {
+        assert_eq!(title_problem("Plan", false), None);
+        assert_eq!(title_problem("", false), Some("a note needs a name"));
+        assert_eq!(
+            title_problem("a/b", false),
+            Some("a name can't have “/” in it")
+        );
+        assert!(title_problem(".hidden", false).is_some());
+        assert_eq!(
+            title_problem("Plan", true),
+            Some("another note already has that name")
+        );
+    }
+
+    #[test]
     fn frost_centres_the_header_items_and_linen_stretches_them() {
         assert_eq!(header_align(Design::Frost), gtk::Align::Center);
         assert_eq!(header_align(Design::Linen), gtk::Align::Fill);
+    }
+}
+
+/// Real windows, so they need a display. Run them in the look harness's private session (`tests/look/session.sh`), never
+/// the desktop's:
+///
+/// ```sh
+/// cargo test -p autark-notes window::widgets -- --ignored
+/// ```
+#[cfg(test)]
+mod widgets {
+    use super::*;
+
+    /// A vault of its own in a temporary folder, with these notes in it.
+    fn vault(name: &str, notes: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("autark-notes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (path, text) in notes {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    fn notes(app: &gtk::Application, root: &Path) -> Rc<Notes> {
+        let notes = Notes::new(app, root);
+        notes.recovery.replace(root.join(".recovery"));
+        notes
+    }
+
+    fn settle() {
+        let context = glib::MainContext::default();
+        while context.iteration(false) {}
+    }
+
+    fn typed(notes: &Rc<Notes>, text: &str) {
+        let mut end = notes.editor.buffer.end_iter();
+        notes.editor.buffer.insert(&mut end, text);
+    }
+
+    /// One test, as GTK lives on the one thread that started it.
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn notes_keep_what_you_type() {
+        gtk::init().expect("a display");
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        a_note_that_cannot_be_saved_stays_open_with_its_text(&app);
+        an_outside_change_while_typing_is_kept_beside_ours(&app);
+        a_typed_title_is_kept_on_ctrl_n_and_a_refused_one_says_why(&app);
+        an_empty_new_note_goes_when_the_window_closes(&app);
+        a_save_that_changes_nothing_shown_leaves_the_lists_be(&app);
+    }
+
+    fn current(notes: &Notes) -> Option<String> {
+        notes.current.borrow().clone()
+    }
+
+    fn a_note_that_cannot_be_saved_stays_open_with_its_text(app: &gtk::Application) {
+        let root = vault("unsaved", &[("a/One.md", "one"), ("Two.md", "two")]);
+        let notes = notes(app, &root);
+        notes.open("a/One.md");
+        typed(&notes, " and more");
+        // Another program moves the folder away before the save.
+        std::fs::rename(root.join("a"), root.join("b")).unwrap();
+        notes.open("Two.md");
+        assert_eq!(
+            current(&notes).as_deref(),
+            Some("a/One.md"),
+            "stays on the note"
+        );
+        assert_eq!(notes.editor.text(), "one and more");
+        assert!(notes.alert.reveals_child());
+        assert!(notes.alert_label.label().starts_with("Couldn't save “One”"));
+        let copy = notes
+            .recovery_copy
+            .borrow()
+            .clone()
+            .expect("a recovery copy");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "one and more");
+        // The rescan the move sets off keeps it open too.
+        notes.rescan();
+        assert_eq!(current(&notes).as_deref(), Some("a/One.md"));
+        assert_eq!(notes.editor.text(), "one and more");
+        // Once it can be saved, it is, and the error goes.
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        assert!(notes.save());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/One.md")).unwrap(),
+            "one and more"
+        );
+        assert!(!notes.alert.reveals_child());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn an_outside_change_while_typing_is_kept_beside_ours(app: &gtk::Application) {
+        let root = vault("outside", &[("Plan.md", "first")]);
+        let notes = notes(app, &root);
+        notes.open("Plan.md");
+        typed(&notes, " typed");
+        std::fs::write(root.join("Plan.md"), "from git").unwrap();
+        notes.rescan();
+        assert_eq!(
+            notes.editor.text(),
+            "first typed",
+            "what is typed isn't replaced"
+        );
+        assert!(notes.save());
+        assert_eq!(
+            std::fs::read_to_string(root.join("Plan.md")).unwrap(),
+            "first typed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Plan (changed outside).md")).unwrap(),
+            "from git"
+        );
+        assert!(
+            notes
+                .vault
+                .borrow()
+                .get("Plan (changed outside).md")
+                .is_some()
+        );
+        assert!(
+            notes
+                .alert_label
+                .label()
+                .contains("changed by another program")
+        );
+        // With nothing typed, a change outside simply shows.
+        std::fs::write(root.join("Plan.md"), "pulled").unwrap();
+        notes.rescan();
+        assert_eq!(notes.editor.text(), "pulled");
+        typed(&notes, "!");
+        assert!(notes.save());
+        assert!(!root.join("Plan (changed outside) 2.md").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn a_typed_title_is_kept_on_ctrl_n_and_a_refused_one_says_why(app: &gtk::Application) {
+        let root = vault("title", &[("Other.md", "x")]);
+        let notes = notes(app, &root);
+        notes.new_note();
+        assert_eq!(current(&notes).as_deref(), Some("Untitled.md"));
+        // The title still has focus when Ctrl+N comes.
+        notes.editor.title.set_text("Shopping");
+        notes.new_note();
+        assert!(
+            root.join("Shopping.md").exists(),
+            "renamed, and kept though empty"
+        );
+        assert!(
+            !root.join("Untitled.md").exists() || current(&notes).as_deref() == Some("Untitled.md")
+        );
+        notes.editor.title.set_text("a/b");
+        notes.open("Other.md");
+        assert!(
+            notes.alert_label.label().contains("can't have “/”"),
+            "{}",
+            notes.alert_label.label()
+        );
+        notes.open("Shopping.md");
+        notes.editor.title.set_text("Other");
+        notes.open("Other.md");
+        assert!(notes.alert_label.label().contains("already has that name"));
+        assert!(root.join("Shopping.md").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn an_empty_new_note_goes_when_the_window_closes(app: &gtk::Application) {
+        let root = vault("fresh", &[("Other.md", "x")]);
+        let notes = notes(app, &root);
+        notes.window.present();
+        settle();
+        notes.new_note();
+        assert!(root.join("Untitled.md").exists());
+        notes.window.close();
+        settle();
+        assert!(!root.join("Untitled.md").exists());
+        assert!(root.join("Other.md").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn a_save_that_changes_nothing_shown_leaves_the_lists_be(app: &gtk::Application) {
+        let root = vault(
+            "lists",
+            &[
+                (
+                    "Long.md",
+                    &format!("Heading line\n\n{}", "body ".repeat(60)),
+                ),
+                ("Other.md", "x"),
+            ],
+        );
+        let notes = notes(app, &root);
+        notes.open("Long.md");
+        // Saved once, it is the newest note, at the top.
+        typed(&notes, " first");
+        assert!(notes.save());
+        let (list, folders) = (notes.list.first_child(), notes.folders.first_child());
+        typed(&notes, " more");
+        assert!(notes.save());
+        assert_eq!(notes.list.first_child(), list, "the list wasn't rebuilt");
+        assert_eq!(
+            notes.folders.first_child(),
+            folders,
+            "the sidebar wasn't rebuilt"
+        );
+        // A new tag does change the sidebar.
+        typed(&notes, " #idea");
+        assert!(notes.save());
+        assert_ne!(notes.folders.first_child(), folders);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
