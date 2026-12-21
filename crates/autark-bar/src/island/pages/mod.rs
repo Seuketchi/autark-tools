@@ -13,7 +13,6 @@ use gtk::prelude::*;
 use crate::mpris::{Command, Hub};
 
 pub mod agents;
-pub mod calendar;
 pub mod camera;
 pub mod captures;
 pub mod clipboard;
@@ -127,7 +126,6 @@ pub fn built() -> Vec<(&'static str, Rc<dyn ModulePage>)> {
         ("captures", captures::page()),
         ("files", files::page()),
         ("system", system::page()),
-        ("calendar", calendar::page()),
         ("notifications", notifications::page()),
         ("timer", timer::page()),
         ("camera", camera::page()),

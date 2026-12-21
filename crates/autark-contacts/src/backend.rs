@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use autark_accounts::client::AccountsProxy;
 use autark_accounts::model::Account;
-use autark_pim::dav::{Auth, Collection, CollectionKind, Dav};
+use autark_pim::dav::{Auth, Collection, Dav};
 use autark_pim::vcard::{self, Contact};
 
 /// One contact as the server has it.
@@ -207,20 +207,12 @@ impl Backend {
 
 fn fetch(account: &Account) -> Result<Vec<Book>, String> {
     let dav = Dav::new(credentials(account)?);
-    let mut collections: Vec<Collection> = dav
-        .discover(&account.carddav)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|collection| collection.kind == CollectionKind::AddressBook)
-        .collect();
+    let mut collections: Vec<Collection> = dav.discover(&account.carddav).unwrap_or_default();
     // A server address that is itself an address book has nothing to discover.
     if collections.is_empty() {
         collections.push(Collection {
             url: account.carddav.clone(),
             name: account.name.clone(),
-            kind: CollectionKind::AddressBook,
-            components: Vec::new(),
-            color: String::new(),
         });
     }
     let mut books = Vec::new();

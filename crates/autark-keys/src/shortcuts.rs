@@ -137,7 +137,6 @@ const KNOWN: &[(&str, &str, Is)] = &[
     ("Island", "Files", Runs("Island1.Open 'files'")),
     ("Island", "System", Runs("Island1.Open 'system'")),
     ("Island", "Tools", Runs("Island1.Open 'tools'")),
-    ("Island", "Calendar", Runs("Island1.Open 'calendar'")),
     (
         "Island",
         "Notifications",
@@ -556,7 +555,6 @@ toggle = <super> KEY_TAB
                 ("Files", "<super> <alt> KEY_F"),
                 ("System", "<super> <alt> KEY_I"),
                 ("Tools", "<super> <alt> KEY_T"),
-                ("Calendar", "<super> <alt> KEY_A"),
                 ("Notifications", "<super> <alt> KEY_N"),
                 ("Timer", "<super> <alt> KEY_R"),
                 ("Camera mirror", "<super> <alt> KEY_W"),

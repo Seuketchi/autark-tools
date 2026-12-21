@@ -3,11 +3,9 @@
 use serde::Deserialize;
 
 /// The config files the Island follows, so that Settings' Island pane takes effect without a restart: `island.toml` here,
-/// and the files the pages read (the calendar's week start is in `calendar.toml`, the Calendar app's own).
-pub const WATCHED: [&str; 6] = [
+/// and the files the pages read.
+pub const WATCHED: [&str; 4] = [
     "island",
-    "island-calendar",
-    "calendar",
     "island-camera",
     "island-clipboard",
     "island-downloads",

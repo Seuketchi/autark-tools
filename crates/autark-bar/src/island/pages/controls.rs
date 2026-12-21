@@ -22,7 +22,7 @@ use crate::island::quick;
 use crate::mpris::{self, Command, Summary};
 
 /// The tiles Controls has, in their default order.
-const TILES: [TileDef; 9] = [
+const TILES: [TileDef; 8] = [
     TileDef {
         id: "keep-awake",
         title: "Keep awake",
@@ -63,16 +63,11 @@ const TILES: [TileDef; 9] = [
         title: "Timer",
         icon: "lucide-alarm-clock-symbolic",
     },
-    TileDef {
-        id: "calendar",
-        title: "Calendar",
-        icon: "lucide-calendar-symbolic",
-    },
 ];
 
 /// Hidden until the person puts them on the rail: the mixer has its link beside the volume, and the other three open pages
 /// that are not always there.
-const HIDDEN: [&str; 4] = ["mixer", "scratchpad", "timer", "calendar"];
+const HIDDEN: [&str; 3] = ["mixer", "scratchpad", "timer"];
 
 const NAME: &str = "island-controls";
 
@@ -622,7 +617,7 @@ impl Controls {
                     }
                 });
             }
-            "mixer" | "scratchpad" | "timer" | "calendar" => {
+            "mixer" | "scratchpad" | "timer" => {
                 if let Some(page) = TILES.iter().find(|d| d.id == id) {
                     self.send(PageEvent::Show(page.id));
                 }

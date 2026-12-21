@@ -49,7 +49,7 @@ The page of the open card that is shown first: a few **levels**, a **card for th
 
   ```toml
   order = ["keep-awake", "mic", "screenshot"]   # these first, in this order; the others follow in the default order
-  hidden = ["mixer", "scratchpad", "timer", "calendar"]   # absent: these four
+  hidden = ["mixer", "scratchpad", "timer"]   # absent: these three
   ```
 
 ## 4. What we already have, and what we reuse
@@ -62,8 +62,9 @@ The page of the open card that is shown first: a few **levels**, a **card for th
 - **No cover** on the music card: the cover is loaded by the Now Playing page, and the card opens that page on a click.
   With nothing playing the card says so and does nothing; starting a preferred player is Now Playing's own work.
 - **No speed test tile** (it needs the network, which the Island does not use).
-- **The mixer, scratchpad, timer and calendar tiles are hidden at first**, because the mixer has its link beside the volume
-  and the other three open pages that are built later. They come back from the file.
+- **No calendar tile**: Autark has no calendar of its own; the owner's calendar is in Google, kept by Alfred.
+- **The mixer, scratchpad and timer tiles are hidden at first**, because the mixer has its link beside the volume
+  and the other two open pages that are built later. They come back from the file.
 - **No in-page settings view** for the tiles: the order and hidden set are edited in the file (Tools has an edit mode).
 - **No level notices in the closed Island** from this page; they belong to the OSD (`autark-osd`), which already shows them.
 - **A second PipeWire watcher** is started the first time Controls or Tools is shown (the bar's own belongs to the bar's

@@ -13,7 +13,7 @@ pub trait Accounts {
     fn add_oauth(&self, provider: &str) -> zbus::Result<String>;
 
     /// Adds an account that signs in with a password. `extra` is JSON with any of `name`, `login`, `imap`,
-    /// `smtp`, `caldav` and `carddav` to override the provider's servers. Returns the ID.
+    /// `smtp` and `carddav` to override the provider's servers. Returns the ID.
     fn add_password(
         &self,
         provider: &str,

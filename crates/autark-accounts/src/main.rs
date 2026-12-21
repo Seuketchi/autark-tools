@@ -1,6 +1,6 @@
 //! `autark-accounts`: the accounts service (`org.autark.Accounts1`), and a small command line for it:
 //! `autark-accounts list`, `add-google`, `add <provider> <email> [json]` (the password from
-//! `AUTARK_ACCOUNT_PASSWORD`, else the first line on standard input; `json` overrides servers: `{"caldav":"https://…"}`), `remove <id>`.
+//! `AUTARK_ACCOUNT_PASSWORD`, else the first line on standard input; `json` overrides servers: `{"carddav":"https://…"}`), `remove <id>`.
 
 use std::io::BufRead;
 

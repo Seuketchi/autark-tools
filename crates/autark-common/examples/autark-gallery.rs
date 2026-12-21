@@ -1,7 +1,7 @@
 //! Every class of the shared app sheet (`app.css`) in one window, to see the family at a glance and shoot it:
 //! `tests/look/shoot.sh gallery light`. A header with a search field and a segmented control, a sidebar with
 //! sections, cards of rows, each kind of button, a slider, a switch, a stepper, a popover, a tooltip, an empty state,
-//! a media HUD on black, a month of calendar day pills and a card of fields (an entry, a dropdown, a notes field).
+//! a media HUD on black and a card of fields (an entry, a dropdown, a notes field).
 //!
 //! `--popover` opens the popover once the window is up, `--alert` an alert, `--dropdown` the dropdown's list, so a
 //! shot can show them.
@@ -23,11 +23,6 @@ window.gallery {
   font-size: 13px;
   font-weight: 600;
   color: @heading;
-}
-
-.gallery-note {
-  font-size: 12px;
-  color: @text2;
 }
 
 .gallery-picture {
@@ -215,61 +210,7 @@ fn hud() -> gtk::Box {
     picture
 }
 
-/// November 2026, Monday first: 26 October to 6 December, the 3rd today, the 12th picked, events on a few days.
-fn month() -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    card.add_css_class("app-card");
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    top.append(&heading("November 2026"));
-    let tag = gtk::Label::new(Some("now"));
-    tag.add_css_class("app-tag");
-    tag.add_css_class("now");
-    tag.set_valign(gtk::Align::Center);
-    top.append(&tag);
-    card.append(&top);
-    let grid = gtk::Grid::builder()
-        .row_spacing(2)
-        .column_spacing(4)
-        .build();
-    for (column, name) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-        .iter()
-        .enumerate()
-    {
-        let label = gtk::Label::new(Some(name));
-        label.add_css_class("gallery-note");
-        grid.attach(&label, column as i32, 0, 1, 1);
-    }
-    for cell in 0..42 {
-        let (number, other) = match cell {
-            0..=5 => (26 + cell, true),
-            6..=35 => (cell - 5, false),
-            _ => (cell - 35, true),
-        };
-        let day = gtk::Button::with_label(&number.to_string());
-        day.add_css_class("app-day");
-        if other {
-            day.add_css_class("other");
-        } else {
-            match number {
-                3 => day.add_css_class("today"),
-                12 => day.add_css_class("selected"),
-                _ => {}
-            }
-            if [3, 9, 18, 24].contains(&number) {
-                day.add_css_class("event");
-            }
-        }
-        grid.attach(&day, cell % 7, 1 + cell / 7, 1, 1);
-    }
-    card.append(&grid);
-    let chip = gtk::Button::with_label("Design review · 14:00");
-    chip.add_css_class("app-event");
-    chip.set_halign(gtk::Align::Start);
-    card.append(&chip);
-    card
-}
-
-/// A text field, a filled one, a dropdown and a short multi-line field, as an event editor has them.
+/// A text field, a filled one, a dropdown and a short multi-line field, as an editor has them.
 fn fields() -> (gtk::Box, gtk::DropDown) {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
     card.add_css_class("app-card");
@@ -279,8 +220,8 @@ fn fields() -> (gtk::Box, gtk::DropDown) {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let place = gtk::Entry::builder().text("Studio").hexpand(true).build();
     line.append(&place);
-    let calendar = gtk::DropDown::from_strings(&["Work", "Home", "Birthdays"]);
-    line.append(&calendar);
+    let dropdown = gtk::DropDown::from_strings(&["Work", "Home", "Birthdays"]);
+    line.append(&dropdown);
     card.append(&line);
     let notes = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
@@ -293,7 +234,7 @@ fn fields() -> (gtk::Box, gtk::DropDown) {
         .build();
     field.add_css_class("app-field");
     card.append(&field);
-    (card, calendar)
+    (card, dropdown)
 }
 
 fn build(
@@ -336,7 +277,6 @@ fn build(
     left.append(&hud());
     let right = gtk::Box::new(gtk::Orientation::Vertical, 16);
     right.set_size_request(320, -1);
-    right.append(&month());
     right.append(&empty());
     let (fields, dropdown) = fields();
     right.append(&fields);

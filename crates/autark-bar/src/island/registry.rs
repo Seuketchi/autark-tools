@@ -18,7 +18,7 @@ pub struct Module {
 }
 
 /// Every module, in the order the grid shows them by default.
-pub static MODULES: [Module; 15] = [
+pub static MODULES: [Module; 14] = [
     Module {
         id: "controls",
         title: "Controls",
@@ -74,13 +74,6 @@ pub static MODULES: [Module; 15] = [
         icon: "lucide-wrench-symbolic",
         key: 't',
         words: &["launcher", "utilities", "ocr", "picker"],
-    },
-    Module {
-        id: "calendar",
-        title: "Calendar",
-        icon: "lucide-calendar-symbolic",
-        key: 'a',
-        words: &["agenda", "events", "month", "date"],
     },
     Module {
         id: "notifications",
@@ -276,14 +269,14 @@ mod tests {
 
     #[test]
     fn the_modules_have_one_id_and_one_letter_each_and_the_two_built_pages_are_among_them() {
-        assert_eq!(MODULES.len(), 15);
+        assert_eq!(MODULES.len(), 14);
         let mut ids: Vec<_> = MODULES.iter().map(|m| m.id).collect();
         let mut keys: Vec<_> = MODULES.iter().map(|m| m.key).collect();
         ids.sort_unstable();
         ids.dedup();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!((ids.len(), keys.len()), (15, 15));
+        assert_eq!((ids.len(), keys.len()), (14, 14));
         assert!(MODULES.iter().all(|m| m.key.is_ascii_lowercase()));
         // The ids of the pages that exist are the ones the registry knows them by.
         assert_eq!(module(crate::island::agents::PAGE).unwrap().key, 'g');

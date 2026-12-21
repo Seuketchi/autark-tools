@@ -1,6 +1,6 @@
 [package]
 name = "autark-accounts"
-description = "Accounts: the mail, calendar and contact accounts Autark's apps share, signed in once (org.autark.Accounts1)."
+description = "Accounts: the mail and contact accounts Autark's apps share, signed in once (org.autark.Accounts1)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
