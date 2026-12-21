@@ -1,7 +1,8 @@
 //! VPN: the OpenVPN profiles in `~/.config/openvpn`, as autark-vpn.sh keeps them, each with a switch, through the
 //! root helper (`org.autark.Vpn1`). Connecting asks for an administrator's password first (polkit keeps it for the
 //! session); what openvpn then asks for, a code or a login, is asked here. A login can be saved for a profile, in its
-//! `auth` file as the script saves it; nothing else typed here is kept. Profiles are read from disk, so looking at
+//! `auth` file as the script saves it; nothing else typed here is kept. A profile can be renamed or removed while
+//! its tunnel is down. Profiles are read from disk, so looking at
 //! the pane starts nothing.
 
 use std::cell::{Cell, RefCell};
@@ -195,8 +196,27 @@ impl Vpn {
                 });
                 switch.set_widget_name(&format!("vpn:{}", profile.name));
                 switch.set_sensitive(self.reachable.get());
+                // A tunnel that's up keeps its name: the helper knows it by that, and the switch must still reach it.
+                let end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                for (label, rename) in [("Rename…", true), ("Remove…", false)] {
+                    let (weak, name) = (Rc::downgrade(self), profile.name.clone());
+                    let button = ui::button(label, move |_| {
+                        if let Some(vpn) = weak.upgrade() {
+                            if rename {
+                                vpn.rename(&name);
+                            } else {
+                                vpn.remove(&name);
+                            }
+                        }
+                    });
+                    let which = if rename { "rename" } else { "remove" };
+                    button.set_widget_name(&format!("{which}:{}", profile.name));
+                    button.set_sensitive(!on);
+                    end.append(&button);
+                }
+                end.append(&switch);
                 self.profiles
-                    .append(&ui::row(&profile.name, Some(&said), &switch));
+                    .append(&ui::row(&profile.name, Some(&said), &end));
 
                 let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 let save = ui::button("Save…", {
@@ -375,6 +395,56 @@ impl Vpn {
                     return Ok(());
                 };
                 client::save_login(&vpn.home, &profile_name, &values[0], &values[1])?;
+                vpn.say(None);
+                vpn.render();
+                Ok(())
+            },
+        );
+        window.present();
+    }
+
+    fn rename(self: &Rc<Self>, name: &str) {
+        let weak = Rc::downgrade(self);
+        let from = name.to_owned();
+        let window = dialog(
+            self.window().as_ref(),
+            &format!("Rename {name}"),
+            "Up to 10 lowercase letters, digits, - and _.",
+            &[("New name", false)],
+            "Rename",
+            move |values| {
+                let Some(vpn) = weak.upgrade() else {
+                    return Ok(());
+                };
+                let to = values[0].trim();
+                client::rename(&vpn.home, &from, to)?;
+                if let Some(file) = client::last_used_file()
+                    && client::last_used(&file).as_deref() == Some(from.as_str())
+                {
+                    client::remember(&file, to);
+                }
+                vpn.say(None);
+                vpn.render();
+                Ok(())
+            },
+        );
+        window.present();
+    }
+
+    fn remove(self: &Rc<Self>, name: &str) {
+        let weak = Rc::downgrade(self);
+        let profile_name = name.to_owned();
+        let window = dialog(
+            self.window().as_ref(),
+            &format!("Remove {name}?"),
+            "Its folder in ~/.config/openvpn goes, with its files and its saved login.",
+            &[],
+            "Remove",
+            move |_| {
+                let Some(vpn) = weak.upgrade() else {
+                    return Ok(());
+                };
+                client::remove(&vpn.home, &profile_name)?;
                 vpn.say(None);
                 vpn.render();
                 Ok(())
