@@ -31,7 +31,11 @@ impl Entry {
     pub fn feed(&mut self, byte: u8) -> Key {
         match self.escape {
             Escape::Started => {
-                self.escape = if matches!(byte, b'[' | b'O') { Escape::Sequence } else { Escape::None };
+                self.escape = if matches!(byte, b'[' | b'O') {
+                    Escape::Sequence
+                } else {
+                    Escape::None
+                };
                 return Key::Edited;
             }
             Escape::Sequence => {

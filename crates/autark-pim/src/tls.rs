@@ -13,7 +13,9 @@ pub type Stream = StreamOwned<ClientConnection, TcpStream>;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn config() -> Result<Arc<ClientConfig>, String> {
-    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -26,14 +28,18 @@ fn config() -> Result<Arc<ClientConfig>, String> {
 /// A plain connection to `host:port`, with timeouts.
 pub fn tcp(host: &str, port: u16) -> Result<TcpStream, String> {
     let stream = TcpStream::connect((host, port)).map_err(|err| format!("{host}:{port}: {err}"))?;
-    stream.set_read_timeout(Some(TIMEOUT)).and_then(|()| stream.set_write_timeout(Some(TIMEOUT))).map_err(|err| format!("{host}:{port}: {err}"))?;
+    stream
+        .set_read_timeout(Some(TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
+        .map_err(|err| format!("{host}:{port}: {err}"))?;
     Ok(stream)
 }
 
 /// Starts TLS on `stream`, checking the server's certificate against `host`.
 pub fn wrap(host: &str, stream: TcpStream) -> Result<Stream, String> {
     let name = ServerName::try_from(host.to_owned()).map_err(|err| format!("{host}: {err}"))?;
-    let connection = ClientConnection::new(config()?, name).map_err(|err| format!("{host}: {err}"))?;
+    let connection =
+        ClientConnection::new(config()?, name).map_err(|err| format!("{host}: {err}"))?;
     Ok(StreamOwned::new(connection, stream))
 }
 

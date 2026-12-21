@@ -9,8 +9,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-pub fn record(call: &str, engine: &str, input: Value, answer: &Result<Value, String>, took: Duration) {
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+pub fn record(
+    call: &str,
+    engine: &str,
+    input: Value,
+    answer: &Result<Value, String>,
+    took: Duration,
+) {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let (answer, error) = match answer {
         Ok(answer) => (answer.clone(), Value::Null),
         Err(error) => (Value::Null, Value::from(error.as_str())),
@@ -31,13 +40,19 @@ fn append(line: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     // The log holds what you typed, so only you can read it.
-    let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
     writeln!(file, "{line}")
 }
 
 fn path() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+        });
     state.join("autark-ai/log")
 }

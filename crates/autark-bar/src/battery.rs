@@ -154,7 +154,13 @@ fn rounded_rect(cr: &Context, x: f64, y: f64, width: f64, height: f64, radius: f
     use std::f64::consts::{FRAC_PI_2, PI};
     cr.new_sub_path();
     cr.arc(x + width - radius, y + radius, radius, -FRAC_PI_2, 0.0);
-    cr.arc(x + width - radius, y + height - radius, radius, 0.0, FRAC_PI_2);
+    cr.arc(
+        x + width - radius,
+        y + height - radius,
+        radius,
+        0.0,
+        FRAC_PI_2,
+    );
     cr.arc(x + radius, y + height - radius, radius, FRAC_PI_2, PI);
     cr.arc(x + radius, y + radius, radius, PI, 3.0 * FRAC_PI_2);
     cr.close_path();

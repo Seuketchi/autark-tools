@@ -17,9 +17,23 @@ pub enum Login {
 
 /// Sends `message` (as `mime::build` writes it) from `from` to `recipients` through `host:port`. Port 465 is
 /// TLS from the start; any other port starts plain and must offer STARTTLS, so the password never goes in the clear.
-pub fn send(host: &str, port: u16, login: &Login, from: &str, recipients: &[String], message: &str) -> Result<(), String> {
+pub fn send(
+    host: &str,
+    port: u16,
+    login: &Login,
+    from: &str,
+    recipients: &[String],
+    message: &str,
+) -> Result<(), String> {
     if port == 465 {
-        return session(tls::connect(host, port)?, host, login, from, recipients, message);
+        return session(
+            tls::connect(host, port)?,
+            host,
+            login,
+            from,
+            recipients,
+            message,
+        );
     }
     let mut plain = tls::tcp(host, port)?;
     expect(&mut plain, 220)?;
@@ -37,12 +51,25 @@ fn local_name() -> String {
     "localhost".to_owned()
 }
 
-fn session<S: Io>(mut stream: S, _host: &str, login: &Login, from: &str, recipients: &[String], message: &str) -> Result<(), String> {
+fn session<S: Io>(
+    mut stream: S,
+    _host: &str,
+    login: &Login,
+    from: &str,
+    recipients: &[String],
+    message: &str,
+) -> Result<(), String> {
     expect(&mut stream, 220)?;
     session_after_greeting(stream, login, from, recipients, message)
 }
 
-fn session_after_greeting<S: Io>(mut stream: S, login: &Login, from: &str, recipients: &[String], message: &str) -> Result<(), String> {
+fn session_after_greeting<S: Io>(
+    mut stream: S,
+    login: &Login,
+    from: &str,
+    recipients: &[String],
+    message: &str,
+) -> Result<(), String> {
     command(&mut stream, &format!("EHLO {}", local_name()), 250)?;
     match login {
         Login::Password { user, password } => {
@@ -56,10 +83,18 @@ fn session_after_greeting<S: Io>(mut stream: S, login: &Login, from: &str, recip
     }
     command(&mut stream, &format!("MAIL FROM:<{}>", clean(from)?), 250)?;
     for recipient in recipients {
-        command(&mut stream, &format!("RCPT TO:<{}>", clean(recipient)?), 250)?;
+        command(
+            &mut stream,
+            &format!("RCPT TO:<{}>", clean(recipient)?),
+            250,
+        )?;
     }
     command(&mut stream, "DATA", 354)?;
-    stream.write_all(dot_stuffed(message).as_bytes()).and_then(|()| stream.write_all(b"\r\n.\r\n")).and_then(|()| stream.flush()).map_err(|err| format!("sending the message: {err}"))?;
+    stream
+        .write_all(dot_stuffed(message).as_bytes())
+        .and_then(|()| stream.write_all(b"\r\n.\r\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("sending the message: {err}"))?;
     expect(&mut stream, 250)?;
     let _ = command(&mut stream, "QUIT", 221);
     Ok(())
@@ -92,7 +127,11 @@ fn dot_stuffed(message: &str) -> String {
 }
 
 fn command<S: Read + Write>(stream: &mut S, line: &str, expected: u16) -> Result<String, String> {
-    stream.write_all(line.as_bytes()).and_then(|()| stream.write_all(b"\r\n")).and_then(|()| stream.flush()).map_err(|err| format!("writing to the server: {err}"))?;
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.write_all(b"\r\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|err| format!("writing to the server: {err}"))?;
     expect(stream, expected)
 }
 
@@ -104,7 +143,11 @@ fn expect<S: Read>(stream: &mut S, expected: u16) -> Result<String, String> {
         let mut line = Vec::new();
         loop {
             let mut byte = [0u8; 1];
-            if stream.read(&mut byte).map_err(|err| format!("reading from the server: {err}"))? == 0 {
+            if stream
+                .read(&mut byte)
+                .map_err(|err| format!("reading from the server: {err}"))?
+                == 0
+            {
                 return Err("the server closed the connection".to_owned());
             }
             if byte[0] == b'\n' {
@@ -112,13 +155,22 @@ fn expect<S: Read>(stream: &mut S, expected: u16) -> Result<String, String> {
             }
             line.push(byte[0]);
         }
-        let line = String::from_utf8_lossy(&line).trim_end_matches('\r').to_owned();
+        let line = String::from_utf8_lossy(&line)
+            .trim_end_matches('\r')
+            .to_owned();
         reply.push_str(&line);
         reply.push('\n');
         // "250-more" continues; "250 last" ends the reply.
         if line.as_bytes().get(3) != Some(&b'-') {
-            let code: u16 = line.get(..3).and_then(|code| code.parse().ok()).ok_or_else(|| format!("the server said: {line}"))?;
-            return if code == expected { Ok(reply) } else { Err(format!("the server said: {}", line.trim())) };
+            let code: u16 = line
+                .get(..3)
+                .and_then(|code| code.parse().ok())
+                .ok_or_else(|| format!("the server said: {line}"))?;
+            return if code == expected {
+                Ok(reply)
+            } else {
+                Err(format!("the server said: {}", line.trim()))
+            };
         }
     }
 }
@@ -149,31 +201,67 @@ mod tests {
     }
 
     fn server(script: &str) -> Scripted {
-        Scripted { replies: std::io::Cursor::new(script.as_bytes().to_vec()), written: Vec::new() }
+        Scripted {
+            replies: std::io::Cursor::new(script.as_bytes().to_vec()),
+            written: Vec::new(),
+        }
     }
 
     #[test]
     fn a_message_goes_through_in_order() {
-        let mut stream = server("250-smtp.example\r\n250 AUTH PLAIN XOAUTH2\r\n235 ok\r\n250 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n250 queued\r\n221 bye\r\n");
-        let login = Login::Password { user: "ada".into(), password: "pw".into() };
+        let mut stream = server(
+            "250-smtp.example\r\n250 AUTH PLAIN XOAUTH2\r\n235 ok\r\n250 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n250 queued\r\n221 bye\r\n",
+        );
+        let login = Login::Password {
+            user: "ada".into(),
+            password: "pw".into(),
+        };
         let message = "Subject: hi\r\n\r\n.hidden line\r\nend\r\n";
         // The greeting is read by `session`; this test starts after it.
-        session_after_greeting(&mut stream, &login, "ada@example.com", &["j@example.com".into(), "k@example.com".into()], message).unwrap();
+        session_after_greeting(
+            &mut stream,
+            &login,
+            "ada@example.com",
+            &["j@example.com".into(), "k@example.com".into()],
+            message,
+        )
+        .unwrap();
         let written = String::from_utf8(stream.written).unwrap();
-        let order = ["EHLO ", "AUTH PLAIN AGFkYQBwdw==", "MAIL FROM:<ada@example.com>", "RCPT TO:<j@example.com>", "RCPT TO:<k@example.com>", "DATA", "Subject: hi", "..hidden line", "\r\n.\r\nQUIT"];
+        let order = [
+            "EHLO ",
+            "AUTH PLAIN AGFkYQBwdw==",
+            "MAIL FROM:<ada@example.com>",
+            "RCPT TO:<j@example.com>",
+            "RCPT TO:<k@example.com>",
+            "DATA",
+            "Subject: hi",
+            "..hidden line",
+            "\r\n.\r\nQUIT",
+        ];
         let mut from = 0;
         for needle in order {
-            from += written[from..].find(needle).unwrap_or_else(|| panic!("{needle:?} not found in order in {written:?}"));
+            from += written[from..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} not found in order in {written:?}"));
         }
     }
 
     #[test]
     fn oauth_and_refusals() {
         let mut stream = server("250 ok\r\n535 5.7.8 bad credentials\r\n");
-        let login = Login::OAuth { user: "ada@gmail.com".into(), token: "tok".into() };
-        let error = session_after_greeting(&mut stream, &login, "a@x.org", &["b@x.org".into()], "x").unwrap_err();
+        let login = Login::OAuth {
+            user: "ada@gmail.com".into(),
+            token: "tok".into(),
+        };
+        let error =
+            session_after_greeting(&mut stream, &login, "a@x.org", &["b@x.org".into()], "x")
+                .unwrap_err();
         assert!(error.contains("bad credentials"));
-        assert!(String::from_utf8(stream.written).unwrap().contains("AUTH XOAUTH2 "));
+        assert!(
+            String::from_utf8(stream.written)
+                .unwrap()
+                .contains("AUTH XOAUTH2 ")
+        );
     }
 
     #[test]

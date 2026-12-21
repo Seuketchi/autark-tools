@@ -1,85 +1,1025 @@
 //! Clipboard history. A thread of its own watches the clipboard through wlr-data-control (GTK's clipboard needs a
-//! focused window, which a background watcher doesn't have) and sends each text copied to the launcher, which keeps
-//! the last few in memory. Nothing is written to disk, and anything a password manager marks as secret is skipped.
+//! focused window, which a background watcher doesn't have) and sends each copy to the launcher. The data-control
+//! protocol is `zwlr_data_control_manager_v1` (wlr-data-control-unstable-v1, bound up to version 2), the one the
+//! launcher has always used; the ext-data-control successor is not used because the `wayland-protocols-wlr` crate
+//! already in the workspace carries only the wlr one.
+//!
+//! What is kept is [`History`], which needs no Wayland and is tested without it: text, images, copied files, pins and
+//! search. It lives in `$XDG_STATE_HOME/autark/clipboard` (default `~/.local/state/autark/clipboard`): the index is
+//! `history.json` at mode 0600 inside a 0700 folder, images are `images/<sha256>` at mode 0600. Every size is capped
+//! (see the constants), and an image file is deleted as soon as no entry in the history refers to it.
+//!
+//! A copy that a password manager flags is never read, let alone stored; see [`flagged`] and [`hint_says_secret`].
 
-use std::io::Read;
-use std::io::Write;
+use std::collections::HashSet;
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use wayland_client::protocol::{wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child};
-use wayland_protocols_wlr::data_control::v1::client::{zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1, zwlr_data_control_source_v1};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
+};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
+    zwlr_data_control_source_v1,
+};
 
-/// How many copies are kept, and the most one may hold; a longer text is left out rather than cut short.
+/// How many unpinned copies are kept, and the most one text may hold; a longer text is left out rather than cut short.
 pub const KEEP: usize = 50;
 pub const MAX_BYTES: usize = 100_000;
+/// How many copies may be pinned; a pin is never pushed out by newer copies.
+pub const MAX_PINS: usize = 20;
+/// The biggest image kept, and the most all images together may take, pins included.
+pub const MAX_IMAGE_BYTES: usize = 8 << 20;
+pub const MAX_IMAGES_TOTAL: u64 = 64 << 20;
+/// The most `history.json` may grow to; the oldest unpinned copies go first.
+pub const MAX_HISTORY_BYTES: usize = 4 << 20;
+/// The most files one copy may name.
+pub const MAX_FILES: usize = 200;
+/// What `List` carries of an entry: this many characters of a text, and this many file paths.
+pub const LIST_TEXT_CHARS: usize = 1000;
+pub const LIST_FILES: usize = 20;
 
 /// The text types, best first.
-const TEXT: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"];
-/// A mark password managers put on what they copy, so history leaves it alone.
-const SECRET: [&str; 2] = ["x-kde-passwordManagerHint", "x-autark-secret"];
+const TEXT: [&str; 4] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+];
+/// The image types kept, best first.
+const IMAGE: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+];
+/// The types a file manager copies files as.
+const URI_LIST: &str = "text/uri-list";
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+
+/// Types that say "don't keep this", whatever their data:
+///
+/// - `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType` are the convention at
+///   <https://nspasteboard.org>, which 1Password and Bitwarden's macOS app follow, and which Linux clipboard managers
+///   that bridge it honour too.
+/// - `x-autark-secret` is Autark's own mark.
+const SECRET_TYPES: [&str; 3] = [
+    "org.nspasteboard.ConcealedType",
+    "org.nspasteboard.TransientType",
+    "x-autark-secret",
+];
+/// The KDE hint: a type named `x-kde-passwordManagerHint` whose data is `secret`. KeePassXC sets it on every password
+/// it copies (keepassxreboot/keepassxc commit 08a36b4, "Prevent Klipper from storing secrets in clipboard history",
+/// #1969), and Klipper, CopyQ and others leave such copies out. Bitwarden's desktop app does not set it on Linux yet
+/// (a feature request is open on community.bitwarden.com), so only KeePassXC and the apps that follow KDE's
+/// convention (arboard's `exclude_from_history`, for one) are covered on that side. The second name is what GTK-based
+/// copiers get, since a type with no `/` is invalid MIME to them (keepassxreboot/keepassxc#12696).
+const HINT_TYPES: [&str; 2] = [
+    "x-kde-passwordManagerHint",
+    "text/x-kde-passwordManagerHint",
+];
+/// The hint's data is one word; more than this is not a hint.
+const HINT_BYTES: usize = 64;
+
+/// True when the types an offer announces already say the copy is private.
+pub fn flagged(types: &[String]) -> bool {
+    types
+        .iter()
+        .any(|offered| SECRET_TYPES.contains(&offered.as_str()))
+}
+
+/// The hint type the offer carries, if any. Its data has to be read (see [`hint_says_secret`]) before anything else is.
+pub fn hint_type(types: &[String]) -> Option<&str> {
+    HINT_TYPES
+        .into_iter()
+        .find(|hint| types.iter().any(|offered| offered == hint))
+}
+
+/// Whether the hint's data says "secret". A hint that is empty or could not be read counts as secret too: it is better
+/// to miss a copy than to keep a password. (Another word, like "public", is not a mark.)
+pub fn hint_says_secret(data: &Result<Vec<u8>, String>) -> bool {
+    match data {
+        Ok(bytes) => {
+            let word = bytes.trim_ascii();
+            word.is_empty() || word.eq_ignore_ascii_case(b"secret")
+        }
+        Err(_) => true,
+    }
+}
+
+/// What to try to read from an offer, best first; the first that yields something wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    Files(&'static str),
+    Text(&'static str),
+    Image(&'static str),
+}
+
+/// Files first (a file manager also offers their paths as text), then text, and an image only when nothing else is
+/// there (a spreadsheet cell comes with a picture of itself).
+pub fn wants(types: &[String]) -> Vec<Want> {
+    let has = |mime: &str| types.iter().any(|offered| offered == mime);
+    let mut wants = Vec::new();
+    for mime in [URI_LIST, GNOME_FILES] {
+        if has(mime) {
+            wants.push(Want::Files(mime));
+        }
+    }
+    if let Some(mime) = TEXT.into_iter().find(|mime| has(mime)) {
+        wants.push(Want::Text(mime));
+    }
+    if let Some(mime) = IMAGE.into_iter().find(|mime| has(mime)) {
+        wants.push(Want::Image(mime));
+    }
+    wants
+}
+
+/// One copy, as it was read.
+pub enum Incoming {
+    Text(String),
+    Image {
+        mime: String,
+        data: Vec<u8>,
+    },
+    /// `file://` addresses.
+    Files(Vec<String>),
+}
+
+/// What an entry holds. Images are kept on disk by hash; `bytes` is their size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Content {
+    Text { text: String },
+    Image { mime: String, bytes: u64 },
+    Files { uris: Vec<String> },
+}
+
+/// An entry of the history. `id` is the SHA-256 of what it holds, so the same copy is one entry however often it is
+/// copied, and an image's file is named by it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: String,
+    pub content: Content,
+    #[serde(default)]
+    pub pinned: bool,
+    /// Seconds since the epoch of the latest copy.
+    pub at: u64,
+}
+
+impl Clip {
+    /// What the clipboard gets for a plain paste: text without formatting. Files become their paths, one per line.
+    /// An image has no text.
+    pub fn plain_text(&self) -> Option<String> {
+        match &self.content {
+            Content::Text { text } => Some(text.clone()),
+            Content::Files { uris } => Some(
+                uris.iter()
+                    .map(|uri| uri_path(uri))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Content::Image { .. } => None,
+        }
+    }
+
+    /// The row's title: the first line of a text, the names of files, the kind of image.
+    pub fn title(&self, max: usize) -> String {
+        match &self.content {
+            Content::Text { text } => title(text, max),
+            Content::Files { uris } => {
+                let names: Vec<String> = uris
+                    .iter()
+                    .map(|uri| {
+                        let path = uri_path(uri);
+                        path.rsplit('/')
+                            .find(|part| !part.is_empty())
+                            .unwrap_or(&path)
+                            .to_owned()
+                    })
+                    .collect();
+                title(&names.join(", "), max)
+            }
+            Content::Image { mime, .. } => format!(
+                "Image ({})",
+                mime.strip_prefix("image/").unwrap_or(mime).to_uppercase()
+            ),
+        }
+    }
+
+    /// The row's second line, before the time.
+    pub fn detail(&self) -> String {
+        match &self.content {
+            Content::Text { text } => format!("{} characters", text.chars().count()),
+            Content::Files { uris } if uris.len() == 1 => "1 file".to_owned(),
+            Content::Files { uris } => format!("{} files", uris.len()),
+            Content::Image { bytes, .. } => format!("{} KB", bytes.div_ceil(1024)),
+        }
+    }
+
+    /// Whether every word of `query` (already lowercase) is in the entry's text, file names or image type.
+    fn matches(&self, words: &[String]) -> bool {
+        let haystack = match &self.content {
+            Content::Text { text } => text.to_lowercase(),
+            Content::Files { uris } => uris
+                .iter()
+                .map(|uri| uri_path(uri))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase(),
+            Content::Image { mime, .. } => format!("image {mime}"),
+        };
+        words.iter().all(|word| haystack.contains(word.as_str()))
+    }
+}
+
+/// The files a `text/uri-list` (RFC 2483) or GNOME's `x-special/gnome-copied-files` ("copy" or "cut", then the
+/// addresses) names. Only `file://` addresses count, and no more than [`MAX_FILES`].
+pub fn parse_files(data: &str) -> Vec<String> {
+    data.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("file://"))
+        .take(MAX_FILES)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The path a `file://` address names, percent-decoded.
+pub fn uri_path(uri: &str) -> String {
+    let rest = uri.strip_prefix("file://").unwrap_or(uri);
+    // Skip the host: `file://host/path` and `file:///path`.
+    let path = rest.find('/').map_or(rest, |slash| &rest[slash..]);
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let Some(hex) = path.get(at + 1..at + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether the bytes begin the way a file of that image type does; the type an app announces is not trusted.
+fn image_matches(mime: &str, data: &[u8]) -> bool {
+    match mime {
+        "image/png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => data.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+        "image/webp" => data.len() > 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP",
+        "image/bmp" => data.starts_with(b"BM"),
+        _ => false,
+    }
+}
+
+fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// SHA-256 as lowercase hex: an entry's id, and an image file's name.
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// `$XDG_STATE_HOME/autark/clipboard`, as the launcher's other state is kept.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .unwrap_or_default()
+        .join("autark/clipboard")
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    version: u32,
+    clips: Vec<Clip>,
+}
+
+/// The history: newest copy first. Every change that stays is written out before it returns.
+pub struct History {
+    dir: PathBuf,
+    clips: Vec<Clip>,
+    /// The ids of image files that a set-aside index (`history.json.bad*`) names; the sweep leaves them alone.
+    protected: HashSet<String>,
+    /// Set when that index could not even be moved aside: nothing is written over it.
+    frozen: bool,
+}
+
+/// `Ok(true)` for a folder that is ours alone: a real folder (not a link), owned by the effective user, mode 0700
+/// (one of ours that is looser gets 0700);
+/// `Ok(false)` when there is none; an error for anything else, which is never read from or written to.
+fn check_dir(dir: &Path) -> io::Result<bool> {
+    let info = match std::fs::symlink_metadata(dir) {
+        Ok(info) => info,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let denied = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}", dir.display()),
+        ))
+    };
+    if !info.is_dir() {
+        return denied("is not a plain folder");
+    }
+    if info.uid() != rustix::process::geteuid().as_raw() {
+        return denied("belongs to someone else");
+    }
+    if info.mode() & 0o777 != 0o700 {
+        // Ours but looser than 0700 (a copied folder, an odd umask): tightened, not given up on.
+        tighten_dir(dir)?;
+    }
+    Ok(true)
+}
+
+/// Sets a folder of ours to 0700. It is opened without following a link and checked again through the open handle,
+/// so a folder swapped for a link between the check and this cannot get the mode.
+fn tighten_dir(dir: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let handle = rustix::fs::open(dir, flags, Mode::empty())?;
+    let info = rustix::fs::fstat(&handle)?;
+    if info.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to someone else", dir.display()),
+        ));
+    }
+    Ok(rustix::fs::fchmod(
+        &handle,
+        Mode::from_bits_truncate(0o700),
+    )?)
+}
+
+/// [`check_dir`], making the folder (0700) when there is none.
+fn secure_dir(dir: &Path) -> io::Result<()> {
+    if check_dir(dir)? {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    check_dir(dir).map(|_| ())
+}
+
+/// A regular file, not a link to one.
+fn plain_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|info| info.is_file())
+}
+
+/// Every run of exactly 64 lowercase hex digits in `bytes`: the ids image files are named by.
+fn hash_ids(bytes: &[u8]) -> HashSet<String> {
+    let hex = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    let mut found = HashSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !hex(&bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let run = bytes[at..].iter().take_while(|byte| hex(byte)).count();
+        if run == 64 {
+            found.insert(String::from_utf8_lossy(&bytes[at..at + run]).into_owned());
+        }
+        at += run;
+    }
+    found
+}
+
+/// Whether a file name like `history.1234.tmp` or `<id>.1234.tmp` is a temporary file nobody is writing: one of this
+/// process's (left by an earlier run that had its number), or of a process that is gone. Another running process's
+/// is left alone.
+fn stale_tmp(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some(pid) = stem
+        .rsplit('.')
+        .next()
+        .and_then(|pid| pid.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    pid == std::process::id() || !Path::new("/proc").join(pid.to_string()).exists()
+}
+
+const INDEX_START: &[u8] = br#"{"version":1,"clips":["#;
+const INDEX_END: &[u8] = b"]}";
+
+impl History {
+    /// Reads the history in `dir`. A folder that is not ours alone (see `check_dir`) is not read from or written to:
+    /// the history starts empty and does not persist. A missing history starts empty; one that cannot be read or
+    /// parsed is moved to `history.json.bad*` (so a bug or a full disk does not cost the copies). The image files such
+    /// a set-aside index names are never swept, now or at any later start, for as long as it is there: delete the
+    /// file to let them go. An image entry whose file is gone (or whose id is not a hash) is dropped.
+    pub fn open(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let mut history = Self {
+            dir,
+            clips: Vec::new(),
+            protected: HashSet::new(),
+            frozen: false,
+        };
+        match check_dir(&history.dir) {
+            Ok(true) => {}
+            Ok(false) => return history,
+            Err(error) => {
+                eprintln!("launcher: clipboard history is not kept: {error}");
+                history.frozen = true;
+                return history;
+            }
+        }
+        // Temporary files an interrupted write left (see `stale_tmp`).
+        if let Ok(files) = std::fs::read_dir(&history.dir) {
+            for file in files.flatten() {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("history.") && stale_tmp(&name) {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+        let index = history.dir.join("history.json");
+        match std::fs::read(&index) {
+            Ok(bytes) => match serde_json::from_slice::<Stored>(&bytes) {
+                Ok(stored) => history.clips = stored.clips,
+                Err(error) => history.set_aside(&index, &error.to_string()),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => history.set_aside(&index, &error.to_string()),
+        }
+        history.protect_named_by_bad_indexes();
+        let images = history.dir.join("images");
+        history.clips.retain(|clip| match clip.content {
+            Content::Image { .. } => is_hash(&clip.id) && plain_file(&images.join(&clip.id)),
+            _ => true,
+        });
+        history
+    }
+
+    /// Moves an index that cannot be used out of the way, to `history.json.bad` (or, when there already is one, to
+    /// `history.json.bad.<time>`, so no earlier one is lost). When it cannot be moved, nothing is written over it.
+    fn set_aside(&mut self, index: &Path, why: &str) {
+        let mut target = self.dir.join("history.json.bad");
+        if target.exists() {
+            target = self.dir.join(format!("history.json.bad.{}", now()));
+        }
+        eprintln!(
+            "launcher: the clipboard history is unreadable ({why}); kept as {}",
+            target.display()
+        );
+        self.frozen = std::fs::rename(index, target).is_err();
+    }
+
+    /// Reads the ids of image files out of every `history.json.bad*` in the folder: any 64 hex digits in a row. They
+    /// are found in the raw bytes, so a damaged index still gives them up.
+    fn protect_named_by_bad_indexes(&mut self) {
+        let Ok(files) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let named = file
+                .file_name()
+                .to_string_lossy()
+                .starts_with("history.json.bad");
+            if !named || !plain_file(&file.path()) {
+                continue;
+            }
+            // An index is at most a few MB; a bigger file is not read past this.
+            let mut bytes = Vec::new();
+            if let Ok(opened) = std::fs::File::open(file.path()) {
+                let _ = opened.take(64 << 20).read_to_end(&mut bytes);
+            }
+            self.protected.extend(hash_ids(&bytes));
+        }
+    }
+
+    /// The entries to show: pinned ones first, then the rest, each newest first, narrowed to those that have every
+    /// word of `query` (case does not matter).
+    pub fn view(&self, query: &str) -> Vec<&Clip> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let kept = |clip: &&Clip| clip.matches(&words);
+        let pinned = self.clips.iter().filter(|clip| clip.pinned).filter(kept);
+        let rest = self.clips.iter().filter(|clip| !clip.pinned).filter(kept);
+        pinned.chain(rest).collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Clip> {
+        self.clips.iter().find(|clip| clip.id == id)
+    }
+
+    /// Keeps a copy at the front, once however often it is copied (it stays pinned if it was). Returns its id, or
+    /// `None` when it is left out: empty, too big, an image that is not the type it says, or no `file://` address.
+    pub fn add(&mut self, incoming: Incoming, at: u64) -> io::Result<Option<String>> {
+        let (id, content, image) = match incoming {
+            Incoming::Text(text) => {
+                if text.trim().is_empty() || text.len() > MAX_BYTES {
+                    return Ok(None);
+                }
+                (
+                    sha256_hex(&[b"text:", text.as_bytes()].concat()),
+                    Content::Text { text },
+                    None,
+                )
+            }
+            Incoming::Files(uris) => {
+                if uris.is_empty() || uris.len() > MAX_FILES {
+                    return Ok(None);
+                }
+                (
+                    sha256_hex(&[b"files:", uris.join("\n").as_bytes()].concat()),
+                    Content::Files { uris },
+                    None,
+                )
+            }
+            Incoming::Image { mime, data } => {
+                if data.is_empty() || data.len() > MAX_IMAGE_BYTES || !image_matches(&mime, &data) {
+                    return Ok(None);
+                }
+                (
+                    sha256_hex(&data),
+                    Content::Image {
+                        mime,
+                        bytes: data.len() as u64,
+                    },
+                    Some(data),
+                )
+            }
+        };
+        if let Some(data) = image {
+            self.write_image(&id, &data)?;
+        }
+        let pinned = self
+            .clips
+            .iter()
+            .position(|clip| clip.id == id)
+            .is_some_and(|at| self.clips.remove(at).pinned);
+        self.clips.insert(
+            0,
+            Clip {
+                id: id.clone(),
+                content,
+                pinned,
+                at,
+            },
+        );
+        self.settle()?;
+        Ok(self.get(&id).map(|_| id))
+    }
+
+    /// Pins or unpins an entry. A pin stays until it is unpinned, and its image with it. Fails when there are
+    /// [`MAX_PINS`] pins already. An entry that is unpinned counts as copied `at` that time and goes to the front,
+    /// so it is not the first thing the next copies push out. (Pins can't crowd out the caps: images in all stay
+    /// under [`MAX_IMAGES_TOTAL`], and when pins alone fill the index, newer copies are the ones left out.)
+    pub fn set_pinned(&mut self, id: &str, pinned: bool, at: u64) -> Result<(), String> {
+        let Some(index) = self.clips.iter().position(|clip| clip.id == id) else {
+            return Err("that copy is no longer in the history".to_owned());
+        };
+        if pinned && !self.clips[index].pinned {
+            if self.clips.iter().filter(|clip| clip.pinned).count() >= MAX_PINS {
+                return Err(format!("only {MAX_PINS} copies can be pinned"));
+            }
+            self.clips[index].pinned = true;
+        } else if !pinned && self.clips[index].pinned {
+            let mut clip = self.clips.remove(index);
+            clip.pinned = false;
+            clip.at = at;
+            self.clips.insert(0, clip);
+        }
+        self.settle().map_err(|error| error.to_string())
+    }
+
+    /// Takes one entry out, pinned or not.
+    pub fn remove(&mut self, id: &str) -> io::Result<()> {
+        self.clips.retain(|clip| clip.id != id);
+        self.settle()
+    }
+
+    /// Takes out every entry that is not pinned. Returns whether there was any.
+    pub fn clear_unpinned(&mut self) -> io::Result<bool> {
+        let before = self.clips.len();
+        self.clips.retain(|clip| clip.pinned);
+        if self.clips.len() == before {
+            return Ok(false);
+        }
+        self.settle().map(|()| true)
+    }
+
+    /// The history as `org.autark.Clipboard1.List` answers it: a JSON array, pinned entries first and then the rest,
+    /// each newest first. An entry is `{id, kind, text, image, files, pinned, at}`:
+    ///
+    /// - `kind` is `text`, `image` or `files`;
+    /// - `text` is the copied text, cut to [`LIST_TEXT_CHARS`] characters (empty for the other kinds);
+    /// - `image` is the path of an image's file, which only its owner can read (otherwise `null`);
+    /// - `files` is the paths of copied files, no more than [`LIST_FILES`] of them (and `file_count` says how many);
+    /// - `at` is seconds since the epoch.
+    ///
+    /// Nothing secret is in it: a flagged copy was never stored.
+    pub fn listing(&self) -> String {
+        let entries: Vec<serde_json::Value> = self
+            .view("")
+            .into_iter()
+            .map(|clip| {
+                let (kind, text, files, file_count) = match &clip.content {
+                    Content::Text { text } => (
+                        "text",
+                        text.chars().take(LIST_TEXT_CHARS).collect::<String>(),
+                        Vec::new(),
+                        0,
+                    ),
+                    Content::Image { .. } => ("image", String::new(), Vec::new(), 0),
+                    Content::Files { uris } => (
+                        "files",
+                        String::new(),
+                        uris.iter()
+                            .take(LIST_FILES)
+                            .map(|uri| uri_path(uri))
+                            .collect(),
+                        uris.len(),
+                    ),
+                };
+                serde_json::json!({
+                    "id": clip.id,
+                    "kind": kind,
+                    "text": text,
+                    "image": self.image_path(&clip.id),
+                    "files": files,
+                    "file_count": file_count,
+                    "pinned": clip.pinned,
+                    "at": clip.at,
+                })
+            })
+            .collect();
+        serde_json::Value::Array(entries).to_string()
+    }
+
+    /// An image entry's bytes.
+    pub fn image(&self, id: &str) -> io::Result<Vec<u8>> {
+        match self.get(id) {
+            Some(Clip {
+                content: Content::Image { .. },
+                ..
+            }) if is_hash(id) => std::fs::read(self.dir.join("images").join(id)),
+            _ => Err(io::Error::new(io::ErrorKind::NotFound, "not an image copy")),
+        }
+    }
+
+    /// The path of an image entry's file, for a thumbnail. The file is not read, only looked for.
+    pub fn image_path(&self, id: &str) -> Option<PathBuf> {
+        let path = self.dir.join("images").join(id);
+        (is_hash(id)
+            && matches!(
+                self.get(id),
+                Some(Clip {
+                    content: Content::Image { .. },
+                    ..
+                })
+            )
+            && plain_file(&path))
+        .then_some(path)
+    }
+
+    /// What the clipboard is given to paste `id`: pairs of type and data. A plain paste is text only (a file becomes
+    /// its path; an image has no text and stays an image); otherwise a file is offered the way file managers do,
+    /// and an image as its own type.
+    pub fn served(&self, id: &str, plain: bool) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let clip = self
+            .get(id)
+            .ok_or("that copy is no longer in the history")?;
+        let text = |text: String| -> Vec<(String, Vec<u8>)> {
+            TEXT.iter()
+                .map(|mime| ((*mime).to_owned(), text.clone().into_bytes()))
+                .collect()
+        };
+        // An image has no plain form: a plain paste of one is the image, as it was copied.
+        if plain && let Some(plain_text) = clip.plain_text() {
+            return Ok(text(plain_text));
+        }
+        match &clip.content {
+            Content::Text { text: body } => Ok(text(body.clone())),
+            Content::Files { uris } => {
+                let mut served = vec![
+                    (
+                        URI_LIST.to_owned(),
+                        format!("{}\r\n", uris.join("\r\n")).into_bytes(),
+                    ),
+                    (
+                        GNOME_FILES.to_owned(),
+                        format!("copy\n{}", uris.join("\n")).into_bytes(),
+                    ),
+                ];
+                served.extend(text(clip.plain_text().unwrap_or_default()));
+                Ok(served)
+            }
+            Content::Image { mime, .. } => Ok(vec![(
+                mime.clone(),
+                self.image(id).map_err(|error| error.to_string())?,
+            )]),
+        }
+    }
+
+    /// Applies the caps, writes the index, and deletes the image files nothing refers to any more. The index is
+    /// encoded once, entry by entry, and cut down by those sizes.
+    fn settle(&mut self) -> io::Result<()> {
+        let mut unpinned = 0;
+        self.clips.retain(|clip| {
+            clip.pinned || {
+                unpinned += 1;
+                unpinned <= KEEP
+            }
+        });
+        let mut parts: Vec<Vec<u8>> = self
+            .clips
+            .iter()
+            .map(|clip| serde_json::to_vec(clip).unwrap_or_default())
+            .collect();
+        let mut images: u64 = self.clips.iter().map(Clip::image_bytes).sum();
+        let size = |parts: &[Vec<u8>]| {
+            INDEX_START.len()
+                + INDEX_END.len()
+                + parts.iter().map(Vec::len).sum::<usize>()
+                + parts.len().saturating_sub(1)
+        };
+        // Over a cap: the oldest unpinned copy goes, until it fits. A pin is never the one to go: whatever was added
+        // fit beside the pins, because the unpinned copy added last is the first thing this drops.
+        while images > MAX_IMAGES_TOTAL || size(&parts) > MAX_HISTORY_BYTES {
+            let Some(oldest) = self.clips.iter().rposition(|clip| !clip.pinned) else {
+                break;
+            };
+            images -= self.clips.remove(oldest).image_bytes();
+            parts.remove(oldest);
+        }
+        let mut index = INDEX_START.to_vec();
+        index.extend(parts.join(&b','));
+        index.extend_from_slice(INDEX_END);
+        self.save(&index)?;
+        self.sweep();
+        Ok(())
+    }
+
+    fn save(&self, index: &[u8]) -> io::Result<()> {
+        if self.frozen {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the clipboard history is not kept (see the first message about it)",
+            ));
+        }
+        secure_dir(&self.dir)?;
+        write_private(&self.dir.join("history.json"), index)
+    }
+
+    fn write_image(&self, id: &str, data: &[u8]) -> io::Result<()> {
+        if self.frozen {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the clipboard history is not kept",
+            ));
+        }
+        let images = self.dir.join("images");
+        secure_dir(&self.dir)?;
+        secure_dir(&images)?;
+        let path = images.join(id);
+        if plain_file(&path) {
+            return Ok(());
+        }
+        write_private(&path, data)
+    }
+
+    /// Deletes the files in `images/` that no entry names and no set-aside index names. Only a file named like a
+    /// hash is touched, and nothing is deleted when the folder is not ours alone.
+    fn sweep(&self) {
+        let images = self.dir.join("images");
+        if !check_dir(&images).unwrap_or(false) {
+            return;
+        }
+        let kept: HashSet<&str> = self
+            .clips
+            .iter()
+            .filter(|clip| matches!(clip.content, Content::Image { .. }))
+            .map(|clip| clip.id.as_str())
+            .collect();
+        let Ok(files) = std::fs::read_dir(images) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            // `.tmp` leftovers of an interrupted write go too (see `stale_tmp`).
+            let named = kept.contains(name.as_ref()) || self.protected.contains(name.as_ref());
+            if (is_hash(&name) && !named) || stale_tmp(&name) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
+
+impl Clip {
+    fn image_bytes(&self) -> u64 {
+        match self.content {
+            Content::Image { bytes, .. } => bytes,
+            _ => 0,
+        }
+    }
+}
+
+/// Writes `data` to `path` at mode 0600 from the start (a temporary file renamed over it, so a crash leaves the old
+/// one whole and nobody reads it with wider rights in between). The temporary file is named for this process.
+fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let written = file.write_all(data).and_then(|()| file.sync_all());
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    std::fs::rename(&temporary, path)
+}
 
 /// What the offers say they hold: their types, as they're announced.
 type Types = Mutex<Vec<String>>;
+type Offer = zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
 
 #[derive(Default)]
 struct State {
     seat: Option<wl_seat::WlSeat>,
     manager: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
-    sender: Option<Sender<String>>,
-    /// What `copy` serves, and whether it's been replaced.
-    text: Arc<String>,
+    sender: Option<Handoff>,
+    /// What `serve` offers, type by type, and whether it's been replaced.
+    served: Arc<Vec<(String, Vec<u8>)>>,
+    /// Counts the selections seen; a read for an earlier one is dropped (see `ingest`).
+    generation: Arc<AtomicU64>,
     cancelled: bool,
 }
 
-/// Watches the clipboard until the process ends; each text copied is sent on the receiver.
-pub fn watch() -> Receiver<String> {
-    let (sender, receiver) = channel();
+/// What a thread has to hand over to the main loop, with a wake-up that is sent only when the main loop is not
+/// already going to look: copies that arrive together are one batch.
+pub struct Inbox<T> {
+    queue: Mutex<Vec<T>>,
+}
+
+impl<T> Default for Inbox<T> {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<T> Inbox<T> {
+    /// Adds `item`; true when the queue was empty, so the main loop must be woken to take it.
+    pub fn push(&self, item: T) -> bool {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push(item);
+        queue.len() == 1
+    }
+
+    /// Everything waiting, oldest first.
+    pub fn take(&self) -> Vec<T> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *queue)
+    }
+}
+
+/// Where the clipboard thread puts a copy, and how it tells the main loop.
+#[derive(Clone)]
+struct Handoff {
+    inbox: Arc<Inbox<Incoming>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Handoff {
+    fn send(&self, incoming: Incoming) {
+        if self.inbox.push(incoming) {
+            (self.wake)();
+        }
+    }
+}
+
+/// Watches the clipboard until the process ends; each copy is put in the returned inbox, except those a password
+/// manager flags, which are not even read. `wake` is called (from the thread that saw the copy) when the inbox has
+/// something to take after being empty: the main loop takes it then, and has no timer looking meanwhile.
+pub fn watch_clips(wake: impl Fn() + Send + Sync + 'static) -> Arc<Inbox<Incoming>> {
+    let inbox = Arc::new(Inbox::default());
+    let handoff = Handoff {
+        inbox: inbox.clone(),
+        wake: Arc::new(wake),
+    };
     std::thread::spawn(move || {
-        if let Err(error) = run(sender) {
+        if let Err(error) = run(handoff) {
             eprintln!("launcher: clipboard history is off: {error}");
         }
     });
-    receiver
+    inbox
 }
 
-fn run(sender: Sender<String>) -> Result<(), String> {
-    let connection = Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
+fn run(sender: Handoff) -> Result<(), String> {
+    let connection =
+        Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
     connection.display().get_registry(&handle, ());
-    let mut state = State { sender: Some(sender), ..State::default() };
-    queue.roundtrip(&mut state).map_err(|error| format!("Wayland: {error}"))?;
+    let mut state = State {
+        sender: Some(sender),
+        ..State::default()
+    };
+    queue
+        .roundtrip(&mut state)
+        .map_err(|error| format!("Wayland: {error}"))?;
     let seat = state.seat.clone().ok_or("the compositor has no seat")?;
-    let manager = state.manager.clone().ok_or("the compositor doesn't offer wlr-data-control")?;
+    let manager = state
+        .manager
+        .clone()
+        .ok_or("the compositor doesn't offer wlr-data-control")?;
     let _device = manager.get_data_device(&seat, &handle, ());
     loop {
-        queue.blocking_dispatch(&mut state).map_err(|error| format!("Wayland: {error}"))?;
+        queue
+            .blocking_dispatch(&mut state)
+            .map_err(|error| format!("Wayland: {error}"))?;
         if state.cancelled {
             return Ok(());
         }
     }
 }
 
-/// Puts `text` on the clipboard. It's served from a thread of its own until something else is copied.
-pub fn copy(text: String) -> Result<(), String> {
-    let connection = Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
+/// Puts the history entry `id` on the clipboard: as it was copied, or as plain text when `plain` is set.
+pub fn copy_clip(history: &History, id: &str, plain: bool) -> Result<(), String> {
+    serve(history.served(id, plain)?)
+}
+
+/// Puts `text` on the clipboard, as text of every kind a paste may ask for.
+pub fn copy_text(text: &str) -> Result<(), String> {
+    serve(
+        TEXT.iter()
+            .map(|mime| ((*mime).to_owned(), text.as_bytes().to_vec()))
+            .collect(),
+    )
+}
+
+fn serve(served: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    let connection =
+        Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
     connection.display().get_registry(&handle, ());
-    let mut state = State { text: Arc::new(text), ..State::default() };
-    queue.roundtrip(&mut state).map_err(|error| format!("Wayland: {error}"))?;
+    let mut state = State {
+        served: Arc::new(served),
+        ..State::default()
+    };
+    queue
+        .roundtrip(&mut state)
+        .map_err(|error| format!("Wayland: {error}"))?;
     let seat = state.seat.clone().ok_or("the compositor has no seat")?;
-    let manager = state.manager.clone().ok_or("the compositor doesn't offer wlr-data-control, so nothing can be copied")?;
+    let manager = state
+        .manager
+        .clone()
+        .ok_or("the compositor doesn't offer wlr-data-control, so nothing can be copied")?;
     let source = manager.create_data_source(&handle, ());
-    for mime in TEXT {
-        source.offer(mime.into());
+    for (mime, _) in state.served.iter() {
+        source.offer(mime.clone());
     }
     let device = manager.get_data_device(&seat, &handle, ());
     device.set_selection(Some(&source));
-    queue.roundtrip(&mut state).map_err(|error| format!("Wayland: {error}"))?;
+    queue
+        .roundtrip(&mut state)
+        .map_err(|error| format!("Wayland: {error}"))?;
     std::thread::spawn(move || {
         while !state.cancelled {
             if queue.blocking_dispatch(&mut state).is_err() {
@@ -93,19 +1033,178 @@ pub fn copy(text: String) -> Result<(), String> {
     Ok(())
 }
 
+/// How long an owner may be silent before a read is given up, and the most one read may take.
+const IDLE: Duration = Duration::from_secs(2);
+const TOTAL: Duration = Duration::from_secs(10);
+
+/// Reads `reader` to its end, up to `limit` bytes, giving up when it is silent for `idle` or the read takes longer than
+/// `total`: an owner that never answers must not hold the pipe and the thread for ever.
+fn read_within<R: Read + AsFd>(
+    reader: &mut R,
+    limit: usize,
+    idle: Duration,
+    total: Duration,
+) -> Result<Vec<u8>, String> {
+    let start = Instant::now();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 16 << 10];
+    loop {
+        let wait = idle.min(total.checked_sub(start.elapsed()).ok_or("timed out")?);
+        let timeout = rustix::event::Timespec {
+            tv_sec: wait.as_secs() as _,
+            tv_nsec: wait.subsec_nanos() as _,
+        };
+        let ready = {
+            let mut fds = [rustix::event::PollFd::new(
+                &*reader,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, Some(&timeout)) {
+                Ok(ready) => ready,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        if ready == 0 {
+            return Err("timed out".to_owned());
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => {
+                bytes.extend_from_slice(&chunk[..read]);
+                if bytes.len() > limit {
+                    return Err("too big".to_owned());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// Asks the owner of the clipboard for one type and reads it, up to `limit` bytes.
+fn fetch(
+    offer: &Offer,
+    connection: &Connection,
+    mime: &str,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let (mut reader, writer) = std::io::pipe().map_err(|error| error.to_string())?;
+    offer.receive(mime.to_owned(), writer.as_fd());
+    // The request has to reach the app that owns the clipboard before it can answer.
+    connection.flush().map_err(|error| error.to_string())?;
+    drop(writer);
+    read_within(&mut reader, limit, IDLE, TOTAL)
+}
+
+/// Fetches one type of an offer, up to a limit of bytes.
+pub type Fetcher<'a> = dyn FnMut(&str, usize) -> Result<Vec<u8>, String> + 'a;
+
+/// What to keep of an offer with these `types`, given a way to `fetch` a type (up to a limit of bytes). Nothing but the
+/// password-manager hint is fetched until the offer has passed the marks, and nothing at all once `live` says the
+/// selection has been replaced.
+pub fn decide(types: &[String], live: &dyn Fn() -> bool, fetch: &mut Fetcher) -> Option<Incoming> {
+    if flagged(types) {
+        return None;
+    }
+    if let Some(hint) = hint_type(types) {
+        let data = fetch(hint, HINT_BYTES);
+        if hint_says_secret(&data) {
+            return None;
+        }
+    }
+    for want in wants(types) {
+        if !live() {
+            return None;
+        }
+        let incoming = match want {
+            Want::Files(mime) => fetch(mime, MAX_BYTES)
+                .ok()
+                .and_then(|data| String::from_utf8(data).ok())
+                .map(|data| parse_files(&data))
+                .filter(|uris| !uris.is_empty())
+                .map(Incoming::Files),
+            Want::Text(mime) => fetch(mime, MAX_BYTES)
+                .ok()
+                .and_then(|data| String::from_utf8(data).ok())
+                .filter(|text| !text.trim().is_empty())
+                .map(Incoming::Text),
+            Want::Image(mime) => fetch(mime, MAX_IMAGE_BYTES)
+                .ok()
+                .map(|data| Incoming::Image {
+                    mime: mime.to_owned(),
+                    data,
+                }),
+        };
+        if incoming.is_some() {
+            return incoming;
+        }
+    }
+    None
+}
+
+/// Reads what an offer holds, on a thread of its own: the owner may be slow, or be this very process. `mine` is the
+/// selection's number; when a newer one has come, what was read is dropped, so a slow owner cannot put an old copy
+/// after a newer one.
+fn ingest(
+    offer: Offer,
+    connection: Connection,
+    types: Vec<String>,
+    sender: Handoff,
+    generation: Arc<AtomicU64>,
+    mine: u64,
+) {
+    let live = || generation.load(Ordering::SeqCst) == mine;
+    let incoming = decide(&types, &live, &mut |mime, limit| {
+        fetch(&offer, &connection, mime, limit)
+    });
+    if let Some(incoming) = incoming
+        && live()
+    {
+        sender.send(incoming);
+    }
+    offer.destroy();
+    let _ = connection.flush();
+}
+
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, handle: &QueueHandle<Self>) {
-        let wl_registry::Event::Global { name, interface, version } = event else { return };
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        handle: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
         match interface.as_str() {
-            "wl_seat" if state.seat.is_none() => state.seat = Some(registry.bind(name, version.min(1), handle, ())),
-            "zwlr_data_control_manager_v1" => state.manager = Some(registry.bind(name, version.min(2), handle, ())),
+            "wl_seat" if state.seat.is_none() => {
+                state.seat = Some(registry.bind(name, version.min(1), handle, ()))
+            }
+            "zwlr_data_control_manager_v1" => {
+                state.manager = Some(registry.bind(name, version.min(2), handle, ()))
+            }
             _ => {}
         }
     }
 }
 
-impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, Types> for State {
-    fn event(_: &mut Self, _: &zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, event: zwlr_data_control_offer_v1::Event, types: &Types, _: &Connection, _: &QueueHandle<Self>) {
+impl Dispatch<Offer, Types> for State {
+    fn event(
+        _: &mut Self,
+        _: &Offer,
+        event: zwlr_data_control_offer_v1::Event,
+        types: &Types,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
             && let Ok(mut types) = types.lock()
         {
@@ -115,51 +1214,64 @@ impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, Types> for Sta
 }
 
 impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for State {
-    fn event(state: &mut Self, _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, event: zwlr_data_control_device_v1::Event, _: &(), connection: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        connection: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
             zwlr_data_control_device_v1::Event::Selection { id: Some(offer) } => {
-                let types = offer.data::<Types>().and_then(|types| types.lock().ok().map(|types| types.clone())).unwrap_or_default();
-                let wanted = TEXT.iter().find(|mime| types.iter().any(|offered| offered == **mime));
-                let secret = types.iter().any(|offered| SECRET.contains(&offered.as_str()));
-                if let (Some(mime), false, Some(sender)) = (wanted, secret, state.sender.clone())
-                    && let Ok((mut reader, writer)) = std::io::pipe()
-                {
-                    offer.receive((*mime).to_owned(), writer.as_fd());
-                    // The request has to reach the app that owns the clipboard before it can answer.
-                    let _ = connection.flush();
-                    drop(writer);
-                    // Read on a thread of its own: the owner may be slow, or be this very process.
-                    std::thread::spawn(move || {
-                        let mut bytes = Vec::new();
-                        if reader.by_ref().take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).is_ok()
-                            && bytes.len() <= MAX_BYTES
-                            && let Ok(text) = String::from_utf8(bytes)
-                            && !text.trim().is_empty()
-                        {
-                            let _ = sender.send(text);
-                        }
-                    });
+                let types = offer
+                    .data::<Types>()
+                    .and_then(|types| types.lock().ok().map(|types| types.clone()))
+                    .unwrap_or_default();
+                let generation = state.generation.clone();
+                let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                match state.sender.clone() {
+                    Some(sender) => {
+                        let connection = connection.clone();
+                        std::thread::spawn(move || {
+                            ingest(offer, connection, types, sender, generation, mine)
+                        });
+                    }
+                    None => offer.destroy(),
                 }
-                offer.destroy();
             }
-            zwlr_data_control_device_v1::Event::Selection { id: None } => {}
+            // The clipboard was emptied: reads of the copy before it are out of date.
+            zwlr_data_control_device_v1::Event::Selection { id: None } => {
+                state.generation.fetch_add(1, Ordering::SeqCst);
+            }
             // A primary-selection offer (what's selected, not copied) isn't history.
-            zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+            zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                offer.destroy()
+            }
             zwlr_data_control_device_v1::Event::Finished => state.cancelled = true,
             _ => {}
         }
     }
 
     event_created_child!(State, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, Mutex::new(Vec::new())),
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (Offer, Mutex::new(Vec::new())),
     ]);
 }
 
 impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for State {
-    fn event(state: &mut Self, _: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1, event: zwlr_data_control_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
-            zwlr_data_control_source_v1::Event::Send { mime_type, fd } if TEXT.contains(&mime_type.as_str()) => {
-                let _ = std::fs::File::from(fd).write_all(state.text.as_bytes());
+            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
+                if let Some((_, data)) = state.served.iter().find(|(mime, _)| *mime == mime_type) {
+                    let _ = std::fs::File::from(fd).write_all(data);
+                }
             }
             zwlr_data_control_source_v1::Event::Cancelled => state.cancelled = true,
             _ => {}
@@ -172,7 +1284,11 @@ delegate_noop!(State: zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
 
 /// The first line of `text`, shortened to `max` characters, for a row's title.
 pub fn title(text: &str, max: usize) -> String {
-    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
     if line.chars().count() > max {
         format!("{}…", line.chars().take(max).collect::<String>().trim_end())
     } else if text.trim().lines().count() > 1 {
@@ -197,6 +1313,152 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copies_that_arrive_together_wake_the_main_loop_once() {
+        let inbox: Inbox<&str> = Inbox::default();
+        assert!(inbox.push("a"), "the first needs a wake-up");
+        assert!(!inbox.push("b"), "the main loop is already going to look");
+        assert!(!inbox.push("c"));
+        assert_eq!(
+            inbox.take(),
+            vec!["a", "b", "c"],
+            "oldest first, as a batch"
+        );
+        assert!(inbox.take().is_empty());
+        assert!(inbox.push("d"), "an emptied inbox wakes again");
+        assert_eq!(inbox.take(), vec!["d"]);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A folder of its own under the temporary one, removed afterwards.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "autark-clip-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn text(history: &mut History, text: &str, at: u64) -> String {
+        history
+            .add(Incoming::Text(text.to_owned()), at)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A PNG-looking file; `seed` makes it differ.
+    fn png(seed: u8, len: usize) -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.resize(len, seed);
+        data
+    }
+
+    fn image(history: &mut History, data: Vec<u8>, at: u64) -> Option<String> {
+        history
+            .add(
+                Incoming::Image {
+                    mime: "image/png".to_owned(),
+                    data,
+                },
+                at,
+            )
+            .unwrap()
+    }
+
+    fn types(list: &[&str]) -> Vec<String> {
+        list.iter().map(|mime| (*mime).to_owned()).collect()
+    }
+
+    fn image_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join("images")).map_or(0, |files| files.count())
+    }
+
+    #[test]
+    fn list_is_json_with_pinned_first_and_no_secrets_to_leak() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let old = text(&mut history, "old note", 10);
+        text(&mut history, "new note", 20);
+        let picture = image(&mut history, png(1, 40), 15).unwrap();
+        history
+            .add(
+                Incoming::Files(vec!["file:///home/a/My%20doc.txt".to_owned()]),
+                30,
+            )
+            .unwrap();
+        history.set_pinned(&old, true, 40).unwrap();
+        let list: serde_json::Value = serde_json::from_str(&history.listing()).unwrap();
+        let list = list.as_array().unwrap();
+        let kinds: Vec<_> = list.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        // Pinned first; then newest copy first (the file copy, the picture, "new note").
+        assert_eq!(kinds, ["text", "files", "image", "text"]);
+        assert_eq!(list[0]["id"], old);
+        assert_eq!(list[0]["text"], "old note");
+        assert_eq!(list[0]["pinned"], true);
+        assert_eq!(list[0]["at"], 10);
+        assert_eq!(list[1]["files"][0], "/home/a/My doc.txt");
+        assert_eq!(list[1]["file_count"], 1);
+        assert_eq!(list[3]["pinned"], false);
+        assert_eq!(list[3]["text"], "new note");
+        assert_eq!(list[2]["id"], picture);
+        assert_eq!(list[2]["text"], "");
+        assert_eq!(
+            list[2]["image"],
+            dir.0.join("images").join(&picture).to_str().unwrap()
+        );
+        assert!(list[0]["image"].is_null());
+    }
+
+    #[test]
+    fn list_cuts_long_text() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        text(&mut history, &"é".repeat(LIST_TEXT_CHARS + 50), 1);
+        let list: serde_json::Value = serde_json::from_str(&history.listing()).unwrap();
+        assert_eq!(
+            list[0]["text"].as_str().unwrap().chars().count(),
+            LIST_TEXT_CHARS
+        );
+    }
+
+    #[test]
+    fn pin_delete_and_clear_change_the_history_file() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let a = text(&mut history, "a", 1);
+        let b = text(&mut history, "b", 2);
+        let c = text(&mut history, "c", 3);
+        history.set_pinned(&a, true, 4).unwrap();
+        history.remove(&b).unwrap();
+        let reopened = History::open(&dir.0);
+        assert!(reopened.get(&a).unwrap().pinned);
+        assert!(reopened.get(&b).is_none());
+        assert!(reopened.get(&c).is_some());
+        assert!(history.clear_unpinned().unwrap());
+        assert!(!history.clear_unpinned().unwrap());
+        let reopened = History::open(&dir.0);
+        assert!(reopened.get(&a).is_some());
+        assert!(reopened.get(&c).is_none());
+    }
+
+    #[test]
     fn titles_are_one_short_line() {
         assert_eq!(title("hello", 20), "hello");
         assert_eq!(title("  first line\nsecond", 20), "first line …");
@@ -210,5 +1472,836 @@ mod tests {
         assert_eq!(ago(120), "2 min ago");
         assert_eq!(ago(7200), "2 h ago");
         assert_eq!(ago(200_000), "2 d ago");
+    }
+
+    #[test]
+    fn sha256_matches_the_published_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn password_manager_copies_are_flagged() {
+        // KeePassXC: the KDE hint type, and the data says "secret".
+        let keepassxc = types(&["text/plain", "x-kde-passwordManagerHint"]);
+        assert_eq!(hint_type(&keepassxc), Some("x-kde-passwordManagerHint"));
+        assert!(hint_says_secret(&Ok(b"secret".to_vec())));
+        assert!(hint_says_secret(&Ok(b"secret\n".to_vec())));
+        // The name GTK-based copiers can announce.
+        let gtk = types(&["text/plain", "text/x-kde-passwordManagerHint"]);
+        assert_eq!(hint_type(&gtk), Some("text/x-kde-passwordManagerHint"));
+        // Empty or not readable: kept out. Another value: not a secret mark.
+        assert!(hint_says_secret(&Err("closed".to_owned())));
+        assert!(!hint_says_secret(&Ok(b"public".to_vec())));
+        assert!(hint_says_secret(&Ok(Vec::new())));
+        // The nspasteboard marks (1Password, Bitwarden for macOS) and Autark's own.
+        for mark in [
+            "org.nspasteboard.ConcealedType",
+            "org.nspasteboard.TransientType",
+            "x-autark-secret",
+        ] {
+            assert!(flagged(&types(&["text/plain", mark])), "{mark}");
+        }
+        assert!(!flagged(&types(&["text/plain", "text/html"])));
+        assert_eq!(hint_type(&types(&["text/plain"])), None);
+    }
+
+    #[test]
+    fn files_then_text_then_images_are_tried() {
+        let copied_files = types(&["text/plain", "text/uri-list"]);
+        assert_eq!(
+            wants(&copied_files),
+            vec![Want::Files("text/uri-list"), Want::Text("text/plain")]
+        );
+        let cell = types(&["image/png", "text/plain;charset=utf-8", "UTF8_STRING"]);
+        assert_eq!(
+            wants(&cell),
+            vec![
+                Want::Text("text/plain;charset=utf-8"),
+                Want::Image("image/png")
+            ]
+        );
+        let picture = types(&["text/html", "image/jpeg", "image/png"]);
+        assert_eq!(wants(&picture), vec![Want::Image("image/png")]);
+        assert!(wants(&types(&["application/x-thing"])).is_empty());
+    }
+
+    #[test]
+    fn file_addresses_are_read_from_both_list_formats() {
+        let list = "# a comment\r\nfile:///home/a/one.txt\r\nhttps://example.org/x\r\nfile:///home/a/two%20b.txt\r\n";
+        assert_eq!(
+            parse_files(list),
+            ["file:///home/a/one.txt", "file:///home/a/two%20b.txt"]
+        );
+        assert_eq!(
+            parse_files("copy\nfile:///a\nfile:///b"),
+            ["file:///a", "file:///b"]
+        );
+        assert!(parse_files("https://example.org").is_empty());
+        let many: String = (0..MAX_FILES + 5)
+            .map(|n| format!("file:///{n}\n"))
+            .collect();
+        assert_eq!(parse_files(&many).len(), MAX_FILES);
+        assert_eq!(uri_path("file:///home/a/two%20b.txt"), "/home/a/two b.txt");
+        assert_eq!(uri_path("file://host/x/y"), "/x/y");
+    }
+
+    #[test]
+    fn text_is_kept_once_newest_first_and_survives_a_restart() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        text(&mut history, "one", 1);
+        text(&mut history, "two", 2);
+        let one = text(&mut history, "one", 3);
+        let shown: Vec<_> = history
+            .view("")
+            .iter()
+            .map(|clip| clip.id.clone())
+            .collect();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0], one);
+        assert_eq!(history.get(&one).unwrap().at, 3);
+
+        let reopened = History::open(&dir.0);
+        assert_eq!(reopened.view("").len(), 2);
+        assert_eq!(
+            reopened.view("")[0].content,
+            Content::Text {
+                text: "one".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn empty_and_oversized_text_is_left_out() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        for text in ["", "  \n\t", &"x".repeat(MAX_BYTES + 1)] {
+            assert_eq!(
+                history.add(Incoming::Text(text.to_owned()), 1).unwrap(),
+                None
+            );
+        }
+        assert!(history.view("").is_empty());
+        assert!(!dir.0.join("history.json").exists());
+    }
+
+    #[test]
+    fn only_the_newest_unpinned_copies_are_kept() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let first = text(&mut history, "first", 0);
+        history.set_pinned(&first, true, 100).unwrap();
+        for n in 1..=KEEP + 5 {
+            text(&mut history, &format!("copy {n}"), n as u64);
+        }
+        let shown = history.view("");
+        assert_eq!(shown.len(), KEEP + 1);
+        // The pin stays, at the top, though it is the oldest.
+        assert_eq!(shown[0].id, first);
+        assert!(shown[0].pinned);
+        assert!(history.get(&first).is_some());
+        // The oldest unpinned copies are the ones gone.
+        let has = |wanted: &str| {
+            history
+                .view("")
+                .iter()
+                .any(|clip| matches!(&clip.content, Content::Text { text } if text == wanted))
+        };
+        assert!(!has("copy 5") && has("copy 6") && has("copy 55"));
+    }
+
+    #[test]
+    fn pins_come_first_and_can_be_undone() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let old = text(&mut history, "old", 1);
+        let new = text(&mut history, "new", 2);
+        assert_eq!(history.view("")[0].id, new);
+        history.set_pinned(&old, true, 100).unwrap();
+        assert_eq!(history.view("")[0].id, old);
+        // Copying it again keeps the pin.
+        text(&mut history, "old", 3);
+        assert!(history.get(&old).unwrap().pinned);
+        history.set_pinned(&old, false, 100).unwrap();
+        assert_eq!(history.view("")[0].id, old);
+        assert!(history.set_pinned("missing", true, 100).is_err());
+        // A pin is written out too.
+        history.set_pinned(&new, true, 100).unwrap();
+        assert!(History::open(&dir.0).get(&new).unwrap().pinned);
+    }
+
+    #[test]
+    fn only_so_many_copies_can_be_pinned() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        for n in 0..=MAX_PINS {
+            let id = text(&mut history, &format!("pin {n}"), n as u64);
+            let result = history.set_pinned(&id, true, 100);
+            assert_eq!(result.is_err(), n == MAX_PINS, "{n}");
+        }
+    }
+
+    #[test]
+    fn search_wants_every_word_and_ignores_case() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        text(&mut history, "Meeting notes for Tuesday", 1);
+        text(&mut history, "grocery list: milk", 2);
+        history
+            .add(
+                Incoming::Files(vec!["file:///home/a/Tax%20Return.pdf".to_owned()]),
+                3,
+            )
+            .unwrap();
+        image(&mut history, png(1, 50), 4);
+        assert_eq!(history.view("").len(), 4);
+        assert_eq!(history.view("meeting TUESDAY").len(), 1);
+        assert_eq!(history.view("meeting milk").len(), 0);
+        assert_eq!(history.view("tax return").len(), 1);
+        assert_eq!(history.view("image png").len(), 1);
+        assert_eq!(history.view("nothing like it").len(), 0);
+    }
+
+    #[test]
+    fn plain_paste_is_text_only() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let words = text(&mut history, "just words", 1);
+        let files = history
+            .add(
+                Incoming::Files(vec![
+                    "file:///home/a/one.txt".to_owned(),
+                    "file:///home/a/two%20b.txt".to_owned(),
+                ]),
+                2,
+            )
+            .unwrap()
+            .unwrap();
+        let picture = image(&mut history, png(2, 40), 3).unwrap();
+
+        let served = history.served(&words, true).unwrap();
+        assert!(
+            served
+                .iter()
+                .all(|(mime, data)| TEXT.contains(&mime.as_str()) && data == b"just words")
+        );
+
+        // Plain: paths as text and nothing else. As copied: the way a file manager offers them.
+        let plain = history.served(&files, true).unwrap();
+        assert!(plain.iter().all(|(mime, _)| TEXT.contains(&mime.as_str())));
+        assert_eq!(plain[0].1, b"/home/a/one.txt\n/home/a/two b.txt");
+        let full = history.served(&files, false).unwrap();
+        let mimes: Vec<&str> = full.iter().map(|(mime, _)| mime.as_str()).collect();
+        assert!(
+            mimes.contains(&"text/uri-list") && mimes.contains(&"x-special/gnome-copied-files")
+        );
+        let list = &full
+            .iter()
+            .find(|(mime, _)| mime == "text/uri-list")
+            .unwrap()
+            .1;
+        assert_eq!(
+            list,
+            b"file:///home/a/one.txt\r\nfile:///home/a/two%20b.txt\r\n"
+        );
+
+        // An image comes back as itself, and has no plain form: a plain paste of it is the image.
+        let back = history.served(&picture, false).unwrap();
+        assert_eq!(back, vec![("image/png".to_owned(), png(2, 40))]);
+        assert_eq!(history.served(&picture, true).unwrap(), back);
+        assert!(history.served("missing", false).is_err());
+    }
+
+    #[test]
+    fn the_files_are_private() {
+        let dir = Dir::new();
+        let mut history = History::open(dir.0.join("autark/clipboard"));
+        let id = image(&mut history, png(3, 64), 1).unwrap();
+        text(&mut history, "secret-ish", 2);
+        let base = dir.0.join("autark/clipboard");
+        assert_eq!(mode(&base), 0o700);
+        assert_eq!(mode(&base.join("images")), 0o700);
+        assert_eq!(mode(&base.join("history.json")), 0o600);
+        assert_eq!(mode(&base.join("images").join(&id)), 0o600);
+        // No leftover temporary file.
+        assert_eq!(image_files(&base), 1);
+        let leftovers = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|file| file.file_name().to_string_lossy().ends_with(".tmp"))
+                .count()
+        };
+        assert_eq!(leftovers(&base) + leftovers(&base.join("images")), 0);
+    }
+
+    #[test]
+    fn a_loose_folder_of_ours_is_tightened_and_kept_in_use() {
+        let dir = Dir::new();
+        {
+            let mut history = History::open(&dir.0);
+            text(&mut history, "private", 1);
+        }
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut history = History::open(&dir.0);
+        assert_eq!(mode(&dir.0), 0o700);
+        assert_eq!(history.view("").len(), 1);
+        text(&mut history, "more", 2);
+        assert_eq!(History::open(&dir.0).view("").len(), 2);
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_folder_is_refused() {
+        let dir = Dir::new();
+        let real = Dir::new();
+        std::fs::create_dir_all(&real.0).unwrap();
+        std::fs::set_permissions(&real.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir_all(dir.0.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real.0, &dir.0).unwrap();
+        let mut history = History::open(&dir.0);
+        assert!(history.add(Incoming::Text("x".to_owned()), 1).is_err());
+        assert!(!real.0.join("history.json").exists());
+        let _ = std::fs::remove_file(&dir.0);
+    }
+
+    #[test]
+    fn a_loose_images_folder_is_tightened_too() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        image(&mut history, png(1, 64), 1).unwrap();
+        std::fs::set_permissions(dir.0.join("images"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        let second = image(&mut history, png(2, 64), 2).unwrap();
+        assert_eq!(mode(&dir.0.join("images")), 0o700);
+        assert!(dir.0.join("images").join(second).exists());
+    }
+
+    #[test]
+    fn ids_are_found_in_raw_bytes() {
+        let id = sha256_hex(b"x");
+        let other = sha256_hex(b"y");
+        let raw = format!("{{\"id\":\"{id}\" garbage {other}0 {} ", "a".repeat(63));
+        // Runs of 65 and 63 are not ids.
+        assert_eq!(hash_ids(raw.as_bytes()), HashSet::from([id]));
+    }
+
+    #[test]
+    fn only_dead_or_own_temporary_files_are_stale() {
+        assert!(stale_tmp(&format!("history.{}.tmp", std::process::id())));
+        // The init process is alive and is not us.
+        assert!(!stale_tmp("history.1.tmp"));
+        // A process number that cannot exist.
+        assert!(stale_tmp("history.4294967295.tmp"));
+        assert!(!stale_tmp("history.json"));
+        assert!(!stale_tmp("notes.tmp"));
+    }
+
+    #[test]
+    fn images_named_by_a_set_aside_index_survive_every_later_start() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let pinned = image(&mut history, png(1, 60), 1).unwrap();
+        history.set_pinned(&pinned, true, 1).unwrap();
+        let plain = image(&mut history, png(2, 60), 2).unwrap();
+        let on_disk = |id: &str| dir.0.join("images").join(id).exists();
+        // Damage the index: it can no longer be parsed.
+        let index = std::fs::read_to_string(dir.0.join("history.json")).unwrap();
+        std::fs::write(
+            dir.0.join("history.json"),
+            index.replace("\"pinned\":", "\"pinned\"::"),
+        )
+        .unwrap();
+        // Start 1: the index is set aside and a copy is made.
+        let mut history = History::open(&dir.0);
+        assert!(history.view("").is_empty());
+        text(&mut history, "new", 3);
+        assert!(on_disk(&pinned) && on_disk(&plain));
+        // Start 2, with nothing wrong now: writes must not sweep them, pinned or not.
+        let mut history = History::open(&dir.0);
+        text(&mut history, "newer", 4);
+        text(&mut history, "newest", 5);
+        let mut history = History::open(&dir.0);
+        let front = history.view("")[0].id.clone();
+        history.remove(&front).unwrap();
+        assert!(on_disk(&pinned) && on_disk(&plain));
+        // A stray that no index names does go.
+        let stray = dir.0.join("images").join(sha256_hex(b"stray"));
+        std::fs::write(&stray, b"x").unwrap();
+        text(&mut history, "once more", 6);
+        assert!(!stray.exists());
+        // A second damaged index does not cost the first one's names.
+        let other = image(&mut history, png(3, 60), 7).unwrap();
+        let index = std::fs::read_to_string(dir.0.join("history.json")).unwrap();
+        std::fs::write(dir.0.join("history.json"), format!("{index} trailing junk")).unwrap();
+        let mut history = History::open(&dir.0);
+        text(&mut history, "again", 8);
+        let mut history = History::open(&dir.0);
+        text(&mut history, "and again", 9);
+        assert!(on_disk(&pinned) && on_disk(&plain) && on_disk(&other));
+        // Deleting the set-aside files lets them go.
+        for file in std::fs::read_dir(&dir.0).unwrap().flatten() {
+            if file
+                .file_name()
+                .to_string_lossy()
+                .starts_with("history.json.bad")
+            {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+        }
+        let mut history = History::open(&dir.0);
+        text(&mut history, "last", 10);
+        assert!(!on_disk(&pinned) && !on_disk(&plain) && !on_disk(&other));
+    }
+
+    #[test]
+    fn images_are_stored_by_hash_and_checked() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let data = png(4, 100);
+        let id = image(&mut history, data.clone(), 1).unwrap();
+        assert_eq!(id, sha256_hex(&data));
+        assert_eq!(std::fs::read(dir.0.join("images").join(&id)).unwrap(), data);
+        assert_eq!(history.image(&id).unwrap(), data);
+        assert!(history.image_path(&id).is_some());
+        // The same picture is one entry and one file.
+        assert_eq!(image(&mut history, data, 2).unwrap(), id);
+        assert_eq!(history.view("").len(), 1);
+        assert_eq!(image_files(&dir.0), 1);
+        // Not what it says it is, empty, or too big: left out, and no file written.
+        let lie = Incoming::Image {
+            mime: "image/png".to_owned(),
+            data: b"MZ not a png".to_vec(),
+        };
+        assert_eq!(history.add(lie, 3).unwrap(), None);
+        assert_eq!(image(&mut history, Vec::new(), 3), None);
+        assert_eq!(image(&mut history, png(5, MAX_IMAGE_BYTES + 1), 3), None);
+        let odd = Incoming::Image {
+            mime: "image/tiff".to_owned(),
+            data: png(5, 20),
+        };
+        assert_eq!(history.add(odd, 3).unwrap(), None);
+        assert_eq!(image_files(&dir.0), 1);
+        assert!(image(&mut history, png(6, MAX_IMAGE_BYTES), 4).is_some());
+    }
+
+    #[test]
+    fn an_image_file_goes_when_its_entry_does() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let first = image(&mut history, png(1, 80), 1).unwrap();
+        assert_eq!(image_files(&dir.0), 1);
+        // Pushed out by newer copies.
+        for n in 0..KEEP {
+            text(&mut history, &format!("t{n}"), 2 + n as u64);
+        }
+        assert!(history.get(&first).is_none());
+        assert_eq!(image_files(&dir.0), 0);
+        // Removed by hand.
+        let second = image(&mut history, png(2, 80), 100).unwrap();
+        assert_eq!(image_files(&dir.0), 1);
+        history.remove(&second).unwrap();
+        assert_eq!(image_files(&dir.0), 0);
+        assert!(history.image(&second).is_err());
+    }
+
+    #[test]
+    fn a_pinned_image_stays_and_strays_are_swept() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let keep = image(&mut history, png(1, 80), 1).unwrap();
+        history.set_pinned(&keep, true, 100).unwrap();
+        for n in 0..KEEP + 2 {
+            text(&mut history, &format!("t{n}"), 2 + n as u64);
+        }
+        assert!(history.image(&keep).is_ok());
+        // A file nothing names goes at the next change; something not named like a hash is left alone.
+        let stray = dir.0.join("images").join(sha256_hex(b"stray"));
+        std::fs::write(&stray, b"x").unwrap();
+        std::fs::write(dir.0.join("images/notes.txt"), b"x").unwrap();
+        text(&mut history, "next", 999);
+        assert!(!stray.exists());
+        assert!(dir.0.join("images/notes.txt").exists());
+        assert!(history.image(&keep).is_ok());
+    }
+
+    #[test]
+    fn images_stay_under_their_total_cap() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let each = MAX_IMAGE_BYTES;
+        let count = (MAX_IMAGES_TOTAL as usize / each) + 3;
+        let ids: Vec<String> = (0..count)
+            .map(|n| image(&mut history, png(n as u8 + 1, each), n as u64).unwrap())
+            .collect();
+        let total: u64 = history.view("").iter().map(|clip| clip.image_bytes()).sum();
+        assert!(total <= MAX_IMAGES_TOTAL);
+        // The oldest went, the newest stayed.
+        assert!(history.get(&ids[0]).is_none());
+        assert!(history.get(ids.last().unwrap()).is_some());
+        assert_eq!(image_files(&dir.0), history.view("").len());
+    }
+
+    #[test]
+    fn pinned_images_cannot_pass_the_cap_either() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let fits = MAX_IMAGES_TOTAL as usize / MAX_IMAGE_BYTES;
+        for n in 0..fits {
+            let id = image(&mut history, png(n as u8 + 1, MAX_IMAGE_BYTES), n as u64).unwrap();
+            history.set_pinned(&id, true, 100).unwrap();
+        }
+        // Room for no more: a new picture is left out rather than a pin dropped.
+        assert_eq!(image(&mut history, png(99, MAX_IMAGE_BYTES), 100), None);
+        assert_eq!(history.view("").len(), fits);
+        assert_eq!(image_files(&dir.0), fits);
+        // Text still goes in.
+        assert!(
+            history
+                .add(Incoming::Text("hi".to_owned()), 101)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_index_stays_under_its_size_cap() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        // 50 long texts are ~5 MB: more than the index may be.
+        for n in 0..KEEP {
+            text(
+                &mut history,
+                &format!("{n:02}{}", "y".repeat(MAX_BYTES - 2)),
+                n as u64,
+            );
+        }
+        let size = std::fs::metadata(dir.0.join("history.json")).unwrap().len() as usize;
+        assert!(size <= MAX_HISTORY_BYTES, "{size}");
+        assert!(history.view("").len() < KEEP);
+        // The newest survive.
+        assert_eq!(history.view("")[0].at, (KEEP - 1) as u64);
+    }
+
+    #[test]
+    fn pins_fill_the_index_before_they_are_dropped() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        // Control characters take six bytes each in JSON, so only a few such texts fit the index.
+        let mut pinned = 0;
+        for n in 0..MAX_PINS {
+            let body = format!("{n}{}", "\u{1}".repeat(MAX_BYTES - 2));
+            match history.add(Incoming::Text(body), n as u64).unwrap() {
+                Some(id) => {
+                    history.set_pinned(&id, true, 100).unwrap();
+                    pinned += 1;
+                }
+                None => break,
+            }
+        }
+        // The one that did not fit is the one left out; no pin was lost, and the file is under its cap.
+        assert!(pinned > 0 && pinned < MAX_PINS);
+        assert_eq!(history.view("").len(), pinned);
+        let size = std::fs::metadata(dir.0.join("history.json")).unwrap().len() as usize;
+        assert!(size <= MAX_HISTORY_BYTES, "{size}");
+    }
+
+    #[test]
+    fn a_lost_image_is_dropped_and_an_id_that_is_not_a_hash_never_becomes_a_path() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let id = image(&mut history, png(1, 60), 1).unwrap();
+        text(&mut history, "kept", 2);
+        std::fs::remove_file(dir.0.join("images").join(&id)).unwrap();
+        assert_eq!(History::open(&dir.0).view("").len(), 1);
+        let bad = r#"{"version":1,"clips":[{"id":"../../etc/passwd","content":{"kind":"image","mime":"image/png","bytes":1},"pinned":false,"at":1}]}"#;
+        std::fs::write(dir.0.join("history.json"), bad).unwrap();
+        assert!(History::open(&dir.0).view("").is_empty());
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_parsed_is_set_aside_and_its_images_are_kept() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let picture = image(&mut history, png(1, 60), 1).unwrap();
+        // The real index, cut short: no longer JSON, but it still names the image.
+        let index = std::fs::read(dir.0.join("history.json")).unwrap();
+        let cut = &index[..index.len() - 3];
+        std::fs::write(dir.0.join("history.json"), cut).unwrap();
+        let mut history = History::open(&dir.0);
+        assert!(history.view("").is_empty());
+        assert_eq!(std::fs::read(dir.0.join("history.json.bad")).unwrap(), cut);
+        assert!(!dir.0.join("history.json").exists());
+        // New copies work, and the image the lost index named is not swept.
+        text(&mut history, "new", 2);
+        assert!(dir.0.join("images").join(&picture).exists());
+        assert!(dir.0.join("history.json.bad").exists());
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_is_set_aside_too_but_a_missing_one_is_just_empty() {
+        let dir = Dir::new();
+        assert!(History::open(&dir.0).view("").is_empty());
+        assert!(!dir.0.join("history.json.bad").exists());
+        // A folder where the file should be: reading it fails with something other than NotFound.
+        std::fs::create_dir_all(dir.0.join("history.json")).unwrap();
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let history = History::open(&dir.0);
+        assert!(history.view("").is_empty());
+        assert!(dir.0.join("history.json.bad").is_dir());
+    }
+
+    #[test]
+    fn unpinning_an_old_pin_keeps_it_and_puts_it_in_front() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let old = text(&mut history, "old pin", 1);
+        history.set_pinned(&old, true, 1).unwrap();
+        // A full history of newer copies behind it.
+        for n in 0..KEEP {
+            text(&mut history, &format!("t{n}"), 10 + n as u64);
+        }
+        assert_eq!(history.view("").len(), KEEP + 1);
+        history.set_pinned(&old, false, 500).unwrap();
+        let shown = history.view("");
+        assert_eq!(shown[0].id, old);
+        assert!(!shown[0].pinned);
+        assert_eq!(shown[0].at, 500);
+        // It is the newest unpinned copy now, so the oldest of the others made room for it.
+        assert_eq!(shown.len(), KEEP);
+        assert!(history.get(&old).is_some());
+        // And it survives a restart.
+        assert!(History::open(&dir.0).get(&old).is_some());
+    }
+
+    #[test]
+    fn a_thumbnail_path_does_not_read_the_file() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let id = image(&mut history, png(1, 60), 1).unwrap();
+        let file = dir.0.join("images").join(&id);
+        // Not readable at all, yet it is there.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(history.image_path(&id), Some(file.clone()));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // A link in its place is not a file; a text entry or an unknown id has no image path.
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", &file).unwrap();
+        assert_eq!(history.image_path(&id), None);
+        let words = text(&mut history, "words", 2);
+        assert_eq!(history.image_path(&words), None);
+        assert_eq!(history.image_path("../x"), None);
+    }
+
+    fn live() -> bool {
+        true
+    }
+
+    /// Runs `decide` over a fake owner holding `held`, and says which types were asked for.
+    fn ask(offered: &[&str], held: &[(&str, &[u8])]) -> (Option<Incoming>, Vec<String>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let incoming = decide(&types(offered), &live, &mut |mime, _limit| {
+            asked.borrow_mut().push(mime.to_owned());
+            held.iter()
+                .find(|(held, _)| *held == mime)
+                .map(|(_, data)| data.to_vec())
+                .ok_or_else(|| "gone".to_owned())
+        });
+        (incoming, asked.into_inner())
+    }
+
+    fn text_of(incoming: Option<Incoming>) -> Option<String> {
+        match incoming {
+            Some(Incoming::Text(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_marked_copy_is_never_fetched() {
+        let held: &[(&str, &[u8])] = &[
+            ("text/plain", b"hunter2"),
+            ("org.nspasteboard.ConcealedType", b"x"),
+        ];
+        let (incoming, asked) = ask(&["text/plain", "org.nspasteboard.ConcealedType"], held);
+        assert!(incoming.is_none());
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    #[test]
+    fn a_hinted_copy_has_only_its_hint_fetched() {
+        for (hint, held) in [
+            (&b"secret"[..], true),
+            (&b""[..], true),
+            (&b"SECRET\n"[..], true),
+            (&b"public"[..], false),
+        ] {
+            let all: &[(&str, &[u8])] = &[
+                ("text/plain", b"hunter2"),
+                ("x-kde-passwordManagerHint", hint),
+            ];
+            let (incoming, asked) = ask(&["text/plain", "x-kde-passwordManagerHint"], all);
+            if held {
+                assert!(incoming.is_none());
+                assert_eq!(asked, ["x-kde-passwordManagerHint"], "{hint:?}");
+            } else {
+                assert_eq!(text_of(incoming).as_deref(), Some("hunter2"));
+                assert_eq!(asked, ["x-kde-passwordManagerHint", "text/plain"]);
+            }
+        }
+        // A hint that cannot be fetched at all.
+        let (incoming, asked) = ask(
+            &["text/plain", "x-kde-passwordManagerHint"],
+            &[("text/plain", b"hunter2")],
+        );
+        assert!(incoming.is_none());
+        assert_eq!(asked, ["x-kde-passwordManagerHint"]);
+    }
+
+    #[test]
+    fn an_unmarked_copy_is_read_in_order_and_failures_fall_through() {
+        // Files that are not file:// addresses fall back to the text.
+        let (incoming, asked) = ask(
+            &["text/uri-list", "text/plain"],
+            &[
+                ("text/uri-list", b"https://example.org\r\n"),
+                ("text/plain", b"https://example.org"),
+            ],
+        );
+        assert_eq!(text_of(incoming).as_deref(), Some("https://example.org"));
+        assert_eq!(asked, ["text/uri-list", "text/plain"]);
+        let (incoming, _) = ask(&["text/uri-list"], &[("text/uri-list", b"file:///a/b\r\n")]);
+        assert!(matches!(incoming, Some(Incoming::Files(files)) if files == ["file:///a/b"]));
+        // A text too big to fetch (the fetch fails) leaves the picture offered with it.
+        let (incoming, asked) = ask(&["text/plain", "image/png"], &[("image/png", &png(1, 30))]);
+        assert!(matches!(incoming, Some(Incoming::Image { .. })));
+        assert_eq!(asked, ["text/plain", "image/png"]);
+        assert!(ask(&["application/x-thing"], &[]).0.is_none());
+    }
+
+    #[test]
+    fn a_superseded_selection_is_not_read_or_kept() {
+        let calls = std::cell::Cell::new(0);
+        let replaced = std::cell::Cell::new(false);
+        let incoming = decide(&types(&["text/plain"]), &|| !replaced.get(), &mut |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(b"x".to_vec())
+        });
+        assert!(incoming.is_some());
+        replaced.set(true);
+        let incoming = decide(&types(&["text/plain"]), &|| !replaced.get(), &mut |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(b"x".to_vec())
+        });
+        assert!(incoming.is_none());
+        assert_eq!(calls.get(), 1);
+    }
+
+    fn pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+        std::io::pipe().unwrap()
+    }
+
+    const FAST: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn a_read_ends_at_the_end_of_the_data() {
+        let (mut reader, mut writer) = pipe();
+        writer.write_all(b"hello").unwrap();
+        drop(writer);
+        assert_eq!(
+            read_within(&mut reader, 100, FAST, Duration::from_secs(5)).unwrap(),
+            b"hello"
+        );
+        let (mut reader, writer) = pipe();
+        drop(writer);
+        assert_eq!(
+            read_within(&mut reader, 100, FAST, Duration::from_secs(5)).unwrap(),
+            b""
+        );
+    }
+
+    #[test]
+    fn a_read_over_the_limit_is_too_big() {
+        let (mut reader, mut writer) = pipe();
+        std::thread::spawn(move || {
+            let _ = writer.write_all(&vec![1u8; 50_000]);
+        });
+        assert_eq!(
+            read_within(&mut reader, 1000, FAST, Duration::from_secs(5)),
+            Err("too big".to_owned())
+        );
+        // Exactly the limit is fine.
+        let (mut reader, mut writer) = pipe();
+        writer.write_all(&[2u8; 1000]).unwrap();
+        drop(writer);
+        assert_eq!(
+            read_within(&mut reader, 1000, FAST, Duration::from_secs(5))
+                .unwrap()
+                .len(),
+            1000
+        );
+    }
+
+    #[test]
+    fn a_silent_owner_does_not_hold_the_read() {
+        // The writer stays open and says nothing.
+        let (mut reader, _writer) = pipe();
+        let start = Instant::now();
+        assert_eq!(
+            read_within(&mut reader, 100, FAST, Duration::from_secs(5)),
+            Err("timed out".to_owned())
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // One that starts and then stalls.
+        let (mut reader, mut writer) = pipe();
+        writer.write_all(b"part").unwrap();
+        assert_eq!(
+            read_within(&mut reader, 100, FAST, Duration::from_secs(5)),
+            Err("timed out".to_owned())
+        );
+        // One that trickles for ever is cut off by the total.
+        let (mut reader, mut writer) = pipe();
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                if writer.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let start = Instant::now();
+        let result = read_within(&mut reader, 1000, FAST, Duration::from_millis(300));
+        assert_eq!(result, Err("timed out".to_owned()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn rows_say_what_they_hold() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let words = text(&mut history, "line one\nline two", 1);
+        let files = history
+            .add(
+                Incoming::Files(vec![
+                    "file:///a/b/report%201.pdf".to_owned(),
+                    "file:///a/c/".to_owned(),
+                ]),
+                2,
+            )
+            .unwrap()
+            .unwrap();
+        let picture = image(&mut history, png(1, 2048), 3).unwrap();
+        assert_eq!(history.get(&words).unwrap().title(40), "line one …");
+        assert_eq!(history.get(&words).unwrap().detail(), "17 characters");
+        assert_eq!(history.get(&files).unwrap().title(40), "report 1.pdf, c");
+        assert_eq!(history.get(&files).unwrap().detail(), "2 files");
+        assert_eq!(history.get(&picture).unwrap().title(40), "Image (PNG)");
+        assert_eq!(history.get(&picture).unwrap().detail(), "2 KB");
     }
 }

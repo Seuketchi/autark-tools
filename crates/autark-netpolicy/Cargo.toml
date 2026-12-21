@@ -1,0 +1,24 @@
+[package]
+name = "autark-netpolicy"
+description = "Per-app outbound network policy: an nft verdict map keyed by cgroup on the app scopes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# `launch` is the only home of the scope naming (`parse_scope_name`) that this daemon reads; the contract is shared.
+autark-common = { path = "../autark-common", features = ["launch"] }
+async-io = "2.6.0"
+futures-lite = "2.6.1"
+rustix = { version = "1", features = ["fs", "net", "process"] }
+toml = "1.1.8"
+zbus = "6.0.0"
+blocking = "1.7.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[[bin]]
+name = "autark-netpolicy"
+path = "src/main.rs"

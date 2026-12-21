@@ -7,6 +7,13 @@
 //!
 //! ```toml
 //! effects = true   # the alert chime and the screenshot shutter
+//!
+//! # Which output to prefer when one appears, highest first. A rule names a `kind` ("Bluetooth", "USB",
+//! # "HDMI", "Internal"), text in the device's name (`match`, any case), or both.
+//! [[output]]
+//! match = "headphones"
+//! [[output]]
+//! kind = "Bluetooth"
 //! ```
 
 use std::cell::RefCell;
@@ -42,22 +49,40 @@ pub struct Device {
     pub level: Option<Level>,
 }
 
-/// The outputs and inputs, which of each is the default, and their levels.
+/// An app's stream playing to an output, with its own level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stream {
+    pub id: u32,
+    /// The app ("Firefox", "Spotify"); falls back to the node's name.
+    pub app: String,
+    /// What it is playing, when it says ("Video - Title"); apps with several streams are told apart by it.
+    pub title: String,
+    pub level: Option<Level>,
+    /// The stream is running (sound is flowing), not idle or paused. False until PipeWire says.
+    pub running: bool,
+}
+
+/// The outputs and inputs, which of each is the default, and their levels, and the apps playing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub outputs: Vec<Device>,
     pub inputs: Vec<Device>,
+    pub streams: Vec<Stream>,
     pub default_output: Option<u32>,
     pub default_input: Option<u32>,
 }
 
 impl Snapshot {
     pub fn output(&self) -> Option<&Device> {
-        self.outputs.iter().find(|device| Some(device.id) == self.default_output)
+        self.outputs
+            .iter()
+            .find(|device| Some(device.id) == self.default_output)
     }
 
     pub fn input(&self) -> Option<&Device> {
-        self.inputs.iter().find(|device| Some(device.id) == self.default_input)
+        self.inputs
+            .iter()
+            .find(|device| Some(device.id) == self.default_input)
     }
 }
 
@@ -65,11 +90,33 @@ impl Snapshot {
 /// PipeWire node doesn't stick.
 pub fn wpctl(args: &[&str]) {
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-    std::thread::spawn(move || {
-        if let Err(error) = std::process::Command::new("wpctl").args(&args).status() {
-            eprintln!("audio: wpctl: {error}");
-        }
-    });
+    std::thread::spawn(
+        move || match std::process::Command::new("wpctl").args(&args).status() {
+            Ok(status) if !status.success() => {
+                eprintln!("audio: wpctl {}: {status}", args.join(" "))
+            }
+            Err(error) => eprintln!("audio: wpctl: {error}"),
+            Ok(_) => {}
+        },
+    );
+}
+
+/// Makes `id` the default output.
+pub fn set_default(id: u32) {
+    wpctl(&["set-default", &id.to_string()]);
+}
+
+/// Sets an output's or an app's volume, 0 to 1 on the scale shown to people.
+pub fn set_volume(id: u32, volume: f32) {
+    wpctl(&[
+        "set-volume",
+        &id.to_string(),
+        &format!("{:.2}", volume.max(0.0)),
+    ]);
+}
+
+pub fn toggle_mute(id: u32) {
+    wpctl(&["set-mute", &id.to_string(), "toggle"]);
 }
 
 /// Watches PipeWire on a thread of its own; a snapshot comes each time something changes. The channel
@@ -84,15 +131,20 @@ pub fn spawn() -> async_channel::Receiver<Snapshot> {
     received
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direction {
     Output,
     Input,
+    /// An app playing sound; `device.nick` is the app and `title` what it plays.
+    Stream,
 }
 
 struct DeviceState {
     direction: Direction,
     device: Device,
+    title: String,
+    /// The node's state is running (for a stream: it is playing).
+    running: bool,
 }
 
 #[derive(Default)]
@@ -106,10 +158,39 @@ struct State {
 
 impl State {
     fn send(&mut self) {
-        let list = |direction| self.devices.values().filter(|state| state.direction == direction).map(|state| state.device.clone()).collect::<Vec<_>>();
+        let list = |direction| {
+            self.devices
+                .values()
+                .filter(|state| state.direction == direction)
+                .map(|state| state.device.clone())
+                .collect::<Vec<_>>()
+        };
         let (outputs, inputs) = (list(Direction::Output), list(Direction::Input));
-        let find = |devices: &[Device], name: &Option<String>| devices.iter().find(|device| Some(&device.name) == name.as_ref()).map(|device| device.id);
-        let snapshot = Snapshot { default_output: find(&outputs, &self.default_output), default_input: find(&inputs, &self.default_input), outputs, inputs };
+        let streams = self
+            .devices
+            .values()
+            .filter(|state| state.direction == Direction::Stream)
+            .map(|state| Stream {
+                id: state.device.id,
+                app: state.device.nick.clone(),
+                title: state.title.clone(),
+                level: state.device.level,
+                running: state.running,
+            })
+            .collect();
+        let find = |devices: &[Device], name: &Option<String>| {
+            devices
+                .iter()
+                .find(|device| Some(&device.name) == name.as_ref())
+                .map(|device| device.id)
+        };
+        let snapshot = Snapshot {
+            default_output: find(&outputs, &self.default_output),
+            default_input: find(&inputs, &self.default_input),
+            outputs,
+            inputs,
+            streams,
+        };
         if self.shown.as_ref() != Some(&snapshot) {
             if let Some(updates) = &self.updates {
                 let _ = updates.send_blocking(snapshot.clone());
@@ -127,7 +208,10 @@ fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
     let registry = core.get_registry_rc()?;
     let registry_weak = registry.downgrade();
 
-    let state = Rc::new(RefCell::new(State { updates: Some(updates), ..State::default() }));
+    let state = Rc::new(RefCell::new(State {
+        updates: Some(updates),
+        ..State::default()
+    }));
     // Proxies stop reporting once dropped, so they live here with their listeners.
     let nodes: Rc<RefCell<HashMap<u32, (Node, NodeListener)>>> = Rc::default();
     let metadata: Rc<RefCell<Option<(Metadata, MetadataListener)>>> = Rc::default();
@@ -138,38 +222,74 @@ fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
             let state = state.clone();
             let nodes = nodes.clone();
             move |global| {
-                let Some(registry) = registry_weak.upgrade() else { return };
+                let Some(registry) = registry_weak.upgrade() else {
+                    return;
+                };
                 let props = global.props;
                 match global.type_ {
                     ObjectType::Node => {
-                        let direction = match props.and_then(|p| p.get("media.class")) {
-                            Some("Audio/Sink") => Direction::Output,
-                            Some("Audio/Source") => Direction::Input,
-                            _ => return,
+                        let get = |key: &str| props.and_then(|p| p.get(key));
+                        let Some(direction) = direction(get("media.class")) else {
+                            return;
                         };
-                        let Some(name) = props.and_then(|p| p.get("node.name")) else { return };
-                        let nick = props.and_then(|p| p.get("node.nick").or_else(|| p.get("node.description"))).unwrap_or(name);
+                        let Some(name) = get("node.name") else {
+                            return;
+                        };
+                        let (nick, title) = labels(direction, &get);
                         // Refined from the node's full properties once they come.
                         let guess = kind(None, name);
-                        let Ok(node) = registry.bind::<Node, _>(global) else { return };
+                        let Ok(node) = registry.bind::<Node, _>(global) else {
+                            return;
+                        };
                         let id = global.id;
-                        let device = Device { id, name: name.to_owned(), nick: nick.to_owned(), kind: guess, level: None };
-                        state.borrow_mut().devices.insert(id, DeviceState { direction, device });
+                        let device = Device {
+                            id,
+                            name: name.to_owned(),
+                            nick,
+                            kind: guess,
+                            level: None,
+                        };
+                        let entry = DeviceState {
+                            direction,
+                            device,
+                            title,
+                            running: false,
+                        };
+                        state.borrow_mut().devices.insert(id, entry);
                         state.borrow_mut().send();
                         let listener = node
                             .add_listener_local()
                             .info({
                                 let state = state.clone();
                                 move |info| {
+                                    if info.change_mask().contains(pw::node::NodeChangeMask::STATE)
+                                    {
+                                        let running =
+                                            matches!(info.state(), pw::node::NodeState::Running);
+                                        let mut state = state.borrow_mut();
+                                        if let Some(entry) = state.devices.get_mut(&id) {
+                                            entry.running = running;
+                                        }
+                                        state.send();
+                                    }
                                     // Only an update that says so carries the properties.
-                                    if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
+                                    if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS)
+                                    {
                                         return;
                                     }
                                     let Some(props) = info.props() else { return };
-                                    let bus = props.get("device.bus").or_else(|| props.get("device.api"));
+                                    let bus =
+                                        props.get("device.bus").or_else(|| props.get("device.api"));
                                     let mut state = state.borrow_mut();
-                                    if let Some(device) = state.devices.get_mut(&id) {
-                                        device.device.kind = kind(bus, &device.device.name);
+                                    if let Some(entry) = state.devices.get_mut(&id) {
+                                        if entry.direction == Direction::Stream {
+                                            // A player changes `media.name` with each track.
+                                            let get = |key: &str| props.get(key);
+                                            (entry.device.nick, entry.title) =
+                                                labels(Direction::Stream, &get);
+                                        } else {
+                                            entry.device.kind = kind(bus, &entry.device.name);
+                                        }
                                     }
                                     state.send();
                                 }
@@ -177,7 +297,9 @@ fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
                             .param({
                                 let state = state.clone();
                                 move |_, _, _, _, param| {
-                                    let Some(level) = param.and_then(parse_props) else { return };
+                                    let Some(level) = param.and_then(parse_props) else {
+                                        return;
+                                    };
                                     let mut state = state.borrow_mut();
                                     if let Some(device) = state.devices.get_mut(&id) {
                                         device.device.level = Some(level);
@@ -189,8 +311,12 @@ fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
                         node.subscribe_params(&[ParamType::Props]);
                         nodes.borrow_mut().insert(id, (node, listener));
                     }
-                    ObjectType::Metadata if props.and_then(|p| p.get("metadata.name")) == Some("default") => {
-                        let Ok(bound) = registry.bind::<Metadata, _>(global) else { return };
+                    ObjectType::Metadata
+                        if props.and_then(|p| p.get("metadata.name")) == Some("default") =>
+                    {
+                        let Ok(bound) = registry.bind::<Metadata, _>(global) else {
+                            return;
+                        };
                         let listener = bound
                             .add_listener_local()
                             .property({
@@ -198,8 +324,12 @@ fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
                                 move |_, key, _, value| {
                                     let mut state = state.borrow_mut();
                                     match key {
-                                        Some("default.audio.sink") => state.default_output = value.and_then(node_name),
-                                        Some("default.audio.source") => state.default_input = value.and_then(node_name),
+                                        Some("default.audio.sink") => {
+                                            state.default_output = value.and_then(node_name)
+                                        }
+                                        Some("default.audio.source") => {
+                                            state.default_input = value.and_then(node_name)
+                                        }
                                         _ => return 0,
                                     }
                                     state.send();
@@ -226,6 +356,43 @@ fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
     Ok(())
 }
 
+/// Which kind of node a `media.class` is: the sinks and sources are devices, and `Stream/Output/Audio` is an
+/// app playing.
+fn direction(media_class: Option<&str>) -> Option<Direction> {
+    match media_class? {
+        "Audio/Sink" => Some(Direction::Output),
+        "Audio/Source" => Some(Direction::Input),
+        "Stream/Output/Audio" => Some(Direction::Stream),
+        _ => None,
+    }
+}
+
+/// The name to show and the detail beneath it, from a node's properties. A device is its nick or description;
+/// a stream is its app, or failing that the node's name, and what it plays.
+fn labels<'a>(direction: Direction, get: &impl Fn(&str) -> Option<&'a str>) -> (String, String) {
+    let first = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|key| get(key))
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+    };
+    let name = get("node.name").unwrap_or_default();
+    match direction {
+        Direction::Stream => (
+            first(&["application.name", "node.description", "node.name"])
+                .unwrap_or(name)
+                .to_owned(),
+            first(&["media.name"]).unwrap_or_default().to_owned(),
+        ),
+        _ => (
+            first(&["node.nick", "node.description"])
+                .unwrap_or(name)
+                .to_owned(),
+            String::new(),
+        ),
+    }
+}
+
 /// What to call a device's kind, from its bus (or API) when known, else from its name.
 fn kind(bus: Option<&str>, name: &str) -> &'static str {
     match bus {
@@ -235,7 +402,9 @@ fn kind(bus: Option<&str>, name: &str) -> &'static str {
         Some("pci" | "alsa") => "Internal",
         Some(_) => "",
         None if name.starts_with("bluez_") => "Bluetooth",
-        None if name.starts_with("alsa_output.usb-") || name.starts_with("alsa_input.usb-") => "USB",
+        None if name.starts_with("alsa_output.usb-") || name.starts_with("alsa_input.usb-") => {
+            "USB"
+        }
         None if name.starts_with("alsa_") => "Internal",
         None => "",
     }
@@ -243,12 +412,19 @@ fn kind(bus: Option<&str>, name: &str) -> &'static str {
 
 /// The volume and mute from a node's `Props`; channels can differ, so the loudest one counts.
 fn parse_props(param: &Pod) -> Option<Level> {
-    let (_, Value::Object(object)) = PodDeserializer::deserialize_any_from(param.as_bytes()).ok()? else { return None };
+    let (_, Value::Object(object)) =
+        PodDeserializer::deserialize_any_from(param.as_bytes()).ok()?
+    else {
+        return None;
+    };
     let mut level = Level::default();
     let mut found = false;
     for property in object.properties {
         match (property.key, property.value) {
-            (pw::spa::sys::SPA_PROP_channelVolumes, Value::ValueArray(ValueArray::Float(volumes))) => {
+            (
+                pw::spa::sys::SPA_PROP_channelVolumes,
+                Value::ValueArray(ValueArray::Float(volumes)),
+            ) => {
                 level.volume = volumes.into_iter().fold(0.0, f32::max).cbrt();
                 found = true;
             }
@@ -278,8 +454,17 @@ fn format(rate: u32, channels: u32) -> Vec<u8> {
         position[0] = pw::spa::sys::SPA_AUDIO_CHANNEL_MONO;
         info.set_position(position);
     }
-    let object = pw::spa::pod::Object { type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(), id: ParamType::EnumFormat.as_raw(), properties: info.into() };
-    pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).map(|(cursor, _)| cursor.into_inner()).unwrap_or_default()
+    let object = pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    };
+    pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &Value::Object(object),
+    )
+    .map(|(cursor, _)| cursor.into_inner())
+    .unwrap_or_default()
 }
 
 /// What's playing on the default output, as chunks of interleaved 48 kHz stereo samples, until this is dropped. It
@@ -305,7 +490,10 @@ pub fn capture_output() -> Capture {
             eprintln!("audio: capture: {error}");
         }
     });
-    Capture { samples: received, quit }
+    Capture {
+        samples: received,
+        quit,
+    }
 }
 
 /// 32-bit float stereo at 48 kHz, which the graph converts to whatever the output runs at.
@@ -318,8 +506,17 @@ fn stereo_format() -> Vec<u8> {
     position[0] = pw::spa::sys::SPA_AUDIO_CHANNEL_FL;
     position[1] = pw::spa::sys::SPA_AUDIO_CHANNEL_FR;
     info.set_position(position);
-    let object = pw::spa::pod::Object { type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(), id: ParamType::EnumFormat.as_raw(), properties: info.into() };
-    pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).map(|(cursor, _)| cursor.into_inner()).unwrap_or_default()
+    let object = pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: ParamType::EnumFormat.as_raw(),
+        properties: info.into(),
+    };
+    pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &Value::Object(object),
+    )
+    .map(|(cursor, _)| cursor.into_inner())
+    .unwrap_or_default()
 }
 
 fn capture(chunks: Sender<Vec<f32>>, quit: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
@@ -345,11 +542,20 @@ fn capture(chunks: Sender<Vec<f32>>, quit: pw::channel::Receiver<()>) -> Result<
     let _listener = stream
         .add_local_listener_with_user_data(chunks)
         .process(|stream, chunks| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
-            let Some(data) = buffer.datas_mut().first_mut() else { return };
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
             let size = data.chunk().size() as usize;
             let Some(bytes) = data.data() else { return };
-            let samples: Vec<f32> = bytes[..size.min(bytes.len())].as_chunks::<4>().0.iter().map(|sample| f32::from_le_bytes(*sample)).collect();
+            let samples: Vec<f32> = bytes[..size.min(bytes.len())]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|sample| f32::from_le_bytes(*sample))
+                .collect();
             if !samples.is_empty() {
                 let _ = chunks.try_send(samples);
             }
@@ -357,7 +563,12 @@ fn capture(chunks: Sender<Vec<f32>>, quit: pw::channel::Receiver<()>) -> Result<
         .register()?;
     let format = stereo_format();
     let mut params = [Pod::from_bytes(&format).ok_or(pw::Error::CreationFailed)?];
-    stream.connect(pw::spa::utils::Direction::Input, None, pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS, &mut params)?;
+    stream.connect(
+        pw::spa::utils::Direction::Input,
+        None,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
     main_loop.run();
     Ok(())
 }
@@ -383,7 +594,10 @@ pub fn meter() -> Meter {
             eprintln!("audio: meter: {error}");
         }
     });
-    Meter { peaks: received, quit }
+    Meter {
+        peaks: received,
+        quit,
+    }
 }
 
 fn listen(peaks: Sender<f32>, quit: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
@@ -408,18 +622,32 @@ fn listen(peaks: Sender<f32>, quit: pw::channel::Receiver<()>) -> Result<(), pw:
     let _listener = stream
         .add_local_listener_with_user_data(peaks)
         .process(|stream, peaks| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
-            let Some(data) = buffer.datas_mut().first_mut() else { return };
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
             let size = data.chunk().size() as usize;
             let Some(bytes) = data.data() else { return };
-            let peak = bytes[..size.min(bytes.len())].as_chunks::<4>().0.iter().map(|sample| f32::from_le_bytes(*sample).abs()).fold(0.0, f32::max);
+            let peak = bytes[..size.min(bytes.len())]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|sample| f32::from_le_bytes(*sample).abs())
+                .fold(0.0, f32::max);
             // Dropped rather than queued when the window is busy: only the latest matters.
             let _ = peaks.try_send(peak.min(1.0));
         })
         .register()?;
     let format = format(0, 1);
     let mut params = [Pod::from_bytes(&format).ok_or(pw::Error::CreationFailed)?];
-    stream.connect(pw::spa::utils::Direction::Input, None, pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS, &mut params)?;
+    stream.connect(
+        pw::spa::utils::Direction::Input,
+        None,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
     main_loop.run();
     Ok(())
 }
@@ -433,54 +661,146 @@ pub enum Effect {
     Shutter,
 }
 
-impl Effect {
-    /// The file name, without `.wav`, this effect has in a sound set.
-    fn file_name(self) -> &'static str {
-        match self {
-            Effect::Alert => "alert",
-            Effect::Shutter => "shutter",
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(default)]
 struct Sound {
     effects: bool,
-    /// The sound set: a folder name from `sounds::list`, or the built-in one.
-    set: String,
+    output: Vec<Rule>,
 }
 
 impl Default for Sound {
     fn default() -> Self {
-        Self { effects: true, set: crate::sounds::BUILT_IN.to_owned() }
+        Self {
+            effects: true,
+            output: Vec::new(),
+        }
     }
 }
 
-/// `effect` as the set `set` has it, or the built-in sound when the set has no file for it or it can't be read.
-fn effect_samples(effect: Effect, set: &str) -> Vec<f32> {
-    if let Some(path) = crate::sounds::file_in(&crate::sounds::dirs(), set, effect.file_name()) {
-        match std::fs::read(&path).map_err(|error| error.to_string()).and_then(|bytes| crate::wav::decode(&bytes, RATE)) {
-            Ok(samples) => return samples,
-            Err(error) => eprintln!("audio: {}: {error}; using the built-in sound", path.display()),
+/// One line of the output priority list in `sound.toml`: a device matches when it has every field given. A
+/// rule with no fields matches nothing.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Rule {
+    /// "Bluetooth", "USB", "HDMI" or "Internal", in any case.
+    pub kind: Option<String>,
+    /// Text in the device's name or nick, in any case: "headphones", "airpods".
+    #[serde(rename = "match")]
+    pub text: Option<String>,
+}
+
+impl Rule {
+    fn matches(&self, device: &Device) -> bool {
+        if self.kind.is_none() && self.text.is_none() {
+            return false;
         }
+        let kind = self
+            .kind
+            .as_ref()
+            .is_none_or(|kind| kind.eq_ignore_ascii_case(device.kind));
+        let text = self.text.as_ref().is_none_or(|text| {
+            let text = text.to_lowercase();
+            device.name.to_lowercase().contains(&text) || device.nick.to_lowercase().contains(&text)
+        });
+        kind && text
     }
-    samples(effect, RATE)
+}
+
+/// Which output to prefer, highest first, from `sound.toml`. It decides from a [`Snapshot`] alone, so none of
+/// it needs PipeWire.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rules(pub Vec<Rule>);
+
+impl Rules {
+    pub fn load() -> Self {
+        Self(crate::config::load::<Sound>("sound").output)
+    }
+
+    /// How high `device` ranks: 0 is the most wanted, `None` that no rule names it.
+    pub fn rank(&self, device: &Device) -> Option<usize> {
+        self.0.iter().position(|rule| rule.matches(device))
+    }
+
+    /// The best-ranked of `devices`, ties going to the lower id; `None` if no rule names any.
+    fn best<'a>(&self, devices: impl Iterator<Item = &'a Device>) -> Option<(usize, u32)> {
+        devices
+            .filter_map(|device| Some((self.rank(device)?, device.id)))
+            .min()
+    }
+
+    /// The output to switch to when `after` follows `before`, if any.
+    ///
+    /// Only an output that has just come can take over, and only from a default the rules rank lower, so
+    /// choosing one by hand sticks while others come and go. If the default itself went, the best-ranked
+    /// output left is chosen. While the default isn't known yet (PipeWire sends the devices before it says
+    /// which is the default) nothing is chosen, so starting up never switches and switches back.
+    pub fn on_change(&self, before: &Snapshot, after: &Snapshot) -> Option<u32> {
+        let (_, added) = output_changes(before, after);
+        let lost_default = before
+            .default_output
+            .is_some_and(|id| !after.outputs.iter().any(|device| device.id == id));
+        if lost_default {
+            return self.best(after.outputs.iter()).map(|(_, id)| id);
+        }
+        after.default_output?;
+        let current = after
+            .output()
+            .and_then(|device| self.rank(device))
+            .unwrap_or(usize::MAX);
+        let (rank, id) = self.best(
+            after
+                .outputs
+                .iter()
+                .filter(|device| added.contains(&device.id)),
+        )?;
+        (rank < current).then_some(id)
+    }
+}
+
+/// The outputs gone and the outputs new between two snapshots, by id.
+pub fn output_changes(before: &Snapshot, after: &Snapshot) -> (Vec<u32>, Vec<u32>) {
+    changes(
+        before.outputs.iter().map(|device| device.id),
+        after.outputs.iter().map(|device| device.id),
+    )
+}
+
+/// The streams gone and the streams new between two snapshots, by id, so a panel adds and removes only those
+/// rows and leaves the rest (and a slider being dragged) alone.
+pub fn stream_changes(before: &Snapshot, after: &Snapshot) -> (Vec<u32>, Vec<u32>) {
+    changes(
+        before.streams.iter().map(|stream| stream.id),
+        after.streams.iter().map(|stream| stream.id),
+    )
+}
+
+fn changes(
+    before: impl Iterator<Item = u32> + Clone,
+    after: impl Iterator<Item = u32> + Clone,
+) -> (Vec<u32>, Vec<u32>) {
+    let removed = before.clone().filter(|id| !after.clone().any(|a| a == *id));
+    let added = after.clone().filter(|id| !before.clone().any(|b| b == *id));
+    (removed.collect(), added.collect())
+}
+
+/// Whether an output came or went between two snapshots.
+pub fn outputs_changed(before: &Snapshot, after: &Snapshot) -> bool {
+    let (gone, added) = output_changes(before, after);
+    !gone.is_empty() || !added.is_empty()
 }
 
 /// The rate the effects are made at.
 const RATE: u32 = 48_000;
 
-/// Plays `effect` unless `sound.toml` turns effects off, in the sound set it names. It returns at once.
+/// Plays `effect` unless `sound.toml` turns effects off. It returns at once.
 pub fn play(effect: Effect) {
-    let settings = crate::config::load::<Sound>("sound");
-    if !settings.effects {
+    if !crate::config::load::<Sound>("sound").effects {
         return;
     }
     std::thread::spawn(move || {
         // The first buffers can go before the stream is linked, so it starts with 50 ms of quiet.
         let mut padded = vec![0.0; RATE as usize / 20];
-        padded.extend(effect_samples(effect, &settings.set));
+        padded.extend(samples(effect, RATE));
         if let Err(error) = sound(padded) {
             eprintln!("audio: effect: {error}");
         }
@@ -508,18 +828,31 @@ fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
         .process({
             let main_loop = main_loop.clone();
             move |stream, (played, quiet)| {
-                let Some(mut buffer) = stream.dequeue_buffer() else { return };
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
                 // Only what the graph asks for is played; anything past it would be dropped.
                 let requested = buffer.requested() as usize;
-                let Some(data) = buffer.datas_mut().first_mut() else { return };
+                let Some(data) = buffer.datas_mut().first_mut() else {
+                    return;
+                };
                 let mut frames = 0;
                 if let Some(bytes) = data.data() {
                     frames = bytes.len() / 4;
                     if requested > 0 {
                         frames = frames.min(requested);
                     }
-                    for (index, sample) in bytes[..frames * 4].as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        *sample = samples.get(*played + index).copied().unwrap_or(0.0).to_le_bytes();
+                    for (index, sample) in bytes[..frames * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        *sample = samples
+                            .get(*played + index)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .to_le_bytes();
                     }
                 }
                 *played += frames;
@@ -544,7 +877,12 @@ fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
     let _ = timer.update_timer(Some(std::time::Duration::from_secs(3)), None);
     let format = format(RATE, 1);
     let mut params = [Pod::from_bytes(&format).ok_or(pw::Error::CreationFailed)?];
-    stream.connect(pw::spa::utils::Direction::Output, None, pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS, &mut params)?;
+    stream.connect(
+        pw::spa::utils::Direction::Output,
+        None,
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut params,
+    )?;
     main_loop.run();
     Ok(())
 }
@@ -566,7 +904,8 @@ pub fn samples(effect: Effect, rate: u32) -> Vec<f32> {
                         .map(|(start, pitch)| {
                             let since = time - start;
                             let attack = (since / 0.005).min(1.0);
-                            let wave = (std::f32::consts::TAU * pitch * since).sin() + 0.2 * (std::f32::consts::TAU * pitch * 2.0 * since).sin();
+                            let wave = (std::f32::consts::TAU * pitch * since).sin()
+                                + 0.2 * (std::f32::consts::TAU * pitch * 2.0 * since).sin();
                             wave * attack * (-since / 0.12).exp() * 0.2
                         })
                         .sum()
@@ -584,7 +923,13 @@ pub fn samples(effect: Effect, rate: u32) -> Vec<f32> {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     let noise = (seed >> 8) as f32 / (1 << 24) as f32 * 2.0 - 1.0;
                     smooth += 0.35 * (noise - smooth);
-                    let burst = |start: f32, loudness: f32| if time >= start { loudness * (-(time - start) / 0.012).exp() } else { 0.0 };
+                    let burst = |start: f32, loudness: f32| {
+                        if time >= start {
+                            loudness * (-(time - start) / 0.012).exp()
+                        } else {
+                            0.0
+                        }
+                    };
                     smooth * (burst(0.0, 0.5) + burst(0.07, 0.35))
                 })
                 .collect()
@@ -600,8 +945,13 @@ mod tests {
     fn effects_are_short_and_quiet() {
         for effect in [Effect::Alert, Effect::Shutter] {
             let samples = samples(effect, RATE);
-            assert!(samples.len() < RATE as usize, "{effect:?} is under a second");
-            let peak = samples.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            assert!(
+                samples.len() < RATE as usize,
+                "{effect:?} is under a second"
+            );
+            let peak = samples
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
             assert!(peak > 0.05 && peak < 0.6, "{effect:?} peaks at {peak}");
             assert!(samples.last().unwrap().abs() < 0.01, "{effect:?} fades out");
         }
@@ -610,10 +960,311 @@ mod tests {
     #[test]
     fn kinds_and_names() {
         assert_eq!(kind(Some("bluetooth"), "bluez_output.x"), "Bluetooth");
-        assert_eq!(kind(Some("pci"), "alsa_output.pci-0000_00_1f.3.hdmi-stereo"), "HDMI");
-        assert_eq!(kind(Some("pci"), "alsa_output.pci-0000_00_1f.3.analog-stereo"), "Internal");
-        assert_eq!(kind(None, "alsa_input.usb-Blue_Yeti-00.analog-stereo"), "USB");
+        assert_eq!(
+            kind(Some("pci"), "alsa_output.pci-0000_00_1f.3.hdmi-stereo"),
+            "HDMI"
+        );
+        assert_eq!(
+            kind(Some("pci"), "alsa_output.pci-0000_00_1f.3.analog-stereo"),
+            "Internal"
+        );
+        assert_eq!(
+            kind(None, "alsa_input.usb-Blue_Yeti-00.analog-stereo"),
+            "USB"
+        );
         assert_eq!(kind(None, "bluez_output.AC_80_0A.1"), "Bluetooth");
-        assert_eq!(node_name(r#"{ "name": "alsa_input.usb-mic" }"#).as_deref(), Some("alsa_input.usb-mic"));
+        assert_eq!(
+            node_name(r#"{ "name": "alsa_input.usb-mic" }"#).as_deref(),
+            Some("alsa_input.usb-mic")
+        );
+    }
+
+    fn device(id: u32, name: &str, nick: &str, kind: &'static str) -> Device {
+        Device {
+            id,
+            name: name.to_owned(),
+            nick: nick.to_owned(),
+            kind,
+            level: None,
+        }
+    }
+
+    fn rule(kind: Option<&str>, text: Option<&str>) -> Rule {
+        Rule {
+            kind: kind.map(str::to_owned),
+            text: text.map(str::to_owned),
+        }
+    }
+
+    fn snapshot(outputs: Vec<Device>, default: u32) -> Snapshot {
+        Snapshot {
+            outputs,
+            default_output: Some(default),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn nodes_are_told_apart_by_class() {
+        assert_eq!(direction(Some("Audio/Sink")), Some(Direction::Output));
+        assert_eq!(direction(Some("Audio/Source")), Some(Direction::Input));
+        assert_eq!(
+            direction(Some("Stream/Output/Audio")),
+            Some(Direction::Stream)
+        );
+        assert_eq!(direction(Some("Stream/Input/Audio")), None);
+        assert_eq!(direction(Some("Video/Source")), None);
+        assert_eq!(direction(None), None);
+    }
+
+    #[test]
+    fn streams_are_labelled_by_app_and_title() {
+        let props: HashMap<&str, &str> = HashMap::from([
+            ("node.name", "Firefox"),
+            ("application.name", "  Firefox "),
+            ("media.name", "Video - Title"),
+        ]);
+        let get = |key: &str| props.get(key).copied();
+        assert_eq!(
+            labels(Direction::Stream, &get),
+            ("Firefox".to_owned(), "Video - Title".to_owned())
+        );
+        let bare: HashMap<&str, &str> = HashMap::from([("node.name", "ALSA plug-in [aplay]")]);
+        let get = |key: &str| bare.get(key).copied();
+        assert_eq!(
+            labels(Direction::Stream, &get),
+            ("ALSA plug-in [aplay]".to_owned(), String::new())
+        );
+        // A device ignores the app and media fields.
+        let get = |key: &str| props.get(key).copied();
+        assert_eq!(labels(Direction::Output, &get).0, "Firefox");
+        let sink: HashMap<&str, &str> = HashMap::from([
+            ("node.name", "alsa_output.x"),
+            ("node.nick", ""),
+            ("node.description", "Speaker"),
+        ]);
+        let get = |key: &str| sink.get(key).copied();
+        assert_eq!(
+            labels(Direction::Output, &get),
+            ("Speaker".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn rules_parse_from_toml() {
+        let sound: Sound = toml::from_str(
+            r#"
+            effects = false
+            [[output]]
+            match = "Headphones"
+            [[output]]
+            kind = "bluetooth"
+            "#,
+        )
+        .unwrap();
+        assert!(!sound.effects);
+        assert_eq!(
+            sound.output,
+            [
+                rule(None, Some("Headphones")),
+                rule(Some("bluetooth"), None)
+            ]
+        );
+        // No rules is the default, and a file about effects alone still parses.
+        let sound: Sound = toml::from_str("effects = true").unwrap();
+        assert!(sound.output.is_empty());
+    }
+
+    #[test]
+    fn rules_match_kind_and_text_in_any_case() {
+        let airpods = device(7, "bluez_output.AA_BB", "AirPods Pro", "Bluetooth");
+        assert!(rule(Some("bluetooth"), None).matches(&airpods));
+        assert!(rule(None, Some("airpods")).matches(&airpods));
+        assert!(rule(None, Some("BLUEZ")).matches(&airpods));
+        assert!(rule(Some("Bluetooth"), Some("airpods")).matches(&airpods));
+        assert!(!rule(Some("USB"), Some("airpods")).matches(&airpods));
+        assert!(!rule(None, Some("speaker")).matches(&airpods));
+        assert!(
+            !rule(None, None).matches(&airpods),
+            "an empty rule names nothing"
+        );
+    }
+
+    fn desk() -> Vec<Device> {
+        vec![
+            device(50, "alsa_output.pci.hdmi-stereo", "HDMI 1", "HDMI"),
+            device(53, "alsa_output.pci.analog-stereo", "Speaker", "Internal"),
+            device(60, "bluez_output.AA.1", "Headphones", "Bluetooth"),
+            device(61, "alsa_output.usb-dac.analog-stereo", "USB DAC", "USB"),
+        ]
+    }
+
+    /// What the rules do when `arrived` (extra outputs, by id) join `desk` minus them, with `default` chosen.
+    fn after_arrival(rules: &Rules, arrived: &[u32], default: Option<u32>) -> Option<u32> {
+        let before = Snapshot {
+            outputs: desk()
+                .into_iter()
+                .filter(|d| !arrived.contains(&d.id))
+                .collect(),
+            default_output: default,
+            ..Snapshot::default()
+        };
+        let after = Snapshot {
+            outputs: desk(),
+            default_output: default,
+            ..Snapshot::default()
+        };
+        rules.on_change(&before, &after)
+    }
+
+    #[test]
+    fn an_arriving_output_that_outranks_the_default_takes_over() {
+        let rules = Rules(vec![
+            rule(None, Some("headphones")),
+            rule(Some("USB"), None),
+        ]);
+        assert_eq!(after_arrival(&rules, &[60], Some(53)), Some(60));
+        // The best of several arrivals.
+        assert_eq!(after_arrival(&rules, &[60, 61], Some(53)), Some(60));
+        // A USB DAC arriving doesn't take over from headphones already chosen.
+        assert_eq!(after_arrival(&rules, &[61], Some(60)), None);
+        // Nor does one that only ties the default.
+        let usb = Rules(vec![rule(Some("USB"), None)]);
+        assert_eq!(after_arrival(&usb, &[61], Some(61)), None);
+    }
+
+    #[test]
+    fn an_unrelated_arrival_leaves_a_manual_choice_alone() {
+        let rules = Rules(vec![rule(None, Some("headphones"))]);
+        // Headphones were there and the user chose the speaker; the HDMI monitor then arrives.
+        assert_eq!(after_arrival(&rules, &[50], Some(53)), None);
+        // Outputs no rule names never win.
+        assert_eq!(after_arrival(&Rules::default(), &[60], Some(53)), None);
+        assert_eq!(
+            after_arrival(&Rules(vec![rule(Some("USB"), None)]), &[50], Some(53)),
+            None
+        );
+    }
+
+    #[test]
+    fn nothing_is_chosen_until_the_default_is_known() {
+        let rules = Rules(vec![rule(None, Some("headphones"))]);
+        // At login the outputs come before the default metadata does.
+        assert_eq!(after_arrival(&rules, &[60], None), None);
+        let empty = Snapshot::default();
+        let loaded = Snapshot {
+            outputs: desk(),
+            ..Snapshot::default()
+        };
+        assert_eq!(rules.on_change(&empty, &loaded), None);
+        // The default then arriving changes no outputs, so the rules still say nothing.
+        let known = Snapshot {
+            default_output: Some(53),
+            ..loaded.clone()
+        };
+        assert_eq!(rules.on_change(&loaded, &known), None);
+    }
+
+    #[test]
+    fn unplugging_the_default_falls_to_the_next_ranked_output() {
+        let rules = Rules(vec![
+            rule(None, Some("headphones")),
+            rule(Some("USB"), None),
+        ]);
+        let before = snapshot(desk(), 60);
+        // WirePlumber has not named a new default yet, or has named a lower one: either way the rules choose.
+        for default in [None, Some(53)] {
+            let after = Snapshot {
+                outputs: desk().into_iter().filter(|d| d.id != 60).collect(),
+                default_output: default,
+                ..Snapshot::default()
+            };
+            assert_eq!(rules.on_change(&before, &after), Some(61));
+        }
+        // Nothing ranked left: WirePlumber's fallback stands.
+        let bare = Snapshot {
+            outputs: vec![desk()[1].clone()],
+            default_output: Some(53),
+            ..Snapshot::default()
+        };
+        assert_eq!(rules.on_change(&before, &bare), None);
+        // Losing an output that wasn't the default changes nothing.
+        let other = snapshot(desk().into_iter().filter(|d| d.id != 50).collect(), 60);
+        assert_eq!(rules.on_change(&before, &other), None);
+    }
+
+    #[test]
+    fn rows_are_added_and_removed_by_stream_id() {
+        let stream = |id| Stream {
+            id,
+            app: format!("app{id}"),
+            title: String::new(),
+            level: None,
+            running: false,
+        };
+        let with = |ids: &[u32]| Snapshot {
+            streams: ids.iter().map(|id| stream(*id)).collect(),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            stream_changes(&with(&[1, 2]), &with(&[2, 3])),
+            (vec![1], vec![3])
+        );
+        assert_eq!(stream_changes(&with(&[1]), &with(&[1])), (vec![], vec![]));
+        // A new title on the same stream is no change here: the row is kept and relabelled.
+        let mut renamed = with(&[1]);
+        renamed.streams[0].title = "Next track".to_owned();
+        assert_eq!(stream_changes(&with(&[1]), &renamed), (vec![], vec![]));
+        assert_eq!(
+            stream_changes(&Snapshot::default(), &with(&[4, 5])),
+            (vec![], vec![4, 5])
+        );
+    }
+
+    #[test]
+    fn streams_are_listed_with_their_levels() {
+        let mut state = State::default();
+        state.devices.insert(
+            90,
+            DeviceState {
+                direction: Direction::Stream,
+                device: Device {
+                    level: Some(Level {
+                        volume: 0.5,
+                        muted: true,
+                    }),
+                    ..device(90, "Firefox", "Firefox", "")
+                },
+                title: "Video".to_owned(),
+                running: true,
+            },
+        );
+        state.devices.insert(
+            53,
+            DeviceState {
+                direction: Direction::Output,
+                device: device(53, "speaker", "Speaker", "Internal"),
+                title: String::new(),
+                running: false,
+            },
+        );
+        let (updates, received) = async_channel::unbounded();
+        state.updates = Some(updates);
+        state.send();
+        let snapshot = received.try_recv().unwrap();
+        assert_eq!(snapshot.outputs.len(), 1);
+        assert_eq!(
+            snapshot.streams,
+            [Stream {
+                id: 90,
+                app: "Firefox".to_owned(),
+                title: "Video".to_owned(),
+                level: Some(Level {
+                    volume: 0.5,
+                    muted: true
+                }),
+                running: true,
+            }]
+        );
     }
 }

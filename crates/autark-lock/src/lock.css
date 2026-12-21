@@ -163,3 +163,77 @@ window.lock-window {
   padding: 0;
   background-color: alpha(@text, 0.12);
 }
+
+/* Frost: the macOS-like look. Everything below is under `.frost`, which frost.rs puts on the lock window only while the
+   look is Frost, so Linen is drawn as it was. The wallpaper behind the form is drawn blurred and dimmed by backdrop.rs.
+   Tokens and var() only. White text sits straight on that picture; the field and the cards are `glass_thick`. */
+
+window.lock-window.frost {
+  color: @on_accent;
+}
+
+.frost .clock {
+  margin-top: 96px;
+}
+
+.frost .date {
+  font-size: 17px;
+  font-weight: 600;
+  text-shadow: 0 1px 12px alpha(@shadow, 0.25);
+}
+
+.frost .time.display {
+  font-size: 112px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  text-shadow: 0 2px 24px alpha(@shadow, 0.25);
+}
+
+.frost .name {
+  text-shadow: 0 1px 10px alpha(@shadow, 0.3);
+}
+
+.frost .hint {
+  color: alpha(@on_accent, 0.85);
+  text-shadow: 0 1px 10px alpha(@shadow, 0.3);
+}
+
+.frost .field {
+  min-height: 30px;
+  padding: 0 4px 0 14px;
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-capsule);
+  background-color: @glass_thick;
+}
+
+.frost .field.error {
+  border-color: @danger;
+}
+
+.frost .field entry {
+  font-size: 13px;
+}
+
+.frost .submit {
+  min-width: 22px;
+  min-height: 22px;
+  background-color: @control;
+}
+
+.frost .power button {
+  min-width: 36px;
+  min-height: 36px;
+  background-color: @glass_thick;
+  color: @text;
+}
+
+.frost .notification {
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-panel);
+  background-color: @glass_thick;
+  color: @text;
+}
+
+.frost .notification .more {
+  background-color: @control;
+}

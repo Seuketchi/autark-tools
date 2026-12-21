@@ -5,7 +5,11 @@
 use futures_util::StreamExt;
 use gtk::prelude::*;
 
-#[zbus::proxy(interface = "org.autark.Notifications1", default_service = "org.autark.Notifications1", default_path = "/org/autark/Notifications")]
+#[zbus::proxy(
+    interface = "org.autark.Notifications1",
+    default_service = "org.autark.Notifications1",
+    default_path = "/org/autark/Notifications"
+)]
 trait Notifications {
     fn kept(&self) -> zbus::Result<Vec<(String, String, String, String, i64)>>;
     #[zbus(signal)]
@@ -31,7 +35,14 @@ fn group(kept: Vec<(String, String, String, String, i64)>) -> Vec<Group> {
     for (app, icon, summary, body, received) in kept {
         match groups.iter_mut().find(|group| group.app == app) {
             Some(group) => group.count += 1,
-            None => groups.push(Group { app, icon, summary, body, received, count: 1 }),
+            None => groups.push(Group {
+                app,
+                icon,
+                summary,
+                body,
+                received,
+                count: 1,
+            }),
         }
     }
     groups.truncate(MOST);
@@ -44,7 +55,13 @@ fn when(received: i64, now: chrono::DateTime<chrono::Local>) -> String {
         ..60 => "now".to_owned(),
         seconds @ ..3600 => format!("{} min ago", seconds / 60),
         seconds @ ..86_400 => format!("{} h ago", seconds / 3600),
-        _ => chrono::DateTime::from_timestamp(received, 0).map(|time| time.with_timezone(&chrono::Local).format("%-d %b").to_string()).unwrap_or_default(),
+        _ => chrono::DateTime::from_timestamp(received, 0)
+            .map(|time| {
+                time.with_timezone(&chrono::Local)
+                    .format("%-d %b")
+                    .to_string()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -85,10 +102,17 @@ pub fn fit(scroller: &gtk::ScrolledWindow, list: &gtk::Box) {
         let (weak_scroller, weak_list) = (weak_scroller.clone(), weak_list.clone());
         // Not during layout: hiding queues another.
         gtk::glib::idle_add_local_once(move || {
-            let (Some(scroller), Some(list)) = (weak_scroller.upgrade(), weak_list.upgrade()) else { return };
+            let (Some(scroller), Some(list)) = (weak_scroller.upgrade(), weak_list.upgrade())
+            else {
+                return;
+            };
             let room = scroller.height() as f32;
             for card in std::iter::successors(list.first_child(), |card| card.next_sibling()) {
-                if card.is_visible() && card.compute_bounds(&scroller).is_some_and(|bounds| bounds.y() + bounds.height() > room + 0.5) {
+                if card.is_visible()
+                    && card
+                        .compute_bounds(&scroller)
+                        .is_some_and(|bounds| bounds.y() + bounds.height() > room + 0.5)
+                {
                     card.set_visible(false);
                 }
             }
@@ -130,7 +154,9 @@ fn card(group: &Group, text: bool, now: chrono::DateTime<chrono::Local>) -> gtk:
     column.append(&line);
     if text && !group.body.is_empty() {
         // Bodies may carry the spec's markup; the first line, as plain text, is enough here.
-        let plain = gtk::pango::parse_markup(&group.body, '\0').map(|(_, plain, _)| plain.to_string()).unwrap_or_else(|_| group.body.clone());
+        let plain = gtk::pango::parse_markup(&group.body, '\0')
+            .map(|(_, plain, _)| plain.to_string())
+            .unwrap_or_else(|_| group.body.clone());
         let body = gtk::Label::new(plain.lines().next());
         body.add_css_class("body");
         body.set_xalign(0.0);
@@ -146,7 +172,11 @@ fn card(group: &Group, text: bool, now: chrono::DateTime<chrono::Local>) -> gtk:
         more.set_valign(gtk::Align::Center);
         card.append(&more);
     }
-    let what = if text { format!("{}: {}", group.app, group.summary) } else { format!("{}: {} notifications", group.app, group.count) };
+    let what = if text {
+        format!("{}: {}", group.app, group.summary)
+    } else {
+        format!("{}: {} notifications", group.app, group.count)
+    };
     card.update_property(&[gtk::accessible::Property::Label(&what)]);
     card
 }
@@ -156,7 +186,10 @@ fn icon(group: &Group) -> gtk::Widget {
     let name = group.icon.strip_prefix("file://").unwrap_or(&group.icon);
     let image = if name.starts_with('/') {
         Some(gtk::Image::from_file(name))
-    } else if !name.is_empty() && gtk::gdk::Display::default().is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name)) {
+    } else if !name.is_empty()
+        && gtk::gdk::Display::default()
+            .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name))
+    {
         Some(gtk::Image::from_icon_name(name))
     } else {
         None
@@ -167,7 +200,13 @@ fn icon(group: &Group) -> gtk::Widget {
         image.add_css_class("app-icon");
         return image.upcast();
     }
-    let initial = group.app.chars().next().unwrap_or('•').to_uppercase().to_string();
+    let initial = group
+        .app
+        .chars()
+        .next()
+        .unwrap_or('•')
+        .to_uppercase()
+        .to_string();
     let tile = gtk::Label::new(Some(&initial));
     tile.add_css_class("tile");
     tile.set_valign(gtk::Align::Center);
@@ -179,14 +218,36 @@ mod tests {
     use super::*;
 
     fn kept(app: &str, summary: &str, received: i64) -> (String, String, String, String, i64) {
-        (app.into(), String::new(), summary.into(), String::new(), received)
+        (
+            app.into(),
+            String::new(),
+            summary.into(),
+            String::new(),
+            received,
+        )
     }
 
     #[test]
     fn one_card_per_app_newest_first() {
-        let groups = group(vec![kept("Messages", "c", 50), kept("Build", "x", 40), kept("Messages", "b", 30), kept("Calendar", "y", 20), kept("Mail", "z", 10)]);
-        let shown: Vec<_> = groups.iter().map(|group| (group.app.as_str(), group.summary.as_str(), group.count)).collect();
-        assert_eq!(shown, [("Messages", "c", 2), ("Build", "x", 1), ("Calendar", "y", 1)]);
+        let groups = group(vec![
+            kept("Messages", "c", 50),
+            kept("Build", "x", 40),
+            kept("Messages", "b", 30),
+            kept("Calendar", "y", 20),
+            kept("Mail", "z", 10),
+        ]);
+        let shown: Vec<_> = groups
+            .iter()
+            .map(|group| (group.app.as_str(), group.summary.as_str(), group.count))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Messages", "c", 2),
+                ("Build", "x", 1),
+                ("Calendar", "y", 1)
+            ]
+        );
     }
 
     #[test]

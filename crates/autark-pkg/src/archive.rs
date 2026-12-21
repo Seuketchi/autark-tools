@@ -47,11 +47,20 @@ pub fn signature_path(archive: &Path) -> PathBuf {
 
 /// Packs `paths` (absolute on the target system, found under `from`) into `out`, then signs it.
 /// `root_owned` records everything as root's, as a staged build's files are the build user's.
-pub fn pack(config: &Config, from: &Path, paths: &[String], info: &PkgInfo, root_owned: bool, out: &Path) -> Result<()> {
+pub fn pack(
+    config: &Config,
+    from: &Path,
+    paths: &[String],
+    info: &PkgInfo,
+    root_owned: bool,
+    out: &Path,
+) -> Result<()> {
     let temporary = out.with_extension("part");
     let file = File::create(&temporary).ctx(&temporary)?;
     let mut encoder = zstd::Encoder::new(file, 9).ctx("zstd")?;
-    encoder.multithread(std::thread::available_parallelism().map_or(1, |n| n.get() as u32)).ctx("zstd")?;
+    encoder
+        .multithread(std::thread::available_parallelism().map_or(1, |n| n.get() as u32))
+        .ctx("zstd")?;
     let mut builder = tar::Builder::new(encoder);
     builder.follow_symlinks(false);
 
@@ -61,11 +70,15 @@ pub fn pack(config: &Config, from: &Path, paths: &[String], info: &PkgInfo, root
     header.set_mode(0o644);
     header.set_mtime(info.built);
     header.set_entry_type(tar::EntryType::Regular);
-    builder.append_data(&mut header, ".PKGINFO", pkginfo.as_bytes()).ctx(&temporary)?;
+    builder
+        .append_data(&mut header, ".PKGINFO", pkginfo.as_bytes())
+        .ctx(&temporary)?;
 
     for path in paths {
         if path.contains('\n') {
-            return fail(format!("{path:?}: a newline in a file name can't go in a file list"));
+            return fail(format!(
+                "{path:?}: a newline in a file name can't go in a file list"
+            ));
         }
         let source = crate::config::under(from, Path::new(path));
         let name = path.trim_start_matches('/');
@@ -79,35 +92,56 @@ pub fn pack(config: &Config, from: &Path, paths: &[String], info: &PkgInfo, root
         let kind = meta.file_type();
         if kind.is_symlink() {
             let target = std::fs::read_link(&source).ctx(&source)?;
-            builder.append_link(&mut header, name, &target).ctx(&source)?;
+            builder
+                .append_link(&mut header, name, &target)
+                .ctx(&source)?;
         } else if kind.is_dir() {
-            builder.append_data(&mut header, name, std::io::empty()).ctx(&source)?;
+            builder
+                .append_data(&mut header, name, std::io::empty())
+                .ctx(&source)?;
         } else if kind.is_file() {
             let file = File::open(&source).ctx(&source)?;
-            builder.append_data(&mut header, name, BufReader::new(file)).ctx(&source)?;
+            builder
+                .append_data(&mut header, name, BufReader::new(file))
+                .ctx(&source)?;
         } else {
             println!("   skipped {path}: not a file, folder or symlink");
         }
     }
     let encoder = builder.into_inner().ctx(&temporary)?;
-    encoder.finish().ctx(&temporary)?.sync_all().ctx(&temporary)?;
+    encoder
+        .finish()
+        .ctx(&temporary)?
+        .sync_all()
+        .ctx(&temporary)?;
     std::fs::rename(&temporary, out).ctx(out)?;
     sign(config, out, info)
 }
 
 fn sign(config: &Config, archive: &Path, info: &PkgInfo) -> Result<()> {
     if !config.secret_key.exists() {
-        return fail(format!("no signing key at {}; create one with `autark-pkg keygen`", config.secret_key.display()));
+        return fail(format!(
+            "no signing key at {}; create one with `autark-pkg keygen`",
+            config.secret_key.display()
+        ));
     }
     sign_with(archive, &config.secret_key, String::new(), info)
 }
 
 /// Signs `archive` with the secret key in `key`, which `password` unlocks (empty for the build key).
 pub fn sign_with(archive: &Path, key: &Path, password: String, info: &PkgInfo) -> Result<()> {
-    let secret = minisign::SecretKey::from_file(key, Some(password)).ctx(format!("{} (wrong password?)", key.display()))?;
+    let secret = minisign::SecretKey::from_file(key, Some(password))
+        .ctx(format!("{} (wrong password?)", key.display()))?;
     let public = minisign::PublicKey::from_secret_key(&secret).ctx("public key")?;
     let file = File::open(archive).ctx(archive)?;
-    let signature = minisign::sign(Some(&public), &secret, BufReader::new(file), Some(&info.trusted_comment()), Some("signed by autark-pkg")).ctx("signing")?;
+    let signature = minisign::sign(
+        Some(&public),
+        &secret,
+        BufReader::new(file),
+        Some(&info.trusted_comment()),
+        Some("signed by autark-pkg"),
+    )
+    .ctx("signing")?;
     let path = signature_path(archive);
     std::fs::write(&path, signature.into_string()).ctx(&path)
 }
@@ -118,9 +152,16 @@ pub fn verify(config: &Config, archive: &Path) -> Result<PkgInfo> {
     let signature = minisign::SignatureBox::from_file(&signature_file).ctx(&signature_file)?;
     let keys = trusted_keys(config)?;
     if keys.is_empty() {
-        return fail(format!("no trusted keys in {}; create one with `autark-pkg keygen`", config.keys.display()));
+        return fail(format!(
+            "no trusted keys in {}; create one with `autark-pkg keygen`",
+            config.keys.display()
+        ));
     }
-    let mut last = Error(format!("{}: signed by a key not in {}", archive.display(), config.keys.display()));
+    let mut last = Error(format!(
+        "{}: signed by a key not in {}",
+        archive.display(),
+        config.keys.display()
+    ));
     let mut verified = false;
     for key in &keys {
         let file = File::open(archive).ctx(archive)?;
@@ -129,7 +170,9 @@ pub fn verify(config: &Config, archive: &Path) -> Result<PkgInfo> {
                 verified = true;
                 break;
             }
-            Err(error) if !error.to_string().contains("different from public key") => last = Error(format!("{}: {error}", archive.display())),
+            Err(error) if !error.to_string().contains("different from public key") => {
+                last = Error(format!("{}: {error}", archive.display()))
+            }
             Err(_) => {}
         }
     }
@@ -138,7 +181,10 @@ pub fn verify(config: &Config, archive: &Path) -> Result<PkgInfo> {
     }
     let info = read_info(archive)?;
     if signature.trusted_comment().ctx(&signature_file)? != info.trusted_comment() {
-        return fail(format!("{}: the signature is for another package", archive.display()));
+        return fail(format!(
+            "{}: the signature is for another package",
+            archive.display()
+        ));
     }
     Ok(info)
 }
@@ -171,7 +217,10 @@ fn read_info(archive: &Path) -> Result<PkgInfo> {
     };
     let mut entry = entry.ctx(archive)?;
     if entry.path().ctx(archive)?.as_os_str() != ".PKGINFO" {
-        return fail(format!("{}: doesn't start with .PKGINFO", archive.display()));
+        return fail(format!(
+            "{}: doesn't start with .PKGINFO",
+            archive.display()
+        ));
     }
     let mut text = String::new();
     entry.read_to_string(&mut text).ctx(archive)?;
@@ -197,21 +246,42 @@ pub struct Entry {
 }
 
 /// Walks a verified archive, handing each entry and (for files) its contents to `each`.
-pub fn walk(archive: &Path, mut each: impl FnMut(&Entry, &mut dyn Read) -> Result<()>) -> Result<()> {
+pub fn walk(
+    archive: &Path,
+    mut each: impl FnMut(&Entry, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
     let mut tar = open(archive)?;
     for entry in tar.entries().ctx(archive)?.skip(1) {
         let mut entry = entry.ctx(archive)?;
         let raw = entry.path().ctx(archive)?.into_owned();
-        if raw.is_absolute() || raw.components().any(|part| matches!(part, Component::ParentDir)) {
-            return fail(format!("{}: unsafe path {}", archive.display(), raw.display()));
+        if raw.is_absolute()
+            || raw
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return fail(format!(
+                "{}: unsafe path {}",
+                archive.display(),
+                raw.display()
+            ));
         }
         let header = entry.header();
         let kind = match header.entry_type() {
             tar::EntryType::Regular => EntryKind::File,
             tar::EntryType::Directory => EntryKind::Dir,
-            tar::EntryType::Symlink => EntryKind::Link(entry.link_name().ctx(archive)?.map(|target| target.into_owned()).unwrap_or_default()),
+            tar::EntryType::Symlink => EntryKind::Link(
+                entry
+                    .link_name()
+                    .ctx(archive)?
+                    .map(|target| target.into_owned())
+                    .unwrap_or_default(),
+            ),
             other => {
-                return fail(format!("{}: {} is a {other:?}, which packages can't hold", archive.display(), raw.display()));
+                return fail(format!(
+                    "{}: {} is a {other:?}, which packages can't hold",
+                    archive.display(),
+                    raw.display()
+                ));
             }
         };
         let item = Entry {
@@ -232,13 +302,20 @@ pub fn tree(dir: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
-        let mut children: Vec<PathBuf> = std::fs::read_dir(&next).ctx(&next)?.map(|entry| entry.map(|entry| entry.path())).collect::<std::io::Result<_>>().ctx(&next)?;
+        let mut children: Vec<PathBuf> = std::fs::read_dir(&next)
+            .ctx(&next)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<_>>()
+            .ctx(&next)?;
         children.sort();
         for child in children.into_iter().rev() {
             if std::fs::symlink_metadata(&child).ctx(&child)?.is_dir() {
                 stack.push(child.clone());
             }
-            out.push(format!("/{}", child.strip_prefix(dir).unwrap_or(&child).to_string_lossy()));
+            out.push(format!(
+                "/{}",
+                child.strip_prefix(dir).unwrap_or(&child).to_string_lossy()
+            ));
         }
     }
     out.sort();
@@ -248,22 +325,40 @@ pub fn tree(dir: &Path) -> Result<Vec<String>> {
 /// Makes a key pair: the secret key root-only, the public key into the keys folder.
 pub fn keygen(config: &Config) -> Result<PathBuf> {
     if config.secret_key.exists() {
-        return fail(format!("{} already exists; move it away first to make a new one", config.secret_key.display()));
+        return fail(format!(
+            "{} already exists; move it away first to make a new one",
+            config.secret_key.display()
+        ));
     }
     // An empty password leaves the key unencrypted but checksummed; the crate's own "unencrypted" pair has no
     // checksum and can't be loaded again. A zero KDF id then marks it unencrypted, as `minisign -W` writes it.
-    let pair = minisign::KeyPair::generate_encrypted_keypair(Some(String::new())).ctx("key generation")?;
+    let pair =
+        minisign::KeyPair::generate_encrypted_keypair(Some(String::new())).ctx("key generation")?;
     let mut bytes = pair.sk.to_bytes();
     bytes[2..4].fill(0);
     let unencrypted = minisign::SecretKey::from_bytes(&bytes).ctx("secret key")?;
-    let id = pair.pk.keynum().iter().rev().map(|byte| format!("{byte:02X}")).collect::<String>();
+    let id = pair
+        .pk
+        .keynum()
+        .iter()
+        .rev()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
     let public = pair.pk.to_box().ctx("public key")?;
-    let secret = unencrypted.to_box(Some("autark-pkg signing key")).ctx("secret key")?;
+    let secret = unencrypted
+        .to_box(Some("autark-pkg signing key"))
+        .ctx("secret key")?;
     if let Some(parent) = config.secret_key.parent() {
         std::fs::create_dir_all(parent).ctx(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode_0600().open(&config.secret_key).ctx(&config.secret_key)?;
-    file.write_all(secret.into_string().as_bytes()).ctx(&config.secret_key)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode_0600()
+        .open(&config.secret_key)
+        .ctx(&config.secret_key)?;
+    file.write_all(secret.into_string().as_bytes())
+        .ctx(&config.secret_key)?;
     std::fs::create_dir_all(&config.keys).ctx(&config.keys)?;
     let path = config.keys.join(format!("{id}.pub"));
     std::fs::write(&path, public.into_string()).ctx(&path)?;
@@ -280,14 +375,28 @@ pub fn release_keygen(dir: &Path, password: &str) -> Result<(PathBuf, PathBuf)> 
     let secret_path = dir.join("autark-release.key");
     let public_path = dir.join("autark-release.pub");
     if secret_path.exists() || public_path.exists() {
-        return fail(format!("{} or {} already exists; move them away first", secret_path.display(), public_path.display()));
+        return fail(format!(
+            "{} or {} already exists; move them away first",
+            secret_path.display(),
+            public_path.display()
+        ));
     }
     std::fs::create_dir_all(dir).ctx(dir)?;
-    let pair = minisign::KeyPair::generate_encrypted_keypair(Some(password.to_owned())).ctx("key generation")?;
-    let secret = pair.sk.to_box(Some("Autark release signing key")).ctx("secret key")?;
+    let pair = minisign::KeyPair::generate_encrypted_keypair(Some(password.to_owned()))
+        .ctx("key generation")?;
+    let secret = pair
+        .sk
+        .to_box(Some("Autark release signing key"))
+        .ctx("secret key")?;
     let public = pair.pk.to_box().ctx("public key")?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode_0600().open(&secret_path).ctx(&secret_path)?;
-    file.write_all(secret.into_string().as_bytes()).ctx(&secret_path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode_0600()
+        .open(&secret_path)
+        .ctx(&secret_path)?;
+    file.write_all(secret.into_string().as_bytes())
+        .ctx(&secret_path)?;
     std::fs::write(&public_path, public.into_string()).ctx(&public_path)?;
     Ok((secret_path, public_path))
 }

@@ -1,0 +1,57 @@
+# Per-app outbound network policy (org.autark.NetPolicy1). Install as /etc/systemd/system/autark-netpolicy.service.
+#
+# What happens when this service is not running (it crashed, was stopped, or has not started yet):
+#  - not started yet this boot: there is no firewall table at all, and no app is held back;
+#  - stopped or crashed: the table stays in the kernel and nothing here opens it (fail closed). Every app that was
+#    admitted keeps the verdict it had; an app-autark-* scope that was never admitted, or that was waiting for the
+#    owner's answer, stays dropped (loopback still works), and no one is asked. The table only looks at sockets under
+#    a user's app.slice, so the session, system services, ssh and a login on a tty are untouched.
+#    THE LIMIT: this covers only the app.slices the daemon has already seen (an Admit about it, denied or not, or its
+#    sweep every 2 s). An app.slice created while the daemon was down or stuck is not watched, and the launcher runs
+#    an app when the gate is absent or silent, so apps in that slice run without the firewall until the daemon has
+#    seen the slice.
+#    To recover, as root: `systemctl restart autark-netpolicy`, or `nft flush chain inet autark app_output` to switch
+#    the app rules off. Do not delete the table: `inet autark` is the base firewall's too.
+#  - back again: the rules are loaded again over the table at once, with the apps that still run (kept in /run/autark-netpolicy). An app
+#    that was started while the service was down was never admitted and has no network until it is started again.
+# Restart=always brings it back after a second.
+
+[Unit]
+Description=Autark per-app network policy
+Documentation=file:///usr/share/doc/autark-netpolicy/README.md
+Wants=dbus.socket
+After=dbus.socket
+# No user session, so no app, before the rules are there.
+Before=systemd-user-sessions.service
+
+[Service]
+Type=dbus
+BusName=org.autark.NetPolicy1
+ExecStartPre=+/usr/bin/install -d -m 0755 /etc/autark/net.d
+ExecStart=/usr/bin/autark-netpolicy daemon
+Restart=always
+RestartSec=1
+RuntimeDirectory=autark-netpolicy
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
+# nft and the log need CAP_NET_ADMIN; reading /proc/<pid>/exe of a user's process needs CAP_SYS_PTRACE; reaching a
+# user's session bus (/run/user/<uid>/bus, mode 0700) needs CAP_DAC_OVERRIDE.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_OVERRIDE
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/autark/net.d
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

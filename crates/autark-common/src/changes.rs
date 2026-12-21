@@ -25,10 +25,16 @@ impl Changes {
 
     pub fn files(paths: &[PathBuf]) -> std::io::Result<Self> {
         let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        let flags = inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::CREATE | inotify::WatchFlags::DELETE | inotify::WatchFlags::MOVED_FROM;
+        let flags = inotify::WatchFlags::CLOSE_WRITE
+            | inotify::WatchFlags::MOVED_TO
+            | inotify::WatchFlags::CREATE
+            | inotify::WatchFlags::DELETE
+            | inotify::WatchFlags::MOVED_FROM;
         let mut names = Vec::new();
         for path in paths {
-            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { continue };
+            let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
             if !folder.starts_with("/etc") {
                 let _ = std::fs::create_dir_all(folder);
             }
@@ -37,14 +43,24 @@ impl Changes {
                 names.push(name.to_owned());
             }
         }
-        Ok(Self { fd: Async::new_nonblocking(fd)?, names })
+        Ok(Self {
+            fd: Async::new_nonblocking(fd)?,
+            names,
+        })
     }
 
     /// Watches every file in `folder`, which isn't made if it's missing: then this fails.
     pub fn folder(folder: &std::path::Path) -> std::io::Result<Self> {
         let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        inotify::add_watch(&fd, folder, inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::MOVED_TO)?;
-        Ok(Self { fd: Async::new_nonblocking(fd)?, names: Vec::new() })
+        inotify::add_watch(
+            &fd,
+            folder,
+            inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::MOVED_TO,
+        )?;
+        Ok(Self {
+            fd: Async::new_nonblocking(fd)?,
+            names: Vec::new(),
+        })
     }
 
     /// Waits until one of the files changes. Several changes close together come back as one.
@@ -57,8 +73,12 @@ impl Changes {
             loop {
                 match reader.next() {
                     Ok(event) => {
-                        let name = event.file_name().map(|name| OsString::from(name.to_string_lossy().into_owned()));
-                        changed |= name.is_some_and(|name| self.names.is_empty() || self.names.contains(&name));
+                        let name = event
+                            .file_name()
+                            .map(|name| OsString::from(name.to_string_lossy().into_owned()));
+                        changed |= name.is_some_and(|name| {
+                            self.names.is_empty() || self.names.contains(&name)
+                        });
                     }
                     Err(rustix::io::Errno::AGAIN) => break,
                     Err(error) => return Err(error.into()),
@@ -94,7 +114,9 @@ mod tests {
         assert!(seen, "the change came within a second");
     }
 
-    async fn futures_lite_timeout(changed: impl std::future::Future<Output = std::io::Result<()>>) -> bool {
+    async fn futures_lite_timeout(
+        changed: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> bool {
         let timeout = async {
             async_io::Timer::after(std::time::Duration::from_secs(1)).await;
             false

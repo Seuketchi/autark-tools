@@ -1,0 +1,33 @@
+/* The dock in the Frost look. Everything here is scoped to the `frost` class that main.rs puts on the dock window
+   and on its tooltips while the look is Frost, so Linen's dock is dock.css alone, as it always was. */
+
+/* The shelf: glass_thin (the compositor blurs what is behind it), a 24 px radius, a lit inner edge and a hairline
+   outside, no border. */
+window.dock.frost .panel {
+  background-color: @glass_thin;
+  border: none;
+  border-radius: var(--radius-dock);
+  box-shadow: inset 0 0 0 1px @glass_edge, 0 0 0 1px @glass_line;
+}
+
+/* The icons sit on rounded-square tiles, 22.5 % of the side, and are cut to them. */
+window.dock.frost .panel image {
+  border-radius: 22.5%;
+  overflow: hidden;
+  background-color: @card_on_glass;
+}
+
+/* The divider before the apps that are not pinned. */
+window.dock.frost .separator {
+  background-color: alpha(@text, 0.20);
+}
+
+/* The tooltip: a small glass capsule. */
+tooltip.frost {
+  padding: 4px 12px;
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: @glass;
+  box-shadow: inset 0 0 0 1px @glass_edge, 0 0 0 1px @glass_line;
+  color: @text;
+}

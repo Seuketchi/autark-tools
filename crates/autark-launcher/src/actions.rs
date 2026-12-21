@@ -22,7 +22,13 @@ pub enum Action {
     LogOut,
 }
 
-pub const ALL: [Action; 5] = [Action::Lock, Action::Sleep, Action::Restart, Action::ShutDown, Action::LogOut];
+pub const ALL: [Action; 5] = [
+    Action::Lock,
+    Action::Sleep,
+    Action::Restart,
+    Action::ShutDown,
+    Action::LogOut,
+];
 
 impl Action {
     pub fn title(self) -> &'static str {

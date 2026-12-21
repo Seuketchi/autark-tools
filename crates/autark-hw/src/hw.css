@@ -1,11 +1,17 @@
+/* Linen draws what it always did; Frost takes its window, header, groups, section labels, buttons, segmented
+   choices and switches from the app sheet (`autark_common::app`) and only adds below what is Hardware's own. */
+
 window.hw {
-  background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 14px;
 }
 
-window.hw .titlebar {
+window.hw:not(.frost) {
+  background-color: @surface;
+}
+
+window.hw:not(.frost) .titlebar {
   min-height: 0;
   padding: 0;
   background: none;
@@ -13,17 +19,17 @@ window.hw .titlebar {
   box-shadow: none;
 }
 
-.top {
+window:not(.frost) .titlebar.top {
   padding: 14px 16px;
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
-.page-title {
+window:not(.frost) .page-title {
   font-size: 18px;
   font-weight: 600;
 }
 
-.page-sub {
+window:not(.frost) .page-sub {
   color: @text3;
   font-size: 13px;
 }
@@ -32,7 +38,7 @@ window.hw .titlebar {
   padding: 8px 24px 28px;
 }
 
-.heading {
+window:not(.frost) .heading {
   padding: 16px 4px 2px;
   color: @text3;
   font-size: 11px;
@@ -40,7 +46,7 @@ window.hw .titlebar {
   letter-spacing: 0.04em;
 }
 
-.card {
+window:not(.frost) .card {
   border-radius: 14px;
   background-color: @raised;
 }
@@ -96,7 +102,7 @@ window.hw .titlebar {
   color: @text3;
 }
 
-button.plain {
+window:not(.frost) button.plain {
   min-height: 0;
   padding: 8px 16px;
   border: none;
@@ -107,7 +113,7 @@ button.plain {
   color: @text;
 }
 
-button.choice {
+window:not(.frost) button.choice {
   min-height: 0;
   padding: 6px 12px;
   border: none;
@@ -118,12 +124,12 @@ button.choice {
   color: @text2;
 }
 
-button.choice:checked {
+window:not(.frost) button.choice:checked {
   background-color: @accent;
   color: @surface;
 }
 
-switch {
+window:not(.frost) switch {
   min-height: 0;
   background-image: none;
   background-color: alpha(@text, 0.16);
@@ -132,11 +138,11 @@ switch {
   outline: none;
 }
 
-switch:checked {
+window:not(.frost) switch:checked {
   background-color: @accent;
 }
 
-switch slider {
+window:not(.frost) switch slider {
   background-image: none;
   background-color: @surface;
   border: none;
@@ -151,4 +157,30 @@ switch slider {
 
 .actions {
   padding: 0 16px 14px;
+}
+
+/* Frost: what the sheet doesn't know about. */
+
+window.hw.frost .page {
+  padding: var(--space-2) var(--space-6) var(--space-6);
+}
+
+window.hw.frost .heading {
+  margin: var(--space-4) var(--space-1) 0;
+}
+
+window.hw.frost .line {
+  padding: 10px var(--space-4);
+}
+
+window.hw.frost .group {
+  padding: var(--space-3) var(--space-4) var(--space-1);
+  color: @text2;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+window.hw.frost .actions {
+  padding: 0 var(--space-4) var(--space-3);
 }

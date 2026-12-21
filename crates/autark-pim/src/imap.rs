@@ -15,7 +15,9 @@ pub struct Folder {
 impl Folder {
     /// Whether the folder has the special use `\Sent`, `\Trash` and so on (RFC 6154).
     pub fn is(&self, use_flag: &str) -> bool {
-        self.flags.iter().any(|flag| flag.eq_ignore_ascii_case(use_flag))
+        self.flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case(use_flag))
     }
 }
 
@@ -41,7 +43,9 @@ pub struct Summary {
 
 impl Summary {
     pub fn is_seen(&self) -> bool {
-        self.flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen"))
+        self.flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("\\Seen"))
     }
 }
 
@@ -86,10 +90,18 @@ pub fn connect(host: &str, port: u16) -> Result<Imap<tls::Stream>, String> {
 
 impl<S: Io> Imap<S> {
     pub fn new(stream: S) -> Result<Self, String> {
-        let mut imap = Imap { stream, buffer: Vec::new(), tag: 0, capabilities: Vec::new() };
+        let mut imap = Imap {
+            stream,
+            buffer: Vec::new(),
+            tag: 0,
+            capabilities: Vec::new(),
+        };
         let greeting = imap.line()?;
         if !greeting.starts_with(b"* OK") && !greeting.starts_with(b"* PREAUTH") {
-            return Err(format!("the server said: {}", String::from_utf8_lossy(&greeting).trim()));
+            return Err(format!(
+                "the server said: {}",
+                String::from_utf8_lossy(&greeting).trim()
+            ));
         }
         imap.capabilities = imap.capability()?;
         Ok(imap)
@@ -107,7 +119,10 @@ impl<S: Io> Imap<S> {
                 return Ok(line);
             }
             let mut chunk = [0u8; 8192];
-            let read = self.stream.read(&mut chunk).map_err(|err| format!("reading from the server: {err}"))?;
+            let read = self
+                .stream
+                .read(&mut chunk)
+                .map_err(|err| format!("reading from the server: {err}"))?;
             if read == 0 {
                 return Err("the server closed the connection".to_owned());
             }
@@ -118,7 +133,10 @@ impl<S: Io> Imap<S> {
     fn bytes(&mut self, count: usize) -> Result<Vec<u8>, String> {
         while self.buffer.len() < count {
             let mut chunk = [0u8; 8192];
-            let read = self.stream.read(&mut chunk).map_err(|err| format!("reading from the server: {err}"))?;
+            let read = self
+                .stream
+                .read(&mut chunk)
+                .map_err(|err| format!("reading from the server: {err}"))?;
             if read == 0 {
                 return Err("the server closed the connection".to_owned());
             }
@@ -132,7 +150,10 @@ impl<S: Io> Imap<S> {
     fn run(&mut self, command: &str) -> Result<Vec<u8>, String> {
         self.tag += 1;
         let tag = format!("A{}", self.tag);
-        self.stream.write_all(format!("{tag} {command}\r\n").as_bytes()).and_then(|()| self.stream.flush()).map_err(|err| format!("writing to the server: {err}"))?;
+        self.stream
+            .write_all(format!("{tag} {command}\r\n").as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|err| format!("writing to the server: {err}"))?;
         self.finish(&tag)
     }
 
@@ -142,11 +163,14 @@ impl<S: Io> Imap<S> {
             let mut line = self.line()?;
             if let Some(status) = line.strip_prefix(format!("{tag} ").as_bytes()) {
                 let status = String::from_utf8_lossy(status).into_owned();
-                return if status.to_ascii_uppercase().starts_with("OK") { Ok(raw) } else { Err(format!("the server refused: {}", status.trim())) };
+                return if status.to_ascii_uppercase().starts_with("OK") {
+                    Ok(raw)
+                } else {
+                    Err(format!("the server refused: {}", status.trim()))
+                };
             }
             // A line ending in a literal's size is followed by that many bytes and then the rest of the line.
-            loop {
-                let Some(size) = literal_size(&line) else { break };
+            while let Some(size) = literal_size(&line) {
                 raw.extend_from_slice(&line);
                 raw.extend_from_slice(b"\r\n");
                 let data = self.bytes(size)?;
@@ -160,7 +184,12 @@ impl<S: Io> Imap<S> {
 
     pub fn capability(&mut self) -> Result<Vec<String>, String> {
         let raw = self.run("CAPABILITY")?;
-        Ok(untagged(&raw)?.into_iter().filter(|reply| reply.keyword == "CAPABILITY").flat_map(|reply| reply.rest).map(|token| token.text().to_ascii_uppercase()).collect())
+        Ok(untagged(&raw)?
+            .into_iter()
+            .filter(|reply| reply.keyword == "CAPABILITY")
+            .flat_map(|reply| reply.rest)
+            .map(|token| token.text().to_ascii_uppercase())
+            .collect())
     }
 
     pub fn has(&self, capability: &str) -> bool {
@@ -177,15 +206,22 @@ impl<S: Io> Imap<S> {
     /// Signs in with an OAuth access token (Gmail, Outlook).
     pub fn login_oauth(&mut self, user: &str, token: &str) -> Result<(), String> {
         use base64::Engine;
-        let initial = base64::engine::general_purpose::STANDARD.encode(format!("user={user}\x01auth=Bearer {token}\x01\x01"));
+        let initial = base64::engine::general_purpose::STANDARD
+            .encode(format!("user={user}\x01auth=Bearer {token}\x01\x01"));
         self.tag += 1;
         let tag = format!("A{}", self.tag);
-        self.stream.write_all(format!("{tag} AUTHENTICATE XOAUTH2 {initial}\r\n").as_bytes()).and_then(|()| self.stream.flush()).map_err(|err| format!("writing to the server: {err}"))?;
+        self.stream
+            .write_all(format!("{tag} AUTHENTICATE XOAUTH2 {initial}\r\n").as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|err| format!("writing to the server: {err}"))?;
         // A failure comes as a continuation holding an error, which is answered with an empty line.
         loop {
             let line = self.line()?;
             if line.starts_with(b"+") {
-                self.stream.write_all(b"\r\n").and_then(|()| self.stream.flush()).map_err(|err| format!("writing to the server: {err}"))?;
+                self.stream
+                    .write_all(b"\r\n")
+                    .and_then(|()| self.stream.flush())
+                    .map_err(|err| format!("writing to the server: {err}"))?;
                 continue;
             }
             if let Some(status) = line.strip_prefix(format!("{tag} ").as_bytes()) {
@@ -204,9 +240,16 @@ impl<S: Io> Imap<S> {
     pub fn folders(&mut self) -> Result<Vec<Folder>, String> {
         let raw = self.run("LIST \"\" \"*\"")?;
         let mut folders = Vec::new();
-        for reply in untagged(&raw)?.into_iter().filter(|reply| reply.keyword == "LIST") {
+        for reply in untagged(&raw)?
+            .into_iter()
+            .filter(|reply| reply.keyword == "LIST")
+        {
             if let [Token::List(flags), delimiter, name] = reply.rest.as_slice() {
-                folders.push(Folder { name: decode_utf7(&name.text()), delimiter: delimiter.text(), flags: flags.iter().map(Token::text).collect() });
+                folders.push(Folder {
+                    name: decode_utf7(&name.text()),
+                    delimiter: delimiter.text(),
+                    flags: flags.iter().map(Token::text).collect(),
+                });
             }
         }
         Ok(folders)
@@ -221,7 +264,11 @@ impl<S: Io> Imap<S> {
                 ("EXISTS", Some(count)) => mailbox.exists = count,
                 ("OK", _) => {
                     if let Some(Token::List(code)) = reply.rest.first() {
-                        let value = code.get(1).map(Token::text).and_then(|text| text.parse().ok()).unwrap_or(0);
+                        let value = code
+                            .get(1)
+                            .map(Token::text)
+                            .and_then(|text| text.parse().ok())
+                            .unwrap_or(0);
                         match code.first().map(Token::text).as_deref() {
                             Some("UIDVALIDITY") => mailbox.uid_validity = value,
                             Some("UIDNEXT") => mailbox.uid_next = value,
@@ -238,7 +285,12 @@ impl<S: Io> Imap<S> {
     /// The UIDs matching a search such as `ALL`, `UNSEEN` or `SINCE 1-Oct-2026`, oldest first.
     pub fn search(&mut self, criteria: &str) -> Result<Vec<u32>, String> {
         let raw = self.run(&format!("UID SEARCH {criteria}"))?;
-        let mut uids: Vec<u32> = untagged(&raw)?.into_iter().filter(|reply| reply.keyword == "SEARCH").flat_map(|reply| reply.rest).filter_map(|token| token.text().parse().ok()).collect();
+        let mut uids: Vec<u32> = untagged(&raw)?
+            .into_iter()
+            .filter(|reply| reply.keyword == "SEARCH")
+            .flat_map(|reply| reply.rest)
+            .filter_map(|token| token.text().parse().ok())
+            .collect();
         uids.sort_unstable();
         Ok(uids)
     }
@@ -248,11 +300,20 @@ impl<S: Io> Imap<S> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        let set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
         let raw = self.run(&format!("UID FETCH {set} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])"))?;
         let mut found = Vec::new();
-        for reply in untagged(&raw)?.into_iter().filter(|reply| reply.keyword == "FETCH") {
-            let Some(Token::List(items)) = reply.rest.first() else { continue };
+        for reply in untagged(&raw)?
+            .into_iter()
+            .filter(|reply| reply.keyword == "FETCH")
+        {
+            let Some(Token::List(items)) = reply.rest.first() else {
+                continue;
+            };
             let mut summary = Summary::default();
             let mut at = 0;
             while at + 1 < items.len() {
@@ -270,7 +331,11 @@ impl<S: Io> Imap<S> {
                             Token::Text(bytes) => bytes,
                             _ => &[],
                         });
-                        summary.from = message.from.first().map(|a| a.display().to_owned()).unwrap_or_default();
+                        summary.from = message
+                            .from
+                            .first()
+                            .map(|a| a.display().to_owned())
+                            .unwrap_or_default();
                         summary.subject = message.subject;
                         summary.date = message.date;
                         summary.message_id = message.message_id;
@@ -288,8 +353,13 @@ impl<S: Io> Imap<S> {
     /// A whole message, without marking it read.
     pub fn fetch(&mut self, uid: u32) -> Result<Vec<u8>, String> {
         let raw = self.run(&format!("UID FETCH {uid} (BODY.PEEK[])"))?;
-        for reply in untagged(&raw)?.into_iter().filter(|reply| reply.keyword == "FETCH") {
-            let Some(Token::List(items)) = reply.rest.first() else { continue };
+        for reply in untagged(&raw)?
+            .into_iter()
+            .filter(|reply| reply.keyword == "FETCH")
+        {
+            let Some(Token::List(items)) = reply.rest.first() else {
+                continue;
+            };
             for pair in items.chunks(2) {
                 if let [name, Token::Text(bytes)] = pair
                     && name.text().to_ascii_uppercase().starts_with("BODY[")
@@ -303,7 +373,12 @@ impl<S: Io> Imap<S> {
 
     /// Adds (`add`) or removes `flags` such as `\Seen` or `\Flagged`.
     pub fn flag(&mut self, uid: u32, flags: &[&str], add: bool) -> Result<(), String> {
-        self.run(&format!("UID STORE {uid} {}FLAGS.SILENT ({})", if add { "+" } else { "-" }, flags.join(" "))).map(drop)
+        self.run(&format!(
+            "UID STORE {uid} {}FLAGS.SILENT ({})",
+            if add { "+" } else { "-" },
+            flags.join(" ")
+        ))
+        .map(drop)
     }
 
     /// Moves a message to another folder: `MOVE` where the server has it, else a copy and a delete.
@@ -314,20 +389,36 @@ impl<S: Io> Imap<S> {
         }
         self.run(&format!("UID COPY {uid} {target}"))?;
         self.flag(uid, &["\\Deleted"], true)?;
-        self.run(&format!("UID EXPUNGE {uid}")).or_else(|_| self.run("EXPUNGE")).map(drop)
+        self.run(&format!("UID EXPUNGE {uid}"))
+            .or_else(|_| self.run("EXPUNGE"))
+            .map(drop)
     }
 
     /// Saves `message` in `folder`, marked read, as a copy of what was sent.
     pub fn append(&mut self, folder: &str, message: &str) -> Result<(), String> {
         self.tag += 1;
         let tag = format!("A{}", self.tag);
-        let head = format!("{tag} APPEND {} (\\Seen) {{{}}}\r\n", quote(&encode_utf7(folder)), message.len());
-        self.stream.write_all(head.as_bytes()).and_then(|()| self.stream.flush()).map_err(|err| format!("writing to the server: {err}"))?;
+        let head = format!(
+            "{tag} APPEND {} (\\Seen) {{{}}}\r\n",
+            quote(&encode_utf7(folder)),
+            message.len()
+        );
+        self.stream
+            .write_all(head.as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|err| format!("writing to the server: {err}"))?;
         let go = self.line()?;
         if !go.starts_with(b"+") {
-            return Err(format!("the server refused the message: {}", String::from_utf8_lossy(&go).trim()));
+            return Err(format!(
+                "the server refused the message: {}",
+                String::from_utf8_lossy(&go).trim()
+            ));
         }
-        self.stream.write_all(message.as_bytes()).and_then(|()| self.stream.write_all(b"\r\n")).and_then(|()| self.stream.flush()).map_err(|err| format!("writing to the server: {err}"))?;
+        self.stream
+            .write_all(message.as_bytes())
+            .and_then(|()| self.stream.write_all(b"\r\n"))
+            .and_then(|()| self.stream.flush())
+            .map_err(|err| format!("writing to the server: {err}"))?;
         self.finish(&tag).map(drop)
     }
 
@@ -340,7 +431,9 @@ impl<S: Io> Imap<S> {
 fn literal_size(line: &[u8]) -> Option<usize> {
     let inner = line.strip_suffix(b"}")?;
     let open = inner.iter().rposition(|b| *b == b'{')?;
-    let digits = std::str::from_utf8(&inner[open + 1..]).ok()?.trim_end_matches('+');
+    let digits = std::str::from_utf8(&inner[open + 1..])
+        .ok()?
+        .trim_end_matches('+');
     digits.parse().ok()
 }
 
@@ -356,7 +449,10 @@ fn untagged(raw: &[u8]) -> Result<Vec<Untagged>, String> {
     while at < raw.len() {
         let Some(rest) = raw[at..].strip_prefix(b"* ") else {
             // Anything else (a continuation) is skipped to the end of its line.
-            at += raw[at..].windows(2).position(|pair| pair == b"\r\n").map_or(raw.len() - at, |end| end + 2);
+            at += raw[at..]
+                .windows(2)
+                .position(|pair| pair == b"\r\n")
+                .map_or(raw.len() - at, |end| end + 2);
             continue;
         };
         let _ = rest;
@@ -367,12 +463,26 @@ fn untagged(raw: &[u8]) -> Result<Vec<Untagged>, String> {
         if tokens.is_empty() {
             continue;
         }
-        let number = tokens.first().and_then(|token| if let Token::Atom(atom) = token { atom.parse().ok() } else { None });
+        let number = tokens.first().and_then(|token| {
+            if let Token::Atom(atom) = token {
+                atom.parse().ok()
+            } else {
+                None
+            }
+        });
         if number.is_some() {
             tokens.remove(0);
         }
-        let keyword = if tokens.is_empty() { String::new() } else { tokens.remove(0).text().to_ascii_uppercase() };
-        replies.push(Untagged { number, keyword, rest: tokens });
+        let keyword = if tokens.is_empty() {
+            String::new()
+        } else {
+            tokens.remove(0).text().to_ascii_uppercase()
+        };
+        replies.push(Untagged {
+            number,
+            keyword,
+            rest: tokens,
+        });
     }
     Ok(replies)
 }
@@ -391,7 +501,11 @@ impl Cursor<'_> {
                 None => return Ok(tokens),
                 Some(b' ') => self.at += 1,
                 Some(b'\r') => {
-                    self.at += if self.raw.get(self.at + 1) == Some(&b'\n') { 2 } else { 1 };
+                    self.at += if self.raw.get(self.at + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
                     return Ok(tokens);
                 }
                 Some(b'\n') => {
@@ -429,11 +543,20 @@ impl Cursor<'_> {
                     tokens.push(Token::Text(text));
                 }
                 Some(b'{') => {
-                    let end = self.raw[self.at..].iter().position(|b| *b == b'}').ok_or("a literal's size never ends")?;
-                    let size: usize = std::str::from_utf8(&self.raw[self.at + 1..self.at + end]).ok().and_then(|digits| digits.trim_end_matches('+').parse().ok()).ok_or("a literal has no size")?;
+                    let end = self.raw[self.at..]
+                        .iter()
+                        .position(|b| *b == b'}')
+                        .ok_or("a literal's size never ends")?;
+                    let size: usize = std::str::from_utf8(&self.raw[self.at + 1..self.at + end])
+                        .ok()
+                        .and_then(|digits| digits.trim_end_matches('+').parse().ok())
+                        .ok_or("a literal has no size")?;
                     // Past "}\r\n".
                     let start = self.at + end + 3;
-                    let data = self.raw.get(start..start + size).ok_or("a literal is cut short")?;
+                    let data = self
+                        .raw
+                        .get(start..start + size)
+                        .ok_or("a literal is cut short")?;
                     tokens.push(Token::Text(data.to_vec()));
                     self.at = start + size;
                 }
@@ -470,11 +593,20 @@ impl Cursor<'_> {
                     }
                     let mut atom = String::from_utf8_lossy(&self.raw[start..self.at]).into_owned();
                     if self.raw.get(self.at) == Some(&b'[') {
-                        let close = self.raw[self.at..].iter().position(|b| *b == b']').ok_or("a section never ends")?;
-                        atom.push_str(&String::from_utf8_lossy(&self.raw[self.at..=self.at + close]));
+                        let close = self.raw[self.at..]
+                            .iter()
+                            .position(|b| *b == b']')
+                            .ok_or("a section never ends")?;
+                        atom.push_str(&String::from_utf8_lossy(
+                            &self.raw[self.at..=self.at + close],
+                        ));
                         self.at += close + 1;
                     }
-                    tokens.push(if atom.eq_ignore_ascii_case("NIL") { Token::Nil } else { Token::Atom(atom) });
+                    tokens.push(if atom.eq_ignore_ascii_case("NIL") {
+                        Token::Nil
+                    } else {
+                        Token::Atom(atom)
+                    });
                 }
             }
         }
@@ -497,8 +629,14 @@ fn decode_utf7(name: &str) -> String {
             out.push('&');
         } else {
             let standard = inner.replace(',', "/");
-            let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(standard.trim_end_matches('=')).unwrap_or_default();
-            let units: Vec<u16> = bytes.chunks(2).filter(|pair| pair.len() == 2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+            let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(standard.trim_end_matches('='))
+                .unwrap_or_default();
+            let units: Vec<u16> = bytes
+                .chunks(2)
+                .filter(|pair| pair.len() == 2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
             out.push_str(&String::from_utf16_lossy(&units));
         }
         rest = &rest[start + end + 1..];
@@ -517,7 +655,11 @@ fn encode_utf7(name: &str) -> String {
         }
         let bytes: Vec<u8> = pending.iter().flat_map(|unit| unit.to_be_bytes()).collect();
         out.push('&');
-        out.push_str(&base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes).replace('/', ","));
+        out.push_str(
+            &base64::engine::general_purpose::STANDARD_NO_PAD
+                .encode(bytes)
+                .replace('/', ","),
+        );
         out.push('-');
         pending.clear();
     };
@@ -567,7 +709,11 @@ mod tests {
     }
 
     fn session(script: &str) -> Imap<Scripted> {
-        Imap::new(Scripted { replies: std::io::Cursor::new(script.as_bytes().to_vec()), written: Vec::new() }).unwrap()
+        Imap::new(Scripted {
+            replies: std::io::Cursor::new(script.as_bytes().to_vec()),
+            written: Vec::new(),
+        })
+        .unwrap()
     }
 
     fn sent(imap: &Imap<Scripted>) -> String {
@@ -578,7 +724,9 @@ mod tests {
 
     #[test]
     fn signing_in_and_listing_folders() {
-        let mut imap = session(&format!("{OPEN}A2 OK logged in\r\n* CAPABILITY IMAP4rev1 MOVE\r\nA3 OK done\r\n* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Items\"\r\n* LIST (\\HasNoChildren) \"/\" \"Caf&AOk-\"\r\nA4 OK listed\r\n"));
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK logged in\r\n* CAPABILITY IMAP4rev1 MOVE\r\nA3 OK done\r\n* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Items\"\r\n* LIST (\\HasNoChildren) \"/\" \"Caf&AOk-\"\r\nA4 OK listed\r\n"
+        ));
         assert!(imap.has("MOVE"));
         imap.login("ada@example.com", "p\"w").unwrap();
         let folders = imap.folders().unwrap();
@@ -597,28 +745,47 @@ mod tests {
         );
         let mut imap = session(&script);
         let mailbox = imap.select("INBOX").unwrap();
-        assert_eq!(mailbox, Mailbox { exists: 3, uid_validity: 77, uid_next: 9 });
+        assert_eq!(
+            mailbox,
+            Mailbox {
+                exists: 3,
+                uid_validity: 77,
+                uid_next: 9
+            }
+        );
         assert_eq!(imap.search("ALL").unwrap(), vec![4, 6, 8]);
         let list = imap.summaries(&[4]).unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!((list[0].uid, list[0].size, list[0].is_seen()), (4, 1200, true));
-        assert_eq!((list[0].from.as_str(), list[0].subject.as_str()), ("Ada", "Café"));
+        assert_eq!(
+            (list[0].uid, list[0].size, list[0].is_seen()),
+            (4, 1200, true)
+        );
+        assert_eq!(
+            (list[0].from.as_str(), list[0].subject.as_str()),
+            ("Ada", "Café")
+        );
         assert!(sent(&imap).contains("A4 UID FETCH 4 (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])"));
     }
 
     #[test]
     fn a_literal_can_hold_what_looks_like_protocol() {
         let body = "Subject: tricky\r\n\r\n* 99 EXISTS\r\nA9 OK fake\r\n";
-        let mut imap = session(&format!("{OPEN}* 1 FETCH (UID 5 BODY[] {{{}}}\r\n{body})\r\nA2 OK done\r\n", body.len()));
+        let mut imap = session(&format!(
+            "{OPEN}* 1 FETCH (UID 5 BODY[] {{{}}}\r\n{body})\r\nA2 OK done\r\n",
+            body.len()
+        ));
         assert_eq!(imap.fetch(5).unwrap(), body.as_bytes());
     }
 
     #[test]
     fn flags_moves_and_appends() {
-        let mut imap = session(&format!("{OPEN}A2 OK stored\r\nA3 OK moved\r\n+ go ahead\r\nA4 OK appended\r\n"));
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK stored\r\nA3 OK moved\r\n+ go ahead\r\nA4 OK appended\r\n"
+        ));
         imap.flag(4, &["\\Seen"], true).unwrap();
         imap.move_to(4, "Trash").unwrap();
-        imap.append("Sent Items", "Subject: hi\r\n\r\nthere").unwrap();
+        imap.append("Sent Items", "Subject: hi\r\n\r\nthere")
+            .unwrap();
         let written = sent(&imap);
         assert!(written.contains("A2 UID STORE 4 +FLAGS.SILENT (\\Seen)"));
         assert!(written.contains("A3 UID MOVE 4 \"Trash\""));
@@ -627,8 +794,14 @@ mod tests {
 
     #[test]
     fn refusals_say_why() {
-        let mut imap = session(&format!("{OPEN}A2 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"));
-        assert!(imap.login("a", "b").unwrap_err().contains("Invalid credentials"));
+        let mut imap = session(&format!(
+            "{OPEN}A2 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n"
+        ));
+        assert!(
+            imap.login("a", "b")
+                .unwrap_err()
+                .contains("Invalid credentials")
+        );
     }
 
     #[test]

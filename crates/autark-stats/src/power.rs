@@ -4,7 +4,11 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[zbus::proxy(interface = "org.autark.StatsPower1", default_service = "org.autark.StatsPower1", default_path = "/org/autark/StatsPower1")]
+#[zbus::proxy(
+    interface = "org.autark.StatsPower1",
+    default_service = "org.autark.StatsPower1",
+    default_path = "/org/autark/StatsPower1"
+)]
 trait StatsPower {
     fn watts(&self) -> zbus::Result<f64>;
 }
@@ -18,7 +22,13 @@ pub struct Helper {
 
 impl Helper {
     pub async fn watts(&self) -> Option<f64> {
-        if crate::sample::rapl_readable() || self.retry_at.lock().unwrap().is_some_and(|at| Instant::now() < at) {
+        if crate::sample::rapl_readable()
+            || self
+                .retry_at
+                .lock()
+                .unwrap()
+                .is_some_and(|at| Instant::now() < at)
+        {
             return None;
         }
         let result = async {

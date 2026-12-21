@@ -1,3 +1,6 @@
+/* Linen draws what it always did; Frost takes its rounded window, header, tool buttons, empty state and primary button
+   from the app sheet (`autark_common::app`) and only adds below what is the viewer's own. */
+
 window.viewer {
   background-color: @ground;
   color: @text;
@@ -5,7 +8,7 @@ window.viewer {
   font-size: 13px;
 }
 
-window.viewer .titlebar {
+window.viewer:not(.frost) .titlebar {
   min-height: 0;
   padding: 0;
   background: none;
@@ -14,10 +17,18 @@ window.viewer .titlebar {
 }
 
 .top {
+  transition: opacity var(--dur) var(--ease);
+}
+
+window:not(.frost) .top {
   padding: 10px 14px;
   background-color: alpha(@surface, 0.86);
   border-bottom: 1px solid alpha(@text, 0.08);
-  transition: opacity 220ms ease;
+}
+
+/* The sheet's header, over the picture: the ground, let a little of it through. */
+window.viewer.frost .top {
+  background-color: alpha(@ground, 0.86);
 }
 
 .top.faded {
@@ -34,7 +45,7 @@ window.viewer .titlebar {
   font-size: 12px;
 }
 
-.top button.tool {
+window:not(.frost) .top button.tool {
   min-height: 0;
   min-width: 0;
   padding: 6px;
@@ -47,7 +58,7 @@ window.viewer .titlebar {
   color: @text2;
 }
 
-.top button.tool:hover {
+window:not(.frost) .top button.tool:hover {
   background-color: alpha(@text, 0.08);
   color: @text;
 }

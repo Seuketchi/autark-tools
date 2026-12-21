@@ -1,101 +1,104 @@
-window.mail {
+/* Linen: every rule is for a window without `frost`, so Frost (below) starts from the shared app sheet and none of
+   this reaches it, and Linen draws what it always did. */
+
+window.mail:not(.frost) {
   background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 14px;
 }
 
-.sidebar {
+window.mail:not(.frost) .sidebar {
   background-color: @sidebar;
   border-right: 1px solid @border;
 }
 
-.sidebar list,
-.messages list {
+window.mail:not(.frost) .sidebar list,
+window.mail:not(.frost) .messages list {
   background: none;
 }
 
-.sidebar row {
+window.mail:not(.frost) .sidebar row {
   padding: 5px 10px;
   border-radius: 8px;
   margin: 0 6px;
 }
 
-.sidebar row:selected,
-.messages row:selected {
+window.mail:not(.frost) .sidebar row:selected,
+window.mail:not(.frost) .messages row:selected {
   background-color: @accent_soft;
   color: @accent_text;
 }
 
-.sidebar .account {
+window.mail:not(.frost) .sidebar .account {
   color: @text3;
   font-size: 12px;
   font-weight: 600;
   padding: 12px 16px 2px;
 }
 
-.messages {
+window.mail:not(.frost) .messages {
   border-right: 1px solid @border;
 }
 
-.messages row {
+window.mail:not(.frost) .messages row {
   padding: 8px 12px;
   border-bottom: 1px solid alpha(@border, 0.6);
 }
 
-.messages .from {
+window.mail:not(.frost) .messages .from {
   font-weight: 500;
 }
 
-.messages .unread .from,
-.messages .unread .subject {
+window.mail:not(.frost) .messages .unread .from,
+window.mail:not(.frost) .messages .unread .subject {
   font-weight: 700;
   color: @heading;
 }
 
-.messages .date,
-.messages .snippet {
+window.mail:not(.frost) .messages .date,
+window.mail:not(.frost) .messages .snippet {
   color: @text3;
   font-size: 12px;
 }
 
-.reader {
+window.mail:not(.frost) .reader {
   padding: 20px 28px;
 }
 
-.reader .subject {
+window.mail:not(.frost) .reader .subject {
   font-size: 20px;
   font-weight: 600;
   color: @heading;
 }
 
-.reader .meta {
+window.mail:not(.frost) .reader .meta {
   color: @text3;
   font-size: 12px;
 }
 
-.reader .empty {
+window.mail:not(.frost) .reader .empty {
   color: @text3;
 }
 
-.reader textview {
+window.mail:not(.frost) .reader textview {
   background: none;
   color: @text;
   font-size: 14px;
 }
 
-.status {
+window:not(.frost) .status {
   color: @text3;
   font-size: 12px;
   padding: 4px 12px 8px;
 }
 
-.status.error {
+window:not(.frost) .status.error {
   color: @danger;
 }
 
-window.mail button.primary,
-window.compose button.primary {
+window.mail:not(.frost) button.primary,
+window.compose:not(.frost) button.primary {
   border-radius: 8px;
   padding: 4px 14px;
   background-color: @accent;
@@ -105,17 +108,114 @@ window.compose button.primary {
   box-shadow: none;
 }
 
-window.mail button.danger {
+window.mail:not(.frost) button.danger {
   color: @danger;
 }
 
-window.compose {
+window.compose:not(.frost) {
   background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
 }
 
-window.compose .field-label {
+window.compose:not(.frost) .field-label {
   color: @text3;
   font-size: 12px;
+}
+
+/* Frost: the shared app sheet (autark-common's app.css) draws the window, header, sidebar glass, selected rows,
+   buttons, section labels and empty states; this lays them out for Mail. Tokens and var() only. */
+
+window.mail.frost,
+window.compose.frost {
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+window.mail.frost .sidebar {
+  padding: var(--space-2);
+}
+
+window.mail.frost .sidebar row.heading,
+window.mail.frost .messages row.heading {
+  margin: 0;
+  padding: 0;
+}
+
+window.mail.frost .sidebar row.heading:hover,
+window.mail.frost .messages row.heading:hover {
+  background: none;
+}
+
+window.mail.frost .messages {
+  border-right: 1px solid alpha(@text, 0.08);
+}
+
+window.mail.frost .messages row {
+  margin: 0 var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+
+window.mail.frost .messages row .from {
+  font-weight: 500;
+}
+
+window.mail.frost .messages row.unread .from,
+window.mail.frost .messages row.unread .subject {
+  font-weight: 700;
+}
+
+window.mail.frost .messages row .date {
+  font-size: 11px;
+}
+
+window.mail.frost .messages row:not(:selected) .date {
+  color: @text3;
+}
+
+window.mail.frost .messages row:selected .date {
+  opacity: 0.85;
+}
+
+window.mail.frost .reader {
+  padding: var(--space-5) var(--space-6);
+}
+
+window.mail.frost .reader .subject {
+  font-size: 20px;
+  font-weight: 600;
+  color: @heading;
+}
+
+window.mail.frost .reader .meta {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.mail.frost .reader textview {
+  background: none;
+  color: @text;
+  font-size: 13px;
+}
+
+window.mail.frost .status {
+  padding: var(--space-2) var(--space-3);
+  font-size: 11px;
+  color: @text3;
+}
+
+window.mail.frost .status.error,
+window.compose.frost .status.error {
+  color: @danger;
+}
+
+/* The compose window: a small panel of fields; the shared sheet draws the fields (entry, and .app-field on the body). */
+window.compose.frost {
+  background-color: @ground;
+}
+
+window.compose.frost .field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: @text2;
 }

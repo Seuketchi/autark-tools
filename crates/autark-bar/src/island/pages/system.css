@@ -1,0 +1,67 @@
+/* The System page: cards with a big figure and a meter, white on the island's black; amber when a reading runs hot. */
+.island-system {
+  min-width: 0;
+}
+
+.island-sys-card {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-sys-card:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+}
+
+.island-sys-figure {
+  font-size: 20px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-sys-figure.warm,
+.island-sys-big.warm {
+  color: #f0a030;
+}
+
+progressbar.island-sys-meter {
+  min-height: 4px;
+  margin-top: 3px;
+}
+
+progressbar.island-sys-meter trough {
+  min-width: 0;
+  min-height: 4px;
+  border-radius: 2px;
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+progressbar.island-sys-meter progress {
+  min-width: 0;
+  min-height: 4px;
+  margin: 0;
+  border-radius: 2px;
+  background-color: #ffffff;
+}
+
+progressbar.island-sys-meter.warm progress {
+  background-color: #f0a030;
+}
+
+.island-sys-big {
+  font-size: 30px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-sys-graph {
+  min-height: 84px;
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+.island-stage button.island-sys-button {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0;
+}

@@ -1,11 +1,17 @@
+/* Linen draws what it always did; Frost takes its window, header, list, buttons and empty state from the app sheet
+   (`autark_common::app`) and only adds below what is the archive's own. */
+
 window.archive {
-  background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 13px;
 }
 
-window.archive .titlebar {
+window.archive:not(.frost) {
+  background-color: @surface;
+}
+
+window.archive:not(.frost) .titlebar {
   min-height: 0;
   padding: 0;
   background: none;
@@ -13,12 +19,12 @@ window.archive .titlebar {
   box-shadow: none;
 }
 
-.top {
+window:not(.frost) .titlebar.top {
   padding: 14px 16px;
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
-.top .title {
+window:not(.frost) .top .title {
   font-weight: 500;
 }
 
@@ -38,7 +44,7 @@ listview.contents > row {
   border-radius: 8px;
 }
 
-listview.contents > row:selected {
+window:not(.frost) listview.contents > row:selected {
   background-color: @accent;
   color: @surface;
 }
@@ -52,9 +58,14 @@ listview.contents > row:selected {
   color: @text3;
 }
 
-listview.contents > row:selected .kind,
-listview.contents > row:selected .size {
+window:not(.frost) listview.contents > row:selected .kind,
+window:not(.frost) listview.contents > row:selected .size {
   color: @surface;
+}
+
+window.archive.frost listview.contents > row:selected .kind,
+window.archive.frost listview.contents > row:selected .size {
+  color: @on_accent;
 }
 
 .entry .size {

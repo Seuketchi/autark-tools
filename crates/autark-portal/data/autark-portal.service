@@ -1,0 +1,13 @@
+# For the autark repo: config/systemd/user/autark-portal.service
+[Unit]
+Description=Notice captive portals and open their sign-in page
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/autark-portal
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

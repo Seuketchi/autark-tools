@@ -22,7 +22,11 @@ pub fn title(text: &str, note: Option<&str>) -> gtk::Box {
 }
 
 /// A heading with an optional note at the right, over whatever follows.
-pub fn section(heading: &str, aside: Option<&gtk::Label>, body: &impl IsA<gtk::Widget>) -> gtk::Box {
+pub fn section(
+    heading: &str,
+    aside: Option<&gtk::Label>,
+    body: &impl IsA<gtk::Widget>,
+) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let label = gtk::Label::new(Some(heading));
@@ -39,21 +43,29 @@ pub fn section(heading: &str, aside: Option<&gtk::Label>, body: &impl IsA<gtk::W
     column
 }
 
-/// A rounded group; rows are separated by hairlines.
+/// A rounded group; rows are separated by hairlines. `group` is Settings' own name (Linen draws it);
+/// `app-group` is the shared sheet's, which Frost draws.
 pub fn group() -> gtk::Box {
     let group = gtk::Box::new(gtk::Orientation::Vertical, 0);
     group.add_css_class("group");
+    group.add_css_class("app-group");
     group
 }
 
 /// A row: its label (and a note under it), then `end` at the right.
 pub fn row(label: &str, note: Option<&str>, end: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-    row.add_css_class("row");
+    mark_row(&row);
     row.append(&row_label(label, note));
     end.set_valign(gtk::Align::Center);
     row.append(end);
     row
+}
+
+/// Makes `widget` a row of a group, in Settings' name and the shared sheet's.
+pub fn mark_row(widget: &impl IsA<gtk::Widget>) {
+    widget.add_css_class("row");
+    widget.add_css_class("app-row");
 }
 
 pub fn row_label(label: &str, note: Option<&str>) -> gtk::Box {
@@ -105,7 +117,11 @@ pub fn switch(on: bool, changed: impl Fn(bool) + 'static) -> gtk::Switch {
 }
 
 /// A drop-down of `(value, label)` choices with `current` selected.
-pub fn choice(options: &[(&str, &str)], current: &str, changed: impl Fn(&str) + 'static) -> gtk::DropDown {
+pub fn choice(
+    options: &[(&str, &str)],
+    current: &str,
+    changed: impl Fn(&str) + 'static,
+) -> gtk::DropDown {
     let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
     let dropdown = gtk::DropDown::from_strings(&labels);
     dropdown.add_css_class("choice");
@@ -122,9 +138,14 @@ pub fn choice(options: &[(&str, &str)], current: &str, changed: impl Fn(&str) + 
 }
 
 /// Buttons in a pill, one pressed at a time.
-pub fn segmented(options: &[(&str, &str)], current: &str, changed: impl Fn(&str) + 'static) -> gtk::Box {
+pub fn segmented(
+    options: &[(&str, &str)],
+    current: &str,
+    changed: impl Fn(&str) + 'static,
+) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("segmented");
+    bar.add_css_class("app-segmented");
     let changed = Rc::new(changed);
     let mut first: Option<gtk::ToggleButton> = None;
     for (value, label) in options {
@@ -144,7 +165,15 @@ pub fn segmented(options: &[(&str, &str)], current: &str, changed: impl Fn(&str)
 }
 
 /// A slider with words at either end; `changed` fires as it moves.
-pub fn slider(min: f64, max: f64, step: f64, value: f64, left: &str, right: &str, changed: impl Fn(f64) + 'static) -> gtk::Box {
+pub fn slider(
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+    left: &str,
+    right: &str,
+    changed: impl Fn(f64) + 'static,
+) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     if !left.is_empty() {
         line.append(&note(left));
@@ -180,7 +209,11 @@ pub fn clear(container: &gtk::Box) {
 pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
     column.add_css_class("page");
-    let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&column).vexpand(true).build();
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&column)
+        .vexpand(true)
+        .build();
     (scrolled, column)
 }
 
@@ -194,7 +227,12 @@ pub fn unavailable(column: &gtk::Box, text: &str) {
 
 /// A short text field; `commit` gets its text on Enter or when focus leaves, and says whether it took it.
 pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) -> gtk::Entry {
-    let entry = gtk::Entry::builder().text(text).width_chars(width).max_width_chars(width).valign(gtk::Align::Center).build();
+    let entry = gtk::Entry::builder()
+        .text(text)
+        .width_chars(width)
+        .max_width_chars(width)
+        .valign(gtk::Align::Center)
+        .build();
     entry.add_css_class("field");
     let commit = Rc::new(move |entry: &gtk::Entry| {
         if commit(&entry.text()) {
@@ -243,15 +281,26 @@ impl Debounce {
 /// whatever GTK picks, where a stray Enter would set it off.
 pub fn rebuild_keeping_focus(containers: &[&gtk::Box], build: impl FnOnce()) {
     let root = containers.first().and_then(|container| container.root());
-    let inside = |widget: &gtk::Widget| containers.iter().any(|container| widget.is_ancestor(*container));
+    let inside = |widget: &gtk::Widget| {
+        containers
+            .iter()
+            .any(|container| widget.is_ancestor(*container))
+    };
     let focused = root
         .as_ref()
         .and_then(|root| root.focus())
         .filter(inside)
-        .and_then(|widget| std::iter::successors(Some(widget), |widget| widget.parent()).find(|widget| widget.widget_name().contains(':')).map(|widget| widget.widget_name()));
+        .and_then(|widget| {
+            std::iter::successors(Some(widget), |widget| widget.parent())
+                .find(|widget| widget.widget_name().contains(':'))
+                .map(|widget| widget.widget_name())
+        });
     build();
     let Some(name) = focused else { return };
-    match containers.iter().find_map(|container| named(container.upcast_ref(), &name)) {
+    match containers
+        .iter()
+        .find_map(|container| named(container.upcast_ref(), &name))
+    {
         Some(widget) => {
             widget.grab_focus();
         }
@@ -263,10 +312,18 @@ pub fn rebuild_keeping_focus(containers: &[&gtk::Box], build: impl FnOnce()) {
     }
 }
 
+/// Gives keyboard focus to the control in `container` with this widget name, if it's there.
+pub fn focus_named(container: &gtk::Box, name: &str) {
+    if let Some(widget) = named(container.upcast_ref(), name) {
+        widget.grab_focus();
+    }
+}
+
 /// The descendant of `root` with this widget name.
 fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     if root.widget_name() == name {
         return Some(root.clone());
     }
-    std::iter::successors(root.first_child(), |child| child.next_sibling()).find_map(|child| named(&child, name))
+    std::iter::successors(root.first_child(), |child| child.next_sibling())
+        .find_map(|child| named(&child, name))
 }

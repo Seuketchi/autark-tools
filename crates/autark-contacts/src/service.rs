@@ -31,11 +31,20 @@ impl Service {
         if self.backend.snapshot().is_empty() {
             let backend = self.backend.clone();
             let problems = blocking::unblock(move || backend.refresh()).await;
-            if let Some(why) = problems.first().filter(|_| self.backend.snapshot().is_empty()) {
+            if let Some(why) = problems
+                .first()
+                .filter(|_| self.backend.snapshot().is_empty())
+            {
                 return Err(failed(why.clone()));
             }
         }
-        let mut found: Vec<_> = self.backend.snapshot().into_iter().flat_map(|book| book.contacts).filter(|stored| logic::matches(&stored.contact, &query)).collect();
+        let mut found: Vec<_> = self
+            .backend
+            .snapshot()
+            .into_iter()
+            .flat_map(|book| book.contacts)
+            .filter(|stored| logic::matches(&stored.contact, &query))
+            .collect();
         found.sort_by_key(|stored| logic::sort_key(&stored.contact));
         found.truncate(limit.clamp(1, 200) as usize);
         let list: Vec<_> = found
@@ -46,7 +55,14 @@ impl Service {
     }
 
     /// Adds a contact to the address book at `book` (its `url` from `Books`). Returns the contact's ID.
-    async fn create(&self, book: String, name: String, email: String, phone: String, organisation: String) -> zbus::fdo::Result<String> {
+    async fn create(
+        &self,
+        book: String,
+        name: String,
+        email: String,
+        phone: String,
+        organisation: String,
+    ) -> zbus::fdo::Result<String> {
         if name.trim().is_empty() && email.trim().is_empty() {
             return Err(failed("a contact needs a name or an address".to_owned()));
         }
@@ -55,15 +71,24 @@ impl Service {
         }
         let uid = crate::editor::new_uid();
         let contact = logic::build(&uid, &name, &organisation, &email, &phone, "");
-        let found = self.backend.snapshot().into_iter().find(|candidate| candidate.url == book).ok_or_else(|| failed("no such address book".to_owned()))?;
+        let found = self
+            .backend
+            .snapshot()
+            .into_iter()
+            .find(|candidate| candidate.url == book)
+            .ok_or_else(|| failed("no such address book".to_owned()))?;
         let backend = self.backend.clone();
-        blocking::unblock(move || backend.create(&found.account, &found.url, contact)).await.map_err(failed)?;
+        blocking::unblock(move || backend.create(&found.account, &found.url, contact))
+            .await
+            .map_err(failed)?;
         Ok(uid)
     }
 
     /// Deletes the contact whose `resource` a search gave.
     async fn delete(&self, resource: String) -> zbus::fdo::Result<()> {
         let backend = self.backend.clone();
-        blocking::unblock(move || backend.delete(&resource)).await.map_err(failed)
+        blocking::unblock(move || backend.delete(&resource))
+            .await
+            .map_err(failed)
     }
 }

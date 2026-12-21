@@ -9,7 +9,10 @@ pub fn rules(command: &str) -> Option<&'static str> {
         return Some("starts a fork bomb");
     }
     let upper = command.to_uppercase();
-    if ["DROP TABLE", "DROP DATABASE", "TRUNCATE TABLE"].iter().any(|sql| upper.contains(sql)) {
+    if ["DROP TABLE", "DROP DATABASE", "TRUNCATE TABLE"]
+        .iter()
+        .any(|sql| upper.contains(sql))
+    {
         return Some("deletes database tables");
     }
     for redirect in ["> /dev/sd", "> /dev/nvme", ">/dev/sd", ">/dev/nvme"] {
@@ -17,30 +20,55 @@ pub fn rules(command: &str) -> Option<&'static str> {
             return Some("writes over a disk");
         }
     }
-    let pipes_to_shell = command.split('|').skip(1).any(|part| matches!(words(part).first().map(String::as_str), Some("sh" | "bash" | "zsh")));
+    let pipes_to_shell = command.split('|').skip(1).any(|part| {
+        matches!(
+            words(part).first().map(String::as_str),
+            Some("sh" | "bash" | "zsh")
+        )
+    });
     if pipes_to_shell && (command.contains("curl") || command.contains("wget")) {
         return Some("runs a script straight from the internet");
     }
-    command.split([';', '&', '|', '\n']).find_map(|part| simple(&words(part)))
+    command
+        .split([';', '&', '|', '\n'])
+        .find_map(|part| simple(&words(part)))
 }
 
 /// One command without pipes or separators, `sudo` and similar wrappers dropped.
 fn simple(words: &[String]) -> Option<&'static str> {
-    let skip = words.iter().take_while(|word| matches!(word.as_str(), "sudo" | "doas" | "run0" | "env" | "nice" | "time" | "exec")).count();
+    let skip = words
+        .iter()
+        .take_while(|word| {
+            matches!(
+                word.as_str(),
+                "sudo" | "doas" | "run0" | "env" | "nice" | "time" | "exec"
+            )
+        })
+        .count();
     let words = &words[skip..];
     let (program, args) = words.split_first()?;
     let program = program.rsplit('/').next().unwrap_or(program);
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
-    let short = |letter: char| args.iter().any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains(letter));
+    let short = |letter: char| {
+        args.iter()
+            .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains(letter))
+    };
     match program {
-        "rm" if short('r') || short('R') || has("--recursive") => Some("deletes folders and everything in them"),
+        "rm" if short('r') || short('R') || has("--recursive") => {
+            Some("deletes folders and everything in them")
+        }
         "dd" if args.iter().any(|arg| arg.starts_with("of=/dev/")) => Some("writes over a disk"),
         "wipefs" | "shred" | "blkdiscard" => Some("erases data for good"),
-        "fdisk" | "sfdisk" | "parted" | "sgdisk" | "gdisk" | "cryptsetup" if !args.is_empty() && !has("-l") => {
+        "fdisk" | "sfdisk" | "parted" | "sgdisk" | "gdisk" | "cryptsetup"
+            if !args.is_empty() && !has("-l") =>
+        {
             Some("changes a disk's partitions or encryption")
         }
         _ if program.starts_with("mkfs") => Some("formats a disk"),
-        "chmod" | "chown" if (short('R') || has("--recursive")) && args.iter().any(|arg| arg == "/" || arg == "~") => {
+        "chmod" | "chown"
+            if (short('R') || has("--recursive"))
+                && args.iter().any(|arg| arg == "/" || arg == "~") =>
+        {
             Some("changes permissions on the whole system")
         }
         "git" => git(args),
@@ -52,11 +80,23 @@ fn simple(words: &[String]) -> Option<&'static str> {
 fn git(args: &[String]) -> Option<&'static str> {
     let has = |flag: &str| args.iter().any(|arg| arg == flag);
     match args.first().map(String::as_str) {
-        Some("push") if has("--force") || has("-f") || args.iter().any(|arg| arg.starts_with("--force-with-lease") || arg.starts_with('+')) => {
+        Some("push")
+            if has("--force")
+                || has("-f")
+                || args
+                    .iter()
+                    .any(|arg| arg.starts_with("--force-with-lease") || arg.starts_with('+')) =>
+        {
             Some("rewrites history on the remote")
         }
         Some("reset") if has("--hard") => Some("throws away uncommitted changes"),
-        Some("clean") if args.iter().any(|arg| arg.starts_with('-') && arg.contains('f')) => Some("deletes untracked files"),
+        Some("clean")
+            if args
+                .iter()
+                .any(|arg| arg.starts_with('-') && arg.contains('f')) =>
+        {
+            Some("deletes untracked files")
+        }
         Some("branch") if has("-D") => Some("deletes a branch that may not be merged"),
         _ => None,
     }
@@ -65,7 +105,9 @@ fn git(args: &[String]) -> Option<&'static str> {
 /// Whitespace-separated words with simple quotes removed. Good enough to spot programs and
 /// flags; it doesn't need to be a shell parser.
 fn words(text: &str) -> Vec<String> {
-    text.split_whitespace().map(|word| word.trim_matches(['"', '\'']).to_owned()).collect()
+    text.split_whitespace()
+        .map(|word| word.trim_matches(['"', '\'']).to_owned())
+        .collect()
 }
 
 pub const SYSTEM_PROMPT: &str = "You judge how risky it is to run one shell command on the user's own laptop. \
@@ -132,7 +174,15 @@ mod tests {
 
     #[test]
     fn ordinary() {
-        for command in ["ls -la", "rm notes.txt", "cargo build --release", "git push origin main", "git reset HEAD file", "sudo fdisk -l", "grep -r rm ."] {
+        for command in [
+            "ls -la",
+            "rm notes.txt",
+            "cargo build --release",
+            "git push origin main",
+            "git reset HEAD file",
+            "sudo fdisk -l",
+            "grep -r rm .",
+        ] {
             assert_eq!(rules(command), None, "{command}");
         }
     }

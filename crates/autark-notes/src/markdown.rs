@@ -37,10 +37,18 @@ pub fn spans(text: &str, editing: Option<usize>) -> Vec<Span> {
     let mut fenced = false;
     for (number, line) in text.split('\n').enumerate() {
         let chars: Vec<char> = line.chars().collect();
-        let marker = if editing == Some(number) { Style::Marker } else { Style::Hidden };
+        let marker = if editing == Some(number) {
+            Style::Marker
+        } else {
+            Style::Hidden
+        };
         let mut push = |start: usize, end: usize, style: Style| {
             if end > start {
-                spans.push(Span { start: offset + start, end: offset + end, style });
+                spans.push(Span {
+                    start: offset + start,
+                    end: offset + end,
+                    style,
+                });
             }
         };
         let trimmed = line.trim_start();
@@ -89,19 +97,27 @@ pub fn spans(text: &str, editing: Option<usize>) -> Vec<Span> {
 }
 
 fn inline(chars: &[char], from: usize, marker: &Style, push: &mut impl FnMut(usize, usize, Style)) {
-    let find = |start: usize, pattern: &[char]| (start..chars.len()).find(|&i| chars[i..].starts_with(pattern));
+    let find = |start: usize, pattern: &[char]| {
+        (start..chars.len()).find(|&i| chars[i..].starts_with(pattern))
+    };
     let mut i = from;
     while i < chars.len() {
         let c = chars[i];
         let starts_word = i == 0 || chars[i - 1].is_whitespace();
-        if c == '`' && let Some(end) = find(i + 1, &['`']) {
+        if c == '`'
+            && let Some(end) = find(i + 1, &['`'])
+        {
             push(i, i + 1, marker.clone());
             push(i + 1, end, Style::Code);
             push(end, end + 1, marker.clone());
             i = end + 1;
-        } else if chars[i..].starts_with(&['[', '[']) && let Some(end) = find(i + 2, &[']', ']']) {
+        } else if chars[i..].starts_with(&['[', '['])
+            && let Some(end) = find(i + 2, &[']', ']'])
+        {
             let inner: String = chars[i + 2..end].iter().collect();
-            let target = inner[..inner.find(['#', '|']).unwrap_or(inner.len())].trim().to_owned();
+            let target = inner[..inner.find(['#', '|']).unwrap_or(inner.len())]
+                .trim()
+                .to_owned();
             // `[[target|alias]]` shows only the alias.
             let shown = match inner.find('|') {
                 Some(bar) => i + 2 + inner[..bar].chars().count() + 1,
@@ -111,18 +127,27 @@ fn inline(chars: &[char], from: usize, marker: &Style, push: &mut impl FnMut(usi
             push(shown, end, Style::Link(target));
             push(end, end + 2, marker.clone());
             i = end + 2;
-        } else if chars[i..].starts_with(&['*', '*']) && let Some(end) = find(i + 2, &['*', '*']).filter(|&end| end > i + 2) {
+        } else if chars[i..].starts_with(&['*', '*'])
+            && let Some(end) = find(i + 2, &['*', '*']).filter(|&end| end > i + 2)
+        {
             push(i, i + 2, marker.clone());
             push(i + 2, end, Style::Bold);
             push(end, end + 2, marker.clone());
             i = end + 2;
-        } else if (c == '*' || c == '_') && starts_word && let Some(end) = find(i + 1, &[c]).filter(|&end| end > i + 1 && !chars[end - 1].is_whitespace()) {
+        } else if (c == '*' || c == '_')
+            && starts_word
+            && let Some(end) =
+                find(i + 1, &[c]).filter(|&end| end > i + 1 && !chars[end - 1].is_whitespace())
+        {
             push(i, i + 1, marker.clone());
             push(i + 1, end, Style::Italic);
             push(end, end + 1, marker.clone());
             i = end + 1;
         } else if c == '#' && starts_word {
-            let len = chars[i + 1..].iter().take_while(|&&c| crate::vault::is_tag_char(c)).count();
+            let len = chars[i + 1..]
+                .iter()
+                .take_while(|&&c| crate::vault::is_tag_char(c))
+                .count();
             if len > 0 && !chars[i + 1..i + 1 + len].iter().all(char::is_ascii_digit) {
                 push(i, i + 1 + len, Style::Tag);
             }
@@ -139,12 +164,21 @@ mod tests {
 
     fn styled(text: &str, editing: Option<usize>) -> Vec<(String, Style)> {
         let chars: Vec<char> = text.chars().collect();
-        spans(text, editing).into_iter().map(|span| (chars[span.start..span.end].iter().collect(), span.style)).collect()
+        spans(text, editing)
+            .into_iter()
+            .map(|span| (chars[span.start..span.end].iter().collect(), span.style))
+            .collect()
     }
 
     #[test]
     fn heading_markers_hide_off_the_editing_line() {
-        assert_eq!(styled("## Next", None), [("## Next".into(), Style::Heading(2)), ("## ".into(), Style::Hidden)]);
+        assert_eq!(
+            styled("## Next", None),
+            [
+                ("## Next".into(), Style::Heading(2)),
+                ("## ".into(), Style::Hidden)
+            ]
+        );
         assert_eq!(styled("## Next", Some(0))[1], ("## ".into(), Style::Marker));
     }
 
@@ -165,7 +199,14 @@ mod tests {
         assert!(found.contains(&("[x]".into(), Style::Checkbox(true))));
         assert!(found.contains(&(" Spec it".into(), Style::Done)));
         assert!(found.contains(&("[ ]".into(), Style::Checkbox(false))));
-        assert_eq!(spans("- [x] a\n- [ ] b", None).iter().find(|s| s.style == Style::Checkbox(false)).unwrap().start, 10);
+        assert_eq!(
+            spans("- [x] a\n- [ ] b", None)
+                .iter()
+                .find(|s| s.style == Style::Checkbox(false))
+                .unwrap()
+                .start,
+            10
+        );
     }
 
     #[test]

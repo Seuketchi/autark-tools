@@ -40,6 +40,8 @@ struct Shared {
     /// `None` while starting; the number of dots while asking or checking.
     asking: Option<usize>,
     checking: bool,
+    /// The message is a notice (see [`Console::notice`]): the next ask leaves it up.
+    notice: bool,
     loading_since: Option<Instant>,
     stop: bool,
 }
@@ -50,7 +52,9 @@ pub struct SplashConsole {
 }
 
 fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl SplashConsole {
@@ -58,7 +62,10 @@ impl SplashConsole {
     pub fn start() -> Result<SplashConsole, String> {
         let screen = Framebuffer::open()?;
         let layout = screen.layout;
-        debug::log(&format!("splash: the screen is {}x{}, stride {}, y offset {}, red/green/blue at bits {:?}", layout.width, layout.height, layout.stride, layout.y_offset, layout.shifts));
+        debug::log(&format!(
+            "splash: the screen is {}x{}, stride {}, y offset {}, red/green/blue at bits {:?}",
+            layout.width, layout.height, layout.stride, layout.y_offset, layout.shifts
+        ));
         Self::with_screen(screen).ok_or_else(|| "the splash's fonts didn't load".to_owned())
     }
 
@@ -71,7 +78,14 @@ impl SplashConsole {
         let _ = out.write_all(b"\x1b[2J\x1b[H.\x1b[?25l");
         let _ = out.flush();
         debug::log("splash: asked the console to take over the screen");
-        let shared = Arc::new(Mutex::new(Shared { message: String::new(), asking: None, checking: false, loading_since: None, stop: false }));
+        let shared = Arc::new(Mutex::new(Shared {
+            message: String::new(),
+            asking: None,
+            checking: false,
+            notice: false,
+            loading_since: None,
+            stop: false,
+        }));
         let painter = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
@@ -85,17 +99,30 @@ impl SplashConsole {
                         let (scene, stop) = {
                             let state = lock(&shared);
                             let mode = match (state.asking, state.checking, state.loading_since) {
-                                (_, _, Some(since)) => Mode::Loading { bar: since.elapsed() >= BAR_AFTER },
+                                (_, _, Some(since)) => Mode::Loading {
+                                    bar: since.elapsed() >= BAR_AFTER,
+                                },
                                 (Some(dots), true, None) => Mode::Checking { dots },
                                 (Some(dots), false, None) => Mode::Asking { dots },
                                 (None, _, None) => Mode::Starting,
                             };
-                            (Scene { mode, message: state.message.clone() }, state.stop)
+                            (
+                                Scene {
+                                    mode,
+                                    message: state.message.clone(),
+                                },
+                                state.stop,
+                            )
                         };
                         if stop {
                             return;
                         }
-                        draw(&mut canvas, &fonts, &scene, started.elapsed().as_millis() as u64);
+                        draw(
+                            &mut canvas,
+                            &fonts,
+                            &scene,
+                            started.elapsed().as_millis() as u64,
+                        );
                         screen.present(&canvas);
                         if !first_frame {
                             first_frame = true;
@@ -106,7 +133,10 @@ impl SplashConsole {
                 })
                 .ok()?
         };
-        Some(SplashConsole { shared, painter: Some(painter) })
+        Some(SplashConsole {
+            shared,
+            painter: Some(painter),
+        })
     }
 
     /// The words above the box for what is being asked.
@@ -130,13 +160,19 @@ impl SplashConsole {
     }
 
     /// Puts the box up for `prompt`, reads an entry with `read`, then shows the check running.
-    fn ask(&mut self, prompt: &str, read: impl FnOnce(&mut Self) -> Option<Entry>) -> Option<Zeroizing<Vec<u8>>> {
+    fn ask(
+        &mut self,
+        prompt: &str,
+        read: impl FnOnce(&mut Self) -> Option<Entry>,
+    ) -> Option<Zeroizing<Vec<u8>>> {
         {
             let mut state = lock(&self.shared);
             // The last answer's complaint ("That PIN isn't right.") stays until the next try is answered; otherwise say what is asked.
-            if !state.message.contains("isn't right") {
+            // A notice (why this prompt is up) stays for this one ask as well.
+            if !state.message.contains("isn't right") && !state.notice {
                 state.message = Self::ask_line(prompt);
             }
+            state.notice = false;
             state.asking = Some(0);
             state.checking = false;
         }
@@ -155,7 +191,8 @@ impl SplashConsole {
         let saved = tcgetattr(input).ok();
         if let Some(saved) = &saved {
             let mut raw = saved.clone();
-            raw.local_modes.remove(LocalModes::ECHO | LocalModes::ICANON);
+            raw.local_modes
+                .remove(LocalModes::ECHO | LocalModes::ICANON);
             raw.special_codes[SpecialCodeIndex::VMIN] = 1;
             raw.special_codes[SpecialCodeIndex::VTIME] = 0;
             let _ = tcsetattr(input, OptionalActions::Flush, &raw);
@@ -168,7 +205,7 @@ impl SplashConsole {
     }
 
     /// Reads keys until Enter, showing a dot for each; `None` when the input ends first.
-    fn read_from(&mut self, input: &mut impl Read) -> Option<Entry> {
+    pub(crate) fn read_from(&mut self, input: &mut impl Read) -> Option<Entry> {
         let mut entry = Entry::default();
         let mut first_key = true;
         loop {
@@ -194,8 +231,14 @@ impl Console for SplashConsole {
     fn say(&mut self, text: &str) {
         let mut state = lock(&self.shared);
         state.message = text.to_owned();
+        state.notice = false;
         // A message after a wrong answer means the check is over and a new one is coming.
         state.checking = false;
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.say(text);
+        lock(&self.shared).notice = true;
     }
 
     fn secret(&mut self, prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
@@ -242,18 +285,33 @@ mod tests {
         }
 
         fn present(&mut self, canvas: &Canvas) {
-            *self.0.lock().unwrap() = Some(Canvas { width: canvas.width, height: canvas.height, pixels: canvas.pixels.clone() });
+            *self.0.lock().unwrap() = Some(Canvas {
+                width: canvas.width,
+                height: canvas.height,
+                pixels: canvas.pixels.clone(),
+            });
         }
     }
 
     fn start() -> (SplashConsole, Arc<Mutex<Option<Canvas>>>) {
         let frames = Arc::new(Mutex::new(None));
-        (SplashConsole::with_screen(Recorder(Arc::clone(&frames))).unwrap(), frames)
+        (
+            SplashConsole::with_screen(Recorder(Arc::clone(&frames))).unwrap(),
+            frames,
+        )
     }
 
     fn expected(mode: Mode, message: &str) -> Vec<u32> {
         let mut canvas = Canvas::new(640, 400);
-        draw(&mut canvas, &Fonts::load().unwrap(), &Scene { mode, message: message.to_owned() }, 0);
+        draw(
+            &mut canvas,
+            &Fonts::load().unwrap(),
+            &Scene {
+                mode,
+                message: message.to_owned(),
+            },
+            0,
+        );
         canvas.pixels
     }
 
@@ -262,19 +320,30 @@ mod tests {
     }
 
     fn shown(frames: &Arc<Mutex<Option<Canvas>>>) -> Vec<u32> {
-        frames.lock().unwrap().as_ref().expect("nothing was drawn").pixels.clone()
+        frames
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("nothing was drawn")
+            .pixels
+            .clone()
     }
 
     #[test]
     fn a_pin_is_read_through_the_box_and_comes_back_whole() {
         let (mut console, frames) = start();
-        let got = console.ask("TPM PIN: ", |this| this.read_from(&mut Cursor::new(b"2468\r".to_vec())));
+        let got = console.ask("TPM PIN: ", |this| {
+            this.read_from(&mut Cursor::new(b"2468\r".to_vec()))
+        });
         assert_eq!(&got.unwrap()[..], b"2468");
         settle();
         // Typed and handed over: the box dims (the answer is being checked) with the four dots still in it. The pulse depends on the
         // time, so compare only the part below the mark: the box and what is under it.
         let rows = |pixels: &[u32]| pixels[250 * 640..].to_vec();
-        assert_eq!(rows(&shown(&frames)), rows(&expected(Mode::Checking { dots: 4 }, "")));
+        assert_eq!(
+            rows(&shown(&frames)),
+            rows(&expected(Mode::Checking { dots: 4 }, ""))
+        );
     }
 
     #[test]
@@ -282,32 +351,87 @@ mod tests {
         let (mut console, frames) = start();
         let mut partial = Cursor::new(b"135".to_vec());
         let got = console.ask("TPM PIN: ", |this| this.read_from(&mut partial));
-        assert!(got.is_none(), "the input ended before Enter, so there is no secret");
+        assert!(
+            got.is_none(),
+            "the input ended before Enter, so there is no secret"
+        );
         settle();
-        assert_eq!(shown(&frames), expected(Mode::Asking { dots: 3 }, "Enter your disk PIN"));
+        assert_eq!(
+            shown(&frames),
+            expected(Mode::Asking { dots: 3 }, "Enter your disk PIN")
+        );
     }
 
     #[test]
-    fn a_wrong_answer_keeps_its_message_over_the_next_ask_and_the_passphrase_has_its_own_question() {
+    fn a_wrong_answer_keeps_its_message_over_the_next_ask_and_the_passphrase_has_its_own_question()
+    {
         let (mut console, frames) = start();
         console.say("That PIN isn't right.");
         let _ = console.ask("TPM PIN: ", |_| None);
         settle();
-        assert_eq!(shown(&frames), expected(Mode::Asking { dots: 0 }, "That PIN isn't right."));
+        assert_eq!(
+            shown(&frames),
+            expected(Mode::Asking { dots: 0 }, "That PIN isn't right.")
+        );
         console.say("Use the passphrase or the recovery key instead.");
         let _ = console.ask("Passphrase or recovery key: ", |_| None);
         settle();
-        assert_eq!(shown(&frames), expected(Mode::Asking { dots: 0 }, "Enter your recovery passphrase"));
+        assert_eq!(
+            shown(&frames),
+            expected(Mode::Asking { dots: 0 }, "Enter your recovery passphrase")
+        );
+    }
+
+    #[test]
+    fn the_tpm_notice_stays_over_the_recovery_prompt() {
+        let (mut console, frames) = start();
+        let notice = "The TPM did not unlock this boot (policy).\nUse the passphrase or the recovery key instead.";
+        console.notice(notice);
+        let _ = console.ask("Passphrase or recovery key: ", |_| None);
+        settle();
+        assert_eq!(shown(&frames), expected(Mode::Asking { dots: 0 }, notice));
+    }
+
+    #[test]
+    fn text_that_merely_reads_like_the_notice_is_not_kept() {
+        let (mut console, frames) = start();
+        console.say("The TPM did not unlock this boot");
+        let _ = console.ask("Passphrase or recovery key: ", |_| None);
+        settle();
+        assert_eq!(
+            shown(&frames),
+            expected(Mode::Asking { dots: 0 }, "Enter your recovery passphrase")
+        );
+    }
+
+    #[test]
+    fn the_notice_is_kept_for_one_ask_only() {
+        let (mut console, frames) = start();
+        console.notice("The TPM did not unlock this boot");
+        let _ = console.ask("Passphrase or recovery key: ", |_| None);
+        let _ = console.ask("Passphrase or recovery key: ", |_| None);
+        settle();
+        assert_eq!(
+            shown(&frames),
+            expected(Mode::Asking { dots: 0 }, "Enter your recovery passphrase")
+        );
     }
 
     #[test]
     fn unlocked_clears_the_box_and_starts_loading() {
         let (mut console, frames) = start();
-        let _ = console.ask("TPM PIN: ", |this| this.read_from(&mut Cursor::new(b"1\r".to_vec())));
+        let _ = console.ask("TPM PIN: ", |this| {
+            this.read_from(&mut Cursor::new(b"1\r".to_vec()))
+        });
         console.unlocked();
         settle();
         // Under three seconds there is no bar: nothing below the name.
-        let below = |pixels: &[u32]| pixels[250 * 640..].iter().filter(|&&p| p != crate::splash::scene::SKY).count();
+        let below = |pixels: &[u32]| {
+            pixels[250 * 640..]
+                .iter()
+                .filter(|&&p| p != crate::splash::scene::SKY)
+                .count()
+        };
         assert_eq!(below(&shown(&frames)), 0);
     }
 

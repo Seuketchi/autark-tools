@@ -6,13 +6,15 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use autark_common::shortcuts;
-
 use crate::ui;
 use crate::wayfire::{self, Ini};
 
 /// The xkb options Caps Lock can take here; any other options are left alone.
-const CAPS: [(&str, &str); 3] = [("caps", "Caps Lock"), ("ctrl", "Control"), ("escape", "Escape")];
+const CAPS: [(&str, &str); 3] = [
+    ("caps", "Caps Lock"),
+    ("ctrl", "Control"),
+    ("escape", "Escape"),
+];
 const CAPS_OPTIONS: [&str; 3] = ["ctrl:nocaps", "caps:escape", "caps:ctrl_modifier"];
 /// Switches layouts once there's more than one, unless another `grp:` option already does.
 const SWITCH: &str = "grp:alt_shift_toggle";
@@ -22,8 +24,16 @@ const RULES: &str = "/usr/share/X11/xkb/rules/evdev.lst";
 /// if there isn't one yet.
 const SHORTCUTS: [(&str, &str, &str); 5] = [
     ("Open the launcher", "autark-launcher", "launcher"),
-    ("Screenshot of the screen", "autark-shot screen", "shot_screen"),
-    ("Screenshot of an area or window", "autark-shot area", "shot_area"),
+    (
+        "Screenshot of the screen",
+        "autark-shot screen",
+        "shot_screen",
+    ),
+    (
+        "Screenshot of an area or window",
+        "autark-shot area",
+        "shot_area",
+    ),
     ("Screenshot options", "autark-shot options", "shot_options"),
     ("Force quit", "autark-monitor --force-quit", "force_quit"),
 ];
@@ -42,9 +52,18 @@ pub fn build() -> gtk::Widget {
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
-    let keyboard = Rc::new(Keyboard { status, layouts: ui::group(), note: ui::note(""), shortcuts: ui::group() });
+    let keyboard = Rc::new(Keyboard {
+        status,
+        layouts: ui::group(),
+        note: ui::note(""),
+        shortcuts: ui::group(),
+    });
     let ini = read();
-    let value = |key: &str, default: &str| ini.get("input", key).or_else(|| wayfire::get(&format!("input/{key}"))).unwrap_or_else(|| default.to_owned());
+    let value = |key: &str, default: &str| {
+        ini.get("input", key)
+            .or_else(|| wayfire::get(&format!("input/{key}")))
+            .unwrap_or_else(|| default.to_owned())
+    };
 
     let typing = ui::group();
     let rate: f64 = value("kb_repeat_rate", "40").parse().unwrap_or(40.0);
@@ -53,22 +72,34 @@ pub fn build() -> gtk::Widget {
         let later = ui::Debounce::default();
         move |rate| {
             let keyboard = keyboard.clone();
-            later.run(std::time::Duration::from_millis(250), move || keyboard.set(&[("input/kb_repeat_rate", (rate.round() as i64).to_string())]));
+            later.run(std::time::Duration::from_millis(250), move || {
+                keyboard.set(&[("input/kb_repeat_rate", (rate.round() as i64).to_string())])
+            });
         }
     });
     typing.append(&ui::row("Key repeat rate", None, &repeat));
     // Long to short reads left to right, so the slider runs backwards through the delay.
     let delay: f64 = value("kb_repeat_delay", "400").parse().unwrap_or(400.0);
-    let wait = ui::slider(150.0, 800.0, 50.0, 950.0 - delay.clamp(150.0, 800.0), "Long", "Short", {
-        let keyboard = keyboard.clone();
-        let later = ui::Debounce::default();
-        move |position| {
+    let wait = ui::slider(
+        150.0,
+        800.0,
+        50.0,
+        950.0 - delay.clamp(150.0, 800.0),
+        "Long",
+        "Short",
+        {
             let keyboard = keyboard.clone();
-            // In the slider's steps of 50 ms, which a click between them doesn't keep to.
-            let delay = ((950.0 - position) / 50.0).round() as i64 * 50;
-            later.run(std::time::Duration::from_millis(250), move || keyboard.set(&[("input/kb_repeat_delay", delay.to_string())]));
-        }
-    });
+            let later = ui::Debounce::default();
+            move |position| {
+                let keyboard = keyboard.clone();
+                // In the slider's steps of 50 ms, which a click between them doesn't keep to.
+                let delay = ((950.0 - position) / 50.0).round() as i64 * 50;
+                later.run(std::time::Duration::from_millis(250), move || {
+                    keyboard.set(&[("input/kb_repeat_delay", delay.to_string())])
+                });
+            }
+        },
+    );
     typing.append(&ui::row("Delay until repeat", None, &wait));
     let options = value("xkb_options", "");
     let caps = ui::choice(&CAPS, caps_of(&options), {
@@ -79,15 +110,18 @@ pub fn build() -> gtk::Widget {
     typing.append(&ui::row("Caps Lock key", None, &caps));
     column.append(&typing);
 
-    column.append(&ui::section("Layouts", Some(&keyboard.note), &keyboard.layouts));
+    column.append(&ui::section(
+        "Layouts",
+        Some(&keyboard.note),
+        &keyboard.layouts,
+    ));
     keyboard.show_layouts();
-    column.append(&ui::section("Shortcuts", Some(&ui::note("Kept in wayfire.ini")), &keyboard.shortcuts));
+    column.append(&ui::section(
+        "Shortcuts",
+        Some(&ui::note("Kept in wayfire.ini")),
+        &keyboard.shortcuts,
+    ));
     keyboard.show_shortcuts();
-    let all = ui::button("All shortcuts…", |_| {
-        let _ = std::process::Command::new("autark-keys").spawn();
-    });
-    all.set_halign(gtk::Align::Start);
-    column.append(&all);
     column.append(&keyboard.status);
     page.upcast()
 }
@@ -110,7 +144,11 @@ fn caps_of(options: &str) -> &'static str {
 
 /// The xkb options with Caps Lock's set to `caps` and the others kept.
 fn with_caps(options: &str, caps: &str) -> String {
-    let mut kept: Vec<&str> = options.split(',').map(str::trim).filter(|option| !option.is_empty() && !CAPS_OPTIONS.contains(option)).collect();
+    let mut kept: Vec<&str> = options
+        .split(',')
+        .map(str::trim)
+        .filter(|option| !option.is_empty() && !CAPS_OPTIONS.contains(option))
+        .collect();
     match caps {
         "ctrl" => kept.push("ctrl:nocaps"),
         "escape" => kept.push("caps:escape"),
@@ -121,7 +159,11 @@ fn with_caps(options: &str, caps: &str) -> String {
 
 /// The xkb options with the layout switch added for more than one layout, or taken out for one.
 fn with_switch(options: &str, layouts: usize) -> String {
-    let mut kept: Vec<&str> = options.split(',').map(str::trim).filter(|option| !option.is_empty() && *option != SWITCH).collect();
+    let mut kept: Vec<&str> = options
+        .split(',')
+        .map(str::trim)
+        .filter(|option| !option.is_empty() && *option != SWITCH)
+        .collect();
     if layouts > 1 && !kept.iter().any(|option| option.starts_with("grp:")) {
         kept.push(SWITCH);
     }
@@ -131,7 +173,18 @@ fn with_switch(options: &str, layouts: usize) -> String {
 /// `xkb_layout` and `xkb_variant` as (layout, variant) pairs.
 fn layouts_of(layout: &str, variant: &str) -> Vec<(String, String)> {
     let variants: Vec<&str> = variant.split(',').map(str::trim).collect();
-    layout.split(',').map(str::trim).filter(|code| !code.is_empty()).enumerate().map(|(index, code)| (code.to_owned(), variants.get(index).unwrap_or(&"").to_string())).collect()
+    layout
+        .split(',')
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .enumerate()
+        .map(|(index, code)| {
+            (
+                code.to_owned(),
+                variants.get(index).unwrap_or(&"").to_string(),
+            )
+        })
+        .collect()
 }
 
 /// Every layout and variant xkb knows, as (layout, variant, name).
@@ -145,7 +198,9 @@ fn known_layouts() -> Vec<(String, String, String)> {
             continue;
         }
         let line = line.trim();
-        let Some((code, rest)) = line.split_once(char::is_whitespace) else { continue };
+        let Some((code, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
         let rest = rest.trim();
         match section {
             "layout" => known.push((code.to_owned(), String::new(), rest.to_owned())),
@@ -165,16 +220,152 @@ fn layout_name(known: &[(String, String, String)], layout: &str, variant: &str) 
         .iter()
         .find(|(code, var, _)| code == layout && var == variant)
         .map(|(_, _, name)| name.clone())
-        .unwrap_or_else(|| if variant.is_empty() { layout.to_owned() } else { format!("{layout} ({variant})") })
+        .unwrap_or_else(|| {
+            if variant.is_empty() {
+                layout.to_owned()
+            } else {
+                format!("{layout} ({variant})")
+            }
+        })
+}
+
+/// A binding as keycaps: "<shift> <super> KEY_3" is Shift, Super, 3.
+fn keycaps(binding: &str) -> Vec<String> {
+    binding
+        .split_whitespace()
+        .map(|part| match part.trim_matches(|c| c == '<' || c == '>') {
+            "super" | "logo" => "Super".to_owned(),
+            "shift" => "Shift".to_owned(),
+            "ctrl" => "Ctrl".to_owned(),
+            "alt" => "Alt".to_owned(),
+            key => key_label(key.strip_prefix("KEY_").unwrap_or(key)),
+        })
+        .collect()
+}
+
+fn key_label(key: &str) -> String {
+    match key {
+        "SPACE" => "Space".into(),
+        "ESC" => "Esc".into(),
+        "ENTER" => "Enter".into(),
+        "TAB" => "Tab".into(),
+        "BACKSPACE" => "Backspace".into(),
+        "DELETE" => "Delete".into(),
+        "SYSRQ" => "Print".into(),
+        "MINUS" => "-".into(),
+        "EQUAL" => "=".into(),
+        "COMMA" => ",".into(),
+        "DOT" => ".".into(),
+        "SLASH" => "/".into(),
+        "SEMICOLON" => ";".into(),
+        "APOSTROPHE" => "'".into(),
+        "GRAVE" => "`".into(),
+        "BACKSLASH" => "\\".into(),
+        "LEFTBRACE" => "[".into(),
+        "RIGHTBRACE" => "]".into(),
+        "UP" => "↑".into(),
+        "DOWN" => "↓".into(),
+        "LEFT" => "←".into(),
+        "RIGHT" => "→".into(),
+        key if key.len() == 1 || key.starts_with('F') && key[1..].parse::<u8>().is_ok() => {
+            key.to_owned()
+        }
+        key => {
+            let mut chars = key.chars();
+            chars
+                .next()
+                .map(|first| first.to_string() + &chars.as_str().to_lowercase())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// The Linux key name for an evdev code, for the keys a shortcut can use.
+fn evdev_name(code: u32) -> Option<&'static str> {
+    const ROW: [&str; 12] = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "MINUS", "EQUAL",
+    ];
+    const TOP: [&str; 12] = [
+        "Q",
+        "W",
+        "E",
+        "R",
+        "T",
+        "Y",
+        "U",
+        "I",
+        "O",
+        "P",
+        "LEFTBRACE",
+        "RIGHTBRACE",
+    ];
+    const HOME: [&str; 12] = [
+        "A",
+        "S",
+        "D",
+        "F",
+        "G",
+        "H",
+        "J",
+        "K",
+        "L",
+        "SEMICOLON",
+        "APOSTROPHE",
+        "GRAVE",
+    ];
+    const BOTTOM: [&str; 10] = ["Z", "X", "C", "V", "B", "N", "M", "COMMA", "DOT", "SLASH"];
+    const FUNCTION: [&str; 10] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"];
+    Some(match code {
+        1 => "ESC",
+        2..=13 => ROW[(code - 2) as usize],
+        14 => "BACKSPACE",
+        15 => "TAB",
+        16..=27 => TOP[(code - 16) as usize],
+        28 => "ENTER",
+        30..=41 => HOME[(code - 30) as usize],
+        43 => "BACKSLASH",
+        44..=53 => BOTTOM[(code - 44) as usize],
+        57 => "SPACE",
+        59..=68 => FUNCTION[(code - 59) as usize],
+        87 => "F11",
+        88 => "F12",
+        99 => "SYSRQ",
+        102 => "HOME",
+        103 => "UP",
+        104 => "PAGEUP",
+        105 => "LEFT",
+        106 => "RIGHT",
+        107 => "END",
+        108 => "DOWN",
+        109 => "PAGEDOWN",
+        110 => "INSERT",
+        111 => "DELETE",
+        _ => return None,
+    })
 }
 
 /// A key press as a Wayfire binding, if it can be one: a modifier and a key, or a function key alone.
 fn binding_of(code: u32, state: gdk::ModifierType) -> Option<String> {
-    shortcuts::combo(code, state.contains(gdk::ModifierType::CONTROL_MASK), state.contains(gdk::ModifierType::ALT_MASK), state.contains(gdk::ModifierType::SHIFT_MASK), state.contains(gdk::ModifierType::SUPER_MASK))
-}
-
-fn keycaps(binding: &str) -> Vec<String> {
-    shortcuts::caps(binding)
+    let key = evdev_name(code)?;
+    let mut parts = Vec::new();
+    for (mask, name) in [
+        (gdk::ModifierType::CONTROL_MASK, "<ctrl>"),
+        (gdk::ModifierType::ALT_MASK, "<alt>"),
+        (gdk::ModifierType::SHIFT_MASK, "<shift>"),
+        (gdk::ModifierType::SUPER_MASK, "<super>"),
+    ] {
+        if state.contains(mask) {
+            parts.push(name);
+        }
+    }
+    // Alone or with only Shift, a typing key would stop typing.
+    let function = (key.starts_with('F') && key.len() > 1) || key == "SYSRQ";
+    if (parts.is_empty() || parts == ["<shift>"]) && !function {
+        return None;
+    }
+    let key = format!("KEY_{key}");
+    parts.push(&key);
+    Some(parts.join(" "))
 }
 
 /// Where each shortcut's binding lives in `[command]`: the name after `command_`, found by its command.
@@ -199,22 +390,32 @@ impl Keyboard {
     }
 
     fn input(&self, key: &str) -> String {
-        read().get("input", key).or_else(|| wayfire::get(&format!("input/{key}"))).unwrap_or_default()
+        read()
+            .get("input", key)
+            .or_else(|| wayfire::get(&format!("input/{key}")))
+            .unwrap_or_default()
     }
 
     fn set_caps(&self, caps: &str) {
-        self.set(&[("input/xkb_options", with_caps(&self.input("xkb_options"), caps))]);
+        self.set(&[(
+            "input/xkb_options",
+            with_caps(&self.input("xkb_options"), caps),
+        )]);
     }
 
     fn show_layouts(self: &Rc<Self>) {
         ui::clear(&self.layouts);
         let known = known_layouts();
         let layouts = layouts_of(&self.input("xkb_layout"), &self.input("xkb_variant"));
-        let layouts = if layouts.is_empty() { vec![("us".to_owned(), String::new())] } else { layouts };
+        let layouts = if layouts.is_empty() {
+            vec![("us".to_owned(), String::new())]
+        } else {
+            layouts
+        };
         for (index, (layout, variant)) in layouts.iter().enumerate() {
             let name = layout_name(&known, layout, variant);
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            line.add_css_class("row");
+            ui::mark_row(&line);
             let code = gtk::Label::new(Some(layout));
             code.add_css_class("code");
             code.set_width_chars(4);
@@ -227,7 +428,10 @@ impl Keyboard {
             line.append(&label);
             let keyboard = self.clone();
             let remove = ui::button("Remove", move |_| {
-                let mut rest = layouts_of(&keyboard.input("xkb_layout"), &keyboard.input("xkb_variant"));
+                let mut rest = layouts_of(
+                    &keyboard.input("xkb_layout"),
+                    &keyboard.input("xkb_variant"),
+                );
                 if index < rest.len() {
                     rest.remove(index);
                 }
@@ -240,24 +444,44 @@ impl Keyboard {
             self.layouts.append(&line);
         }
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-        line.add_css_class("row");
+        ui::mark_row(&line);
         let keyboard = self.clone();
-        line.append(&ui::button("Add a layout…", move |button| keyboard.pick_layout(button.root().and_downcast::<gtk::Window>().as_ref())));
+        line.append(&ui::button("Add a layout…", move |button| {
+            keyboard.pick_layout(button.root().and_downcast::<gtk::Window>().as_ref())
+        }));
         self.layouts.append(&line);
-        let switch = self.input("xkb_options").split(',').map(str::trim).find(|option| option.starts_with("grp:")).map(str::to_owned);
-        self.note.set_label(match (layouts.len(), switch.as_deref()) {
-            (1, _) => "Add one to switch between them",
-            (_, Some(SWITCH)) => "Switch with Alt+Shift",
-            (_, Some(_)) => "Switch with the keys in xkb_options",
-            (_, None) => "Only the first is in use",
-        });
+        let switch = self
+            .input("xkb_options")
+            .split(',')
+            .map(str::trim)
+            .find(|option| option.starts_with("grp:"))
+            .map(str::to_owned);
+        self.note
+            .set_label(match (layouts.len(), switch.as_deref()) {
+                (1, _) => "Add one to switch between them",
+                (_, Some(SWITCH)) => "Switch with Alt+Shift",
+                (_, Some(_)) => "Switch with the keys in xkb_options",
+                (_, None) => "Only the first is in use",
+            });
     }
 
     fn set_layouts(self: &Rc<Self>, layouts: &[(String, String)]) {
-        let layout = layouts.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>().join(",");
-        let variant = layouts.iter().map(|(_, variant)| variant.as_str()).collect::<Vec<_>>().join(",");
+        let layout = layouts
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let variant = layouts
+            .iter()
+            .map(|(_, variant)| variant.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let options = with_switch(&self.input("xkb_options"), layouts.len());
-        self.set(&[("input/xkb_layout", layout), ("input/xkb_variant", variant), ("input/xkb_options", options)]);
+        self.set(&[
+            ("input/xkb_layout", layout),
+            ("input/xkb_variant", variant),
+            ("input/xkb_options", options),
+        ]);
         self.show_layouts();
     }
 
@@ -266,7 +490,9 @@ impl Keyboard {
         let window = dialog("Add a layout", parent, 420, 480);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
         column.add_css_class("page");
-        let search = gtk::SearchEntry::builder().placeholder_text("Search layouts").build();
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search layouts")
+            .build();
         search.update_property(&[gtk::accessible::Property::Label("Search layouts")]);
         column.append(&search);
         let list = gtk::ListBox::new();
@@ -290,12 +516,20 @@ impl Keyboard {
             row.update_property(&[gtk::accessible::Property::Label(name)]);
             list.append(&row);
         }
-        let names: Rc<Vec<String>> = Rc::new(known.iter().map(|(layout, _, name)| format!("{layout} {name}").to_lowercase()).collect());
+        let names: Rc<Vec<String>> = Rc::new(
+            known
+                .iter()
+                .map(|(layout, _, name)| format!("{layout} {name}").to_lowercase())
+                .collect(),
+        );
         list.set_filter_func({
             let (search, names) = (search.clone(), names.clone());
             move |row| {
                 let query = search.text().to_lowercase();
-                query.is_empty() || names.get(row.index() as usize).is_some_and(|name| query.split_whitespace().all(|word| name.contains(word)))
+                query.is_empty()
+                    || names.get(row.index() as usize).is_some_and(|name| {
+                        query.split_whitespace().all(|word| name.contains(word))
+                    })
             }
         });
         search.connect_search_changed({
@@ -307,12 +541,20 @@ impl Keyboard {
             let window = window.downgrade();
             move |_, row| {
                 let name = row.widget_name();
-                let Some((layout, variant)) = name.split_once('\t') else { return };
-                let mut layouts = layouts_of(&keyboard.input("xkb_layout"), &keyboard.input("xkb_variant"));
+                let Some((layout, variant)) = name.split_once('\t') else {
+                    return;
+                };
+                let mut layouts = layouts_of(
+                    &keyboard.input("xkb_layout"),
+                    &keyboard.input("xkb_variant"),
+                );
                 if layouts.is_empty() {
                     layouts.push(("us".to_owned(), String::new()));
                 }
-                if !layouts.iter().any(|(code, var)| code == layout && var == variant) {
+                if !layouts
+                    .iter()
+                    .any(|(code, var)| code == layout && var == variant)
+                {
                     layouts.push((layout.to_owned(), variant.to_owned()));
                 }
                 keyboard.set_layouts(&layouts);
@@ -321,7 +563,11 @@ impl Keyboard {
                 }
             }
         });
-        let scrolled = gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+        let scrolled = gtk::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
         column.append(&scrolled);
         window.set_child(Some(&column));
         window.present();
@@ -335,7 +581,7 @@ impl Keyboard {
             let name = command_name(&ini, command, fallback);
             let binding = ini.get("command", &format!("binding_{name}"));
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            line.add_css_class("row");
+            ui::mark_row(&line);
             let label = gtk::Label::new(Some(what));
             label.add_css_class("row-label");
             label.set_xalign(0.0);
@@ -355,10 +601,21 @@ impl Keyboard {
             }
             line.append(&keys);
             let keyboard = self.clone();
-            let change = ui::button(if binding.is_some() { "Change" } else { "Set" }, move |button| {
-                keyboard.capture(button.root().and_downcast::<gtk::Window>().as_ref(), what, command, fallback);
-            });
-            change.update_property(&[gtk::accessible::Property::Label(&format!("Change the shortcut for {}", what.to_lowercase()))]);
+            let change = ui::button(
+                if binding.is_some() { "Change" } else { "Set" },
+                move |button| {
+                    keyboard.capture(
+                        button.root().and_downcast::<gtk::Window>().as_ref(),
+                        what,
+                        command,
+                        fallback,
+                    );
+                },
+            );
+            change.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Change the shortcut for {}",
+                what.to_lowercase()
+            ))]);
             line.append(&change);
             self.shortcuts.append(&line);
         }
@@ -366,7 +623,13 @@ impl Keyboard {
 
     /// Waits for the new keys of one shortcut. The compositor's own shortcuts are held off meanwhile,
     /// so the keys of another one can be taken.
-    fn capture(self: &Rc<Self>, parent: Option<&gtk::Window>, what: &'static str, command: &'static str, fallback: &'static str) {
+    fn capture(
+        self: &Rc<Self>,
+        parent: Option<&gtk::Window>,
+        what: &'static str,
+        command: &'static str,
+        fallback: &'static str,
+    ) {
         let window = dialog("Change shortcut", parent, 380, -1);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
         column.add_css_class("page");
@@ -406,19 +669,34 @@ impl Keyboard {
                 }
                 return glib::Propagation::Stop;
             }
-            let Some(binding) = binding_of(code, state) else { return glib::Propagation::Stop };
+            let Some(binding) = binding_of(code, state) else {
+                return glib::Propagation::Stop;
+            };
             let ini = read();
             let name = command_name(&ini, command, fallback);
-            let taken = SHORTCUTS
-                .iter()
-                .find(|(_, other, other_fallback)| *other != command && ini.get("command", &format!("binding_{}", command_name(&ini, other, other_fallback))).as_deref() == Some(binding.as_str()));
+            let taken = SHORTCUTS.iter().find(|(_, other, other_fallback)| {
+                *other != command
+                    && ini
+                        .get(
+                            "command",
+                            &format!("binding_{}", command_name(&ini, other, other_fallback)),
+                        )
+                        .as_deref()
+                        == Some(binding.as_str())
+            });
             if let Some((other, ..)) = taken {
-                problem.set_label(&format!("{} is already “{other}”", keycaps(&binding).join("+")));
+                problem.set_label(&format!(
+                    "{} is already “{other}”",
+                    keycaps(&binding).join("+")
+                ));
                 problem.set_visible(true);
                 return glib::Propagation::Stop;
             }
             // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
-            keyboard.report(wayfire::write(&[(&format!("command/binding_{name}"), binding), (&format!("command/command_{name}"), command.to_owned())]));
+            keyboard.report(wayfire::write(&[
+                (&format!("command/binding_{name}"), binding),
+                (&format!("command/command_{name}"), command.to_owned()),
+            ]));
             keyboard.show_shortcuts();
             if let Some(window) = weak.upgrade() {
                 window.close();
@@ -442,7 +720,13 @@ impl Keyboard {
 
 /// A modal window over Settings, counted as Settings by the bar and dock.
 fn dialog(title: &str, parent: Option<&gtk::Window>, width: i32, height: i32) -> gtk::Window {
-    let window = gtk::Window::builder().title(title).modal(true).resizable(false).default_width(width).default_height(height).build();
+    let window = gtk::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .default_width(width)
+        .default_height(height)
+        .build();
     window.set_transient_for(parent);
     window.set_application(parent.and_then(|parent| parent.application()).as_ref());
     window.add_css_class("settings");
@@ -457,20 +741,39 @@ mod tests {
     #[test]
     fn caps_lock_options_swap_and_others_stay() {
         assert_eq!(caps_of("grp:alt_shift_toggle,caps:escape"), "escape");
-        assert_eq!(with_caps("grp:alt_shift_toggle,caps:escape", "ctrl"), "grp:alt_shift_toggle,ctrl:nocaps");
+        assert_eq!(
+            with_caps("grp:alt_shift_toggle,caps:escape", "ctrl"),
+            "grp:alt_shift_toggle,ctrl:nocaps"
+        );
         assert_eq!(with_caps("ctrl:nocaps", "caps"), "");
     }
 
     #[test]
     fn the_switch_comes_and_goes_with_layouts() {
-        assert_eq!(with_switch("caps:escape", 2), "caps:escape,grp:alt_shift_toggle");
-        assert_eq!(with_switch("caps:escape,grp:alt_shift_toggle", 1), "caps:escape");
-        assert_eq!(with_switch("grp:win_space_toggle", 2), "grp:win_space_toggle", "someone's own switch stays");
+        assert_eq!(
+            with_switch("caps:escape", 2),
+            "caps:escape,grp:alt_shift_toggle"
+        );
+        assert_eq!(
+            with_switch("caps:escape,grp:alt_shift_toggle", 1),
+            "caps:escape"
+        );
+        assert_eq!(
+            with_switch("grp:win_space_toggle", 2),
+            "grp:win_space_toggle",
+            "someone's own switch stays"
+        );
     }
 
     #[test]
     fn layouts_pair_with_variants() {
-        assert_eq!(layouts_of("us,de", ",nodeadkeys"), [("us".to_owned(), String::new()), ("de".to_owned(), "nodeadkeys".to_owned())]);
+        assert_eq!(
+            layouts_of("us,de", ",nodeadkeys"),
+            [
+                ("us".to_owned(), String::new()),
+                ("de".to_owned(), "nodeadkeys".to_owned())
+            ]
+        );
         assert_eq!(layouts_of("us", ""), [("us".to_owned(), String::new())]);
     }
 
@@ -478,17 +781,38 @@ mod tests {
     fn bindings_read_and_capture() {
         assert_eq!(keycaps("<shift> <super> KEY_3"), ["Shift", "Super", "3"]);
         assert_eq!(keycaps("<ctrl> <alt> KEY_ESC"), ["Ctrl", "Alt", "Esc"]);
-        assert_eq!(binding_of(57, gdk::ModifierType::SUPER_MASK).as_deref(), Some("<super> KEY_SPACE"));
-        assert_eq!(binding_of(4, gdk::ModifierType::SUPER_MASK | gdk::ModifierType::SHIFT_MASK).as_deref(), Some("<shift> <super> KEY_3"));
-        assert_eq!(binding_of(30, gdk::ModifierType::empty()), None, "a plain letter would stop typing");
+        assert_eq!(
+            binding_of(57, gdk::ModifierType::SUPER_MASK).as_deref(),
+            Some("<super> KEY_SPACE")
+        );
+        assert_eq!(
+            binding_of(
+                4,
+                gdk::ModifierType::SUPER_MASK | gdk::ModifierType::SHIFT_MASK
+            )
+            .as_deref(),
+            Some("<shift> <super> KEY_3")
+        );
+        assert_eq!(
+            binding_of(30, gdk::ModifierType::empty()),
+            None,
+            "a plain letter would stop typing"
+        );
         assert_eq!(binding_of(30, gdk::ModifierType::SHIFT_MASK), None);
-        assert_eq!(binding_of(88, gdk::ModifierType::empty()).as_deref(), Some("KEY_F12"));
+        assert_eq!(
+            binding_of(88, gdk::ModifierType::empty()).as_deref(),
+            Some("KEY_F12")
+        );
     }
 
     #[test]
     fn shortcuts_are_found_by_command() {
-        let ini = Ini::parse("[command]\nbinding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n");
+        let ini =
+            Ini::parse("[command]\nbinding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n");
         assert_eq!(command_name(&ini, "autark-launcher", "launcher"), "l");
-        assert_eq!(command_name(&ini, "autark-shot area", "shot_area"), "shot_area");
+        assert_eq!(
+            command_name(&ini, "autark-shot area", "shot_area"),
+            "shot_area"
+        );
     }
 }

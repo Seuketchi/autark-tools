@@ -42,7 +42,7 @@ pub struct Viewer {
     app: gtk::Application,
     pub window: gtk::ApplicationWindow,
     canvas: gtk::DrawingArea,
-    top: gtk::Box,
+    top: gtk::WindowHandle,
     title: gtk::Label,
     info: gtk::Label,
     empty: gtk::Box,
@@ -58,7 +58,10 @@ impl State {
     /// The picture's size as shown, after the turns.
     fn shown_size(&self) -> Option<(f64, f64)> {
         let picture = self.picture.as_ref()?;
-        let (w, h) = (f64::from(picture.pixbuf.width()), f64::from(picture.pixbuf.height()));
+        let (w, h) = (
+            f64::from(picture.pixbuf.width()),
+            f64::from(picture.pixbuf.height()),
+        );
         Some(if self.turns % 2 == 1 { (h, w) } else { (w, h) })
     }
 
@@ -80,21 +83,47 @@ fn size_text(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// Whether `path` has an extension one of the loaders reads.
 fn readable(path: &Path, extensions: &[String]) -> bool {
-    path.extension().is_some_and(|ext| extensions.iter().any(|known| known.eq_ignore_ascii_case(&ext.to_string_lossy())))
+    path.extension().is_some_and(|ext| {
+        extensions
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&ext.to_string_lossy()))
+    })
 }
 
 /// The pictures in `path`'s folder, by name with numbers in order ("2.png" before "10.png").
 fn siblings(path: &Path) -> Vec<PathBuf> {
-    let extensions: Vec<String> = Pixbuf::formats().iter().flat_map(|format| format.extensions()).map(|ext| ext.to_string()).collect();
-    let Some(folder) = path.parent() else { return vec![path.to_owned()] };
-    let mut files: Vec<PathBuf> =
-        std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|file| file.is_file() && readable(file, &extensions)).collect();
-    files.sort_by_key(|file| natural_key(&file.file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default()));
+    let extensions: Vec<String> = Pixbuf::formats()
+        .iter()
+        .flat_map(|format| format.extensions())
+        .map(|ext| ext.to_string())
+        .collect();
+    let Some(folder) = path.parent() else {
+        return vec![path.to_owned()];
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|file| file.is_file() && readable(file, &extensions))
+        .collect();
+    files.sort_by_key(|file| {
+        natural_key(
+            &file
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default(),
+        )
+    });
     if !files.iter().any(|file| file == path) {
         files.push(path.to_owned());
     }
@@ -112,7 +141,10 @@ fn natural_key(name: &str) -> Vec<(String, u64)> {
             continue;
         }
         if !digits.is_empty() {
-            parts.push((std::mem::take(&mut text), digits.parse().unwrap_or(u64::MAX)));
+            parts.push((
+                std::mem::take(&mut text),
+                digits.parse().unwrap_or(u64::MAX),
+            ));
             digits.clear();
         }
         text.push(c);
@@ -124,7 +156,11 @@ fn natural_key(name: &str) -> Vec<(String, u64)> {
 /// A pixbuf as a cairo surface: premultiplied, with blue first in each little-endian pixel.
 fn surface_from(pixbuf: &Pixbuf) -> Option<cairo::ImageSurface> {
     let (width, height) = (pixbuf.width(), pixbuf.height());
-    let (channels, row, alpha) = (pixbuf.n_channels() as usize, pixbuf.rowstride() as usize, pixbuf.has_alpha());
+    let (channels, row, alpha) = (
+        pixbuf.n_channels() as usize,
+        pixbuf.rowstride() as usize,
+        pixbuf.has_alpha(),
+    );
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
     let stride = surface.stride() as usize;
     let source = pixbuf.read_pixel_bytes();
@@ -132,11 +168,17 @@ fn surface_from(pixbuf: &Pixbuf) -> Option<cairo::ImageSurface> {
         let mut data = surface.data().ok()?;
         for y in 0..height as usize {
             for x in 0..width as usize {
-                let pixel = source.get(y * row + x * channels..y * row + x * channels + channels)?;
+                let pixel =
+                    source.get(y * row + x * channels..y * row + x * channels + channels)?;
                 let a = if alpha { u32::from(pixel[3]) } else { 255 };
                 let premultiply = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
                 let out = y * stride + x * 4;
-                data[out..out + 4].copy_from_slice(&[premultiply(pixel[2]), premultiply(pixel[1]), premultiply(pixel[0]), a as u8]);
+                data[out..out + 4].copy_from_slice(&[
+                    premultiply(pixel[2]),
+                    premultiply(pixel[1]),
+                    premultiply(pixel[0]),
+                    a as u8,
+                ]);
             }
         }
     }
@@ -160,49 +202,81 @@ fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("tool");
+    button.add_css_class("flat");
     button
 }
 
 impl Viewer {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Viewer").default_width(1100).default_height(760).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Viewer")
+            .default_width(1100)
+            .default_height(760)
+            .build();
         window.add_css_class("viewer");
+        autark_common::app::adopt(&window);
         // The window's controls sit in the bar, so the titlebar is empty.
         window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
-        let canvas = gtk::DrawingArea::builder().hexpand(true).vexpand(true).build();
+        let canvas = gtk::DrawingArea::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .build();
         canvas.add_css_class("canvas");
         canvas.set_cursor_from_name(Some("grab"));
 
-        let controls = autark_common::chrome::controls(true);
-        let title = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Middle).build();
-        title.add_css_class("title");
-        let info = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
-        info.add_css_class("info");
         let previous = icon_button("go-previous-symbolic", "Previous (←)");
         let next = icon_button("go-next-symbolic", "Next (→)");
         let rotate = icon_button("object-rotate-right-symbolic", "Rotate (R)");
         let fit = icon_button("zoom-fit-best-symbolic", "Fit to window (0)");
         let fullscreen = icon_button("view-fullscreen-symbolic", "Full screen (F)");
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        top.add_css_class("top");
+        // The bar over the picture: the window buttons, the file's name and what is known of it, and the tools.
+        let header = autark_common::app::Header::new("")
+            .subtitle("")
+            .class("top")
+            .end(&previous)
+            .end(&next)
+            .end(&rotate)
+            .end(&fit)
+            .end(&fullscreen)
+            .build();
+        let (title, info) = (header.title, header.subtitle);
+        title.set_ellipsize(pango::EllipsizeMode::Middle);
+        // Linen's own rules name the title and the line beside it by these.
+        title.add_css_class("title");
+        info.add_css_class("info");
+        let top = header.handle;
         top.set_valign(gtk::Align::Start);
-        for widget in [title.upcast_ref::<gtk::Widget>(), info.upcast_ref(), previous.upcast_ref(), next.upcast_ref(), rotate.upcast_ref(), fit.upcast_ref(), fullscreen.upcast_ref(), controls.upcast_ref()] {
-            top.append(widget);
-        }
 
         let open = gtk::Button::with_label("Open a picture");
         open.add_css_class("open");
+        open.add_css_class("primary");
+        open.set_halign(gtk::Align::Center);
         open.set_action_name(Some("win.open"));
         let hint = gtk::Label::new(Some("Or drop one here."));
         hint.add_css_class("hint");
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        empty.add_css_class("app-empty");
         empty.set_halign(gtk::Align::Center);
         empty.set_valign(gtk::Align::Center);
-        empty.append(&gtk::Image::builder().icon_name("image-x-generic-symbolic").pixel_size(56).css_classes(["glyph"]).build());
+        empty.append(
+            &gtk::Image::builder()
+                .icon_name("image-x-generic-symbolic")
+                .pixel_size(56)
+                .css_classes(["glyph"])
+                .build(),
+        );
         empty.append(&open);
         empty.append(&hint);
-        let problem = gtk::Label::builder().wrap(true).max_width_chars(60).justify(gtk::Justification::Center).halign(gtk::Align::Center).valign(gtk::Align::Center).visible(false).build();
+        let problem = gtk::Label::builder()
+            .wrap(true)
+            .max_width_chars(60)
+            .justify(gtk::Justification::Center)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
         problem.add_css_class("problem");
 
         let overlay = gtk::Overlay::new();
@@ -222,7 +296,11 @@ impl Viewer {
             empty,
             problem,
             fullscreen,
-            state: RefCell::new(State { fit: true, zoom: 1.0, ..State::default() }),
+            state: RefCell::new(State {
+                fit: true,
+                zoom: 1.0,
+                ..State::default()
+            }),
             pointer: Cell::new((0.0, 0.0)),
             shown: Rc::default(),
         });
@@ -273,7 +351,9 @@ impl Viewer {
         keys.connect_key_pressed({
             let me = me.clone();
             move |_, key, _, modifiers| {
-                let Some(me) = me.upgrade() else { return glib::Propagation::Proceed };
+                let Some(me) = me.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
                 let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
                 me.show_bar();
@@ -359,7 +439,11 @@ impl Viewer {
             move |_, presses, x, y| {
                 if let (Some(me), 2) = (me.upgrade(), presses) {
                     let fitting = me.state.borrow().fit;
-                    if fitting { me.actual_size(Some((x, y))) } else { me.fit_window() }
+                    if fitting {
+                        me.actual_size(Some((x, y)))
+                    } else {
+                        me.fit_window()
+                    }
                 }
             }
         });
@@ -397,7 +481,10 @@ impl Viewer {
         let drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
         drop.connect_drop({
             let me = me.clone();
-            move |_, value, _, _| match (me.upgrade(), value.get::<gio::File>().ok().and_then(|file| file.path())) {
+            move |_, value, _, _| match (
+                me.upgrade(),
+                value.get::<gio::File>().ok().and_then(|file| file.path()),
+            ) {
                 (Some(me), Some(path)) => {
                     me.open(&path);
                     true
@@ -425,20 +512,33 @@ impl Viewer {
     fn load(&self) {
         let (path, position) = {
             let state = self.state.borrow();
-            (state.files.get(state.index).cloned(), (state.index + 1, state.files.len()))
+            (
+                state.files.get(state.index).cloned(),
+                (state.index + 1, state.files.len()),
+            )
         };
         let Some(path) = path else { return };
         let loaded = Pixbuf::from_file(&path)
             .map_err(|error| error.to_string())
             .map(|pixbuf| pixbuf.apply_embedded_orientation().unwrap_or(pixbuf))
             .and_then(|pixbuf| {
-                surface_from(&pixbuf).map(|surface| Picture { pixbuf, surface }).ok_or_else(|| "the picture couldn't be drawn".to_owned())
+                surface_from(&pixbuf)
+                    .map(|surface| Picture { pixbuf, surface })
+                    .ok_or_else(|| "the picture couldn't be drawn".to_owned())
             });
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         match loaded {
             Ok(picture) => {
                 let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                let mut info = format!("{} × {} · {}", picture.pixbuf.width(), picture.pixbuf.height(), size_text(bytes));
+                let mut info = format!(
+                    "{} × {} · {}",
+                    picture.pixbuf.width(),
+                    picture.pixbuf.height(),
+                    size_text(bytes)
+                );
                 if position.1 > 1 {
                     info.push_str(&format!(" · {} of {}", position.0, position.1));
                 }
@@ -466,7 +566,9 @@ impl Viewer {
     }
 
     pub fn fail(&self, message: &str) {
-        self.empty.set_visible(self.state.borrow().picture.is_none() && self.state.borrow().files.is_empty());
+        self.empty.set_visible(
+            self.state.borrow().picture.is_none() && self.state.borrow().files.is_empty(),
+        );
         self.problem.set_text(message);
         self.problem.set_visible(true);
     }
@@ -484,7 +586,9 @@ impl Viewer {
     fn go(self: &Rc<Self>, index: usize) {
         {
             let mut state = self.state.borrow_mut();
-            let Some(last) = state.files.len().checked_sub(1) else { return };
+            let Some(last) = state.files.len().checked_sub(1) else {
+                return;
+            };
             state.index = index.min(last);
         }
         self.load();
@@ -496,25 +600,38 @@ impl Viewer {
         filter.add_mime_type("image/*");
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
-        let dialog = gtk::FileDialog::builder().title("Open a picture").filters(&filters).build();
+        let dialog = gtk::FileDialog::builder()
+            .title("Open a picture")
+            .filters(&filters)
+            .build();
         let me = Rc::downgrade(self);
-        dialog.open(Some(&self.window), None::<&gio::Cancellable>, move |result| {
-            if let (Some(me), Ok(file)) = (me.upgrade(), result)
-                && let Some(path) = file.path()
-            {
-                me.open(&path);
-            }
-        });
+        dialog.open(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let (Some(me), Ok(file)) = (me.upgrade(), result)
+                    && let Some(path) = file.path()
+                {
+                    me.open(&path);
+                }
+            },
+        );
     }
 
     /// Pixels on screen for each picture pixel right now.
     fn current_scale(&self) -> f64 {
-        self.state.borrow().scale(f64::from(self.canvas.width()), f64::from(self.canvas.height()))
+        self.state.borrow().scale(
+            f64::from(self.canvas.width()),
+            f64::from(self.canvas.height()),
+        )
     }
 
     /// Zooms by `factor`, keeping the point under `around` (in the window) where it is; without one, the centre.
     fn zoom_by(&self, factor: f64, around: Option<(f64, f64)>) {
-        let (width, height) = (f64::from(self.canvas.width()), f64::from(self.canvas.height()));
+        let (width, height) = (
+            f64::from(self.canvas.width()),
+            f64::from(self.canvas.height()),
+        );
         let mut state = self.state.borrow_mut();
         if state.picture.is_none() {
             return;
@@ -522,7 +639,10 @@ impl Viewer {
         let now = state.scale(width, height);
         let next = (now * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         let (px, py) = around.map_or((0.0, 0.0), |(x, y)| (x - width / 2.0, y - height / 2.0));
-        state.offset = (px - (px - state.offset.0) * next / now, py - (py - state.offset.1) * next / now);
+        state.offset = (
+            px - (px - state.offset.0) * next / now,
+            py - (py - state.offset.1) * next / now,
+        );
         state.zoom = next;
         state.fit = false;
         drop(state);
@@ -565,12 +685,18 @@ impl Viewer {
     /// Puts the picture, as shown, on the clipboard.
     fn copy(&self) {
         let state = self.state.borrow();
-        let Some(picture) = &state.picture else { return };
+        let Some(picture) = &state.picture else {
+            return;
+        };
         let mut pixbuf = picture.pixbuf.clone();
         for _ in 0..state.turns {
-            pixbuf = pixbuf.rotate_simple(gtk::gdk_pixbuf::PixbufRotation::Clockwise).unwrap_or(pixbuf);
+            pixbuf = pixbuf
+                .rotate_simple(gtk::gdk_pixbuf::PixbufRotation::Clockwise)
+                .unwrap_or(pixbuf);
         }
-        self.window.clipboard().set_texture(&gdk::Texture::for_pixbuf(&pixbuf));
+        self.window
+            .clipboard()
+            .set_texture(&gdk::Texture::for_pixbuf(&pixbuf));
     }
 
     fn toggle_fullscreen(&self) {
@@ -609,10 +735,18 @@ impl Viewer {
         autark_common::theme::set_source(cr, &look.palette.ground, 1.0);
         let _ = cr.paint();
         let state = self.state.borrow();
-        let (Some(picture), Some((w, h))) = (&state.picture, state.shown_size()) else { return };
+        let (Some(picture), Some((w, h))) = (&state.picture, state.shown_size()) else {
+            return;
+        };
         let scale = state.scale(width, height);
-        let (pw, ph) = (f64::from(picture.pixbuf.width()), f64::from(picture.pixbuf.height()));
-        cr.translate((width / 2.0 + state.offset.0).round(), (height / 2.0 + state.offset.1).round());
+        let (pw, ph) = (
+            f64::from(picture.pixbuf.width()),
+            f64::from(picture.pixbuf.height()),
+        );
+        cr.translate(
+            (width / 2.0 + state.offset.0).round(),
+            (height / 2.0 + state.offset.1).round(),
+        );
         cr.rotate(f64::from(state.turns) * std::f64::consts::FRAC_PI_2);
         cr.scale(scale, scale);
         cr.translate(-pw / 2.0, -ph / 2.0);
@@ -629,14 +763,27 @@ impl Viewer {
         }
         if cr.set_source_surface(&picture.surface, 0.0, 0.0).is_ok() {
             // Enlarged far enough, pixels stay crisp; shrunk or slightly enlarged, they're smoothed.
-            cairo::SurfacePattern::try_from(cr.source()).ok().inspect(|pattern| pattern.set_filter(if scale >= 3.0 { cairo::Filter::Nearest } else { cairo::Filter::Good }));
+            cairo::SurfacePattern::try_from(cr.source())
+                .ok()
+                .inspect(|pattern| {
+                    pattern.set_filter(if scale >= 3.0 {
+                        cairo::Filter::Nearest
+                    } else {
+                        cairo::Filter::Good
+                    })
+                });
             cr.rectangle(0.0, 0.0, pw, ph);
             let _ = cr.fill();
         }
         // A thin edge, so a picture as pale as the ground still has one.
         autark_common::theme::set_source(cr, &look.palette.text, 0.14);
         cr.set_line_width(1.0 / scale);
-        cr.rectangle(-0.5 / scale, -0.5 / scale, pw + 1.0 / scale, ph + 1.0 / scale);
+        cr.rectangle(
+            -0.5 / scale,
+            -0.5 / scale,
+            pw + 1.0 / scale,
+            ph + 1.0 / scale,
+        );
         let _ = cr.stroke();
         let _ = (w, h);
     }
@@ -657,12 +804,19 @@ mod tests {
     fn numbers_in_names_sort_as_numbers() {
         let mut names = vec!["img10.png", "img2.png", "Img1.png", "b.png", "a.png"];
         names.sort_by_key(|name| natural_key(&name.to_lowercase()));
-        assert_eq!(names, ["a.png", "b.png", "Img1.png", "img2.png", "img10.png"]);
+        assert_eq!(
+            names,
+            ["a.png", "b.png", "Img1.png", "img2.png", "img10.png"]
+        );
     }
 
     #[test]
     fn fitting_never_grows_a_small_picture() {
-        let state = State { fit: true, zoom: 1.0, ..State::default() };
+        let state = State {
+            fit: true,
+            zoom: 1.0,
+            ..State::default()
+        };
         assert_eq!(state.scale(800.0, 600.0), 1.0);
     }
 }
@@ -680,6 +834,10 @@ mod surface_tests {
         let mut surface = surface_from(&pixbuf).unwrap();
         let data = surface.data().unwrap();
         assert_eq!(data[0..4], [0, 0, 255, 255], "opaque red as BGRA");
-        assert_eq!(data[4..8], [0, 100, 0, 128], "half-transparent green, premultiplied");
+        assert_eq!(
+            data[4..8],
+            [0, 100, 0, 128],
+            "half-transparent green, premultiplied"
+        );
     }
 }

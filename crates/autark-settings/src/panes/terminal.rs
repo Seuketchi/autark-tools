@@ -7,15 +7,38 @@ use gtk::prelude::*;
 
 use crate::{config, ui};
 
-const SCHEMES: [(&str, &str); 3] = [("follow", "Match the desktop"), ("light", "Light"), ("dark", "Dark")];
-const CURSORS: [(&str, &str); 3] = [("block", "Block"), ("bar", "Bar"), ("underline", "Underline")];
-const FONTS: [(&str, &str); 2] = [("Geist Mono", "Geist Mono"), ("monospace", "System monospace")];
-const SCROLLBACK: [(&str, &str); 4] = [("1000", "1,000 lines"), ("10000", "10,000 lines"), ("100000", "100,000 lines"), ("0", "None")];
-const COLOURS: [(&str, &str, &str); 3] = [("foreground", "Text", "#3E3A34"), ("background", "Background", "#EFECE5"), ("cursor_color", "Cursor", "#24221E")];
+const SCHEMES: [(&str, &str); 3] = [
+    ("follow", "Match the desktop"),
+    ("light", "Light"),
+    ("dark", "Dark"),
+];
+const CURSORS: [(&str, &str); 3] = [
+    ("block", "Block"),
+    ("bar", "Bar"),
+    ("underline", "Underline"),
+];
+const FONTS: [(&str, &str); 2] = [
+    ("Geist Mono", "Geist Mono"),
+    ("monospace", "System monospace"),
+];
+const SCROLLBACK: [(&str, &str); 4] = [
+    ("1000", "1,000 lines"),
+    ("10000", "10,000 lines"),
+    ("100000", "100,000 lines"),
+    ("0", "None"),
+];
+const COLOURS: [(&str, &str, &str); 3] = [
+    ("foreground", "Text", "#3E3A34"),
+    ("background", "Background", "#EFECE5"),
+    ("cursor_color", "Cursor", "#24221E"),
+];
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Terminal", Some("Dark mode and the accent colour follow Appearance; the rest is here.")));
+    column.append(&ui::title(
+        "Terminal",
+        Some("Dark mode and the accent colour follow Appearance; the rest is here."),
+    ));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
@@ -33,7 +56,11 @@ pub fn build() -> gtk::Widget {
     };
     let set = {
         let report = report.clone();
-        move |key: &'static str, value: toml_edit::Value| report(config::edit("terminal", |document| config::set_in(document, key, value)))
+        move |key: &'static str, value: toml_edit::Value| {
+            report(config::edit("terminal", |document| {
+                config::set_in(document, key, value)
+            }))
+        }
     };
 
     let look = ui::group();
@@ -57,7 +84,9 @@ pub fn build() -> gtk::Widget {
     ));
     look.append(&slider_row(
         "Text size",
-        config::get_float(&document, "font_size").unwrap_or(13.0).clamp(8.0, 32.0),
+        config::get_float(&document, "font_size")
+            .unwrap_or(13.0)
+            .clamp(8.0, 32.0),
         (8.0, 32.0, 1.0),
         |size| format!("{} px", size.round()),
         {
@@ -67,7 +96,9 @@ pub fn build() -> gtk::Widget {
     ));
     look.append(&slider_row(
         "Line spacing",
-        config::get_float(&document, "line_height").unwrap_or(1.0).clamp(1.0, 2.0),
+        config::get_float(&document, "line_height")
+            .unwrap_or(1.0)
+            .clamp(1.0, 2.0),
         (1.0, 2.0, 0.05),
         |height| format!("{height:.2}"),
         {
@@ -90,12 +121,17 @@ pub fn build() -> gtk::Widget {
     cursor.append(&ui::row(
         "Blink",
         None,
-        &ui::switch(config::get_bool(&document, "cursor_blink").unwrap_or(false), {
-            let set = set.clone();
-            move |on| set("cursor_blink", on.into())
-        }),
+        &ui::switch(
+            config::get_bool(&document, "cursor_blink").unwrap_or(false),
+            {
+                let set = set.clone();
+                move |on| set("cursor_blink", on.into())
+            },
+        ),
     ));
-    let kept = config::get_int(&document, "scrollback").unwrap_or(10_000).to_string();
+    let kept = config::get_int(&document, "scrollback")
+        .unwrap_or(10_000)
+        .to_string();
     cursor.append(&ui::row(
         "Scrollback",
         Some("Lines kept above the screen"),
@@ -115,13 +151,17 @@ pub fn build() -> gtk::Widget {
                 move |text| {
                     let text = text.trim();
                     if text.is_empty() {
-                        report(config::edit("terminal", |document| config::remove_in(document, key)));
+                        report(config::edit("terminal", |document| {
+                            config::remove_in(document, key)
+                        }));
                         return true;
                     }
                     if gtk::gdk::RGBA::parse(text).is_err() {
                         return false;
                     }
-                    report(config::edit("terminal", |document| config::set_in(document, key, text)));
+                    report(config::edit("terminal", |document| {
+                        config::set_in(document, key, text)
+                    }));
                     true
                 }
             });
@@ -134,7 +174,9 @@ pub fn build() -> gtk::Widget {
         for (key, entry) in &fields {
             entry.set_text("");
             entry.remove_css_class("invalid");
-            report(config::edit("terminal", |document| config::remove_in(document, key)));
+            report(config::edit("terminal", |document| {
+                config::remove_in(document, key)
+            }));
         }
     });
     colours.append(&ui::row("Reset", Some("Leave a field empty to use the theme's colour; the sixteen colours can be set with `palette` in terminal.toml"), &reset));
@@ -144,7 +186,13 @@ pub fn build() -> gtk::Widget {
 }
 
 /// A slider with its value beside it, writing 250 ms after it stops moving.
-fn slider_row(label: &str, value: f64, (min, max, step): (f64, f64, f64), show: impl Fn(f64) -> String + 'static, write: impl Fn(f64) + Clone + 'static) -> gtk::Box {
+fn slider_row(
+    label: &str,
+    value: f64,
+    (min, max, step): (f64, f64, f64),
+    show: impl Fn(f64) -> String + 'static,
+    write: impl Fn(f64) + Clone + 'static,
+) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let shown = gtk::Label::new(Some(&show(value)));
     shown.add_css_class("value");

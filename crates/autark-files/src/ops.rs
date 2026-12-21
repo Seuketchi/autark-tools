@@ -1,9 +1,11 @@
 //! File operations, run off the main thread. Names never clash: a copy or move into a folder
 //! that already has the name gets "name 2", as Notes names new notes.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-use autark_common::files::{self, Trashed};
+use autark_common::files::{self, Progress, Tracker, TrashError, Trashed};
 
 pub enum Op {
     Copy(Vec<PathBuf>, PathBuf),
@@ -16,6 +18,45 @@ pub enum Op {
     Compress(Vec<PathBuf>, bool),
     /// Unpack each of these archives beside itself.
     Extract(Vec<PathBuf>),
+    /// Give the file a new name in its folder. A change of case alone works on any disk.
+    Rename(PathBuf, OsString),
+    /// Delete these for good, with no Trash (Delete Immediately, and a disk that has no Trash).
+    Remove(Vec<PathBuf>),
+}
+
+/// What to do when a copy or move finds the name already taken in the folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Clash {
+    /// Put the new one beside it as "name 2" (the default).
+    #[default]
+    KeepBoth,
+    /// Put the new one in its place. The old one is removed only once the new one is in.
+    Replace,
+    /// Leave the new one out.
+    Skip,
+}
+
+/// How a run behaves: set per call.
+#[derive(Default)]
+pub struct Options<'a> {
+    pub clash: Clash,
+    /// Stops the run, between files and between chunks of a big one, when set.
+    pub cancel: Option<&'a AtomicBool>,
+    /// Told how far it has got, a few times a second.
+    pub progress: Option<&'a mut dyn FnMut(&Progress)>,
+    /// The home Trash to use instead of `$XDG_DATA_HOME/Trash`.
+    pub home_trash: Option<&'a Path>,
+}
+
+/// What it takes to take an operation back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Undo {
+    /// Move `to` back to `from`. Covers moves, renames and putting a file back from the Trash.
+    Moved { from: PathBuf, to: PathBuf },
+    /// Something new was made (a copy, an archive, an unpacked folder): undo sends it to the Trash.
+    Created { path: PathBuf },
+    /// Put it back from the Trash.
+    Trashed(Trashed),
 }
 
 #[derive(Default, Debug)]
@@ -25,10 +66,33 @@ pub struct Done {
     /// Where each item ended up, to select them afterwards (or to undo a trash).
     pub results: Vec<PathBuf>,
     pub errors: Vec<String>,
+    /// How to take it back, in the order it was done. Replaced files and Delete can't be.
+    pub undo: Vec<Undo>,
+    /// FIFOs, sockets and devices left out of a copy or move.
+    pub skipped: Vec<PathBuf>,
+    /// Sources left out because the name was taken and the policy was `Skip`.
+    pub clashed: Vec<PathBuf>,
+    /// Files that couldn't be trashed because their disk has no Trash: they can only be deleted.
+    pub no_trash: Vec<PathBuf>,
+    /// Stopped by the cancel flag; `results` is what was finished before.
+    pub cancelled: bool,
+}
+
+/// Which way the policy sends a drag: Ctrl copies, Shift moves, and otherwise it moves on the same
+/// disk and copies to another, so a drag to a stick never takes the original away.
+pub fn drag_op(paths: Vec<PathBuf>, into: PathBuf, ctrl: bool, shift: bool) -> Op {
+    if ctrl || (!shift && !paths.iter().all(|path| files::same_disk(path, &into))) {
+        Op::Copy(paths, into)
+    } else {
+        Op::Move(paths, into)
+    }
 }
 
 fn name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// "3 items" or "“plan.md”".
@@ -42,117 +106,425 @@ fn things(paths: &[PathBuf]) -> String {
 /// Whether `path` is named like something `autark-archive` can unpack.
 pub fn is_archive(path: &Path) -> bool {
     let name = name(path).to_lowercase();
-    [".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".7z", ".rar", ".jar"].iter().any(|ext| name.len() > ext.len() && name.ends_with(ext))
+    [
+        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
+        ".7z", ".rar", ".jar",
+    ]
+    .iter()
+    .any(|ext| name.len() > ext.len() && name.ends_with(ext))
 }
 
 /// Runs `autark-archive` and returns the paths it printed, one a line; what it complained of if it failed.
 fn archive_tool(args: &[&std::ffi::OsStr]) -> Result<Vec<PathBuf>, String> {
-    let output = std::process::Command::new("autark-archive").args(args).output().map_err(|err| format!("autark-archive: {err}"))?;
+    let output = std::process::Command::new("autark-archive")
+        .args(args)
+        .output()
+        .map_err(|err| format!("autark-archive: {err}"))?;
     if !output.status.success() {
         let text = String::from_utf8_lossy(&output.stderr);
-        let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("it failed");
+        let line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("it failed");
         return Err(line.trim_start_matches("autark-archive: ").to_owned());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().filter(|line| !line.is_empty()).map(PathBuf::from).collect())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
-/// Blocks.
+fn fail(done: &mut Done, verb: &str, path: &Path, err: &dyn std::fmt::Display) {
+    done.errors
+        .push(format!("Couldn't {verb} “{}”: {err}", name(path)));
+}
+
+/// Blocks, with the defaults: names kept side by side, no cancel, no progress.
+#[cfg(test)]
 pub fn run(op: Op) -> Done {
+    run_with(op, Options::default())
+}
+
+/// Blocks, with a clash policy, a cancel flag and progress.
+pub fn run_with(op: Op, options: Options) -> Done {
+    let Options {
+        clash,
+        cancel,
+        progress,
+        home_trash,
+    } = options;
+    let mut tracker = Tracker::new(cancel, progress);
+    let home = home_trash.map_or_else(files::home_trash, Path::to_path_buf);
+    let plan = Plan { clash, home: &home };
     let mut done = Done::default();
-    let mut fail = |verb: &str, path: &Path, err: &dyn std::fmt::Display| done.errors.push(format!("Couldn't {verb} “{}”: {err}", name(path)));
     let mut results = Vec::new();
     let (succeeded, message) = match op {
         Op::Copy(paths, into) => {
-            for path in &paths {
-                if files::is_within(&into, path) {
-                    fail("copy", path, &"a folder can't go inside itself");
-                    continue;
-                }
-                let target = files::free_name(&into, &name(path));
-                match files::copy_tree(path, &target) {
-                    Ok(()) => results.push(target),
-                    Err(err) => fail("copy", path, &err),
-                }
-            }
+            let (bytes, items) = files::measure(&paths);
+            tracker.set_totals(bytes, items);
+            transfer(
+                &paths,
+                &into,
+                false,
+                &plan,
+                &mut tracker,
+                &mut done,
+                &mut results,
+            );
             (results.len(), format!("Copied {}", things(&results)))
         }
         Op::Move(paths, into) => {
-            for path in &paths {
-                if path.parent() == Some(into.as_path()) {
-                    results.push(path.clone());
-                    continue;
-                }
-                if files::is_within(&into, path) {
-                    fail("move", path, &"a folder can't go inside itself");
-                    continue;
-                }
-                let target = files::free_name(&into, &name(path));
-                match files::move_tree(path, &target) {
-                    Ok(()) => results.push(target),
-                    Err(err) => fail("move", path, &err),
-                }
+            if paths.iter().all(|path| files::same_disk(path, &into)) {
+                tracker.set_totals(0, paths.len());
+            } else {
+                let (bytes, items) = files::measure(&paths);
+                tracker.set_totals(bytes, items);
             }
+            transfer(
+                &paths,
+                &into,
+                true,
+                &plan,
+                &mut tracker,
+                &mut done,
+                &mut results,
+            );
             (results.len(), format!("Moved {}", things(&results)))
         }
         Op::Trash(paths, now) => {
+            tracker.set_totals(0, paths.len());
             let mut moved = Vec::new();
             for path in &paths {
-                match files::trash(path, &now) {
-                    Ok(target) => {
+                if tracker.check().is_err() {
+                    break;
+                }
+                match files::trash_item(path, &now, &home) {
+                    Ok(item) => {
                         moved.push(path.clone());
-                        results.push(target);
+                        results.push(item.path.clone());
+                        done.undo.push(Undo::Trashed(item));
+                        tracker.item_done(path);
                     }
-                    Err(err) => fail("move to the Trash", path, &err),
+                    Err(err @ TrashError::NoTrashHere(_)) => {
+                        done.no_trash.push(path.clone());
+                        fail(&mut done, "move to the Trash", path, &err);
+                    }
+                    Err(err) => fail(&mut done, "move to the Trash", path, &err),
                 }
             }
-            (moved.len(), format!("Moved {} to the Trash", things(&moved)))
+            (
+                moved.len(),
+                format!("Moved {} to the Trash", things(&moved)),
+            )
         }
         Op::Restore(items) => {
+            tracker.set_totals(0, items.len());
             for item in &items {
+                if tracker.check().is_err() {
+                    break;
+                }
                 match files::restore(item) {
-                    Ok(target) => results.push(target),
-                    Err(err) => fail("put back", &item.original, &err),
+                    Ok(target) => {
+                        done.undo.push(Undo::Moved {
+                            from: target.clone(),
+                            to: item.path.clone(),
+                        });
+                        results.push(target);
+                        tracker.item_done(&item.path);
+                    }
+                    Err(err) => fail(&mut done, "put back", &item.original, &err),
                 }
             }
             (results.len(), format!("Put back {}", things(&results)))
         }
         Op::Delete(items) => {
+            tracker.set_totals(0, items.len());
             let mut deleted = Vec::new();
             for item in &items {
+                if tracker.check().is_err() {
+                    break;
+                }
                 match files::delete(item) {
-                    Ok(()) => deleted.push(item.original.clone()),
-                    Err(err) => fail("delete", &item.original, &err),
+                    Ok(()) => {
+                        deleted.push(item.original.clone());
+                        tracker.item_done(&item.path);
+                    }
+                    Err(err) => fail(&mut done, "delete", &item.original, &err),
                 }
             }
             (deleted.len(), format!("Deleted {}", things(&deleted)))
         }
         Op::Compress(paths, tar) => {
-            let mut args: Vec<&std::ffi::OsStr> = vec!["compress".as_ref()];
+            let mut args: Vec<&OsStr> = vec!["compress".as_ref()];
             if tar {
                 args.push("--tar".as_ref());
             }
             args.extend(paths.iter().map(|path| path.as_os_str()));
             match archive_tool(&args) {
                 Ok(made) => results = made,
-                Err(err) => done.errors.push(format!("Couldn't compress {}: {err}", things(&paths))),
+                Err(err) => done
+                    .errors
+                    .push(format!("Couldn't compress {}: {err}", things(&paths))),
             }
-            (results.len(), format!("Compressed {} to {}", things(&paths), things(&results)))
+            done.undo.extend(
+                results
+                    .iter()
+                    .map(|path| Undo::Created { path: path.clone() }),
+            );
+            (
+                results.len(),
+                format!("Compressed {} to {}", things(&paths), things(&results)),
+            )
         }
         Op::Extract(paths) => {
             for path in &paths {
                 match archive_tool(&["extract".as_ref(), path.as_os_str()]) {
                     Ok(made) => results.extend(made),
-                    Err(err) => fail("extract", path, &err),
+                    Err(err) => fail(&mut done, "extract", path, &err),
                 }
             }
-            (results.len(), format!("Extracted {} to {}", things(&paths), things(&results)))
+            done.undo.extend(
+                results
+                    .iter()
+                    .map(|path| Undo::Created { path: path.clone() }),
+            );
+            (
+                results.len(),
+                format!("Extracted {} to {}", things(&paths), things(&results)),
+            )
+        }
+        Op::Remove(paths) => {
+            tracker.set_totals(0, paths.len());
+            let mut removed = Vec::new();
+            for path in &paths {
+                if tracker.check().is_err() {
+                    break;
+                }
+                match files::remove_tree(path) {
+                    Ok(()) => {
+                        removed.push(path.clone());
+                        tracker.item_done(path);
+                    }
+                    Err(err) => fail(&mut done, "delete", path, &err),
+                }
+            }
+            (removed.len(), format!("Deleted {}", things(&removed)))
+        }
+        Op::Rename(path, new_name) => {
+            let target = path.with_file_name(&new_name);
+            let bad = new_name.is_empty()
+                || new_name == "."
+                || new_name == ".."
+                || new_name.as_encoded_bytes().contains(&b'/');
+            if bad {
+                fail(&mut done, "rename", &path, &"that is not a name");
+            } else {
+                match files::rename(&path, &target) {
+                    Ok(()) => {
+                        done.undo.push(Undo::Moved {
+                            from: path.clone(),
+                            to: target.clone(),
+                        });
+                        results.push(target);
+                    }
+                    Err(err) => fail(&mut done, "rename", &path, &err),
+                }
+            }
+            (
+                results.len(),
+                format!(
+                    "Renamed “{}” to “{}”",
+                    name(&path),
+                    new_name.to_string_lossy()
+                ),
+            )
         }
     };
+    tracker.finish();
+    done.cancelled = tracker.cancelled;
+    done.skipped.append(&mut tracker.skipped);
     if succeeded > 0 {
+        let mut message = message;
+        if !done.skipped.is_empty() {
+            message.push_str(&format!(
+                " (left out {} that {} not a regular file)",
+                things(&done.skipped),
+                if done.skipped.len() == 1 { "is" } else { "are" },
+            ));
+        }
+        if !done.clashed.is_empty() {
+            message.push_str(&format!(
+                " ({} skipped, the name was taken)",
+                things(&done.clashed)
+            ));
+        }
         done.message = message;
+    } else if done.cancelled {
+        done.message = "Cancelled".to_owned();
     }
     done.results = results;
     done
+}
+
+/// How a copy or move deals with names that are taken, and where the old files go.
+struct Plan<'a> {
+    clash: Clash,
+    /// The home Trash: a replaced file goes there.
+    home: &'a Path,
+}
+
+/// Local time as the Trash spec wants it.
+fn stamp() -> String {
+    gtk::glib::DateTime::now_local()
+        .ok()
+        .and_then(|now| now.format("%Y-%m-%dT%H:%M:%S").ok())
+        .map(String::from)
+        .unwrap_or_default()
+}
+
+/// Copies or moves each of `paths` into `into`, as the clash policy says. A failure on one is
+/// reported and the rest goes on; a cancel stops the lot.
+fn transfer(
+    paths: &[PathBuf],
+    into: &Path,
+    moving: bool,
+    plan: &Plan,
+    tracker: &mut Tracker,
+    done: &mut Done,
+    results: &mut Vec<PathBuf>,
+) {
+    let verb = if moving { "move" } else { "copy" };
+    for path in paths {
+        if tracker.check().is_err() {
+            break;
+        }
+        let Some(file_name) = path.file_name() else {
+            fail(done, verb, path, &"it has no name");
+            continue;
+        };
+        if moving && path.parent() == Some(into) {
+            results.push(path.clone());
+            continue;
+        }
+        if files::is_within(into, path) {
+            fail(done, verb, path, &"a folder can't go inside itself");
+            continue;
+        }
+        let mut target = into.join(file_name);
+        // What to put back if a replacing copy fails.
+        let mut aside = None;
+        if target.symlink_metadata().is_ok() {
+            // Copying a file onto itself can only mean a second copy.
+            let policy = if !moving && target == *path {
+                Clash::KeepBoth
+            } else {
+                plan.clash
+            };
+            match policy {
+                Clash::KeepBoth => target = files::free_name_os(into, file_name),
+                Clash::Skip => {
+                    done.clashed.push(path.clone());
+                    continue;
+                }
+                Clash::Replace => {
+                    if files::is_within(path, &target) {
+                        fail(done, verb, path, &"it is inside what it would replace");
+                        continue;
+                    }
+                    // Named after the file, so a crash in the middle leaves it findable.
+                    let mut held_name = OsString::from(".");
+                    held_name.push(file_name);
+                    held_name.push(".autark-replaced");
+                    let held = files::free_name_os(into, &held_name);
+                    if let Err(err) = std::fs::rename(&target, &held) {
+                        fail(done, verb, path, &err);
+                        continue;
+                    }
+                    aside = Some(held);
+                }
+            }
+        }
+        let (skipped, errors) = (tracker.skipped.len(), tracker.errors.len());
+        let mut result = if moving {
+            files::move_item(path, &target, tracker)
+        } else {
+            files::copy_item(path, &target, tracker)
+        };
+        let whole = tracker.skipped.len() == skipped && tracker.errors.len() == errors;
+        // A move across disks whose original couldn't be removed afterwards: the copy is all there.
+        let complete = result.is_ok() || std::mem::take(&mut tracker.leftover);
+        for (inner, err) in tracker.errors.drain(errors..) {
+            fail(done, verb, &inner, &err);
+        }
+        let made = target.symlink_metadata().is_ok();
+        // Whether Undo may take the new one away: not when the old one could not be kept, for
+        // then Undo would leave nothing at all.
+        let mut undoable = true;
+        if let Some(held) = aside {
+            // The old one goes only for a new one that is all there: a lone FIFO makes
+            // nothing, and a tree that lost files is not a replacement. It goes to the Trash
+            // under its own name, and ahead of the new one in the undo records, so that Undo
+            // takes the new one away first and then puts the old one back.
+            if complete && made && whole {
+                match files::trash_item_as(&held, &target, &stamp(), plan.home) {
+                    Ok(item) => done.undo.push(Undo::Trashed(item)),
+                    // No Trash for it: it was to be replaced, so it is deleted, and nothing in the
+                    // history brings it back.
+                    Err(err) => {
+                        undoable = false;
+                        if let Err(err) = files::remove_tree(&held) {
+                            fail(done, "remove the old", &target, &err);
+                        }
+                        done.errors.push(format!(
+                            "Replaced “{}”, but the old one couldn't be kept: {err}",
+                            name(&target)
+                        ));
+                    }
+                }
+            } else {
+                if made {
+                    let _ = files::remove_tree(&target);
+                }
+                if let Err(err) = std::fs::rename(&held, &target) {
+                    // Still there under its other name.
+                    fail(
+                        done,
+                        "put back",
+                        &target,
+                        &format!("{err}; the old one is kept as {}", held.display()),
+                    );
+                } else if result.is_ok() {
+                    result = Err(std::io::Error::other(if made {
+                        "not everything could be copied, so the old one stays"
+                    } else {
+                        "it can't be copied, so the old one stays"
+                    }));
+                }
+            }
+        }
+        match result {
+            // A lone special file is skipped: nothing was made, so there is nothing to report.
+            Ok(()) if !made => {}
+            Ok(()) => {
+                if undoable {
+                    done.undo.push(if moving {
+                        Undo::Moved {
+                            from: path.clone(),
+                            to: target.clone(),
+                        }
+                    } else {
+                        Undo::Created {
+                            path: target.clone(),
+                        }
+                    });
+                }
+                results.push(target);
+            }
+            Err(_) if tracker.cancelled => break,
+            Err(err) => fail(done, verb, path, &err),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -161,7 +533,14 @@ mod tests {
 
     #[test]
     fn archives_are_known_by_name() {
-        for yes in ["a.zip", "A.ZIP", "backup.tar.gz", "x.tgz", "y.7z", "z.tar.zst"] {
+        for yes in [
+            "a.zip",
+            "A.ZIP",
+            "backup.tar.gz",
+            "x.tgz",
+            "y.7z",
+            "z.tar.zst",
+        ] {
             assert!(is_archive(Path::new(yes)), "{yes}");
         }
         for no in ["notes.txt", "zip", ".zip", "tar.gz", "photo.png"] {
@@ -172,14 +551,21 @@ mod tests {
     #[test]
     fn packing_and_unpacking_go_through_the_archive_tool() {
         // Only where the tool is installed; the archive crate's own tests cover how it behaves.
-        if std::process::Command::new("autark-archive").arg("compress").output().is_err() {
+        if std::process::Command::new("autark-archive")
+            .arg("compress")
+            .output()
+            .is_err()
+        {
             return;
         }
         let dir = std::env::temp_dir().join(format!("autark-ops-archive-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("folder")).unwrap();
         std::fs::write(dir.join("folder/a.txt"), "a").unwrap();
         std::fs::write(dir.join("b.txt"), "b").unwrap();
-        let packed = run(Op::Compress(vec![dir.join("folder"), dir.join("b.txt")], false));
+        let packed = run(Op::Compress(
+            vec![dir.join("folder"), dir.join("b.txt")],
+            false,
+        ));
         assert!(packed.errors.is_empty(), "{:?}", packed.errors);
         assert_eq!(packed.results, vec![dir.join("Archive.zip")]);
         let unpacked = run(Op::Extract(packed.results.clone()));
@@ -202,9 +588,453 @@ mod tests {
         let done = run(Op::Move(vec![dir.join("folder")], dir.join("folder")));
         assert!(done.results.is_empty());
         assert_eq!(done.errors.len(), 1);
-        let done = run(Op::Move(vec![dir.join("plan.md"), dir.join("plan 2.md")], dir.join("folder")));
+        let done = run(Op::Move(
+            vec![dir.join("plan.md"), dir.join("plan 2.md")],
+            dir.join("folder"),
+        ));
         assert_eq!(done.message, "Moved 2 items");
         assert!(dir.join("folder/plan 2.md").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("autark-ops-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mkfifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn each_clash_policy() {
+        let dir = scratch("clash");
+        std::fs::create_dir_all(dir.join("into")).unwrap();
+        std::fs::write(dir.join("a.txt"), "new").unwrap();
+        std::fs::write(dir.join("into/a.txt"), "old").unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+        let trash = dir.join("Trash");
+        let copy = |clash| {
+            run_with(
+                Op::Copy(vec![dir.join("a.txt")], dir.join("into")),
+                Options {
+                    clash,
+                    home_trash: Some(&trash),
+                    ..Options::default()
+                },
+            )
+        };
+
+        let kept = copy(Clash::KeepBoth);
+        assert_eq!(kept.results, vec![dir.join("into/a 2.txt")]);
+        assert_eq!(
+            (read("into/a.txt").as_str(), read("into/a 2.txt").as_str()),
+            ("old", "new")
+        );
+
+        let skipped = copy(Clash::Skip);
+        assert!(skipped.results.is_empty() && skipped.errors.is_empty());
+        assert_eq!(skipped.clashed, vec![dir.join("a.txt")]);
+        assert_eq!(read("into/a.txt"), "old");
+        assert!(!dir.join("into/a 3.txt").exists());
+
+        let replaced = copy(Clash::Replace);
+        assert_eq!(replaced.results, vec![dir.join("into/a.txt")]);
+        assert_eq!(read("into/a.txt"), "new");
+        let names = std::fs::read_dir(dir.join("into")).unwrap().count();
+        assert_eq!(names, 2, "nothing is left of the old one");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replace_that_fails_puts_the_old_one_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("replace-fails");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/a"), "old").unwrap();
+        std::fs::write(dir.join("a"), "new").unwrap();
+        std::fs::set_permissions(dir.join("a"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let done = run_with(
+            Op::Copy(vec![dir.join("a")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                ..Options::default()
+            },
+        );
+        // Root reads it anyway, and then there is nothing to put back.
+        if done.errors.is_empty() {
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        assert_eq!(std::fs::read(dir.join("into/a")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replace_whose_old_file_cannot_be_trashed_cannot_be_undone_and_says_so() {
+        let dir = scratch("replace-no-trash");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/a"), "old").unwrap();
+        std::fs::write(dir.join("a"), "new").unwrap();
+        // A Trash that cannot be made: its place is taken by a file.
+        std::fs::write(dir.join("trash"), "in the way").unwrap();
+        let done = run_with(
+            Op::Copy(vec![dir.join("a")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                home_trash: Some(&dir.join("trash")),
+                ..Options::default()
+            },
+        );
+        // The new file is in place and the old one is gone, so Undo must not take the new one away.
+        assert_eq!(std::fs::read(dir.join("into/a")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
+        assert!(done.undo.is_empty(), "{:?}", done.undo);
+        assert_eq!(done.results, vec![dir.join("into/a")]);
+        assert!(
+            done.errors
+                .iter()
+                .any(|error| error.contains("the old one couldn't be kept")),
+            "{:?}",
+            done.errors
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_with_a_fifo_keeps_the_old_file() {
+        let dir = scratch("replace-fifo");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/p"), "old").unwrap();
+        mkfifo(&dir.join("p"));
+        let done = run_with(
+            Op::Copy(vec![dir.join("p")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                ..Options::default()
+            },
+        );
+        assert_eq!(std::fs::read(dir.join("into/p")).unwrap(), b"old");
+        assert!(done.results.is_empty() && done.undo.is_empty());
+        assert_eq!(done.skipped, vec![dir.join("p")]);
+        assert!(!done.errors.is_empty(), "the failed replace is reported");
+        assert_eq!(
+            std::fs::read_dir(dir.join("into")).unwrap().count(),
+            1,
+            "no held copy is left"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_with_a_tree_that_holds_a_fifo_keeps_the_old_folder() {
+        let dir = scratch("replace-tree");
+        std::fs::create_dir_all(dir.join("into/d")).unwrap();
+        std::fs::write(dir.join("into/d/old"), "old").unwrap();
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/new"), "new").unwrap();
+        mkfifo(&dir.join("d/pipe"));
+        let done = run_with(
+            Op::Copy(vec![dir.join("d")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                ..Options::default()
+            },
+        );
+        assert_eq!(std::fs::read(dir.join("into/d/old")).unwrap(), b"old");
+        assert!(!dir.join("into/d/new").exists(), "the half copy is gone");
+        assert!(done.results.is_empty() && done.undo.is_empty());
+        assert!(!done.errors.is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_held_copy_is_named_after_its_file() {
+        // Seen only if a crash interrupts a replace: the name says what it is.
+        let dir = scratch("held");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/a.txt"), "old").unwrap();
+        std::fs::write(dir.join("a.txt"), "new").unwrap();
+        let flag = AtomicBool::new(false);
+        let trash = dir.join("Trash");
+        let mut seen = Vec::new();
+        let mut watch = |_: &Progress| {
+            seen.extend(
+                std::fs::read_dir(dir.join("into"))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name()),
+            );
+        };
+        let done = run_with(
+            Op::Copy(vec![dir.join("a.txt")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                cancel: Some(&flag),
+                progress: Some(&mut watch),
+                home_trash: Some(&trash),
+            },
+        );
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert!(
+            seen.iter().any(|name| name == ".a.txt.autark-replaced"),
+            "{seen:?}"
+        );
+        assert_eq!(std::fs::read(dir.join("into/a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_replaces_a_folder_whole() {
+        let dir = scratch("replace-dir");
+        std::fs::create_dir_all(dir.join("into/d")).unwrap();
+        std::fs::write(dir.join("into/d/old"), "old").unwrap();
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/new"), "new").unwrap();
+        let trash = dir.join("Trash");
+        let done = run_with(
+            Op::Move(vec![dir.join("d")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert!(dir.join("into/d/new").exists() && !dir.join("into/d/old").exists());
+        // The old folder is in the Trash under its own name, and Undo has it.
+        assert_eq!(std::fs::read(trash.join("files/d/old")).unwrap(), b"old");
+        assert!(
+            matches!(done.undo.as_slice(), [Undo::Trashed(item), Undo::Moved { .. }] if item.original == dir.join("into/d"))
+        );
+        assert!(!dir.join("d").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fifo_in_a_tree_is_reported_and_the_rest_copies() {
+        let dir = scratch("fifo");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a"), "a").unwrap();
+        mkfifo(&dir.join("src/pipe"));
+        std::fs::create_dir(dir.join("into")).unwrap();
+        let started = std::time::Instant::now();
+        let done = run(Op::Copy(vec![dir.join("src")], dir.join("into")));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.skipped, vec![dir.join("src/pipe")]);
+        assert_eq!(std::fs::read(dir.join("into/src/a")).unwrap(), b"a");
+        assert!(!dir.join("into/src/pipe").exists());
+        assert!(done.message.contains("left out"), "{}", done.message);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_fifo_alone_leaves_no_empty_copy() {
+        let dir = scratch("fifo-alone");
+        mkfifo(&dir.join("pipe"));
+        let done = run(Op::Copy(vec![dir.join("pipe")], dir.clone()));
+        assert!(done.results.is_empty());
+        assert_eq!(done.skipped, vec![dir.join("pipe")]);
+        assert!(!dir.join("pipe 2").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_the_run_and_leaves_no_partial_copy() {
+        let dir = scratch("cancel");
+        std::fs::create_dir_all(dir.join("big")).unwrap();
+        std::fs::write(dir.join("big/a"), vec![1u8; 700 * 1024]).unwrap();
+        std::fs::write(dir.join("other"), "x").unwrap();
+        std::fs::create_dir(dir.join("into")).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut raise = |progress: &Progress| {
+            if progress.bytes > 0 {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let done = run_with(
+            Op::Copy(vec![dir.join("big"), dir.join("other")], dir.join("into")),
+            Options {
+                cancel: Some(&flag),
+                progress: Some(&mut raise),
+                ..Options::default()
+            },
+        );
+        assert!(done.cancelled);
+        assert_eq!(done.message, "Cancelled");
+        assert!(done.results.is_empty() && done.undo.is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn progress_reaches_the_totals() {
+        let dir = scratch("progress");
+        std::fs::write(dir.join("a"), vec![1u8; 100_000]).unwrap();
+        std::fs::write(dir.join("b"), vec![1u8; 50_000]).unwrap();
+        std::fs::create_dir(dir.join("into")).unwrap();
+        let mut last = Progress::default();
+        let mut watch = |progress: &Progress| last = progress.clone();
+        let done = run_with(
+            Op::Copy(vec![dir.join("a"), dir.join("b")], dir.join("into")),
+            Options {
+                progress: Some(&mut watch),
+                ..Options::default()
+            },
+        );
+        assert_eq!(done.results.len(), 2);
+        assert_eq!((last.bytes, last.total_bytes), (150_000, 150_000));
+        assert_eq!((last.items, last.total_items), (2, 2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undo_records_say_what_went_where() {
+        let dir = scratch("undo");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("a"), "a").unwrap();
+        let copied = run(Op::Copy(vec![dir.join("a")], dir.join("into")));
+        assert_eq!(
+            copied.undo,
+            vec![Undo::Created {
+                path: dir.join("into/a")
+            }]
+        );
+        let moved = run(Op::Move(vec![dir.join("a")], dir.join("into")));
+        assert_eq!(
+            moved.undo,
+            vec![Undo::Moved {
+                from: dir.join("a"),
+                to: dir.join("into/a 2")
+            }]
+        );
+        let renamed = run(Op::Rename(dir.join("into/a 2"), "b".into()));
+        assert_eq!(renamed.results, vec![dir.join("into/b")]);
+        assert_eq!(
+            renamed.undo,
+            vec![Undo::Moved {
+                from: dir.join("into/a 2"),
+                to: dir.join("into/b")
+            }]
+        );
+        let bad = run(Op::Rename(dir.join("into/b"), "x/y".into()));
+        assert_eq!(bad.errors.len(), 1);
+        let taken = run(Op::Rename(dir.join("into/b"), "a".into()));
+        assert_eq!(taken.errors.len(), 1);
+        assert!(dir.join("into/b").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_survives_copy_trash_and_restore_through_ops() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let dir = scratch("bytes");
+        let trash = dir.join("Trash");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        let odd = OsString::from_vec(b"bad\xff\xfebytes.bin".to_vec());
+        std::fs::write(dir.join(&odd), "payload").unwrap();
+        let options = || Options {
+            home_trash: Some(&trash),
+            ..Options::default()
+        };
+
+        let copied = run_with(Op::Copy(vec![dir.join(&odd)], dir.join("into")), options());
+        assert_eq!(copied.results, vec![dir.join("into").join(&odd)]);
+        let again = run_with(Op::Copy(vec![dir.join(&odd)], dir.join("into")), options());
+        assert_eq!(
+            again.results[0].file_name().unwrap().as_bytes(),
+            b"bad\xff\xfebytes 2.bin"
+        );
+
+        let trashed = run_with(
+            Op::Trash(copied.results.clone(), "2026-10-17T18:30:00".into()),
+            options(),
+        );
+        assert!(trashed.errors.is_empty(), "{:?}", trashed.errors);
+        let Some(Undo::Trashed(item)) = trashed.undo.first().cloned() else {
+            panic!("{:?}", trashed.undo)
+        };
+        assert!(!copied.results[0].exists());
+        let back = run_with(Op::Restore(vec![item]), options());
+        assert_eq!(back.results, copied.results);
+        assert_eq!(std::fs::read(&back.results[0]).unwrap(), b"payload");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trashing_where_there_is_no_trash_is_its_own_outcome() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("notrash");
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        let home = locked.join("Trash");
+        let done = run_with(
+            Op::Trash(vec![dir.join("f")], "2026-10-17T18:30:00".into()),
+            Options {
+                home_trash: Some(&home),
+                ..Options::default()
+            },
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root may make the folder after all.
+        if done.errors.is_empty() {
+            return;
+        }
+        assert_eq!(done.no_trash, vec![dir.join("f")]);
+        assert!(dir.join("f").exists() && done.undo.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_deletes_for_good_and_leaves_no_undo() {
+        let dir = scratch("remove");
+        std::fs::create_dir_all(dir.join("d/inner")).unwrap();
+        std::fs::write(dir.join("d/inner/a"), "a").unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        let done = run(Op::Remove(vec![
+            dir.join("d"),
+            dir.join("f"),
+            dir.join("gone"),
+        ]));
+        assert!(!dir.join("d").exists() && !dir.join("f").exists());
+        assert_eq!(done.errors.len(), 1, "the missing one is reported");
+        assert!(done.undo.is_empty());
+        assert_eq!(done.message, "Deleted 2 items");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_drag_copies_to_another_disk_and_moves_on_the_same_one() {
+        let dir = scratch("drag");
+        let a = dir.join("a");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::create_dir(dir.join("into")).unwrap();
+        let is_copy = |op: Op| matches!(op, Op::Copy(..));
+        let drag =
+            |into: &Path, ctrl, shift| drag_op(vec![a.clone()], into.to_path_buf(), ctrl, shift);
+        assert!(!is_copy(drag(&dir.join("into"), false, false)));
+        assert!(is_copy(drag(&dir.join("into"), true, false)));
+        let far = Path::new("/dev/shm").join(format!("autark-ops-drag-{}", std::process::id()));
+        if std::fs::create_dir_all(&far).is_ok() && !files::same_disk(&a, &far) {
+            assert!(is_copy(drag(&far, false, false)), "another disk copies");
+            assert!(!is_copy(drag(&far, false, true)), "Shift moves anyway");
+            // The original is still there after a plain drag.
+            let done = run(drag(&far, false, false));
+            assert!(a.exists() && far.join("a").exists(), "{:?}", done.errors);
+        }
+        let _ = std::fs::remove_dir_all(&far);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

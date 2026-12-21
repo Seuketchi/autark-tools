@@ -29,7 +29,10 @@ pub fn prebuilt(config: &Config, name: &str, version: &str) -> Result<Option<Pat
         let _ = std::fs::remove_file(&signature_path);
     };
     println!("   looking for {file} in {base}");
-    for (url, path) in [(format!("{base}/{file}"), &archive_path), (format!("{base}/{file}.minisig"), &signature_path)] {
+    for (url, path) in [
+        (format!("{base}/{file}"), &archive_path),
+        (format!("{base}/{file}.minisig"), &signature_path),
+    ] {
         match download(&url, path) {
             Ok(true) => {}
             Ok(false) => {
@@ -54,7 +57,10 @@ pub fn prebuilt(config: &Config, name: &str, version: &str) -> Result<Option<Pat
     };
     if info.name != name || info.version != version {
         clean();
-        return fail(format!("{file} from the repository is {} {}, not {name} {version}", info.name, info.version));
+        return fail(format!(
+            "{file} from the repository is {} {}, not {name} {version}",
+            info.name, info.version
+        ));
     }
     std::fs::create_dir_all(&config.cache).ctx(&config.cache)?;
     let kept = config.cache.join(&file);
@@ -79,25 +85,38 @@ fn download(url: &str, path: &Path) -> Result<bool> {
 
 /// Copies the newest cached build of each package (or of `names`) into `out`, signs the copies with the release
 /// key, and writes `index` and `index.minisig`. The cached archives must verify against the keys here first.
-pub fn publish(config: &Config, out: &Path, key: &Path, password: &str, names: &[String]) -> Result<usize> {
+pub fn publish(
+    config: &Config,
+    out: &Path,
+    key: &Path,
+    password: &str,
+    names: &[String],
+) -> Result<usize> {
     let mut newest: BTreeMap<String, (PkgInfo, PathBuf)> = BTreeMap::new();
     let entries = std::fs::read_dir(&config.cache).ctx(&config.cache)?;
     for entry in entries {
         let path = entry.ctx(&config.cache)?.path();
-        if !path.to_string_lossy().ends_with(".tar.zst") || !archive::signature_path(&path).exists() {
+        if !path.to_string_lossy().ends_with(".tar.zst") || !archive::signature_path(&path).exists()
+        {
             continue;
         }
         let info = archive::verify(config, &path)?;
         if !names.is_empty() && !names.contains(&info.name) {
             continue;
         }
-        if newest.get(&info.name).is_none_or(|(old, _)| old.built < info.built) {
+        if newest
+            .get(&info.name)
+            .is_none_or(|(old, _)| old.built < info.built)
+        {
             newest.insert(info.name.clone(), (info, path));
         }
     }
     for name in names {
         if !newest.contains_key(name) {
-            return fail(format!("no cached build of {name} in {}", config.cache.display()));
+            return fail(format!(
+                "no cached build of {name} in {}",
+                config.cache.display()
+            ));
         }
     }
     if newest.is_empty() {
@@ -110,14 +129,27 @@ pub fn publish(config: &Config, out: &Path, key: &Path, password: &str, names: &
         std::fs::copy(path, &target).ctx(&target)?;
         archive::sign_with(&target, key, password.to_owned(), info)?;
         let size = std::fs::metadata(&target).ctx(&target)?.len();
-        index.push_str(&format!("{name} {} {} {size} {}\n", info.version, fetch::sha256(&target)?, info.file_name()));
+        index.push_str(&format!(
+            "{name} {} {} {size} {}\n",
+            info.version,
+            fetch::sha256(&target)?,
+            info.file_name()
+        ));
     }
     let index_path = out.join("index");
     std::fs::write(&index_path, &index).ctx(&index_path)?;
-    let secret = minisign::SecretKey::from_file(key, Some(password.to_owned())).ctx(format!("{} (wrong password?)", key.display()))?;
+    let secret = minisign::SecretKey::from_file(key, Some(password.to_owned()))
+        .ctx(format!("{} (wrong password?)", key.display()))?;
     let public = minisign::PublicKey::from_secret_key(&secret).ctx("public key")?;
     let file = std::fs::File::open(&index_path).ctx(&index_path)?;
-    let signature = minisign::sign(Some(&public), &secret, std::io::BufReader::new(file), Some("autark-pkg index"), Some("signed by autark-pkg")).ctx("signing the index")?;
+    let signature = minisign::sign(
+        Some(&public),
+        &secret,
+        std::io::BufReader::new(file),
+        Some("autark-pkg index"),
+        Some("signed by autark-pkg"),
+    )
+    .ctx("signing the index")?;
     let signature_path = archive::signature_path(&index_path);
     std::fs::write(&signature_path, signature.into_string()).ctx(&signature_path)?;
     Ok(newest.len())
@@ -130,7 +162,10 @@ pub fn password(prompt: &str, file: Option<&Path>) -> Result<String> {
         return Ok(text.trim_end_matches('\n').to_owned());
     }
     eprint!("{prompt}: ");
-    let off = std::process::Command::new("stty").arg("-echo").status().is_ok_and(|status| status.success());
+    let off = std::process::Command::new("stty")
+        .arg("-echo")
+        .status()
+        .is_ok_and(|status| status.success());
     let mut line = String::new();
     let read = std::io::stdin().read_line(&mut line);
     if off {
@@ -148,7 +183,8 @@ mod tests {
     use std::net::TcpListener;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("autark-pkg-repo-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("autark-pkg-repo-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -162,11 +198,29 @@ mod tests {
             for stream in listener.incoming().flatten() {
                 let mut stream = stream;
                 let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
-                let name = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_owned();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let name = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .trim_start_matches('/')
+                    .to_owned();
                 let mut body = Vec::new();
-                let found = !name.contains("..") && std::fs::File::open(dir.join(&name)).and_then(|mut file| file.read_to_end(&mut body)).is_ok();
-                let head = if found { format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()) } else { "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned() };
+                let found = !name.contains("..")
+                    && std::fs::File::open(dir.join(&name))
+                        .and_then(|mut file| file.read_to_end(&mut body))
+                        .is_ok();
+                let head = if found {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
                 let _ = stream.write_all(head.as_bytes());
                 if found {
                     let _ = stream.write_all(&body);
@@ -185,9 +239,28 @@ mod tests {
         std::fs::create_dir_all(from.join("usr/share")).unwrap();
         std::fs::write(from.join("usr/share/hello.txt"), "hello\n").unwrap();
         std::fs::create_dir_all(&build.cache).unwrap();
-        let info = PkgInfo { name: "hello".into(), version: "1.0-1".into(), depends: vec![], mode: "staged".into(), built: 100 };
-        archive::pack(&build, &from, &["/usr".into(), "/usr/share".into(), "/usr/share/hello.txt".into()], &info, true, &build.cache.join(info.file_name())).unwrap();
-        let (secret, public) = archive::release_keygen(&top.join("release"), "correct horse").unwrap();
+        let info = PkgInfo {
+            name: "hello".into(),
+            version: "1.0-1".into(),
+            depends: vec![],
+            mode: "staged".into(),
+            built: 100,
+        };
+        archive::pack(
+            &build,
+            &from,
+            &[
+                "/usr".into(),
+                "/usr/share".into(),
+                "/usr/share/hello.txt".into(),
+            ],
+            &info,
+            true,
+            &build.cache.join(info.file_name()),
+        )
+        .unwrap();
+        let (secret, public) =
+            archive::release_keygen(&top.join("release"), "correct horse").unwrap();
         (top, build, secret, public)
     }
 
@@ -195,9 +268,15 @@ mod tests {
     fn a_published_package_is_downloaded_and_checked_against_the_release_key() {
         let (top, build, secret, public) = built("published");
         let out = top.join("out");
-        assert_eq!(publish(&build, &out, &secret, "correct horse", &[]).unwrap(), 1);
+        assert_eq!(
+            publish(&build, &out, &secret, "correct horse", &[]).unwrap(),
+            1
+        );
         let index = std::fs::read_to_string(out.join("index")).unwrap();
-        assert!(index.starts_with("hello 1.0-1 ") && index.trim_end().ends_with(" hello-1.0-1.tar.zst"), "{index}");
+        assert!(
+            index.starts_with("hello 1.0-1 ") && index.trim_end().ends_with(" hello-1.0-1.tar.zst"),
+            "{index}"
+        );
         assert!(out.join("index.minisig").exists());
 
         let mut client = Config::load(&top.join("client"), None, None).unwrap();
@@ -225,7 +304,9 @@ mod tests {
     fn the_build_key_does_not_vouch_for_a_download_and_a_wrong_password_signs_nothing() {
         let (top, build, secret, _public) = built("buildkey");
         let out = top.join("out");
-        let error = publish(&build, &out, &secret, "wrong", &[]).unwrap_err().to_string();
+        let error = publish(&build, &out, &secret, "wrong", &[])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("wrong password"), "{error}");
 
         // Served unmodified from the build cache, signed by the build key only.
@@ -242,14 +323,25 @@ mod tests {
         let out = top.join("out");
         publish(&build, &out, &secret, "correct horse", &[]).unwrap();
         // The same validly signed archive, offered as version 9.0-1.
-        std::fs::copy(out.join("hello-1.0-1.tar.zst"), out.join("hello-9.0-1.tar.zst")).unwrap();
-        std::fs::copy(out.join("hello-1.0-1.tar.zst.minisig"), out.join("hello-9.0-1.tar.zst.minisig")).unwrap();
+        std::fs::copy(
+            out.join("hello-1.0-1.tar.zst"),
+            out.join("hello-9.0-1.tar.zst"),
+        )
+        .unwrap();
+        std::fs::copy(
+            out.join("hello-1.0-1.tar.zst.minisig"),
+            out.join("hello-9.0-1.tar.zst.minisig"),
+        )
+        .unwrap();
         let mut client = Config::load(&top.join("client"), None, None).unwrap();
         client.repo = Some(serve(out));
         std::fs::create_dir_all(&client.keys).unwrap();
         std::fs::copy(&public, client.keys.join("release.pub")).unwrap();
         let error = prebuilt(&client, "hello", "9.0-1").unwrap_err().to_string();
-        assert!(error.contains("refused") || error.contains("not hello 9.0-1"), "{error}");
+        assert!(
+            error.contains("refused") || error.contains("not hello 9.0-1"),
+            "{error}"
+        );
         assert!(!client.cache.join("hello-9.0-1.tar.zst").exists());
     }
 }

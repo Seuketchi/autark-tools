@@ -49,7 +49,11 @@ pub fn build() -> gtk::Widget {
     volume_value.set_width_chars(5);
     volume_value.set_xalign(1.0);
     let mic = scale();
-    let level = gtk::DrawingArea::builder().content_width((SEGMENTS * 11 - 3) as i32).content_height(14).valign(gtk::Align::Center).build();
+    let level = gtk::DrawingArea::builder()
+        .content_width((SEGMENTS * 11 - 3) as i32)
+        .content_height(14)
+        .valign(gtk::Align::Center)
+        .build();
     level.update_property(&[gtk::accessible::Property::Label("Input level")]);
     let sound = Rc::new(Sound {
         column: column.clone(),
@@ -73,10 +77,14 @@ pub fn build() -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     line.append(&sound.volume);
     line.append(&sound.volume_value);
-    sound.volume.update_property(&[gtk::accessible::Property::Label("Output volume")]);
+    sound
+        .volume
+        .update_property(&[gtk::accessible::Property::Label("Output volume")]);
     group.append(&ui::row("Output volume", None, &line));
     sound.mute.set_valign(gtk::Align::Center);
-    sound.mute.update_property(&[gtk::accessible::Property::Label("Mute")]);
+    sound
+        .mute
+        .update_property(&[gtk::accessible::Property::Label("Mute")]);
     group.append(&ui::row("Mute", None, &sound.mute));
     let effects = config::get_bool(&config::read("sound"), "effects").unwrap_or(true);
     let status = ui::note("");
@@ -93,32 +101,19 @@ pub fn build() -> gtk::Widget {
         }
     });
     effects.update_property(&[gtk::accessible::Property::Label("Play sound effects")]);
-    group.append(&ui::row("Play sound effects", Some("Alerts and the screenshot shutter"), &effects));
-    // Sets are folders of alert.wav and shutter.wav in ~/.config/autark/sounds/; "default" is the one made in code.
-    let sets = autark_common::sounds::list();
-    let names: Vec<(&str, &str)> = sets.iter().map(|name| (name.as_str(), name.as_str())).collect();
-    let current = config::get_str(&config::read("sound"), "set").unwrap_or_else(|| autark_common::sounds::BUILT_IN.to_owned());
-    let picker = ui::choice(&names, &current, {
-        let status = status.clone();
-        move |set| {
-            let written = config::edit("sound", |document| config::set_in(document, "set", set));
-            status.set_visible(written.is_err());
-            if let Err(error) = written {
-                status.set_label(&error);
-            }
-        }
-    });
-    let preview = ui::button("Play", |_| autark_common::audio::play(autark_common::audio::Effect::Alert));
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    line.append(&picker);
-    line.append(&preview);
-    group.append(&ui::row("Sound set", Some("Folders of alert.wav and shutter.wav in ~/.config/autark/sounds/"), &line));
+    group.append(&ui::row(
+        "Play sound effects",
+        Some("Alerts and the screenshot shutter"),
+        &effects,
+    ));
     column.append(&group);
     column.append(&ui::section("Output", None, &sound.outputs));
 
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     line.append(&sound.level);
-    sound.mic.update_property(&[gtk::accessible::Property::Label("Input volume")]);
+    sound
+        .mic
+        .update_property(&[gtk::accessible::Property::Label("Input volume")]);
     line.append(&sound.mic);
     sound.inputs.append(&ui::row("Input level", None, &line));
     column.append(&ui::section("Input", None, &sound.inputs));
@@ -172,20 +167,32 @@ impl Sound {
             scale.connect_value_changed(move |scale| {
                 let Some(sound) = sound.upgrade() else { return };
                 if output {
-                    sound.volume_value.set_label(&format!("{:.0}%", scale.value()));
+                    sound
+                        .volume_value
+                        .set_label(&format!("{:.0}%", scale.value()));
                 }
                 if sound.syncing.get() {
                     return;
                 }
                 let snapshot = sound.snapshot.borrow();
-                let Some(id) = (if output { snapshot.default_output } else { snapshot.default_input }) else { return };
+                let Some(id) = (if output {
+                    snapshot.default_output
+                } else {
+                    snapshot.default_input
+                }) else {
+                    return;
+                };
                 if sound.pending.replace(Some((id, scale.value()))).is_some() {
                     return;
                 }
                 let pending = sound.pending.clone();
                 glib::timeout_add_local_once(Duration::from_millis(60), move || {
                     if let Some((id, value)) = pending.take() {
-                        wpctl(&["set-volume", &id.to_string(), &format!("{:.2}", value / 100.0)]);
+                        wpctl(&[
+                            "set-volume",
+                            &id.to_string(),
+                            &format!("{:.2}", value / 100.0),
+                        ]);
                     }
                 });
             });
@@ -243,14 +250,30 @@ impl Sound {
         }
         self.syncing.set(false);
 
-        let names = |devices: &[Device]| devices.iter().map(|device| (device.id, device.nick.clone(), device.kind)).collect::<Vec<_>>();
-        if (names(&snapshot.outputs), snapshot.default_output) != (names(&before.outputs), before.default_output) || before == Snapshot::default() {
+        let names = |devices: &[Device]| {
+            devices
+                .iter()
+                .map(|device| (device.id, device.nick.clone(), device.kind))
+                .collect::<Vec<_>>()
+        };
+        if (names(&snapshot.outputs), snapshot.default_output)
+            != (names(&before.outputs), before.default_output)
+            || before == Snapshot::default()
+        {
             ui::clear(&self.outputs);
-            for row in rows(&snapshot.outputs, snapshot.default_output, false, "No outputs") {
+            for row in rows(
+                &snapshot.outputs,
+                snapshot.default_output,
+                false,
+                "No outputs",
+            ) {
                 self.outputs.append(&row);
             }
         }
-        if (names(&snapshot.inputs), snapshot.default_input) != (names(&before.inputs), before.default_input) || before == Snapshot::default() {
+        if (names(&snapshot.inputs), snapshot.default_input)
+            != (names(&before.inputs), before.default_input)
+            || before == Snapshot::default()
+        {
             for row in self.input_rows.take() {
                 self.inputs.remove(&row);
             }
@@ -282,8 +305,11 @@ impl Sound {
             while let Ok(peak) = peaks.recv().await {
                 let Some(sound) = sound.upgrade() else { return };
                 // Shown in decibels, the bottom of the scale 60 dB down, as level meters are.
-                let level = ((20.0 * f64::from(peak.max(1e-6)).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
-                sound.shown_level.set(level.max(sound.shown_level.get() * 0.85));
+                let level =
+                    ((20.0 * f64::from(peak.max(1e-6)).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
+                sound
+                    .shown_level
+                    .set(level.max(sound.shown_level.get() * 0.85));
                 sound.level.queue_draw();
             }
         });
@@ -296,9 +322,14 @@ impl Sound {
         let label = ui::note(text);
         label.add_css_class("unavailable");
         label.set_wrap(true);
-        self.column.insert_child_after(&label, self.column.first_child().as_ref());
+        self.column
+            .insert_child_after(&label, self.column.first_child().as_ref());
         *self.unavailable.borrow_mut() = Some(label);
-        for widget in [self.volume.upcast_ref::<gtk::Widget>(), self.mute.upcast_ref(), self.mic.upcast_ref()] {
+        for widget in [
+            self.volume.upcast_ref::<gtk::Widget>(),
+            self.mute.upcast_ref(),
+            self.mic.upcast_ref(),
+        ] {
             widget.set_sensitive(false);
         }
     }
@@ -324,11 +355,22 @@ fn rows(devices: &[Device], default: Option<u32>, input: bool, none: &str) -> Ve
             name.set_hexpand(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             line.append(&name);
-            let kind = if input && device.kind == "Bluetooth" { "Bluetooth headset" } else { device.kind };
+            let kind = if input && device.kind == "Bluetooth" {
+                "Bluetooth headset"
+            } else {
+                device.kind
+            };
             line.append(&ui::note(kind));
-            let button = gtk::Button::builder().child(&line).css_classes(["row", "pick"]).build();
+            let button = gtk::Button::builder()
+                .child(&line)
+                .css_classes(["row", "app-row", "pick"])
+                .build();
             button.update_property(&[gtk::accessible::Property::Label(&device.nick)]);
-            button.update_state(&[gtk::accessible::State::Checked(if chosen { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False })]);
+            button.update_state(&[gtk::accessible::State::Checked(if chosen {
+                gtk::AccessibleTristate::True
+            } else {
+                gtk::AccessibleTristate::False
+            })]);
             let id = device.id.to_string();
             button.connect_clicked(move |_| wpctl(&["set-default", &id]));
             button.upcast()
@@ -340,7 +382,13 @@ fn rounded(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f64, ra
     use std::f64::consts::{FRAC_PI_2, PI};
     cr.new_sub_path();
     cr.arc(x + width - radius, y + radius, radius, -FRAC_PI_2, 0.0);
-    cr.arc(x + width - radius, y + height - radius, radius, 0.0, FRAC_PI_2);
+    cr.arc(
+        x + width - radius,
+        y + height - radius,
+        radius,
+        0.0,
+        FRAC_PI_2,
+    );
     cr.arc(x + radius, y + height - radius, radius, FRAC_PI_2, PI);
     cr.arc(x + radius, y + radius, radius, PI, PI + FRAC_PI_2);
     cr.close_path();

@@ -1,11 +1,17 @@
+/* Linen draws what it always did; Frost takes its window, header, section labels, groups and empty state from the
+   app sheet (`autark_common::app`) and only adds below what is Keys' own. */
+
 window.keys {
-  background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 13px;
 }
 
-window.keys .titlebar {
+window.keys:not(.frost) {
+  background-color: @surface;
+}
+
+window.keys:not(.frost) .titlebar {
   min-height: 0;
   padding: 0;
   background: none;
@@ -13,12 +19,12 @@ window.keys .titlebar {
   box-shadow: none;
 }
 
-.top {
+window:not(.frost) .titlebar.top {
   padding: 14px 16px;
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
-.top .title {
+window:not(.frost) .top .title {
   font-weight: 500;
 }
 
@@ -30,7 +36,7 @@ window.keys .titlebar {
   padding-top: 8px;
 }
 
-.heading {
+window:not(.frost) .heading {
   padding: 14px 0 6px;
   color: @text3;
   font-size: 11px;
@@ -38,7 +44,7 @@ window.keys .titlebar {
   letter-spacing: 0.04em;
 }
 
-.row {
+window:not(.frost) .row {
   min-height: 34px;
   border-bottom: 1px solid alpha(@text, 0.05);
 }
@@ -59,8 +65,9 @@ window.keys .titlebar {
   font-size: 12px;
 }
 
-.problem {
-  color: @danger;
+window.keys:not(.frost) .app-empty {
+  padding: 48px 24px;
+  color: @text3;
 }
 
 .foot {
@@ -69,27 +76,16 @@ window.keys .titlebar {
   color: @text3;
 }
 
-.listening {
-  color: @accent;
+/* Frost: what the sheet doesn't know about. */
+
+window.keys.frost .list {
+  padding: var(--space-2) var(--space-6) var(--space-5);
 }
 
-.notice {
-  padding: 10px 24px;
-  background-color: @accent_soft;
-  border-bottom: 1px solid alpha(@text, 0.08);
+window.keys.frost .heading {
+  margin: var(--space-3) var(--space-1) var(--space-1);
 }
 
-button.action {
-  min-height: 26px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 7px;
-  background-color: alpha(@text, 0.07);
-  background-image: none;
-  box-shadow: none;
-  color: @text;
-}
-
-button.action:hover {
-  background-color: alpha(@text, 0.12);
+window.keys.frost .cap {
+  background-color: @control;
 }

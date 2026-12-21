@@ -1,0 +1,112 @@
+/* The Scratchpad page: tabs, a bar of marks, and a text area of a little white on the island's black. */
+.island-scratchpad {
+  min-width: 0;
+}
+
+.island-pad-tab {
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-pad-tab.on {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+.island-pad-tab button {
+  min-height: 24px;
+  min-width: 0;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+  font-size: 12px;
+}
+
+.island-pad-tab button:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.island-pad-tab.on button:last-child {
+  padding: 0 4px;
+}
+
+.island-stage button.island-pad-tool {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.island-pad-frame {
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+
+textview.island-pad-text,
+textview.island-pad-text text {
+  background-color: transparent;
+  color: #ffffff;
+  font-size: 13px;
+}
+
+.island-scratchpad entry {
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-pad-p {
+  font-size: 13px;
+  color: #ffffff;
+}
+
+.island-pad-done {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.island-pad-h1 {
+  font-size: 18px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.island-pad-h2 {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.island-pad-h3 {
+  font-size: 13px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.island-pad-quote {
+  padding-left: 8px;
+  border-left: 3px solid rgba(255, 255, 255, 0.3);
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.island-pad-code {
+  font-family: monospace;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.island-pad-check {
+  min-width: 16px;
+  min-height: 16px;
+}

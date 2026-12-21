@@ -1,0 +1,83 @@
+/* The Calendar page: a month on the left, the agenda on the right, white on the island's black. */
+.island-calendar {
+  min-width: 0;
+}
+
+.island-stage button.island-cal-nav {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0 8px;
+}
+
+.island-cal-weekday {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.island-stage button.island-cal-day {
+  min-width: 0;
+  min-height: 0;
+  padding: 1px 0 0;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-cal-day:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.island-stage button.island-cal-day.other {
+  color: rgba(255, 255, 255, 0.35);
+}
+
+.island-stage button.island-cal-day.today {
+  border-color: rgba(255, 255, 255, 0.7);
+}
+
+.island-stage button.island-cal-day.selected {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.island-cal-number {
+  font-size: 12px;
+}
+
+.island-stage button.island-cal-event {
+  min-height: 0;
+  padding: 5px 7px;
+  border: none;
+  border-radius: 10px;
+  background-color: rgba(255, 255, 255, 0.08);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-cal-event:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.island-cal-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-cal-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.island-cal-tag.now {
+  background-color: #f0a030;
+  color: #000000;
+}

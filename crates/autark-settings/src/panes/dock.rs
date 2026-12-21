@@ -1,16 +1,18 @@
 //! Desktop & Dock: edits `dock.toml`, which the dock watches, and the widgets' "show on desktop" in the
 //! notification centre's own state file, which it watches too.
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use gtk::glib;
 use gtk::prelude::*;
 
-use super::shell;
 use crate::{bus, config, ui};
 
-#[zbus::proxy(interface = "org.autark.Notifications1", default_service = "org.autark.Notifications1", default_path = "/org/autark/Notifications")]
+#[zbus::proxy(
+    interface = "org.autark.Notifications1",
+    default_service = "org.autark.Notifications1",
+    default_path = "/org/autark/Notifications"
+)]
 trait Notifications {
     fn edit_widgets(&self) -> zbus::Result<()>;
 }
@@ -37,11 +39,17 @@ pub fn build() -> gtk::Widget {
     };
     let set = {
         let report = report.clone();
-        move |key: &'static str, value: toml_edit::Value| report(config::edit("dock", |document| config::set_in(document, key, value)))
+        move |key: &'static str, value: toml_edit::Value| {
+            report(config::edit("dock", |document| {
+                config::set_in(document, key, value)
+            }))
+        }
     };
 
     let dock = ui::group();
-    let size = config::get_int(&document, "size").unwrap_or(52).clamp(32, 80);
+    let size = config::get_int(&document, "size")
+        .unwrap_or(52)
+        .clamp(32, 80);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let value = gtk::Label::new(Some(&format!("{size} px")));
     value.add_css_class("value");
@@ -60,9 +68,15 @@ pub fn build() -> gtk::Widget {
     line.append(&value);
     dock.append(&ui::row("Size", None, &line));
 
-    for (key, label, fallback) in [("magnify", "Magnify icons on hover", true), ("dots", "Show dots under running apps", true)] {
+    for (key, label, fallback) in [
+        ("magnify", "Magnify icons on hover", true),
+        ("dots", "Show dots under running apps", true),
+    ] {
         let set = set.clone();
-        let switch = ui::switch(config::get_bool(&document, key).unwrap_or(fallback), move |on| set(key, on.into()));
+        let switch = ui::switch(
+            config::get_bool(&document, key).unwrap_or(fallback),
+            move |on| set(key, on.into()),
+        );
         dock.append(&ui::row(label, None, &switch));
     }
     let position = config::get_str(&document, "position").unwrap_or_else(|| "bottom".into());
@@ -75,12 +89,12 @@ pub fn build() -> gtk::Widget {
         let set = set.clone();
         move |on| set("autohide", on.into())
     });
-    dock.append(&ui::row("Hide and show the dock automatically", None, &autohide));
+    dock.append(&ui::row(
+        "Hide and show the dock automatically",
+        None,
+        &autohide,
+    ));
     column.append(&ui::section("Dock", None, &dock));
-    let shared: Rc<dyn Fn(Result<(), String>)> = Rc::new(report.clone());
-    column.append(&shell::dock_apps(&shared));
-    column.append(&shell::bar(&shared));
-    column.append(&shell::launcher(&shared));
 
     let desktop = ui::group();
     let widgets = config::state_path("widgets");
@@ -93,15 +107,31 @@ pub fn build() -> gtk::Widget {
             report(config::write_path(&widgets, &document));
         }
     });
-    desktop.append(&ui::row("Show widgets on the desktop", Some("The clock and the pinned note, from the notification centre’s Widgets"), &switch));
-    let edit = ui::button("Edit widgets…", move |_| {
-        let report = report.clone();
-        glib::spawn_future_local(async move {
-            let opened = async { NotificationsProxy::new(&bus::session().await?).await?.edit_widgets().await };
-            report(opened.await.map_err(|error| bus::message(error, "The notification centre (autark-notifyd)")));
+    desktop.append(&ui::row(
+        "Show widgets on the desktop",
+        Some("The clock and the pinned note, from the notification centre’s Widgets"),
+        &switch,
+    ));
+    let edit =
+        ui::button("Edit widgets…", move |_| {
+            let report = report.clone();
+            glib::spawn_future_local(async move {
+                let opened = async {
+                    NotificationsProxy::new(&bus::session().await?)
+                        .await?
+                        .edit_widgets()
+                        .await
+                };
+                report(opened.await.map_err(|error| {
+                    bus::message(error, "The notification centre (autark-notifyd)")
+                }));
+            });
         });
-    });
-    desktop.append(&ui::row("Widgets", Some("Choose them in the notification centre"), &edit));
+    desktop.append(&ui::row(
+        "Widgets",
+        Some("Choose them in the notification centre"),
+        &edit,
+    ));
     column.append(&ui::section("Desktop", None, &desktop));
     column.append(&status);
     page.upcast()

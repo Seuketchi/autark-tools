@@ -15,7 +15,10 @@ const PASSPHRASE_AGENT: &str = "/org/autark/Bar/Passphrase";
 /// In 100 × dBm: iwd reports level 0 at or above -60 dBm, 1 at or above -70, and 2 below.
 const LEVELS: [i16; 2] = [-6000, -7000];
 
-#[zbus::proxy(interface = "net.connman.iwd.Device", default_service = "net.connman.iwd")]
+#[zbus::proxy(
+    interface = "net.connman.iwd.Device",
+    default_service = "net.connman.iwd"
+)]
 trait Device {
     #[zbus(property)]
     fn powered(&self) -> zbus::Result<bool>;
@@ -23,11 +26,18 @@ trait Device {
     fn set_powered(&self, value: bool) -> zbus::Result<()>;
 }
 
-#[zbus::proxy(interface = "net.connman.iwd.Station", default_service = "net.connman.iwd")]
+#[zbus::proxy(
+    interface = "net.connman.iwd.Station",
+    default_service = "net.connman.iwd"
+)]
 trait Station {
     fn scan(&self) -> zbus::Result<()>;
     fn get_ordered_networks(&self) -> zbus::Result<Vec<(OwnedObjectPath, i16)>>;
-    fn register_signal_level_agent(&self, path: &ObjectPath<'_>, levels: &[i16]) -> zbus::Result<()>;
+    fn register_signal_level_agent(
+        &self,
+        path: &ObjectPath<'_>,
+        levels: &[i16],
+    ) -> zbus::Result<()>;
     #[zbus(property)]
     fn state(&self) -> zbus::Result<String>;
     #[zbus(property)]
@@ -36,7 +46,10 @@ trait Station {
     fn connected_network(&self) -> zbus::Result<OwnedObjectPath>;
 }
 
-#[zbus::proxy(interface = "net.connman.iwd.Network", default_service = "net.connman.iwd")]
+#[zbus::proxy(
+    interface = "net.connman.iwd.Network",
+    default_service = "net.connman.iwd"
+)]
 trait Network {
     fn connect(&self) -> zbus::Result<()>;
     #[zbus(property)]
@@ -109,20 +122,35 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
         .get_managed_objects()
         .await?
         .into_iter()
-        .find(|(_, interfaces)| interfaces.keys().any(|name| name.as_str() == "net.connman.iwd.Device"))
+        .find(|(_, interfaces)| {
+            interfaces
+                .keys()
+                .any(|name| name.as_str() == "net.connman.iwd.Device")
+        })
         .map(|(path, _)| path);
     let Some(path) = device else {
         let _ = updates.send(Update::Status(Wifi::Unavailable)).await;
         return Ok(true);
     };
-    let device = DeviceProxy::builder(&connection).path(path.clone()).build().await?;
+    let device = DeviceProxy::builder(&connection)
+        .path(path.clone())
+        .build()
+        .await?;
 
     let (levels, received_levels) = async_channel::unbounded();
-    connection.object_server().at(SIGNAL_AGENT, SignalAgent { levels }).await?;
+    connection
+        .object_server()
+        .at(SIGNAL_AGENT, SignalAgent { levels })
+        .await?;
     let passphrase = Arc::new(Mutex::new(None));
     connection
         .object_server()
-        .at(PASSPHRASE_AGENT, PassphraseAgent { passphrase: passphrase.clone() })
+        .at(
+            PASSPHRASE_AGENT,
+            PassphraseAgent {
+                passphrase: passphrase.clone(),
+            },
+        )
         .await?;
     AgentManagerProxy::new(&connection)
         .await?
@@ -143,11 +171,16 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
         if !on {
             station = None;
         } else if station.is_none() {
-            let proxy = StationProxy::builder(&connection).path(path.clone()).build().await?;
+            let proxy = StationProxy::builder(&connection)
+                .path(path.clone())
+                .build()
+                .await?;
             if proxy.state().await.is_ok() {
                 states = changes(proxy.receive_state_changed().await);
                 scans = changes(proxy.receive_scanning_changed().await);
-                let _ = proxy.register_signal_level_agent(&ObjectPath::try_from(SIGNAL_AGENT)?, &LEVELS).await;
+                let _ = proxy
+                    .register_signal_level_agent(&ObjectPath::try_from(SIGNAL_AGENT)?, &LEVELS)
+                    .await;
                 station = Some(proxy);
             }
         }
@@ -160,7 +193,10 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
             Some(station) => match station.state().await?.as_str() {
                 "connected" | "roaming" => {
                     let network = network(&connection, station.connected_network().await?).await?;
-                    Wifi::Connected { name: network.name().await?, bars: 3 - level.min(2) }
+                    Wifi::Connected {
+                        name: network.name().await?,
+                        bars: 3 - level.min(2),
+                    }
                 }
                 _ => Wifi::Disconnected,
             },
@@ -218,11 +254,17 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
     }
 }
 
-async fn network(connection: &zbus::Connection, path: OwnedObjectPath) -> zbus::Result<NetworkProxy<'static>> {
+async fn network(
+    connection: &zbus::Connection,
+    path: OwnedObjectPath,
+) -> zbus::Result<NetworkProxy<'static>> {
     NetworkProxy::builder(connection).path(path).build().await
 }
 
-async fn networks(connection: &zbus::Connection, station: &StationProxy<'_>) -> zbus::Result<Vec<Network>> {
+async fn networks(
+    connection: &zbus::Connection,
+    station: &StationProxy<'_>,
+) -> zbus::Result<Vec<Network>> {
     let mut found = Vec::new();
     for (path, signal) in station.get_ordered_networks().await? {
         let proxy = network(connection, path.clone()).await?;

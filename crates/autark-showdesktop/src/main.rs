@@ -15,7 +15,9 @@ fn main() {
     let toplevels = match toplevels::watch(move |all| *seen.borrow_mut() = all.to_vec()) {
         Ok(toplevels) => toplevels,
         Err(error) => {
-            eprintln!("autark-showdesktop: can't reach the compositor (is foreign-toplevel on in Wayfire?): {error}");
+            eprintln!(
+                "autark-showdesktop: can't reach the compositor (is foreign-toplevel on in Wayfire?): {error}"
+            );
             std::process::exit(1);
         }
     };
@@ -30,7 +32,15 @@ fn main() {
     }
     // Everything is hidden: restore what this hid, or everything when there's no record.
     let hidden = recalled();
-    let mut back: Vec<(&Window, bool)> = windows.iter().filter_map(|window| hidden.iter().find(|(app, title, _)| *app == window.app_id && *title == window.title).map(|(_, _, focused)| (window, *focused))).collect();
+    let mut back: Vec<(&Window, bool)> = windows
+        .iter()
+        .filter_map(|window| {
+            hidden
+                .iter()
+                .find(|(app, title, _)| *app == window.app_id && *title == window.title)
+                .map(|(_, _, focused)| (window, *focused))
+        })
+        .collect();
     if back.is_empty() {
         back = windows.iter().map(|window| (window, false)).collect();
     }
@@ -47,13 +57,25 @@ fn main() {
 }
 
 fn state_file() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     runtime.join("autark").join("showdesktop")
 }
 
 /// One line per window: app ID, title, whether it had focus. Window IDs change between runs, so these are how it finds them again.
 fn remember(windows: &[&Window]) {
-    let text: String = windows.iter().map(|window| format!("{}\t{}\t{}\n", window.app_id, window.title.replace(['\t', '\n'], " "), window.activated)).collect();
+    let text: String = windows
+        .iter()
+        .map(|window| {
+            format!(
+                "{}\t{}\t{}\n",
+                window.app_id,
+                window.title.replace(['\t', '\n'], " "),
+                window.activated
+            )
+        })
+        .collect();
     let path = state_file();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -67,7 +89,11 @@ fn recalled() -> Vec<(String, String, bool)> {
         .lines()
         .filter_map(|line| {
             let mut parts = line.split('\t');
-            Some((parts.next()?.to_owned(), parts.next()?.to_owned(), parts.next()? == "true"))
+            Some((
+                parts.next()?.to_owned(),
+                parts.next()?.to_owned(),
+                parts.next()? == "true",
+            ))
         })
         .collect()
 }

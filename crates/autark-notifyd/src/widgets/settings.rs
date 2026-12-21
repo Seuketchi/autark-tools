@@ -17,8 +17,13 @@ pub struct Settings {
 }
 
 /// Every widget that can be switched off, with its name in Edit widgets.
-pub const KINDS: [(&str, &str); 5] =
-    [("clock", "Clock and calendar"), ("battery", "Battery"), ("resources", "Resources"), ("kith", "Kith"), ("note", "Pinned note")];
+pub const KINDS: [(&str, &str); 5] = [
+    ("clock", "Clock and calendar"),
+    ("battery", "Battery"),
+    ("resources", "Resources"),
+    ("kith", "Kith"),
+    ("note", "Pinned note"),
+];
 
 impl Settings {
     pub fn shows(&self, kind: &str) -> bool {
@@ -39,7 +44,11 @@ impl Settings {
         let path = file();
         let result = toml::to_string(self)
             .map_err(std::io::Error::other)
-            .and_then(|text| path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, text)));
+            .and_then(|text| {
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&path, text))
+            });
         if let Err(err) = result {
             eprintln!("notifyd: saving {}: {err}", path.display());
         }
@@ -48,6 +57,8 @@ impl Settings {
 
 pub fn file() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state"));
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state"));
     state.join("autark/widgets.toml")
 }

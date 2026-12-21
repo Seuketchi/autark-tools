@@ -22,9 +22,13 @@ pub fn local_now() -> glib::DateTime {
 fn tick(now: Shared<glib::DateTime>) {
     let time = local_now();
     // Timed afresh each minute, so a late wake after sleep doesn't leave the clock behind.
-    let into_minute = u64::try_from(time.second()).unwrap_or(0) * 1000 + u64::try_from(time.microsecond()).unwrap_or(0) / 1000;
+    let into_minute = u64::try_from(time.second()).unwrap_or(0) * 1000
+        + u64::try_from(time.microsecond()).unwrap_or(0) / 1000;
     now.set(time);
-    glib::timeout_add_local_once(Duration::from_millis(60_050 - into_minute.min(60_000)), move || tick(now));
+    glib::timeout_add_local_once(
+        Duration::from_millis(60_050 - into_minute.min(60_000)),
+        move || tick(now),
+    );
 }
 
 /// The card: compact for the centre, larger for the desktop.
@@ -37,7 +41,11 @@ pub fn view(now: &Shared<glib::DateTime>, large: bool) -> gtk::Box {
     date.add_css_class("date");
     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
     text.set_hexpand(!large);
-    text.set_valign(if large { gtk::Align::Fill } else { gtk::Align::Center });
+    text.set_valign(if large {
+        gtk::Align::Fill
+    } else {
+        gtk::Align::Center
+    });
     text.append(&weekday);
     text.append(&time);
     text.append(&date);
@@ -46,7 +54,12 @@ pub fn view(now: &Shared<glib::DateTime>, large: bool) -> gtk::Box {
         time.set_valign(gtk::Align::Center);
     }
 
-    let calendar = gtk::Grid::builder().column_homogeneous(true).row_spacing(2).column_spacing(2).valign(gtk::Align::Center).build();
+    let calendar = gtk::Grid::builder()
+        .column_homogeneous(true)
+        .row_spacing(2)
+        .column_spacing(2)
+        .valign(gtk::Align::Center)
+        .build();
     calendar.add_css_class("calendar");
     calendar.set_hexpand(large);
 
@@ -61,9 +74,17 @@ pub fn view(now: &Shared<glib::DateTime>, large: bool) -> gtk::Box {
 
     let shown_day = Cell::new(0);
     now.watch(&card, move |_, now| {
-        weekday.set_label(&now.format("%A").map(|day| day.to_uppercase()).unwrap_or_default());
+        weekday.set_label(
+            &now.format("%A")
+                .map(|day| day.to_uppercase())
+                .unwrap_or_default(),
+        );
         time.set_label(&now.format("%H:%M").unwrap_or_default());
-        let format = if large { "%-d %B %Y" } else { "%-d %B %Y  ·  week %V" };
+        let format = if large {
+            "%-d %B %Y"
+        } else {
+            "%-d %B %Y  ·  week %V"
+        };
         date.set_label(&now.format(format).unwrap_or_default());
         let day = now.year() * 10_000 + now.month() * 100 + now.day_of_month();
         if shown_day.replace(day) != day {
@@ -85,7 +106,10 @@ fn fill_month(calendar: &gtk::Grid, now: &glib::DateTime) {
     let Ok(first) = glib::DateTime::from_local(now.year(), now.month(), 1, 0, 0, 0.0) else {
         return;
     };
-    let days = first.add_months(1).and_then(|next| next.add_days(-1)).map_or(30, |last| last.day_of_month());
+    let days = first
+        .add_months(1)
+        .and_then(|next| next.add_days(-1))
+        .map_or(30, |last| last.day_of_month());
     // Weeks start on Monday, day 1 of `day_of_week`.
     let offset = first.day_of_week() - 1;
     for day in 1..=days {

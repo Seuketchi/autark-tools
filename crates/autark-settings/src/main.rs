@@ -7,9 +7,11 @@ mod bus;
 mod config;
 mod icon;
 mod iwd;
+mod memory;
 mod panes;
 mod privileged;
 mod secrets;
+mod tasks;
 mod ui;
 mod wayfire;
 mod window;
@@ -21,12 +23,21 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id("org.autark.Settings").flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Settings")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
     let shell: Rc<RefCell<Option<Rc<window::Shell>>>> = Rc::default();
     app.connect_startup(|_| load_css());
     app.connect_command_line(move |app, command_line| {
-        let pane = command_line.arguments().get(1).and_then(|argument| argument.to_str().map(str::to_owned));
-        let shell = shell.borrow_mut().get_or_insert_with(|| window::Shell::new(app)).clone();
+        let pane = command_line
+            .arguments()
+            .get(1)
+            .and_then(|argument| argument.to_str().map(str::to_owned));
+        let shell = shell
+            .borrow_mut()
+            .get_or_insert_with(|| window::Shell::new(app))
+            .clone();
         match pane.as_deref() {
             Some(id) if panes::find(id).is_some() => shell.show(id),
             Some(id) => {
@@ -44,5 +55,5 @@ fn main() -> glib::ExitCode {
 }
 
 fn load_css() {
-    autark_common::theme::install(include_str!("settings.css"));
+    autark_common::app::install(include_str!("settings.css"));
 }

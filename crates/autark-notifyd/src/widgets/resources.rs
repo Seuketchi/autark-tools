@@ -11,7 +11,11 @@ use gtk::prelude::*;
 
 use crate::shared::Shared;
 
-#[zbus::proxy(interface = "org.autark.Stats1", default_service = "org.autark.Stats1", default_path = "/org/autark/Stats1")]
+#[zbus::proxy(
+    interface = "org.autark.Stats1",
+    default_service = "org.autark.Stats1",
+    default_path = "/org/autark/Stats1"
+)]
 pub trait Stats {
     fn watch(&self, interval_ms: u32) -> zbus::Result<()>;
     fn unwatch(&self) -> zbus::Result<()>;
@@ -80,7 +84,10 @@ pub fn view(feed: &Shared<Feed>) -> gtk::Box {
     let (cpu, cpu_meter) = row(&card, "CPU", "cpu");
     let (memory, memory_meter) = row(&card, "Memory", "memory");
     let (power, power_meter) = row(&card, "Power", "power");
-    let rows: Vec<gtk::Widget> = std::iter::successors(card.first_child(), |child| child.next_sibling()).skip(1).collect();
+    let rows: Vec<gtk::Widget> =
+        std::iter::successors(card.first_child(), |child| child.next_sibling())
+            .skip(1)
+            .collect();
     let note = gtk::Label::builder().xalign(0.0).wrap(true).build();
     note.add_css_class("detail");
     card.append(&note);
@@ -104,7 +111,14 @@ pub fn view(feed: &Shared<Feed>) -> gtk::Box {
         cpu.set_label(&format!("{:.0}%", snapshot.cpu.total));
         set_level(&cpu_meter, snapshot.cpu.total / 100.0);
         memory.set_label(&gigabytes(snapshot.memory.used));
-        set_level(&memory_meter, if snapshot.memory.total > 0 { snapshot.memory.used as f64 / snapshot.memory.total as f64 } else { 0.0 });
+        set_level(
+            &memory_meter,
+            if snapshot.memory.total > 0 {
+                snapshot.memory.used as f64 / snapshot.memory.total as f64
+            } else {
+                0.0
+            },
+        );
         let watts = snapshot.power.as_ref().map(|power| power.watts);
         power.set_label(&format!("{:.1} W", watts.unwrap_or(0.0)));
         // Twenty watts fills the bar: about what a laptop draws flat out.
@@ -119,7 +133,11 @@ fn gigabytes(bytes: u64) -> String {
 
 /// A labelled row and its meter under it.
 fn row(card: &gtk::Box, name: &str, kind: &str) -> (gtk::Label, gtk::DrawingArea) {
-    let label = gtk::Label::builder().label(name).xalign(0.0).hexpand(true).build();
+    let label = gtk::Label::builder()
+        .label(name)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
     let value = gtk::Label::builder().xalign(1.0).build();
     value.add_css_class("value");
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -129,6 +147,7 @@ fn row(card: &gtk::Box, name: &str, kind: &str) -> (gtk::Label, gtk::DrawingArea
     meter.add_css_class("meter");
     meter.add_css_class(kind);
     set_level(&meter, 0.0);
+    autark_common::theme::redraw_on_change(&meter);
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
     row.append(&line);
     row.append(&meter);
@@ -143,8 +162,20 @@ fn set_level(meter: &gtk::DrawingArea, level: f64) {
         let rounded = |cr: &gtk::cairo::Context, width: f64| {
             let radius = height / 2.0;
             cr.new_sub_path();
-            cr.arc(width - radius, radius, radius, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-            cr.arc(radius, radius, radius, std::f64::consts::FRAC_PI_2, 3.0 * std::f64::consts::FRAC_PI_2);
+            cr.arc(
+                width - radius,
+                radius,
+                radius,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                radius,
+                radius,
+                radius,
+                std::f64::consts::FRAC_PI_2,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            );
             cr.close_path();
         };
         autark_common::theme::set_source(cr, &autark_common::theme::look().palette.text, 0.08);

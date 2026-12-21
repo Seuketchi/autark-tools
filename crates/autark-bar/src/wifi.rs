@@ -1,5 +1,5 @@
 //! Wi-Fi: iwd over D-Bus (Autark's stack), else NetworkManager; hidden without a Wi-Fi device.
-//! Clicking opens the network list: turn Wi-Fi on or off, and join a network.
+//! The Control Center's Wi-Fi page is the network list: turn Wi-Fi on or off, and join a network.
 
 mod iwd;
 mod network_manager;
@@ -23,7 +23,10 @@ pub enum Wifi {
     Unavailable,
     Off,
     Disconnected,
-    Connected { name: String, bars: u8 },
+    Connected {
+        name: String,
+        bars: u8,
+    },
 }
 
 /// One network in the list. `id` is whatever the backend needs to join it.
@@ -46,7 +49,10 @@ pub enum Update {
 
 pub enum Command {
     Scan,
-    Connect { id: String, passphrase: Option<String> },
+    Connect {
+        id: String,
+        passphrase: Option<String>,
+    },
     SetPowered(bool),
 }
 
@@ -116,16 +122,32 @@ pub fn source() -> Source {
     Source { state, commands }
 }
 
-pub fn view(source: &Source) -> gtk::MenuButton {
-    let status = Rc::new(RefCell::new(Wifi::default()));
-    let icon = fan(16, {
-        let status = status.clone();
-        move || match &*status.borrow() {
-            Wifi::Connected { bars, .. } => *bars,
-            _ => 0,
-        }
-    });
+impl State {
+    pub fn status(&self) -> &Wifi {
+        &self.status
+    }
+}
 
+impl Source {
+    /// What the backend last said, for the Control Center's tile.
+    pub fn state(&self) -> &Shared<State> {
+        &self.state
+    }
+
+    /// Looks for networks again, as the Wi-Fi page is opened.
+    pub fn scan(&self) {
+        let _ = self.commands.try_send(Command::Scan);
+    }
+
+    /// Turns the radio on or off, as the switch in the network list does.
+    pub fn set_powered(&self, on: bool) {
+        let _ = self.commands.try_send(Command::SetPowered(on));
+    }
+}
+
+/// The Wi-Fi page of the Control Center: the switch, and the networks to join (a password asked under a secured one that was
+/// not joined before). It follows the backend for as long as it exists; [`Source::scan`] looks again when it is shown.
+pub fn panel(source: &Source) -> gtk::Box {
     let commands = source.commands.clone();
     let power = gtk::Switch::builder().valign(gtk::Align::Center).build();
     // Set while the switch is moved to match the backend, so that isn't sent back as a change.
@@ -147,6 +169,8 @@ pub fn view(source: &Source) -> gtk::MenuButton {
 
     let message = menu::caption("");
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    // Frost groups the rows in a card; Linen has no rule for it.
+    list.add_css_class("card");
     let networks = gtk::Box::new(gtk::Orientation::Vertical, 10);
     networks.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     networks.append(&menu::caption("Networks"));
@@ -157,23 +181,9 @@ pub fn view(source: &Source) -> gtk::MenuButton {
     panel.append(&header);
     panel.append(&networks);
 
-    let button = menu::button(&icon, &panel, &["icon"]);
-    if let Some(popover) = button.popover() {
-        let commands = commands.clone();
-        popover.connect_show(move |_| {
-            let _ = commands.try_send(Command::Scan);
-        });
-    }
-
     let join = Join::new(commands.clone());
     let shown = RefCell::new(None::<Vec<Network>>);
-    source.state.watch(&button, move |button, state| {
-        button.set_visible(state.status != Wifi::Unavailable);
-        button.set_tooltip_text(Some(&match &state.status {
-            Wifi::Connected { name, .. } => name.clone(),
-            Wifi::Off => "Wi-Fi: off".to_owned(),
-            _ => "Wi-Fi: not connected".to_owned(),
-        }));
+    source.state.watch(&panel, move |_, state| {
         syncing.set(true);
         power.set_active(state.status != Wifi::Off);
         syncing.set(false);
@@ -182,18 +192,21 @@ pub fn view(source: &Source) -> gtk::MenuButton {
         if let Some(name) = &state.failed {
             message.set_label(&format!("Couldn't join {name}"));
         }
-        *status.borrow_mut() = state.status.clone();
-        icon.queue_draw();
         let mut shown = shown.borrow_mut();
         if shown.as_ref() != Some(&state.networks) {
             show_networks(&list, &state.networks, &join, &commands);
             *shown = Some(state.networks.clone());
         }
     });
-    button
+    panel
 }
 
-fn show_networks(list: &gtk::Box, found: &[Network], join: &Join, commands: &async_channel::Sender<Command>) {
+fn show_networks(
+    list: &gtk::Box,
+    found: &[Network],
+    join: &Join,
+    commands: &async_channel::Sender<Command>,
+) {
     join.detach();
     while let Some(child) = list.first_child() {
         list.remove(&child);
@@ -212,7 +225,10 @@ fn show_networks(list: &gtk::Box, found: &[Network], join: &Join, commands: &asy
             if network.secured && !network.known {
                 join.show_after(row, &network.id);
             } else {
-                let _ = commands.try_send(Command::Connect { id: network.id.clone(), passphrase: None });
+                let _ = commands.try_send(Command::Connect {
+                    id: network.id.clone(),
+                    passphrase: None,
+                });
             }
         });
     }
@@ -252,7 +268,10 @@ struct Join {
 
 impl Join {
     fn new(commands: async_channel::Sender<Command>) -> Self {
-        let entry = gtk::PasswordEntry::builder().show_peek_icon(true).hexpand(true).build();
+        let entry = gtk::PasswordEntry::builder()
+            .show_peek_icon(true)
+            .hexpand(true)
+            .build();
         entry.set_placeholder_text(Some("Password"));
         let button = gtk::Button::with_label("Join");
         button.add_css_class("join");
@@ -260,7 +279,11 @@ impl Join {
         widget.add_css_class("join-row");
         widget.append(&entry);
         widget.append(&button);
-        let join = Self { widget, entry, network: Rc::default() };
+        let join = Self {
+            widget,
+            entry,
+            network: Rc::default(),
+        };
         let submit = {
             let join = join.clone();
             move || {
@@ -269,7 +292,10 @@ impl Join {
                     return;
                 };
                 if !passphrase.is_empty() {
-                    let _ = commands.try_send(Command::Connect { id, passphrase: Some(passphrase) });
+                    let _ = commands.try_send(Command::Connect {
+                        id,
+                        passphrase: Some(passphrase),
+                    });
                 }
                 join.entry.set_text("");
                 join.detach();
@@ -314,7 +340,9 @@ fn fan(size: i32, bars: impl Fn() -> u8 + 'static) -> gtk::DrawingArea {
         .content_height(size)
         .valign(gtk::Align::Center)
         .build();
-    icon.set_draw_func(move |area, cr, width, height| draw_fan(area, cr, width.min(height), bars()));
+    icon.set_draw_func(move |area, cr, width, height| {
+        draw_fan(area, cr, width.min(height), bars())
+    });
     icon
 }
 
@@ -327,7 +355,14 @@ fn draw_fan(area: &gtk::DrawingArea, cr: &Context, size: i32, bars: u8) {
     cr.set_line_cap(LineCap::Round);
 
     // Each arc spans from (12 - half, y) to (12 + half, y) on a circle of the given radius.
-    for (index, (half, y, radius)) in [(3.5_f64, 15.5_f64, 5.0_f64), (7.0, 12.0, 10.0), (10.0, 8.5, 15.0)].into_iter().enumerate() {
+    for (index, (half, y, radius)) in [
+        (3.5_f64, 15.5_f64, 5.0_f64),
+        (7.0, 12.0, 10.0),
+        (10.0, 8.5, 15.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let centre = y + (radius * radius - half * half).sqrt();
         let start = (y - centre).atan2(-half);
         cr.new_sub_path();

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=File Manager
+Comment=Browse, open and organise files
+Exec=autark-files %U
+Icon=autark-files
+StartupWMClass=org.autark.Files
+Terminal=false
+Categories=Utility;FileManager;
+MimeType=inode/directory;

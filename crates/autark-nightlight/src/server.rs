@@ -24,7 +24,13 @@ impl Shared {
         if on == scheduled {
             self.manual = None;
         } else {
-            let until = self.config.nights(now).iter().flat_map(|(start, end)| [*start, *end]).filter(|time| *time > now).min();
+            let until = self
+                .config
+                .nights(now)
+                .iter()
+                .flat_map(|(start, end)| [*start, *end])
+                .filter(|time| *time > now)
+                .min();
             self.manual = Some((on, until));
         }
     }
@@ -85,7 +91,12 @@ impl NightLight {
     async fn night(&self) -> (i64, i64) {
         let now = Local::now();
         let shared = self.shared.lock().unwrap();
-        shared.config.nights(now).into_iter().find(|(_, end)| *end > now).map_or((0, 0), |(start, end)| (start.timestamp(), end.timestamp()))
+        shared
+            .config
+            .nights(now)
+            .into_iter()
+            .find(|(_, end)| *end > now)
+            .map_or((0, 0), |(start, end)| (start.timestamp(), end.timestamp()))
     }
 
     /// When it next turns on or off by itself, in Unix seconds; 0 when it won't (no schedule).
@@ -95,7 +106,13 @@ impl NightLight {
         let shared = self.shared.lock().unwrap();
         let next = match shared.manual {
             Some((_, until)) => until,
-            None => shared.config.nights(now).iter().flat_map(|(start, end)| [*start, *end]).filter(|time| *time > now).min(),
+            None => shared
+                .config
+                .nights(now)
+                .iter()
+                .flat_map(|(start, end)| [*start, *end])
+                .filter(|time| *time > now)
+                .min(),
         };
         next.map_or(0, |time| time.timestamp())
     }

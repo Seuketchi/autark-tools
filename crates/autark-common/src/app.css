@@ -1,0 +1,740 @@
+/* The Frost app sheet: what makes every Autark app window one family with the shell (the bar's panels, Control
+   Center, the Island, the dock and Settings). `app::install` loads it after the tokens and the lengths, and before
+   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost; under Linen it is not loaded at all, so
+   Linen draws what it always did. Only app processes load it, so the unscoped rules below (tooltip, popover,
+   window.dialog.alert) never reach the shell. Colours are tokens, lengths var(); the one exception is `.app-hud`,
+   the Island's black material with white on it in both modes. The knob of a switch or slider is white in both modes
+   as in Control Center, and the "now" tag is black on orange as in the Island: those are the `white` and `black`
+   keywords.
+
+   Classes:
+     window.autark-app   an app window or dialog (`app::adopt` adds it): rounded corners, clear background
+     .dark               on an adopted window while the look is dark (`app::adopt` keeps it)
+     .app-header         the one toolbar row under the window's top edge, 52 px (`app::Header`)
+     .compact            on .app-header: 38 px, for small utility windows
+     .app-title          the window's title in the header, bold 13 px
+     .app-subtitle       a quieter line under or beside the title
+     .app-sidebar        the sidebar, on glass
+     .app-section        a section label: 11 px semibold uppercase (`app::section`)
+     .app-content        the main area, on the window's ground
+     .app-search         a search field as a capsule
+     entry               a text field: control fill, no border, an accent ring while typing in it
+     .app-field          the same look for a multi-line field: on a scrolledwindow holding a textview
+     dropdown            a pick-one field: a control-filled button (the button rule), its list on the popover glass
+     button              a control-filled button, no border
+     .primary            on a button: accent fill
+     .destructive        on a button: danger text
+     .flat               on a button: no fill until hovered
+     .app-segmented      a row of linked toggle buttons, the checked one raised
+     .app-card           a card on the window: surface, hairline, card radius
+     .app-group          grouped rows: an .app-card whose .app-row children are split by hairlines
+     .app-row            a row in a group
+     .app-list           a list whose selected row is filled with the accent
+     scale               a slider: track groove, accent fill, white round knob
+     switch              accent when on, white knob in both modes
+     spinbutton          a number field with steppers
+     .app-stepper        the same look for a hand-built stepper
+     popover             a popover or menu on the bar panels' glass
+     tooltip             the dock's glass capsule
+     window.dialog.alert an alert, as a panel
+     window.dialog.message the same, as GTK 4.22 names it
+     .app-empty          an empty state: icon, caption and a primary button
+     .app-hud            media controls over pictures and video: the Island's black, white glyphs
+     .app-day            a calendar day pill, as the Island's calendar draws one
+     .today              on .app-day: ringed
+     .selected           on .app-day: filled
+     .other              on .app-day: a day of the next or last month, dimmed
+     .event              on .app-day: a day with something on, a dot under the number
+     .app-event          an event chip in a calendar
+     .now                on an .app-tag: what is happening now
+     .app-tag            a small capsule label in a chip */
+
+/* Window */
+
+window.autark-app {
+  background-color: transparent;
+  border-radius: var(--radius-window);
+  color: @text;
+}
+
+window.autark-app .titlebar:not(.app-header) {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+}
+
+.app-content {
+  background-color: @ground;
+}
+
+/* Header */
+
+/* Doubled, and under the window, to outrank an app's own `window.<app> .titlebar` (GTK puts `.titlebar` on the
+   header when it is the window's titlebar). */
+window.autark-app .app-header.app-header {
+  min-height: 52px;
+  padding: 0 var(--space-3) 0 var(--space-2);
+  background-color: @ground;
+  border: none;
+  box-shadow: inset 0 -1px alpha(@text, 0.08);
+  color: @text;
+}
+
+window.autark-app .app-header.app-header.compact {
+  min-height: 38px;
+}
+
+.app-header > * > box {
+  border-spacing: var(--space-2);
+}
+
+.app-header button {
+  min-height: 28px;
+}
+
+.app-header.compact button {
+  min-height: 24px;
+}
+
+.app-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: @text;
+}
+
+.app-subtitle {
+  font-size: 11px;
+  color: @text2;
+}
+
+/* Sidebar */
+
+.app-sidebar {
+  padding: var(--space-2) var(--space-3);
+  background-color: @glass_thick;
+  border-right: 1px solid alpha(@text, 0.08);
+  color: @text;
+}
+
+.app-sidebar list,
+.app-sidebar listview {
+  background: none;
+}
+
+.app-sidebar row {
+  min-height: var(--row-height);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+}
+
+.app-sidebar row:hover {
+  background-color: @control;
+}
+
+/* `:hover` too, so a picked row under the pointer stays the accent: the hover rules above are as specific as the plain
+   `:selected` ones would be, and come later. */
+.app-sidebar row:selected,
+.app-sidebar row:selected:hover,
+list.app-list row:selected,
+list.app-list row:selected:hover,
+listview.app-list row:selected,
+listview.app-list row:selected:hover {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+.app-sidebar row:selected:backdrop,
+list.app-list row:selected:backdrop,
+listview.app-list row:selected:backdrop {
+  background-color: @selection_inactive;
+  color: @text;
+}
+
+.app-sidebar row:selected image,
+.app-sidebar row:selected label,
+list.app-list row:selected image,
+list.app-list row:selected label,
+listview.app-list row:selected label {
+  color: inherit;
+}
+
+.app-section {
+  margin: var(--space-3) var(--space-2) var(--space-1);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: @text2;
+}
+
+list.app-list,
+listview.app-list {
+  background: none;
+  color: @text;
+}
+
+list.app-list row,
+listview.app-list row {
+  min-height: var(--row-height);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+}
+
+list.app-list row:hover,
+listview.app-list row:hover {
+  background-color: @control;
+}
+
+/* Fields: every entry, and the opt-in .app-field for a short multi-line one (a big editor stays plain). The
+   unscoped `entry` is the lowest rule there is, so .app-search and an app's own fields win over it. */
+
+entry,
+.app-field {
+  min-height: 28px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: @control;
+  box-shadow: none;
+  outline: none;
+  color: @text;
+}
+
+entry:focus-within {
+  box-shadow: 0 0 0 2px alpha(@accent, 0.45);
+}
+
+.app-field textview {
+  padding: var(--space-1) var(--space-2);
+  background: none;
+}
+
+.app-field textview text {
+  background: none;
+}
+
+dropdown popover listview {
+  background: none;
+}
+
+dropdown popover listview row {
+  min-height: var(--row-height);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  background: none;
+}
+
+dropdown popover listview row:hover,
+dropdown popover listview row:selected {
+  background-color: @card_on_glass;
+}
+
+/* Search */
+
+entry.app-search,
+searchbar entry,
+window.autark-app searchentry {
+  min-height: 28px;
+  padding: 0 var(--space-3) 0 var(--space-2);
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: @control;
+  box-shadow: none;
+  outline: none;
+  color: @text;
+}
+
+entry.app-search:focus-within,
+window.autark-app searchentry:focus-within {
+  outline: none;
+  box-shadow: none;
+}
+
+entry.app-search image,
+window.autark-app searchentry image {
+  color: @text3;
+}
+
+/* Buttons */
+
+window.autark-app button,
+popover button {
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: @control;
+  background-image: none;
+  box-shadow: none;
+  outline-color: alpha(@accent, 0.5);
+  color: @text;
+}
+
+window.autark-app button:hover,
+popover button:hover {
+  background-color: @control_hover;
+}
+
+window.autark-app button:active,
+window.autark-app button:checked {
+  background-color: @control_hover;
+}
+
+window.autark-app button:disabled {
+  opacity: 0.45;
+}
+
+window.autark-app button.image-button {
+  min-width: 28px;
+  padding: 0;
+}
+
+window.autark-app button.primary,
+window.autark-app button.suggested-action,
+popover button.primary {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.autark-app button.primary:hover,
+window.autark-app button.suggested-action:hover,
+popover button.primary:hover {
+  background-color: @accent;
+  filter: brightness(1.06);
+}
+
+window.autark-app button.destructive,
+window.autark-app button.destructive-action,
+popover button.destructive {
+  color: @danger;
+}
+
+window.autark-app button.flat,
+popover button.flat {
+  background: none;
+}
+
+window.autark-app button.flat:hover,
+popover button.flat:hover {
+  background-color: @control;
+}
+
+/* Segmented */
+
+.app-segmented {
+  padding: 2px;
+  border-radius: var(--radius-control);
+  background-color: @control;
+  border-spacing: 0;
+}
+
+window.autark-app .app-segmented button {
+  min-height: 24px;
+  padding: 0 var(--space-3);
+  border-radius: 4px;
+  background: none;
+  font-size: 12px;
+}
+
+window.autark-app .app-segmented button:hover {
+  background-color: alpha(@text, 0.05);
+}
+
+window.autark-app .app-segmented button:checked {
+  background-color: @surface;
+  box-shadow: 0 1px 2px alpha(@shadow, 0.14);
+  font-weight: 600;
+}
+
+/* In dark the surface is darker than the track: the picked segment goes a step lighter instead. */
+window.autark-app.dark .app-segmented button:checked {
+  background-color: alpha(@text, 0.16);
+  box-shadow: none;
+}
+
+/* Cards, groups and rows */
+
+.app-card,
+.app-group {
+  border-radius: var(--radius-card);
+  background-color: @surface;
+  border: 1px solid alpha(@text, 0.08);
+}
+
+.app-card {
+  padding: var(--space-3) var(--space-4);
+}
+
+/* In dark the surface is a near neighbour of the ground: a lighter fill keeps the card in view. */
+window.autark-app.dark .app-card,
+window.autark-app.dark .app-group {
+  background-color: @raised;
+  border-color: alpha(@text, 0.10);
+}
+
+.app-group > .app-row {
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid alpha(@text, 0.08);
+}
+
+.app-group > .app-row:last-child {
+  border-bottom: none;
+}
+
+.app-row {
+  min-height: 44px;
+  padding: 0 var(--space-4);
+}
+
+/* Sliders */
+
+window.autark-app scale trough,
+popover scale trough {
+  min-height: 5px;
+  border: none;
+  border-radius: 3px;
+  background-color: @track;
+}
+
+window.autark-app scale highlight,
+popover scale highlight {
+  margin: 0;
+  border: none;
+  border-radius: 3px;
+  background-color: @accent;
+}
+
+window.autark-app scale slider,
+popover scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: -6px;
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: white;
+  background-image: none;
+  box-shadow: 0 0 0 0.5px alpha(@shadow, 0.12), 0 1px 3px alpha(@shadow, 0.35);
+}
+
+/* Switch */
+
+window.autark-app switch,
+popover switch {
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: @track;
+  background-image: none;
+  box-shadow: none;
+  outline-color: alpha(@accent, 0.4);
+}
+
+window.autark-app switch:checked,
+popover switch:checked {
+  background-color: @accent;
+}
+
+window.autark-app switch image,
+popover switch image {
+  color: transparent;
+}
+
+window.autark-app switch slider,
+popover switch slider {
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: white;
+  background-image: none;
+  box-shadow: 0 1px 3px alpha(@shadow, 0.3);
+}
+
+/* Steppers */
+
+window.autark-app spinbutton,
+.app-stepper {
+  min-height: 28px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: @control;
+  background-image: none;
+  box-shadow: none;
+  color: @text;
+  font-feature-settings: "tnum";
+}
+
+window.autark-app spinbutton > text {
+  padding: 0 var(--space-2);
+  background: none;
+}
+
+window.autark-app spinbutton > button,
+window.autark-app .app-stepper > button {
+  min-width: 24px;
+  min-height: 24px;
+  margin: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background-color: transparent;
+}
+
+window.autark-app spinbutton > button:hover,
+window.autark-app .app-stepper > button:hover {
+  background-color: @control_hover;
+}
+
+/* Popovers and menus: the bar panels' glass */
+
+popover > contents,
+popover.menu > contents {
+  padding: var(--space-3);
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-panel);
+  background-color: @glass;
+  box-shadow: var(--shadow-panel);
+  color: @text;
+}
+
+popover > arrow,
+popover.menu > arrow {
+  background: none;
+  border: none;
+  min-width: 0;
+  min-height: 0;
+}
+
+popover.menu modelbutton {
+  min-height: var(--row-height);
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+}
+
+popover.menu modelbutton:hover {
+  background-color: @card_on_glass;
+}
+
+popover.menu separator {
+  margin: var(--space-1) var(--space-2);
+  background-color: alpha(@text, 0.08);
+}
+
+/* Tooltips: the dock's glass capsule */
+
+tooltip {
+  padding: 4px 12px;
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: @glass;
+  box-shadow: inset 0 0 0 1px @glass_edge, 0 0 0 1px @glass_line;
+  color: @text;
+}
+
+tooltip > box > label {
+  color: @text;
+}
+
+/* Alerts: GTK's alert window (`window.dialog.message` in GTK 4.22, `.alert` in other releases), as a panel */
+
+window.dialog.alert,
+window.dialog.message {
+  border-radius: var(--radius-panel);
+  background-color: @glass;
+  color: @text;
+}
+
+window.dialog.alert .titlebar,
+window.dialog.message .titlebar {
+  min-height: 0;
+  border: none;
+  background: none;
+}
+
+window.dialog.alert .message-area,
+window.dialog.message .message-area {
+  padding: var(--space-5) var(--space-5) var(--space-2);
+}
+
+window.dialog.alert label.title,
+window.dialog.message label.title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+window.dialog.alert .dialog-action-area,
+window.dialog.message .dialog-action-area {
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  border-spacing: var(--space-2);
+  border: none;
+}
+
+window.dialog.alert .dialog-action-area button,
+window.dialog.message .dialog-action-area button {
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: @control;
+  background-image: none;
+  box-shadow: none;
+  color: @text;
+}
+
+window.dialog.alert .dialog-action-area button:hover,
+window.dialog.message .dialog-action-area button:hover {
+  background-color: @control_hover;
+}
+
+window.dialog.alert .dialog-action-area button.suggested-action,
+window.dialog.message .dialog-action-area button.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.dialog.alert .dialog-action-area button.destructive-action,
+window.dialog.message .dialog-action-area button.destructive-action {
+  color: @danger;
+}
+
+/* Empty state */
+
+.app-empty {
+  padding: var(--space-6);
+  border-spacing: var(--space-3);
+  color: @text3;
+}
+
+.app-empty image {
+  -gtk-icon-size: 48px;
+  color: @faint;
+}
+
+.app-empty > label {
+  font-size: 13px;
+  color: @text2;
+}
+
+/* Media controls: the Island's and Control Center's black, in light and dark alike */
+
+.app-hud {
+  padding: 8px 12px;
+  border-radius: 14px;
+  background-color: #000000;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.app-hud label {
+  color: #ffffff;
+}
+
+window.autark-app .app-hud button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+
+window.autark-app .app-hud button:hover {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+window.autark-app .app-hud button.flat {
+  background: none;
+}
+
+window.autark-app .app-hud scale trough {
+  min-height: 4px;
+  border-radius: 2px;
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+window.autark-app .app-hud scale highlight {
+  border-radius: 2px;
+  background-color: #ffffff;
+}
+
+window.autark-app .app-hud scale slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -6px;
+  border-radius: 7px;
+  background-color: #ffffff;
+  box-shadow: none;
+}
+
+/* Calendar days: the Island calendar's pills, in the window's colours */
+
+window.autark-app button.app-day,
+.app-day {
+  min-width: 28px;
+  min-height: 24px;
+  padding: 1px 0 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-capsule);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-feature-settings: "tnum";
+}
+
+window.autark-app button.app-day:hover {
+  background-color: @control;
+}
+
+window.autark-app button.app-day.other,
+.app-day.other {
+  color: @faint;
+}
+
+window.autark-app button.app-day.today,
+.app-day.today {
+  border-color: alpha(@text, 0.7);
+}
+
+window.autark-app button.app-day.selected,
+.app-day.selected {
+  background-color: @text;
+  color: @surface;
+}
+
+window.autark-app button.app-day.event,
+.app-day.event {
+  background-image: radial-gradient(circle closest-side, @accent 70%, transparent 100%);
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+  background-position: 50% 92%;
+}
+
+window.autark-app button.app-event,
+.app-event {
+  min-height: 0;
+  padding: 5px 7px;
+  border: none;
+  border-radius: var(--radius-card);
+  background-color: @control;
+  color: @text;
+}
+
+window.autark-app button.app-event:hover {
+  background-color: @control_hover;
+}
+
+.app-tag {
+  padding: 0 6px;
+  border-radius: var(--radius-capsule);
+  background-color: @control_hover;
+  color: @text;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.app-tag.now {
+  background-color: @sys_orange;
+  color: black;
+}

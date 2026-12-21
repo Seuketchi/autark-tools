@@ -7,9 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "capture", "style"] }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "style", "launch"] }
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
 gtk4-layer-shell = "0.8.1"
+rqrr = { version = "0.11.0", default-features = false }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
@@ -20,3 +21,6 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [build-dependencies]
 cc = "1.2.56"
+
+[dev-dependencies]
+qrcode = { version = "0.14.1", default-features = false }

@@ -1,0 +1,12 @@
+# Copy to autark/config/systemd/user/autark-reclaim.service (M4-10).
+[Unit]
+Description=Free up space: Autark's AUTO tier
+
+[Service]
+Type=oneshot
+# A dry run: it only writes ~/.local/state/autark/reclaim.log with what it would remove. After reading that log, make
+# the line `ExecStart=/usr/bin/autark-reclaim --auto --apply` to let it delete.
+ExecStart=/usr/bin/autark-reclaim --auto
+Slice=background.slice
+Nice=19
+IOSchedulingClass=idle

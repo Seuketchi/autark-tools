@@ -71,7 +71,9 @@ impl Device {
     /// How to call it: the model, else the vendor and the ID.
     pub fn title(&self) -> String {
         match (self.model.is_empty(), self.vendor.is_empty()) {
-            (false, false) if !self.model.starts_with(&self.vendor) => format!("{} {}", short_vendor(&self.vendor), self.model),
+            (false, false) if !self.model.starts_with(&self.vendor) => {
+                format!("{} {}", short_vendor(&self.vendor), self.model)
+            }
             (false, _) => self.model.clone(),
             (true, false) => format!("{} ({})", short_vendor(&self.vendor), self.id),
             _ => self.id.clone(),
@@ -81,7 +83,17 @@ impl Device {
 
 /// `Intel Corporation` as `Intel`, and so on, for a line that has to fit.
 fn short_vendor(vendor: &str) -> String {
-    for suffix in [" Corporation", " Corp.", " Corp", ", Inc.", " Inc.", " Co., Ltd.", " Ltd.", " Technology", " Semiconductor"] {
+    for suffix in [
+        " Corporation",
+        " Corp.",
+        " Corp",
+        ", Inc.",
+        " Inc.",
+        " Co., Ltd.",
+        " Ltd.",
+        " Technology",
+        " Semiconductor",
+    ] {
         if let Some(short) = vendor.strip_suffix(suffix) {
             return short.to_owned();
         }
@@ -133,7 +145,10 @@ fn pci_class(class: u32) -> Class {
 
 /// A USB device's kind, from its interfaces' classes (`:030100:0e0100:`): the most telling one wins.
 fn usb_class(interfaces: &str) -> Class {
-    let classes: Vec<&str> = interfaces.split(':').filter(|part| part.len() >= 6).collect();
+    let classes: Vec<&str> = interfaces
+        .split(':')
+        .filter(|part| part.len() >= 6)
+        .collect();
     let has = |wanted: &str| classes.iter().any(|class| class.starts_with(wanted));
     if has("0e") {
         Class::Camera
@@ -155,7 +170,10 @@ fn usb_class(interfaces: &str) -> Class {
 }
 
 fn name(env: &HashMap<String, String>, database: &str, descriptor: &str) -> String {
-    env.get(database).or_else(|| env.get(descriptor)).map(|name| name.replace('_', " ")).unwrap_or_default()
+    env.get(database)
+        .or_else(|| env.get(descriptor))
+        .map(|name| name.replace('_', " "))
+        .unwrap_or_default()
 }
 
 pub fn devices_from(records: &[Record]) -> Vec<Device> {
@@ -165,12 +183,18 @@ pub fn devices_from(records: &[Record]) -> Vec<Device> {
         let subsystem = env.get("SUBSYSTEM").map(String::as_str);
         match (subsystem, env.get("DEVTYPE").map(String::as_str)) {
             (Some("pci"), _) => {
-                let class = env.get("PCI_CLASS").and_then(|class| u32::from_str_radix(class, 16).ok()).map_or(Class::Other, pci_class);
+                let class = env
+                    .get("PCI_CLASS")
+                    .and_then(|class| u32::from_str_radix(class, 16).ok())
+                    .map_or(Class::Other, pci_class);
                 devices.push(Device {
                     path: record.path.clone(),
                     bus: Bus::Pci,
                     address: env.get("PCI_SLOT_NAME").cloned().unwrap_or_default(),
-                    id: env.get("PCI_ID").map(|id| id.to_lowercase()).unwrap_or_default(),
+                    id: env
+                        .get("PCI_ID")
+                        .map(|id| id.to_lowercase())
+                        .unwrap_or_default(),
                     vendor: name(env, "ID_VENDOR_FROM_DATABASE", "ID_VENDOR"),
                     model: name(env, "ID_MODEL_FROM_DATABASE", "ID_MODEL"),
                     class,
@@ -179,10 +203,23 @@ pub fn devices_from(records: &[Record]) -> Vec<Device> {
                 });
             }
             (Some("usb"), Some("usb_device")) => {
-                let id = env.get("PRODUCT").map(|product| product.split('/').take(2).map(|part| format!("{part:0>4}")).collect::<Vec<_>>().join(":")).unwrap_or_default();
+                let id = env
+                    .get("PRODUCT")
+                    .map(|product| {
+                        product
+                            .split('/')
+                            .take(2)
+                            .map(|part| format!("{part:0>4}"))
+                            .collect::<Vec<_>>()
+                            .join(":")
+                    })
+                    .unwrap_or_default();
                 let mut class = usb_class(env.get("ID_USB_INTERFACES").map_or("", String::as_str));
                 // The root hub of a controller is part of the controller.
-                if env.get("ID_MODEL").is_some_and(|model| model.contains("Host_Controller")) {
+                if env
+                    .get("ID_MODEL")
+                    .is_some_and(|model| model.contains("Host_Controller"))
+                {
                     class = Class::Bridge;
                 }
                 devices.push(Device {
@@ -203,11 +240,18 @@ pub fn devices_from(records: &[Record]) -> Vec<Device> {
     // A USB device is run by its interfaces' drivers, and found by their modaliases.
     for record in records {
         let env = &record.env;
-        if env.get("SUBSYSTEM").map(String::as_str) != Some("usb") || env.get("DEVTYPE").map(String::as_str) != Some("usb_interface") {
+        if env.get("SUBSYSTEM").map(String::as_str) != Some("usb")
+            || env.get("DEVTYPE").map(String::as_str) != Some("usb_interface")
+        {
             continue;
         }
-        let Some(parent) = record.path.rsplit_once('/').map(|(parent, _)| parent) else { continue };
-        if let Some(device) = devices.iter_mut().find(|device| device.bus == Bus::Usb && device.path == parent) {
+        let Some(parent) = record.path.rsplit_once('/').map(|(parent, _)| parent) else {
+            continue;
+        };
+        if let Some(device) = devices
+            .iter_mut()
+            .find(|device| device.bus == Bus::Usb && device.path == parent)
+        {
             if let Some(driver) = env.get("DRIVER")
                 && !device.drivers.contains(driver)
             {
@@ -224,8 +268,14 @@ pub fn devices_from(records: &[Record]) -> Vec<Device> {
 
 /// The devices as udev knows them now.
 pub fn read() -> Vec<Device> {
-    let output = Command::new("udevadm").args(["info", "--export-db"]).output();
-    output.ok().filter(|output| output.status.success()).map(|output| devices_from(&parse_db(&String::from_utf8_lossy(&output.stdout)))).unwrap_or_default()
+    let output = Command::new("udevadm")
+        .args(["info", "--export-db"])
+        .output();
+    output
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| devices_from(&parse_db(&String::from_utf8_lossy(&output.stdout))))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -298,17 +348,36 @@ E: ID_USB_INTERFACES=:0e0100:0e0200:
         let devices = devices_from(&parse_db(DB));
         let find = |id: &str| devices.iter().find(|device| device.id == id).unwrap();
         let gpu = find("8086:a7a8");
-        assert_eq!((gpu.class, gpu.drivers.as_slice(), gpu.address.as_str()), (Class::Graphics, &["i915".to_owned()][..], "0000:00:02.0"));
+        assert_eq!(
+            (gpu.class, gpu.drivers.as_slice(), gpu.address.as_str()),
+            (Class::Graphics, &["i915".to_owned()][..], "0000:00:02.0")
+        );
         assert_eq!(gpu.title(), "Intel Raptor Lake-P [UHD Graphics]");
         let nvidia = find("10de:25a2");
-        assert_eq!((nvidia.class, nvidia.drivers.is_empty()), (Class::Graphics, true));
+        assert_eq!(
+            (nvidia.class, nvidia.drivers.is_empty()),
+            (Class::Graphics, true)
+        );
         assert_eq!(find("8086:51f1").class, Class::Wireless);
         // A USB device gets its driver from its interface, and its modalias list grows by the interface's.
         let lights = find("1462:1601");
-        assert_eq!((lights.class, lights.drivers.as_slice(), lights.modaliases.len()), (Class::Input, &["usbhid".to_owned()][..], 2));
-        assert_eq!(lights.title(), "Micro Star International MysticLight MS-1565");
+        assert_eq!(
+            (
+                lights.class,
+                lights.drivers.as_slice(),
+                lights.modaliases.len()
+            ),
+            (Class::Input, &["usbhid".to_owned()][..], 2)
+        );
+        assert_eq!(
+            lights.title(),
+            "Micro Star International MysticLight MS-1565"
+        );
         let camera = find("30c9:0042");
-        assert_eq!((camera.class, camera.drivers.is_empty()), (Class::Camera, true));
+        assert_eq!(
+            (camera.class, camera.drivers.is_empty()),
+            (Class::Camera, true)
+        );
     }
 
     #[test]

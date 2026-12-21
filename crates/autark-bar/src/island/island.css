@@ -1,0 +1,472 @@
+window.island {
+  background: none;
+}
+
+/* The notch: a solid black pill in the bar's row, hanging from the top edge, in both looks and in light mode too. The
+   black is #000000 and nothing else: no `alpha()`, no `opacity`, no glass, so a test (mod.rs) reads this file and fails on
+   anything that would let the bar or the wallpaper show through. Everything on it is white. */
+.island-pill {
+  border: none;
+  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
+  background-color: #000000;
+  box-shadow: none;
+}
+
+/* Everything on the notch inherits its colour and type from the stage, which draws nothing itself: the stage is as wide
+   as the card and its satellites, and the black is the shape, a child that stage.rs sizes and moves. */
+.island-stage {
+  color: #ffffff;
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+/* It starts at the very top of the screen, inside the bar, and hangs 4 px below the bar's bottom edge (Linen's bar is 32 px,
+   Frost's 24), so it reads as a notch of the bar and not as something floating under it. Its width is not here: the stage
+   (stage.rs) draws it at the size motion.rs says (200 px at rest, 280 as a strip, 360 as the card) and moves it between
+   them, because a size set in CSS would resize the layer surface on every frame of a move. */
+.island-pill.rest {
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+
+/* The padding is the content's: the stage lays the pill out itself. */
+.island-content {
+  padding: 0 10px;
+}
+
+.island-stage.strip .island-content {
+  padding: 0 12px;
+}
+
+.island-stage.banner .island-content {
+  padding: 0 14px 14px;
+}
+
+.island-stage.expanded .island-content {
+  padding: 0 14px 14px;
+}
+
+.island-head {
+  min-height: 36px;
+}
+
+.island-stage.frost .island-head {
+  min-height: 28px;
+}
+
+.island-lead,
+.island-trail {
+  min-width: 0;
+}
+
+.island-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 4px;
+  background-color: @accent;
+}
+
+/* An agent at work dims and brightens the dot a step at a time (pulse.rs flips this class once a second). No animation and
+   no transition here: while either runs GTK redraws the whole overlay every frame. */
+.island-dot.dim {
+  opacity: 0.35;
+}
+
+/* The signs. The wave and Kith's dots are drawn in the colour of the widget and stepped by a 4 Hz timer (signs.rs). */
+.island-wave,
+.island-kith,
+.island-cup {
+  color: #ffffff;
+}
+
+.island-rec {
+  color: @danger;
+}
+
+.island-text {
+  font-weight: 500;
+}
+
+.island-title {
+  font-weight: 600;
+}
+
+.island-caption {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-stage button.island-quick,
+.island-stage button.island-step,
+.island-stage button.island-choice {
+  min-height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-quick:hover,
+.island-stage button.island-step:hover,
+.island-stage button.island-choice:hover {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+.island-stage button.island-quick.on,
+.island-stage button.island-choice.on {
+  background-color: alpha(@accent, 0.4);
+  color: #ffffff;
+}
+
+/* The menu off the Keep awake button: the lengths of a hold, on black like the card. */
+.island-stage popover.island-menu > contents {
+  padding: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  background-color: #000000;
+  background-image: none;
+  box-shadow: none;
+}
+
+.island-stage separator {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.island-stage progressbar trough {
+  min-height: 4px;
+  border: none;
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+.island-stage progressbar progress {
+  min-height: 4px;
+  border: none;
+  background-color: #ffffff;
+}
+
+/* The satellites: round black buttons that float beside the open card, in the same #000000 and white as the notch. A
+   hovered one gets a ring and a lit one a stronger ring: no lighter fill, so nothing on the black is grey. */
+.island-stage button.island-satellite {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: 22px;
+  background-color: #000000;
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-satellite:hover {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4);
+}
+
+.island-stage button.island-satellite.on {
+  box-shadow: inset 0 0 0 2px #ffffff;
+}
+
+/* Now Playing: the cover, the track, the bar with its times, the controls and the volume. */
+.island-art {
+  min-width: 112px;
+  min-height: 112px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.5);
+}
+
+.island-track {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.island-stage button.island-round {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border: none;
+  border-radius: 20px;
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-round:hover {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+.island-stage button.island-round.on {
+  background-color: alpha(@accent, 0.4);
+}
+
+.island-stage button.island-round.big {
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 24px;
+}
+
+.island-stage scale trough {
+  min-height: 4px;
+  border: none;
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+.island-stage scale highlight {
+  min-height: 4px;
+  border: none;
+  background-color: #ffffff;
+}
+
+.island-stage scale slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -5px;
+  border: none;
+  border-radius: 7px;
+  background-color: #ffffff;
+  background-image: none;
+  box-shadow: none;
+}
+
+/* A slider that moves nothing (a player with no volume, or one that keeps its own and has no stream) is dimmed, so it does
+   not pretend. */
+.island-stage scale:disabled {
+  opacity: 0.35;
+}
+
+.island-vol {
+  color: rgba(255, 255, 255, 0.6);
+}
+
+/* The player's name (and its menu), the output menu, the Lyrics and Up next buttons, and the lyrics. */
+.island-stage menubutton.island-source > button {
+  min-height: 22px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+}
+
+.island-stage menubutton.island-source > button:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+/* With one player there is nothing to choose, but the name still reads as a name and not as a dimmed button. */
+.island-stage menubutton.island-source > button:disabled {
+  opacity: 1;
+}
+
+.island-stage button.island-chip {
+  min-height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+  font-size: 12px;
+}
+
+.island-stage button.island-chip:hover {
+  background-color: rgba(255, 255, 255, 0.2);
+}
+
+.island-stage button.island-chip.on {
+  background-color: alpha(@accent, 0.4);
+}
+
+.island-lyrics {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+/* Frost: the same notch with Frost's corners, and with quiet window buttons no accent: the dot and a lit button are plain
+   white. Under `.frost` only (frost.rs); `@on_accent` is the look's white. */
+
+.island-pill.frost.expanded {
+  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
+}
+
+.island-stage.frost.quiet .island-dot {
+  background-color: @on_accent;
+}
+
+.island-stage.frost.quiet button.island-quick.on,
+.island-stage.frost.quiet button.island-choice.on {
+  background-color: alpha(@on_accent, 0.3);
+  color: @on_accent;
+}
+
+/* The AI Agents page: cards of a little white on the black, a scrolling column, bars and a map drawn in white at different
+   strengths (a window that fills up turns amber and then red, drawn in code). */
+.island-agents {
+  min-width: 0;
+}
+
+.island-scroll {
+  min-width: 0;
+}
+
+.island-card {
+  padding: 8px 9px 9px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-card-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-big {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.island-figure {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.island-small {
+  font-size: 11px;
+}
+
+.island-chip {
+  padding: 0 6px;
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.16);
+  font-size: 10px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-working {
+  color: @accent;
+}
+
+/* A reading that is old is drawn quieter. */
+.stale {
+  opacity: 0.55;
+}
+
+.island-agents progressbar trough,
+.island-agents progressbar progress {
+  min-height: 3px;
+}
+
+.island-stage.frost.quiet .island-working {
+  color: @on_accent;
+}
+
+/* The module grid: tiles in the Island's own black and white, with a tint on the icon of some modules. The page it was
+   opened from has a check; the tile the keys are on (`.hot`) has a line round it. */
+.island-grid {
+  min-width: 0;
+}
+
+.island-stage entry.island-search,
+.island-stage searchentry.island-search {
+  min-height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-tile {
+  padding: 6px 4px;
+  border: none;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-tile:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.island-stage button.island-tile.hot {
+  background-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+}
+
+.island-tile-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.island-tile-key {
+  padding: 0 5px;
+  border-radius: 5px;
+  background-color: rgba(255, 255, 255, 0.12);
+  font-size: 9px;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-tile-check {
+  margin: 1px;
+  color: #ffffff;
+}
+
+.island-tile-music .island-tile-icon {
+  color: #ff6b9d;
+}
+
+.island-tile-calendar .island-tile-icon {
+  color: #ff6259;
+}
+
+.island-tile-timer .island-tile-icon {
+  color: #ff9f43;
+}
+
+.island-tile-empty {
+  color: rgba(255, 255, 255, 0.6);
+}
+
+/* The dots at the grid's edge, one for each place the rows can rest in. */
+.island-stage button.island-restdot {
+  min-width: 6px;
+  min-height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background-color: rgba(255, 255, 255, 0.3);
+  background-image: none;
+  box-shadow: none;
+}
+
+.island-stage button.island-restdot.on {
+  background-color: #ffffff;
+}
+
+/* A page's sign in the closed Island: its icon and a few words. */
+.island-page-sign {
+  color: #ffffff;
+}
+
+/* A banner (banner.rs): the app's icon and words on the notch, with its buttons under. */
+.island-banner {
+  min-width: 0;
+}
+
+.island-banner-body {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.75);
+}

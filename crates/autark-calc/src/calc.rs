@@ -44,7 +44,9 @@ fn tokens(text: &str) -> Result<Vec<Token>, Error> {
             ' ' | ',' | '\u{a0}' | '\u{202f}' => i += 1,
             '0'..='9' | '.' => {
                 let start = i;
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == ',') {
+                while i < chars.len()
+                    && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == ',')
+                {
                     i += 1;
                 }
                 let number: String = chars[start..i].iter().filter(|c| **c != ',').collect();
@@ -95,7 +97,9 @@ fn tokens(text: &str) -> Result<Vec<Token>, Error> {
                 while i < chars.len() && chars[i].is_alphabetic() {
                     i += 1;
                 }
-                out.push(Token::Name(chars[start..i].iter().collect::<String>().to_lowercase()));
+                out.push(Token::Name(
+                    chars[start..i].iter().collect::<String>().to_lowercase(),
+                ));
             }
             _ => return Err(Error::Syntax),
         }
@@ -167,7 +171,11 @@ impl Parser {
             // Right to left: 2^3^2 is 2^(3^2).
             let exponent = self.power()?.0;
             let value = base.0.powf(exponent);
-            return if value.is_finite() { Ok((value, false)) } else { Err(Error::Domain) };
+            return if value.is_finite() {
+                Ok((value, false))
+            } else {
+                Err(Error::Domain)
+            };
         }
         Ok(base)
     }
@@ -225,7 +233,11 @@ impl Parser {
                         Some(Token::Number(n)) => n,
                         _ => return Err(Error::Syntax),
                     };
-                    if value < 0.0 { Err(Error::Domain) } else { Ok(value.sqrt()) }
+                    if value < 0.0 {
+                        Err(Error::Domain)
+                    } else {
+                        Ok(value.sqrt())
+                    }
                 }
                 _ => Err(Error::Syntax),
             },
@@ -244,7 +256,11 @@ pub fn eval(text: &str) -> Result<f64, Error> {
     if parser.at < parser.tokens.len() {
         return Err(Error::Syntax);
     }
-    if value.is_finite() { Ok(value) } else { Err(Error::Domain) }
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Error::Domain)
+    }
 }
 
 /// A result as it's shown: twelve significant digits, so 0.1 + 0.2 is 0.3, with thousands set apart.
@@ -256,14 +272,26 @@ pub fn show(value: f64) -> String {
     if !(-7..15).contains(&magnitude) {
         let text = format!("{value:.11e}");
         let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-        let mantissa = if mantissa.contains('.') { mantissa.trim_end_matches('0').trim_end_matches('.') } else { mantissa };
+        let mantissa = if mantissa.contains('.') {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            mantissa
+        };
         return format!("{mantissa}e{exponent}");
     }
     let decimals = (11 - magnitude).max(0) as usize;
     let text = format!("{value:.decimals$}");
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-    let (sign, digits) = text.strip_prefix('-').map_or(("", text), |rest| ("-", rest));
-    let (whole, fraction) = digits.split_once('.').map_or((digits, None), |(whole, fraction)| (whole, Some(fraction)));
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &text
+    };
+    let (sign, digits) = text
+        .strip_prefix('-')
+        .map_or(("", text), |rest| ("-", rest));
+    let (whole, fraction) = digits
+        .split_once('.')
+        .map_or((digits, None), |(whole, fraction)| (whole, Some(fraction)));
     let mut grouped = String::new();
     for (n, digit) in whole.chars().enumerate() {
         if n > 0 && (whole.len() - n) % 3 == 0 {
@@ -283,7 +311,10 @@ mod tests {
 
     fn is(text: &str, expected: f64) {
         let value = eval(text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
-        assert!((value - expected).abs() < 1e-9, "{text} = {value}, not {expected}");
+        assert!(
+            (value - expected).abs() < 1e-9,
+            "{text} = {value}, not {expected}"
+        );
     }
 
     #[test]

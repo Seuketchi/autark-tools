@@ -35,22 +35,41 @@ pub struct Options {
     pub area: Option<(String, i32, i32, i32, i32)>,
     /// Whether recordings carry what's playing on the output. Not in the options bar; edit shot.toml.
     pub record_audio: bool,
+    /// Set by the options bar's text button: read the QR code or text in the chosen area instead of saving a picture.
+    /// For this run only, so it is never stored.
+    #[serde(skip)]
+    pub read_text: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { save_to: SaveTo::Folder, timer: 0, pointer: false, thumbnail: true, area: None, record_audio: true }
+        Self {
+            save_to: SaveTo::Folder,
+            timer: 0,
+            pointer: false,
+            thumbnail: true,
+            area: None,
+            record_audio: true,
+            read_text: false,
+        }
     }
 }
 
 fn path() -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+        });
     state.join("autark/shot.toml")
 }
 
 impl Options {
     pub fn load() -> Self {
-        std::fs::read_to_string(path()).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
+        std::fs::read_to_string(path())
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -79,7 +98,12 @@ pub fn folder() -> PathBuf {
 
 /// `Screenshot 2026-10-17 at 19.50.12.png`; `files::free_name` numbers it when two land in the same second.
 pub fn file_name(time: &gtk::glib::DateTime) -> String {
-    format!("Screenshot {}.png", time.format("%Y-%m-%d at %H.%M.%S").map(|text| text.to_string()).unwrap_or_default())
+    format!(
+        "Screenshot {}.png",
+        time.format("%Y-%m-%d at %H.%M.%S")
+            .map(|text| text.to_string())
+            .unwrap_or_default()
+    )
 }
 
 #[cfg(test)]
@@ -88,9 +112,33 @@ mod tests {
 
     #[test]
     fn options_round_trip_and_default() {
-        let options = Options { save_to: SaveTo::Both, timer: 5, pointer: true, thumbnail: false, area: Some(("eDP-1".into(), 10, 20, 300, 200)), record_audio: false };
-        assert_eq!(toml::from_str::<Options>(&toml::to_string(&options).unwrap()).unwrap(), options);
+        let options = Options {
+            save_to: SaveTo::Both,
+            timer: 5,
+            pointer: true,
+            thumbnail: false,
+            area: Some(("eDP-1".into(), 10, 20, 300, 200)),
+            record_audio: false,
+            read_text: false,
+        };
+        assert_eq!(
+            toml::from_str::<Options>(&toml::to_string(&options).unwrap()).unwrap(),
+            options
+        );
         assert_eq!(toml::from_str::<Options>("").unwrap(), Options::default());
+        // The text button is for one run: it is not written, and not read back.
+        let once = Options {
+            read_text: true,
+            ..Options::default()
+        };
+        let stored = toml::to_string(&once).unwrap();
+        assert!(!stored.contains("read_text"));
+        assert!(!toml::from_str::<Options>(&stored).unwrap().read_text);
+        assert!(
+            !toml::from_str::<Options>("read_text = true")
+                .unwrap()
+                .read_text
+        );
         assert!(SaveTo::Both.folder() && SaveTo::Both.clipboard() && !SaveTo::Clipboard.folder());
     }
 }

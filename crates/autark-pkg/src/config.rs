@@ -97,7 +97,16 @@ impl Config {
                 Err(_) => Settings::default(),
             },
         };
-        let own = vec![settings.sources.clone(), settings.builds.clone(), settings.cache.clone(), settings.db.clone(), settings.logs.clone(), settings.recipes.clone(), settings.imported.clone(), settings.arch_cache.clone()];
+        let own = vec![
+            settings.sources.clone(),
+            settings.builds.clone(),
+            settings.cache.clone(),
+            settings.db.clone(),
+            settings.logs.clone(),
+            settings.recipes.clone(),
+            settings.imported.clone(),
+            settings.arch_cache.clone(),
+        ];
         Ok(Self {
             root: root.to_path_buf(),
             recipes: recipes.map_or_else(|| under(root, &settings.recipes), Path::to_path_buf),
@@ -113,7 +122,8 @@ impl Config {
             imported: recipes.is_none().then(|| under(root, &settings.imported)),
             arch_importer: under(root, &settings.arch_importer),
             arch_cache: under(root, &settings.arch_cache),
-            repo: Some(settings.repo.trim().trim_end_matches('/').to_owned()).filter(|repo| !repo.is_empty()),
+            repo: Some(settings.repo.trim().trim_end_matches('/').to_owned())
+                .filter(|repo| !repo.is_empty()),
             own,
         })
     }

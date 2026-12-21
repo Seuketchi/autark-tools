@@ -1,0 +1,94 @@
+# Autark's reclaim contract (M4-10). Copy to autark/config/reclaim.d/00-autark.toml; installed in /usr/share/autark/reclaim.d.
+# Override or switch off an entry in /etc/autark/reclaim.d or ~/.config/autark/reclaim.d with the same id (`disabled = true`).
+#
+# AUTO (auto = true): the user timer may delete it, but only what matches its age or cap.
+# ASK (auto = false, or kind big-files / podman / docker / ollama): listed in the picker, never ticked, never deleted
+# without the owner's confirm for that item.
+# Never touched, whatever is written here (it is in the program): the home folder itself, Documents, Pictures, Music,
+# Videos, Desktop, .ssh, .gnupg, keyrings, password stores, any git repository, and anything outside the home folder.
+
+# --- AUTO ---
+
+[[entry]]
+id = "trash"
+class = "trash"
+kind = "trash"
+auto = true
+min_age_days = 30        # by the DeletionDate in each .trashinfo
+
+[[entry]]
+id = "thumbnails"
+class = "cache"
+path = "~/.cache/thumbnails"
+auto = true
+min_age_days = 30
+
+# Folders marked with CACHEDIR.TAG under ~/.cache (cargo, pip, and others mark theirs). Not scanned in ~/ at large:
+# add a `tagged` entry of your own for a projects folder to clear old `target` trees.
+[[entry]]
+id = "tagged-caches"
+class = "cache"
+kind = "tagged"
+path = "~/.cache"
+auto = true
+regen = "cpu"
+min_age_days = 14
+max_depth = 3
+
+[[entry]]
+id = "cargo-registry-cache"
+class = "cache"
+path = "~/.cargo/registry/cache"
+auto = true
+regen = "network"
+min_age_days = 90
+
+[[entry]]
+id = "pip-cache"
+class = "cache"
+path = "~/.cache/pip"
+auto = true
+regen = "network"
+min_age_days = 60
+
+[[entry]]
+id = "autark-logs"
+class = "log"
+path = "~/.local/state/autark/logs"
+auto = true
+max_bytes = 52428800      # 50 MB; the oldest go first, never the newest
+
+# --- ASK ---
+
+[[entry]]
+id = "downloads"
+class = "downloads"
+path = "~/Downloads"
+min_age_days = 60
+
+[[entry]]
+id = "big-files"
+class = "big file"
+kind = "big-files"
+path = "~"
+min_bytes = 1073741824    # 1 GiB
+min_age_days = 180
+max_depth = 4
+
+[[entry]]
+id = "podman-images"
+class = "container image"
+kind = "podman"
+regen = "network"
+
+[[entry]]
+id = "docker-images"
+class = "container image"
+kind = "docker"
+regen = "network"
+
+[[entry]]
+id = "ollama-models"
+class = "model"
+kind = "ollama"
+regen = "network"

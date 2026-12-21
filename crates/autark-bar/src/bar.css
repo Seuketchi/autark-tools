@@ -178,3 +178,115 @@ popover.panel switch:checked {
   color: @danger;
   font-weight: 500;
 }
+
+/* Frost: the macOS-like look. Everything below is under `.frost`, which frost.rs puts on the bar and the panels only
+   while the look is Frost, so Linen draws what it always did. Tokens and var() only. */
+
+.bar.frost {
+  min-height: var(--bar-height);
+  padding: 0 var(--space-2);
+  background-color: @glass_thin;
+  border-bottom: none;
+}
+
+.bar.frost .item {
+  min-height: 20px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+}
+
+.bar.frost .icon {
+  padding: 0 8px;
+}
+
+.bar.frost menubutton.item {
+  min-height: 0;
+  padding: 0;
+}
+
+.bar.frost button.item,
+.bar.frost menubutton.item > button {
+  min-height: 20px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+}
+
+.bar.frost button.item.icon,
+.bar.frost menubutton.icon > button {
+  padding: 0 8px;
+}
+
+.bar.frost .app-name {
+  font-weight: 700;
+}
+
+popover.panel.frost > contents {
+  min-width: 334px;
+  padding: var(--space-3);
+  background-color: @glass;
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-panel);
+}
+
+popover.panel.frost .heading {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+popover.panel.frost .caption {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: @text2;
+}
+
+popover.panel.frost .card {
+  padding: 4px;
+  border-radius: var(--radius-card);
+  background-color: @card_on_glass;
+}
+
+popover.panel.frost .row {
+  min-height: var(--row-height);
+  border-radius: var(--radius-control);
+}
+
+popover.panel.frost .row:hover {
+  background-color: @control_hover;
+}
+
+popover.panel.frost separator {
+  min-height: 0;
+  opacity: 0;
+}
+
+popover.panel.frost scale trough {
+  min-height: 6px;
+  border-radius: 3px;
+  background-color: @track;
+}
+
+popover.panel.frost scale highlight {
+  border-radius: 3px;
+}
+
+popover.panel.frost scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: -6px;
+  border: none;
+  border-radius: var(--radius-capsule);
+  background-color: @on_accent;
+  box-shadow: 0 1px 3px alpha(@shadow, 0.35);
+}
+
+popover.panel.frost entry {
+  border-radius: var(--radius-control);
+  background-color: @control;
+}
+
+popover.panel.frost .join {
+  border-radius: var(--radius-control);
+}

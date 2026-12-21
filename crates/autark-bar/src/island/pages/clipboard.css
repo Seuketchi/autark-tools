@@ -1,0 +1,83 @@
+/* The Clipboard page: cards of a little white on the island's black. */
+.island-clipboard {
+  min-width: 0;
+}
+
+.island-clipboard entry.island-clip-search {
+  min-height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-clip {
+  padding: 7px 9px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-clip.compact {
+  padding: 4px 9px;
+}
+
+.island-clip:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+}
+
+.island-clip.hot {
+  background-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55);
+}
+
+.island-clip-title {
+  font-size: 13px;
+  color: #ffffff;
+}
+
+.island-clip-lead {
+  min-width: 40px;
+}
+
+.island-clip.compact .island-clip-lead {
+  min-width: 24px;
+}
+
+.island-clip-icon {
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.island-clip-thumb {
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.island-clip.pinned .island-clip-lead {
+  opacity: 1;
+}
+
+/* The pin and delete buttons show on the card the pointer is on, on the highlighted one, and on a pinned card's pin. */
+.island-stage button.island-clip-action {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  opacity: 0;
+}
+
+.island-clip:hover button.island-clip-action,
+.island-clip.hot button.island-clip-action,
+.island-clip.pinned button.island-clip-action.on {
+  opacity: 1;
+}
+
+.island-stage button.island-clip-button {
+  min-width: 28px;
+  padding: 0;
+}
+
+.island-stage button.island-clip-button:checked {
+  background-color: alpha(@accent, 0.4);
+}

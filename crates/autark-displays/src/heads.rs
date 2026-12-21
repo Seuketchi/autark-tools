@@ -5,8 +5,13 @@ use std::os::fd::{AsFd, OwnedFd};
 
 use async_io::Async;
 use wayland_client::protocol::{wl_output, wl_registry};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
-use wayland_protocols_wlr::output_management::v1::client::{zwlr_output_configuration_head_v1, zwlr_output_configuration_v1, zwlr_output_head_v1, zwlr_output_manager_v1, zwlr_output_mode_v1};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
+};
+use wayland_protocols_wlr::output_management::v1::client::{
+    zwlr_output_configuration_head_v1, zwlr_output_configuration_v1, zwlr_output_head_v1,
+    zwlr_output_manager_v1, zwlr_output_mode_v1,
+};
 
 use crate::layout::{Head, Mode, Setting};
 
@@ -44,19 +49,33 @@ pub struct Outputs {
 
 impl Outputs {
     pub fn connect() -> Result<Self, String> {
-        let connection = Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
+        let connection =
+            Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
         connection.display().get_registry(&handle, ());
         let mut state = State::default();
-        queue.roundtrip(&mut state).map_err(|error| format!("Wayland: {error}"))?;
+        queue
+            .roundtrip(&mut state)
+            .map_err(|error| format!("Wayland: {error}"))?;
         if state.manager.is_none() {
             return Err("the compositor doesn't offer wlr-output-management (Wayfire and other wlroots compositors have it)".into());
         }
-        queue.roundtrip(&mut state).map_err(|error| format!("Wayland: {error}"))?;
-        let fd = connection.as_fd().try_clone_to_owned().map_err(|error| format!("Wayland: {error}"))?;
+        queue
+            .roundtrip(&mut state)
+            .map_err(|error| format!("Wayland: {error}"))?;
+        let fd = connection
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|error| format!("Wayland: {error}"))?;
         let fd = Async::new_nonblocking(fd).map_err(|error| format!("Wayland: {error}"))?;
-        Ok(Self { connection, queue, handle, state, fd })
+        Ok(Self {
+            connection,
+            queue,
+            handle,
+            state,
+            fd,
+        })
     }
 
     /// The monitors as last reported, in the compositor's order.
@@ -67,7 +86,14 @@ impl Outputs {
             .map(|state| {
                 let mut head = state.head.clone();
                 head.modes = state.modes.iter().map(|(_, mode)| mode.clone()).collect();
-                head.mode = state.current.as_ref().and_then(|current| state.modes.iter().find(|(proxy, _)| proxy == current)).map(|(_, mode)| Mode { preferred: false, ..mode.clone() });
+                head.mode = state
+                    .current
+                    .as_ref()
+                    .and_then(|current| state.modes.iter().find(|(proxy, _)| proxy == current))
+                    .map(|(_, mode)| Mode {
+                        preferred: false,
+                        ..mode.clone()
+                    });
                 head
             })
             .collect()
@@ -84,12 +110,23 @@ impl Outputs {
         let manager = self.state.manager.clone().ok_or("no output manager")?;
         let configuration = manager.create_configuration(self.state.serial, &self.handle, ());
         for setting in settings {
-            let Some(state) = self.state.heads.iter().find(|state| state.head.name == setting.name) else { continue };
+            let Some(state) = self
+                .state
+                .heads
+                .iter()
+                .find(|state| state.head.name == setting.name)
+            else {
+                continue;
+            };
             match &setting.on {
                 None => configuration.disable_head(&state.proxy),
                 Some((mode, (x, y), scale, transform)) => {
                     let head = configuration.enable_head(&state.proxy, &self.handle, ());
-                    match state.modes.iter().find(|(_, offered)| offered.width == mode.width && offered.height == mode.height && offered.refresh == mode.refresh) {
+                    match state.modes.iter().find(|(_, offered)| {
+                        offered.width == mode.width
+                            && offered.height == mode.height
+                            && offered.refresh == mode.refresh
+                    }) {
                         Some((proxy, _)) => head.set_mode(proxy),
                         None => head.set_custom_mode(mode.width, mode.height, mode.refresh),
                     }
@@ -115,17 +152,22 @@ impl Outputs {
     /// Waits for the compositor to say something and takes it in.
     pub async fn dispatch(&mut self) -> Result<(), String> {
         let failed = |error: &dyn std::fmt::Display| format!("Wayland: {error}");
-        self.queue.dispatch_pending(&mut self.state).map_err(|error| failed(&error))?;
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|error| failed(&error))?;
         self.connection.flush().map_err(|error| failed(&error))?;
         if let Some(guard) = self.queue.prepare_read() {
             self.fd.readable().await.map_err(|error| failed(&error))?;
             match guard.read() {
                 Ok(_) => {}
-                Err(wayland_client::backend::WaylandError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(wayland_client::backend::WaylandError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(failed(&error)),
             }
         }
-        self.queue.dispatch_pending(&mut self.state).map_err(|error| failed(&error))?;
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|error| failed(&error))?;
         Ok(())
     }
 }
@@ -158,11 +200,31 @@ fn transform_from(name: &str) -> wl_output::Transform {
     }
 }
 
-pub const TRANSFORMS: [&str; 8] = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"];
+pub const TRANSFORMS: [&str; 8] = [
+    "normal",
+    "90",
+    "180",
+    "270",
+    "flipped",
+    "flipped-90",
+    "flipped-180",
+    "flipped-270",
+];
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, handle: &QueueHandle<Self>) {
-        if let wl_registry::Event::Global { name, interface, version } = event
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        handle: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
             && interface == "zwlr_output_manager_v1"
         {
             state.manager = Some(registry.bind(name, version.min(4), handle, ()));
@@ -171,12 +233,28 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
 }
 
 impl Dispatch<zwlr_output_manager_v1::ZwlrOutputManagerV1, ()> for State {
-    fn event(state: &mut Self, _: &zwlr_output_manager_v1::ZwlrOutputManagerV1, event: zwlr_output_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_output_manager_v1::ZwlrOutputManagerV1,
+        event: zwlr_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
-            zwlr_output_manager_v1::Event::Head { head } => {
-                state.heads.push(HeadState { proxy: head, head: Head { scale: 1.0, transform: "normal".into(), ..Head::default() }, modes: Vec::new(), current: None })
+            zwlr_output_manager_v1::Event::Head { head } => state.heads.push(HeadState {
+                proxy: head,
+                head: Head {
+                    scale: 1.0,
+                    transform: "normal".into(),
+                    ..Head::default()
+                },
+                modes: Vec::new(),
+                current: None,
+            }),
+            zwlr_output_manager_v1::Event::Done { serial } => {
+                (state.serial, state.changed) = (serial, true)
             }
-            zwlr_output_manager_v1::Event::Done { serial } => (state.serial, state.changed) = (serial, true),
             _ => {}
         }
     }
@@ -187,9 +265,18 @@ impl Dispatch<zwlr_output_manager_v1::ZwlrOutputManagerV1, ()> for State {
 }
 
 impl Dispatch<zwlr_output_head_v1::ZwlrOutputHeadV1, ()> for State {
-    fn event(state: &mut Self, proxy: &zwlr_output_head_v1::ZwlrOutputHeadV1, event: zwlr_output_head_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        proxy: &zwlr_output_head_v1::ZwlrOutputHeadV1,
+        event: zwlr_output_head_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         use zwlr_output_head_v1::Event;
-        let Some(index) = state.heads.iter().position(|head| head.proxy == *proxy) else { return };
+        let Some(index) = state.heads.iter().position(|head| head.proxy == *proxy) else {
+            return;
+        };
         let entry = &mut state.heads[index];
         match event {
             Event::Name { name } => entry.head.name = name,
@@ -204,7 +291,9 @@ impl Dispatch<zwlr_output_head_v1::ZwlrOutputHeadV1, ()> for State {
             }
             Event::CurrentMode { mode } => entry.current = Some(mode),
             Event::Position { x, y } => (entry.head.x, entry.head.y) = (x, y),
-            Event::Transform { transform: WEnum::Value(transform) } => entry.head.transform = transform_name(transform).into(),
+            Event::Transform {
+                transform: WEnum::Value(transform),
+            } => entry.head.transform = transform_name(transform).into(),
             Event::Scale { scale } => entry.head.scale = scale,
             Event::Make { make } => entry.head.make = make,
             Event::Model { model } => entry.head.model = model,
@@ -225,12 +314,23 @@ impl Dispatch<zwlr_output_head_v1::ZwlrOutputHeadV1, ()> for State {
 }
 
 impl Dispatch<zwlr_output_mode_v1::ZwlrOutputModeV1, ()> for State {
-    fn event(state: &mut Self, proxy: &zwlr_output_mode_v1::ZwlrOutputModeV1, event: zwlr_output_mode_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        proxy: &zwlr_output_mode_v1::ZwlrOutputModeV1,
+        event: zwlr_output_mode_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         use zwlr_output_mode_v1::Event;
         for head in &mut state.heads {
-            let Some(position) = head.modes.iter().position(|(mode, _)| mode == proxy) else { continue };
+            let Some(position) = head.modes.iter().position(|(mode, _)| mode == proxy) else {
+                continue;
+            };
             match event {
-                Event::Size { width, height } => (head.modes[position].1.width, head.modes[position].1.height) = (width, height),
+                Event::Size { width, height } => {
+                    (head.modes[position].1.width, head.modes[position].1.height) = (width, height)
+                }
                 Event::Refresh { refresh } => head.modes[position].1.refresh = refresh,
                 Event::Preferred => head.modes[position].1.preferred = true,
                 Event::Finished => {
@@ -250,7 +350,14 @@ impl Dispatch<zwlr_output_mode_v1::ZwlrOutputModeV1, ()> for State {
 }
 
 impl Dispatch<zwlr_output_configuration_v1::ZwlrOutputConfigurationV1, ()> for State {
-    fn event(state: &mut Self, _: &zwlr_output_configuration_v1::ZwlrOutputConfigurationV1, event: zwlr_output_configuration_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
+        event: zwlr_output_configuration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         state.outcome = Some(match event {
             zwlr_output_configuration_v1::Event::Succeeded => Outcome::Succeeded,
             zwlr_output_configuration_v1::Event::Failed => Outcome::Failed,

@@ -54,7 +54,10 @@ trait Connection {
     fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedVariant>>>;
 }
 
-#[zbus::proxy(interface = "org.freedesktop.NetworkManager.Device", default_service = "org.freedesktop.NetworkManager")]
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager.Device",
+    default_service = "org.freedesktop.NetworkManager"
+)]
 trait Device {
     #[zbus(property)]
     fn device_type(&self) -> zbus::Result<u32>;
@@ -73,7 +76,10 @@ trait Wireless {
     fn last_scan(&self) -> zbus::Result<i64>;
 }
 
-#[zbus::proxy(interface = "org.freedesktop.NetworkManager.AccessPoint", default_service = "org.freedesktop.NetworkManager")]
+#[zbus::proxy(
+    interface = "org.freedesktop.NetworkManager.AccessPoint",
+    default_service = "org.freedesktop.NetworkManager"
+)]
 trait AccessPoint {
     #[zbus(property)]
     fn ssid(&self) -> zbus::Result<Vec<u8>>;
@@ -105,7 +111,10 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
     let manager = NetworkManagerProxy::new(&connection).await?;
     let mut device = None;
     for path in manager.get_devices().await? {
-        let proxy = DeviceProxy::builder(&connection).path(path.clone()).build().await?;
+        let proxy = DeviceProxy::builder(&connection)
+            .path(path.clone())
+            .build()
+            .await?;
         if proxy.device_type().await? == WIFI_DEVICE {
             device = Some(path);
             break;
@@ -115,8 +124,16 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
         let _ = updates.send(Update::Status(Wifi::Unavailable)).await;
         return Ok(true);
     };
-    let wireless = WirelessProxy::builder(&connection).path(device.clone()).build().await?;
-    let backend = Backend { connection, manager, device, wireless };
+    let wireless = WirelessProxy::builder(&connection)
+        .path(device.clone())
+        .build()
+        .await?;
+    let backend = Backend {
+        connection,
+        manager,
+        device,
+        wireless,
+    };
 
     let mut access_points = changes(backend.wireless.receive_active_access_point_changed().await);
     let mut scans = changes(backend.wireless.receive_last_scan_changed().await);
@@ -168,7 +185,10 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
 
 impl Backend {
     async fn access_point(&self, path: OwnedObjectPath) -> zbus::Result<AccessPointProxy<'static>> {
-        AccessPointProxy::builder(&self.connection).path(path).build().await
+        AccessPointProxy::builder(&self.connection)
+            .path(path)
+            .build()
+            .await
     }
 
     async fn handle(&self, command: Command, updates: &Sender<Update>) -> zbus::Result<()> {
@@ -180,7 +200,10 @@ impl Backend {
             }
             Command::SetPowered(on) => {
                 if let Err(err) = self.manager.set_wireless_enabled(on).await {
-                    eprintln!("wifi: turning Wi-Fi {}: {err}", if on { "on" } else { "off" });
+                    eprintln!(
+                        "wifi: turning Wi-Fi {}: {err}",
+                        if on { "on" } else { "off" }
+                    );
                 }
             }
             Command::Connect { id, passphrase } => {
@@ -199,7 +222,9 @@ impl Backend {
             && let Some(saved) = self.saved_connections().await?.remove(ssid.as_bytes())
         {
             let none = OwnedObjectPath::try_from("/")?;
-            self.manager.activate_connection(&saved, &self.device, &none).await?;
+            self.manager
+                .activate_connection(&saved, &self.device, &none)
+                .await?;
             return Ok(());
         }
         let mut strongest = None;
@@ -219,18 +244,30 @@ impl Backend {
         if let Some(passphrase) = passphrase {
             settings.insert(
                 "802-11-wireless-security",
-                HashMap::from([("key-mgmt", Variant::from("wpa-psk")), ("psk", Variant::from(passphrase))]),
+                HashMap::from([
+                    ("key-mgmt", Variant::from("wpa-psk")),
+                    ("psk", Variant::from(passphrase)),
+                ]),
             );
         }
-        self.manager.add_and_activate_connection(settings, &self.device, &access_point).await?;
+        self.manager
+            .add_and_activate_connection(settings, &self.device, &access_point)
+            .await?;
         Ok(())
     }
 
     /// Saved Wi-Fi connections by SSID.
     async fn saved_connections(&self) -> zbus::Result<HashMap<Vec<u8>, OwnedObjectPath>> {
         let mut saved = HashMap::new();
-        for path in SettingsProxy::new(&self.connection).await?.list_connections().await? {
-            let proxy = ConnectionProxy::builder(&self.connection).path(path.clone()).build().await?;
+        for path in SettingsProxy::new(&self.connection)
+            .await?
+            .list_connections()
+            .await?
+        {
+            let proxy = ConnectionProxy::builder(&self.connection)
+                .path(path.clone())
+                .build()
+                .await?;
             let Ok(settings) = proxy.get_settings().await else {
                 continue;
             };

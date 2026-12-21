@@ -10,8 +10,9 @@ publish = false
 async-channel = "2.5.0"
 async-io = "2.6.0"
 async-signal = "0.2.14"
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["changes"] }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["changes", "launch"] }
 futures-util = "0.3.34"
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

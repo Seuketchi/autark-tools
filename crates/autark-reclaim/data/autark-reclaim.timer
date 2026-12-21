@@ -1,0 +1,11 @@
+# Copy to autark/config/systemd/user/autark-reclaim.timer (M4-10). Enable with `systemctl --user enable --now autark-reclaim.timer`.
+[Unit]
+Description=Free up space once a day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

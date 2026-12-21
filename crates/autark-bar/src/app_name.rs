@@ -14,13 +14,16 @@ pub fn source() -> Shared<Option<String>> {
     let names = RefCell::new(HashMap::new());
     let watched = shared.clone();
     let result = autark_common::toplevels::watch(move |windows| {
-        let focused = windows.iter().find(|window| window.activated && !window.app_id.is_empty());
+        let focused = windows
+            .iter()
+            .find(|window| window.activated && !window.app_id.is_empty());
         watched.set(focused.map(|window| {
             names
                 .borrow_mut()
                 .entry(window.app_id.clone())
                 .or_insert_with(|| {
-                    autark_common::desktop::app_name(&window.app_id).unwrap_or_else(|| fallback_name(&window.app_id))
+                    autark_common::desktop::app_name(&window.app_id)
+                        .unwrap_or_else(|| fallback_name(&window.app_id))
                 })
                 .clone()
         }));
@@ -46,5 +49,8 @@ pub fn view(source: &Shared<Option<String>>) -> gtk::Label {
 fn fallback_name(app_id: &str) -> String {
     let last = app_id.rsplit('.').next().unwrap_or(app_id);
     let mut chars = last.chars();
-    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }

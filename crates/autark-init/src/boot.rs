@@ -25,18 +25,33 @@ pub fn mount_special() -> Result<(), String> {
     for (source, target, kind, flags, data) in [
         ("proc", "/proc", "proc", plain, None),
         ("sysfs", "/sys", "sysfs", plain, None),
-        ("devtmpfs", "/dev", "devtmpfs", MountFlags::NOSUID, Some(c"mode=0755")),
-        ("tmpfs", "/run", "tmpfs", MountFlags::NOSUID | MountFlags::NODEV, Some(c"mode=0755")),
+        (
+            "devtmpfs",
+            "/dev",
+            "devtmpfs",
+            MountFlags::NOSUID,
+            Some(c"mode=0755"),
+        ),
+        (
+            "tmpfs",
+            "/run",
+            "tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV,
+            Some(c"mode=0755"),
+        ),
     ] {
         std::fs::create_dir_all(target).map_err(|error| format!("{target}: {error}"))?;
-        mount(source, target, kind, flags, data).map_err(|error| format!("mounting {target}: {error}"))?;
+        mount(source, target, kind, flags, data)
+            .map_err(|error| format!("mounting {target}: {error}"))?;
     }
     Ok(())
 }
 
 /// Puts the console on standard input, output and error. The kernel only does that if the initramfs carries a `/dev/console` node.
 pub fn attach_console() {
-    if let Ok(console) = rustix::fs::open("/dev/console", OFlags::RDWR | OFlags::NOCTTY, Mode::empty()) {
+    if let Ok(console) =
+        rustix::fs::open("/dev/console", OFlags::RDWR | OFlags::NOCTTY, Mode::empty())
+    {
         let _ = rustix::stdio::dup2_stdin(&console);
         let _ = rustix::stdio::dup2_stdout(&console);
         let _ = rustix::stdio::dup2_stderr(&console);
@@ -66,9 +81,14 @@ pub fn split_flags(list: &str) -> (MountFlags, String) {
 }
 
 pub fn mount_root(cmdline: &Cmdline) -> Result<(), String> {
-    let source = cmdline.root.as_deref().ok_or("there's no root= on the kernel command line")?;
+    let source = cmdline
+        .root
+        .as_deref()
+        .ok_or("there's no root= on the kernel command line")?;
     if !source.starts_with('/') {
-        return Err(format!("root={source}: only a device path works here, since there's no udev to look up UUIDs or labels"));
+        return Err(format!(
+            "root={source}: only a device path works here, since there's no udev to look up UUIDs or labels"
+        ));
     }
     std::fs::create_dir_all(SYSROOT).map_err(|error| format!("{SYSROOT}: {error}"))?;
     let (generic, rest) = split_flags(cmdline.root_flags.as_deref().unwrap_or(""));
@@ -83,11 +103,17 @@ pub fn mount_root(cmdline: &Cmdline) -> Result<(), String> {
     };
     let mut last = String::from("no file system type to try");
     for kind in known {
-        let data = if data.as_bytes().is_empty() { None } else { Some(data.as_c_str()) };
+        let data = if data.as_bytes().is_empty() {
+            None
+        } else {
+            Some(data.as_c_str())
+        };
         match mount(source, SYSROOT, kind.as_str(), flags, data) {
             Ok(()) => return Ok(()),
             // EINVAL is how the kernel says "this isn't a {kind} file system" (or one it doesn't have): try the next.
-            Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NODEV) => last = format!("{source} isn't {kind}"),
+            Err(rustix::io::Errno::INVAL) | Err(rustix::io::Errno::NODEV) => {
+                last = format!("{source} isn't {kind}")
+            }
             Err(error) => return Err(format!("mounting {source} on {SYSROOT} as {kind}: {error}")),
         }
     }
@@ -96,19 +122,35 @@ pub fn mount_root(cmdline: &Cmdline) -> Result<(), String> {
 
 /// The init to hand over to: `init=` if it's there, else the first of the usual places that exists.
 pub fn pick_init(requested: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<String> {
-    requested.filter(|path| exists(path)).map(str::to_owned).or_else(|| ["/usr/lib/systemd/systemd", "/lib/systemd/systemd", "/sbin/init", "/usr/sbin/init"].into_iter().find(|path| exists(path)).map(str::to_owned))
+    requested
+        .filter(|path| exists(path))
+        .map(str::to_owned)
+        .or_else(|| {
+            [
+                "/usr/lib/systemd/systemd",
+                "/lib/systemd/systemd",
+                "/sbin/init",
+                "/usr/sbin/init",
+            ]
+            .into_iter()
+            .find(|path| exists(path))
+            .map(str::to_owned)
+        })
 }
 
 /// Whether `/` is the initramfs (a ram file system), the only thing that may be emptied.
 pub fn root_is_ramfs() -> bool {
-    rustix::fs::statfs("/").is_ok_and(|stat| matches!(stat.f_type as u64, RAMFS_MAGIC | TMPFS_MAGIC))
+    rustix::fs::statfs("/")
+        .is_ok_and(|stat| matches!(stat.f_type as u64, RAMFS_MAGIC | TMPFS_MAGIC))
 }
 
 /// Deletes what is on the initramfs itself (not other file systems mounted under it), as switch_root does, to give its memory back.
 fn empty_initramfs(directory: &Path, root_device: u64) {
     for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.dev() != root_device {
             continue;
         }
@@ -123,15 +165,16 @@ fn empty_initramfs(directory: &Path, root_device: u64) {
 
 /// Moves the system over to the unlocked root and runs `init` there as PID 1. Only returns if something went wrong.
 pub fn switch_root(init: &str) -> Result<Infallible, String> {
-    if root_is_ramfs() {
-        if let Ok(meta) = std::fs::metadata("/") {
-            empty_initramfs(Path::new("/"), meta.dev());
-        }
+    if root_is_ramfs()
+        && let Ok(meta) = std::fs::metadata("/")
+    {
+        empty_initramfs(Path::new("/"), meta.dev());
     }
     for directory in ["proc", "sys", "dev", "run"] {
         let target = format!("{SYSROOT}/{directory}");
         std::fs::create_dir_all(&target).map_err(|error| format!("{target}: {error}"))?;
-        mount_move(format!("/{directory}"), &target).map_err(|error| format!("moving /{directory} to {target}: {error}"))?;
+        mount_move(format!("/{directory}"), &target)
+            .map_err(|error| format!("moving /{directory} to {target}: {error}"))?;
     }
     chdir(SYSROOT).map_err(|error| format!("chdir {SYSROOT}: {error}"))?;
     mount_move(".", "/").map_err(|error| format!("moving {SYSROOT} onto /: {error}"))?;
@@ -175,9 +218,18 @@ mod tests {
     #[test]
     fn init_equals_wins_if_it_exists_else_the_usual_places() {
         let has = |paths: &'static [&'static str]| move |path: &str| paths.contains(&path);
-        assert_eq!(pick_init(Some("/bin/mine"), has(&["/bin/mine", "/sbin/init"])).as_deref(), Some("/bin/mine"));
-        assert_eq!(pick_init(Some("/bin/missing"), has(&["/sbin/init"])).as_deref(), Some("/sbin/init"));
-        assert_eq!(pick_init(None, has(&["/usr/lib/systemd/systemd", "/sbin/init"])).as_deref(), Some("/usr/lib/systemd/systemd"));
+        assert_eq!(
+            pick_init(Some("/bin/mine"), has(&["/bin/mine", "/sbin/init"])).as_deref(),
+            Some("/bin/mine")
+        );
+        assert_eq!(
+            pick_init(Some("/bin/missing"), has(&["/sbin/init"])).as_deref(),
+            Some("/sbin/init")
+        );
+        assert_eq!(
+            pick_init(None, has(&["/usr/lib/systemd/systemd", "/sbin/init"])).as_deref(),
+            Some("/usr/lib/systemd/systemd")
+        );
         assert_eq!(pick_init(None, has(&[])), None);
     }
 
@@ -185,6 +237,9 @@ mod tests {
     fn only_a_ram_file_system_may_be_emptied() {
         // This test runs on a real disk or tmpfs; the point is that the check is the statfs magic, not the path.
         let stat = rustix::fs::statfs("/").unwrap();
-        assert_eq!(root_is_ramfs(), matches!(stat.f_type as u64, RAMFS_MAGIC | TMPFS_MAGIC));
+        assert_eq!(
+            root_is_ramfs(),
+            matches!(stat.f_type as u64, RAMFS_MAGIC | TMPFS_MAGIC)
+        );
     }
 }

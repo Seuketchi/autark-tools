@@ -1,0 +1,28 @@
+/* The Camera page: a mirror in a rounded box of a little white on the island's black, and what the camera says beside it. */
+.island-camera {
+  min-width: 0;
+}
+
+.island-cam-view {
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-cam-picture {
+  border-radius: 12px;
+}
+
+.island-cam-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.island-cam-hint {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-cam-problem {
+  font-size: 13px;
+  color: #ffffff;
+}

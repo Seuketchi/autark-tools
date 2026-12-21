@@ -65,12 +65,20 @@ pub fn view(source: &Shared<bool>) -> gtk::Button {
         cr.line_to(14.0, 20.0);
         let _ = cr.stroke();
     });
-    let button = gtk::Button::builder().child(&icon).tooltip_text("Notification centre").build();
+    let button = gtk::Button::builder()
+        .child(&icon)
+        .tooltip_text("Notification centre")
+        .build();
     button.add_css_class("item");
     button.add_css_class("icon");
     button.connect_clicked(|_| {
         glib::spawn_future_local(async {
-            let toggle = async { ControlProxy::new(&zbus::Connection::session().await?).await?.toggle().await };
+            let toggle = async {
+                ControlProxy::new(&zbus::Connection::session().await?)
+                    .await?
+                    .toggle()
+                    .await
+            };
             if let Err(err) = toggle.await {
                 eprintln!("notifications: opening the centre: {err}");
             }
@@ -84,7 +92,13 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f6
     use std::f64::consts::{FRAC_PI_2, PI};
     cr.new_sub_path();
     cr.arc(x + width - radius, y + radius, radius, -FRAC_PI_2, 0.0);
-    cr.arc(x + width - radius, y + height - radius, radius, 0.0, FRAC_PI_2);
+    cr.arc(
+        x + width - radius,
+        y + height - radius,
+        radius,
+        0.0,
+        FRAC_PI_2,
+    );
     cr.arc(x + radius, y + height - radius, radius, FRAC_PI_2, PI);
     cr.arc(x + radius, y + radius, radius, PI, 3.0 * FRAC_PI_2);
     cr.close_path();

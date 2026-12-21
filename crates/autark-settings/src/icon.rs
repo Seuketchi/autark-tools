@@ -59,14 +59,20 @@ fn trace(cr: &Context, path: &str) {
     let (mut x, mut y) = (0.0, 0.0);
     let (mut first_x, mut first_y) = (0.0, 0.0);
     for command in commands {
-        let Some(letter) = command.chars().next() else { continue };
+        let Some(letter) = command.chars().next() else {
+            continue;
+        };
         let values = numbers(&command[1..]);
         let relative = letter.is_ascii_lowercase();
         let (base_x, base_y) = if relative { (x, y) } else { (0.0, 0.0) };
         match letter.to_ascii_uppercase() {
             'M' | 'L' => {
                 for (index, pair) in values.as_chunks::<2>().0.iter().enumerate() {
-                    let (px, py) = if relative { (x + pair[0], y + pair[1]) } else { (pair[0], pair[1]) };
+                    let (px, py) = if relative {
+                        (x + pair[0], y + pair[1])
+                    } else {
+                        (pair[0], pair[1])
+                    };
                     if letter.eq_ignore_ascii_case(&'M') && index == 0 {
                         cr.move_to(px, py);
                         (first_x, first_y) = (px, py);
@@ -90,7 +96,13 @@ fn trace(cr: &Context, path: &str) {
             }
             'C' => {
                 for curve in values.as_chunks::<6>().0 {
-                    let point = |index: usize| if relative { (x + curve[index], y + curve[index + 1]) } else { (curve[index], curve[index + 1]) };
+                    let point = |index: usize| {
+                        if relative {
+                            (x + curve[index], y + curve[index + 1])
+                        } else {
+                            (curve[index], curve[index + 1])
+                        }
+                    };
                     let ((x1, y1), (x2, y2), (ex, ey)) = (point(0), point(2), point(4));
                     cr.curve_to(x1, y1, x2, y2, ex, ey);
                     (x, y) = (ex, ey);
@@ -98,8 +110,20 @@ fn trace(cr: &Context, path: &str) {
             }
             'A' => {
                 for arc in values.as_chunks::<7>().0 {
-                    let (ex, ey) = if relative { (x + arc[5], y + arc[6]) } else { (arc[5], arc[6]) };
-                    arc_to(cr, (x, y), arc[0], arc[1], arc[3] != 0.0, arc[4] != 0.0, (ex, ey));
+                    let (ex, ey) = if relative {
+                        (x + arc[5], y + arc[6])
+                    } else {
+                        (arc[5], arc[6])
+                    };
+                    arc_to(
+                        cr,
+                        (x, y),
+                        arc[0],
+                        arc[1],
+                        arc[3] != 0.0,
+                        arc[4] != 0.0,
+                        (ex, ey),
+                    );
                     (x, y) = (ex, ey);
                 }
             }
@@ -113,7 +137,15 @@ fn trace(cr: &Context, path: &str) {
 }
 
 /// An SVG elliptical arc (no rotation, which the glyphs don't use) as cairo arcs.
-fn arc_to(cr: &Context, from: (f64, f64), rx: f64, ry: f64, large: bool, sweep: bool, to: (f64, f64)) {
+fn arc_to(
+    cr: &Context,
+    from: (f64, f64),
+    rx: f64,
+    ry: f64,
+    large: bool,
+    sweep: bool,
+    to: (f64, f64),
+) {
     let (mut rx, ry) = (rx.abs(), ry.abs());
     if rx == 0.0 || ry == 0.0 {
         cr.line_to(to.0, to.1);
@@ -151,7 +183,10 @@ mod tests {
     #[test]
     fn numbers_split_like_svg() {
         assert_eq!(numbers("-1.8-4.7"), vec![-1.8, -4.7]);
-        assert_eq!(numbers(" 15 15 0 0 1 20 0"), vec![15.0, 15.0, 0.0, 0.0, 1.0, 20.0, 0.0]);
+        assert_eq!(
+            numbers(" 15 15 0 0 1 20 0"),
+            vec![15.0, 15.0, 0.0, 0.0, 1.0, 20.0, 0.0]
+        );
         assert_eq!(numbers(".01"), vec![0.01]);
         assert_eq!(numbers("3.5.5"), vec![3.5, 0.5]);
     }

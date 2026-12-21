@@ -1,0 +1,22 @@
+[package]
+name = "autark-portal"
+description = "Captive portals: the RFC 8910 URL plus a probe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# `launch` is where the app scope names are made, so that the portal window can be found by its scope and closed.
+autark-common = { path = "../autark-common", features = ["launch"] }
+async-io = "2.6.0"
+futures-lite = "2.6.1"
+libc = "0.2.191"
+rustix = { version = "1", features = ["net", "rand"] }
+serde_json = "1.0.154"
+toml = "1.1.8"
+zbus = "6.0.0"
+
+[[bin]]
+name = "autark-portal"
+path = "src/main.rs"

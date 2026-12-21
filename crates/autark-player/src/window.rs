@@ -4,17 +4,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 
 use crate::media::{self, Event};
-use autark_common::slider::Slider;
+use crate::mpris::{Change, Deck};
+use crate::scale::Scale;
 
 /// How long the controls stay once the pointer stops, while a video plays.
 const IDLE: Duration = Duration::from_millis(2500);
 const SKIP_MS: i64 = 5000;
+
+/// Told what changed, for MPRIS.
+type Observer = Box<dyn Fn(Change)>;
 
 pub struct Player {
     app: gtk::Application,
@@ -22,75 +26,124 @@ pub struct Player {
     picture: gtk::Picture,
     empty: gtk::Box,
     problem: gtk::Label,
-    top: gtk::Box,
+    top: gtk::WindowHandle,
     title: gtk::Label,
     controls: gtk::Box,
     play: gtk::Button,
     position: gtk::Label,
     length: gtk::Label,
-    seek: Rc<Slider>,
+    seek: Rc<Scale>,
     mute: gtk::Button,
-    volume: Rc<Slider>,
+    volume: Rc<Scale>,
     fullscreen: gtk::Button,
     media: RefCell<Option<media::Player>>,
     playing: Cell<bool>,
     ended: Cell<bool>,
     muted: Cell<bool>,
-    /// Ticks since the seek bar was last moved by playback.
-    ticks: Cell<u32>,
+    /// Moves the seek bar while playing when no picture does; there only while playing.
+    progress: RefCell<Option<glib::SourceId>>,
+    /// When the seek bar last moved.
+    progress_shown: Cell<Option<Instant>>,
+    /// A picture was shown since the progress timer last ran.
+    pictured: Cell<bool>,
+    /// The player itself, for the callbacks to hold weakly.
+    me: RefCell<std::rc::Weak<Self>>,
     /// Bumped each time the controls are shown, so a hide timer from before knows it's out of date.
     shown: Rc<Cell<u32>>,
     /// The cookie that keeps the screen on while a video plays.
     inhibit: Cell<u32>,
+    /// The address that is open, for MPRIS.
+    uri: RefCell<String>,
+    /// Told when something changes that MPRIS clients see.
+    observer: RefCell<Option<Observer>>,
+}
+
+/// How often playback moves the seek bar.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether a new picture should take the seek bar along: once [`PROGRESS_EVERY`] has passed since it last moved. It
+/// rides on a picture so the window commits once for both, at the video's own rate, instead of a timer's commit landing
+/// between two pictures.
+fn progress_due(shown: Option<Instant>, now: Instant) -> bool {
+    shown.is_none_or(|shown| now.duration_since(shown) >= PROGRESS_EVERY)
 }
 
 /// `83000` as `1:23`, and an hour or more as `1:02:03`.
 fn clock(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon);
     button.set_tooltip_text(Some(tooltip));
     button.add_css_class("control");
+    button.set_valign(gtk::Align::Center);
     button
 }
 
 impl Player {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Player").default_width(1100).default_height(680).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Player")
+            .default_width(1100)
+            .default_height(680)
+            .build();
         window.add_css_class("player");
+        autark_common::app::adopt(&window);
         // The window's controls are drawn over the picture, so the titlebar is empty.
         window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
-        let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
+        let picture = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Contain)
+            .can_shrink(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
         picture.set_visible(false);
 
         let open = gtk::Button::with_label("Open a file");
         open.add_css_class("open");
+        open.add_css_class("primary");
         open.set_action_name(Some("win.open"));
         let hint = gtk::Label::new(Some("Video or audio. You can also drop a file here."));
         hint.add_css_class("hint");
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 14);
         empty.set_halign(gtk::Align::Center);
         empty.set_valign(gtk::Align::Center);
-        empty.append(&gtk::Image::builder().icon_name("video-x-generic-symbolic").pixel_size(56).css_classes(["glyph"]).build());
+        empty.append(
+            &gtk::Image::builder()
+                .icon_name("video-x-generic-symbolic")
+                .pixel_size(56)
+                .css_classes(["glyph"])
+                .build(),
+        );
         empty.append(&open);
         empty.append(&hint);
 
-        let problem = gtk::Label::builder().wrap(true).max_width_chars(60).justify(gtk::Justification::Center).halign(gtk::Align::Center).valign(gtk::Align::Center).visible(false).build();
+        let problem = gtk::Label::builder()
+            .wrap(true)
+            .max_width_chars(60)
+            .justify(gtk::Justification::Center)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
         problem.add_css_class("problem");
 
-        let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::Middle).build();
+        // The header over the picture: the window buttons and the title, on a fade from black.
+        let header = autark_common::app::Header::new("").class("top").build();
+        let title = header.title;
+        title.set_ellipsize(pango::EllipsizeMode::Middle);
         title.add_css_class("title");
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        top.add_css_class("top");
+        let top = header.handle;
         top.set_valign(gtk::Align::Start);
-        top.append(&title);
-        top.append(&autark_common::chrome::controls(true));
-        top.set_visible(true);
 
         let play = icon_button("media-playback-start-symbolic", "Play (Space)");
         play.add_css_class("primary");
@@ -98,16 +151,25 @@ impl Player {
         position.add_css_class("time");
         let length = gtk::Label::new(Some("0:00"));
         length.add_css_class("time");
-        let seek = Slider::new(0.0);
+        let seek = Scale::new(0.0);
         seek.widget.set_hexpand(true);
         let mute = icon_button("audio-volume-high-symbolic", "Mute (M)");
-        let volume = Slider::new(1.0);
+        let volume = Scale::new(1.0);
         volume.widget.set_size_request(84, 20);
         let fullscreen = icon_button("view-fullscreen-symbolic", "Full screen (F)");
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         controls.add_css_class("controls");
+        controls.add_css_class("app-hud");
         controls.set_valign(gtk::Align::End);
-        for widget in [play.upcast_ref::<gtk::Widget>(), position.upcast_ref(), seek.widget.upcast_ref(), length.upcast_ref(), mute.upcast_ref(), volume.widget.upcast_ref(), fullscreen.upcast_ref()] {
+        for widget in [
+            play.upcast_ref::<gtk::Widget>(),
+            position.upcast_ref(),
+            seek.widget.upcast_ref(),
+            length.upcast_ref(),
+            mute.upcast_ref(),
+            volume.widget.upcast_ref(),
+            fullscreen.upcast_ref(),
+        ] {
             controls.append(widget);
         }
 
@@ -139,15 +201,21 @@ impl Player {
             playing: Cell::new(false),
             ended: Cell::new(false),
             muted: Cell::new(false),
-            ticks: Cell::new(0),
+            progress: RefCell::new(None),
+            progress_shown: Cell::new(None),
+            pictured: Cell::new(false),
+            me: RefCell::default(),
             shown: Rc::default(),
             inhibit: Cell::new(0),
+            uri: RefCell::default(),
+            observer: RefCell::default(),
         });
         player.connect();
         player
     }
 
     fn connect(self: &Rc<Self>) {
+        *self.me.borrow_mut() = Rc::downgrade(self);
         let me = Rc::downgrade(self);
         self.play.connect_clicked({
             let me = me.clone();
@@ -209,7 +277,9 @@ impl Player {
         keys.connect_key_pressed({
             let me = me.clone();
             move |_, key, _, _| {
-                let Some(me) = me.upgrade() else { return glib::Propagation::Proceed };
+                let Some(me) = me.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 me.show_controls();
                 match key {
                     gdk::Key::space | gdk::Key::k => me.toggle(),
@@ -267,19 +337,7 @@ impl Player {
         });
         self.window.add_controller(drop);
 
-        // Frames, events and the seek bar, about 60 times a second; the window is still alive while this holds.
-        glib::timeout_add_local(Duration::from_millis(16), {
-            let me = me.clone();
-            move || match me.upgrade() {
-                Some(me) => {
-                    me.tick();
-                    glib::ControlFlow::Continue
-                }
-                None => glib::ControlFlow::Break,
-            }
-        });
-
-        // The timer and the window keep each other alive until the window closes.
+        // The window keeps the player alive until it closes.
         let keep = self.clone();
         self.window.connect_close_request(move |_| {
             keep.close();
@@ -287,18 +345,39 @@ impl Player {
         });
     }
 
+    /// Calls `observer` whenever the state or the position jumps change, which is how MPRIS hears of them.
+    pub fn observe(&self, observer: impl Fn(Change) + 'static) {
+        *self.observer.borrow_mut() = Some(Box::new(observer));
+    }
+
+    fn notify(&self, change: Change) {
+        if let Some(observer) = self.observer.borrow().as_ref() {
+            observer(change);
+        }
+    }
+
     /// Plays `uri` from the start.
     pub fn open(self: &Rc<Self>, uri: &str) {
         self.close();
         self.problem.set_visible(false);
-        match media::Player::open(uri) {
+        let me = Rc::downgrade(self);
+        let woken = move || {
+            if let Some(me) = me.upgrade() {
+                me.tick();
+            }
+        };
+        match media::Player::open(uri, woken) {
             Ok(mut player) => {
                 player.set_volume(self.volume.value(), self.muted.get());
                 self.media.replace(Some(player));
                 self.empty.set_visible(false);
-                let name = gio::File::for_uri(uri).basename().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| uri.to_owned());
+                let name = gio::File::for_uri(uri)
+                    .basename()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| uri.to_owned());
                 self.title.set_text(&name);
                 self.window.set_title(Some(&name));
+                self.uri.replace(uri.to_owned());
                 self.seek.set_value(0.0);
                 self.position.set_text("0:00");
                 self.length.set_text("0:00");
@@ -310,7 +389,8 @@ impl Player {
 
     fn fail(&self, error: &str) {
         self.empty.set_visible(self.media.borrow().is_none());
-        self.problem.set_text(&format!("Couldn’t play this: {error}"));
+        self.problem
+            .set_text(&format!("Couldn’t play this: {error}"));
         self.problem.set_visible(true);
         self.show_controls();
     }
@@ -325,13 +405,19 @@ impl Player {
     }
 
     fn choose_file(self: &Rc<Self>) {
-        let dialog = gtk::FileDialog::builder().title("Open a video or audio file").build();
+        let dialog = gtk::FileDialog::builder()
+            .title("Open a video or audio file")
+            .build();
         let me = Rc::downgrade(self);
-        dialog.open(Some(&self.window), None::<&gio::Cancellable>, move |result| {
-            if let (Some(me), Ok(file)) = (me.upgrade(), result) {
-                me.open(&file.uri());
-            }
-        });
+        dialog.open(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let (Some(me), Ok(file)) = (me.upgrade(), result) {
+                    me.open(&file.uri());
+                }
+            },
+        );
     }
 
     fn toggle(self: &Rc<Self>) {
@@ -344,10 +430,11 @@ impl Player {
 
     /// Plays, or pauses; from the end it starts again.
     fn play(&self, playing: bool) {
-        if playing && self.ended.replace(false) {
-            if let Some(media) = self.media.borrow_mut().as_mut() {
-                media.seek_ms(0);
-            }
+        if playing
+            && self.ended.replace(false)
+            && let Some(media) = self.media.borrow_mut().as_mut()
+        {
+            media.seek_ms(0);
         }
         if let Some(media) = self.media.borrow_mut().as_mut() {
             media.play(playing);
@@ -357,11 +444,26 @@ impl Player {
 
     fn set_playing(&self, playing: bool) {
         self.playing.set(playing);
-        self.play.set_icon_name(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" });
-        self.play.set_tooltip_text(Some(if playing { "Pause (Space)" } else { "Play (Space)" }));
+        if playing {
+            self.start_progress();
+        }
+        self.play.set_icon_name(if playing {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-playback-start-symbolic"
+        });
+        self.play.set_tooltip_text(Some(if playing {
+            "Pause (Space)"
+        } else {
+            "Play (Space)"
+        }));
         // The screen stays on while a video plays, which `autark-power` reads as an idle inhibitor.
         match (playing, self.inhibit.get()) {
-            (true, 0) => self.inhibit.set(self.app.inhibit(Some(&self.window), gtk::ApplicationInhibitFlags::IDLE, Some("Playing a video"))),
+            (true, 0) => self.inhibit.set(self.app.inhibit(
+                Some(&self.window),
+                gtk::ApplicationInhibitFlags::IDLE,
+                Some("Playing a video"),
+            )),
             (false, cookie) if cookie != 0 => {
                 self.app.uninhibit(cookie);
                 self.inhibit.set(0);
@@ -369,24 +471,38 @@ impl Player {
             _ => {}
         }
         self.show_controls();
+        self.notify(Change::State);
     }
 
     fn skip(&self, by_ms: i64) {
-        let mut media = self.media.borrow_mut();
-        let Some(media) = media.as_mut() else { return };
-        let now = media.position_ms().unwrap_or(0);
-        let target = media.duration_ms().map_or(now + by_ms, |length| (now + by_ms).min(length));
-        media.seek_ms(target.max(0));
-        self.ended.set(false);
+        let target = {
+            let mut media = self.media.borrow_mut();
+            let Some(media) = media.as_mut() else { return };
+            let now = media.position_ms().unwrap_or(0);
+            let target = media
+                .duration_ms()
+                .map_or(now + by_ms, |length| (now + by_ms).min(length))
+                .max(0);
+            media.seek_ms(target);
+            self.ended.set(false);
+            target
+        };
+        self.notify(Change::Seeked(target));
     }
 
     fn seek_to_fraction(&self, fraction: f64) {
-        let mut media = self.media.borrow_mut();
-        let Some(media) = media.as_mut() else { return };
-        if let Some(length) = media.duration_ms() {
-            media.seek_ms((length as f64 * fraction.clamp(0.0, 1.0)) as i64);
+        let target = {
+            let mut media = self.media.borrow_mut();
+            let Some(media) = media.as_mut() else { return };
+            let Some(length) = media.duration_ms() else {
+                return;
+            };
+            let target = (length as f64 * fraction.clamp(0.0, 1.0)) as i64;
+            media.seek_ms(target);
             self.ended.set(false);
-        }
+            target
+        };
+        self.notify(Change::Seeked(target));
     }
 
     fn nudge_volume(&self, by: f64) {
@@ -430,7 +546,10 @@ impl Player {
 
     /// Shows the controls, and while a video plays hides them again once the pointer has been still.
     fn show_controls(&self) {
-        for widget in [self.top.upcast_ref::<gtk::Widget>(), self.controls.upcast_ref()] {
+        for widget in [
+            self.top.upcast_ref::<gtk::Widget>(),
+            self.controls.upcast_ref(),
+        ] {
             widget.remove_css_class("faded");
             widget.set_can_target(true);
         }
@@ -440,9 +559,18 @@ impl Player {
         if !self.playing.get() {
             return;
         }
-        let (top, controls, picture, shown) = (self.top.downgrade(), self.controls.downgrade(), self.picture.downgrade(), self.shown.clone());
+        let (top, controls, picture, shown) = (
+            self.top.downgrade(),
+            self.controls.downgrade(),
+            self.picture.downgrade(),
+            self.shown.clone(),
+        );
         glib::timeout_add_local_once(IDLE, move || {
-            let (Some(top), Some(controls), Some(picture)) = (top.upgrade(), controls.upgrade(), picture.upgrade()) else { return };
+            let (Some(top), Some(controls), Some(picture)) =
+                (top.upgrade(), controls.upgrade(), picture.upgrade())
+            else {
+                return;
+            };
             if shown.get() != generation {
                 return;
             }
@@ -454,11 +582,52 @@ impl Player {
         });
     }
 
-    /// One turn of the clock: what the pipeline said, the newest picture and, a few times a second, the seek bar.
+    /// Moves the seek bar every [`PROGRESS_EVERY`] while playing, when no picture came to take it along (sound only,
+    /// or a stall); the timer goes once playback stops.
+    fn start_progress(&self) {
+        if self.progress.borrow().is_some() {
+            return;
+        }
+        let me = self.me.borrow().clone();
+        let source = glib::timeout_add_local(PROGRESS_EVERY, move || {
+            let Some(me) = me.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !me.playing.get() {
+                me.progress.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            if !me.pictured.replace(false) {
+                me.show_progress();
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.progress.borrow_mut() = Some(source);
+    }
+
+    /// The position and the length, on the labels and the seek bar (unless it is being dragged).
+    fn show_progress(&self) {
+        self.progress_shown.set(Some(Instant::now()));
+        let (position, length) = {
+            let media = self.media.borrow();
+            let Some(media) = media.as_ref() else { return };
+            (media.position_ms(), media.duration_ms())
+        };
+        self.length
+            .set_text(&length.map_or_else(|| "–".to_owned(), clock));
+        if let Some(position) = position.filter(|_| !self.seek.dragging()) {
+            self.position.set_text(&clock(position));
+            if let Some(length) = length {
+                self.seek.set_value(position as f64 / length as f64);
+            }
+        }
+    }
+
+    /// What woke it: the pipeline's events, and the newest picture. The video sink hands over a picture only once its
+    /// time has come and wakes the main loop then, so it is shown at once and painted at the next refresh.
     fn tick(self: &Rc<Self>) {
         let mut events = Vec::new();
         let mut texture = None;
-        let mut progress = None;
         {
             let mut media = self.media.borrow_mut();
             let Some(media) = media.as_mut() else { return };
@@ -466,26 +635,25 @@ impl Player {
                 events.push(event);
             }
             if let Some((width, height)) = media.frame() {
-                texture = Some(gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::B8g8r8x8, &glib::Bytes::from(media.pixels()), width as usize * 4));
-            }
-            let ticks = self.ticks.get() + 1;
-            self.ticks.set(if ticks >= 15 { 0 } else { ticks });
-            if ticks >= 15 || events.contains(&Event::Ready) {
-                progress = Some((media.position_ms(), media.duration_ms()));
+                texture = Some(gdk::MemoryTexture::new(
+                    width as i32,
+                    height as i32,
+                    gdk::MemoryFormat::B8g8r8x8,
+                    &glib::Bytes::from(media.pixels()),
+                    width as usize * 4,
+                ));
             }
         }
+        let mut progress = events.contains(&Event::Ready);
         if let Some(texture) = texture {
             self.picture.set_paintable(Some(&texture));
             self.picture.set_visible(true);
+            self.pictured.set(true);
+            progress |=
+                self.playing.get() && progress_due(self.progress_shown.get(), Instant::now());
         }
-        if let Some((position, length)) = progress {
-            self.length.set_text(&length.map_or_else(|| "–".to_owned(), clock));
-            if let Some(position) = position.filter(|_| !self.seek.dragging()) {
-                self.position.set_text(&clock(position));
-                if let Some(length) = length {
-                    self.seek.set_value(position as f64 / length as f64);
-                }
-            }
+        if progress {
+            self.show_progress();
         }
         for event in events {
             match event {
@@ -498,15 +666,88 @@ impl Player {
                     self.close();
                     self.fail(&error);
                 }
-                Event::Ready => {}
+                // The length is known now.
+                Event::Ready => self.notify(Change::State),
             }
         }
     }
 }
 
+impl Deck for Player {
+    fn is_open(&self) -> bool {
+        self.media.borrow().is_some()
+    }
+
+    fn uri(&self) -> String {
+        self.uri.borrow().clone()
+    }
+
+    fn title(&self) -> String {
+        self.window.title().map(Into::into).unwrap_or_default()
+    }
+
+    fn playing(&self) -> bool {
+        self.playing.get()
+    }
+
+    fn position_ms(&self) -> Option<i64> {
+        self.media
+            .borrow()
+            .as_ref()
+            .and_then(media::Player::position_ms)
+    }
+
+    fn duration_ms(&self) -> Option<i64> {
+        self.media
+            .borrow()
+            .as_ref()
+            .and_then(media::Player::duration_ms)
+    }
+
+    fn set_play(&self, playing: bool) {
+        Player::play(self, playing);
+    }
+
+    fn seek_to(&self, ms: i64) {
+        let target = ms.max(0);
+        {
+            let mut media = self.media.borrow_mut();
+            let Some(media) = media.as_mut() else { return };
+            media.seek_ms(target);
+            self.ended.set(false);
+        }
+        self.notify(Change::Seeked(target));
+    }
+
+    fn raise(&self) {
+        self.window.present();
+    }
+
+    fn quit(&self) {
+        self.app.quit();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clock;
+    use super::{PROGRESS_EVERY, clock, progress_due};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_seek_bar_rides_on_a_picture_only_once_it_is_due() {
+        let start = Instant::now();
+        // Never shown: the first picture shows it.
+        assert!(progress_due(None, start));
+        assert!(!progress_due(
+            Some(start),
+            start + Duration::from_millis(33)
+        ));
+        assert!(!progress_due(
+            Some(start),
+            start + PROGRESS_EVERY - Duration::from_millis(1)
+        ));
+        assert!(progress_due(Some(start), start + PROGRESS_EVERY));
+    }
 
     #[test]
     fn times_read_as_a_player_shows_them() {

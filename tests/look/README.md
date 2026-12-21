@@ -1,0 +1,48 @@
+# The look harness
+
+Screenshots of Autark's surfaces from a private headless desktop, to compare with a reference and measure. It is how
+the Frost tickets (`docs/design/macos-look.md`) are checked.
+
+```sh
+cargo build                                   # the autark-* binaries, in target/debug (or set AUTARK_BIN)
+tests/look/shoot.sh bar light                 # -> tests/look/out/bar-light.png, 1280x800, in about 3 s
+LOOK=frost tests/look/shoot.sh desktop dark
+tests/look/compare.sh bar                     # reference beside ours -> out/compare-bar-light.png
+python3 tests/look/measure.py bar-height tests/look/out/bar-light.png --x 400 --expect 24
+python3 tests/look/measure.py corner-radius tests/look/out/notify-light.png 888 12 --border 1 --probe 24 --expect 16   # the card: its outer corner, 1 px border
+python3 tests/look/measure.py contrast out/blur-off-light.png 100,0,400,31 --vs out/blur-light.png --expect-drop 0.8
+```
+
+`shoot.sh --help` lists the surfaces and variables. A shot is of the whole screen as the compositor shows it (blur
+included), taken with `autark-shot screen`, so what you measure is what a user sees. Two runs of the same surface are
+identical except for the bar's clock text.
+
+- `session.sh` is the private desktop: its own session bus, `HOME` and short `XDG_RUNTIME_DIR`, and a headless Wayfire
+  with `blur`, `session-lock` and `stipc`. Source it from any script that needs one. It unsets the real session's
+  sockets, and `wf.py` refuses any runtime directory that isn't a harness one, so nothing here can send a key or a
+  click to the desktop it is run from. Nothing outlives a session: `session_stop` ends every process that has the
+  session's `XDG_RUNTIME_DIR`, which includes the services its bus started on its own (autark-ai, for one, which
+  would otherwise sit on in the background for good, each holding inotify instances), and `shoot.sh` fails if one
+  will not end. `sh tests/look/test_session.sh` checks that, with a tool, one that escapes its parent and one the bus
+  starts.
+- `wf.py` talks to that Wayfire: waits for a view, moves the pointer, clicks and types (`STEPS=` in `shoot.sh`).
+- `measure.py` reads PNGs with the standard library only: pixels, a bar's height, a corner's radius, differences and
+  contrast. `python3 tests/look/measure.py selftest` runs its tests (`test_measure.py`).
+- `refs.txt` lists a public reference URL per surface. References are fetched into `~/.cache/autark-look/` and never
+  committed: they are Apple's or Vorssaint's pictures. `compare.sh` refuses a cache inside the repository.
+- The Island's pages are shot with variables of `shoot.sh`: `FAKES='mpris agents'` gives it something to show (any name
+  it doesn't know runs `examples/fake_<name>`, and a word after a dash is that fake's argument),
+  `ISLAND_PAGE=music` opens the card on a page through `org.autark.Island1.Open` on the private bus (`ISLAND_PAGE=grid`
+  opens the module grid), `STEPS='type:mus'` types into whatever has the keyboard, and `PREP=<id>` runs
+  `prep/<id>.sh` first, to put in the private `HOME` what a page reads. For example
+  `NAME=island-grid FAKES='mpris agents' ISLAND_PAGE=grid tests/look/shoot.sh bar dark`.
+- The auto theme is shot with mode `auto`: `NIGHT=0|1` is the flag `autark-nightlight` writes before anything starts, and a
+  `night:0` / `night:1` step in `STEPS` flips it the way the daemon does (a rename over the file, then
+  `examples/write_gtk_settings`, which writes the GTK settings and `gtk-4.0/gtk.css` as the daemon does), to see the look follow
+  live. `WIDGETS=1` adds the desktop clock and calendar. For example
+  `LOOK=frost NIGHT=0 NAME=auto-flip-night WIDGETS=1 STEPS='night:1;sleep:2' tests/look/shoot.sh desktop auto`
+  (it needs `cargo build -p autark-common --example write_gtk_settings` too).
+- `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
+- `out/` is ignored.
+
+Checks pass within ±2 px and ±6 per colour channel unless the ticket says otherwise.

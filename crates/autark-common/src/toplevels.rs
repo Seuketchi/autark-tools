@@ -23,6 +23,8 @@ pub struct Window {
     pub title: String,
     pub activated: bool,
     pub minimized: bool,
+    /// The compositor shows it full screen.
+    pub fullscreen: bool,
 }
 
 /// A handle for focusing windows; dropping it doesn't stop the watching.
@@ -61,7 +63,9 @@ impl State {
 
 /// Connects to the compositor and calls `on_change` with every open window, now and whenever
 /// one opens, closes, changes title or takes focus.
-pub fn watch(on_change: impl Fn(&[Window]) + 'static) -> Result<Toplevels, Box<dyn std::error::Error>> {
+pub fn watch(
+    on_change: impl Fn(&[Window]) + 'static,
+) -> Result<Toplevels, Box<dyn std::error::Error>> {
     let connection = Connection::connect_to_env()?;
     let mut queue: EventQueue<State> = connection.new_event_queue();
     connection.display().get_registry(&queue.handle(), ());
@@ -99,7 +103,11 @@ impl Toplevels {
     /// Minimises the window, or restores it without focusing it.
     pub fn set_minimized(&self, id: u32, minimized: bool) {
         let state = self.state.borrow();
-        if let Some(handle) = state.handles.values().find(|handle| handle.id().protocol_id() == id) {
+        if let Some(handle) = state
+            .handles
+            .values()
+            .find(|handle| handle.id().protocol_id() == id)
+        {
             if minimized {
                 handle.set_minimized();
             } else {
@@ -115,7 +123,11 @@ impl Toplevels {
         let Some(seat) = &state.seat else {
             return;
         };
-        if let Some(handle) = state.handles.values().find(|handle| handle.id().protocol_id() == id) {
+        if let Some(handle) = state
+            .handles
+            .values()
+            .find(|handle| handle.id().protocol_id() == id)
+        {
             handle.activate(seat);
             let _ = self.connection.flush();
         }
@@ -131,9 +143,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         _: &Connection,
         queue: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = event {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
             if interface == ZwlrForeignToplevelManagerV1::interface().name {
-                registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(name, version.min(3), queue, ());
+                registry.bind::<ZwlrForeignToplevelManagerV1, _, _>(
+                    name,
+                    version.min(3),
+                    queue,
+                    (),
+                );
             } else if interface == wl_seat::WlSeat::interface().name {
                 registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), queue, ());
             }
@@ -189,10 +211,18 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
             Event::AppId { app_id } => state.pending(&id).app_id = app_id,
             Event::Title { title } => state.pending(&id).title = title,
             Event::State { state: states } => {
-                let has = |wanted: zwlr_foreign_toplevel_handle_v1::State| states.as_chunks::<4>().0.iter().map(|bytes| u32::from_ne_bytes(*bytes)).any(|value| value == wanted as u32);
+                let has = |wanted: zwlr_foreign_toplevel_handle_v1::State| {
+                    states
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| u32::from_ne_bytes(*bytes))
+                        .any(|value| value == wanted as u32)
+                };
                 let pending = state.pending(&id);
                 pending.activated = has(zwlr_foreign_toplevel_handle_v1::State::Activated);
                 pending.minimized = has(zwlr_foreign_toplevel_handle_v1::State::Minimized);
+                pending.fullscreen = has(zwlr_foreign_toplevel_handle_v1::State::Fullscreen);
             }
             Event::Done => {
                 if let Some(window) = state.pending.remove(&id) {

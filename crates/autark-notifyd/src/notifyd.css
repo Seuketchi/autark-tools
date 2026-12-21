@@ -266,6 +266,13 @@ window.notifications {
   font-feature-settings: "tnum";
 }
 
+.widget .when {
+  font-size: 12px;
+  font-weight: 600;
+  color: @accent;
+  font-feature-settings: "tnum";
+}
+
 .suggestion {
   padding: 10px 12px;
   border-radius: 12px;
@@ -415,4 +422,200 @@ popover.edit-widgets switch slider {
 
 .note .line {
   font-size: 13px;
+}
+
+/* Frost (the macOS-like look). Every rule starts with .frost, a class frost.rs puts on the windows while the look
+   is Frost, so none of it touches Linen. Glass is blurred by the compositor, which blurs a whole layer surface
+   and so can't leave room for an outer shadow: cards keep their hairline and inner highlight instead. */
+.frost .card {
+  padding: 12px 14px;
+  background-color: @glass;
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-panel);
+  box-shadow: inset 0 1px 0 @glass_edge;
+}
+
+.frost .card.critical {
+  border-color: alpha(@danger, 0.7);
+}
+
+/* Notifications: icon, then a bold title with the time at its right, then the body. */
+.frost .card .summary {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.frost .card .body {
+  font-size: 13px;
+  color: @text;
+}
+
+.frost .card .when {
+  font-size: 11px;
+  color: @text3;
+}
+
+.frost .card .app-icon,
+.frost .card .tile {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 7px;
+}
+
+.frost .card .tile {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+.frost .card .action {
+  min-height: 26px;
+  border-radius: var(--radius-control);
+  background-color: @card_on_glass;
+}
+
+/* The × shows when the pointer is over the banner, at its top left. */
+.frost .banner .close {
+  min-width: 18px;
+  min-height: 18px;
+  margin: 4px;
+  padding: 0;
+  border-radius: 999px;
+  background-color: @glass_thick;
+  border: 1px solid @glass_line;
+  color: @text;
+  font-size: 12px;
+  opacity: 0;
+}
+
+.frost .banner:hover .close {
+  opacity: 1;
+}
+
+/* A stack: one card in front and one or two peeking out below it, drawn as shadows with no blur. */
+.frost .banner.stack-1,
+.frost .stack-1 {
+  margin-bottom: 7px;
+}
+
+.frost .banner.stack-2,
+.frost .stack-2 {
+  margin-bottom: 13px;
+}
+
+.frost .stack-1 > .card,
+.frost .stack-1.card {
+  box-shadow:
+    inset 0 1px 0 @glass_edge,
+    0 6px 0 -3px @glass,
+    0 7px 0 -3px @glass_line;
+}
+
+.frost .stack-2 > .card,
+.frost .stack-2.card {
+  box-shadow:
+    inset 0 1px 0 @glass_edge,
+    0 6px 0 -3px @glass,
+    0 7px 0 -3px @glass_line,
+    0 12px 0 -6px @glass,
+    0 13px 0 -6px @glass_line;
+}
+
+.frost .stack-toggle {
+  min-height: 0;
+  margin: 0 0 4px;
+  padding: 2px 10px;
+  border: none;
+  border-radius: 999px;
+  background-color: @glass_thick;
+  background-image: none;
+  box-shadow: none;
+  color: @text2;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* Notification Center. */
+.frost .header .heading {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.frost .clear {
+  border-radius: 999px;
+  background-color: @glass_thick;
+  color: @text2;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.frost .none {
+  color: @text2;
+}
+
+.frost .switch {
+  padding: 2px;
+  border-radius: 999px;
+  background-color: @glass_thick;
+  border: 1px solid @glass_line;
+}
+
+.frost .switch button {
+  border-radius: 999px;
+}
+
+.frost .switch button:checked {
+  background-color: @accent;
+  color: @on_accent;
+  box-shadow: none;
+}
+
+.frost .large.card {
+  padding: 16px;
+  background-color: @glass;
+  border-radius: var(--radius-panel);
+}
+
+.frost .suggestion {
+  border-radius: var(--radius-card);
+}
+
+/* Control Center: round buttons, lit with the accent when on, and a label under each. */
+.frost .card.quick {
+  padding: 12px;
+}
+
+.frost .quick .tile-label {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.frost .quick .tile-state {
+  font-size: 11px;
+  color: @text2;
+}
+
+.frost .quick .toggle {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 999px;
+  background-color: @control;
+  color: @text;
+}
+
+.frost .quick .toggle:hover {
+  background-color: @control_hover;
+}
+
+.frost .quick .toggle:checked {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+.frost .quick .toggle .badge,
+.frost .quick .toggle:checked .badge {
+  min-width: 0;
+  min-height: 0;
+  border-radius: 0;
+  background: none;
 }

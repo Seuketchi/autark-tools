@@ -1,0 +1,47 @@
+/* The Volume mixer: vertical faders, white on the black, warm above 100 %. No animation and no transition. */
+.island-mixer {
+  min-width: 0;
+}
+
+.island-column {
+  padding: 2px 0;
+}
+
+.island-column.muted {
+  opacity: 0.5;
+}
+
+.island-stage scale.island-fader trough {
+  min-width: 6px;
+  min-height: 52px;
+  border-radius: 3px;
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+.island-stage scale.island-fader highlight {
+  min-width: 6px;
+  min-height: 0;
+  border-radius: 3px;
+  background-color: #ffffff;
+}
+
+.island-stage scale.island-fader.warm highlight {
+  background-color: #ff9f0a;
+}
+
+.island-stage scale.island-fader mark indicator {
+  min-width: 5px;
+  min-height: 1px;
+  background-color: rgba(255, 255, 255, 0.5);
+}
+
+.island-stage entry.island-percent {
+  min-height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.16);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}

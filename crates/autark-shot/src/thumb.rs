@@ -15,6 +15,7 @@ const SHOWN: Duration = Duration::from_secs(5);
 pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<PathBuf>) {
     let window = gtk::ApplicationWindow::new(app);
     window.add_css_class("shot-thumb");
+    autark_common::app::adopt(&window);
     window.init_layer_shell();
     window.set_layer(Layer::Overlay);
     window.set_namespace(Some("autark-shot-thumbnail"));
@@ -28,8 +29,13 @@ pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<P
     picture.set_content_fit(gtk::ContentFit::Contain);
     picture.set_can_shrink(true);
     // A picture asks for its full size; a scrolled window without scrollbars holds it to the thumbnail's.
-    let fit =
-        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::External).vscrollbar_policy(gtk::PolicyType::External).min_content_width(208).min_content_height(128).child(&picture).build();
+    let fit = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::External)
+        .min_content_width(208)
+        .min_content_height(128)
+        .child(&picture)
+        .build();
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
     frame.add_css_class("thumb-frame");
     frame.set_halign(gtk::Align::End);
@@ -53,9 +59,11 @@ pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<P
         let click = gtk::GestureClick::new();
         let (uri, weak) = (file.uri(), window.downgrade());
         click.connect_released(move |_, _, _, _| {
-            if let Err(error) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
-                eprintln!("autark-shot: opening {uri}: {error}");
-            }
+            let context = gdk::Display::default()
+                .map_or_else(gio::AppLaunchContext::new, |display| {
+                    display.app_launch_context().upcast()
+                });
+            autark_common::launch::open_uri_later("autark-shot", &uri, &context);
             if let Some(window) = weak.upgrade() {
                 window.close();
             }
@@ -63,7 +71,9 @@ pub fn show(app: &gtk::Application, texture: &gdk::MemoryTexture, path: Option<P
         frame.add_controller(click);
         let drag = gtk::DragSource::new();
         drag.set_actions(gdk::DragAction::COPY);
-        drag.set_content(Some(&gdk::ContentProvider::for_value(&gdk::FileList::from_array(&[file]).to_value())));
+        drag.set_content(Some(&gdk::ContentProvider::for_value(
+            &gdk::FileList::from_array(&[file]).to_value(),
+        )));
         let paintable = texture.clone();
         drag.connect_drag_begin(move |source, _| source.set_icon(Some(&paintable), 24, 24));
         let weak = window.downgrade();

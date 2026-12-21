@@ -37,7 +37,11 @@ impl Projection {
 
 /// How the screens are used now; `None` when none is on.
 pub fn current(heads: &[Head]) -> Option<Projection> {
-    let on = |internal: bool| heads.iter().any(|head| head.enabled && head.internal() == internal);
+    let on = |internal: bool| {
+        heads
+            .iter()
+            .any(|head| head.enabled && head.internal() == internal)
+    };
     match (on(true), on(false)) {
         (true, false) => Some(Projection::BuiltIn),
         (true, true) => Some(Projection::Extend),
@@ -68,10 +72,14 @@ pub fn next(heads: &[Head], saved: &Saved) -> Result<(Projection, Vec<Output>), 
             Projection::External => !head.internal(),
         };
         if !wanted {
-            outputs.push(Output { enabled: false, ..layout::current(head) });
+            outputs.push(Output {
+                enabled: false,
+                ..layout::current(head)
+            });
             continue;
         }
-        let (output, width) = layout::placed(saved, head, right).ok_or_else(|| format!("{} has no modes", head.name))?;
+        let (output, width) = layout::placed(saved, head, right)
+            .ok_or_else(|| format!("{} has no modes", head.name))?;
         outputs.push(output);
         right += width;
     }
@@ -84,7 +92,12 @@ mod tests {
     use crate::layout::{Layout, Mode};
 
     fn mode(width: i32, height: i32, refresh: i32) -> Mode {
-        Mode { width, height, refresh, preferred: true }
+        Mode {
+            width,
+            height,
+            refresh,
+            preferred: true,
+        }
     }
 
     fn head(name: &str, mode: Mode, on: bool, scale: f64) -> Head {
@@ -110,7 +123,11 @@ mod tests {
     }
 
     fn put(outputs: &[Output], name: &str) -> Output {
-        outputs.iter().find(|output| output.id.contains(name)).cloned().unwrap()
+        outputs
+            .iter()
+            .find(|output| output.id.contains(name))
+            .cloned()
+            .unwrap()
     }
 
     #[test]
@@ -123,7 +140,11 @@ mod tests {
         let (way, outputs) = next(&[panel(true), monitor(true)], &saved).unwrap();
         assert_eq!(way, Projection::External);
         assert!(!put(&outputs, "eDP").enabled && put(&outputs, "HDMI").enabled);
-        assert_eq!(put(&outputs, "HDMI").position, (0, 0), "the only screen on starts at the left edge");
+        assert_eq!(
+            put(&outputs, "HDMI").position,
+            (0, 0),
+            "the only screen on starts at the left edge"
+        );
 
         let (way, outputs) = next(&[panel(false), monitor(true)], &saved).unwrap();
         assert_eq!(way, Projection::BuiltIn);
@@ -141,12 +162,30 @@ mod tests {
     #[test]
     fn a_screen_coming_back_gets_the_scale_it_last_had() {
         let mut big = head("DP-1", mode(3840, 2160, 60000), false, 1.0);
-        big.modes.push(Mode { preferred: false, ..mode(1920, 1080, 60000) });
-        let remembered = Output { id: big.id(), enabled: true, mode: Some("3840x2160@60.00".into()), position: (0, 0), scale: 2.0, transform: "normal".into() };
-        let saved = Saved { layouts: vec![Layout { monitors: vec![big.id()], outputs: vec![remembered] }] };
+        big.modes.push(Mode {
+            preferred: false,
+            ..mode(1920, 1080, 60000)
+        });
+        let remembered = Output {
+            id: big.id(),
+            enabled: true,
+            mode: Some("3840x2160@60.00".into()),
+            position: (0, 0),
+            scale: 2.0,
+            transform: "normal".into(),
+        };
+        let saved = Saved {
+            layouts: vec![Layout {
+                monitors: vec![big.id()],
+                outputs: vec![remembered],
+            }],
+        };
         let (_, outputs) = next(&[panel(true), big], &saved).unwrap();
         assert_eq!(put(&outputs, "Acme DP-1").scale, 2.0);
-        assert_eq!(put(&outputs, "Acme DP-1").mode.as_deref(), Some("3840x2160@60.00"));
+        assert_eq!(
+            put(&outputs, "Acme DP-1").mode.as_deref(),
+            Some("3840x2160@60.00")
+        );
         assert_eq!(put(&outputs, "Acme DP-1").position, (1600, 0));
     }
 
@@ -158,19 +197,35 @@ mod tests {
 
     #[test]
     fn with_no_other_screen_it_says_so_and_changes_nothing() {
-        assert_eq!(next(&[panel(true)], &Saved::default()).unwrap_err(), "no other screen is connected");
+        assert_eq!(
+            next(&[panel(true)], &Saved::default()).unwrap_err(),
+            "no other screen is connected"
+        );
     }
 
     #[test]
     fn a_computer_with_no_built_in_screen_is_left_alone() {
-        assert!(next(&[monitor(true), head("DP-1", mode(1920, 1080, 60000), true, 1.0)], &Saved::default()).is_err());
+        assert!(
+            next(
+                &[
+                    monitor(true),
+                    head("DP-1", mode(1920, 1080, 60000), true, 1.0)
+                ],
+                &Saved::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn every_step_is_something_the_compositor_will_be_asked_for() {
         // The outputs go through the same checks as an apply: modes the monitor has, scale in range, never every screen off.
         let saved = Saved::default();
-        for heads in [[panel(true), monitor(false)], [panel(true), monitor(true)], [panel(false), monitor(true)]] {
+        for heads in [
+            [panel(true), monitor(false)],
+            [panel(true), monitor(true)],
+            [panel(false), monitor(true)],
+        ] {
             let (_, outputs) = next(&heads, &saved).unwrap();
             let settings = layout::settings(&heads, &outputs, true).unwrap();
             assert!(settings.iter().any(|setting| setting.on.is_some()));

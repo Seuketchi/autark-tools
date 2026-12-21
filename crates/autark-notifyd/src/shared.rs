@@ -14,13 +14,17 @@ pub struct Shared<T> {
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
 impl<T: 'static> Shared<T> {
     pub fn new(value: T) -> Self {
-        Self { inner: Rc::new(RefCell::new((value, Vec::new()))) }
+        Self {
+            inner: Rc::new(RefCell::new((value, Vec::new()))),
+        }
     }
 
     pub fn get(&self) -> T
@@ -53,12 +57,15 @@ impl<T: 'static> Shared<T> {
     pub fn watch<W: IsA<glib::Object>>(&self, widget: &W, show: impl Fn(&W, &T) + 'static) {
         show(widget, &self.inner.borrow().0);
         let widget = widget.downgrade();
-        self.inner.borrow_mut().1.push(Box::new(move |value| match widget.upgrade() {
-            Some(widget) => {
-                show(&widget, value);
-                true
-            }
-            None => false,
-        }));
+        self.inner
+            .borrow_mut()
+            .1
+            .push(Box::new(move |value| match widget.upgrade() {
+                Some(widget) => {
+                    show(&widget, value);
+                    true
+                }
+                None => false,
+            }));
     }
 }

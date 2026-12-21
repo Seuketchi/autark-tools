@@ -1,6 +1,6 @@
 [package]
 name = "autark-ai"
-description = "Kith's local daemon (org.autark.AI1), a minimal laptop supervisor: routing and laptop actions, quick answers, command checks, suggestions; Jev and Ollama."
+description = "Kith's local daemon (org.autark.AI1): routing, Jev and Ollama, laptop MCP tools, tasks, memory."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,14 +8,21 @@ publish = false
 
 [dependencies]
 async-io = "2.6.0"
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["changes"] }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["changes", "pick"] }
 blocking = "1.7.0"
+autark-pim = { version = "0.0.0", path = "../autark-pim" }
 chrono = "0.4.45"
 futures-util = "0.3.34"
+libc = "0.2.191"
+# Open files handed through the Gate's sockets (SCM_RIGHTS), and read without moving their offset.
+rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
+toml = "1.1.8"
 ureq = "3.4.2"
 zbus = "6.0.0"
 
 [dev-dependencies]
-toml = "1.1.8"
+# A real D-Bus connection in the tests without a bus: peer to peer, over a socket pair.
+zbus = { version = "6.0.0", features = ["p2p"] }

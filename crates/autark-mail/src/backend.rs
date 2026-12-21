@@ -21,20 +21,39 @@ struct Credentials {
 
 fn credentials(account: &Account) -> Result<Credentials, String> {
     async_io::block_on(async {
-        let connection = zbus::Connection::session().await.map_err(|err| format!("the session bus: {err}"))?;
-        let accounts = AccountsProxy::new(&connection).await.map_err(|err| format!("the accounts service: {err}"))?;
-        let (kind, user, secret) = accounts.credentials(&account.id).await.map_err(|err| format!("{}: {err}", account.name))?;
-        Ok(Credentials { oauth: kind == "oauth", user, secret })
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        let accounts = AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?;
+        let (kind, user, secret) = accounts
+            .credentials(&account.id)
+            .await
+            .map_err(|err| format!("{}: {err}", account.name))?;
+        Ok(Credentials {
+            oauth: kind == "oauth",
+            user,
+            secret,
+        })
     })
 }
 
 /// The accounts that have mail.
 pub fn accounts() -> Result<Vec<Account>, String> {
     async_io::block_on(async {
-        let connection = zbus::Connection::session().await.map_err(|err| format!("the session bus: {err}"))?;
-        let accounts = AccountsProxy::new(&connection).await.map_err(|err| format!("the accounts service: {err}"))?;
-        let text = accounts.list().await.map_err(|err| format!("the accounts service: {err}"))?;
-        let all: Vec<Account> = serde_json::from_str(&text).map_err(|err| format!("the accounts list: {err}"))?;
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        let accounts = AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?;
+        let text = accounts
+            .list()
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?;
+        let all: Vec<Account> =
+            serde_json::from_str(&text).map_err(|err| format!("the accounts list: {err}"))?;
         Ok(all.into_iter().filter(Account::has_mail).collect())
     })
 }
@@ -42,8 +61,13 @@ pub fn accounts() -> Result<Vec<Account>, String> {
 fn open(account: &Account) -> Result<Imap<tls::Stream>, String> {
     let (host, port) = host_port(&account.imap, 993)?;
     let creds = credentials(account)?;
-    let mut session = imap::connect(&host, port).map_err(|why| format!("{}: {why}", account.name))?;
-    let signed_in = if creds.oauth { session.login_oauth(&creds.user, &creds.secret) } else { session.login(&creds.user, &creds.secret) };
+    let mut session =
+        imap::connect(&host, port).map_err(|why| format!("{}: {why}", account.name))?;
+    let signed_in = if creds.oauth {
+        session.login_oauth(&creds.user, &creds.secret)
+    } else {
+        session.login(&creds.user, &creds.secret)
+    };
     signed_in.map_err(|why| format!("{}: {why}", account.name))?;
     Ok(session)
 }
@@ -87,14 +111,10 @@ pub fn read(account: &Account, folder: &str, uid: u32) -> Result<Message, String
 /// Reads a message and leaves it as it was: unread stays unread.
 pub fn peek(account: &Account, folder: &str, uid: u32) -> Result<Message, String> {
     let mut session = open(account)?;
-    let result = session.select(folder).and_then(|_| session.fetch(uid)).map(|raw| mime::parse(&raw));
-    session.logout();
-    result
-}
-
-pub fn mark(account: &Account, folder: &str, uid: u32, flag: &str, add: bool) -> Result<(), String> {
-    let mut session = open(account)?;
-    let result = session.select(folder).and_then(|_| session.flag(uid, &[flag], add));
+    let result = session
+        .select(folder)
+        .and_then(|_| session.fetch(uid))
+        .map(|raw| mime::parse(&raw));
     session.logout();
     result
 }
@@ -104,7 +124,10 @@ pub fn trash(account: &Account, folder: &str, uid: u32) -> Result<(), String> {
     let mut session = open(account)?;
     let result = (|| {
         let folders = session.folders()?;
-        let target = logic::trash_of(&folders).ok_or("this account has no Trash folder")?.name.clone();
+        let target = logic::trash_of(&folders)
+            .ok_or("this account has no Trash folder")?
+            .name
+            .clone();
         if target == folder {
             return Err("it is already in the Trash".to_owned());
         }
@@ -123,16 +146,35 @@ pub fn send(account: &Account, mut message: Outgoing) -> Result<(), String> {
     let (host, port) = host_port(&account.smtp, 465)?;
     let creds = credentials(account)?;
     message.date = chrono::Local::now().to_rfc2822();
-    let recipients: Vec<String> = message.to.iter().chain(&message.cc).map(|address| address.email.clone()).collect();
+    let recipients: Vec<String> = message
+        .to
+        .iter()
+        .chain(&message.cc)
+        .map(|address| address.email.clone())
+        .collect();
     let text = mime::build(&message);
-    let login = if creds.oauth { Login::OAuth { user: creds.user.clone(), token: creds.secret.clone() } } else { Login::Password { user: creds.user.clone(), password: creds.secret.clone() } };
-    smtp::send(&host, port, &login, &message.from.email, &recipients, &text).map_err(|why| format!("{}: {why}", account.name))?;
+    let login = if creds.oauth {
+        Login::OAuth {
+            user: creds.user.clone(),
+            token: creds.secret.clone(),
+        }
+    } else {
+        Login::Password {
+            user: creds.user.clone(),
+            password: creds.secret.clone(),
+        }
+    };
+    smtp::send(&host, port, &login, &message.from.email, &recipients, &text)
+        .map_err(|why| format!("{}: {why}", account.name))?;
     if account.provider != "google" {
         // The message has gone; a failure to file the copy is worth saying, not failing over.
         let filed = (|| {
             let mut session = open(account)?;
             let result = session.folders().and_then(|folders| {
-                let sent = logic::sent_of(&folders).ok_or("no Sent folder")?.name.clone();
+                let sent = logic::sent_of(&folders)
+                    .ok_or("no Sent folder")?
+                    .name
+                    .clone();
                 session.append(&sent, &text)
             });
             session.logout();

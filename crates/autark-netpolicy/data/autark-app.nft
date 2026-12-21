@@ -1,0 +1,82 @@
+# autark-netpolicy: the outbound policy of the apps in each user's app.slice.
+#
+# Loaded by autark-netpolicy itself every time it starts (`autark-netpolicy ruleset` prints this text). Check it with
+# `nft -c -f autark-app.nft`; that needs CONFIG_NFT_SOCKET (the M1.3 kernel), CONFIG_NFT_LOG, CONFIG_NFT_LIMIT and
+# CONFIG_NETFILTER_NETLINK_LOG.
+#
+# The table `inet autark` is the base firewall's (input drop, forward drop). Everything here is named app_* and nothing
+# else is touched: no `delete`, no `flush ruleset`, no `flush table`. The file can be loaded over a table that already
+# has these objects (each chain is made, then emptied, then filled), and the daemon's dynamic changes go in the same
+# transaction. The ask chains (app_ask_<tag>, logging to nflog group 41) and the elements of the two sets are the daemon's.
+#
+# A socket belongs to the cgroup its process was in when it made the socket. `socket cgroupv2 level N` is the id of that
+# cgroup's ancestor at depth N (the root cgroup is level 0):
+#   level 1 user.slice / 2 user-<uid>.slice / 3 user@<uid>.service / 4 app.slice / 5 app-autark-<id>-<random>.scope
+#
+# What the kernel does with a packet from a process under a cgroup in `app_slices` (a user's app.slice, which the daemon
+# has seen; see below):
+#   - its scope is in `app_net`: that scope's verdict (accept, or one of the chains below);
+#   - its scope is not (nobody admitted it yet, or Admit timed out): `app_unadmitted`, which is a drop. That is the
+#     fail-closed part. The daemon puts the scopes that are not app-autark-* (Flatpak, D-Bus-activated apps, user
+#     services) in `app_net` as `accept`, so only app-autark-* scopes ever reach `app_unadmitted`.
+# Processes outside a watched app.slice (the session, services, a login on a tty, ssh) are not looked at at all:
+# `app_slices` only ever holds the ids of user app.slice cgroups, and the base chain's policy is accept.
+#
+# THE LIMIT OF "FAIL CLOSED": it covers only the app.slices the daemon has already seen. The daemon learns of a user's
+# app.slice from the first Admit about it (a denied one too) or from its sweep every 2 s. An app.slice that was created
+# while the daemon was down or stuck is not in `app_slices`, and the launcher runs apps when the gate is absent or does
+# not answer, so apps in such a slice are not held until the daemon has seen the slice.
+#
+# WHEN THE DAEMON IS NOT RUNNING: this table stays in the kernel and nothing opens it. Every scope that was admitted keeps
+# its verdict; an app-autark-* scope in a slice the daemon had seen that was never admitted, or was waiting for an
+# answer, stays dropped (loopback works) and nothing is asked. To recover, as root: `systemctl restart
+# autark-netpolicy`, or `nft flush chain inet autark app_output` to switch the app rules off (do not delete the table: it
+# is the base firewall's too). Before the daemon has ever started in this boot, nothing is looked at.
+
+table inet autark
+
+add set inet autark app_slices { typeof socket cgroupv2 level 4; }
+add map inet autark app_net { typeof socket cgroupv2 level 5 : verdict; }
+
+add chain inet autark app_output { type filter hook output priority filter; policy accept; }
+add chain inet autark app_scopes
+add chain inet autark app_unadmitted
+add chain inet autark app_pending
+add chain inet autark app_lan
+add chain inet autark app_tailnet
+add chain inet autark app_block
+
+flush chain inet autark app_output
+flush chain inet autark app_scopes
+flush chain inet autark app_unadmitted
+flush chain inet autark app_pending
+flush chain inet autark app_lan
+flush chain inet autark app_tailnet
+flush chain inet autark app_block
+
+# Only sockets under a watched app.slice get as far as the second chain.
+add rule inet autark app_output socket cgroupv2 level 4 @app_slices jump app_scopes
+add rule inet autark app_scopes socket cgroupv2 level 5 vmap @app_net
+add rule inet autark app_scopes goto app_unadmitted
+
+# A scope nobody admitted. The loopback is open so that an app's own helpers keep talking.
+add rule inet autark app_unadmitted oif lo accept
+add rule inet autark app_unadmitted counter drop
+
+# Where the ask chains end.
+add rule inet autark app_pending counter drop
+
+# "Local network only": this machine, the private ranges, link-local addresses and local multicast.
+add rule inet autark app_lan oif lo accept
+add rule inet autark app_lan ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 } accept
+add rule inet autark app_lan ip6 daddr { fc00::/7, fe80::/10, ff02::/16, ff05::/16 } accept
+add rule inet autark app_lan counter drop
+
+# "Tailnet only": this machine and the tailscale interface.
+add rule inet autark app_tailnet oif lo accept
+add rule inet autark app_tailnet oifname "tailscale0" accept
+add rule inet autark app_tailnet counter drop
+
+# "Block": this machine only.
+add rule inet autark app_block oif lo accept
+add rule inet autark app_block counter drop

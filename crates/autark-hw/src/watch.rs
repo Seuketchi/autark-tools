@@ -19,12 +19,20 @@ use gtk::prelude::*;
 const SETTLE: Duration = Duration::from_millis(2500);
 
 fn findings() -> Vec<Finding> {
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").map(|text| text.trim().to_owned()).unwrap_or_default();
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default();
     let devices = devices::read();
     let aliases = aliases::load(&kernel);
     let loaded = doctor::loaded_modules();
     let notes = kernel_log::read();
-    doctor::diagnose(&Machine { devices: &devices, aliases: &aliases, loaded: &loaded, notes: &notes, firmware_root: Path::new("/lib/firmware") })
+    doctor::diagnose(&Machine {
+        devices: &devices,
+        aliases: &aliases,
+        loaded: &loaded,
+        notes: &notes,
+        firmware_root: Path::new("/lib/firmware"),
+    })
 }
 
 fn what(finding: &Finding) -> &'static str {
@@ -41,9 +49,21 @@ fn what(finding: &Finding) -> &'static str {
 }
 
 fn notify(summary: &str, body: &str) {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return;
+    };
     let hints = HashMap::<&str, glib::Variant>::from([("category", "device".to_variant())]);
-    let args = ("Hardware", 0u32, "autark-hw", summary, body, Vec::<&str>::new(), hints, -1i32).to_variant();
+    let args = (
+        "Hardware",
+        0u32,
+        "autark-hw",
+        summary,
+        body,
+        Vec::<&str>::new(),
+        hints,
+        -1i32,
+    )
+        .to_variant();
     let _ = bus.call_sync(
         Some("org.freedesktop.Notifications"),
         "/org/freedesktop/Notifications",
@@ -58,14 +78,29 @@ fn notify(summary: &str, body: &str) {
 }
 
 pub fn run() -> ExitCode {
-    let mut monitor = match Command::new("udevadm").args(["monitor", "--udev", "--property", "--subsystem-match=usb", "--subsystem-match=pci", "--subsystem-match=thunderbolt", "--subsystem-match=bluetooth"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+    let mut monitor = match Command::new("udevadm")
+        .args([
+            "monitor",
+            "--udev",
+            "--property",
+            "--subsystem-match=usb",
+            "--subsystem-match=pci",
+            "--subsystem-match=thunderbolt",
+            "--subsystem-match=bluetooth",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
         Ok(monitor) => monitor,
         Err(error) => {
             eprintln!("hardware: can't start udevadm: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let Some(output) = monitor.stdout.take() else { return ExitCode::FAILURE };
+    let Some(output) = monitor.stdout.take() else {
+        return ExitCode::FAILURE;
+    };
     // Lines arrive on their own thread, as events; this one waits for them, and for quiet after the last.
     let (lines, events) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -85,7 +120,10 @@ pub fn run() -> ExitCode {
                 chunk.push_str(&line);
                 chunk.push('\n');
                 if line.is_empty() {
-                    if hotplug::parse_events(&chunk).iter().any(hotplug::worth_a_look) {
+                    if hotplug::parse_events(&chunk)
+                        .iter()
+                        .any(hotplug::worth_a_look)
+                    {
                         changed_at = Some(Instant::now());
                     }
                     chunk.clear();
@@ -98,7 +136,13 @@ pub fn run() -> ExitCode {
             changed_at = None;
             let now = findings();
             for finding in hotplug::newly_wrong(&known, &now) {
-                notify(&finding.device.title(), &format!("This {what}. Open Hardware to see what can be done.", what = what(finding)));
+                notify(
+                    &finding.device.title(),
+                    &format!(
+                        "This {what}. Open Hardware to see what can be done.",
+                        what = what(finding)
+                    ),
+                );
             }
             known = hotplug::problem_keys(&now);
         }

@@ -1,6 +1,6 @@
 [package]
 name = "autark-osd"
-description = "Volume, mute, microphone, brightness, projection, touchpad and Bluetooth keys: does the change and shows it as a pop-up through the notification daemon."
+description = "Volume, mute, microphone, brightness, projection, touchpad and Bluetooth keys: does the change and shows it, as the Frost look's HUD or as a pop-up through the notification daemon."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,5 +8,7 @@ publish = false
 
 [dependencies]
 async-io = "2.6.0"
-autark-common = { version = "0.0.0", path = "../autark-common" }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["style"] }
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
+gtk4-layer-shell = "0.8.1"
 zbus = "6.0.0"

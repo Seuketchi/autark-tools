@@ -50,9 +50,18 @@ mod tests {
     fn writes_the_include_file() {
         let path = std::env::temp_dir().join(format!("autark-fingerprint-{}", std::process::id()));
         write(&path, true).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().lines().any(|line| line == "auth sufficient pam_fprintd.so"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .any(|line| line == "auth sufficient pam_fprintd.so")
+        );
         write(&path, false).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("pam_fprintd"));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("pam_fprintd")
+        );
         std::fs::remove_file(&path).unwrap();
     }
 }

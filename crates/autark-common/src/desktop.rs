@@ -35,7 +35,12 @@ fn find(app_id: &str) -> Option<(PathBuf, Entry)> {
             let path = entry.ok()?.path();
             Some((path.clone(), read(&path)?))
         })
-        .find(|(_, entry)| entry.wm_class.as_deref().is_some_and(|class| class.eq_ignore_ascii_case(app_id)))
+        .find(|(_, entry)| {
+            entry
+                .wm_class
+                .as_deref()
+                .is_some_and(|class| class.eq_ignore_ascii_case(app_id))
+        })
 }
 
 struct Entry {
@@ -51,7 +56,12 @@ fn read(path: &std::path::Path) -> Option<Entry> {
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
-    let mut entry = Entry { name: None, wm_class: None, exec: None, hidden: false };
+    let mut entry = Entry {
+        name: None,
+        wm_class: None,
+        exec: None,
+        hidden: false,
+    };
     let mut in_main_group = false;
     for line in text.lines() {
         if line.starts_with('[') {
@@ -63,34 +73,17 @@ fn read(path: &std::path::Path) -> Option<Entry> {
                 entry.wm_class = Some(class.trim().to_owned());
             } else if let Some(exec) = line.strip_prefix("Exec=") {
                 entry.exec = Some(exec.trim().to_owned());
-            } else if line == "NoDisplay=true" || line == "Hidden=true" || line.strip_prefix("Type=").is_some_and(|kind| kind.trim() != "Application") {
+            } else if line == "NoDisplay=true"
+                || line == "Hidden=true"
+                || line
+                    .strip_prefix("Type=")
+                    .is_some_and(|kind| kind.trim() != "Application")
+            {
                 entry.hidden = true;
             }
         }
     }
     Some(entry)
-}
-
-/// Every app that can be opened from a menu, as `(file name without .desktop, display name)`, by display name. Where two
-/// folders have a file of the same name, the first folder's wins, as it overrides the others.
-pub fn installed() -> Vec<(String, String)> {
-    let mut seen = std::collections::HashSet::new();
-    let mut apps = Vec::new();
-    for dir in application_dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for file in entries.flatten() {
-            let id = file.file_name().to_string_lossy().into_owned();
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let Some(entry) = read(&file.path()) else { continue };
-            if let (Some(name), Some(_), false) = (entry.name, entry.exec, entry.hidden) {
-                apps.push((id.trim_end_matches(".desktop").to_owned(), name));
-            }
-        }
-    }
-    apps.sort_by_key(|(id, name)| (name.to_lowercase(), id.clone()));
-    apps
 }
 
 /// An app found by name, and the command that starts it.
@@ -112,15 +105,21 @@ pub fn find_app(name: &str) -> Option<App> {
     let mut seen = std::collections::HashSet::new();
     let mut best: Option<(u8, App)> = None;
     for dir in application_dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for file in entries.flatten() {
             let id = file.file_name().to_string_lossy().into_owned();
             // The first directory with a file of this name wins, as it overrides the others.
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Some(entry) = read(&file.path()) else { continue };
-            let (Some(app_name), Some(exec)) = (entry.name, entry.exec) else { continue };
+            let Some(entry) = read(&file.path()) else {
+                continue;
+            };
+            let (Some(app_name), Some(exec)) = (entry.name, entry.exec) else {
+                continue;
+            };
             if entry.hidden {
                 continue;
             }
@@ -141,9 +140,18 @@ pub fn find_app(name: &str) -> Option<App> {
             if command.is_empty() {
                 continue;
             }
-            let better = best.as_ref().is_none_or(|(old, found)| rank < *old || (rank == *old && app_name.len() < found.name.len()));
+            let better = best.as_ref().is_none_or(|(old, found)| {
+                rank < *old || (rank == *old && app_name.len() < found.name.len())
+            });
             if better {
-                best = Some((rank, App { id, name: app_name, command }));
+                best = Some((
+                    rank,
+                    App {
+                        id,
+                        name: app_name,
+                        command,
+                    },
+                ));
             }
         }
     }
@@ -212,7 +220,13 @@ mod tests {
     #[test]
     fn exec_lines_lose_their_field_codes() {
         assert_eq!(command("firefox %u"), vec!["firefox"]);
-        assert_eq!(command("env GDK_BACKEND=wayland foot --title \"My term\" %F"), vec!["env", "GDK_BACKEND=wayland", "foot", "--title", "My term"]);
-        assert_eq!(command("app --rate=50%% \"a \\\"b\\\"\""), vec!["app", "--rate=50%", "a \"b\""]);
+        assert_eq!(
+            command("env GDK_BACKEND=wayland foot --title \"My term\" %F"),
+            vec!["env", "GDK_BACKEND=wayland", "foot", "--title", "My term"]
+        );
+        assert_eq!(
+            command("app --rate=50%% \"a \\\"b\\\"\""),
+            vec!["app", "--rate=50%", "a \"b\""]
+        );
     }
 }

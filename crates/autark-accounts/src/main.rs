@@ -9,7 +9,11 @@ use autark_accounts::{model, server};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = if args.is_empty() || args == ["daemon"] { serve() } else { async_io::block_on(command(&args)) };
+    let result = if args.is_empty() || args == ["daemon"] {
+        serve()
+    } else {
+        async_io::block_on(command(&args))
+    };
     if let Err(err) = result {
         eprintln!("accounts: {err}");
         std::process::exit(1);
@@ -30,8 +34,12 @@ fn serve() -> Result<(), String> {
 }
 
 async fn command(args: &[String]) -> Result<(), String> {
-    let connection = zbus::Connection::session().await.map_err(|err| format!("the session bus: {err}"))?;
-    let accounts = AccountsProxy::new(&connection).await.map_err(|err| err.to_string())?;
+    let connection = zbus::Connection::session()
+        .await
+        .map_err(|err| format!("the session bus: {err}"))?;
+    let accounts = AccountsProxy::new(&connection)
+        .await
+        .map_err(|err| err.to_string())?;
     let said = |err: zbus::Error| err.to_string();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["list"] => {

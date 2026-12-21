@@ -1,0 +1,44 @@
+/* The Notifications page: cards of a little white on the island's black. */
+.island-notifications {
+  min-width: 0;
+}
+
+.island-note {
+  padding: 8px 9px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-note:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+}
+
+.island-note-summary {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-note-body {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.island-note-icon {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.island-note-tile {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.16);
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-stage button.island-note-button {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0;
+}
