@@ -141,6 +141,27 @@ pub fn run(
     pointer: bool,
     audio: bool,
 ) -> Result<PathBuf, String> {
+    let mut announced = false;
+    let result = run_to(output, area, pointer, audio, &mut announced);
+    // Once the recording has begun it says how it ended itself; a failure before that has said nothing.
+    if let Err(error) = &result
+        && !announced
+    {
+        notify(
+            "Couldn't record the screen",
+            &glib::markup_escape_text(error),
+        );
+    }
+    result
+}
+
+fn run_to(
+    output: Option<&str>,
+    area: Option<(i32, i32, i32, i32)>,
+    pointer: bool,
+    audio: bool,
+    announced: &mut bool,
+) -> Result<PathBuf, String> {
     let mut session = Session::open(output)?;
     let mut data = Vec::new();
     let layout = session.grab(pointer, &mut data)?;
@@ -151,7 +172,15 @@ pub fn run(
     let _ = std::fs::remove_file(stop_file());
     std::fs::write(pid_file(), std::process::id().to_string())
         .map_err(|error| format!("{}: {error}", pid_file().display()))?;
-    let result = record(&mut session, &mut data, layout, region, pointer, audio);
+    let result = record(
+        &mut session,
+        &mut data,
+        layout,
+        region,
+        pointer,
+        audio,
+        announced,
+    );
     let _ = std::fs::remove_file(pid_file());
     let _ = std::fs::remove_file(stop_file());
     result
@@ -164,6 +193,7 @@ fn record(
     region: Region,
     pointer: bool,
     audio: bool,
+    announced: &mut bool,
 ) -> Result<PathBuf, String> {
     let folder = folder();
     std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
@@ -197,6 +227,7 @@ fn record(
     let mut next = start;
     let mut first = true;
     let mut failure: Option<String> = None;
+    *announced = true;
     notify(
         "Recording the screen",
         "Run the recording shortcut again to stop.",
@@ -335,7 +366,7 @@ impl Sound {
 }
 
 /// `~/Videos/…` for a path in the home folder.
-fn display(path: &Path) -> String {
+pub(crate) fn display(path: &Path) -> String {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     path.strip_prefix(&home).map_or_else(
         |_| path.display().to_string(),

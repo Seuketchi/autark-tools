@@ -11,6 +11,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
+use crate::area::{self, Grab, Rect};
 use crate::capture::Shot;
 use crate::options::{Options, SaveTo};
 use crate::windows::Window;
@@ -49,6 +50,8 @@ struct State {
     /// Output index and two corners, while dragging or once dragged.
     area: Option<(usize, f64, f64, f64, f64)>,
     dragging: bool,
+    /// What a press took hold of on the area, with the area as it was then: it is resized or moved from that.
+    grab: Option<(Grab, Rect)>,
     pointer: Option<(usize, f64, f64)>,
     windows: Vec<Window>,
     options: Options,
@@ -112,6 +115,7 @@ fn open(
         mode: Mode::Area,
         area: if bar { area } else { None },
         dragging: false,
+        grab: None,
         pointer: None,
         windows,
         options,
@@ -286,6 +290,17 @@ fn input(
         if st.mode == Mode::Window {
             st.area = window_at(&st, &shots_for_motion[index], index, x, y);
         }
+        // Over the area's handles and inside it, the cursor says what a press would do.
+        if st.mode == Mode::Area
+            && st.bar
+            && !st.dragging
+            && st.grab.is_none()
+            && let Some(area) = motion_area.upgrade()
+        {
+            area.set_cursor_from_name(Some(
+                grab_at(&st, index, x, y).map_or("crosshair", Grab::cursor),
+            ));
+        }
         redraw(&st);
     });
     // A pick that starts from a key binding has the pointer where it was, still: no motion comes, but the pointer
@@ -311,16 +326,33 @@ fn input(
         let Some(state) = weak.upgrade() else { return };
         let mut st = state.borrow_mut();
         if st.mode == Mode::Area {
-            st.area = Some((index, x, y, x, y));
-            st.dragging = true;
+            // On the bar, a press on the area's handle, side or inside takes hold of it; anywhere else starts a new one.
+            if let Some(grab) = grab_at(&st, index, x, y)
+                && let Some((_, x0, y0, x1, y1)) = st.area
+            {
+                st.grab = Some((grab, Rect::from_corners(x0, y0, x1, y1)));
+            } else {
+                st.area = Some((index, x, y, x, y));
+                st.dragging = true;
+            }
         }
         redraw(&st);
     });
-    let weak = Rc::downgrade(state);
+    let (weak, shots_for_update) = (Rc::downgrade(state), shots.clone());
     drag.connect_drag_update(move |gesture, dx, dy| {
         let Some(state) = weak.upgrade() else { return };
         let mut st = state.borrow_mut();
-        if st.dragging
+        if let Some((grab, from)) = st.grab {
+            let shot = &shots_for_update[index];
+            let moved = area::drag(
+                from,
+                grab,
+                dx,
+                dy,
+                (f64::from(shot.width), f64::from(shot.height)),
+            );
+            st.area = Some((index, moved.left, moved.top, moved.right, moved.bottom));
+        } else if st.dragging
             && let (Some((i, x0, y0, _, _)), Some((sx, sy))) = (st.area, gesture.start_point())
         {
             st.area = Some((i, x0, y0, sx + dx, sy + dy));
@@ -334,6 +366,12 @@ fn input(
         let choice = {
             let mut st = state.borrow_mut();
             st.dragging = false;
+            st.grab = None;
+            // The corners in order, so a handle is where it looks like it is whichever way the area was drawn.
+            if let Some((i, x0, y0, x1, y1)) = st.area {
+                let rect = Rect::from_corners(x0, y0, x1, y1);
+                st.area = Some((i, rect.left, rect.top, rect.right, rect.bottom));
+            }
             redraw(&st);
             // Without the bar a release captures, as on a Mac; a click without a drag is nothing.
             if st.bar {
@@ -427,6 +465,60 @@ fn input(
         glib::Propagation::Stop
     });
     window.add_controller(keys);
+
+    // Arrow keys move the area a pixel (ten with Shift), and with Ctrl grow or shrink it from its bottom right. They are
+    // taken before a focused button of the bar can use them to move the focus.
+    let arrows = gtk::EventControllerKey::new();
+    arrows.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (weak, shots_for_arrows) = (Rc::downgrade(state), shots.clone());
+    arrows.connect_key_pressed(move |_, key, _, modifiers| {
+        let Some(state) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let mut st = state.borrow_mut();
+        let Some((i, x0, y0, x1, y1)) = st.area else {
+            return glib::Propagation::Proceed;
+        };
+        if st.point.is_some() || st.mode != Mode::Area || st.dragging || st.grab.is_some() {
+            return glib::Propagation::Proceed;
+        }
+        let step = if modifiers.contains(gdk::ModifierType::SHIFT_MASK) {
+            10.0
+        } else {
+            1.0
+        };
+        let (dx, dy) = match key {
+            gdk::Key::Left => (-step, 0.0),
+            gdk::Key::Right => (step, 0.0),
+            gdk::Key::Up => (0.0, -step),
+            gdk::Key::Down => (0.0, step),
+            _ => return glib::Propagation::Proceed,
+        };
+        let shot = &shots_for_arrows[i];
+        let bounds = (f64::from(shot.width), f64::from(shot.height));
+        let rect = Rect::from_corners(x0, y0, x1, y1);
+        let moved = if modifiers.contains(gdk::ModifierType::CONTROL_MASK) {
+            area::resize_by(rect, dx, dy, bounds)
+        } else {
+            area::translate(rect, dx, dy, bounds)
+        };
+        st.area = Some((i, moved.left, moved.top, moved.right, moved.bottom));
+        redraw(&st);
+        glib::Propagation::Stop
+    });
+    window.add_controller(arrows);
+}
+
+/// What a press at (x, y) on output `index` takes hold of in the area: only on the options bar, where the area stays
+/// to be adjusted, and only on the output it is on.
+fn grab_at(state: &State, index: usize, x: f64, y: f64) -> Option<Grab> {
+    if !state.bar || state.mode != Mode::Area {
+        return None;
+    }
+    let (i, x0, y0, x1, y1) = state.area?;
+    (i == index)
+        .then(|| area::hit(Rect::from_corners(x0, y0, x1, y1), x, y, area::REACH))
+        .flatten()
 }
 
 fn draw(
@@ -565,7 +657,7 @@ fn label(cr: &gtk::cairo::Context, x: f64, y: f64, text: &str) {
     let _ = cr.show_text(text);
 }
 
-/// The Shift+Super+5 bar: close, the three modes, copy text, pick a colour, recording (later), Options and Capture.
+/// The Shift+Super+5 bar: close, the three modes, copy text, pick a colour, Record, Options and Capture.
 fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     bar.add_css_class("shot-bar");
@@ -656,10 +748,34 @@ fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
     bar.append(&pick);
     bar.append(&separator());
 
+    // Record: the chosen screen, window or area, as Capture takes it. With a recording going, it stops that one.
     let record = gtk::Button::new();
     record.set_child(Some(&glyph(Glyph::Record, false)));
-    record.set_sensitive(false);
-    record.set_tooltip_text(Some("Recording comes later"));
+    let recording = crate::record::running();
+    record.set_tooltip_text(Some(if recording {
+        "Stop the recording"
+    } else {
+        "Record the screen, a window or an area (sound is in Options)"
+    }));
+    let (weak, shots_for_record) = (Rc::downgrade(state), shots.clone());
+    record.connect_clicked(move |_| {
+        let Some(state) = weak.upgrade() else { return };
+        if recording {
+            if let Err(error) = crate::record::stop() {
+                crate::fail("Couldn't stop the recording", &error.to_string());
+            }
+            return finish(&state, Choice::Cancel);
+        }
+        let choice = current(&state.borrow(), &shots_for_record);
+        if let Some(choice) = choice {
+            {
+                let mut st = state.borrow_mut();
+                st.options.record = true;
+                st.options.read_text = false;
+            }
+            finish(&state, choice);
+        }
+    });
     bar.append(&record);
     bar.append(&separator());
 
@@ -803,6 +919,17 @@ fn options_menu(state: &Rc<RefCell<State>>) -> gtk::Popover {
         });
         column.append(&check);
     }
+    column.append(&heading("RECORD"));
+    let sound = gtk::CheckButton::with_label("Sound");
+    sound.set_active(options.record_audio);
+    let weak = Rc::downgrade(state);
+    sound.connect_toggled(move |check| {
+        if let Some(state) = weak.upgrade() {
+            state.borrow_mut().options.record_audio = check.is_active();
+        }
+    });
+    sound.set_tooltip_text(Some("Record what is playing along with the screen"));
+    column.append(&sound);
     let popover = gtk::Popover::new();
     popover.set_child(Some(&column));
     popover

@@ -33,12 +33,16 @@ pub struct Options {
     pub thumbnail: bool,
     /// The last area chosen, as output name and logical x, y, width, height; the options bar starts there.
     pub area: Option<(String, i32, i32, i32, i32)>,
-    /// Whether recordings carry what's playing on the output. Not in the options bar; edit shot.toml.
+    /// Whether recordings carry what's playing on the output: the options menu's "Record sound".
     pub record_audio: bool,
     /// Set by the options bar's text button: read the QR code or text in the chosen area instead of saving a picture.
     /// For this run only, so it is never stored.
     #[serde(skip)]
     pub read_text: bool,
+    /// Set by the options bar's Record button: record the chosen screen, window or area instead of taking a picture.
+    /// For this run only, so it is never stored.
+    #[serde(skip)]
+    pub record: bool,
 }
 
 impl Default for Options {
@@ -51,6 +55,7 @@ impl Default for Options {
             area: None,
             record_audio: true,
             read_text: false,
+            record: false,
         }
     }
 }
@@ -120,6 +125,7 @@ mod tests {
             area: Some(("eDP-1".into(), 10, 20, 300, 200)),
             record_audio: false,
             read_text: false,
+            record: false,
         };
         assert_eq!(
             toml::from_str::<Options>(&toml::to_string(&options).unwrap()).unwrap(),
@@ -138,6 +144,15 @@ mod tests {
             !toml::from_str::<Options>("read_text = true")
                 .unwrap()
                 .read_text
+        );
+        // So is the Record button.
+        let recording = Options {
+            record: true,
+            ..Options::default()
+        };
+        let stored = toml::to_string(&recording).unwrap();
+        assert!(
+            !stored.contains("record =") && !toml::from_str::<Options>(&stored).unwrap().record
         );
         assert!(SaveTo::Both.folder() && SaveTo::Both.clipboard() && !SaveTo::Clipboard.folder());
     }

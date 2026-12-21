@@ -1,9 +1,12 @@
 //! Screenshots. The compositor binds Shift+Super+3 to `autark-shot screen`, Shift+Super+4 to `autark-shot area`
 //! (Space there picks a window) and Shift+Super+5 to `autark-shot options`, the bar with Save to, Timer and
 //! the rest. Pictures go to `~/Pictures/Screenshots` and a thumbnail shows for five seconds. `autark-shot record`
-//! records the screen to `~/Videos/Screen Recordings` until it's run again, `record area` an area of it (see `record`).
+//! records the screen to `~/Videos/Screen Recordings` until it's run again, `record area` an area of it (see `record`);
+//! the options bar's Record button records what it has chosen, with the sound as the options menu says.
+//! A capture or save that fails says so in a notice (`fail`), since a key binding has no terminal.
 //! `autark-shot text` picks an area and copies the QR code or the text in it (see `text`).
 
+mod area;
 mod capture;
 mod clipboard;
 mod options;
@@ -18,7 +21,7 @@ mod webm;
 mod windows;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -177,7 +180,7 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
         // The picker reads the screen's own pixels: the pointer is never put into the picture it reads.
         let shots = match capture::all(options.pointer && command != Command::Pick) {
             Ok(shots) => shots,
-            Err(error) => return eprintln!("autark-shot: {error}"),
+            Err(error) => return fail(capture_summary(command), &error),
         };
         if command == Command::Screen {
             for (index, shot) in shots.iter().enumerate() {
@@ -188,30 +191,15 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
         }
         let shots = Rc::new(shots);
         if command == Command::RecordArea {
-            let (pointer, audio) = (options.pointer, options.record_audio);
             overlay::choose(
                 &app,
                 shots.clone(),
                 windows::list(),
                 options,
                 false,
-                move |choice, _| {
+                move |choice, options| {
                     let _hold = hold;
-                    let (output, area) = match &choice {
-                        Choice::Area(index, x, y, w, h) => {
-                            (shots[*index].name.clone(), Some((*x, *y, *w, *h)))
-                        }
-                        Choice::Screen(index) => (shots[*index].name.clone(), None),
-                        Choice::Cancel | Choice::Pick => return,
-                    };
-                    RECORDER.set(Some(std::thread::spawn(move || {
-                        // The overlay takes a moment to go, and mustn't be in the first frame.
-                        std::thread::sleep(Duration::from_millis(400));
-                        match record::run(Some(&output), area, pointer, audio) {
-                            Ok(path) => println!("{}", path.display()),
-                            Err(error) => eprintln!("autark-shot: {error}"),
-                        }
-                    })));
+                    record_choice(&shots, &choice, &options, 0);
                 },
             );
             return;
@@ -267,6 +255,11 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
                 if choice != Choice::Cancel {
                     options.save();
                 }
+                // Its Record button records what Capture would have taken, after the timer if there is one.
+                if options.record {
+                    record_choice(&shots, &choice, &options, options.timer);
+                    return;
+                }
                 // With a timer the picture is taken afresh once it runs out, so menus opened meanwhile are in it.
                 if command == Command::Options && options.timer > 0 && choice != Choice::Cancel {
                     let names: Vec<String> = shots.iter().map(|shot| shot.name.clone()).collect();
@@ -288,7 +281,7 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
                                     take(&app, &fresh, &choice, index, &options);
                                 }
                             }
-                            Err(error) => eprintln!("autark-shot: {error}"),
+                            Err(error) => fail(capture_summary(command), &error),
                         }
                     });
                     return;
@@ -302,6 +295,64 @@ fn start(app: &gtk::Application, command: Command, timer: Option<u32>, format: p
             },
         );
     });
+}
+
+/// Records the chosen screen or area on its own thread, which the process waits for once its windows are gone.
+/// `delay` seconds go by first, on top of the moment the overlay takes to go and mustn't be in the first frame.
+fn record_choice(shots: &[Shot], choice: &Choice, options: &Options, delay: u32) {
+    let (output, area) = match choice {
+        Choice::Area(index, x, y, w, h) => (shots[*index].name.clone(), Some((*x, *y, *w, *h))),
+        Choice::Screen(index) => (shots[*index].name.clone(), None),
+        Choice::Cancel | Choice::Pick => return,
+    };
+    let (pointer, audio) = (options.pointer, options.record_audio);
+    RECORDER.set(Some(std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400) + Duration::from_secs(delay.into()));
+        // `record::run` says why in a notice when it fails.
+        match record::run(Some(&output), area, pointer, audio) {
+            Ok(path) => println!("{}", path.display()),
+            Err(error) => eprintln!("autark-shot: {error}"),
+        }
+    })));
+}
+
+/// What a failed capture of the screen is called in its notice.
+fn capture_summary(command: Command) -> &'static str {
+    match command {
+        Command::Screen | Command::Area | Command::Options => "Screenshot failed",
+        _ => "Couldn't read the screen",
+    }
+}
+
+/// Says that something failed, in the notice recording already uses and on stderr. A key binding has no terminal to
+/// show the error in, so without the notice a failure is a shutter sound, or nothing at all.
+pub(crate) fn fail(summary: &str, error: &str) {
+    eprintln!("autark-shot: {summary}: {error}");
+    record::notify(summary, &glib::markup_escape_text(error));
+}
+
+/// What went wrong saving a picture to `folder`, in words for a notice.
+fn save_problem(folder: &Path, error: &std::io::Error) -> String {
+    let place = record::display(folder);
+    match error.kind() {
+        std::io::ErrorKind::StorageFull => {
+            format!("The disk is full, so nothing was saved to {place}.")
+        }
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            format!("{place} can't be written to.")
+        }
+        _ => format!("Couldn't save to {place}: {error}"),
+    }
+}
+
+/// Writes `png` into `folder` (made if it isn't there) under `name`, numbered if that is taken. Says why not, in
+/// words for a notice.
+fn save_png(folder: &Path, name: &str, png: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|error| save_problem(folder, &error))?;
+    let path = autark_common::files::free_name(folder, name);
+    autark_common::files::write_atomically(&path, png)
+        .map_err(|error| save_problem(folder, &error))?;
+    Ok(path)
 }
 
 /// The colour picker over `shots`: a click copies the colour under the pointer, and a notice says so.
@@ -416,31 +467,75 @@ fn deliver(app: &gtk::Application, image: &Image, options: &Options, first: bool
         autark_common::audio::play(autark_common::audio::Effect::Shutter);
     }
     let texture = texture(image);
+    let png = texture.save_to_png_bytes().to_vec();
     let mut saved: Option<PathBuf> = None;
     if options.save_to.folder() {
-        let folder = options::folder();
-        let now = glib::DateTime::now_local().expect("local time");
-        let path = autark_common::files::free_name(&folder, &options::file_name(&now));
-        match std::fs::create_dir_all(&folder)
-            .map_err(|error| error.to_string())
-            .and_then(|_| {
-                texture
-                    .save_to_png(&path)
-                    .map_err(|error| error.to_string())
-            }) {
-            Ok(()) => saved = Some(path),
-            Err(error) => eprintln!("autark-shot: saving {}: {error}", path.display()),
+        let name = glib::DateTime::now_local()
+            .map(|now| options::file_name(&now))
+            .unwrap_or_else(|_| "Screenshot.png".to_owned());
+        match save_png(&options::folder(), &name, &png) {
+            Ok(path) => saved = Some(path),
+            Err(why) => fail("Screenshot not saved", &why),
         }
     }
     if first && options.save_to.clipboard() {
-        match clipboard::serve(texture.save_to_png_bytes().to_vec()) {
+        match clipboard::serve(png) {
             Ok(serving) => CLIPBOARD.set(Some(serving)),
-            Err(error) => eprintln!("autark-shot: copying: {error}"),
+            Err(error) => fail("Screenshot not copied", &error.to_string()),
         }
     }
     if options.thumbnail && (saved.is_some() || options.save_to.clipboard()) {
         thumb::show(app, &texture, saved);
     } else if let Some(path) = saved {
         println!("{}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("autark-shot-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_picture_is_saved_and_a_second_in_the_same_second_is_numbered() {
+        let dir = scratch("saved");
+        let folder = dir.join("Screenshots");
+        let first = save_png(&folder, "Screenshot.png", b"one").unwrap();
+        let second = save_png(&folder, "Screenshot.png", b"two").unwrap();
+        assert_eq!(first, folder.join("Screenshot.png"));
+        assert_eq!(second, folder.join("Screenshot 2.png"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_says_so_for_the_notice() {
+        let dir = scratch("blocked");
+        // A file where the folder should be: nothing can be saved under it, whoever runs this.
+        let file = dir.join("Screenshots");
+        std::fs::write(&file, b"in the way").unwrap();
+        let why = save_png(&file.join("more"), "Screenshot.png", b"x").unwrap_err();
+        assert!(why.contains("Couldn't save to"), "{why}");
+        assert!(why.contains("Screenshots/more"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_disk_and_a_folder_that_cannot_be_written_are_told_apart() {
+        let folder = Path::new("/nowhere/Pictures/Screenshots");
+        let full = save_problem(folder, &Error::from(ErrorKind::StorageFull));
+        assert!(full.starts_with("The disk is full"), "{full}");
+        let denied = save_problem(folder, &Error::from(ErrorKind::PermissionDenied));
+        assert!(denied.ends_with("can't be written to."), "{denied}");
+        let readonly = save_problem(folder, &Error::from(ErrorKind::ReadOnlyFilesystem));
+        assert_eq!(readonly, denied);
     }
 }
