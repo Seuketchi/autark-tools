@@ -542,11 +542,43 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Removes a file, a link or a whole folder. A folder you own but can't write to (a Go module cache, a read-only
+/// copy) can't be emptied as it is, so on "permission denied" its folders are made writable for you and it is tried
+/// once more. Nothing outside `path` is touched, and links are never followed.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
+    let remove = || {
+        if path.symlink_metadata()?.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    };
+    match remove() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            writable(path, true);
+            remove()
+        }
+        result => result,
+    }
+}
+
+/// Gives the owner write and search on the folder `path`, and with `below` on every folder in it, so their entries
+/// can be removed. Files keep their modes: removing a file needs only its folder to be writable.
+fn writable(path: &Path, below: bool) {
+    let Ok(metadata) = path.symlink_metadata() else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    if below {
+        for child in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            writable(&child.path(), true);
+        }
     }
 }
 
@@ -729,10 +761,17 @@ pub fn trash_item_as(
         {
             Ok(mut file) => {
                 use std::io::Write;
+                // In a drive's own Trash the path is from the top of the drive, as the Trash spec asks, so
+                // Put Back still works where the drive is mounted under another name.
+                let recorded = if trash == home_trash {
+                    original.as_path()
+                } else {
+                    original.strip_prefix(&top).unwrap_or(&original)
+                };
                 write!(
                     file,
                     "[Trash Info]\nPath={}\nDeletionDate={now}\n",
-                    escape(&original)
+                    escape(recorded)
                 )?;
                 break (files.join(&candidate), info_file);
             }
@@ -754,7 +793,51 @@ pub fn trash_item_as(
 
 /// Everything in the home Trash and the Trash folders of mounted disks, newest first.
 pub fn trashed(mounts: &[PathBuf]) -> Vec<Trashed> {
-    trashed_in(&home_trash(), mounts)
+    // Every disk with a Trash of yours, not only the drives the caller lists: a file trashed in /tmp (its own disk)
+    // goes to /tmp/.Trash-<uid>, and would otherwise never show.
+    let mut all = mounts.to_vec();
+    let own = format!(".Trash-{}", uid());
+    for mount in mount_points() {
+        if !all.contains(&mount) && mount.join(&own).is_dir() {
+            all.push(mount);
+        }
+    }
+    trashed_in(&home_trash(), &all)
+}
+
+/// Where every filesystem is mounted, from `/proc/self/mounts` (whose spaces and the like are written `\040`).
+fn mount_points() -> Vec<PathBuf> {
+    let Ok(table) = std::fs::read("/proc/self/mounts") else {
+        return Vec::new();
+    };
+    table
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| *byte == b' ').nth(1))
+        .map(|field| PathBuf::from(OsString::from_vec(unoctal(field))))
+        .collect()
+}
+
+/// `\040` and the other three-digit octal escapes of the mount table, as bytes.
+fn unoctal(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        if field[i] == b'\\'
+            && let Some(digits) = field.get(i + 1..i + 4)
+            && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
+        {
+            out.push(
+                digits
+                    .iter()
+                    .fold(0u8, |n, digit| n.wrapping_mul(8) + (digit - b'0')),
+            );
+            i += 4;
+        } else {
+            out.push(field[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// [`trashed`] with the home Trash given.
@@ -1156,6 +1239,55 @@ mod tests {
         assert!(!is_within(&dir.join("A"), &dir.join("link")));
         assert!(!is_within(&dir.join("B"), &dir.join("A")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F10: a folder without write permission (a Go module cache) can still be removed.
+    #[test]
+    fn a_read_only_folder_can_be_removed() {
+        let dir = scratch("read-only");
+        std::fs::create_dir_all(dir.join("cache/mod/inner")).unwrap();
+        std::fs::write(dir.join("cache/mod/inner/a.go"), "x").unwrap();
+        for folder in ["cache/mod/inner", "cache/mod", "cache"] {
+            std::fs::set_permissions(dir.join(folder), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+        remove_tree(&dir.join("cache")).unwrap();
+        assert!(dir.join("cache").symlink_metadata().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_mount_table_s_escapes_are_read() {
+        assert_eq!(unoctal(br"/media/ada/My\040Stick"), b"/media/ada/My Stick");
+        assert_eq!(unoctal(b"/tmp"), b"/tmp");
+        assert!(mount_points().contains(&PathBuf::from("/")));
+    }
+
+    /// F19 and F20: a file trashed on a disk of its own (`/dev/shm` here, as `/tmp` or a stick would be) goes to that
+    /// disk's `.Trash-<uid>`, its record holds the path from the top of the disk, and the Trash lists it.
+    #[test]
+    fn a_file_trashed_on_another_disk_is_listed_and_its_record_is_relative() {
+        let shm = Path::new("/dev/shm");
+        let home = scratch("other-disk");
+        let device = |path: &Path| path.metadata().map(|meta| meta.dev()).ok();
+        if device(shm).is_none() || device(shm) == device(&home) {
+            std::fs::remove_dir_all(&home).unwrap();
+            return;
+        }
+        let file = shm.join(format!("autark-trash-test-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        let item = trash_item(&file, "2026-12-21T10:00:00", &home.join("Trash")).unwrap();
+        assert!(item.path.starts_with(shm.join(format!(".Trash-{}", uid()))));
+        let record = std::fs::read_to_string(&item.info).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy();
+        assert!(record.contains(&format!("\nPath={name}\n")), "{record}");
+        assert!(
+            trashed(&[])
+                .iter()
+                .any(|found| found.path == item.path && found.original == file)
+        );
+        delete(&item).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

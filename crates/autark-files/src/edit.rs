@@ -868,6 +868,11 @@ fn step(win: &Window, way: Way) {
         else {
             return;
         };
+        let kept = if failed.is_empty() {
+            ""
+        } else {
+            "kept, to try again"
+        };
         {
             let mut history = part.history.borrow_mut();
             // The other way's stack gets what puts it back; a redo isn't a new operation.
@@ -902,10 +907,14 @@ fn step(win: &Window, way: Way) {
                 if way == Way::Undo { "Undone" } else { "Redone" },
                 None,
             ),
-            [one] => listing::say(&this, &format!("{one} (kept, to try again)"), None),
+            [one] if kept.is_empty() => listing::say(&this, one, None),
+            [one] => listing::say(&this, &format!("{one} ({kept})"), None),
+            [first, rest @ ..] if kept.is_empty() => {
+                listing::say(&this, &format!("{first} (and {} more)", rest.len()), None)
+            }
             [first, rest @ ..] => listing::say(
                 &this,
-                &format!("{first} (and {} more; kept, to try again)", rest.len()),
+                &format!("{first} (and {} more; {kept})", rest.len()),
                 None,
             ),
         }
@@ -930,6 +939,15 @@ fn revert(records: &[ops::Undo], home_trash: &Path, now: &str) -> Reverted {
         failed: Vec::new(),
     };
     for record in records.iter().rev() {
+        // What the record would act on is gone (deleted in a terminal, say): there is nothing to take back, and
+        // keeping the record would only block every older one behind it.
+        if let Some(gone) = gone(record) {
+            reverted.errors.push(format!(
+                "“{}” is no longer there, so that step was skipped",
+                gone.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            continue;
+        }
         match invert(record, home_trash, now) {
             Ok(inverse) => reverted.inverses.push(inverse),
             Err(message) => {
@@ -940,6 +958,16 @@ fn revert(records: &[ops::Undo], home_trash: &Path, now: &str) -> Reverted {
     }
     reverted.failed.reverse();
     reverted
+}
+
+/// The path a record would act on, when nothing is there any more.
+fn gone(record: &ops::Undo) -> Option<&Path> {
+    let path = match record {
+        ops::Undo::Moved { to, .. } => to,
+        ops::Undo::Created { path } => path,
+        ops::Undo::Trashed(item) => &item.path,
+    };
+    path.symlink_metadata().is_err().then_some(path.as_path())
 }
 
 fn invert(record: &ops::Undo, home_trash: &Path, now: &str) -> Result<ops::Undo, String> {
@@ -1343,6 +1371,49 @@ mod tests {
         assert_eq!(errors.len(), 1, "still blocked");
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"new a");
         assert!(dir.join("b").exists() && dir.join("sub/a").exists());
+    }
+
+    /// F6: a copy whose file was deleted elsewhere can't be undone, and doesn't stay to block the older ones.
+    #[test]
+    fn an_undo_whose_file_is_gone_is_skipped_not_kept() {
+        let temp = Temp::new("gone");
+        let dir = temp.0.clone();
+        std::fs::write(dir.join("a"), "a").unwrap();
+        let done = ops::run(Op::Copy(vec![dir.join("a")], dir.clone()));
+        let [ops::Undo::Created { path }] = done.undo.as_slice() else {
+            panic!("{:?}", done.undo);
+        };
+        std::fs::remove_file(path).unwrap();
+        let Reverted { errors, failed, .. } = revert(&done.undo, &dir.join("Trash"), "t");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("no longer there"), "{errors:?}");
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// F5: Undo after Put Back moves the file to the Trash again.
+    #[test]
+    fn undo_after_put_back_trashes_it_again() {
+        let temp = Temp::new("putback");
+        let dir = temp.0.clone();
+        let trash = dir.join("Trash");
+        std::fs::write(dir.join("a"), "a").unwrap();
+        let options = || ops::Options {
+            home_trash: Some(&trash),
+            ..ops::Options::default()
+        };
+        let trashed = ops::run_with(
+            Op::Trash(vec![dir.join("a")], "2026-12-21T10:00:00".into()),
+            options(),
+        );
+        let Some(ops::Undo::Trashed(item)) = trashed.undo.first().cloned() else {
+            panic!("{:?}", trashed.undo);
+        };
+        let back = ops::run_with(Op::Restore(vec![item]), options());
+        assert!(dir.join("a").exists());
+        let Reverted { errors, failed, .. } = revert(&back.undo, &trash, "2026-12-21T10:01:00");
+        assert!(errors.is_empty() && failed.is_empty(), "{errors:?}");
+        assert!(!dir.join("a").exists());
+        assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 1);
     }
 
     fn ctx(section: Section, location: Location, selected: Vec<Entry>) -> Ctx {

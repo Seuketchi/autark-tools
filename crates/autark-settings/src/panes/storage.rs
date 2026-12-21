@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+use autark_common::files::{self, Trashed};
 use autark_reclaim::fsx::{Kind, Root};
 use autark_reclaim::plan::Env;
 
@@ -53,29 +54,15 @@ pub fn build() -> gtk::Widget {
     column.append(&ui::section("Disks", None, &disks));
 
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let trash = home.join(".local/share/Trash");
     let tidy = ui::group();
     let trash_size = ui::value("Working it out…");
-    let empty = ui::button("Empty Trash", {
-        let (trash, trash_size) = (trash.clone(), trash_size.clone());
-        move |button| {
-            for folder in ["files", "info", "expunged"] {
-                let path = trash.join(folder);
-                let _ = std::fs::remove_dir_all(&path);
-                if folder != "expunged" {
-                    let _ = std::fs::create_dir_all(&path);
-                }
-            }
-            trash_size.set_label("Empty");
-            button.set_sensitive(false);
-        }
-    });
+    let empty = gtk::Button::with_label("Empty Trash…");
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     line.append(&trash_size);
     line.append(&empty);
     tidy.append(&ui::row(
         "Trash",
-        Some("Shared with Files and every app that moves things to the Trash"),
+        Some("Shared with Files and every app that moves things to the Trash, on this disk and on drives"),
         &line,
     ));
     let cache_size = ui::value("Working it out…");
@@ -97,6 +84,12 @@ pub fn build() -> gtk::Widget {
             }
         })
     };
+    // On while emptying runs: a size worked out meanwhile must not turn the button back on.
+    let emptying = Rc::new(Cell::new(false));
+    empty.connect_clicked({
+        let (trash_size, report, emptying) = (trash_size.clone(), report.clone(), emptying.clone());
+        move |button| empty_trash_flow(button, &trash_size, &report, &emptying)
+    });
     let clear = ui::button("Clear…", {
         let (home, cache_size, report) = (home.clone(), cache_size.clone(), report.clone());
         move |button| {
@@ -129,30 +122,41 @@ pub fn build() -> gtk::Widget {
     biggest.append(&waiting);
     column.append(&ui::section("Largest folders in your home", None, &biggest));
 
-    glib::spawn_future_local({
-        let (home, trash) = (home.clone(), trash.clone());
-        async move {
+    // Worked out again each time the pane is shown, so what was trashed (or emptied) elsewhere meanwhile shows.
+    let measuring = Rc::new(Cell::new(false));
+    page.connect_map(move |_| {
+        if measuring.replace(true) {
+            return;
+        }
+        let (home, trash_size, empty, emptying, cache_size, biggest, measuring) = (
+            home.clone(),
+            trash_size.clone(),
+            empty.clone(),
+            emptying.clone(),
+            cache_size.clone(),
+            biggest.clone(),
+            measuring.clone(),
+        );
+        glib::spawn_future_local(async move {
             let sizes = gio::spawn_blocking(move || {
-                let trash_bytes = folder_size(&trash);
+                let trash_bytes = trash_size_of(&files::trashed(&[]));
                 let cache_bytes = folder_size(&home.join(".cache"));
                 (trash_bytes, cache_bytes, children(&home))
             })
             .await;
+            measuring.set(false);
             let Ok((trash_bytes, cache_bytes, top)) = sizes else {
                 return;
             };
-            if trash_bytes > 0 {
-                trash_size.set_label(&size(trash_bytes));
-            } else {
-                trash_size.set_label("Empty");
-                empty.set_sensitive(false);
+            if !emptying.get() {
+                show_trash_size(&trash_size, &empty, trash_bytes);
             }
             cache_size.set_label(&size(cache_bytes));
             ui::clear(&biggest);
             for (name, bytes) in top.into_iter().take(8) {
                 biggest.append(&ui::row(&name, None, &ui::value(&size(bytes))));
             }
-        }
+        });
     });
     page.upcast()
 }
@@ -326,6 +330,118 @@ fn window_of(button: &gtk::Button) -> Option<gtk::Window> {
 }
 
 type Report = Rc<dyn Fn(Result<String, String>)>;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The Trash
+
+/// The Trash's size beside its button, which is on only when there is something to empty.
+fn show_trash_size(label: &gtk::Label, button: &gtk::Button, bytes: u64) {
+    if bytes > 0 {
+        label.set_label(&size(bytes));
+        button.set_sensitive(true);
+    } else {
+        label.set_label("Empty");
+        button.set_sensitive(false);
+    }
+}
+
+/// How much the trashed items take, folders summed.
+fn trash_size_of(items: &[Trashed]) -> u64 {
+    items.iter().map(|item| folder_size(&item.path)).sum()
+}
+
+/// The Trash, every disk's: ask, then delete each item for good, off the main thread, and say how it went.
+fn empty_trash_flow(
+    button: &gtk::Button,
+    size_label: &gtk::Label,
+    report: &Report,
+    emptying: &Rc<Cell<bool>>,
+) {
+    button.set_sensitive(false);
+    emptying.set(true);
+    let (button, size_label, report, emptying) = (
+        button.clone(),
+        size_label.clone(),
+        report.clone(),
+        emptying.clone(),
+    );
+    let reopen = {
+        let (button, emptying) = (button.clone(), emptying.clone());
+        move || {
+            emptying.set(false);
+            button.set_sensitive(true);
+        }
+    };
+    confirm(
+        window_of(&button),
+        "Empty the Trash?",
+        "Everything in the Trash, here and on connected drives, is deleted for good. It can't be put back.",
+        "Empty Trash",
+        move || {
+            glib::spawn_future_local(async move {
+                let done = gio::spawn_blocking(|| {
+                    let (removed, failures) = empty_trash(&files::trashed(&[]));
+                    (removed, failures, trash_size_of(&files::trashed(&[])))
+                })
+                .await;
+                match done {
+                    Ok((removed, failures, left)) => {
+                        report(emptied(removed, &failures));
+                        show_trash_size(&size_label, &button, left);
+                    }
+                    Err(_) => {
+                        report(Err("Emptying the Trash stopped".to_owned()));
+                        button.set_sensitive(true);
+                    }
+                }
+                emptying.set(false);
+            });
+        },
+        reopen,
+    );
+}
+
+/// Deletes each item for good. Returns how many went, and each one that didn't with why; those keep their
+/// `.trashinfo`, so they still show in the Trash and can be put back.
+fn empty_trash(items: &[Trashed]) -> (usize, Vec<(PathBuf, String)>) {
+    let mut removed = 0;
+    let mut failures = Vec::new();
+    for item in items {
+        match files::delete(item) {
+            Ok(()) => removed += 1,
+            Err(error) => failures.push((item.path.clone(), error.to_string())),
+        }
+    }
+    (removed, failures)
+}
+
+/// What emptying did, for the page's notes.
+fn emptied(removed: usize, failures: &[(PathBuf, String)]) -> Result<String, String> {
+    match failures {
+        [] if removed == 0 => Ok("The Trash was already empty.".to_owned()),
+        [] => Ok(format!("Deleted {} from the Trash.", plural(removed))),
+        [(path, error), ..] => {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            let others = match failures.len() - 1 {
+                0 => String::new(),
+                n => format!(" ({} more couldn't be deleted either)", plural(n)),
+            };
+            Err(format!(
+                "Deleted {} from the Trash. {} couldn't be deleted: {error}{others}. {} still in the Trash.",
+                plural(removed),
+                name,
+                if failures.len() == 1 {
+                    "It is"
+                } else {
+                    "They are"
+                },
+            ))
+        }
+    }
+}
 
 /// The cache: work out what would go, ask, then clear it.
 fn clear_cache_flow(button: &gtk::Button, home: &Path, size_label: &gtk::Label, report: &Report) {
@@ -777,6 +893,84 @@ mod tests {
     fn write(path: &Path, bytes: usize) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, vec![b'x'; bytes]).unwrap();
+    }
+
+    /// A trashed item, made the way Files trashes: moved into the given Trash with its `.trashinfo`.
+    fn trashed_file(trash: &Path, name: &str) -> PathBuf {
+        let path = trash.join("files").join(name);
+        write(&path, 100);
+        let info = trash.join("info").join(format!("{name}.trashinfo"));
+        std::fs::create_dir_all(info.parent().unwrap()).unwrap();
+        std::fs::write(
+            &info,
+            format!("[Trash Info]\nPath=/somewhere/{name}\nDeletionDate=2026-12-21T10:00:00\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn emptying_deletes_every_disks_trash_and_keeps_the_record_of_what_could_not_go() {
+        if euid() == 0 {
+            // Root deletes from read-only folders too: nothing would fail.
+            return;
+        }
+        let dir = temp("trash");
+        let home_trash = dir.join("home/.local/share/Trash");
+        let drive = dir.join("drive");
+        let drive_trash = drive.join(format!(".Trash-{}", euid()));
+        let stuck = trashed_file(&home_trash, "stuck.txt");
+        let gone = trashed_file(&drive_trash, "photo.jpg");
+        let also_gone = trashed_file(&drive_trash, "folder");
+        std::fs::remove_file(&also_gone).unwrap();
+        write(&also_gone.join("inside"), 10);
+        // The home Trash's files folder can't be written to: its item can't be deleted.
+        let home_files = home_trash.join("files");
+        std::fs::set_permissions(&home_files, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let items = files::trashed_in(&home_trash, std::slice::from_ref(&drive));
+        assert_eq!(items.len(), 3);
+        assert!(trash_size_of(&items) >= 210);
+        let (removed, failures) = empty_trash(&items);
+        std::fs::set_permissions(&home_files, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, stuck);
+        assert!(!gone.exists() && !also_gone.exists());
+        // What couldn't go is still in the Trash, record and all, so it still shows and can be put back.
+        let left = files::trashed_in(&home_trash, std::slice::from_ref(&drive));
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].path, stuck);
+
+        let said = emptied(removed, &failures).unwrap_err();
+        assert!(said.contains("Deleted 2 items") && said.contains("stuck.txt couldn't be deleted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emptying_says_how_many_went_and_the_first_problem() {
+        assert_eq!(
+            emptied(0, &[]),
+            Ok("The Trash was already empty.".to_owned())
+        );
+        assert_eq!(
+            emptied(1, &[]),
+            Ok("Deleted 1 item from the Trash.".to_owned())
+        );
+        let failures = vec![
+            (PathBuf::from("/t/files/a"), "Permission denied".to_owned()),
+            (PathBuf::from("/t/files/b"), "Busy".to_owned()),
+            (PathBuf::from("/t/files/c"), "Busy".to_owned()),
+        ];
+        let said = emptied(4, &failures).unwrap_err();
+        assert!(said.starts_with(
+            "Deleted 4 items from the Trash. a couldn't be deleted: Permission denied"
+        ));
+        assert!(
+            said.contains("(2 items more couldn't be deleted either)")
+                && said.contains("They are still")
+        );
     }
 
     #[test]
