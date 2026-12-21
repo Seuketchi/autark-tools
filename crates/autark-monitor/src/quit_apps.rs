@@ -41,9 +41,16 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
-/// The app that owns the frontmost window.
+/// The app that owns the frontmost window. Activity's own windows don't count: when Quit all but frontmost is clicked,
+/// the dialog is in front, so the app in front is the one that was before it.
 pub fn frontmost<'a>(apps: &'a [App], windows: &[Window]) -> Option<&'a App> {
-    let pid = windows.iter().find(|window| window.frontmost)?.pid;
+    let me = std::process::id();
+    let pid = windows
+        .iter()
+        .filter(|window| window.pid != me)
+        .max_by_key(|window| (window.frontmost, window.last_focus))
+        .filter(|window| window.frontmost || window.last_focus > 0)?
+        .pid;
     apps.iter()
         .find(|app| app.processes.iter().any(|process| process.pid == pid))
 }
@@ -336,6 +343,7 @@ mod tests {
             pid,
             title: String::new(),
             frontmost,
+            last_focus: 0,
         }
     }
 
@@ -395,6 +403,35 @@ mod tests {
             ["/app.slice/firefox.scope", "/app.slice/syncthing.scope"]
         );
         assert!(!rest.steps.contains(&Step::Close { window: 3 }));
+    }
+
+    #[test]
+    fn all_but_frontmost_spares_the_app_that_was_in_front_of_this_dialog() {
+        // The dialog has the keyboard when its button is clicked; code was used before it, firefox before that.
+        let mut windows = vec![
+            Window {
+                last_focus: 10,
+                ..window(1, 101, false)
+            },
+            Window {
+                last_focus: 20,
+                ..window(3, 200, false)
+            },
+            Window {
+                last_focus: 30,
+                ..window(9, std::process::id(), true)
+            },
+        ];
+        let rest = plan(&apps(), &windows, &Which::AllButFrontmost);
+        assert_eq!(
+            rest.apps,
+            ["/app.slice/firefox.scope", "/app.slice/syncthing.scope"]
+        );
+        // With nothing else focused before it, no app is spared.
+        for window in &mut windows[..2] {
+            window.last_focus = 0;
+        }
+        assert_eq!(plan(&apps(), &windows, &Which::AllButFrontmost).apps.len(), 3);
     }
 
     #[test]
