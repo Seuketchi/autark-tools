@@ -12,6 +12,8 @@ use gtk::prelude::*;
 
 #[path = "../src/compose.rs"]
 mod compose;
+#[path = "../src/drafts.rs"]
+mod drafts;
 #[path = "../src/logic.rs"]
 mod logic;
 #[path = "../src/window.rs"]

@@ -4,6 +4,7 @@
 
 mod backend;
 mod compose;
+mod drafts;
 mod logic;
 mod service;
 mod window;
