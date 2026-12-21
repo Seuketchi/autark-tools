@@ -226,6 +226,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "autark-butler"
+version = "0.0.0"
+dependencies = [
+ "autark-common",
+ "gtk4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "autark-calc"
 version = "0.0.0"
 dependencies = [
@@ -702,6 +712,15 @@ dependencies = [
  "serde_json",
  "toml",
  "zbus",
+]
+
+[[package]]
+name = "autark-switcher"
+version = "0.0.0"
+dependencies = [
+ "autark-common",
+ "gtk4",
+ "gtk4-layer-shell",
 ]
 
 [[package]]

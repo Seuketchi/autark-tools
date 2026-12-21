@@ -6,8 +6,8 @@ needs a decision; the recommendation is a starting point, not the decision.
 
 | Part | What it is | On the laptop today | Recommendation |
 |---|---|---|---|
-| `autark-switcher` (+ Alt+` and the Settings names, #14 #19 #21) | Alt+Tab as a still row of app icons | Yes: an Oct 23 build in ~/.local/bin, bound in wayfire.ini | Bring back first; port onto the current autark-common |
-| `autark-butler` (#36 #39 #40 #41) | Window onto the self-hosted Alfred | Yes: a Nov 15 build in ~/.local/bin | Bring back |
+| `autark-switcher` (+ Alt+` and the Settings names, #14 #19 #21) | Alt+Tab as a still row of app icons | Yes | Brought back |
+| `autark-butler` (#36 #39 #40 #41) | Window onto the self-hosted Alfred | Yes | Brought back |
 | `autark-hub` (Software) | Install, update and remove packages | No | Decide; its root helper needs the #61 hardening first |
 | `autark-cursors` | Draws the cursor theme | No | Decide |
 | Looks gallery (`data/looks`, `data/wallpapers`, `autark-common/src/looks.rs`) | Named bundles of colour, accent, wallpaper and font | No; the Frost look replaced it | Decide whether Looks sit on top of Frost |
