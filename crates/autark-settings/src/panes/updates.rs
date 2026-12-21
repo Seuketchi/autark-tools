@@ -63,22 +63,30 @@ pub fn build() -> gtk::Widget {
             result
                 .set_label("Installing… this can take a long time, and the window may look still.");
             result.set_visible(true);
-            let (status_after, result_after, button_after) =
-                (status.clone(), result.clone(), button.clone());
-            privileged::apply(
-                button,
+            let (status, result, button_after) = (status.clone(), result.clone(), button.clone());
+            // Cancelled or failed, the button comes back and the "Installing…" line goes, as Check does.
+            privileged::run(
+                button.root().and_downcast::<gtk::Window>().as_ref(),
                 "install updates",
-                &["pkg-upgrade"],
+                vec!["pkg-upgrade".to_owned()],
                 None,
-                &status,
-                move |text| {
-                    result_after.set_label(if text.trim().is_empty() {
-                        "Done."
-                    } else {
-                        text.trim()
-                    });
+                move |outcome| {
                     button_after.set_sensitive(true);
-                    let _ = &status_after;
+                    match outcome {
+                        Ok(text) => {
+                            status.set_visible(false);
+                            result.set_label(if text.trim().is_empty() {
+                                "Done."
+                            } else {
+                                text.trim()
+                            });
+                        }
+                        Err(error) => {
+                            result.set_visible(false);
+                            status.set_label(&error);
+                            status.set_visible(true);
+                        }
+                    }
                 },
             );
         }

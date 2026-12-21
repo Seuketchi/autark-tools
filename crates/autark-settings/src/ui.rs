@@ -1,9 +1,63 @@
 //! The pieces every pane is made of, as the design draws them: a title, sections with a heading and an aside,
 //! rounded groups of rows, and the controls that sit at a row's end.
 
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
+
+thread_local! {
+    static PUTTING_BACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True while [`Slot::put_back`] shows a control's old value again, so its handler doesn't take it as a new choice.
+pub fn putting_back() -> bool {
+    PUTTING_BACK.get()
+}
+
+/// A control, kept once it is made, so that its own handler can put it back when a change didn't go through: the
+/// password was cancelled or wrong, or the helper failed.
+pub struct Slot<W: IsA<gtk::Widget>>(Rc<OnceCell<gtk::glib::WeakRef<W>>>);
+
+impl<W: IsA<gtk::Widget>> Clone for Slot<W> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<W: IsA<gtk::Widget>> Default for Slot<W> {
+    fn default() -> Self {
+        Self(Rc::default())
+    }
+}
+
+impl<W: IsA<gtk::Widget>> Slot<W> {
+    pub fn set(&self, control: &W) {
+        let _ = self.0.set(control.downgrade());
+    }
+
+    /// Runs `how` on the control (`set_active`, `set_selected`, `set_text`) without its handler taking that as a change.
+    pub fn put_back(&self, how: impl FnOnce(&W)) {
+        let Some(control) = self.0.get().and_then(|weak| weak.upgrade()) else {
+            return;
+        };
+        PUTTING_BACK.set(true);
+        how(&control);
+        PUTTING_BACK.set(false);
+    }
+}
+
+impl Slot<gtk::DropDown> {
+    /// Selects `value` again in a drop-down that [`choice`] made from `options` with `current`.
+    pub fn put_back_choice(&self, options: &[(&str, &str)], current: &str, value: &str) {
+        if let Some(index) = listed(options, current)
+            .iter()
+            .position(|(known, _)| known == value)
+        {
+            self.put_back(|dropdown| dropdown.set_selected(index as u32));
+        }
+    }
+}
 
 pub fn title(text: &str, note: Option<&str>) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -136,7 +190,7 @@ pub fn switch<T: Taken>(on: bool, changed: impl Fn(bool) -> T + 'static) -> gtk:
     switch.set_valign(gtk::Align::Center);
     let undoing = Rc::new(std::cell::Cell::new(false));
     switch.connect_state_set(move |switch, on| {
-        if undoing.get() {
+        if undoing.get() || putting_back() {
             return gtk::glib::Propagation::Proceed;
         }
         if !changed(on).taken() {
@@ -177,20 +231,38 @@ pub fn status_at_top(column: &gtk::Box, status: &gtk::Label) {
     status.connect_label_notify(show);
 }
 
-/// A drop-down of `(value, label)` choices with `current` selected. What `changed` gives back is not used.
+/// `options`, and `current` at the end when it isn't one of them, under its own words: a value set by hand shows as
+/// itself, not as another that would then look chosen.
+pub fn listed(options: &[(&str, &str)], current: &str) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = options
+        .iter()
+        .map(|(value, label)| (value.to_string(), label.to_string()))
+        .collect();
+    if !current.is_empty() && !options.iter().any(|(value, _)| *value == current) {
+        all.push((current.to_owned(), current.to_owned()));
+    }
+    all
+}
+
+/// A drop-down of `(value, label)` choices with `current` selected; `current` is added when it isn't listed (see
+/// [`listed`]). What `changed` gives back is not used.
 pub fn choice<T>(
     options: &[(&str, &str)],
     current: &str,
     changed: impl Fn(&str) -> T + 'static,
 ) -> gtk::DropDown {
-    let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
+    let all = listed(options, current);
+    let labels: Vec<&str> = all.iter().map(|(_, label)| label.as_str()).collect();
     let dropdown = gtk::DropDown::from_strings(&labels);
     dropdown.add_css_class("choice");
-    if let Some(index) = options.iter().position(|(value, _)| *value == current) {
+    if let Some(index) = all.iter().position(|(value, _)| *value == current) {
         dropdown.set_selected(index as u32);
     }
-    let values: Vec<String> = options.iter().map(|(value, _)| value.to_string()).collect();
+    let values: Vec<String> = all.into_iter().map(|(value, _)| value).collect();
     dropdown.connect_selected_notify(move |dropdown| {
+        if putting_back() {
+            return;
+        }
         if let Some(value) = values.get(dropdown.selected() as usize) {
             let _ = changed(value);
         }
@@ -286,7 +358,8 @@ pub fn unavailable(column: &gtk::Box, text: &str) {
     column.append(&label);
 }
 
-/// A short text field; `commit` gets its text on Enter or when focus leaves, and says whether it took it.
+/// A short text field; `commit` gets its text on Enter or when focus leaves, if it was edited since it last took it,
+/// and says whether it took it. Clicking through a field without typing commits nothing.
 pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) -> gtk::Entry {
     let entry = gtk::Entry::builder()
         .text(text)
@@ -295,8 +368,21 @@ pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) ->
         .valign(gtk::Align::Center)
         .build();
     entry.add_css_class("field");
+    let edited = Rc::new(Cell::new(false));
+    entry.connect_changed({
+        let edited = edited.clone();
+        move |_| {
+            if !putting_back() {
+                edited.set(true);
+            }
+        }
+    });
     let commit = Rc::new(move |entry: &gtk::Entry| {
+        if !edited.get() {
+            return;
+        }
         if commit(&entry.text()) {
+            edited.set(false);
             entry.remove_css_class("invalid");
         } else {
             entry.add_css_class("invalid");
@@ -472,6 +558,75 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         while context.iteration(false) {}
         assert_eq!(saves.get(), 11);
+    }
+
+    #[test]
+    fn a_value_that_is_not_listed_is_added_as_itself() {
+        let fonts = [
+            ("Geist Mono", "Geist Mono"),
+            ("monospace", "System monospace"),
+        ];
+        let all = listed(&fonts, "JetBrains Mono");
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[2],
+            ("JetBrains Mono".to_owned(), "JetBrains Mono".to_owned())
+        );
+        // A listed one, or none at all, adds nothing.
+        assert_eq!(listed(&fonts, "monospace").len(), 2);
+        assert_eq!(listed(&fonts, "").len(), 2);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_drop_down_shows_its_unlisted_value_and_a_put_back_runs_no_handler() {
+        gtk::init().expect("a display");
+        let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+        let options = [("1000", "1,000 lines"), ("10000", "10,000 lines")];
+        let dropdown = choice(&options, "5000", {
+            let calls = calls.clone();
+            move |value| calls.borrow_mut().push(value.to_owned())
+        });
+        assert_eq!(dropdown.selected(), 2, "5000 shows as itself");
+        let slot = Slot::default();
+        slot.set(&dropdown);
+        dropdown.set_selected(0);
+        slot.put_back_choice(&options, "5000", "5000");
+        assert_eq!(dropdown.selected(), 2);
+        assert_eq!(*calls.borrow(), ["1000"], "putting back chose nothing");
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_field_clicked_through_without_typing_commits_nothing() {
+        gtk::init().expect("a display");
+        let commits = Rc::new(Cell::new(0));
+        let entry = field("9.9.9.9", 20, {
+            let commits = commits.clone();
+            move |_| {
+                commits.set(commits.get() + 1);
+                true
+            }
+        });
+        entry.emit_activate();
+        assert_eq!(commits.get(), 0, "unchanged text is not applied");
+        let empty = field("", 20, |text| !text.is_empty());
+        empty.emit_activate();
+        assert!(
+            !empty.has_css_class("invalid"),
+            "an empty box clicked through isn't marked"
+        );
+        entry.set_text("1.1.1.1");
+        entry.emit_activate();
+        assert_eq!(commits.get(), 1);
+        entry.emit_activate();
+        assert_eq!(commits.get(), 1, "taken already");
+        // A put back isn't an edit either.
+        let slot = Slot::default();
+        slot.set(&entry);
+        slot.put_back(|entry: &gtk::Entry| entry.set_text("9.9.9.9"));
+        entry.emit_activate();
+        assert_eq!(commits.get(), 1);
     }
 
     #[test]

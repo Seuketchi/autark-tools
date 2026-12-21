@@ -133,10 +133,16 @@ pub fn build() -> gtk::Widget {
     let kept = config::get_int(&document, "scrollback")
         .unwrap_or(10_000)
         .to_string();
+    // A count set by hand shows as itself, not as 1,000.
+    let own = format!("{kept} lines");
+    let mut scrollback = SCROLLBACK.to_vec();
+    if !SCROLLBACK.iter().any(|(value, _)| *value == kept) {
+        scrollback.push((kept.as_str(), own.as_str()));
+    }
     cursor.append(&ui::row(
         "Scrollback",
         Some("Lines kept above the screen"),
-        &ui::choice(&SCROLLBACK, &kept, {
+        &ui::choice(&scrollback, &kept, {
             let set = set.clone();
             move |lines| set("scrollback", lines.parse::<i64>().unwrap_or(10_000).into())
         }),

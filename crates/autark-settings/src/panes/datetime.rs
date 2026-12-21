@@ -60,19 +60,23 @@ pub fn build() -> gtk::Widget {
     let group = ui::group();
     group.append(&ui::row("Now", None, &now));
 
+    let ntp_slot = ui::Slot::default();
     let ntp = ui::switch(state.get("NTP").is_some_and(|value| value == "yes"), {
-        let status = status.clone();
+        let (status, slot) = (status.clone(), ntp_slot.clone());
         move |on| {
-            privileged::apply(
+            let slot = slot.clone();
+            privileged::apply_or(
                 &status.clone(),
                 "change automatic time",
                 &["ntp", if on { "on" } else { "off" }],
                 None,
                 &status,
                 |_| {},
+                move || slot.put_back(|switch: &gtk::Switch| switch.set_active(!on)),
             )
         }
     });
+    ntp_slot.set(&ntp);
     let synced = if state
         .get("NTPSynchronized")
         .is_some_and(|value| value == "yes")
@@ -110,14 +114,24 @@ pub fn build() -> gtk::Widget {
             if *current.borrow() == chosen {
                 return;
             }
-            let (current, wanted) = (current.clone(), chosen.clone());
-            privileged::apply(
+            let (current, wanted, back) = (current.clone(), chosen.clone(), current.clone());
+            let (zone_back, zones_back) = (zone.downgrade(), zones.clone());
+            privileged::apply_or(
                 zone,
                 "change the time zone",
                 &["timezone", &chosen],
                 None,
                 &status,
                 move |_| *current.borrow_mut() = wanted,
+                // Shows the zone that is still set; picking the same one again then asks again.
+                move || {
+                    if let Some(zone) = zone_back.upgrade()
+                        && let Some(index) =
+                            zones_back.iter().position(|zone| *zone == *back.borrow())
+                    {
+                        zone.set_selected(index as u32);
+                    }
+                },
             );
         }
     });

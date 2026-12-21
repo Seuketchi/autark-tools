@@ -66,18 +66,35 @@ pub fn build() -> gtk::Widget {
     let blocker = local_encryption(&config_now, &unbound);
     let encrypted: gtk::Widget = match blocker {
         Some(text) => ui::value(text).upcast(),
-        None => ui::choice(&TLS, tls, {
-            let status = status.clone();
-            move |choice| {
-                if choice == "yes" && dns_mode().0 == "network" {
-                    status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick a provider on the Network pane first.");
-                    status.set_visible(true);
-                    return;
+        None => {
+            let slot = ui::Slot::default();
+            let dropdown = ui::choice(&TLS, tls, {
+                let (status, slot, first) = (status.clone(), slot.clone(), tls.to_owned());
+                let shown = Rc::new(std::cell::RefCell::new(first.clone()));
+                move |choice| {
+                    let (slot, first, back) = (slot.clone(), first.clone(), shown.borrow().clone());
+                    let put_back = move || slot.put_back_choice(&TLS, &first, &back);
+                    if choice == "yes" && dns_mode().0 == "network" {
+                        status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick a provider on the Network pane first.");
+                        status.set_visible(true);
+                        put_back();
+                        return;
+                    }
+                    let (after, wanted) = (shown.clone(), choice.to_owned());
+                    privileged::apply_or(
+                        &status.clone(),
+                        "change whether DNS is encrypted",
+                        &["resolved-tls", choice],
+                        None,
+                        &status,
+                        move |_| *after.borrow_mut() = wanted,
+                        put_back,
+                    );
                 }
-                privileged::apply(&status.clone(), "change whether DNS is encrypted", &["resolved-tls", choice], None, &status, |_| {});
-            }
-        })
-        .upcast(),
+            });
+            slot.set(&dropdown);
+            dropdown.upcast()
+        }
     };
     network.append(&ui::row(
         "Encrypted DNS",
@@ -142,8 +159,8 @@ pub fn build() -> gtk::Widget {
     page.upcast()
 }
 
-/// A switch that runs the helper with `args(on)` when flipped, and shows what is true afterwards (`now`), whatever
-/// happened, so it never claims a change that didn't go through.
+/// A switch that runs the helper with `args(on)` when flipped, and shows what is true (`now`) once the helper is done
+/// or the password was cancelled, whatever happened, so it never claims a change that didn't go through.
 fn guarded_switch(
     on: bool,
     reason: &'static str,
@@ -167,21 +184,26 @@ fn guarded_switch(
         working.set(true);
         let (switch, status, working, now) =
             (switch.clone(), status.clone(), working.clone(), now.clone());
-        privileged::apply(
-            &switch.clone(),
+        // Settle on the truth once the helper (or the cancelled dialog) is done, however long the password takes.
+        let settle = Rc::new({
+            let switch = switch.clone();
+            move || {
+                let truth = now();
+                switch.set_state(truth);
+                switch.set_active(truth);
+                working.set(false);
+            }
+        });
+        let settled = settle.clone();
+        privileged::apply_or(
+            &switch,
             reason,
             &args(wanted),
             None,
             &status,
-            |_| {},
+            move |_| settled(),
+            move || settle(),
         );
-        // Settle on the truth a moment later, once the helper (or the cancelled dialog) is done.
-        gtk::glib::timeout_add_seconds_local_once(2, move || {
-            let truth = now();
-            switch.set_state(truth);
-            switch.set_active(truth);
-            working.set(false);
-        });
         gtk::glib::Propagation::Stop
     });
     switch
@@ -242,5 +264,49 @@ fn secure_boot() -> &'static str {
             "Not available (this isn't an EFI boot)"
         }
         Err(_) => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn the_firewall_switch_waits_for_a_slow_password_and_shows_the_truth() {
+        gtk::init().expect("a display");
+        let firewall = Rc::new(Cell::new(true));
+        privileged::fake_helper({
+            let firewall = firewall.clone();
+            move |args, _| {
+                firewall.set(args[1] == "enable");
+                Ok(String::new())
+            }
+        });
+        let status = ui::note("");
+        let switch = guarded_switch(
+            true,
+            "turn the firewall on or off",
+            &status,
+            |on| vec!["service", if on { "enable" } else { "disable" }, "nftables"],
+            {
+                let firewall = firewall.clone();
+                move || firewall.get()
+            },
+        );
+        switch.set_active(false);
+        // The password takes longer than two seconds to type.
+        let context = gtk::glib::MainContext::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        while std::time::Instant::now() < until {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        privileged::answer_prompt(Some("password"));
+        assert!(!firewall.get(), "the helper turned it off");
+        assert!(
+            !switch.is_active() && !switch.state(),
+            "and the switch says Off"
+        );
     }
 }
