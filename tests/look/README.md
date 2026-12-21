@@ -42,6 +42,9 @@ identical except for the bar's clock text.
   live. `WIDGETS=1` adds the desktop clock and calendar. For example
   `LOOK=frost NIGHT=0 NAME=auto-flip-night WIDGETS=1 STEPS='night:1;sleep:2' tests/look/shoot.sh desktop auto`
   (it needs `cargo build -p autark-common --example write_gtk_settings` too).
+- `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
+  second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs
+  `cargo build -p autark-dock --bins --examples`; `SHOT=file.png` also saves the icon's menu.
 - `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
 - `out/` is ignored.
 

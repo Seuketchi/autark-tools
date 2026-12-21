@@ -278,7 +278,7 @@ if [ -n "${ISLAND_PAGE:-}" ]; then
   }
 fi
 
-# Input, once the surface is up: "click:X,Y", "move:X,Y", "type:TEXT", "key:COMBO" and "sleep:SECONDS", split on ';'.
+# Input, once the surface is up: "click:X,Y", "rclick:X,Y" (the right button), "move:X,Y", "type:TEXT", "key:COMBO" and "sleep:SECONDS", split on ';'.
 if [ -n "${STEPS:-}" ]; then
   oldifs=$IFS
   IFS=';'
@@ -287,6 +287,7 @@ if [ -n "${STEPS:-}" ]; then
     arg=${step#*:}
     case $step in
       click:*) wf click "${arg%,*}" "${arg#*,}" ;;
+      rclick:*) wf click "${arg%,*}" "${arg#*,}" BTN_RIGHT ;;
       move:*) wf move "${arg%,*}" "${arg#*,}" ;;
       type:*) wf type "$arg" ;;
       key:*) wf key "$arg" ;;

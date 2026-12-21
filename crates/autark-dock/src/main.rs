@@ -12,7 +12,7 @@ use autark_common::motion::{self, Drive, SPRING_FOLLOW, SPRING_SETTLE, Spring, S
 use autark_common::toplevels::{self, Toplevels, Window};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use gtk4_layer_shell::{Edge, Layer, LayerShell};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use config::Position;
 
@@ -51,6 +51,10 @@ struct Dock {
     /// The nearly clear strip along the screen edge that keeps the window painted (see `start`).
     edge: gtk::Box,
     panel: gtk::Box,
+    /// The widget of each app's icon, in order: kept while the list of apps stays the same (see [`change`]).
+    items: RefCell<Vec<gtk::Box>>,
+    /// The config the icons were last built for.
+    built: RefCell<Option<config::Dock>>,
     /// One per app, in order, with the separator before the first unpinned app.
     icons: RefCell<Vec<gtk::Image>>,
     /// The widget that draws each icon offset while its app launches, in the same order.
@@ -110,6 +114,8 @@ fn start(app: &gtk::Application) {
         revealer,
         edge,
         panel,
+        items: RefCell::default(),
+        built: RefCell::default(),
         icons: RefCell::default(),
         lifts: RefCell::default(),
         magnifier: RefCell::new(Magnifier::new(0, 0)),
@@ -178,6 +184,44 @@ fn start(app: &gtk::Application) {
         }
     });
 
+    // The keyboard's way in: `gapplication action org.autark.Dock focus` (bound to a key in wayfire.ini) gives the dock
+    // the keyboard with its first icon focused. Arrows and Tab move along, Enter opens, the Menu key or Shift+F10 opens
+    // the icon's menu, and Escape gives the keyboard back.
+    let focus = gio::SimpleAction::new("focus", None);
+    focus.connect_activate({
+        let dock = Rc::downgrade(&dock);
+        move |_, _| {
+            if let Some(dock) = dock.upgrade() {
+                dock.take_keyboard();
+            }
+        }
+    });
+    app.add_action(&focus);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed({
+        let dock = Rc::downgrade(&dock);
+        move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(dock) = dock.upgrade() {
+                dock.let_go_of_keyboard();
+            }
+            glib::Propagation::Stop
+        }
+    });
+    dock.window.add_controller(keys);
+    dock.window.connect_is_active_notify({
+        let dock = Rc::downgrade(&dock);
+        move |window| {
+            if !window.is_active()
+                && let Some(dock) = dock.upgrade()
+            {
+                dock.let_go_of_keyboard();
+            }
+        }
+    });
+
     let watched = Rc::downgrade(&dock);
     autark_common::theme::on_change(move |_| {
         if let Some(dock) = watched.upgrade() {
@@ -197,6 +241,10 @@ fn start(app: &gtk::Application) {
     let watched = Rc::downgrade(&dock);
     match toplevels::watch(move |windows| {
         if let Some(dock) = watched.upgrade() {
+            // An event that changes nothing the dock shows is let go.
+            if *dock.windows.borrow() == windows {
+                return;
+            }
             *dock.windows.borrow_mut() = windows.to_vec();
             dock.update();
         }
@@ -327,7 +375,9 @@ impl Dock {
         self.revealer.set_reveal_child(!config.autohide);
     }
 
-    /// Rebuilds the icons from the pinned list and the open windows.
+    /// Brings the icons up to date with the pinned list and the open windows. The icons are only made again when the
+    /// list of apps or the config changes; a title, focus or a window coming and going changes the icons that are there
+    /// (see [`Dock::refresh`]), so the widget under the pointer stays the one that was pressed and no click is lost.
     fn update(self: &Rc<Self>) {
         let installed = gio::AppInfo::all();
         let find = |id: &str| find_installed(&installed, id);
@@ -359,12 +409,25 @@ impl Dock {
             })
             .collect();
 
+        let same_config = self.built.borrow().as_ref() == Some(&config);
+        let change = change(&self.apps.borrow(), &apps);
+        match change {
+            Change::Nothing if same_config => return,
+            Change::Refresh if same_config => {
+                self.refresh(apps);
+                return;
+            }
+            _ => {}
+        }
+        *self.built.borrow_mut() = Some(config.clone());
+
         while let Some(child) = self.panel.first_child() {
             self.panel.remove(&child);
         }
         let vertical = config.position != Position::Bottom;
         let mut icons = Vec::new();
         let mut lifts = Vec::new();
+        let mut items = Vec::new();
         for (index, app) in apps.iter().enumerate() {
             if !app.pinned
                 && apps
@@ -383,6 +446,7 @@ impl Dock {
             }
             let (item, icon, lift) = self.item(app, index, &config);
             self.panel.append(&item);
+            items.push(item);
             icons.push(icon);
             lifts.push(lift);
         }
@@ -393,6 +457,7 @@ impl Dock {
                 *magnifier = Magnifier::new(icons.len(), config.size);
             }
         }
+        *self.items.borrow_mut() = items;
         *self.icons.borrow_mut() = icons;
         *self.lifts.borrow_mut() = lifts;
         *self.apps.borrow_mut() = apps;
@@ -429,46 +494,48 @@ impl Dock {
         dot.set_halign(gtk::Align::Center);
         dot.set_valign(gtk::Align::Center);
 
-        // The dot sits on the screen-edge side of the icon.
+        // The dot sits on the screen-edge side of the icon. Each icon is a button to the keyboard and screen readers.
+        let new_item = |orientation| {
+            let item = gtk::Box::builder()
+                .orientation(orientation)
+                .accessible_role(gtk::AccessibleRole::Button)
+                .focusable(true)
+                .build();
+            item.add_css_class("item");
+            item
+        };
         let item = match config.position {
             Position::Bottom => {
-                let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                let item = new_item(gtk::Orientation::Vertical);
                 item.set_valign(gtk::Align::End);
                 item.append(&lift);
                 item.append(&dot);
                 item
             }
             Position::Left => {
-                let item = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                let item = new_item(gtk::Orientation::Horizontal);
                 item.set_halign(gtk::Align::Start);
                 item.append(&dot);
                 item.append(&lift);
                 item
             }
             Position::Right => {
-                let item = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                let item = new_item(gtk::Orientation::Horizontal);
                 item.set_halign(gtk::Align::End);
                 item.append(&lift);
                 item.append(&dot);
                 item
             }
         };
-        if !app.windows.is_empty() {
-            item.add_css_class("running");
-        }
-        let name = app
-            .info
-            .as_ref()
-            .map(|info| info.display_name().to_string())
-            .unwrap_or_else(|| app.id.clone());
-        let text = tooltip(&name, &app.windows);
-        item.set_tooltip_text(Some(&text));
+        show_app(&item, app);
+        item.update_property(&[gtk::accessible::Property::Label(&app_name(app))]);
         // Under Frost the tooltip is a glass capsule, which needs its window to carry the `frost` class; the plain text
-        // tooltip stays for Linen.
-        item.connect_query_tooltip(move |_, _, _, _, tooltip| {
+        // tooltip stays for Linen. The text is read when shown, as it changes with the windows' titles.
+        item.connect_query_tooltip(move |item, _, _, _, tooltip| {
             if !frost() {
                 return false;
             }
+            let text = item.tooltip_text().unwrap_or_default();
             let label = gtk::Label::new(Some(&text));
             tooltip.set_custom(Some(&label));
             if let Some(native) = label.native() {
@@ -485,15 +552,63 @@ impl Dock {
                     return;
                 };
                 match gesture.current_button() {
-                    // Right-click lists the app's windows by title.
-                    gdk::BUTTON_SECONDARY => dock.list_windows(index, &item),
+                    // Right-click opens the app's menu: its windows by title, New window, Keep in Dock and Quit.
+                    gdk::BUTTON_SECONDARY => dock.menu(index, &item),
                     // Middle-click opens another window of the app.
                     button => dock.open(index, button == gdk::BUTTON_MIDDLE),
                 }
             }
         });
         item.add_controller(click);
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed({
+            let (dock, item) = (Rc::downgrade(self), item.downgrade());
+            move |_, key, _, state| {
+                let (Some(dock), Some(item)) = (dock.upgrade(), item.upgrade()) else {
+                    return glib::Propagation::Proceed;
+                };
+                match key {
+                    gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+                        dock.let_go_of_keyboard();
+                        dock.open(index, false);
+                    }
+                    gdk::Key::Menu => dock.menu(index, &item),
+                    gdk::Key::F10 if state.contains(gdk::ModifierType::SHIFT_MASK) => {
+                        dock.menu(index, &item)
+                    }
+                    _ => return glib::Propagation::Proceed,
+                }
+                glib::Propagation::Stop
+            }
+        });
+        item.add_controller(keys);
         (item, icon, lift)
+    }
+
+    /// The same apps with other windows: each icon keeps its widget and only its dot, tooltip and windows change.
+    fn refresh(&self, apps: Vec<App>) {
+        for (item, app) in self.items.borrow().iter().zip(&apps) {
+            show_app(item, app);
+        }
+        *self.apps.borrow_mut() = apps;
+    }
+
+    /// Gives the dock the keyboard, shown, with its first icon focused.
+    fn take_keyboard(&self) {
+        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        self.show();
+        if let Some(item) = self.items.borrow().first() {
+            item.grab_focus();
+        }
+    }
+
+    /// Gives the keyboard back to the windows, and lets a hiding dock go.
+    fn let_go_of_keyboard(self: &Rc<Self>) {
+        if self.window.keyboard_mode() == KeyboardMode::None {
+            return;
+        }
+        self.window.set_keyboard_mode(KeyboardMode::None);
+        self.hide_soon();
     }
 
     /// What a click on the app does (see [`click`]). Windows are focused and put away through
@@ -527,40 +642,97 @@ impl Dock {
         }
     }
 
-    /// A menu of the app's windows by title, to pick one.
-    fn list_windows(self: &Rc<Self>, index: usize, item: &gtk::Box) {
+    /// The app's menu (see [`menu_entries`]), on its icon.
+    fn menu(self: &Rc<Self>, index: usize, item: &gtk::Box) {
         let apps = self.apps.borrow();
-        let Some(app) = apps.get(index).filter(|app| !app.windows.is_empty()) else {
+        let Some(app) = apps.get(index) else {
             return;
         };
+        let entries = menu_entries(&app.windows, app.info.is_some(), app.pinned);
+        drop(apps);
+        if entries.is_empty() {
+            return;
+        }
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let popover = gtk::Popover::builder().child(&list).build();
         popover.add_css_class("windows");
-        for window in &app.windows {
-            let button = gtk::Button::with_label(&window_label(window));
+        let mut after_windows = false;
+        for (label, pick) in entries {
+            let window = matches!(pick, Pick::Window(_));
+            if window {
+                after_windows = true;
+            } else if std::mem::take(&mut after_windows) {
+                list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            }
+            let button = gtk::Button::with_label(&label);
             button.add_css_class("flat");
             if let Some(label) = button.child().and_downcast::<gtk::Label>() {
                 label.set_xalign(0.0);
             }
             button.connect_clicked({
-                let (dock, popover, id) = (Rc::downgrade(self), popover.clone(), window.id);
+                let (dock, popover) = (Rc::downgrade(self), popover.clone());
                 move |_| {
                     popover.popdown();
-                    if let Some(dock) = dock.upgrade()
-                        && let Some(toplevels) = &*dock.toplevels.borrow()
-                    {
-                        toplevels.activate(id);
+                    if let Some(dock) = dock.upgrade() {
+                        dock.let_go_of_keyboard();
+                        dock.pick(index, &pick);
                     }
                 }
             });
             list.append(&button);
         }
         popover.set_parent(item);
+        // Gone once closed, so menus don't pile up on an icon that stays.
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
         item.connect_destroy({
             let popover = popover.clone();
             move |_| popover.unparent()
         });
         popover.popup();
+    }
+
+    /// Does what was picked in an app's menu.
+    fn pick(self: &Rc<Self>, index: usize, pick: &Pick) {
+        let (id, windows) = match self.apps.borrow().get(index) {
+            Some(app) => (app.id.clone(), app.windows.clone()),
+            None => return,
+        };
+        match pick {
+            Pick::Window(window) => {
+                if let Some(toplevels) = &*self.toplevels.borrow() {
+                    toplevels.activate(*window);
+                }
+            }
+            Pick::NewWindow => self.open(index, true),
+            Pick::Pin | Pick::Unpin => {
+                let pins = toggle_pin(&self.config.borrow().pinned, &id);
+                let paths = autark_common::config::paths("dock");
+                let saved = match paths.as_slice() {
+                    [user, system, ..] => save_pins(user, system, &pins),
+                    _ => Err("no folder for dock.toml".to_owned()),
+                };
+                match saved {
+                    // The watch would see the file too; this applies it at once.
+                    Ok(()) => self.reload(),
+                    Err(error) => eprintln!("dock: the pinned apps were not saved: {error}"),
+                }
+            }
+            // Each window is asked to close, as its own close button would, so an app with unsaved work can ask. A
+            // window that is put away comes back first: put away, it never hears the request.
+            Pick::Quit => {
+                if let Some(toplevels) = &*self.toplevels.borrow() {
+                    for window in &windows {
+                        if window.minimized {
+                            toplevels.set_minimized(window.id, false);
+                        }
+                        toplevels.close(window.id);
+                    }
+                }
+            }
+        }
     }
 
     /// Brings a hiding dock back while the pointer is on it.
@@ -1075,6 +1247,137 @@ fn input_rect(
     }
 }
 
+/// What happened to the dock's apps since the icons were last made.
+#[derive(Debug, PartialEq)]
+enum Change {
+    /// Nothing the dock shows.
+    Nothing,
+    /// The same apps in the same order, with other windows: the icons stay and are brought up to date.
+    Refresh,
+    /// Apps came, went or moved: the icons are made again.
+    Rebuild,
+}
+
+fn change(before: &[App], after: &[App]) -> Change {
+    let key = |app: &App| {
+        (
+            app.id.clone(),
+            app.pinned,
+            app.info.as_ref().and_then(|info| info.id()),
+        )
+    };
+    if before.len() != after.len() || before.iter().zip(after).any(|(a, b)| key(a) != key(b)) {
+        return Change::Rebuild;
+    }
+    if before
+        .iter()
+        .zip(after)
+        .all(|(a, b)| a.windows == b.windows)
+    {
+        Change::Nothing
+    } else {
+        Change::Refresh
+    }
+}
+
+/// The app's name as its desktop entry gives it, or its ID.
+fn app_name(app: &App) -> String {
+    app.info
+        .as_ref()
+        .map(|info| info.display_name().to_string())
+        .unwrap_or_else(|| app.id.clone())
+}
+
+/// What changes on an icon with its app's windows: the running dot and the tooltip.
+fn show_app(item: &gtk::Box, app: &App) {
+    if app.windows.is_empty() {
+        item.remove_css_class("running");
+    } else {
+        item.add_css_class("running");
+    }
+    let text = tooltip(&app_name(app), &app.windows);
+    if item.tooltip_text().as_deref() != Some(text.as_str()) {
+        item.set_tooltip_text(Some(&text));
+    }
+}
+
+/// One line of an app's menu.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    /// Bring up this window.
+    Window(u32),
+    NewWindow,
+    Pin,
+    Unpin,
+    /// Close every window of the app.
+    Quit,
+}
+
+/// An app's menu: its windows by title, then New window and Keep in Dock (or Remove from Dock) for an installed app,
+/// and Quit while it has windows.
+fn menu_entries(windows: &[Window], installed: bool, pinned: bool) -> Vec<(String, Pick)> {
+    let mut entries: Vec<(String, Pick)> = windows
+        .iter()
+        .map(|window| (window_label(window), Pick::Window(window.id)))
+        .collect();
+    if installed {
+        entries.push(("New window".to_owned(), Pick::NewWindow));
+        entries.push(if pinned {
+            ("Remove from Dock".to_owned(), Pick::Unpin)
+        } else {
+            ("Keep in Dock".to_owned(), Pick::Pin)
+        });
+    }
+    if !windows.is_empty() {
+        entries.push(("Quit".to_owned(), Pick::Quit));
+    }
+    entries
+}
+
+/// The pinned list with the app of this desktop file name taken off, or added at the end when it isn't there.
+fn toggle_pin(pinned: &[String], id: &str) -> Vec<String> {
+    if pinned.iter().any(|pin| desktop_file_id(pin) == id) {
+        pinned
+            .iter()
+            .filter(|pin| desktop_file_id(pin) != id)
+            .cloned()
+            .collect()
+    } else {
+        pinned.iter().cloned().chain([id.to_owned()]).collect()
+    }
+}
+
+/// Writes `pinned` into the user's `dock.toml` (`user`), keeping its comments and other keys. A user's file that isn't
+/// there yet starts from the system's (`system`), since it replaces it. A user's file that can't be read or parsed is
+/// left as it is.
+fn save_pins(
+    user: &std::path::Path,
+    system: &std::path::Path,
+    pinned: &[String],
+) -> Result<(), String> {
+    let text = match std::fs::read_to_string(user) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read_to_string(system).unwrap_or_default()
+        }
+        Err(error) => return Err(format!("{}: {error}", user.display())),
+    };
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|error| format!("{}: {error}", user.display()))?;
+    let list: toml_edit::Array = pinned.iter().map(String::as_str).collect();
+    document["pinned"] = toml_edit::value(list);
+    if let Some(folder) = user.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+    }
+    // Written beside it and moved over, so the watch never reads half a file.
+    let next = user.with_extension("toml.new");
+    std::fs::write(&next, document.to_string())
+        .and_then(|()| std::fs::rename(&next, user))
+        .map_err(|error| format!("{}: {error}", user.display()))
+}
+
 /// What a plain click on an icon does.
 #[derive(Debug, PartialEq)]
 enum Click {
@@ -1581,6 +1884,118 @@ mod tests {
         assert_eq!(click(&[a.clone(), focused(b)], false), Click::Activate(1));
         // The only window has focus: it goes away.
         assert_eq!(click(&[focused(a)], false), Click::Minimize(1));
+    }
+
+    fn app(id: &str, pinned: bool, windows: Vec<Window>) -> App {
+        App {
+            id: id.to_owned(),
+            info: None,
+            pinned,
+            windows,
+        }
+    }
+
+    #[test]
+    fn a_title_changing_keeps_the_icons_and_only_a_new_app_makes_them_again() {
+        // D1: every title change used to make every icon again, so a click pressed on one icon was let go on another
+        // and lost. Now the icons stay unless the list of apps changes.
+        let before = [
+            app("firefox.desktop", true, vec![window(1, "firefox", "a")]),
+            app("gimp", false, vec![window(2, "gimp", "b")]),
+        ];
+        let same = [
+            app("firefox.desktop", true, vec![window(1, "firefox", "a")]),
+            app("gimp", false, vec![window(2, "gimp", "b")]),
+        ];
+        assert_eq!(change(&before, &same), Change::Nothing);
+        let retitled = [
+            app("firefox.desktop", true, vec![window(1, "firefox", "a 2")]),
+            app("gimp", false, vec![window(2, "gimp", "b")]),
+        ];
+        assert_eq!(change(&before, &retitled), Change::Refresh);
+        let put_away = [
+            app("firefox.desktop", true, vec![]),
+            app("gimp", false, vec![window(2, "gimp", "b")]),
+        ];
+        assert_eq!(change(&before, &put_away), Change::Refresh);
+        let gone = [app("firefox.desktop", true, vec![])];
+        assert_eq!(change(&before, &gone), Change::Rebuild);
+        let pinned = [
+            app("firefox.desktop", true, vec![window(1, "firefox", "a")]),
+            app("gimp", true, vec![window(2, "gimp", "b")]),
+        ];
+        assert_eq!(change(&before, &pinned), Change::Rebuild);
+    }
+
+    #[test]
+    fn the_menu_has_the_windows_then_new_window_keep_in_dock_and_quit() {
+        let windows = [window(1, "x", "One"), window(2, "x", "Two")];
+        let picks: Vec<Pick> = menu_entries(&windows, true, false)
+            .into_iter()
+            .map(|(_, pick)| pick)
+            .collect();
+        assert_eq!(
+            picks,
+            [
+                Pick::Window(1),
+                Pick::Window(2),
+                Pick::NewWindow,
+                Pick::Pin,
+                Pick::Quit
+            ]
+        );
+        let labels: Vec<String> = menu_entries(&[], true, true)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(labels, ["New window", "Remove from Dock"]);
+        // An app with no desktop entry can't be started or pinned, only quit.
+        let picks: Vec<Pick> = menu_entries(&[window(3, "x", "")], false, false)
+            .into_iter()
+            .map(|(_, pick)| pick)
+            .collect();
+        assert_eq!(picks, [Pick::Window(3), Pick::Quit]);
+    }
+
+    #[test]
+    fn pinning_adds_at_the_end_and_unpinning_takes_off_any_spelling() {
+        let pinned = pins(&["firefox", "galley.desktop"]);
+        assert_eq!(
+            toggle_pin(&pinned, "gimp.desktop"),
+            pins(&["firefox", "galley.desktop", "gimp.desktop"])
+        );
+        assert_eq!(
+            toggle_pin(&pinned, "firefox.desktop"),
+            pins(&["galley.desktop"])
+        );
+    }
+
+    #[test]
+    fn pins_are_saved_with_the_files_comments_and_other_keys() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("dock-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let user = root.join("user/autark/dock.toml");
+        let system = root.join("etc/dock.toml");
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(
+            &system,
+            "# from the system\nsize = 40\npinned = [\"firefox\"]\n",
+        )
+        .unwrap();
+        // No user file yet: it starts from the system's.
+        save_pins(&user, &system, &pins(&["firefox", "gimp.desktop"])).unwrap();
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(text.contains("# from the system"), "{text}");
+        let saved: config::Dock = autark_common::config::parse_file(&user).unwrap().unwrap();
+        assert_eq!(saved.pinned, pins(&["firefox", "gimp.desktop"]));
+        assert_eq!(saved.size, 40);
+        // A user file that doesn't parse is left alone.
+        std::fs::write(&user, "size = = 3\n").unwrap();
+        assert!(save_pins(&user, &system, &pins(&[])).is_err());
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), "size = = 3\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
