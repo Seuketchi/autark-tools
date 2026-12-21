@@ -155,11 +155,19 @@ trait Agents {
     ) -> zbus::Result<()>;
 }
 
-/// The service's proxy. It keeps its properties cached: that is what makes `receive_*_changed` yield (an uncached proxy's
-/// streams end at once, so nothing would refresh until the service started or stopped), and the cache follows the
-/// service's `PropertiesChanged`.
-async fn proxy(connection: &zbus::Connection) -> zbus::Result<AgentsProxy<'static>> {
-    AgentsProxy::new(connection).await
+/// The service's two proxies: one that keeps its properties cached, only for hearing that something changed (an uncached
+/// proxy's `receive_*_changed` streams end at once, so nothing would refresh until the service started or stopped), and
+/// one that does not, for reading (the cache of the first does not follow a service that went and came back: it goes on
+/// giving what the old one said).
+async fn proxies(
+    connection: &zbus::Connection,
+) -> zbus::Result<(AgentsProxy<'static>, AgentsProxy<'static>)> {
+    let changes = AgentsProxy::new(connection).await?;
+    let reads = AgentsProxy::builder(connection)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    Ok((changes, reads))
 }
 
 /// How long to wait after a change before reading, so that the several properties that change together are read once.
@@ -253,7 +261,7 @@ async fn follow_on(
         .receive_name_owner_changed_with_args(&[(0, SERVICE)])
         .await?
         .fuse();
-    let proxy = proxy(connection).await?;
+    let (proxy, reads) = proxies(connection).await?;
     let mut changes = futures_util::stream::select_all(vec![
         proxy
             .receive_sessions_changed()
@@ -298,7 +306,7 @@ async fn follow_on(
     loop {
         if present {
             for prop in pending.take() {
-                if read_prop(&proxy, &mut data, prop).await.is_err() {
+                if read_prop(&reads, &mut data, prop).await.is_err() {
                     // Just after the service took its name it may not answer yet: that property is read again shortly.
                     pending.note(prop);
                 }
@@ -362,7 +370,7 @@ async fn watch_on(
         .receive_name_owner_changed_with_args(&[(0, SERVICE)])
         .await?
         .fuse();
-    let proxy = proxy(connection).await?;
+    let (proxy, reads) = proxies(connection).await?;
     let mut working = proxy.receive_working_changed().await.fuse();
     let mut sessions = proxy.receive_sessions_changed().await.fuse();
     let mut finishes = proxy.receive_turn_finished().await?.fuse();
@@ -385,7 +393,7 @@ async fn watch_on(
 
     let present = bus.name_has_owner(SERVICE.try_into()?).await?;
     let _ = events.send(Event::Service(present)).await;
-    if present && let Some(state) = read(&proxy).await {
+    if present && let Some(state) = read(&reads).await {
         let _ = events.send(state).await;
     }
     loop {
@@ -396,10 +404,10 @@ async fn watch_on(
                 if args.name.as_str() != SERVICE { continue }
                 let up = args.new_owner.is_some();
                 let _ = events.send(Event::Service(up)).await;
-                if up { read(&proxy).await } else { Some(Event::State { working: 0, rows: Vec::new() }) }
+                if up { read(&reads).await } else { Some(Event::State { working: 0, rows: Vec::new() }) }
             }
-            _ = working.next() => read(&proxy).await,
-            _ = sessions.next() => read(&proxy).await,
+            _ = working.next() => read(&reads).await,
+            _ = sessions.next() => read(&reads).await,
             signal = finishes.next() => {
                 let Some(signal) = signal else { break };
                 let Ok(args) = signal.args() else { continue };
@@ -506,39 +514,58 @@ mod tests {
 
         const PATH: &str = "/org/autark/Agents1";
 
-        /// Kills its process when the test ends, however it ends.
+        /// A bus of the test's own, in a folder of its own: the process is killed and the folder removed when the test ends,
+        /// however it ends.
         pub struct Daemon(Child, pub String, std::path::PathBuf);
 
         impl Drop for Daemon {
             fn drop(&mut self) {
                 let _ = self.0.kill();
                 let _ = self.0.wait();
-                let _ = std::fs::remove_file(&self.2);
+                let _ = std::fs::remove_dir_all(&self.2);
             }
         }
 
         impl Daemon {
-            pub fn new() -> Daemon {
-                let config =
-                    std::env::temp_dir().join(format!("autark-agents-{}.conf", std::process::id()));
+            /// `None`, with a note, when there is no `dbus-daemon` to start.
+            pub fn new() -> Option<Daemon> {
+                use std::sync::atomic::{AtomicU32, Ordering};
+                static COUNT: AtomicU32 = AtomicU32::new(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "autark-agents-{}-{}",
+                    std::process::id(),
+                    COUNT.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                let config = dir.join("bus.conf");
                 std::fs::write(
                     &config,
-                    "<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>\
-                     <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                    format!(
+                        "<busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+                         <policy context=\"default\"><allow send_type=\"method_call\"/><allow send_type=\"method_return\"/><allow send_type=\"error\"/><allow send_type=\"signal\"/><allow receive_type=\"method_call\"/><allow receive_type=\"method_return\"/><allow receive_type=\"error\"/><allow receive_type=\"signal\"/><allow own=\"*\"/></policy>\
+                         </busconfig>",
+                        dir.display()
+                    ),
                 )
                 .unwrap();
-                let mut child = Command::new("dbus-daemon")
+                let spawned = Command::new("dbus-daemon")
                     .arg(format!("--config-file={}", config.display()))
                     .args(["--nofork", "--print-address=1"])
                     .stdout(Stdio::piped())
-                    .spawn()
-                    .expect("dbus-daemon");
+                    .spawn();
+                let mut child = match spawned {
+                    Ok(child) => child,
+                    Err(err) => {
+                        eprintln!("skipped: no dbus-daemon to start ({err})");
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return None;
+                    }
+                };
                 let mut address = String::new();
                 BufReader::new(child.stdout.take().unwrap())
                     .read_line(&mut address)
                     .unwrap();
-                Daemon(child, address.trim().to_owned(), config)
+                Some(Daemon(child, address.trim().to_owned(), dir))
             }
 
             pub fn connect(&self) -> zbus::Connection {
@@ -661,7 +688,9 @@ mod tests {
     #[test]
     fn a_property_that_changes_reaches_the_page_without_a_restart() {
         use std::{cell::RefCell, rc::Rc};
-        let daemon = bus::Daemon::new();
+        let Some(daemon) = bus::Daemon::new() else {
+            return;
+        };
         let service = daemon.connect();
         let reader = daemon.connect();
         let data = Rc::new(RefCell::new(crate::island::usage::Data::default()));
@@ -698,8 +727,48 @@ mod tests {
     }
 
     #[test]
+    fn a_service_that_goes_and_comes_back_with_other_values_is_read_again_and_still_heard() {
+        use std::{cell::RefCell, rc::Rc};
+        let Some(daemon) = bus::Daemon::new() else {
+            return;
+        };
+        let service = daemon.connect();
+        let reader = daemon.connect();
+        let data = Rc::new(RefCell::new(crate::island::usage::Data::default()));
+        let sink = data.clone();
+        let watcher = follow_on(&reader, move |now| *sink.borrow_mut() = now);
+        let state = |data: &Rc<RefCell<crate::island::usage::Data>>| {
+            data.borrow()
+                .sessions
+                .first()
+                .map(|s| (s.0.clone(), s.2.clone()))
+        };
+        run(watcher, async {
+            zbus::block_on(bus::serve(
+                &service,
+                1,
+                vec![row("claude", "working", "m", 5)],
+            ));
+            until(|| state(&data) == Some(("claude".into(), "working".into()))).await;
+            settled().await;
+            // The service goes: the page shows nothing. It comes back saying something else: that is what shows.
+            zbus::block_on(service.close()).unwrap();
+            until(|| data.borrow().sessions.is_empty()).await;
+            let back = daemon.connect();
+            zbus::block_on(bus::serve(&back, 1, vec![row("codex", "idle", "m", 7)]));
+            until(|| state(&data) == Some(("codex".into(), "idle".into()))).await;
+            settled().await;
+            // And what it says after that is heard too.
+            zbus::block_on(bus::set(&back, 1, vec![row("codex", "working", "m", 8)]));
+            until(|| state(&data) == Some(("codex".into(), "working".into()))).await;
+        });
+    }
+
+    #[test]
     fn the_strip_hears_an_agent_start_and_stop_without_a_restart() {
-        let daemon = bus::Daemon::new();
+        let Some(daemon) = bus::Daemon::new() else {
+            return;
+        };
         let service = daemon.connect();
         let reader = daemon.connect();
         let (sender, events) = async_channel::unbounded();
