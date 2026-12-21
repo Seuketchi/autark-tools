@@ -63,6 +63,27 @@ impl Accounts {
     }
 }
 
+/// The OAuth client registered for `provider`, or why there is none. Google and Outlook (Microsoft) sign in with
+/// OAuth; the provider's name is the one an account carries (`Account::provider`).
+fn oauth_client(file: &model::File, provider: &str) -> Result<model::Client, String> {
+    let (client, name) = match provider {
+        "google" => (&file.google, "Google"),
+        "outlook" | "microsoft" => (&file.microsoft, "Microsoft"),
+        other => return Err(format!("OAuth sign-in isn't set up for “{other}”")),
+    };
+    if client.client_id.trim().is_empty() {
+        return Err(format!(
+            "no {name} sign-in client is set in accounts.toml (`[{}]`)",
+            if name == "Google" {
+                "google"
+            } else {
+                "microsoft"
+            }
+        ));
+    }
+    Ok(client.clone())
+}
+
 fn failed(why: String) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(why)
 }
@@ -121,10 +142,7 @@ impl Accounts {
         provider: String,
     ) -> zbus::fdo::Result<String> {
         let file = model::load();
-        let client = match provider.as_str() {
-            "google" => file.google.clone(),
-            other => return Err(failed(format!("OAuth sign-in isn't set up for “{other}”"))),
-        };
+        let client = oauth_client(&file, &provider).map_err(failed)?;
         let spec = oauth::provider(&provider).map_err(failed)?;
         let (access, refresh) =
             blocking::unblock(move || oauth::sign_in(spec, &client, open_in_browser))
@@ -238,6 +256,20 @@ impl Accounts {
         secrets::remove(connection, &id).await.map_err(failed)
     }
 
+    async fn unlock(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let program = program_of(connection, &header).await.map_err(failed)?;
+        if !may_ask(&program) {
+            return Err(zbus::fdo::Error::AccessDenied(format!(
+                "{program} may not unlock the keyring"
+            )));
+        }
+        secrets::unlock(connection).await.map_err(failed)
+    }
+
     async fn credentials(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
@@ -272,11 +304,7 @@ impl Accounts {
                     .await
                     .map_err(failed)?;
                 let spec = oauth::provider(&account.provider).map_err(failed)?;
-                let client = if account.provider == "google" {
-                    file.google
-                } else {
-                    file.microsoft
-                };
+                let client = oauth_client(&file, &account.provider).map_err(failed)?;
                 let access = blocking::unblock(move || oauth::refresh(spec, &client, &refresh))
                     .await
                     .map_err(failed)?;
@@ -299,5 +327,24 @@ mod tests {
         for program in ["autark-ai", "autark-calendar", "python3", "curl", ""] {
             assert!(!may_ask(program), "{program}");
         }
+    }
+
+    #[test]
+    fn outlook_gets_past_the_gate_with_its_own_client() {
+        let mut file = model::File::default();
+        file.google.client_id = "g".into();
+        assert_eq!(oauth_client(&file, "google").unwrap().client_id, "g");
+        // Signed in with no client set up: says which one is missing.
+        let err = oauth_client(&file, "outlook").unwrap_err();
+        assert!(
+            err.contains("Microsoft") && err.contains("accounts.toml"),
+            "{err}"
+        );
+        file.microsoft.client_id = "m".into();
+        for name in ["outlook", "microsoft"] {
+            assert_eq!(oauth_client(&file, name).unwrap().client_id, "m", "{name}");
+        }
+        assert!(oauth_client(&file, "icloud").is_err());
+        assert!(oauth_client(&file, "").is_err());
     }
 }
