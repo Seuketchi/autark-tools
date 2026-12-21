@@ -234,9 +234,9 @@ pub fn run_with(op: Op, options: Options) -> Done {
                 }
                 match files::restore(item) {
                     Ok(target) => {
-                        done.undo.push(Undo::Moved {
-                            from: target.clone(),
-                            to: item.path.clone(),
+                        // Undone by trashing it again, which makes a fresh Trash record for it.
+                        done.undo.push(Undo::Created {
+                            path: target.clone(),
                         });
                         results.push(target);
                         tracker.item_done(&item.path);
