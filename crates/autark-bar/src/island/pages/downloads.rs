@@ -829,7 +829,11 @@ impl ModulePage for Page {
     }
 
     fn set_active(&self, active: bool) {
-        self.active.set(active);
+        // The card asks on every render: only a change reads the folder and builds the cards (each build is a change,
+        // which renders again).
+        if self.active.replace(active) == active {
+            return;
+        }
         if active {
             if self.monitor.borrow().is_none() {
                 // The folder was not there when the bar started: try again.

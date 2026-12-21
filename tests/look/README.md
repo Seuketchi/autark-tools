@@ -42,6 +42,10 @@ identical except for the bar's clock text.
   live. `WIDGETS=1` adds the desktop clock and calendar. For example
   `LOOK=frost NIGHT=0 NAME=auto-flip-night WIDGETS=1 STEPS='night:1;sleep:2' tests/look/shoot.sh desktop auto`
   (it needs `cargo build -p autark-common --example write_gtk_settings` too).
+- `test_island.sh [light|dark]` checks the Island with Reduce motion on: a page opened, closed and opened again (by
+  shortcut and by a click and Escape) leaves the bar and its shortcuts working, Downloads and Files cost no CPU while
+  open, and a full-screen window stops the wave. It needs a release build of `autark-bar` and the `fake_mpris` and
+  `fake_fullscreen` examples.
 - `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
 - `out/` is ignored.
 
