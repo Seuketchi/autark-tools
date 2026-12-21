@@ -50,6 +50,8 @@
 #        /usr/share/dbus-1/system-services/org.autark.{Hardware1,Vpn1,StatsPower1}.service   (system D-Bus activation)
 #        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
 #        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
+#        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
+#                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
 #      atomic rename. Then `systemctl daemon-reload` and a D-Bus config reload. It enables and restarts nothing: a shell UI that
 #      is running has the old file's inode, which the Gate does not take, so log out and back in (or restart the four) after it.
@@ -195,6 +197,8 @@ bin:autark-launcher:/usr/bin/autark-launcher
 bin:autark-dock:/usr/bin/autark-dock
 bin:autark-notifyd:/usr/bin/autark-notifyd
 bin:autark-bar:/usr/bin/autark-bar
+lib:libautark-decor.so:/usr/lib/wayfire/libautark-decor.so
+data:plugins/autark-decor/autark-decor.xml:/usr/share/wayfire/metadata/autark-decor.xml
 data:crates/autark-hw-helper/data/autark-hw-helper.service:/usr/lib/systemd/system/autark-hw-helper.service
 data:crates/autark-vpn-helper/data/autark-vpn-helper.service:/usr/lib/systemd/system/autark-vpn-helper.service
 data:crates/autark-stats/data/autark-stats-power.service:/usr/lib/systemd/system/autark-stats-power.service
@@ -334,7 +338,7 @@ do_root_apply() {
   if [ "$TEST" != 1 ]; then
     PATH=/usr/sbin:/usr/bin; export PATH
     [ "$(stat -c %u "$HERE")" = 0 ] || die "$HERE is not root's: --root-apply runs only from the folder the --root command unpacked"
-    for f in cargo rustc; do
+    for f in cargo rustc meson ninja c++; do
       p=$(command -v "$f") || die "$f is not installed in /usr/bin: a root build needs a root-owned toolchain"
       p=$(readlink -f "$p")
       [ "$(stat -c %u "$p")" = 0 ] && [ $(( 0$(stat -c %a "$p") & 022 )) = 0 ] || die "$p is not root's, or others can write it"
@@ -357,9 +361,11 @@ do_root_apply() {
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
     --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
     --setenv=AUTARK_BINS="$bins" \
-    /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done' ||
+    /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+      meson setup --buildtype=release "$CARGO_TARGET_DIR/autark-decor" plugins/autark-decor >/dev/null; ninja -C "$CARGO_TARGET_DIR/autark-decor" >/dev/null
+      cp "$CARGO_TARGET_DIR/autark-decor/libautark-decor.so" "$STATE_DIRECTORY/libautark-decor.so"' ||
     die "the sandboxed build failed; nothing was installed"
-  for n in $bins; do
+  for n in $bins libautark-decor.so; do
     f=$BUILD_OUT/$n
     [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && head -c 4 "$f" | cmp -s - <(printf '\177ELF') || die "the build left no ELF file for $n; nothing was installed"
   done
@@ -374,11 +380,11 @@ do_root_apply() {
   idx=0; built=
   while IFS= read -r line; do
     kind=${line%%:*} src=${line#*:} dest=${src#*:} src=${src%%:*}
-    if [ "$kind" = bin ]; then f=$BUILD_OUT/$src; else f=$HERE/$src; fi
+    if [ "$kind" = bin ] || [ "$kind" = lib ]; then f=$BUILD_OUT/$src; else f=$HERE/$src; fi
     [ -f "$f" ] || die "$f is missing from the build"
     new=$(sha_of "$f")
     path=$ROOT_FS$dest
-    if [ "$kind" = bin ]; then mode=755; else mode=644; fi
+    if [ "$kind" = bin ] || [ "$kind" = lib ]; then mode=755; else mode=644; fi
     old=$(path_state "$path") meta=
     [ "$old" != special ] || die "$dest is not a regular file or a link: it is not touched, and nothing more is installed. Move it away and run again"
     if [ "$old" = "$new" ]; then

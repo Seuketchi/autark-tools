@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<wayfire>
+	<plugin name="autark-decor">
+		<_short>Autark title bars</_short>
+		<_long>Title bars in Autark's look for windows that ask the compositor to draw one. Replaces decoration; colours, font and buttons follow ~/.config/autark/theme.toml.</_long>
+		<category>Effects</category>
+		<option name="title_height" type="int">
+			<_short>Title bar height</_short>
+			<_long>The bar's height in pixels: 38, an Autark app's compact header.</_long>
+			<default>38</default>
+			<min>24</min>
+			<max>64</max>
+		</option>
+		<option name="ignore_views" type="string">
+			<_short>Never decorate</_short>
+			<_long>Windows matching this get no title bar.</_long>
+			<default>none</default>
+		</option>
+		<option name="forced_views" type="string">
+			<_short>Always decorate</_short>
+			<_long>Windows matching this get a title bar even if they draw their own.</_long>
+			<default>none</default>
+		</option>
+	</plugin>
+</wayfire>

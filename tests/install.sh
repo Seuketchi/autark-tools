@@ -74,6 +74,18 @@ export CARGO_TARGET_DIR=$STUB_LOG/sandbox-target CARGO_HOME=$STUB_LOG/sandbox-ca
 mkdir -p "$STATE_DIRECTORY"
 cd "$wd" && "$@"
 EOS
+cat > "$S/meson" << 'EOS'
+#!/bin/bash
+# meson setup [--options] BUILDDIR SOURCEDIR: logs, and makes the build folder.
+echo "meson $*" >> "$STUB_LOG/meson.log"
+for a in "$@"; do case $a in -*) ;; setup) ;; *) mkdir -p "$a"; break ;; esac; done
+EOS
+cat > "$S/ninja" << 'EOS'
+#!/bin/bash
+# ninja -C BUILDDIR: "builds" the Wayfire plugin there.
+echo "ninja $*" >> "$STUB_LOG/meson.log"
+[ "$1" = -C ] && printf '\177ELF libautark-decor.so v%s\n' "${STUB_VER:-1}" > "$2/libautark-decor.so"
+EOS
 cat > "$S/su" << 'EOS'
 #!/bin/bash
 # su - -c CMD  (root: never called by the tests but for logging) and  su -s SHELL USER -c CMD  (the owner's bundle)
@@ -126,6 +138,9 @@ mkrepo() { # dir
   printf '#!/bin/sh\necho helper\n' > "$R/crates/autark-settings/data/install-helper.sh"
   printf '[Unit]\nDescription=netpolicy\n[Service]\nExecStart=/usr/bin/autark-netpolicy daemon\n[Install]\nWantedBy=multi-user.target\n' > "$R/crates/autark-netpolicy/data/autark-netpolicy.service"
   echo '<busconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.NetPolicy1.conf"
+  mkdir -p "$R/plugins/autark-decor"
+  echo "project('autark-decor', 'cpp')" > "$R/plugins/autark-decor/meson.build"
+  echo '<wayfire/>' > "$R/plugins/autark-decor/autark-decor.xml"
   echo /target > "$R/.gitignore"
   git -C "$R" init -q -b main
   git -C "$R" add -A
@@ -459,6 +474,9 @@ absent "root run: netpolicy is not installed" "$RFS/usr/lib/systemd/system/autar
 absent "root run: fingerprint-sudo is not installed" "$RFS/usr/libexec/autark/autark-fingerprint-sudo"
 cl=$(cat "$STUB_LOG/cargo.log")
 has "root run: cargo ran --locked, every program but autark-init" "$cl" "cargo build --release --locked --workspace --exclude autark-init"
+check "root run: the Wayfire title-bar plugin is the sandbox's build" "$(printf '\177ELF libautark-decor.so v7')" "$(cat "$RFS/usr/lib/wayfire/libautark-decor.so")"
+check "root run: the plugin is mode 755" 755 "$(stat -c %a "$RFS/usr/lib/wayfire/libautark-decor.so")"
+check "root run: its options file is the commit's" "<wayfire/>" "$(cat "$RFS/usr/share/wayfire/metadata/autark-decor.xml")"
 for b in $UBIN; do
   check "root run: /usr/bin/$b is the sandbox's build" "$(printf '\177ELF %s v7' "$b")" "$(cat "$RFS/usr/bin/$b")"
   check "root run: /usr/bin/$b is mode 755" 755 "$(stat -c %a "$RFS/usr/bin/$b")"
