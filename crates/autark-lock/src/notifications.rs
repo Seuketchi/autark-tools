@@ -142,7 +142,7 @@ fn card(group: &Group, text: bool, now: chrono::DateTime<chrono::Local>) -> gtk:
     column.append(&header);
 
     let line = match (text, group.count) {
-        (true, _) => group.summary.clone(),
+        (true, _) => hide_codes(&group.summary),
         (false, 1) => "1 notification".to_owned(),
         (false, count) => format!("{count} notifications"),
     };
@@ -157,7 +157,7 @@ fn card(group: &Group, text: bool, now: chrono::DateTime<chrono::Local>) -> gtk:
         let plain = gtk::pango::parse_markup(&group.body, '\0')
             .map(|(_, plain, _)| plain.to_string())
             .unwrap_or_else(|_| group.body.clone());
-        let body = gtk::Label::new(plain.lines().next());
+        let body = gtk::Label::new(plain.lines().next().map(hide_codes).as_deref());
         body.add_css_class("body");
         body.set_xalign(0.0);
         body.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -173,12 +173,50 @@ fn card(group: &Group, text: bool, now: chrono::DateTime<chrono::Local>) -> gtk:
         card.append(&more);
     }
     let what = if text {
-        format!("{}: {}", group.app, group.summary)
+        format!("{}: {}", group.app, hide_codes(&group.summary))
     } else {
         format!("{}: {} notifications", group.app, group.count)
     };
     card.update_property(&[gtk::accessible::Property::Label(&what)]);
     card
+}
+
+/// The text with anything that looks like a code (a login or verification code: four or more digits, maybe split by a
+/// space or a dash, as in "123 456" or "12-34-56") put as dots, so it can't be read off a locked screen.
+pub fn hide_codes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // The longest run of digits, with single spaces or dashes between digits.
+        let (mut end, mut digits) = (i, 0);
+        let mut j = i;
+        while j < chars.len() {
+            if chars[j].is_ascii_digit() {
+                digits += 1;
+                j += 1;
+                end = j;
+            } else if matches!(chars[j], ' ' | '-')
+                && chars.get(j + 1).is_some_and(char::is_ascii_digit)
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if digits >= 4 {
+            out.push_str("••••");
+        } else {
+            out.extend(&chars[i..end]);
+        }
+        i = end;
+    }
+    out
 }
 
 /// The app's icon from a path or the icon theme, else a tile with its initial, as the centre does.
@@ -248,6 +286,18 @@ mod tests {
                 ("Calendar", "y", 1)
             ]
         );
+    }
+
+    #[test]
+    fn codes_are_hidden_on_the_lock_screen() {
+        assert_eq!(hide_codes("Your code is 482913"), "Your code is ••••");
+        assert_eq!(hide_codes("Code: 123 456."), "Code: ••••.");
+        assert_eq!(hide_codes("G-12-34-56 is your code"), "G-•••• is your code");
+        assert_eq!(
+            hide_codes("Meet at 10 for 2 hours"),
+            "Meet at 10 for 2 hours"
+        );
+        assert_eq!(hide_codes("no digits"), "no digits");
     }
 
     #[test]

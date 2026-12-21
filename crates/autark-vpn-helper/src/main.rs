@@ -1,6 +1,7 @@
 //! Root helper for the VPN GUI, started by D-Bus on demand as `org.autark.Vpn1` on the system bus. It connects the
 //! caller's own OpenVPN profiles (`~/.config/openvpn/<name>/<name>.ovpn`, as autark-vpn.sh keeps them), after polkit
-//! agrees, and stays while a tunnel is up; it exits after a minute with no calls and no tunnel.
+//! agrees, and stays while a tunnel is up; it exits after a minute with no tunnel and no calls, counting a call as
+//! busy until it has answered (Connect waits on polkit's password prompt for as long as the person takes).
 //!   List        the caller's profiles, their state, and whether a login is saved
 //!   Connect     starts one; what openvpn asks for comes back as the NeedsInput signal, to the caller alone
 //!   Answer      gives openvpn what NeedsInput asked for
@@ -119,15 +120,57 @@ impl Listeners {
     }
 }
 
+/// The calls in flight, and when the last one ended. A call counts until it has answered, not only as it starts:
+/// Connect waits on polkit's password prompt for as long as the person takes, and the helper mustn't leave under it.
+struct Calls {
+    open: usize,
+    last: Instant,
+}
+
+impl Calls {
+    fn new() -> Calls {
+        Calls {
+            open: 0,
+            last: Instant::now(),
+        }
+    }
+
+    /// Whether no call has been open for longer than `IDLE` at `now`.
+    fn quiet(&self, now: Instant) -> bool {
+        self.open == 0 && now.saturating_duration_since(self.last) > IDLE
+    }
+}
+
+/// One call in flight; it counts until it's dropped.
+struct Busy(Arc<Mutex<Calls>>);
+
+impl Busy {
+    fn new(calls: &Arc<Mutex<Calls>>) -> Busy {
+        let mut open = calls.lock().unwrap();
+        open.open += 1;
+        open.last = Instant::now();
+        drop(open);
+        Busy(calls.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut calls = self.0.lock().unwrap();
+        calls.open -= 1;
+        calls.last = Instant::now();
+    }
+}
+
 struct Helper {
     manager: Arc<Manager>,
     listeners: Arc<Listeners>,
-    called: Arc<Mutex<Instant>>,
+    calls: Arc<Mutex<Calls>>,
 }
 
 impl Helper {
-    fn touch(&self) {
-        *self.called.lock().unwrap() = Instant::now();
+    fn busy(&self) -> Busy {
+        Busy::new(&self.calls)
     }
 
     /// The caller's uid, and the caller noted as one of that user's listeners.
@@ -145,7 +188,7 @@ impl Helper {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Vec<(String, String, bool)>, Error> {
-        self.touch();
+        let _busy = self.busy();
         let uid = self.caller(connection, &sender(&header)?).await?;
         let home = home(uid)?;
         let manager = self.manager.clone();
@@ -158,7 +201,7 @@ impl Helper {
         #[zbus(connection)] connection: &zbus::Connection,
         name: String,
     ) -> Result<(), Error> {
-        self.touch();
+        let _busy = self.busy();
         autark_vpn_helper::name::check(&name).map_err(Error::InvalidArgs)?;
         let sender = sender(&header)?;
         let uid = self.caller(connection, &sender).await?;
@@ -176,7 +219,7 @@ impl Helper {
         #[zbus(connection)] connection: &zbus::Connection,
         name: String,
     ) -> Result<(), Error> {
-        self.touch();
+        let _busy = self.busy();
         let uid = self.caller(connection, &sender(&header)?).await?;
         self.manager.disconnect(uid, &name).map_err(Error::Failed)
     }
@@ -188,7 +231,7 @@ impl Helper {
         name: String,
         values: Vec<String>,
     ) -> Result<(), Error> {
-        self.touch();
+        let _busy = self.busy();
         let uid = self.caller(connection, &sender(&header)?).await?;
         self.manager
             .answer(uid, &name, &values)
@@ -270,12 +313,12 @@ fn main() {
         let manager = Manager::new(Config::system(), move |event| {
             let _ = send.lock().unwrap().send(event);
         });
-        let called = Arc::new(Mutex::new(Instant::now()));
+        let calls = Arc::new(Mutex::new(Calls::new()));
         let listeners = Arc::new(Listeners::default());
         let helper = Helper {
             manager: manager.clone(),
             listeners: listeners.clone(),
-            called: called.clone(),
+            calls: calls.clone(),
         };
         let connection = zbus::connection::Builder::system()
             .name(NAME)
@@ -286,7 +329,7 @@ fn main() {
         std::thread::spawn(move || signals(signalling, listeners, receive));
         loop {
             async_io::Timer::after(Duration::from_secs(10)).await;
-            if called.lock().unwrap().elapsed() > IDLE && manager.idle() {
+            if calls.lock().unwrap().quiet(Instant::now()) && manager.idle() {
                 return zbus::Result::Ok(());
             }
         }
@@ -308,6 +351,22 @@ mod tests {
         assert_eq!(home_in(passwd, 0), Some(PathBuf::from("/root")));
         assert_eq!(home_in(passwd, 1001), None);
         assert_eq!(home_in(passwd, 7), None);
+    }
+
+    #[test]
+    fn a_call_still_waiting_keeps_the_helper() {
+        let calls = Arc::new(Mutex::new(Calls::new()));
+        let later = Instant::now() + IDLE * 2;
+        // Connect waiting on a password typed slowly: long past a minute, and still open.
+        let connect = Busy::new(&calls);
+        assert!(!calls.lock().unwrap().quiet(later));
+        let list = Busy::new(&calls);
+        drop(list);
+        assert!(!calls.lock().unwrap().quiet(later));
+        drop(connect);
+        let ended = Instant::now();
+        assert!(!calls.lock().unwrap().quiet(ended));
+        assert!(calls.lock().unwrap().quiet(ended + IDLE * 2));
     }
 
     #[test]

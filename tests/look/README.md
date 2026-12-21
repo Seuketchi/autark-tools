@@ -46,6 +46,15 @@ identical except for the bar's clock text.
   `target/autark-decor`): foot, which asks Wayfire for a title bar, beside autark-calc, focused and not, with the pointer on
   close, and after theme.toml flips mode while it runs (`out/decor-<look>-<mode>-*.png`); then it drags, double-clicks,
   resizes from the grip and clicks each button, and fails if one does not do its job.
+- `test_island.sh [light|dark]` checks the Island with Reduce motion on: a page opened, closed and opened again (by
+  shortcut and by a click and Escape) leaves the bar and its shortcuts working, Downloads and Files cost no CPU while
+  open, and a full-screen window stops the wave. It needs a release build of `autark-bar` and the `fake_mpris` and
+  `fake_fullscreen` examples.
+- `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
+  second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs
+  `cargo build -p autark-dock --bins --examples`; `SHOT=file.png` also saves the icon's menu.
+- `title-bars.sh <name> [light|dark] [decoration.ini]` shoots the title bar Wayfire draws for a window that asks for one
+  (two foot windows), with Wayfire's defaults or with a `[decoration]` file such as `data/wayfire/decoration.ini`.
 - `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
 - `out/` is ignored.
 

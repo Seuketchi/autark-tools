@@ -27,7 +27,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const RESOLVED_DROPIN: &str = "/etc/systemd/resolved.conf.d/zz-autark-settings.conf";
+const RESOLVED_DIR: &str = "/etc/systemd/resolved.conf.d";
+/// resolved reads its drop-ins in name order and the last one wins. This name sorts after `zz-autark-unbound.conf` (the
+/// local blocker's, from the system), so a server picked in Settings is the one used.
+const RESOLVED_DROPIN: &str = "zzz-autark-settings.conf";
+/// The name Settings used before; it sorted before the blocker's file, which then undid it. Moved on the next change.
+const OLD_RESOLVED_DROPIN: &str = "zz-autark-settings.conf";
+/// The system's file that sends every lookup to the local unbound, which blocks ads and trackers and encrypts the rest.
+const BLOCKER_DROPIN: &str = "zz-autark-unbound.conf";
+/// Keys whose value is a list: a non-empty line adds to the list, an empty one clears it.
+const LIST_KEYS: [&str; 3] = ["DNS", "FallbackDNS", "Domains"];
 const NETWORK_DIR: &str = "/etc/systemd/network";
 const NETWORK_DROPIN: &str = "zz-autark-dns.conf";
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -69,12 +78,19 @@ fn run(args: &[&str], caller: &str) -> Result<String, String> {
             resolved_dns(&Dns::Custom(servers))
         }
         ["resolved-tls", mode @ ("yes" | "opportunistic" | "no")] => {
-            resolved_set(&[("DNSOverTLS", Some((*mode).to_owned()))])
+            resolved_tls_in(Path::new(RESOLVED_DIR), mode)?;
+            restart_resolved()
         }
-        ["resolved-multicast", mode @ ("yes" | "no")] => resolved_set(&[
-            ("LLMNR", Some((*mode).to_owned())),
-            ("MulticastDNS", Some((*mode).to_owned())),
-        ]),
+        ["resolved-multicast", mode @ ("yes" | "no")] => {
+            resolved_set_in(
+                Path::new(RESOLVED_DIR),
+                &[
+                    ("LLMNR", Some((*mode).to_owned())),
+                    ("MulticastDNS", Some((*mode).to_owned())),
+                ],
+            )?;
+            restart_resolved()
+        }
         ["service", action @ ("enable" | "disable"), unit] if SERVICES.contains(unit) => {
             service(action, unit)
         }
@@ -489,16 +505,18 @@ fn set_password(name: &str, password: &str) -> Result<(), String> {
 // ---- DNS
 
 enum Dns {
-    /// Autark's own choice, in `autark-dns.conf`: take our override away.
+    /// Autark's own choice: take our override away, so the system's files decide (the local blocker where it's
+    /// installed, Quad9 over TLS in `autark-dns.conf` where it isn't).
     Default,
     /// What the network's DHCP says.
     Network,
     Custom(Vec<String>),
 }
 
-/// The settings drop-in as keys and values, in the order `[Resolve]` lists them.
+/// The settings drop-in as keys and values. A list key's last line is its value: the empty line before it only clears.
 fn parse_dropin(text: &str) -> BTreeMap<String, String> {
     text.lines()
+        .filter(|line| !line.trim_start().starts_with(['#', ';']))
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
         .collect()
@@ -509,58 +527,132 @@ fn render_dropin(values: &BTreeMap<String, String>) -> String {
         "# Written by Settings (autark-settings-helper). Delete this file to go back to Autark's defaults.\n[Resolve]\n",
     );
     for (key, value) in values {
+        // DNS= adds to what earlier files listed, so a list is cleared first; otherwise the blocker's or Quad9's
+        // servers would still be asked beside ours.
+        if LIST_KEYS.contains(&key.as_str()) && !value.is_empty() {
+            text.push_str(&format!("{key}=\n"));
+        }
         text.push_str(&format!("{key}={value}\n"));
     }
     text
 }
 
-fn resolved_set(changes: &[(&str, Option<String>)]) -> Result<String, String> {
-    let path = Path::new(RESOLVED_DROPIN);
-    let mut values = parse_dropin(&std::fs::read_to_string(path).unwrap_or_default());
+/// What the drop-in in `dir` says now: the file with today's name, or else the one with the old name.
+fn read_dropin(dir: &Path) -> BTreeMap<String, String> {
+    let text = std::fs::read_to_string(dir.join(RESOLVED_DROPIN))
+        .or_else(|_| std::fs::read_to_string(dir.join(OLD_RESOLVED_DROPIN)))
+        .unwrap_or_default();
+    parse_dropin(&text)
+}
+
+/// Changes keys of the drop-in in `dir` (None removes one), writes it under the name that sorts last, and removes the
+/// file with the old name.
+fn resolved_set_in(dir: &Path, changes: &[(&str, Option<String>)]) -> Result<(), String> {
+    let mut values = read_dropin(dir);
     for (key, value) in changes {
         match value {
             Some(value) => values.insert((*key).to_owned(), value.clone()),
             None => values.remove(*key),
         };
     }
+    let path = dir.join(RESOLVED_DROPIN);
     if values.is_empty() {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
     } else {
-        write_file(path, &render_dropin(&values))?;
+        write_file(&path, &render_dropin(&values))?;
     }
+    match std::fs::remove_file(dir.join(OLD_RESOLVED_DROPIN)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{OLD_RESOLVED_DROPIN}: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn restart_resolved() -> Result<String, String> {
     command("systemctl", &["restart", "systemd-resolved"])
 }
 
-fn resolved_dns(mode: &Dns) -> Result<String, String> {
+/// Encrypted DNS for the servers picked here. With the blocker in charge it means nothing (resolved talks to unbound on
+/// the laptop itself, and unbound does the encrypting), and "Required" would break every lookup, so it's refused.
+fn resolved_tls_in(dir: &Path, mode: &str) -> Result<(), String> {
+    if dir.join(BLOCKER_DROPIN).exists() && !read_dropin(dir).contains_key("DNS") {
+        return Err(
+            "Autark's blocker already sends lookups encrypted; pick other servers first to choose this".into(),
+        );
+    }
+    resolved_set_in(dir, &[("DNSOverTLS", Some(mode.to_owned()))])
+}
+
+/// The resolved half of a DNS change, in `dir`.
+fn resolved_dns_in(dir: &Path, mode: &Dns) -> Result<(), String> {
     match mode {
         Dns::Default => {
-            network_dropins(false)?;
-            resolved_set(&[("DNS", None), ("FallbackDNS", None)])?;
+            // Everything this pane set about servers goes, encryption too: "When the server can", left behind by
+            // "From the network", would otherwise quietly weaken Autark's "Required".
+            resolved_set_in(
+                dir,
+                &[
+                    ("DNS", None),
+                    ("FallbackDNS", None),
+                    ("DNSOverTLS", None),
+                    ("Domains", None),
+                ],
+            )
         }
         Dns::Network => {
-            network_dropins(false)?;
-            // An empty DNS= clears the one in autark-dns.conf; DHCP's servers then stand alone.
-            resolved_set(&[
-                ("DNS", Some(String::new())),
-                ("FallbackDNS", Some(String::new())),
-                ("DNSOverTLS", Some("opportunistic".to_owned())),
-            ])?;
+            // An empty DNS= clears the system's servers; DHCP's then stand alone. The blocker's Domains=~. would keep
+            // every name on the (now empty) global list, so it goes too.
+            resolved_set_in(
+                dir,
+                &[
+                    ("DNS", Some(String::new())),
+                    ("FallbackDNS", Some(String::new())),
+                    ("Domains", Some(String::new())),
+                    ("DNSOverTLS", Some("opportunistic".to_owned())),
+                ],
+            )
         }
         Dns::Custom(servers) => {
-            network_dropins(true)?;
-            resolved_set(&[
+            let mut changes = vec![
                 ("DNS", Some(servers.join(" "))),
                 ("FallbackDNS", Some(String::new())),
-            ])?;
+                ("Domains", None),
+            ];
+            // The blocker's file says DNSOverTLS=no and ours now comes after it, so ours says something: required
+            // when every server has a name to check, else when the server can.
+            if !read_dropin(dir).contains_key("DNSOverTLS") {
+                let named = servers.iter().all(|server| server.contains('#'));
+                changes.push((
+                    "DNSOverTLS",
+                    Some(if named { "yes" } else { "opportunistic" }.to_owned()),
+                ));
+            }
+            resolved_set_in(dir, &changes)
         }
     }
+}
+
+fn resolved_dns(mode: &Dns) -> Result<String, String> {
+    network_dropins_in(
+        Path::new(NETWORK_DIR),
+        match mode {
+            Dns::Default => None,
+            Dns::Network => Some(true),
+            Dns::Custom(_) => Some(false),
+        },
+    )?;
+    command("networkctl", &["reload"])?;
+    resolved_dns_in(Path::new(RESOLVED_DIR), mode)?;
+    restart_resolved()?;
     Ok("DNS changed".into())
 }
 
-/// Tells every `.network` file to ignore the DNS servers DHCP and router advertisements hand out (or stops telling it).
-fn network_dropins(ignore: bool) -> Result<(), String> {
-    let entries =
-        std::fs::read_dir(NETWORK_DIR).map_err(|error| format!("{NETWORK_DIR}: {error}"))?;
+/// Tells every `.network` file in `dir` to use (`Some(true)`) or ignore (`Some(false)`) the DNS servers DHCP and router
+/// advertisements hand out, or (`None`) leaves it to the file. The system's files say no, so "From the network" has to
+/// say yes.
+fn network_dropins_in(dir: &Path, use_dns: Option<bool>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         if path
@@ -571,19 +663,21 @@ fn network_dropins(ignore: bool) -> Result<(), String> {
         }
         let folder: PathBuf = PathBuf::from(format!("{}.d", path.display()));
         let file = folder.join(NETWORK_DROPIN);
-        if ignore {
+        if let Some(on) = use_dns {
             std::fs::create_dir_all(&folder)
                 .map_err(|error| format!("{}: {error}", folder.display()))?;
+            let word = if on { "yes" } else { "no" };
             write_file(
                 &file,
-                "# Written by Settings (autark-settings-helper): use the DNS servers chosen there.\n[DHCPv4]\nUseDNS=no\n[DHCPv6]\nUseDNS=no\n[IPv6AcceptRA]\nUseDNS=no\n",
+                &format!(
+                    "# Written by Settings (autark-settings-helper): use the DNS servers chosen there.\n[DHCPv4]\nUseDNS={word}\n[DHCPv6]\nUseDNS={word}\n[IPv6AcceptRA]\nUseDNS={word}\n"
+                ),
             )?;
         } else if file.exists() {
             let _ = std::fs::remove_file(&file);
             let _ = std::fs::remove_dir(&folder);
         }
     }
-    command("networkctl", &["reload"])?;
     Ok(())
 }
 
@@ -1151,13 +1245,125 @@ mod tests {
         assert!(run(&["lid"], "").is_err());
     }
 
+    fn resolved_dir(name: &str, blocker: bool) -> PathBuf {
+        let dir = scratch(name);
+        if blocker {
+            std::fs::write(
+                dir.join(BLOCKER_DROPIN),
+                "[Resolve]\nDNS=\nDNS=127.0.0.1:5335\nDNSOverTLS=no\nFallbackDNS=\nDomains=~.\n",
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    fn ours(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(RESOLVED_DROPIN)).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_settings_file_sorts_after_the_blockers_and_clears_its_servers() {
+        // resolved takes drop-ins in name order, the last one winning (S1).
+        assert!(RESOLVED_DROPIN > BLOCKER_DROPIN);
+        assert!(OLD_RESOLVED_DROPIN < BLOCKER_DROPIN);
+        let dir = resolved_dir("dns-sorts", true);
+        let cloudflare = vec!["1.1.1.1#cloudflare-dns.com".to_owned()];
+        resolved_dns_in(&dir, &Dns::Custom(cloudflare)).unwrap();
+        let text = ours(&dir);
+        // An empty DNS= first, or the blocker's 127.0.0.1:5335 would still be asked beside it; and encryption
+        // stated, or the blocker's DNSOverTLS=no would win.
+        assert!(
+            text.contains("DNS=\nDNS=1.1.1.1#cloudflare-dns.com\n"),
+            "{text}"
+        );
+        assert!(text.contains("DNSOverTLS=yes\n"), "{text}");
+        assert!(!text.contains("Domains"), "{text}");
+        // Servers without a name can only be encrypted when the server can.
+        let dir2 = resolved_dir("dns-plain", true);
+        resolved_dns_in(&dir2, &Dns::Custom(vec!["9.9.9.9".to_owned()])).unwrap();
+        assert!(ours(&dir2).contains("DNSOverTLS=opportunistic\n"));
+        for dir in [dir, dir2] {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_old_file_is_moved_to_the_new_name() {
+        let dir = resolved_dir("dns-move", true);
+        std::fs::write(
+            dir.join(OLD_RESOLVED_DROPIN),
+            "[Resolve]\nLLMNR=no\nDNSOverTLS=opportunistic\n",
+        )
+        .unwrap();
+        resolved_dns_in(&dir, &Dns::Default).unwrap();
+        assert!(!dir.join(OLD_RESOLVED_DROPIN).exists());
+        assert_eq!(ours(&dir), render_dropin(&parse_dropin("LLMNR=no")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn going_back_to_autarks_choice_takes_the_weaker_encryption_away() {
+        // S14: "From the network" wrote DNSOverTLS=opportunistic; Autark's choice must not keep it.
+        let dir = resolved_dir("dns-back", false);
+        resolved_dns_in(&dir, &Dns::Network).unwrap();
+        let text = ours(&dir);
+        assert!(text.contains("DNSOverTLS=opportunistic\n"), "{text}");
+        assert!(text.contains("Domains=\n"), "{text}");
+        resolved_dns_in(&dir, &Dns::Default).unwrap();
+        assert!(!dir.join(RESOLVED_DROPIN).exists(), "{}", ours(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn encryption_is_refused_while_the_blocker_answers() {
+        let dir = resolved_dir("dns-tls", true);
+        assert!(resolved_tls_in(&dir, "yes").is_err());
+        assert!(!dir.join(RESOLVED_DROPIN).exists());
+        resolved_dns_in(&dir, &Dns::Custom(vec!["9.9.9.9#dns.quad9.net".to_owned()])).unwrap();
+        resolved_tls_in(&dir, "opportunistic").unwrap();
+        assert!(ours(&dir).contains("DNSOverTLS=opportunistic\n"));
+        // Without the blocker, Autark's choice is Quad9 over TLS, and the switch is the owner's.
+        let plain = resolved_dir("dns-tls-plain", false);
+        resolved_tls_in(&plain, "no").unwrap();
+        assert!(ours(&plain).contains("DNSOverTLS=no\n"));
+        for dir in [dir, plain] {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn from_the_network_turns_the_networks_servers_on() {
+        let dir = scratch("dns-links");
+        std::fs::write(
+            dir.join("20-wireless-dhcp.network"),
+            "[DHCPv4]\nUseDNS=no\n",
+        )
+        .unwrap();
+        let file = dir.join("20-wireless-dhcp.network.d").join(NETWORK_DROPIN);
+        network_dropins_in(&dir, Some(true)).unwrap();
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("[DHCPv4]\nUseDNS=yes\n")
+        );
+        network_dropins_in(&dir, Some(false)).unwrap();
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("[DHCPv4]\nUseDNS=no\n")
+        );
+        network_dropins_in(&dir, None).unwrap();
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_dropin_round_trips() {
         let mut values = BTreeMap::new();
         values.insert("DNS".to_owned(), "1.1.1.1#cloudflare-dns.com".to_owned());
         values.insert("DNSOverTLS".to_owned(), "yes".to_owned());
         let text = render_dropin(&values);
-        assert!(text.contains("[Resolve]\nDNS=1.1.1.1#cloudflare-dns.com\nDNSOverTLS=yes\n"));
+        assert!(text.contains("[Resolve]\nDNS=\nDNS=1.1.1.1#cloudflare-dns.com\nDNSOverTLS=yes\n"));
         assert_eq!(parse_dropin(&text), values);
     }
 }

@@ -1,7 +1,8 @@
 //! Idle timers and the low-battery warning. After `power.toml`'s minutes with no one at the laptop the screens
 //! go off (back on at a touch), and later it sleeps through logind; the battery's timers apply while UPower
 //! says it's on battery, the plugged-in ones otherwise. An app holding an idle inhibitor (a playing video)
-//! holds both off. Once the screens are off it locks, at once or after `lock_after`. When the battery falls
+//! holds both off. Once the screens are off it locks, at once or after `lock_after`, and after `lock_idle` minutes idle it
+//! locks whatever the screens do; every timer starts afresh after a wake-up. When the battery falls
 //! to the warning level, a notification says so, once per discharge. `power.toml` is watched, so Settings'
 //! changes apply at once. It also sets the CPU policy (see `qos`): on a hybrid CPU, background work is kept to the
 //! efficiency cores while on battery, power-profiles-daemon's profile follows the power source, and the focused
@@ -50,6 +51,8 @@ trait Device {
 trait Manager {
     fn suspend(&self, interactive: bool) -> zbus::Result<()>;
     fn get_session(&self, session_id: &str) -> zbus::Result<zbus::OwnedObjectPath>;
+    #[zbus(signal)]
+    fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -133,6 +136,8 @@ enum Woken {
     Lock,
     Config,
     Supply(Option<Supply>),
+    /// The laptop woke from sleep.
+    Resumed,
     /// Asked to stop (SIGTERM, SIGINT, SIGHUP).
     Stop,
 }
@@ -170,8 +175,9 @@ async fn daemon() -> Result<(), String> {
     let qos_in_stop = qos_in.clone();
     let (supplies, supplied) = async_channel::unbounded();
     let watcher = supplies.clone();
+    let (wakes, woke) = async_channel::unbounded();
     let upower = async move {
-        watch(watcher).await;
+        futures_util::future::join(watch(watcher), watch_resume(wakes)).await;
         futures_util::future::pending::<()>().await;
     };
 
@@ -181,10 +187,7 @@ async fn daemon() -> Result<(), String> {
         let mut warned = false;
         // When to lock, while the screens are off.
         let mut lock_at: Option<std::time::Instant> = None;
-        idle.set(
-            power.timeouts(supply.on_battery).0,
-            power.timeouts(supply.on_battery).1,
-        );
+        arm(&mut idle, &power, supply.on_battery);
         loop {
             // What woke it, with the waits let go before it's handled.
             let woken = {
@@ -198,9 +201,10 @@ async fn daemon() -> Result<(), String> {
                     };
                 });
                 let stop = std::pin::pin!(signals.next());
+                let resumed = std::pin::pin!(woke.recv());
                 match select(
                     select(select(wayland, locking), select(changed, supplied)),
-                    stop,
+                    select(stop, resumed),
                 )
                 .await
                 {
@@ -215,7 +219,8 @@ async fn daemon() -> Result<(), String> {
                     Either::Left((Either::Right((Either::Right((update, _)), _)), _)) => {
                         Woken::Supply(update.ok())
                     }
-                    Either::Right(_) => Woken::Stop,
+                    Either::Right((Either::Left(_), _)) => Woken::Stop,
+                    Either::Right((Either::Right(_), _)) => Woken::Resumed,
                 }
             };
             let mut reset = false;
@@ -234,7 +239,8 @@ async fn daemon() -> Result<(), String> {
                                 lock_at = None;
                             }
                             Event::Idle(Timer::Sleep) => suspend().await,
-                            Event::Back(Timer::Sleep) => {}
+                            Event::Idle(Timer::Lock) => lock().await,
+                            Event::Back(Timer::Sleep | Timer::Lock) => {}
                         }
                     }
                 }
@@ -245,7 +251,8 @@ async fn daemon() -> Result<(), String> {
                 Woken::Config => {
                     let loaded = Power::load();
                     let _ = qos_in.try_send(QosEvent::Config(loaded));
-                    reset = loaded.timeouts(supply.on_battery) != power.timeouts(supply.on_battery);
+                    reset = loaded.timeouts(supply.on_battery) != power.timeouts(supply.on_battery)
+                        || loaded.lock_idle != power.lock_idle;
                     power = loaded;
                     warned = warn(&power, supply, warned).await;
                 }
@@ -256,11 +263,13 @@ async fn daemon() -> Result<(), String> {
                     warned = warn(&power, supply, warned).await;
                 }
                 Woken::Supply(None) => {}
+                // A timer that fired before sleep does not fire again until someone touches the laptop, so a
+                // laptop woken with no one at it would stay awake: every timer starts afresh.
+                Woken::Resumed => reset = true,
                 Woken::Stop => return Ok(()),
             }
             if reset {
-                let (screen_off, sleep) = power.timeouts(supply.on_battery);
-                idle.set(screen_off, sleep);
+                arm(&mut idle, &power, supply.on_battery);
             }
         }
     };
@@ -276,6 +285,30 @@ async fn daemon() -> Result<(), String> {
         result
     };
     futures_util::future::join(rest, qos).await.0
+}
+
+/// Starts the screen-off, sleep and lock timers afresh for the power source.
+fn arm(idle: &mut Idle, power: &Power, on_battery: bool) {
+    let (screen_off, sleep) = power.timeouts(on_battery);
+    idle.set(screen_off, sleep, power.lock_idle());
+}
+
+/// Sends on `wakes` each time logind says the laptop has woken. Gives up quietly without logind.
+async fn watch_resume(wakes: async_channel::Sender<()>) {
+    let watched = async {
+        let connection = zbus::Connection::system().await?;
+        let manager = ManagerProxy::new(&connection).await?;
+        let mut sleeps = manager.receive_prepare_for_sleep().await?;
+        while let Some(signal) = sleeps.next().await {
+            if !signal.args()?.start {
+                let _ = wakes.send(()).await;
+            }
+        }
+        zbus::Result::Ok(())
+    };
+    if let Err(error) = watched.await {
+        eprintln!("power: not watching for wake-ups: {error}");
+    }
 }
 
 /// What the CPU policy hears from the rest of the daemon.

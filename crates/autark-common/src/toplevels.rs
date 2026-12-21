@@ -117,6 +117,19 @@ impl Toplevels {
         }
     }
 
+    /// Asks the window to close, as its own close button would: the app may ask first or refuse.
+    pub fn close(&self, id: u32) {
+        let state = self.state.borrow();
+        if let Some(handle) = state
+            .handles
+            .values()
+            .find(|handle| handle.id().protocol_id() == id)
+        {
+            handle.close();
+            let _ = self.connection.flush();
+        }
+    }
+
     /// Focuses the window, raising it and restoring it if minimised.
     pub fn activate(&self, id: u32) {
         let state = self.state.borrow();

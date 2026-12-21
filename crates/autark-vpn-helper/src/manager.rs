@@ -417,16 +417,34 @@ impl Manager {
             && control.write_all(b"state on\nhold release\n").is_ok()
         {
             tunnel.inner.lock().unwrap().control = Some(control);
-            for line in BufReader::new(reader).lines() {
-                let Ok(line) = line else { break };
-                self.handle(tunnel, profile_name, &line);
+            let mut reader = BufReader::new(reader);
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                match reader.read_until(b'\n', &mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                // The server's words come through here and needn't be UTF-8: read loosely, so they can't end the
+                // reading and leave a tunnel nothing can stop.
+                let text = String::from_utf8_lossy(&bytes);
+                let line = text.strip_suffix('\n').unwrap_or(&text);
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                self.handle(tunnel, profile_name, line);
             }
         }
-        {
+        let stopping = {
             // Forgotten before it's reaped, for the same reason: `disconnect` can't reach a recycled pid.
             let mut inner = tunnel.inner.lock().unwrap();
             inner.pid = None;
             inner.control = None;
+            inner.stopping
+        };
+        if !stopping && Self::end(&mut child) {
+            let mut inner = tunnel.inner.lock().unwrap();
+            if inner.last_error.is_empty() {
+                inner.last_error = "openvpn stopped answering, so it was stopped".to_owned();
+            }
         }
         let status = child.wait();
         let _ = std::fs::remove_dir_all(run);
@@ -452,6 +470,34 @@ impl Manager {
             state: State::Disconnected,
             detail,
         }]);
+    }
+
+    /// Stops an openvpn that's still running once its socket has gone quiet: no one could stop it any more. It's given
+    /// a moment to end on its own (it closes the socket as it leaves), then asked to, then made to. Whether it had to
+    /// be stopped. The child isn't reaped yet, so its pid is still this openvpn's.
+    fn end(child: &mut Child) -> bool {
+        let ended = |child: &mut Child, within: Duration| {
+            let started = Instant::now();
+            loop {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return true;
+                }
+                if started.elapsed() > within {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        if ended(child, Duration::from_secs(2)) {
+            return false;
+        }
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        }
+        if !ended(child, Duration::from_secs(10)) {
+            let _ = child.kill();
+        }
+        true
     }
 
     fn send(inner: &mut Inner, lines: &[String]) -> Result<(), String> {

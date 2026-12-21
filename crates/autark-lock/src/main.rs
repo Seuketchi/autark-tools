@@ -13,6 +13,7 @@ mod fingerprint;
 mod frost;
 mod getty;
 mod notifications;
+mod screen;
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -34,11 +35,29 @@ use zeroize::Zeroizing;
 trait Power {
     fn reboot(&self, interactive: bool) -> zbus::Result<()>;
     fn power_off(&self, interactive: bool) -> zbus::Result<()>;
+    fn suspend(&self, interactive: bool) -> zbus::Result<()>;
+}
+
+/// The compositor refused to lock or has no session lock: the exit is a failure, so `--daemon` knows nothing is locked.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Misses allowed before each further one makes the next try wait.
+const FREE_MISSES: u32 = 5;
+
+/// How long the password field stays closed after `misses` wrong passwords in a row: nothing for the first five, then
+/// 30 seconds, doubling with each miss up to five minutes.
+fn wait_after(misses: u32) -> Option<Duration> {
+    let over = misses.checked_sub(FREE_MISSES)?;
+    Some(Duration::from_secs((30u64 << over.min(4)).min(300)))
 }
 
 fn main() -> glib::ExitCode {
     let config: config::Lock = autark_common::config::load("lock");
     if std::env::args().any(|arg| arg == "--daemon") {
+        let Some(_only) = daemon::only_daemon() else {
+            eprintln!("lock: another lock daemon is running");
+            return glib::ExitCode::SUCCESS;
+        };
         if let Err(err) = glib::MainContext::default().block_on(daemon::run(config.lock_on_sleep)) {
             eprintln!("lock: {err}");
             return glib::ExitCode::FAILURE;
@@ -61,7 +80,11 @@ fn main() -> glib::ExitCode {
     app.connect_startup(|_| load_css());
     let config = Rc::new(config);
     app.connect_activate(move |app| start(app, config.clone()));
-    app.run_with_args(&[] as &[&str])
+    let code = app.run_with_args(&[] as &[&str]);
+    if REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+        return glib::ExitCode::FAILURE;
+    }
+    code
 }
 
 /// Who is unlocking: the login name, and how to greet them.
@@ -103,6 +126,8 @@ struct Lock {
     user: User,
     /// A password check is running; further attempts wait for it.
     checking: Cell<bool>,
+    /// Wrong passwords in a row.
+    misses: Cell<u32>,
     /// Every monitor's hint line, and what it says when nothing is happening.
     hints: RefCell<Vec<gtk::Label>>,
     idle_hint: RefCell<&'static str>,
@@ -134,6 +159,7 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
         let app = app.clone();
         move |_| {
             eprintln!("lock: the compositor refused to lock (is another lock screen running?)");
+            REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
             app.quit();
         }
     });
@@ -141,6 +167,9 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
         let app = app.clone();
         move |_| {
             let _ = &hold;
+            // `--daemon` takes an end after this line as normal, and any other end as a crash to recover from.
+            println!("unlocked");
+            let _ = std::io::stdout().flush();
             app.quit();
         }
     });
@@ -149,6 +178,7 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
         config,
         user: User::current(),
         checking: Cell::new(false),
+        misses: Cell::new(0),
         hints: RefCell::default(),
         idle_hint: RefCell::new(PASSWORD_HINT),
         notifications: RefCell::default(),
@@ -163,6 +193,7 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
     });
     if !instance.lock() {
         eprintln!("lock: the compositor doesn't support ext-session-lock");
+        REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
         app.quit();
         return;
     }
@@ -170,6 +201,11 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
         let lock = lock.clone();
         async move {
             let result = notifications::watch(|groups| {
+                // The same set again (notifyd says it changed for its own reasons) is left as drawn: rebuilding every
+                // card made the screen flicker.
+                if *lock.groups.borrow() == groups {
+                    return;
+                }
                 for list in lock.notifications.borrow().iter() {
                     notifications::fill(list, &groups, lock.config.notification_text);
                 }
@@ -293,31 +329,49 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     power.add_css_class("power");
     power.set_halign(gtk::Align::End);
     power.set_valign(gtk::Align::End);
-    for (icon, label, restart) in [
-        ("system-reboot-symbolic", "Restart", true),
-        ("system-shutdown-symbolic", "Shut down", false),
+    for (icon, label, action) in [
+        ("weather-clear-night-symbolic", "Sleep", PowerAction::Sleep),
+        ("system-reboot-symbolic", "Restart", PowerAction::Restart),
+        (
+            "system-shutdown-symbolic",
+            "Shut down",
+            PowerAction::ShutDown,
+        ),
     ] {
         let button = gtk::Button::from_icon_name(icon);
         button.set_tooltip_text(Some(label));
-        button.connect_clicked(move |_| {
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        let hint = hint.clone();
+        let idle_hint = lock.clone();
+        button.connect_clicked(move |button| {
+            // Restart and shut down lose whatever is open, so the first click only asks.
+            if action != PowerAction::Sleep && !button.has_css_class("confirm") {
+                button.add_css_class("confirm");
+                hint.set_label(&format!("Click {} again to confirm", label.to_lowercase()));
+                let (button, hint, lock) =
+                    (button.downgrade(), hint.downgrade(), idle_hint.clone());
+                glib::timeout_add_local_once(Duration::from_secs(4), move || {
+                    if let Some(button) = button.upgrade() {
+                        button.remove_css_class("confirm");
+                    }
+                    if let Some(hint) = hint.upgrade() {
+                        hint.set_label(*lock.idle_hint.borrow());
+                    }
+                });
+                return;
+            }
+            button.remove_css_class("confirm");
             glib::spawn_future_local(async move {
                 let result = async {
                     let power = PowerProxy::new(&zbus::Connection::system().await?).await?;
-                    if restart {
-                        power.reboot(false).await
-                    } else {
-                        power.power_off(false).await
+                    match action {
+                        PowerAction::Sleep => power.suspend(false).await,
+                        PowerAction::Restart => power.reboot(false).await,
+                        PowerAction::ShutDown => power.power_off(false).await,
                     }
                 };
                 if let Err(err) = result.await {
-                    eprintln!(
-                        "lock: {}: {err}",
-                        if restart {
-                            "restarting"
-                        } else {
-                            "shutting down"
-                        }
-                    );
+                    eprintln!("lock: {action:?}: {err}");
                 }
             });
         });
@@ -354,14 +408,31 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
             glib::spawn_future_local(async move {
                 let user = lock.user.name.clone();
                 if auth::check(lock.config.pam_service.clone(), user, password).await {
+                    lock.misses.set(0);
                     lock.instance.unlock();
                     return;
                 }
-                hint.set_label("Wrong password. Try again");
+                lock.misses.set(lock.misses.get() + 1);
                 field.add_css_class("error");
-                entry.set_sensitive(true);
-                entry.grab_focus();
-                lock.checking.set(false);
+                if let Some(wait) = wait_after(lock.misses.get()) {
+                    // Too many misses: the field stays closed for a while, longer each time.
+                    hint.set_label(&format!(
+                        "Too many tries. Try again in {}",
+                        wait_words(wait)
+                    ));
+                    let (lock, entry, hint) = (lock.clone(), entry.clone(), hint.clone());
+                    glib::timeout_add_local_once(wait, move || {
+                        hint.set_label(*lock.idle_hint.borrow());
+                        entry.set_sensitive(true);
+                        entry.grab_focus();
+                        lock.checking.set(false);
+                    });
+                } else {
+                    hint.set_label("Wrong password. Try again");
+                    entry.set_sensitive(true);
+                    entry.grab_focus();
+                    lock.checking.set(false);
+                }
                 glib::timeout_add_local_once(Duration::from_millis(600), move || {
                     field.remove_css_class("error")
                 });
@@ -404,6 +475,22 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     window
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerAction {
+    Sleep,
+    Restart,
+    ShutDown,
+}
+
+/// "30 seconds", "1 minute", "5 minutes".
+fn wait_words(wait: Duration) -> String {
+    match wait.as_secs() {
+        seconds @ ..60 => format!("{seconds} seconds"),
+        60..120 => "1 minute".to_owned(),
+        seconds => format!("{} minutes", seconds / 60),
+    }
+}
+
 /// Updates the date and time on the minute while the labels exist.
 fn tick(date: glib::WeakRef<gtk::Label>, time: glib::WeakRef<gtk::Label>) {
     let (Some(date_label), Some(time_label)) = (date.upgrade(), time.upgrade()) else {
@@ -419,4 +506,24 @@ fn tick(date: glib::WeakRef<gtk::Label>, time: glib::WeakRef<gtk::Label>) {
 
 fn load_css() {
     autark_common::theme::install(include_str!("lock.css"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_passwords_wait_longer_after_five() {
+        for misses in 0..FREE_MISSES {
+            assert_eq!(wait_after(misses), None, "{misses}");
+        }
+        assert_eq!(wait_after(5), Some(Duration::from_secs(30)));
+        assert_eq!(wait_after(6), Some(Duration::from_secs(60)));
+        assert_eq!(wait_after(8), Some(Duration::from_secs(240)));
+        assert_eq!(wait_after(9), Some(Duration::from_secs(300)));
+        assert_eq!(wait_after(100), Some(Duration::from_secs(300)));
+        assert_eq!(wait_words(Duration::from_secs(30)), "30 seconds");
+        assert_eq!(wait_words(Duration::from_secs(60)), "1 minute");
+        assert_eq!(wait_words(Duration::from_secs(300)), "5 minutes");
+    }
 }
