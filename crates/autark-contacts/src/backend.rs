@@ -54,6 +54,38 @@ fn credentials(account: &Account) -> Result<Auth, String> {
     })
 }
 
+/// Asks the accounts service to unlock the keyring (its own password prompt), for the Unlock button.
+pub fn unlock() -> Result<(), String> {
+    async_io::block_on(async {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?
+            .unlock()
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))
+    })
+}
+
+/// Signs in to Google in the browser (the one OAuth provider with address books); returns when it is done, which
+/// waits for the person, so callers run it off the main thread.
+pub fn add_account() -> Result<(), String> {
+    async_io::block_on(async {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?
+            .add_oauth("google")
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("the accounts service: {err}"))
+    })
+}
+
 fn accounts() -> Result<Vec<Account>, String> {
     async_io::block_on(async {
         let connection = zbus::Connection::session()
@@ -170,8 +202,7 @@ impl Backend {
     pub fn update(&self, resource: &str, mut contact: Contact) -> Result<(), String> {
         let (book, mut stored) = self.stored(resource)?;
         let dav = self.dav_for(&book.account)?;
-        contact.uid = stored.contact.uid.clone();
-        contact.extra = stored.contact.extra.clone();
+        contact.carry_over(&stored.contact);
         let etag = dav.put(
             resource,
             &vcard::write(&contact),

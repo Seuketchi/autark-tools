@@ -101,7 +101,8 @@ pub fn open(contacts: &Rc<Contacts>, existing: Option<Stored>) {
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let which = gtk::DropDown::from_strings(&refs);
     which.set_sensitive(existing.is_none());
-    let error = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let error = gtk::Label::builder().xalign(0.0).build();
+    crate::window::tame(&error, 44);
     error.add_css_class("status");
     error.add_css_class("error");
     let save = gtk::Button::with_label("Save");
@@ -172,7 +173,7 @@ pub fn open(contacts: &Rc<Contacts>, existing: Option<Stored>) {
                     me.draw();
                 }
                 Err(why) => {
-                    error.set_text(&why);
+                    crate::window::say(&error, &[why]);
                     button.set_sensitive(true);
                 }
             }

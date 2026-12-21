@@ -9,7 +9,9 @@ use autark_common::theme::{self, Design, rgb};
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::backend::{Backend, Stored};
+use crate::backend::{self, Backend, Stored};
+use autark_pim::vcard::label;
+
 use crate::{editor, logic};
 
 pub struct Contacts {
@@ -19,6 +21,14 @@ pub struct Contacts {
     list: gtk::ListBox,
     detail: gtk::Box,
     status: gtk::Label,
+    /// Next to an error that says the keyring is locked: asks the accounts service to unlock it.
+    unlock: gtk::Button,
+    /// Both looks' "New contact", which has nowhere to put a contact until an address book exists.
+    new_buttons: [gtk::Button; 2],
+    /// Whether the last fetch failed, so an empty list says so rather than "no address books".
+    failed: std::cell::Cell<bool>,
+    /// When the last fetch finished, so coming back to the window fetches again once it is stale.
+    last_sync: std::cell::Cell<Option<std::time::Instant>>,
     /// What each list row stands for: the contact's address on the server, or `None` for a letter heading.
     rows: RefCell<Vec<Option<Stored>>>,
     selected: RefCell<Option<String>>,
@@ -33,6 +43,30 @@ pub struct Contacts {
 /// Whether the window is drawn in Frost: its header, empty states and sections as cards.
 fn is_frost(look: &theme::Look) -> bool {
     look.theme.design == Design::Frost
+}
+
+/// How often the window fetches by itself, and how stale it may get before coming back to it fetches.
+const REFRESH_EVERY: u32 = 300;
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Makes a label that carries a message of any length keep to its column: it wraps by character, stops at
+/// three lines and never asks for more width than `chars`.
+pub fn tame(label: &gtk::Label, chars: i32) {
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_lines(3);
+    label.set_max_width_chars(chars);
+    label.set_width_chars(1);
+}
+
+/// Shows `raw` (an error as the backend said it) as plain words, with the original as the tooltip.
+pub fn say(label: &gtk::Label, raw: &[String]) {
+    label.add_css_class("error");
+    let mut plain: Vec<String> = raw.iter().map(|why| logic::plain_error(why)).collect();
+    plain.dedup();
+    label.set_text(&plain.join("  ·  "));
+    label.set_tooltip_text(Some(&raw.join("\n")));
 }
 
 /// An empty state: an icon over a caption, as the sheet's `.app-empty` draws it.
@@ -111,7 +145,15 @@ impl Contacts {
         linen_header.pack_start(&new);
         let frost_new = gtk::Button::with_label("New contact");
         frost_new.add_css_class("primary");
-        let frost_header = Header::new("Contacts").end(&frost_new).build();
+        let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+        refresh.set_tooltip_text(Some("Refresh"));
+        linen_header.pack_end(&refresh);
+        let frost_refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+        frost_refresh.set_tooltip_text(Some("Refresh"));
+        let frost_header = Header::new("Contacts")
+            .end(&frost_refresh)
+            .end(&frost_new)
+            .build();
 
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search")
@@ -125,15 +167,24 @@ impl Contacts {
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
-        let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let status = gtk::Label::builder().xalign(0.0).build();
+        tame(&status, 32);
         status.add_css_class("status");
+        let unlock = gtk::Button::with_label("Unlock");
+        unlock.add_css_class("primary");
+        unlock.set_halign(gtk::Align::Start);
+        unlock.set_margin_start(12);
+        unlock.set_margin_bottom(8);
+        unlock.set_visible(false);
         let people = gtk::Box::new(gtk::Orientation::Vertical, 0);
         people.add_css_class("people");
         people.add_css_class("app-sidebar");
         people.set_size_request(300, -1);
+        people.set_hexpand(false);
         people.append(&search);
         people.append(&scroller);
         people.append(&status);
+        people.append(&unlock);
         let detail = gtk::Box::new(gtk::Orientation::Vertical, 4);
         detail.add_css_class("detail");
         detail.add_css_class("app-content");
@@ -150,6 +201,10 @@ impl Contacts {
             list,
             detail,
             status,
+            unlock,
+            new_buttons: [new.clone(), frost_new.clone()],
+            failed: std::cell::Cell::new(false),
+            last_sync: std::cell::Cell::new(None),
             rows: RefCell::default(),
             selected: RefCell::default(),
             syncing: std::cell::Cell::new(false),
@@ -190,6 +245,54 @@ impl Contacts {
                 }
             });
         }
+        for button in [&refresh, &frost_refresh] {
+            let weak = weak.clone();
+            button.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.sync();
+                }
+            });
+        }
+        me.unlock.connect_clicked({
+            let weak = weak.clone();
+            move |button| {
+                let Some(me) = weak.upgrade() else { return };
+                button.set_sensitive(false);
+                glib::spawn_future_local(async move {
+                    let result = blocking::unblock(backend::unlock).await;
+                    me.unlock.set_sensitive(true);
+                    match result {
+                        Ok(()) => me.sync(),
+                        Err(why) => me.show_error(&[why]),
+                    }
+                });
+            }
+        });
+        // It fetches by itself: now and then, and when the window is come back to after a while.
+        glib::timeout_add_seconds_local(REFRESH_EVERY, {
+            let weak = weak.clone();
+            move || match weak.upgrade() {
+                Some(me) => {
+                    me.sync();
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            }
+        });
+        me.window.connect_is_active_notify({
+            let weak = weak.clone();
+            move |window| {
+                if let Some(me) = weak.upgrade()
+                    && window.is_active()
+                    && me
+                        .last_sync
+                        .get()
+                        .is_some_and(|at| at.elapsed() > STALE_AFTER)
+                {
+                    me.sync();
+                }
+            }
+        });
         // The window keeps this until it closes. Every button, search and sync holds it weakly, so without this it
         // went as soon as `new` returned: nothing ever loaded and the buttons did nothing. It lets go on
         // close-request, once GTK has the close in hand (this holds the window, so the window's own destroy would
@@ -209,8 +312,9 @@ impl Contacts {
                 me.draw();
             }
         });
-        me.draw();
+        // Fetch before the first draw, so a list that is only empty because nothing has loaded yet says nothing.
         me.sync();
+        me.draw();
         me
     }
 
@@ -226,29 +330,51 @@ impl Contacts {
         }
     }
 
+    /// Shows a message in the status line, not as an error.
+    fn show_status(&self, text: &str) {
+        self.status.remove_css_class("error");
+        self.status.set_tooltip_text(None);
+        self.status.set_text(text);
+        self.status.set_visible(!text.is_empty());
+        self.unlock.set_visible(false);
+    }
+
+    /// Shows what went wrong in plain words (the raw message on hover), with an Unlock button if the keyring is
+    /// what is locked.
+    fn show_error(&self, problems: &[String]) {
+        say(&self.status, problems);
+        self.status.set_visible(true);
+        self.unlock.set_visible(
+            problems
+                .iter()
+                .any(|why| autark_accounts::secrets::is_locked(why)),
+        );
+    }
+
     /// Fetches every address book, then redraws.
     pub fn sync(self: &Rc<Self>) {
         if self.syncing.replace(true) {
             return;
         }
         let (backend, me) = (self.backend.clone(), Rc::downgrade(self));
-        self.status.remove_css_class("error");
-        self.status.set_text("Syncing…");
+        self.show_status("Syncing…");
         glib::spawn_future_local(async move {
             let problems = blocking::unblock(move || backend.refresh()).await;
             let Some(me) = me.upgrade() else { return };
             me.syncing.set(false);
+            me.last_sync.set(Some(std::time::Instant::now()));
+            me.failed.set(!problems.is_empty());
             if problems.is_empty() {
                 let books = me.backend.snapshot();
                 let total: usize = books.iter().map(|book| book.contacts.len()).sum();
-                me.status.set_text(&if books.is_empty() {
-                    "No address books yet. Add an account: autark-accounts add-google".to_owned()
+                // With no address book the list says so, with the button to add one; once is enough.
+                me.show_status(&if books.is_empty() {
+                    String::new()
                 } else {
                     format!("{total} contact{}", if total == 1 { "" } else { "s" })
                 });
             } else {
-                me.status.add_css_class("error");
-                me.status.set_text(&problems.join("  ·  "));
+                me.show_error(&problems);
             }
             me.draw();
         });
@@ -329,14 +455,49 @@ impl Contacts {
             }
             rows.push(Some(stored));
         }
-        if rows.is_empty() && is_frost(&theme::look()) && !self.syncing.get() {
-            let books = self.backend.snapshot();
+        let books = self.backend.snapshot();
+        for button in &self.new_buttons {
+            button.set_sensitive(!books.is_empty());
+        }
+        if rows.is_empty() && !self.syncing.get() {
             let query = self.search.text();
-            let empty = if books.is_empty() {
-                empty_state(
+            let empty = if books.is_empty() && self.failed.get() {
+                let empty = empty_state("dialog-warning-symbolic", "Contacts couldn't be loaded.");
+                let again = gtk::Button::with_label("Try again");
+                again.set_halign(gtk::Align::Center);
+                let weak = Rc::downgrade(self);
+                again.connect_clicked(move |_| {
+                    if let Some(me) = weak.upgrade() {
+                        me.sync();
+                    }
+                });
+                empty.append(&again);
+                empty
+            } else if books.is_empty() {
+                let empty = empty_state(
                     "x-office-address-book-symbolic",
-                    "No address books yet. Add an account with autark-accounts add-google.",
-                )
+                    "No address books yet. Add an account to see your contacts here.",
+                );
+                let add = gtk::Button::with_label("Add account");
+                add.add_css_class("primary");
+                add.set_halign(gtk::Align::Center);
+                let weak = Rc::downgrade(self);
+                add.connect_clicked(move |button| {
+                    let Some(me) = weak.upgrade() else { return };
+                    button.set_sensitive(false);
+                    me.show_status("Waiting for you to sign in in the browser…");
+                    glib::spawn_future_local(async move {
+                        match blocking::unblock(backend::add_account).await {
+                            Ok(()) => me.sync(),
+                            Err(why) => {
+                                me.show_error(&[why]);
+                                me.draw();
+                            }
+                        }
+                    });
+                });
+                empty.append(&add);
+                empty
             } else if !query.is_empty() {
                 empty_state(
                     "system-search-symbolic",
@@ -422,10 +583,34 @@ impl Contacts {
         }
         top.append(&names);
         self.detail.append(&top);
-        let section = |title: &str, values: &[String]| {
+        // Each value with the label the server gave it (Work, Mobile, Home), if any.
+        let section = |title: &str, values: &[(String, String)]| {
             if values.is_empty() {
                 return;
             }
+            let row_of = |value: &str, kind: &str, css: &str| {
+                let text = gtk::Label::builder()
+                    .label(value)
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .selectable(true)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .build();
+                text.add_css_class("value");
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                row.add_css_class(css);
+                row.append(&text);
+                if !kind.is_empty() {
+                    let kind = gtk::Label::builder()
+                        .label(kind)
+                        .valign(gtk::Align::Start)
+                        .build();
+                    kind.add_css_class("kind");
+                    row.append(&kind);
+                }
+                row
+            };
             let label = gtk::Label::builder().label(title).xalign(0.0).build();
             label.add_css_class("field-label");
             if frost {
@@ -434,43 +619,35 @@ impl Contacts {
                 self.detail.append(&label);
                 let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 card.add_css_class("app-group");
-                for value in values {
-                    let text = gtk::Label::builder()
-                        .label(value)
-                        .xalign(0.0)
-                        .hexpand(true)
-                        .selectable(true)
-                        .wrap(true)
-                        .build();
-                    text.add_css_class("value");
-                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                    row.add_css_class("app-row");
-                    row.append(&text);
-                    card.append(&row);
+                for (value, kind) in values {
+                    card.append(&row_of(value, kind, "app-row"));
                 }
                 self.detail.append(&card);
                 return;
             }
             self.detail.append(&label);
-            for value in values {
-                let text = gtk::Label::builder()
-                    .label(value)
-                    .xalign(0.0)
-                    .selectable(true)
-                    .wrap(true)
-                    .build();
-                text.add_css_class("value");
-                self.detail.append(&text);
+            for (value, kind) in values {
+                self.detail.append(&row_of(value, kind, "line"));
             }
         };
-        section("Email", &contact.emails);
-        section("Phone", &contact.phones);
+        let labelled = |values: &[String], heads: &[String]| -> Vec<(String, String)> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(at, value)| {
+                    let kind = heads.get(at).map_or_else(String::new, |head| label(head));
+                    (value.clone(), kind)
+                })
+                .collect()
+        };
+        section("Email", &labelled(&contact.emails, &contact.email_heads));
+        section("Phone", &labelled(&contact.phones, &contact.phone_heads));
         section(
             "Notes",
             &if contact.note.is_empty() {
                 Vec::new()
             } else {
-                vec![contact.note.clone()]
+                vec![(contact.note.clone(), String::new())]
             },
         );
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -488,19 +665,47 @@ impl Contacts {
                 editor::open(&me, Some(stored_for_edit.clone()));
             }
         });
-        let (weak, url) = (Rc::downgrade(self), stored.url.clone());
-        delete.connect_clicked(move |button| {
+        // Delete asks first, in place of the buttons: it can't be undone, and the server's copy goes too.
+        let (weak, stored_for_delete) = (Rc::downgrade(self), stored.clone());
+        let row = buttons.clone();
+        delete.connect_clicked(move |_| {
             let Some(me) = weak.upgrade() else { return };
-            button.set_sensitive(false);
-            let (backend, url) = (me.backend.clone(), url.clone());
-            glib::spawn_future_local(async move {
-                match blocking::unblock(move || backend.delete(&url)).await {
-                    Ok(()) => me.draw(),
-                    Err(why) => {
-                        me.status.add_css_class("error");
-                        me.status.set_text(&why);
-                    }
+            clear(&row);
+            let ask = gtk::Label::builder()
+                .label("Delete this contact?")
+                .xalign(0.0)
+                .valign(gtk::Align::Center)
+                .build();
+            ask.add_css_class("ask");
+            let sure = gtk::Button::with_label("Delete");
+            sure.add_css_class("danger");
+            sure.add_css_class("destructive");
+            let keep = gtk::Button::with_label("Cancel");
+            row.append(&ask);
+            row.append(&sure);
+            row.append(&keep);
+            keep.grab_focus();
+            let (weak, stored) = (Rc::downgrade(&me), stored_for_delete.clone());
+            keep.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.draw_detail(Some(&stored));
                 }
+            });
+            let (weak, stored) = (Rc::downgrade(&me), stored_for_delete.clone());
+            sure.connect_clicked(move |button| {
+                let Some(me) = weak.upgrade() else { return };
+                button.set_sensitive(false);
+                let (backend, stored) = (me.backend.clone(), stored.clone());
+                glib::spawn_future_local(async move {
+                    let url = stored.url.clone();
+                    match blocking::unblock(move || backend.delete(&url)).await {
+                        Ok(()) => me.draw(),
+                        Err(why) => {
+                            me.show_error(&[why]);
+                            me.draw_detail(Some(&stored));
+                        }
+                    }
+                });
             });
         });
     }

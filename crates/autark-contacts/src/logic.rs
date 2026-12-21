@@ -74,6 +74,28 @@ pub fn matches(contact: &Contact, query: &str) -> bool {
     })
 }
 
+/// An error from the backend in plain words, for a label that must stay small; the original goes in a tooltip.
+pub fn plain_error(why: &str) -> String {
+    if autark_accounts::secrets::is_locked(why) {
+        "The keyring is locked.".to_owned()
+    } else if why.contains("ServiceUnknown")
+        || why.contains("NameHasNoOwner")
+        || why.contains("org.autark.Accounts1")
+    {
+        "Accounts isn't running. Try again.".to_owned()
+    } else if why.contains("the session bus") {
+        "Can't reach the desktop's message bus.".to_owned()
+    } else {
+        // Whatever else it says, one short line.
+        let line = why.lines().next().unwrap_or_default().trim();
+        let mut short: String = line.chars().take(80).collect();
+        if short.len() < line.len() {
+            short.push('…');
+        }
+        short
+    }
+}
+
 /// A contact from the editor: one address or number per line, blank lines dropped.
 pub fn build(
     uid: &str,
@@ -97,7 +119,8 @@ pub fn build(
         phones: lines(phones),
         organisation: organisation.trim().to_owned(),
         note: note.trim().to_owned(),
-        extra: Vec::new(),
+        // Labels, the structured name and unread lines come from the contact this edits: `carry_over`.
+        ..Contact::default()
     }
 }
 
@@ -168,6 +191,20 @@ mod tests {
             assert_eq!(matches(&ada, query), query != "020-7946", "{query}");
         }
         assert!(!matches(&ada, "grace") && !matches(&ada, "ada grace"));
+    }
+
+    #[test]
+    fn errors_are_said_in_plain_words() {
+        let raw = "the accounts service: org.freedesktop.DBus.Error.ServiceUnknown: The name org.autark.Accounts1 was not provided by any .service files";
+        assert_eq!(plain_error(raw), "Accounts isn't running. Try again.");
+        assert_eq!(
+            plain_error("Ada: the keyring is locked"),
+            "The keyring is locked."
+        );
+        let long = format!("{}\nsecond line", "x".repeat(300));
+        let said = plain_error(&long);
+        assert!(said.chars().count() <= 81 && said.ends_with('…') && !said.contains('\n'));
+        assert_eq!(plain_error("Fastmail: 401"), "Fastmail: 401");
     }
 
     #[test]

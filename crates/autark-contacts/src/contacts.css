@@ -207,3 +207,13 @@ window.contacts.frost .detail .app-row {
   padding-top: var(--space-2);
   padding-bottom: var(--space-2);
 }
+
+/* A value's label (Work, Mobile, Home) sits at the end of its line, quieter than the value. */
+window.contacts .detail .kind {
+  color: @text3;
+  font-size: 12px;
+}
+
+window.contacts .detail .ask {
+  color: @text2;
+}
