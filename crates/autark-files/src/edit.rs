@@ -475,12 +475,6 @@ fn duplicate(win: &Window) {
     }
 }
 
-/// Paths dropped on `folder`: copied when `copy`, else moved on the same disk and copied to
-/// another.
-pub fn dropped(win: &Window, paths: Vec<PathBuf>, folder: PathBuf, copy: bool) -> bool {
-    drop_with(win, paths, folder, copy, false)
-}
-
 /// Paths dropped on `folder` with Ctrl and Shift as given: see `ops::drag_op`.
 fn drop_with(win: &Window, paths: Vec<PathBuf>, folder: PathBuf, ctrl: bool, shift: bool) -> bool {
     let paths: Vec<PathBuf> = paths
@@ -1050,6 +1044,27 @@ fn verb(op: &Op) -> &'static str {
     }
 }
 
+/// How a job whose window was closed went, as a notification: nothing else is left to show it.
+fn notify_done(app: &gtk::Application, what: &str, done: &ops::Done) {
+    let title = if done.cancelled {
+        format!("{what}: stopped")
+    } else if done.errors.is_empty() {
+        format!("{what}: done")
+    } else {
+        format!("{what}: not all of it went")
+    };
+    let notification = gio::Notification::new(&title);
+    let body = match done.errors.as_slice() {
+        [] => done.message.clone(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} (and {} more)", rest.len()),
+    };
+    if !body.is_empty() {
+        notification.set_body(Some(&body));
+    }
+    app.send_notification(None, &notification);
+}
+
 /// The folder apps save into that `op` would move away, trash or rename, if it is one.
 fn user_folder_in(op: &Op, folders: &[PathBuf]) -> Option<PathBuf> {
     let paths: &[PathBuf] = match op {
@@ -1088,10 +1103,16 @@ fn proceed(win: &Window, op: Op, then: Then) {
 /// reports how it went.
 fn launch(win: &Window, op: Op, clash: Clash, then: Then) {
     listing::say(win, "Working…", None);
-    let job = Job::start(win, verb(&op));
+    let what = verb(&op);
+    let job = Job::start(win, what);
     let (cancel, mut report) = (job.cancel.clone(), job.reporter());
     let me = win.me.clone();
+    // Files stays running while the job does, even with its last window closed: a copy or move is never cut off
+    // half way by closing the window, and says how it went in a notification instead.
+    let app = win.window.application();
+    let held = app.as_ref().map(|app| app.hold());
     glib::spawn_future_local(async move {
+        let _held = held;
         let done = gio::spawn_blocking(move || {
             ops::run_with(
                 op,
@@ -1106,7 +1127,12 @@ fn launch(win: &Window, op: Op, clash: Clash, then: Then) {
         .await;
         job.finish();
         let Ok(done) = done else { return };
-        let Some(this) = me.upgrade() else { return };
+        let Some(this) = me.upgrade() else {
+            if let Some(app) = app {
+                notify_done(&app, what, &done);
+            }
+            return;
+        };
         this.app.each_window(listing::reload_keeping_selection);
         if !matches!(then, Then::Nothing) {
             listing::select_paths(&this, &done.results);

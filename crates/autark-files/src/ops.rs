@@ -163,33 +163,41 @@ pub fn run_with(op: Op, options: Options) -> Done {
         Op::Copy(paths, into) => {
             let (bytes, items) = files::measure(&paths);
             tracker.set_totals(bytes, items);
-            transfer(
-                &paths,
-                &into,
-                false,
-                &plan,
-                &mut tracker,
-                &mut done,
-                &mut results,
-            );
+            match room(&paths, &into, bytes) {
+                Err(why) => done.errors.push(why),
+                Ok(()) => transfer(
+                    &paths,
+                    &into,
+                    false,
+                    &plan,
+                    &mut tracker,
+                    &mut done,
+                    &mut results,
+                ),
+            }
             (results.len(), format!("Copied {}", things(&results)))
         }
         Op::Move(paths, into) => {
+            let mut fits = Ok(());
             if paths.iter().all(|path| files::same_disk(path, &into)) {
                 tracker.set_totals(0, paths.len());
             } else {
                 let (bytes, items) = files::measure(&paths);
                 tracker.set_totals(bytes, items);
+                fits = room(&paths, &into, bytes);
             }
-            transfer(
-                &paths,
-                &into,
-                true,
-                &plan,
-                &mut tracker,
-                &mut done,
-                &mut results,
-            );
+            match fits {
+                Err(why) => done.errors.push(why),
+                Ok(()) => transfer(
+                    &paths,
+                    &into,
+                    true,
+                    &plan,
+                    &mut tracker,
+                    &mut done,
+                    &mut results,
+                ),
+            }
             (results.len(), format!("Moved {}", things(&results)))
         }
         Op::Trash(paths, now) => {
@@ -365,6 +373,53 @@ pub fn run_with(op: Op, options: Options) -> Done {
     }
     done.results = results;
     done
+}
+
+/// Whether `bytes` of `paths` fit into `into`: its disk's free space, and on a FAT drive the file size it takes (under
+/// 4 GB). Found before the first byte is written, rather than as one error per file at the end. Fine when it
+/// can't be told.
+fn room(paths: &[PathBuf], into: &Path, bytes: u64) -> Result<(), String> {
+    use gtk::gio;
+    use gtk::gio::prelude::*;
+    let Ok(info) = gio::File::for_path(into).query_filesystem_info(
+        "filesystem::free,filesystem::type",
+        None::<&gio::Cancellable>,
+    ) else {
+        return Ok(());
+    };
+    if info.has_attribute("filesystem::free") {
+        let free = info.attribute_uint64("filesystem::free");
+        if bytes > free {
+            return Err(format!(
+                "There isn't room for it there: it needs {}, and {} is free",
+                crate::entry::size(bytes),
+                crate::entry::size(free)
+            ));
+        }
+    }
+    let fat = info
+        .attribute_string("filesystem::type")
+        .is_some_and(|kind| matches!(kind.as_str(), "msdos" | "vfat" | "fat"));
+    if fat && let Some(big) = paths.iter().find_map(|path| too_big_for_fat(path)) {
+        return Err(format!(
+            "“{}” is too big for that drive: a FAT drive takes files under 4 GB",
+            name(&big)
+        ));
+    }
+    Ok(())
+}
+
+/// The first file in `path` (or `path` itself) of 4 GB or more.
+fn too_big_for_fat(path: &Path) -> Option<PathBuf> {
+    let metadata = path.symlink_metadata().ok()?;
+    if metadata.is_dir() {
+        std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .find_map(|child| too_big_for_fat(&child.path()))
+    } else {
+        (metadata.is_file() && metadata.len() >= 4 << 30).then(|| path.to_path_buf())
+    }
 }
 
 /// How a copy or move deals with names that are taken, and where the old files go.
@@ -770,6 +825,17 @@ mod tests {
         assert!(done.results.is_empty() && done.undo.is_empty());
         assert!(!done.errors.is_empty());
         assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F38: a copy that can't fit is refused before anything is written.
+    #[test]
+    fn a_copy_that_cannot_fit_is_refused_before_it_starts() {
+        let dir = scratch("room");
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        assert!(room(&[dir.join("a.txt")], &dir, 1).is_ok());
+        let why = room(&[dir.join("a.txt")], &dir, u64::MAX).unwrap_err();
+        assert!(why.starts_with("There isn't room for it there"), "{why}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
