@@ -14,7 +14,7 @@ use gtk::{gdk, glib, pango};
 
 use crate::force_quit::{kill, quittable};
 use crate::wayfire::{self, Window};
-use crate::window::app_icon;
+use crate::window::{app_icon, patch};
 
 /// How long a quit is waited for before the app is called stuck.
 const STUCK_AFTER: Duration = Duration::from_secs(8);
@@ -219,9 +219,8 @@ pub fn dialog(
         let (list, asked, act, apps) = (list.clone(), asked.clone(), act.clone(), apps.clone());
         let (all, all_but) = (all.clone(), all_but.clone());
         move || {
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
+            // Built fresh, then patched onto the list: a row that is still there stays, so a click on it isn't lost.
+            let fresh = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let running = quittable(&apps());
             // An app that is gone is no longer waited for.
             asked
@@ -267,13 +266,16 @@ pub fn dialog(
                     _ => act(Which::One(id.clone())),
                 });
                 row.append(&button);
-                list.append(&row);
+                // Its button does what this state says to this app.
+                row.set_widget_name(&format!("quit:{}:{state:?}", app.id));
+                fresh.append(&row);
             }
             if running.is_empty() {
                 let empty = gtk::Label::new(Some("No apps are running"));
                 empty.add_css_class("note");
-                list.append(&empty);
+                fresh.append(&empty);
             }
+            patch(&list, &fresh);
             all.set_sensitive(!running.is_empty());
             all_but.set_sensitive(running.len() > 1);
         }
@@ -431,7 +433,10 @@ mod tests {
         for window in &mut windows[..2] {
             window.last_focus = 0;
         }
-        assert_eq!(plan(&apps(), &windows, &Which::AllButFrontmost).apps.len(), 3);
+        assert_eq!(
+            plan(&apps(), &windows, &Which::AllButFrontmost).apps.len(),
+            3
+        );
     }
 
     #[test]
