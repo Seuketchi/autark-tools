@@ -1094,6 +1094,14 @@ impl Way {
             }
             _ => {}
         }
+        // A change to keys another set already has leaves one of them, not both.
+        let mut seen: Vec<String> = Vec::new();
+        keys.retain(|combo| {
+            let key = canonical(combo);
+            let new = !seen.contains(&key);
+            seen.push(key);
+            new
+        });
         self.write(&keys)
     }
 
@@ -1423,6 +1431,7 @@ pub fn rows_with(text: &str, installed: &dyn Fn(&str) -> bool) -> Vec<Row> {
             }
         }
     }
+    let mut used = command_names(text);
     for (index, action) in KNOWN.iter().enumerate() {
         match primary[index] {
             Some(at) => {
@@ -1438,13 +1447,12 @@ pub fn rows_with(text: &str, installed: &dyn Fn(&str) -> bool) -> Vec<Row> {
                         } else {
                             "binding_"
                         };
+                        // The shipped name may be the file's already, for another command: never write over that.
+                        let name = free_name(make.name, &mut used);
                         (
-                            format!("command/{prefix}{}", make.name),
+                            format!("command/{prefix}{name}"),
                             Some(make.command.to_owned()),
-                            Some((
-                                format!("command/command_{}", make.name),
-                                make.command.to_owned(),
-                            )),
+                            Some((format!("command/command_{name}"), make.command.to_owned())),
                         )
                     }
                     (None, Setting(section, key)) => (format!("{section}/{key}"), None, None),
@@ -1473,7 +1481,8 @@ pub fn rows_with(text: &str, installed: &dyn Fn(&str) -> bool) -> Vec<Row> {
     }
     // Whatever else is bound, by what it runs.
     for (at, opt) in opts.iter().enumerate() {
-        if owner[at].is_some() || !is_binding(&opt.value) {
+        // A `[command]` binding turned off stays: it is listed to be set again.
+        if owner[at].is_some() || !(is_binding(&opt.value) || opt.command.is_some()) {
             continue;
         }
         if opt.command.is_none()
@@ -1571,25 +1580,55 @@ pub fn grouped(rows: Vec<Row>) -> Vec<(String, Vec<Row>)> {
     groups
 }
 
-/// The writes that make a shortcut of your own: `combo` runs `command`, in the first `custom_N` the file hasn't used.
-pub fn new_custom(text: &str, command: &str, combo: &str) -> Vec<(String, String)> {
-    let taken: Vec<String> = entries(text)
+/// The names the file's `[command]` section has used, after `binding_` (or its variants) and `command_`.
+fn command_names(text: &str) -> Vec<String> {
+    entries(text)
         .into_iter()
         .filter(|(section, ..)| section == "command")
-        .map(|(_, key, _)| key)
-        .collect();
+        .filter_map(|(_, key, _)| {
+            binding_name(&key)
+                .or_else(|| key.strip_prefix("command_"))
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// `name`, or the first `name_2`, `name_3`… that isn't in `used`; it goes into `used`.
+fn free_name(name: &str, used: &mut Vec<String>) -> String {
+    let free = std::iter::once(name.to_owned())
+        .chain((2..).map(|n| format!("{name}_{n}")))
+        .find(|candidate| !used.contains(candidate))
+        .unwrap_or_default();
+    used.push(free.clone());
+    free
+}
+
+/// The writes that make a shortcut of your own: `combo` runs `command`, in the first `custom_N` the file hasn't used.
+/// A command `wayfire.ini` can't hold as written is refused, with what to say: `#` starts a comment there and a
+/// trailing `\` carries the value on to the next line, so either would change what runs.
+pub fn new_custom(text: &str, command: &str, combo: &str) -> Result<Vec<(String, String)>, String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("Say what to run.".to_owned());
+    }
+    if command.contains('#') || command.contains('\\') {
+        return Err(
+            "A command can't have # or \\ in it here: wayfire.ini would read them as a comment or a line that goes on. Put it in a script and run that."
+                .to_owned(),
+        );
+    }
+    if command.chars().any(char::is_control) {
+        return Err("A command is one line.".to_owned());
+    }
+    let used = command_names(text);
     let name = (1..)
         .map(|n| format!("custom_{n}"))
-        .find(|name| {
-            !taken
-                .iter()
-                .any(|key| binding_name(key) == Some(name) || key == &format!("command_{name}"))
-        })
+        .find(|candidate| !used.contains(candidate))
         .unwrap_or_default();
-    vec![
+    Ok(vec![
         (format!("command/binding_{name}"), combo.to_owned()),
         (format!("command/command_{name}"), command.to_owned()),
-    ]
+    ])
 }
 
 // ───────────────────────────── keycaps ─────────────────────────────
@@ -2015,7 +2054,7 @@ slot_r = <super> KEY_RIGHT # to the right
     #[test]
     fn a_shortcut_of_your_own_gets_a_name_the_file_has_not_used() {
         assert_eq!(
-            new_custom("[command]\n", "my-script", "<ctrl> KEY_9"),
+            new_custom("[command]\n", "my-script", "<ctrl> KEY_9").unwrap(),
             [
                 (
                     "command/binding_custom_1".to_owned(),
@@ -2029,8 +2068,94 @@ slot_r = <super> KEY_RIGHT # to the right
         );
         let used = "[command]\nbinding_custom_1 = <ctrl> KEY_8\ncommand_custom_1 = a\ncommand_custom_2 = b\n";
         assert_eq!(
-            new_custom(used, "c", "KEY_F9")[0].0,
+            new_custom(used, "c", "KEY_F9").unwrap()[0].0,
             "command/binding_custom_3"
+        );
+    }
+
+    /// What Settings writes into the file, as the file would read it: `option` is `section/key`.
+    fn written(text: &str, writes: &[(String, String)]) -> String {
+        let mut text = text.to_owned();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for (option, value) in writes {
+            let (section, key) = option.split_once('/').unwrap();
+            assert_eq!(section, "command", "only [command] is made here");
+            text.push_str(&format!("{key} = {value}\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn a_command_of_your_own_reads_back_as_written_or_is_refused() {
+        for command in [
+            "my-script --msg \"hi there\" -n 3",
+            "sh -c 'a && b'",
+            "notify-send it's",
+        ] {
+            let writes = new_custom("[command]\n", command, "<ctrl> KEY_9").unwrap();
+            let rows = rows_with(&written("[command]\n", &writes), &|_| true);
+            let other = rows.iter().find(|row| row.group == "Other").unwrap();
+            assert_eq!(other.ways[0].command.as_deref(), Some(command), "{command}");
+            assert_eq!(other.ways[0].slots[0].combo, "<ctrl> KEY_9", "{command}");
+        }
+        // A # would start a comment and a trailing \ would carry the value on: neither is written.
+        for command in ["echo a # b", "echo \\", "echo a \\\nb", "a\nb", "  "] {
+            assert!(
+                new_custom("[command]\n", command, "<ctrl> KEY_9").is_err(),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shipped_name_the_file_has_for_another_command_is_not_written_over() {
+        let ini = "[command]\nbinding_launcher = <super> KEY_X\ncommand_launcher = wofi\n";
+        let rows = rows_with(ini, &everything_installed);
+        let launcher = row(&rows, "Apps", "Launcher");
+        assert_eq!(launcher.ways[0].option, "command/binding_launcher_2");
+        let writes = launcher.ways[0].edit(None, Some("<super> KEY_SPACE"));
+        assert_eq!(
+            writes,
+            [
+                (
+                    "command/binding_launcher_2".to_owned(),
+                    "<super> KEY_SPACE".to_owned()
+                ),
+                (
+                    "command/command_launcher_2".to_owned(),
+                    "autark-launcher".to_owned()
+                ),
+            ]
+        );
+        // And the user's own is still there to see.
+        assert_eq!(combos(row(&rows, "Other", "wofi")), ["<super> KEY_X"]);
+    }
+
+    #[test]
+    fn a_binding_turned_off_stays_listed_to_set_again() {
+        let ini = "[command]\nbinding_custom_1 = none\ncommand_custom_1 = my-script --now\n";
+        let rows = rows_with(ini, &everything_installed);
+        let off = row(&rows, "Other", "my-script --now");
+        assert!(!off.is_set());
+        assert_eq!(off.add_to(), Some(0));
+        assert_eq!(
+            off.ways[0].edit(None, Some("<ctrl> KEY_9")),
+            [(
+                "command/binding_custom_1".to_owned(),
+                "<ctrl> KEY_9".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn changing_to_keys_another_set_has_leaves_one() {
+        let rows = rows_with(INI, &everything_installed);
+        let way = &row(&rows, "Windows", "Close window").ways[0];
+        assert_eq!(
+            way.edit(Some(1), Some("KEY_Q <super>"))[0].1,
+            "<super> KEY_Q"
         );
     }
 

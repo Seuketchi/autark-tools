@@ -868,9 +868,21 @@ impl Keyboard {
         self.show_shortcuts();
     }
 
+    /// Says a shortcut isn't in the file any more (it was changed by hand while the list was open), and lists it again.
+    fn gone(self: &Rc<Self>, label: &str) {
+        self.report(Err(format!(
+            "“{label}” isn't in wayfire.ini any more, so nothing was changed. The list shows the file as it is now."
+        )));
+        self.show_shortcuts();
+    }
+
     /// Brings the shipped keys back for a shortcut, asking first if something else has them now.
     fn reset(self: &Rc<Self>, parent: Option<&gtk::Window>, row: &Row) {
-        let Some(row) = fresh(&row.group, &row.label) else {
+        let Some(first) = row.ways.first() else {
+            return;
+        };
+        let Some(row) = fresh(&first.option) else {
+            self.gone(&row.label);
             return;
         };
         let changes = row.reset();
@@ -909,14 +921,16 @@ impl Keyboard {
         buttons.append(&cancel);
         let yes = ui::button(&label, {
             let (keyboard, window) = (self.clone(), window.downgrade());
-            let (group, name) = (row.group.clone(), row.label.clone());
+            let (first, name) = (first.option.clone(), row.label.clone());
             move |_| {
                 // The file may have changed meanwhile: what has the keys now is what goes.
-                if let Some(row) = fresh(&group, &name) {
+                if let Some(row) = fresh(&first) {
                     let changes = row.reset();
                     let (options, keys) = reset_keys(&changes);
                     let taking = clashes_for(&read_text(), &keys, &options);
                     keyboard.put(changes, &taking);
+                } else {
+                    keyboard.gone(&name);
                 }
                 if let Some(window) = window.upgrade() {
                     window.close();
@@ -943,7 +957,7 @@ impl Keyboard {
             return;
         };
         let (option, style) = (chosen_way.option.clone(), chosen_way.style);
-        let (group, label) = (row.group.clone(), row.label.clone());
+        let label = row.label.clone();
         let window = dialog(
             if slot.is_some() {
                 "Change shortcut"
@@ -974,12 +988,13 @@ impl Keyboard {
         let save = {
             let keyboard = self.clone();
             let weak = window.downgrade();
-            let (group, label, option) = (group.clone(), label.clone(), option.clone());
+            let (label, option) = (label.clone(), option.clone());
             move |binding: Option<String>| {
-                // What the file says now, not what the list said when it was drawn.
-                if let Some(way) = fresh(&group, &label)
-                    .and_then(|row| row.ways.into_iter().find(|way| way.option == option))
-                {
+                // What the file says now, not what the list said when it was drawn; found by its option, as two
+                // shortcuts can have the same name.
+                let way = fresh(&option)
+                    .and_then(|row| row.ways.into_iter().find(|way| way.option == option));
+                if let Some(way) = way {
                     let taking = match &binding {
                         Some(binding) => clashes_for(
                             &read_text(),
@@ -989,6 +1004,8 @@ impl Keyboard {
                         None => Vec::new(),
                     };
                     keyboard.put(way.edit(slot, binding.as_deref()), &taking);
+                } else {
+                    keyboard.gone(&label);
                 }
                 if let Some(window) = weak.upgrade() {
                     window.close();
@@ -1123,7 +1140,7 @@ impl Keyboard {
         buttons.append(&cancel);
         let add = ui::button("Add", {
             let (keyboard, window) = (self.clone(), window.downgrade());
-            let (command, chosen) = (command.clone(), chosen.clone());
+            let (command, chosen, problem) = (command.clone(), chosen.clone(), problem.clone());
             move |_| {
                 let text = command.text().trim().to_owned();
                 let Some(binding) = chosen.borrow().clone() else {
@@ -1134,12 +1151,18 @@ impl Keyboard {
                 }
                 // What has the keys now is what goes.
                 let taking = clashes_for(&read_text(), std::slice::from_ref(&binding), &[]);
-                keyboard.put(
-                    shortcuts::new_custom(&read_text(), &text, &binding),
-                    &taking,
-                );
-                if let Some(window) = window.upgrade() {
-                    window.close();
+                match shortcuts::new_custom(&read_text(), &text, &binding) {
+                    Ok(writes) => {
+                        keyboard.put(writes, &taking);
+                        if let Some(window) = window.upgrade() {
+                            window.close();
+                        }
+                    }
+                    // A command wayfire.ini can't hold as written: said here, and the window stays to change it.
+                    Err(why) => {
+                        problem.set_label(&why);
+                        problem.set_visible(true);
+                    }
                 }
             }
         });
@@ -1209,10 +1232,10 @@ fn read_text() -> String {
 }
 
 /// A shortcut as the file has it now.
-fn fresh(group: &str, label: &str) -> Option<Row> {
+fn fresh(option: &str) -> Option<Row> {
     shortcuts::rows(&read_text())
         .into_iter()
-        .find(|row| row.group == group && row.label == label)
+        .find(|row| row.ways.iter().any(|way| way.option == option))
 }
 
 /// What a reset sets: the options it writes keys to, and the keys it gives them.
@@ -1262,10 +1285,14 @@ fn without_keys(keys: &str, binding: &str) -> String {
 /// The Replace button's words and the warning over it, for keys `clash` already has.
 fn clash_texts(keys: &str, clash: &wayfire::Clash) -> (String, String) {
     let label = format!("Turn off {keys} for {}", clash.owner);
-    let message = format!(
-        "{keys} already {}. Press other keys, or turn it off there and use it here. It stays in the list, to set again.",
+    let mut message = format!(
+        "{keys} already {}. Press other keys, or turn it off there and use it here.",
         clash.does
     );
+    // A command's binding turned off is still listed, to set again; another option may not be.
+    if clash.command.is_some() {
+        message.push_str(" It stays in the list, to set again.");
+    }
     (label, message)
 }
 
