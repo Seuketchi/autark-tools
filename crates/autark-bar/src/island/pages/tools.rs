@@ -3,8 +3,8 @@
 //! are kept in `island-tools.toml`.
 //!
 //! Some tools act at once (keep awake, the mic). Some hide the Island first and then act, because they look at the screen
-//! (text, the colour picker, the screenshot, the recorder) or open a window of their own (the clipboard). Three open another
-//! page (the camera, the scratchpad and the budget). The macOS-only tools of the reference are left out; see
+//! (text, the colour picker, the screenshot, the recorder) or open a window of their own (the clipboard). Two open another
+//! page (the camera and the scratchpad). The macOS-only tools of the reference are left out; see
 //! `docs/island-tools-features.md`.
 
 use std::cell::{Cell, RefCell};
@@ -18,7 +18,7 @@ use super::{ModulePage, PageEvent};
 use crate::island::quick;
 
 /// The tools, in their default order.
-const TOOLS: [TileDef; 10] = [
+const TOOLS: [TileDef; 9] = [
     TileDef {
         id: "keep-awake",
         title: "Keep awake",
@@ -64,11 +64,6 @@ const TOOLS: [TileDef; 10] = [
         title: "Scratchpad",
         icon: "lucide-pencil-symbolic",
     },
-    TileDef {
-        id: "budget",
-        title: "Budget",
-        icon: "lucide-wallet-symbolic",
-    },
 ];
 
 const NAME: &str = "island-tools";
@@ -90,7 +85,6 @@ fn page_of(id: &str) -> Option<&'static str> {
     match id {
         "camera" => Some("camera"),
         "scratchpad" => Some("scratchpad"),
-        "budget" => Some("budget"),
         _ => None,
     }
 }

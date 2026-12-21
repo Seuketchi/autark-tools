@@ -13,7 +13,6 @@ use gtk::prelude::*;
 use crate::mpris::{Command, Hub};
 
 pub mod agents;
-pub mod budget;
 pub mod calendar;
 pub mod camera;
 pub mod captures;
@@ -134,7 +133,6 @@ pub fn built() -> Vec<(&'static str, Rc<dyn ModulePage>)> {
         ("camera", camera::page()),
         ("downloads", downloads::page()),
         ("scratchpad", scratchpad::page()),
-        ("budget", budget::page()),
     ]
     .into_iter()
     .filter_map(|(id, page)| Some((id, page?)))

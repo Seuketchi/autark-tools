@@ -169,7 +169,6 @@ version = "0.0.0"
 dependencies = [
  "async-channel",
  "autark-common",
- "autark-finance",
  "autark-vpn-helper",
  "chrono",
  "futures-util",
@@ -191,18 +190,6 @@ dependencies = [
  "async-io",
  "autark-common",
  "zbus",
-]
-
-[[package]]
-name = "autark-budget"
-version = "0.0.0"
-dependencies = [
- "autark-common",
- "autark-finance",
- "chrono",
- "gtk4",
- "serde",
- "toml",
 ]
 
 [[package]]
@@ -334,16 +321,6 @@ dependencies = [
  "serde",
  "toml",
  "zbus",
-]
-
-[[package]]
-name = "autark-finance"
-version = "0.0.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "toml",
 ]
 
 [[package]]
@@ -915,7 +892,6 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
- "serde",
  "wasm-bindgen",
  "windows-link",
 ]

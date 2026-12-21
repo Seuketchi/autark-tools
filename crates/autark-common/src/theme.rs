@@ -2055,7 +2055,7 @@ mod render {
 
     const PROBE_CSS: &str = "
 window.probe { background: none; }
-/* As Budget's: an app's own rule for every button in its window must not stretch the dots into pills. */
+/* An app's own rule for every button in its window must not stretch the dots into pills. */
 window.probe button { min-height: 0; padding: 6px 14px; border-radius: 8px; }
 .corner {
   min-width: 80px;
