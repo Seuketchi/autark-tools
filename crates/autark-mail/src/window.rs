@@ -6,7 +6,7 @@ use std::rc::Rc;
 use autark_accounts::model::Account;
 use autark_common::app::{self, Header, HeaderRow};
 use autark_common::theme::{self, Design};
-use autark_pim::imap::{Folder, Summary};
+use autark_pim::imap::Folder;
 use autark_pim::mime::Message;
 use chrono::Local;
 use gtk::glib;
@@ -33,13 +33,11 @@ pub struct Mail {
     list: gtk::ListBox,
     reader: gtk::Box,
     status: gtk::Label,
-    /// The open folder: the account's index and the folder's name.
-    open_folder: RefCell<Option<(usize, String)>>,
-    summaries: RefCell<Vec<Summary>>,
+    /// The open folder and its list; each line keeps its own folder, and a slow answer for something no longer
+    /// shown is dropped.
+    listing: RefCell<logic::Listing>,
     /// The open message, with where it came from.
     open_message: RefCell<Option<(usize, String, u32, Message)>>,
-    /// Bumped on each load, so a slow answer for something no longer shown is dropped.
-    generation: Cell<u32>,
     /// Linen's title bar, or Frost's header with its own "New message": whichever the look asks for is the window's.
     linen_header: gtk::HeaderBar,
     frost_header: HeaderRow,
@@ -140,10 +138,8 @@ impl Mail {
             list,
             reader,
             status,
-            open_folder: RefCell::default(),
-            summaries: RefCell::default(),
+            listing: RefCell::default(),
             open_message: RefCell::default(),
-            generation: Cell::new(0),
             linen_header,
             frost_header,
             dressed: Cell::new(None),
@@ -168,9 +164,9 @@ impl Mail {
                 let (Some(me), Some(row)) = (weak.upgrade(), row) else {
                     return;
                 };
-                let summary = me.summaries.borrow().get(row.index() as usize).cloned();
-                if let Some(summary) = summary {
-                    me.load_message(summary);
+                let picked = me.listing.borrow_mut().pick(row.index() as usize);
+                if let Some((row, ticket)) = picked {
+                    me.load_message(row, ticket);
                 }
             }
         });
@@ -202,7 +198,7 @@ impl Mail {
                 if me.open_message.borrow().is_none() {
                     me.draw_reader();
                 }
-                if me.summaries.borrow().is_empty() && !me.entries.borrow().is_empty() {
+                if me.listing.borrow().rows().is_empty() && !me.entries.borrow().is_empty() {
                     me.draw_list();
                 }
             }
@@ -340,9 +336,9 @@ impl Mail {
         let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
             return;
         };
-        let generation = self.generation.get() + 1;
-        self.generation.set(generation);
-        *self.open_folder.borrow_mut() = Some((account, folder.clone()));
+        // The old lines go now: they belong to the old folder, and a click on one must not act in the new one.
+        let ticket = self.listing.borrow_mut().open_folder(account, &folder);
+        self.list.remove_all();
         *self.open_message.borrow_mut() = None;
         self.say("Loading…", false);
         self.draw_reader();
@@ -352,7 +348,7 @@ impl Mail {
             let loaded =
                 blocking::unblock(move || backend::summaries(&chosen, &name, LOADED)).await;
             let Some(me) = weak.upgrade() else { return };
-            if me.generation.get() != generation {
+            if !me.listing.borrow().folder_wanted(ticket) {
                 return;
             }
             match loaded {
@@ -365,7 +361,7 @@ impl Mail {
                         ),
                         false,
                     );
-                    *me.summaries.borrow_mut() = list;
+                    me.listing.borrow_mut().fill(ticket, list);
                     me.draw_list();
                 }
                 Err(why) => me.say(&why, true),
@@ -375,11 +371,12 @@ impl Mail {
 
     fn draw_list(self: &Rc<Self>) {
         self.list.remove_all();
-        if self.summaries.borrow().is_empty() {
+        let listing = self.listing.borrow();
+        if listing.rows().is_empty() {
             self.list_says("mail-unread-symbolic", "No messages here.");
         }
         let today = Local::now().date_naive();
-        for summary in self.summaries.borrow().iter() {
+        for summary in listing.rows().iter().map(|row| &row.summary) {
             let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let from = gtk::Label::builder()
@@ -419,46 +416,35 @@ impl Mail {
         }
     }
 
-    fn load_message(self: &Rc<Self>, summary: Summary) {
-        let Some((account, folder)) = self.open_folder.borrow().clone() else {
-            return;
-        };
+    /// Opens a line's message, from the folder the line was listed from.
+    fn load_message(self: &Rc<Self>, row: logic::Row, ticket: u32) {
+        let logic::Row {
+            account,
+            folder,
+            summary,
+        } = row;
         let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
             return;
         };
-        let generation = self.generation.get() + 1;
-        self.generation.set(generation);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let name = folder.clone();
             let uid = summary.uid;
             let loaded = blocking::unblock(move || backend::read(&chosen, &name, uid)).await;
             let Some(me) = weak.upgrade() else { return };
-            if me.generation.get() != generation {
+            if !me.listing.borrow().wanted(ticket) {
                 return;
             }
             match loaded {
                 Ok(message) => {
-                    *me.open_message.borrow_mut() = Some((account, folder, uid, message));
                     // Opening marks it read, in the list too.
-                    if let Some(row) = me
-                        .summaries
-                        .borrow_mut()
-                        .iter_mut()
-                        .find(|other| other.uid == uid)
-                        && !row.is_seen()
+                    let index = me.listing.borrow_mut().mark_seen(account, &folder, uid);
+                    if let Some(index) = index
+                        && let Some(line) = me.list.row_at_index(index as i32)
                     {
-                        row.flags.push("\\Seen".to_owned());
+                        line.remove_css_class("unread");
                     }
-                    if let Some(index) = me
-                        .summaries
-                        .borrow()
-                        .iter()
-                        .position(|other| other.uid == uid)
-                        && let Some(row) = me.list.row_at_index(index as i32)
-                    {
-                        row.remove_css_class("unread");
-                    }
+                    *me.open_message.borrow_mut() = Some((account, folder, uid, message));
                     me.draw_reader();
                 }
                 Err(why) => me.say(&why, true),
@@ -570,7 +556,10 @@ impl Mail {
                 match blocking::unblock(move || backend::trash(&chosen, &name, uid)).await {
                     Ok(()) => {
                         me.say("Moved to the Trash.", false);
-                        me.load_folder(account, from_folder);
+                        // Only a folder still open is reloaded: you may have gone on to another meanwhile.
+                        if me.listing.borrow().is_open(account, &from_folder) {
+                            me.load_folder(account, from_folder);
+                        }
                     }
                     Err(why) => me.say(&why, true),
                 }
