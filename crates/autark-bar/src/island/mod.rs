@@ -122,6 +122,8 @@ struct Ui {
     window: gtk::ApplicationWindow,
     /// The module grid shows in the card, in place of a page.
     grid_open: Cell<bool>,
+    /// A page has a file dialog open (see [`PageEvent::Dialog`]): it has the keyboard, and no surface covers it.
+    dialog: Cell<bool>,
     /// How the keep-awake hold stood when the pages were last told (none: not yet).
     hold_told: Cell<Option<bool>>,
     /// Redraws the minutes of a keep-awake hold; there only while a hold is shown.
@@ -318,8 +320,8 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     // The notch sits in the bar's row, at the very top: a surface that asks for -1 ignores the bar's exclusive zone (a
     // margin would count from below it) and is laid out from the screen's edge. It is above the bar, which is on Top.
     window.set_exclusive_zone(-1);
-    // The card takes the keyboard only when clicked, for Escape.
-    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    // Closed, the Island takes no key; the open card holds the keyboard (see `stage::keyboard_wanted`).
+    window.set_keyboard_mode(KeyboardMode::None);
 
     // The stage draws the notch (`.island-pill`); the content is the head and, when the card is open, the body.
     let root = Stage::new(motion::Size::new(motion::REST_WIDTH, 0.0));
@@ -405,6 +407,7 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     let ui = Rc::new(Ui {
         window: window.clone(),
         grid_open: Cell::new(false),
+        dialog: Cell::new(false),
         hold_told: Cell::new(None),
         hold_timer: RefCell::new(None),
         watches: RefCell::default(),
@@ -708,6 +711,10 @@ fn key_pressed(ui: &Rc<Ui>, key: gdk::Key, mods: gdk::ModifierType) -> bool {
     if !open {
         return false;
     }
+    // The person is typing in the card: it does not close under them.
+    if ui.core.borrow().island.closing() {
+        dispatch(ui, Input::Key);
+    }
     if ui.grid_open.get() {
         return ui.card.grid.key(key);
     }
@@ -794,8 +801,10 @@ fn wire_hooks(ui: &Rc<Ui>) {
                     PageEvent::Close => dispatch(&ui, Input::Escape),
                     PageEvent::Show(page) => open_page(&ui, page),
                     PageEvent::KeepAwake => keep_awake_tile(&ui),
-                    PageEvent::Hold(on) => {
-                        dispatch(&ui, if on { Input::Enter } else { Input::Leave });
+                    PageEvent::Hold(on) => dispatch(&ui, Input::Hold(on)),
+                    PageEvent::Dialog(on) => {
+                        ui.dialog.set(on);
+                        dispatch(&ui, Input::Hold(on));
                     }
                 }
             });
@@ -902,11 +911,7 @@ fn render(ui: &Rc<Ui>) {
     if view.mode != Mode::Expanded {
         ui.grid_open.set(false);
     }
-    let keyboard = if view.mode == Mode::Expanded && ui.grid_open.get() {
-        KeyboardMode::Exclusive
-    } else {
-        KeyboardMode::OnDemand
-    };
+    let keyboard = stage::keyboard_wanted(view.mode, ui.dialog.get());
     if ui.window.keyboard_mode() != keyboard {
         ui.window.set_keyboard_mode(keyboard);
     }
@@ -1009,10 +1014,18 @@ fn render(ui: &Rc<Ui>) {
 /// Puts the surface that catches a click outside over the screen while a card is open, and takes it away when it has closed.
 fn sync_outside(ui: &Rc<Ui>, mode: Mode) {
     let mut outside = ui.outside.borrow_mut();
-    match (stage::outside_wanted(mode), outside.is_some()) {
+    match (
+        stage::outside_wanted(mode, ui.dialog.get()),
+        outside.is_some(),
+    ) {
         (true, false) => {
             let weak = Rc::downgrade(ui);
             let (width, rects) = ui.root.taking();
+            // On the Island's screen, not the one that has the keyboard.
+            let monitor = ui
+                .window
+                .surface()
+                .and_then(|surface| surface.display().monitor_at_surface(&surface));
             *outside = Some(outside::Catcher::new(
                 move || {
                     let weak = weak.clone();
@@ -1025,6 +1038,7 @@ fn sync_outside(ui: &Rc<Ui>, mode: Mode) {
                 },
                 width,
                 rects,
+                monitor.as_ref(),
             ));
         }
         (false, true) => {

@@ -778,13 +778,13 @@ impl Page {
         dialog.set_initial_folder(Some(&gio::File::for_path(&*self.folder.borrow())));
         let parent = self.widget.root().and_downcast::<gtk::Window>();
         let weak = self.me.clone();
+        self.tell(PageEvent::Dialog(true));
         glib::spawn_future_local(async move {
-            let Ok(chosen) = dialog.select_folder_future(parent.as_ref()).await else {
-                return;
-            };
-            let (Some(path), Some(page)) = (chosen.path(), weak.upgrade()) else {
-                return;
-            };
+            let chosen = dialog.select_folder_future(parent.as_ref()).await;
+            let Some(page) = weak.upgrade() else { return };
+            page.tell(PageEvent::Dialog(false));
+            let Ok(chosen) = chosen else { return };
+            let Some(path) = chosen.path() else { return };
             if let Err(err) = save_folder(&path) {
                 eprintln!("island: downloads page: saving the folder: {err}");
             }

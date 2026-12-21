@@ -575,6 +575,10 @@ impl Launcher {
             },
             0,
             Vec::new(),
+            self.window
+                .surface()
+                .and_then(|surface| WidgetExt::display(&self.window).monitor_at_surface(&surface))
+                .as_ref(),
         ));
     }
 

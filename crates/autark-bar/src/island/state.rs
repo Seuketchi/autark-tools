@@ -63,6 +63,11 @@ pub enum Input {
     Peek(Duration),
     /// Time passed: expire what is due.
     Tick,
+    /// A key was pressed in the open card: the person is typing there, so the wait to close starts again.
+    Key,
+    /// A page has something of its own open over the card (a menu, a file dialog), or has closed it: while it is open the
+    /// card does not close by itself, wherever the pointer is.
+    Hold(bool),
 }
 
 /// What Escape does while the card is open.
@@ -112,9 +117,16 @@ pub struct Island {
     peek_until: Option<Instant>,
     linger_until: Option<Instant>,
     collapse_at: Option<Instant>,
+    /// A page has a menu or a dialog of its own open (see [`Input::Hold`]).
+    held: bool,
 }
 
 impl Island {
+    /// The open card is waiting to close itself (the pointer left it).
+    pub fn closing(&self) -> bool {
+        self.collapse_at.is_some()
+    }
+
     pub fn view(&self) -> View {
         let strip = self.hover
             || self.current.is_some()
@@ -145,7 +157,10 @@ impl Island {
             Input::Leave => {
                 self.hover = false;
                 if self.expanded {
-                    self.collapse_at = Some(now + COLLAPSE);
+                    // A held card waits for its menu or dialog to close.
+                    if !self.held {
+                        self.collapse_at = Some(now + COLLAPSE);
+                    }
                 } else {
                     self.linger_until = Some(now + LINGER);
                 }
@@ -186,6 +201,19 @@ impl Island {
                 );
             }
             Input::Tick => self.expire(now),
+            Input::Key => {
+                if self.expanded && self.collapse_at.is_some() {
+                    self.collapse_at = Some(now + COLLAPSE);
+                }
+            }
+            Input::Hold(on) => {
+                self.held = on;
+                self.collapse_at = None;
+                // Let go with the pointer away: the card closes after the usual wait.
+                if !on && self.expanded && !self.hover {
+                    self.collapse_at = Some(now + COLLAPSE);
+                }
+            }
         }
         self.view() != before
     }
@@ -264,6 +292,66 @@ mod tests {
 
     fn notice(key: &str, text: &str) -> Notice {
         Notice::new(key, text, secs(4))
+    }
+
+    #[test]
+    fn typing_in_the_open_card_keeps_it_open_with_the_pointer_away() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        island.update(Input::Leave, t);
+        island.update(Input::Key, t + secs(3));
+        island.update(Input::Tick, t + secs(5));
+        assert_eq!(
+            island.view().mode,
+            Mode::Expanded,
+            "a key starts the wait again"
+        );
+        island.update(Input::Tick, t + secs(3) + COLLAPSE);
+        assert_ne!(
+            island.view().mode,
+            Mode::Expanded,
+            "then it closes as before"
+        );
+    }
+
+    #[test]
+    fn a_key_with_nothing_waiting_to_close_changes_nothing() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        assert!(!island.update(Input::Key, t));
+        assert_eq!(
+            island.deadline(),
+            None,
+            "the pointer is on the card: no wait"
+        );
+    }
+
+    #[test]
+    fn a_held_card_stays_open_while_the_pointer_is_away() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        island.update(Input::Hold(true), t);
+        island.update(Input::Leave, t);
+        island.update(Input::Tick, t + secs(60));
+        assert_eq!(island.view().mode, Mode::Expanded, "held: no closing");
+        island.update(Input::Hold(false), t + secs(60));
+        island.update(Input::Tick, t + secs(60) + COLLAPSE);
+        assert_ne!(
+            island.view().mode,
+            Mode::Expanded,
+            "let go with the pointer away: it closes after the wait"
+        );
+    }
+
+    #[test]
+    fn letting_go_with_the_pointer_on_the_card_leaves_it_open() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Enter, t);
+        island.update(Input::Click, t);
+        island.update(Input::Hold(true), t);
+        island.update(Input::Hold(false), t + secs(1));
+        island.update(Input::Tick, t + secs(60));
+        assert_eq!(island.view().mode, Mode::Expanded);
     }
 
     #[test]

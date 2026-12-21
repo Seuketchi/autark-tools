@@ -669,6 +669,8 @@ struct Page {
     /// What Clear removed, until the next edit: the pad's id and its text.
     cleared: RefCell<Option<(u64, String)>>,
     on_event: RefCell<Option<Tell>>,
+    /// Shown in the open card. Only then does the pad take the keyboard: a hidden one would take it from the page shown.
+    active: Cell<bool>,
     me: std::rc::Weak<Page>,
 }
 
@@ -835,6 +837,7 @@ impl Page {
             timer: RefCell::default(),
             cleared: RefCell::default(),
             on_event: RefCell::default(),
+            active: Cell::new(false),
         });
 
         let weak = Rc::downgrade(&page);
@@ -1139,7 +1142,14 @@ impl Page {
             }
             self.tell(PageEvent::Changed);
         }
-        self.view.grab_focus();
+        self.focus_view();
+    }
+
+    /// Gives the text the keyboard, if the pad is the page shown.
+    fn focus_view(&self) {
+        if self.active.get() {
+            self.view.grab_focus();
+        }
     }
 
     /// Gives `entry` the keyboard once the row it is in has been shown and laid out (and the Island has seen the change).
@@ -1370,10 +1380,13 @@ impl Page {
         }
         let parent = self.widget.root().and_downcast::<gtk::Window>();
         let weak = self.me.clone();
+        self.tell(PageEvent::Dialog(true));
         glib::spawn_future_local(async move {
-            let Ok(file) = dialog.save_future(parent.as_ref()).await else {
-                return;
-            };
+            let chosen = dialog.save_future(parent.as_ref()).await;
+            if let Some(page) = weak.upgrade() {
+                page.tell(PageEvent::Dialog(false));
+            }
+            let Ok(file) = chosen else { return };
             let Some(path) = file.path() else { return };
             let wrote = std::fs::write(&path, text);
             if let Some(page) = weak.upgrade() {
@@ -1399,7 +1412,7 @@ impl Page {
         self.stack
             .set_visible_child_name(if on { "preview" } else { "edit" });
         if !on {
-            self.view.grab_focus();
+            self.focus_view();
         }
     }
 
@@ -1527,7 +1540,12 @@ impl ModulePage for Page {
         self.widget.clone().upcast()
     }
 
+    /// The card asks on every render: only a change does anything, so that a render (the pointer leaving the card, say)
+    /// does not take the keyboard from the find or rename field the person is typing in.
     fn set_active(&self, active: bool) {
+        if self.active.replace(active) == active {
+            return;
+        }
         if active {
             self.view.grab_focus();
             return;

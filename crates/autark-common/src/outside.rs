@@ -100,7 +100,13 @@ impl State {
 impl Catcher {
     /// Puts the surface over the output. `clicked` is called (from the main loop, not inside the click) when it is
     /// clicked; `width` and `holes` are what the panel takes of its window now (see [`Catcher::set_hole`]).
-    pub fn new(clicked: impl Fn() + 'static, width: i32, holes: Vec<Rect>) -> Catcher {
+    /// `monitor` is the panel's screen: without one the compositor picks, which with two screens may be the other one.
+    pub fn new(
+        clicked: impl Fn() + 'static,
+        width: i32,
+        holes: Vec<Rect>,
+        monitor: Option<&gtk::gdk::Monitor>,
+    ) -> Catcher {
         install_css();
         let window = gtk::Window::new();
         window.add_css_class(NAMESPACE);
@@ -108,6 +114,7 @@ impl Catcher {
         window.init_layer_shell();
         window.set_namespace(Some(NAMESPACE));
         window.set_layer(Layer::Overlay);
+        window.set_monitor(monitor);
         for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
             window.set_anchor(edge, true);
         }
@@ -267,7 +274,7 @@ mod tests {
     #[ignore = "needs a Wayland display with layer-shell (tests/look/session.sh)"]
     fn outside_a_move_sends_the_region_twice_at_most() {
         gtk::init().expect("a display");
-        let catcher = Catcher::new(|| {}, PANEL, holes());
+        let catcher = Catcher::new(|| {}, PANEL, holes(), None);
         let context = glib::MainContext::default();
         for _ in 0..200 {
             while context.iteration(false) {}

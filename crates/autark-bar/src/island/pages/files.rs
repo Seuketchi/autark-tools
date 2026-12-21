@@ -1311,11 +1311,12 @@ impl Page {
         dialog.set_title("Add to the shelf");
         let parent = self.widget.root().and_downcast::<gtk::Window>();
         let weak = self.me.clone();
+        self.tell(PageEvent::Dialog(true));
         glib::spawn_future_local(async move {
-            let Ok(files) = dialog.open_multiple_future(parent.as_ref()).await else {
-                return;
-            };
+            let chosen = dialog.open_multiple_future(parent.as_ref()).await;
             let Some(page) = weak.upgrade() else { return };
+            page.tell(PageEvent::Dialog(false));
+            let Ok(files) = chosen else { return };
             let contents: Vec<Content> = (0..files.n_items())
                 .filter_map(|i| files.item(i).and_downcast::<gio::File>())
                 .filter_map(|f| f.path())
@@ -1344,9 +1345,16 @@ impl Page {
         popover.add_css_class("island-menu");
         popover.set_has_arrow(false);
         popover.set_parent(tile);
-        popover.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
+        // The menu is a surface of its own: while it is open the card is held (see `PageEvent::Hold`).
+        popover.connect_closed({
+            let weak = self.me.clone();
+            move |p| {
+                if let Some(page) = weak.upgrade() {
+                    page.tell(PageEvent::Hold(false));
+                }
+                let p = p.clone();
+                glib::idle_add_local_once(move || p.unparent());
+            }
         });
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let entry = |text: &str, act: Act| {
@@ -1465,6 +1473,7 @@ impl Page {
         }
         list.append(&entry("Remove", Box::new(move |p| p.remove(id))));
         popover.set_child(Some(&list));
+        self.tell(PageEvent::Hold(true));
         popover.popup();
     }
 }

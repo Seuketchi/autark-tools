@@ -211,7 +211,7 @@ impl Grid {
             gdk::Key::Tab => Move::Next,
             gdk::Key::ISO_Left_Tab => Move::Previous,
             gdk::Key::Return | gdk::Key::KP_Enter => {
-                let chosen = self.nav.borrow().highlighted().map(|m| m.id);
+                let chosen = self.nav.borrow_mut().chosen(&self.search.text());
                 if let Some(id) = chosen {
                     self.choose(id);
                 }
