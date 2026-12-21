@@ -15,11 +15,18 @@ fn main() -> glib::ExitCode {
     if std::env::args().nth(1).as_deref() == Some("daemon") {
         return daemon();
     }
-    let app = gtk::Application::builder().application_id("org.autark.Mail").build();
-    app.connect_startup(|_| autark_common::theme::install(include_str!("mail.css")));
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Mail")
+        .build();
+    app.connect_startup(|_| autark_common::app::install(include_str!("mail.css")));
     app.connect_startup(|_| {
         // The service lives as long as the process; a name already taken (a second copy) isn't an error.
-        match async_io::block_on(zbus::connection::Builder::session().name("org.autark.Mail1").serve_at(service::PATH, service::Service).build()) {
+        match async_io::block_on(
+            zbus::connection::Builder::session()
+                .name("org.autark.Mail1")
+                .serve_at(service::PATH, service::Service)
+                .build(),
+        ) {
             Ok(connection) => std::mem::forget(connection),
             Err(err) => eprintln!("mail: serving org.autark.Mail1: {err}"),
         }
@@ -36,7 +43,12 @@ fn main() -> glib::ExitCode {
 
 /// Serves `org.autark.Mail1` and nothing else, for as long as the session lasts.
 fn daemon() -> glib::ExitCode {
-    match async_io::block_on(zbus::connection::Builder::session().name("org.autark.Mail1").serve_at(service::PATH, service::Service).build()) {
+    match async_io::block_on(
+        zbus::connection::Builder::session()
+            .name("org.autark.Mail1")
+            .serve_at(service::PATH, service::Service)
+            .build(),
+    ) {
         Ok(connection) => {
             std::mem::forget(connection);
             loop {

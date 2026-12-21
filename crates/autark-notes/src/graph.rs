@@ -42,7 +42,10 @@ const LABEL_WIDTH: f64 = 120.0;
 
 impl Graph {
     pub fn new() -> Rc<Self> {
-        let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).build();
+        let area = gtk::DrawingArea::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .build();
         theme::redraw_on_change(&area);
         let fixed = gtk::Fixed::new();
         let caption = gtk::Label::new(None);
@@ -80,7 +83,9 @@ impl Graph {
             let current = graph.current.borrow();
             cr.set_line_width(1.5);
             for &(a, b) in graph.edges.borrow().iter() {
-                let touches = [a, b].iter().any(|&i| current.as_deref() == Some(nodes[i].path.as_str()));
+                let touches = [a, b]
+                    .iter()
+                    .any(|&i| current.as_deref() == Some(nodes[i].path.as_str()));
                 let palette = &theme::look().palette;
                 if touches {
                     theme::set_source(cr, &palette.accent, 1.0);
@@ -107,10 +112,16 @@ impl Graph {
         paths.sort();
         let mut edges = Vec::new();
         for (i, path) in paths.iter().enumerate() {
-            let Some(note) = vault.get(path) else { continue };
+            let Some(note) = vault.get(path) else {
+                continue;
+            };
             for link in &note.links {
-                let Some(target) = vault.resolve(link) else { continue };
-                let Ok(j) = paths.binary_search(&target.path) else { continue };
+                let Some(target) = vault.resolve(link) else {
+                    continue;
+                };
+                let Ok(j) = paths.binary_search(&target.path) else {
+                    continue;
+                };
                 let edge = (i.min(j), i.max(j));
                 if i != j && !edges.contains(&edge) {
                     edges.push(edge);
@@ -138,12 +149,22 @@ impl Graph {
             dot.add_css_class("dot");
             dot.set_size_request(size as i32, size as i32);
             dot.set_halign(gtk::Align::Center);
-            let title = vault.get(path).map(|note| note.title.clone()).unwrap_or_default();
-            let label = gtk::Label::builder().label(&title).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(16).build();
+            let title = vault
+                .get(path)
+                .map(|note| note.title.clone())
+                .unwrap_or_default();
+            let label = gtk::Label::builder()
+                .label(&title)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(16)
+                .build();
             let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
             content.append(&dot);
             content.append(&label);
-            let button = gtk::Button::builder().child(&content).tooltip_text(format!("Open {title}")).build();
+            let button = gtk::Button::builder()
+                .child(&content)
+                .tooltip_text(format!("Open {title}"))
+                .build();
             button.add_css_class("node");
             button.set_size_request(LABEL_WIDTH as i32, -1);
             let (weak, open) = (Rc::downgrade(self), path.clone());
@@ -156,7 +177,15 @@ impl Graph {
             });
             self.fixed.put(&button, 0.0, 0.0);
             let (x, y) = positions[i];
-            nodes.push(Node { path: path.clone(), x, y, size, button, dot, label });
+            nodes.push(Node {
+                path: path.clone(),
+                x,
+                y,
+                size,
+                button,
+                dot,
+                label,
+            });
         }
         self.caption.set_label(&format!(
             "{} notes, {} links. Click a note to open it.",
@@ -171,11 +200,21 @@ impl Graph {
     fn recolour(&self) {
         let current = self.current.borrow();
         let nodes = self.nodes.borrow();
-        let current_index = nodes.iter().position(|node| current.as_deref() == Some(node.path.as_str()));
+        let current_index = nodes
+            .iter()
+            .position(|node| current.as_deref() == Some(node.path.as_str()));
         for (i, node) in nodes.iter().enumerate() {
-            let near = current_index.is_some_and(|c| self.edges.borrow().iter().any(|&(a, b)| (a == c && b == i) || (b == c && a == i)));
+            let near = current_index.is_some_and(|c| {
+                self.edges
+                    .borrow()
+                    .iter()
+                    .any(|&(a, b)| (a == c && b == i) || (b == c && a == i))
+            });
             for (class, on) in [("current", Some(i) == current_index), ("near", near)] {
-                for widget in [node.dot.upcast_ref::<gtk::Widget>(), node.label.upcast_ref()] {
+                for widget in [
+                    node.dot.upcast_ref::<gtk::Widget>(),
+                    node.label.upcast_ref(),
+                ] {
                     if on {
                         widget.add_css_class(class);
                     } else {
@@ -191,13 +230,17 @@ impl Graph {
     fn point(&self, node: &Node) -> (f64, f64) {
         let (width, height) = self.size.get();
         let (pad_x, pad_top, pad_bottom) = (LABEL_WIDTH / 2.0 + 10.0, 30.0, 60.0);
-        (pad_x + node.x * (width - 2.0 * pad_x).max(0.0), pad_top + node.y * (height - pad_top - pad_bottom).max(0.0))
+        (
+            pad_x + node.x * (width - 2.0 * pad_x).max(0.0),
+            pad_top + node.y * (height - pad_top - pad_bottom).max(0.0),
+        )
     }
 
     fn place(&self) {
         for node in self.nodes.borrow().iter() {
             let (x, y) = self.point(node);
-            self.fixed.move_(&node.button, x - LABEL_WIDTH / 2.0, y - node.size / 2.0);
+            self.fixed
+                .move_(&node.button, x - LABEL_WIDTH / 2.0, y - node.size / 2.0);
         }
         self.area.queue_draw();
     }
@@ -255,10 +298,22 @@ fn layout(count: usize, edges: &[(usize, usize)]) -> Vec<(f64, f64)> {
             pos[i].1 += fy / length * step;
         }
     }
-    let (min_x, max_x) = pos.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
-    let (min_y, max_y) = pos.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
-    let scale = |v: f64, lo: f64, hi: f64| if hi - lo < 1e-9 { 0.5 } else { (v - lo) / (hi - lo) };
-    pos.into_iter().map(|(x, y)| (scale(x, min_x, max_x), scale(y, min_y, max_y))).collect()
+    let (min_x, max_x) = pos.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        (lo.min(p.0), hi.max(p.0))
+    });
+    let (min_y, max_y) = pos.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        (lo.min(p.1), hi.max(p.1))
+    });
+    let scale = |v: f64, lo: f64, hi: f64| {
+        if hi - lo < 1e-9 {
+            0.5
+        } else {
+            (v - lo) / (hi - lo)
+        }
+    };
+    pos.into_iter()
+        .map(|(x, y)| (scale(x, min_x, max_x), scale(y, min_y, max_y)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -268,8 +323,13 @@ mod tests {
     #[test]
     fn linked_notes_sit_closer_than_unlinked_ones() {
         let pos = layout(4, &[(0, 1), (1, 2)]);
-        let distance = |a: usize, b: usize| ((pos[a].0 - pos[b].0).powi(2) + (pos[a].1 - pos[b].1).powi(2)).sqrt();
+        let distance = |a: usize, b: usize| {
+            ((pos[a].0 - pos[b].0).powi(2) + (pos[a].1 - pos[b].1).powi(2)).sqrt()
+        };
         assert!(distance(0, 1) < distance(0, 3));
-        assert!(pos.iter().all(|&(x, y)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)));
+        assert!(
+            pos.iter()
+                .all(|&(x, y)| (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y))
+        );
     }
 }

@@ -6,14 +6,32 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# The `autark-pkg` command and everything it needs. Without it the crate is only the recipe reader (`recipe`, `error`),
+# which is all Settings and its root helper link.
+default = ["cli"]
+cli = ["dep:libc", "dep:md-5", "dep:minisign", "dep:serde", "dep:sha2", "dep:tar", "dep:toml", "dep:ureq", "dep:zstd"]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "autark-pkg"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "refusals"
+path = "tests/refusals.rs"
+required-features = ["cli"]
+
 [dependencies]
-libc = "0.2"
-md-5 = "0.10"
-minisign = "0.7"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tar = "0.4"
-toml = "1.1.8"
-ureq = "3"
-zstd = { version = "0.13", features = ["zstdmt"] }
+libc = { version = "0.2", optional = true }
+md-5 = { version = "0.10", optional = true }
+minisign = { version = "0.7", optional = true }
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+sha2 = { version = "0.10", optional = true }
+tar = { version = "0.4", optional = true }
+toml = { version = "1.1.8", optional = true }
+ureq = { version = "3", optional = true }
+zstd = { version = "0.13", features = ["zstdmt"], optional = true }

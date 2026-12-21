@@ -19,9 +19,17 @@ enum Tab {
     Energy,
     Disk,
     Network,
+    Ports,
 }
 
-const TABS: [(Tab, &str); 5] = [(Tab::Cpu, "CPU"), (Tab::Memory, "Memory"), (Tab::Energy, "Energy"), (Tab::Disk, "Disk"), (Tab::Network, "Network")];
+const TABS: [(Tab, &str); 6] = [
+    (Tab::Cpu, "CPU"),
+    (Tab::Memory, "Memory"),
+    (Tab::Energy, "Energy"),
+    (Tab::Disk, "Disk"),
+    (Tab::Network, "Network"),
+    (Tab::Ports, "Ports"),
+];
 
 /// One measurement in a row: the text, a width, and an optional bar from 0 to 100.
 struct Measure {
@@ -52,6 +60,7 @@ struct Widgets {
     chart_caption: gtk::Label,
     chart: gtk::DrawingArea,
     cards: gtk::Box,
+    footer: gtk::Box,
 }
 
 impl Monitor {
@@ -69,7 +78,9 @@ impl Monitor {
         });
         let weak = Rc::downgrade(&monitor);
         crate::stats::follow(move |event| {
-            let Some(monitor) = weak.upgrade() else { return };
+            let Some(monitor) = weak.upgrade() else {
+                return;
+            };
             match event {
                 Event::Snapshot(snapshot) => {
                     monitor.history.borrow_mut().add(&snapshot);
@@ -83,6 +94,16 @@ impl Monitor {
             monitor.refresh();
         });
         monitor
+    }
+
+    /// Opens on the tab with this name (`--tab ports`); a name that isn't one is ignored.
+    pub fn select_tab(&self, name: &str) {
+        if let Some((tab, _)) = TABS
+            .iter()
+            .find(|(_, label)| label.eq_ignore_ascii_case(name))
+        {
+            self.tab.set(*tab);
+        }
     }
 
     pub fn has_snapshot(&self) -> bool {
@@ -102,39 +123,74 @@ impl Monitor {
 
     /// The force-quit dialog, over the window if it's open.
     pub fn show_force_quit(self: &Rc<Self>) {
-        let apps = self.snapshot.borrow().as_ref().map(|snapshot| crate::force_quit::quittable(&snapshot.apps)).unwrap_or_default();
-        let window = self.window.borrow().clone().map(|window| window.upcast::<gtk::Window>());
+        let apps = self
+            .snapshot
+            .borrow()
+            .as_ref()
+            .map(|snapshot| crate::force_quit::quittable(&snapshot.apps))
+            .unwrap_or_default();
+        let window = self
+            .window
+            .borrow()
+            .clone()
+            .map(|window| window.upcast::<gtk::Window>());
         let weak = Rc::downgrade(self);
-        let flagged = move |id: &str| weak.upgrade().is_some_and(|monitor| monitor.history.borrow().flag(id).is_some());
-        crate::force_quit::dialog(&self.app, window.as_ref(), apps, flagged, self.selected.borrow().as_deref());
+        let flagged = move |id: &str| {
+            weak.upgrade()
+                .is_some_and(|monitor| monitor.history.borrow().flag(id).is_some())
+        };
+        crate::force_quit::dialog(
+            &self.app,
+            window.as_ref(),
+            apps,
+            flagged,
+            self.selected.borrow().as_deref(),
+        );
+    }
+
+    /// The Quit apps dialog, over the window if it's open.
+    pub fn show_quit_apps(self: &Rc<Self>) {
+        let window = self
+            .window
+            .borrow()
+            .clone()
+            .map(|window| window.upcast::<gtk::Window>());
+        let weak = Rc::downgrade(self);
+        let apps = Rc::new(move || {
+            weak.upgrade()
+                .and_then(|monitor| {
+                    monitor
+                        .snapshot
+                        .borrow()
+                        .as_ref()
+                        .map(|snapshot| snapshot.apps.clone())
+                })
+                .unwrap_or_default()
+        });
+        crate::quit_apps::dialog(&self.app, window.as_ref(), apps);
     }
 
     fn build(self: &Rc<Self>) -> gtk::ApplicationWindow {
-        let window = gtk::ApplicationWindow::builder().application(&self.app).title("Activity").default_width(1240).default_height(720).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(&self.app)
+            .title("Activity")
+            .default_width(1240)
+            .default_height(720)
+            .build();
         window.add_css_class("activity");
-        window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        autark_common::app::adopt(&window);
 
-        let controls = autark_common::chrome::controls(true);
-        let title = gtk::Label::builder().label("Activity").xalign(0.0).build();
-        title.add_css_class("title");
-        let subtitle = gtk::Label::builder().xalign(0.0).build();
-        subtitle.add_css_class("subtitle");
-        let titles = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        titles.set_size_request(150, -1);
-        titles.append(&title);
-        titles.append(&subtitle);
-
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let labels: Vec<&str> = TABS.iter().map(|(_, label)| *label).collect();
+        let tabs = autark_common::app::segmented(&labels);
         tabs.add_css_class("tabs");
-        tabs.set_hexpand(true);
-        tabs.set_halign(gtk::Align::Center);
-        let mut first: Option<gtk::ToggleButton> = None;
-        for (tab, label) in TABS {
-            let button = gtk::ToggleButton::builder().label(label).active(tab == self.tab.get()).build();
-            button.set_group(first.as_ref());
-            first.get_or_insert(button.clone());
+        let mut button = tabs.first_child();
+        for (tab, _) in TABS {
+            let Some(current) = button.and_then(|b| b.downcast::<gtk::ToggleButton>().ok()) else {
+                break;
+            };
+            current.set_active(tab == self.tab.get());
             let weak = Rc::downgrade(self);
-            button.connect_toggled(move |button| {
+            current.connect_toggled(move |button| {
                 if let Some(monitor) = weak.upgrade()
                     && button.is_active()
                 {
@@ -142,28 +198,37 @@ impl Monitor {
                     monitor.refresh();
                 }
             });
-            tabs.append(&button);
+            button = current.next_sibling();
         }
 
-        let search = gtk::SearchEntry::builder().placeholder_text("Search").width_request(200).build();
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search")
+            .width_request(200)
+            .build();
         let force_quit = gtk::Button::builder().build();
         let force_label = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         force_label.append(&gtk::Image::from_icon_name("process-stop-symbolic"));
         force_label.append(&gtk::Label::new(Some("Force quit")));
         force_quit.set_child(Some(&force_label));
         force_quit.add_css_class("force-quit-button");
+        force_quit.add_css_class("destructive");
         force_quit.set_tooltip_text(Some("Force quit an app (Ctrl+Alt+Esc)"));
+        let quit_apps = gtk::Button::builder().label("Quit apps").build();
+        quit_apps.add_css_class("quit-apps-button");
+        quit_apps.set_tooltip_text(Some("Ask apps to close, one or all"));
 
-        for widget in [controls.upcast_ref::<gtk::Widget>(), tabs.upcast_ref(), search.upcast_ref(), force_quit.upcast_ref()] {
-            widget.set_valign(gtk::Align::Center);
-        }
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        header.add_css_class("header");
-        header.append(&titles);
-        header.append(&tabs);
-        header.append(&search);
-        header.append(&force_quit);
-        header.append(&controls);
+        let header = autark_common::app::Header::new("Activity")
+            .subtitle("")
+            .class("header")
+            .segmented(&tabs)
+            .search(&search)
+            .end(&quit_apps)
+            .end(&force_quit)
+            .install(&window);
+        // Linen's own rules name the title and subtitle by these.
+        header.title.add_css_class("title");
+        header.subtitle.add_css_class("subtitle");
+        let subtitle = header.subtitle;
 
         let first_column = gtk::Label::builder().xalign(0.0).hexpand(true).build();
         let columns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -173,7 +238,11 @@ impl Monitor {
         column_row.append(&columns);
         let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
         rows.add_css_class("rows");
-        let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&rows).build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&rows)
+            .build();
 
         let chart_title = gtk::Label::builder().xalign(0.0).hexpand(true).build();
         chart_title.add_css_class("card-title");
@@ -183,8 +252,10 @@ impl Monitor {
         chart_head.append(&chart_title);
         chart_head.append(&chart_caption);
         let chart = gtk::DrawingArea::builder().vexpand(true).build();
+        theme::redraw_on_change(&chart);
         let chart_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
         chart_card.add_css_class("card");
+        chart_card.add_css_class("app-card");
         chart_card.set_hexpand(true);
         chart_card.append(&chart_head);
         chart_card.append(&chart);
@@ -201,7 +272,7 @@ impl Monitor {
         footer.append(&cards);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&gtk::WindowHandle::builder().child(&header).build());
+        content.add_css_class("app-content");
         content.append(&column_row);
         content.append(&scroller);
         content.append(&footer);
@@ -220,6 +291,12 @@ impl Monitor {
             }
         });
         let weak = Rc::downgrade(self);
+        quit_apps.connect_clicked(move |_| {
+            if let Some(monitor) = weak.upgrade() {
+                monitor.show_quit_apps();
+            }
+        });
+        let weak = Rc::downgrade(self);
         force_quit.connect_clicked(move |_| {
             if let Some(monitor) = weak.upgrade() {
                 monitor.show_force_quit();
@@ -233,7 +310,18 @@ impl Monitor {
             }
             gtk::glib::Propagation::Proceed
         });
-        self.widgets.replace(Some(Widgets { subtitle, search, first_column, columns, rows, chart_title, chart_caption, chart, cards }));
+        self.widgets.replace(Some(Widgets {
+            subtitle,
+            search,
+            first_column,
+            columns,
+            rows,
+            chart_title,
+            chart_caption,
+            chart,
+            cards,
+            footer,
+        }));
         window
     }
 
@@ -246,36 +334,68 @@ impl Monitor {
         clear(&w.rows);
         clear(&w.columns);
         clear(&w.cards);
+        w.footer.set_visible(tab != Tab::Ports);
+        if tab == Tab::Ports {
+            self.ports_rows(w, snapshot.as_ref());
+            return;
+        }
         let Some(snapshot) = snapshot.as_ref() else {
-            let text = self.problem.borrow().clone().unwrap_or_else(|| "Waiting for autark-stats…".to_owned());
+            let text = self
+                .problem
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "Waiting for autark-stats…".to_owned());
             let label = gtk::Label::new(Some(&text));
             label.add_css_class("empty");
             w.rows.append(&label);
             return;
         };
         let processes: usize = snapshot.apps.iter().map(|app| app.processes.len()).sum();
-        w.subtitle.set_label(&format!("{} apps  ·  {processes} processes", snapshot.apps.len()));
+        w.subtitle.set_label(&format!(
+            "{} apps  ·  {processes} processes",
+            snapshot.apps.len()
+        ));
 
         let columns: &[(&str, i32)] = match tab {
             Tab::Cpu => &[("% CPU", 110), ("Processes", 100), ("Memory", 110)],
             Tab::Memory => &[("Memory", 120), ("% of RAM", 100), ("Processes", 100)],
             Tab::Energy => &[("Energy impact", 170), ("Power", 90), ("% CPU", 90)],
             Tab::Disk => &[("Read", 120), ("Written", 120), ("Processes", 100)],
-            Tab::Network => &[("Received", 130), ("Sent", 130)],
+            Tab::Network | Tab::Ports => &[("Received", 130), ("Sent", 130)],
         };
-        w.first_column.set_label(if tab == Tab::Network { "INTERFACE" } else { "APP" });
+        w.first_column.set_label(if tab == Tab::Network {
+            "INTERFACE"
+        } else {
+            "APP"
+        });
         for (label, width) in columns {
-            let header = gtk::Label::builder().label(label.to_uppercase()).xalign(1.0).width_request(*width).build();
+            let header = gtk::Label::builder()
+                .label(label.to_uppercase())
+                .xalign(1.0)
+                .width_request(*width)
+                .build();
             w.columns.append(&header);
         }
 
         if tab == Tab::Network {
             let cells = vec![
-                Measure { text: rate(snapshot.network.read as f64), width: 130, bar: None },
-                Measure { text: rate(snapshot.network.write as f64), width: 130, bar: None },
+                Measure {
+                    text: rate(snapshot.network.read as f64),
+                    width: 130,
+                    bar: None,
+                },
+                Measure {
+                    text: rate(snapshot.network.write as f64),
+                    width: 130,
+                    bar: None,
+                },
             ];
-            w.rows.append(&self.row(None, "All network interfaces", None, cells, false));
-            let note = gtk::Label::builder().label("Per-app network needs a kernel probe; it comes after the first release.").xalign(0.0).build();
+            w.rows
+                .append(&self.row(None, "All network interfaces", None, cells, false));
+            let note = gtk::Label::builder()
+                .label("Per-app network needs a kernel probe; it comes after the first release.")
+                .xalign(0.0)
+                .build();
             note.add_css_class("note");
             w.rows.append(&note);
         } else {
@@ -289,7 +409,14 @@ impl Monitor {
             let mut apps: Vec<&App> = snapshot
                 .apps
                 .iter()
-                .filter(|app| query.is_empty() || app.name.to_lowercase().contains(&query) || app.processes.iter().any(|p| p.name.to_lowercase().contains(&query)))
+                .filter(|app| {
+                    query.is_empty()
+                        || app.name.to_lowercase().contains(&query)
+                        || app
+                            .processes
+                            .iter()
+                            .any(|p| p.name.to_lowercase().contains(&query))
+                })
                 .collect();
             let key = |app: &App| match tab {
                 Tab::Cpu => app.cpu,
@@ -301,44 +428,91 @@ impl Monitor {
             let total_memory = snapshot.memory.total.max(1) as f64;
             for app in apps {
                 let cells = match tab {
-                    Tab::Cpu => vec![cell(format!("{:.1}", app.cpu), 110), cell(app.processes.len().to_string(), 100), cell(bytes(app.memory), 110)],
-                    Tab::Memory => vec![cell(bytes(app.memory), 120), cell(format!("{:.1}%", app.memory as f64 * 100.0 / total_memory), 100), cell(app.processes.len().to_string(), 100)],
+                    Tab::Cpu => vec![
+                        cell(format!("{:.1}", app.cpu), 110),
+                        cell(app.processes.len().to_string(), 100),
+                        cell(bytes(app.memory), 110),
+                    ],
+                    Tab::Memory => vec![
+                        cell(bytes(app.memory), 120),
+                        cell(
+                            format!("{:.1}%", app.memory as f64 * 100.0 / total_memory),
+                            100,
+                        ),
+                        cell(app.processes.len().to_string(), 100),
+                    ],
                     Tab::Energy => {
                         let value = impact(app);
                         vec![
-                            Measure { text: format!("{value:.1}"), width: 170, bar: Some((value, value > 40.0)) },
-                            cell(app.watts.map_or("—".to_owned(), |watts| format!("{watts:.1} W")), 90),
+                            Measure {
+                                text: format!("{value:.1}"),
+                                width: 170,
+                                bar: Some((value, value > 40.0)),
+                            },
+                            cell(
+                                app.watts
+                                    .map_or("—".to_owned(), |watts| format!("{watts:.1} W")),
+                                90,
+                            ),
                             cell(format!("{:.1}", app.cpu), 90),
                         ]
                     }
-                    _ => vec![cell(rate(app.disk.read as f64), 120), cell(rate(app.disk.write as f64), 120), cell(app.processes.len().to_string(), 100)],
+                    _ => vec![
+                        cell(rate(app.disk.read as f64), 120),
+                        cell(rate(app.disk.write as f64), 120),
+                        cell(app.processes.len().to_string(), 100),
+                    ],
                 };
                 let open = self.expanded.borrow().contains(&app.id);
                 let flag = self.history.borrow().flag(&app.id);
-                w.rows.append(&self.row(Some(app), &app.name, flag.as_deref(), cells, open));
+                w.rows
+                    .append(&self.row(Some(app), &app.name, flag.as_deref(), cells, open));
                 if open {
                     for process in &app.processes {
                         let cells = match tab {
-                            Tab::Cpu => vec![cell(format!("{:.1}", process.cpu), 110), cell(String::new(), 100), cell(bytes(process.memory), 110)],
-                            Tab::Memory => vec![cell(bytes(process.memory), 120), cell(format!("{:.1}%", process.memory as f64 * 100.0 / total_memory), 100), cell(String::new(), 100)],
+                            Tab::Cpu => vec![
+                                cell(format!("{:.1}", process.cpu), 110),
+                                cell(String::new(), 100),
+                                cell(bytes(process.memory), 110),
+                            ],
+                            Tab::Memory => vec![
+                                cell(bytes(process.memory), 120),
+                                cell(
+                                    format!("{:.1}%", process.memory as f64 * 100.0 / total_memory),
+                                    100,
+                                ),
+                                cell(String::new(), 100),
+                            ],
                             Tab::Energy => {
-                                let share = if app.cpu > 0.0 { process.cpu / app.cpu } else { 0.0 };
+                                let share = if app.cpu > 0.0 {
+                                    process.cpu / app.cpu
+                                } else {
+                                    0.0
+                                };
                                 let value = impact(app) * share;
                                 vec![
-                                    Measure { text: format!("{value:.1}"), width: 170, bar: Some((value, false)) },
-                                    cell(app.watts.map_or(String::new(), |watts| format!("{:.1} W", watts * share)), 90),
+                                    Measure {
+                                        text: format!("{value:.1}"),
+                                        width: 170,
+                                        bar: Some((value, false)),
+                                    },
+                                    cell(
+                                        app.watts.map_or(String::new(), |watts| {
+                                            format!("{:.1} W", watts * share)
+                                        }),
+                                        90,
+                                    ),
                                     cell(format!("{:.1}", process.cpu), 90),
                                 ]
                             }
-                            _ => vec![cell(String::new(), 120), cell(String::new(), 120), cell(String::new(), 100)],
+                            _ => vec![
+                                cell(String::new(), 120),
+                                cell(String::new(), 120),
+                                cell(String::new(), 100),
+                            ],
                         };
-                        w.rows.append(&process_row(&process.name, process.pid, cells));
-                        if tab == Tab::Cpu {
-                            for thread in &process.threads {
-                                let cells = vec![cell(format!("{:.1}", thread.cpu), 110), cell(String::new(), 100), cell(String::new(), 110)];
-                                w.rows.append(&process_row(&format!("      ↳ {}", thread.name), thread.tid, cells));
-                            }
-                        }
+                        w.rows
+                            .append(&process_row(&process.name, process.pid, cells));
                     }
                 }
             }
@@ -353,7 +527,113 @@ impl Monitor {
         }
     }
 
-    fn row(self: &Rc<Self>, app: Option<&App>, name: &str, flag: Option<&str>, cells: Vec<Measure>, open: bool) -> gtk::Box {
+    /// The Ports tab: what listens, and the app behind each port with a Stop.
+    fn ports_rows(self: &Rc<Self>, w: &Widgets, snapshot: Option<&Snapshot>) {
+        w.first_column.set_label("APP");
+        for (label, width) in [("Port", 90), ("Protocol", 90), ("Address", 160), ("", 90)] {
+            let header = gtk::Label::builder()
+                .label(label.to_uppercase())
+                .xalign(1.0)
+                .width_request(width)
+                .build();
+            w.columns.append(&header);
+        }
+        let root = crate::ports::proc_root();
+        let query = w.search.text().to_lowercase();
+        let named = |pid: u32| -> String {
+            snapshot
+                .and_then(|snapshot| {
+                    snapshot
+                        .apps
+                        .iter()
+                        .find(|app| app.processes.iter().any(|process| process.pid == pid))
+                        .map(|app| app.name.clone())
+                })
+                .or_else(|| {
+                    std::fs::read_to_string(root.join(pid.to_string()).join("comm"))
+                        .ok()
+                        .map(|name| name.trim().to_owned())
+                })
+                .unwrap_or_else(|| "—".to_owned())
+        };
+        let entries: Vec<(crate::ports::Entry, String)> = crate::ports::list(&root)
+            .into_iter()
+            .map(|entry| {
+                let name = entry.pid.map_or_else(|| "—".to_owned(), &named);
+                (entry, name)
+            })
+            .filter(|(entry, name)| {
+                query.is_empty()
+                    || entry.port.to_string().contains(&query)
+                    || name.to_lowercase().contains(&query)
+            })
+            .collect();
+        w.subtitle
+            .set_label(&format!("{} listening ports", entries.len()));
+        if entries.is_empty() {
+            let note = gtk::Label::builder()
+                .label("Nothing is listening")
+                .xalign(0.0)
+                .build();
+            note.add_css_class("note");
+            w.rows.append(&note);
+        }
+        for (entry, name) in entries {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.add_css_class("row");
+            let label = gtk::Label::builder()
+                .label(&name)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .tooltip_text(entry.pid.map_or(String::new(), |pid| format!("pid {pid}")))
+                .build();
+            label.add_css_class("name");
+            row.append(&label);
+            append_cells(
+                &row,
+                vec![
+                    cell(entry.port.to_string(), 90),
+                    cell(entry.proto.label().to_owned(), 90),
+                    cell(entry.address.clone(), 160),
+                ],
+            );
+            let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            holder.set_size_request(90, -1);
+            // Columns keep their width; a button that expands would take it from the others.
+            holder.set_hexpand(false);
+            let stop = gtk::Button::with_label("Stop");
+            stop.add_css_class("stop-button");
+            stop.set_halign(gtk::Align::End);
+            stop.set_hexpand(true);
+            stop.set_valign(gtk::Align::Center);
+            stop.set_sensitive(entry.pid.is_some());
+            stop.set_tooltip_text(Some(&format!("Ask {name} to end (SIGTERM)")));
+            if let Some(pid) = entry.pid {
+                let weak = Rc::downgrade(self);
+                stop.connect_clicked(move |_| {
+                    if let Err(err) = crate::ports::stop(pid) {
+                        eprintln!("monitor: stopping {pid}: {err}");
+                    }
+                    if let Some(monitor) = weak.upgrade() {
+                        monitor.refresh();
+                    }
+                });
+            }
+            holder.append(&stop);
+            row.append(&holder);
+            w.rows.append(&row);
+        }
+    }
+
+    fn row(
+        self: &Rc<Self>,
+        app: Option<&App>,
+        name: &str,
+        flag: Option<&str>,
+        cells: Vec<Measure>,
+        open: bool,
+    ) -> gtk::Box {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.add_css_class("row");
         let id = app.map(|app| app.id.clone());
@@ -361,8 +641,13 @@ impl Monitor {
             row.add_css_class("selected");
         }
         if let Some(app) = app {
-            let chevron = gtk::Button::from_icon_name(if open { "pan-down-symbolic" } else { "pan-end-symbolic" });
+            let chevron = gtk::Button::from_icon_name(if open {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            });
             chevron.add_css_class("chevron");
+            chevron.add_css_class("flat");
             chevron.set_sensitive(!app.processes.is_empty());
             let (weak, id) = (Rc::downgrade(self), app.id.clone());
             chevron.connect_clicked(move |_| {
@@ -380,7 +665,11 @@ impl Monitor {
         }
         let name_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         name_box.set_hexpand(true);
-        let label = gtk::Label::builder().label(name).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build();
+        let label = gtk::Label::builder()
+            .label(name)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .build();
         label.add_css_class("name");
         name_box.append(&label);
         if let Some(flag) = flag {
@@ -413,7 +702,7 @@ impl Monitor {
             Tab::Memory => (take(|s| s.memory), None, Some(100.0)),
             Tab::Energy => (take(|s| s.watts.unwrap_or(0.0)), None, None),
             Tab::Disk => (take(|s| s.disk_read), Some(take(|s| s.disk_write)), None),
-            Tab::Network => (take(|s| s.received), Some(take(|s| s.sent)), None),
+            Tab::Network | Tab::Ports => (take(|s| s.received), Some(take(|s| s.sent)), None),
         }
     }
 
@@ -422,13 +711,26 @@ impl Monitor {
         if values.len() < 2 {
             return;
         }
-        let peak = values.iter().chain(second.iter().flatten()).copied().fold(0.0, f64::max);
+        let peak = values
+            .iter()
+            .chain(second.iter().flatten())
+            .copied()
+            .fold(0.0, f64::max);
         let max = fixed.unwrap_or((peak * 1.15).max(1e-9));
-        let point = |i: usize, count: usize, v: f64| (i as f64 / (count - 1) as f64 * width, height - 2.0 - (v / max).min(1.0) * (height - 4.0));
+        let point = |i: usize, count: usize, v: f64| {
+            (
+                i as f64 / (count - 1) as f64 * width,
+                height - 2.0 - (v / max).min(1.0) * (height - 4.0),
+            )
+        };
         let trace = |series: &[f64]| {
             for (i, &v) in series.iter().enumerate() {
                 let (x, y) = point(i, series.len(), v);
-                if i == 0 { cr.move_to(x, y) } else { cr.line_to(x, y) }
+                if i == 0 {
+                    cr.move_to(x, y)
+                } else {
+                    cr.line_to(x, y)
+                }
             }
         };
         trace(&values);
@@ -450,21 +752,65 @@ impl Monitor {
     }
 
     fn chart_text(&self, snapshot: &Snapshot) -> (String, String) {
-        let minutes = (self.history.borrow().samples.len() as f64 / 60.0).ceil().max(1.0) as u64;
-        let span = if minutes >= 10 { "LAST 10 MINUTES".to_owned() } else { format!("LAST {minutes} MIN") };
-        let watts: Vec<f64> = self.history.borrow().samples.iter().filter_map(|s| s.watts).collect();
+        let minutes = (self.history.borrow().samples.len() as f64 / 60.0)
+            .ceil()
+            .max(1.0) as u64;
+        let span = if minutes >= 10 {
+            "LAST 10 MINUTES".to_owned()
+        } else {
+            format!("LAST {minutes} MIN")
+        };
+        let watts: Vec<f64> = self
+            .history
+            .borrow()
+            .samples
+            .iter()
+            .filter_map(|s| s.watts)
+            .collect();
         match self.tab.get() {
-            Tab::Cpu => (format!("CPU LOAD, {span}"), format!("Now {:.0}%  ·  {} cores", snapshot.cpu.total, snapshot.cpu.cores.len())),
-            Tab::Memory => (format!("MEMORY USED, {span}"), format!("{} of {}", bytes(snapshot.memory.used), bytes(snapshot.memory.total))),
+            Tab::Cpu => (
+                format!("CPU LOAD, {span}"),
+                format!(
+                    "Now {:.0}%  ·  {} cores",
+                    snapshot.cpu.total,
+                    snapshot.cpu.cores.len()
+                ),
+            ),
+            Tab::Memory => (
+                format!("MEMORY USED, {span}"),
+                format!(
+                    "{} of {}",
+                    bytes(snapshot.memory.used),
+                    bytes(snapshot.memory.total)
+                ),
+            ),
             Tab::Energy => (
                 format!("POWER DRAW, {span}"),
                 match &snapshot.power {
-                    Some(power) => format!("Now {:.1} W  ·  average {:.1} W", power.watts, watts.iter().sum::<f64>() / watts.len().max(1) as f64),
+                    Some(power) => format!(
+                        "Now {:.1} W  ·  average {:.1} W",
+                        power.watts,
+                        watts.iter().sum::<f64>() / watts.len().max(1) as f64
+                    ),
                     None => "Not measurable on AC without the power helper".to_owned(),
                 },
             ),
-            Tab::Disk => (format!("READ AND WRITTEN, {span}"), format!("Read {}  ·  written {}", rate(snapshot.disk.read as f64), rate(snapshot.disk.write as f64))),
-            Tab::Network => (format!("RECEIVED AND SENT, {span}"), format!("In {}  ·  out {}", rate(snapshot.network.read as f64), rate(snapshot.network.write as f64))),
+            Tab::Disk => (
+                format!("READ AND WRITTEN, {span}"),
+                format!(
+                    "Read {}  ·  written {}",
+                    rate(snapshot.disk.read as f64),
+                    rate(snapshot.disk.write as f64)
+                ),
+            ),
+            Tab::Network | Tab::Ports => (
+                format!("RECEIVED AND SENT, {span}"),
+                format!(
+                    "In {}  ·  out {}",
+                    rate(snapshot.network.read as f64),
+                    rate(snapshot.network.write as f64)
+                ),
+            ),
         }
     }
 
@@ -481,7 +827,15 @@ impl Monitor {
                     lines.extend(history.flag(&app.id));
                     cards.push(("BUSIEST APP".to_owned(), app.name.clone(), lines, None));
                 }
-                cards.push(("CORES".to_owned(), format!("{:.0}%", s.cpu.total), vec![format!("{} cores", s.cpu.cores.len()), format!("Busiest core {busiest_core:.0}%")], Some(s.cpu.total)));
+                cards.push((
+                    "CORES".to_owned(),
+                    format!("{:.0}%", s.cpu.total),
+                    vec![
+                        format!("{} cores", s.cpu.cores.len()),
+                        format!("Busiest core {busiest_core:.0}%"),
+                    ],
+                    Some(s.cpu.total),
+                ));
                 cards
             }
             Tab::Memory => {
@@ -489,8 +843,21 @@ impl Monitor {
                 let used = s.memory.used as f64 * 100.0 / s.memory.total.max(1) as f64;
                 let swap = s.memory.swap_used as f64 * 100.0 / s.memory.swap_total.max(1) as f64;
                 vec![
-                    ("IN USE".to_owned(), bytes(s.memory.used), vec![format!("{} available", bytes(s.memory.available)), top.map_or(String::new(), |app| format!("{} uses the most", app.name))], Some(used)),
-                    ("SWAP".to_owned(), bytes(s.memory.swap_used), vec![format!("of {}", bytes(s.memory.swap_total))], Some(swap)),
+                    (
+                        "IN USE".to_owned(),
+                        bytes(s.memory.used),
+                        vec![
+                            format!("{} available", bytes(s.memory.available)),
+                            top.map_or(String::new(), |app| format!("{} uses the most", app.name)),
+                        ],
+                        Some(used),
+                    ),
+                    (
+                        "SWAP".to_owned(),
+                        bytes(s.memory.swap_used),
+                        vec![format!("of {}", bytes(s.memory.swap_total))],
+                        Some(swap),
+                    ),
                 ]
             }
             Tab::Energy => {
@@ -500,13 +867,30 @@ impl Monitor {
                             Some(watts) => format!("{}  ·  {watts:.1} W", b.status),
                             None => b.status.clone(),
                         }];
-                        let health = [b.health.map(|h| format!("Health {h:.0}%")), b.cycles.map(|c| format!("{c} cycles"))].into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+                        let health = [
+                            b.health.map(|h| format!("Health {h:.0}%")),
+                            b.cycles.map(|c| format!("{c} cycles")),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("  ·  ");
                         if !health.is_empty() {
                             lines.push(health);
                         }
-                        ("BATTERY".to_owned(), format!("{:.0}%", b.percent), lines, Some(b.percent))
+                        (
+                            "BATTERY".to_owned(),
+                            format!("{:.0}%", b.percent),
+                            lines,
+                            Some(b.percent),
+                        )
                     }
-                    None => ("BATTERY".to_owned(), "None".to_owned(), vec!["Running on AC power".to_owned()], None),
+                    None => (
+                        "BATTERY".to_owned(),
+                        "None".to_owned(),
+                        vec!["Running on AC power".to_owned()],
+                        None,
+                    ),
                 };
                 let significant: Vec<&App> = s
                     .apps
@@ -520,7 +904,11 @@ impl Monitor {
                 if let Some(app) = significant.first() {
                     match (&s.power, app.watts) {
                         (Some(power), Some(watts)) => {
-                            lines.push(format!("{}: {:.0}% of the power drawn", app.name, watts / power.watts.max(1e-9) * 100.0));
+                            lines.push(format!(
+                                "{}: {:.0}% of the power drawn",
+                                app.name,
+                                watts / power.watts.max(1e-9) * 100.0
+                            ));
                             lines.push(format!("Quitting it saves about {watts:.1} W"));
                         }
                         _ => lines.push(format!("{}: {:.0}% of a core", app.name, app.cpu)),
@@ -537,20 +925,51 @@ impl Monitor {
                 vec![battery, ("SIGNIFICANT ENERGY".to_owned(), big, lines, None)]
             }
             Tab::Disk => {
-                let top = s.apps.iter().max_by_key(|app| app.disk.read + app.disk.write);
-                let mut cards = vec![("NOW".to_owned(), rate((s.disk.read + s.disk.write) as f64), vec![format!("Read {}", rate(s.disk.read as f64)), format!("Written {}", rate(s.disk.write as f64))], None)];
+                let top = s
+                    .apps
+                    .iter()
+                    .max_by_key(|app| app.disk.read + app.disk.write);
+                let mut cards = vec![(
+                    "NOW".to_owned(),
+                    rate((s.disk.read + s.disk.write) as f64),
+                    vec![
+                        format!("Read {}", rate(s.disk.read as f64)),
+                        format!("Written {}", rate(s.disk.write as f64)),
+                    ],
+                    None,
+                )];
                 if let Some(app) = top.filter(|app| app.disk.read + app.disk.write > 0) {
-                    cards.push(("BUSIEST APP".to_owned(), app.name.clone(), vec![format!("Reading {}", rate(app.disk.read as f64)), format!("Writing {}", rate(app.disk.write as f64))], None));
+                    cards.push((
+                        "BUSIEST APP".to_owned(),
+                        app.name.clone(),
+                        vec![
+                            format!("Reading {}", rate(app.disk.read as f64)),
+                            format!("Writing {}", rate(app.disk.write as f64)),
+                        ],
+                        None,
+                    ));
                 }
                 cards
             }
-            Tab::Network => vec![("NOW".to_owned(), rate((s.network.read + s.network.write) as f64), vec![format!("Received {}", rate(s.network.read as f64)), format!("Sent {}", rate(s.network.write as f64))], None)],
+            Tab::Network | Tab::Ports => vec![(
+                "NOW".to_owned(),
+                rate((s.network.read + s.network.write) as f64),
+                vec![
+                    format!("Received {}", rate(s.network.read as f64)),
+                    format!("Sent {}", rate(s.network.write as f64)),
+                ],
+                None,
+            )],
         }
     }
 }
 
 fn cell(text: String, width: i32) -> Measure {
-    Measure { text, width, bar: None }
+    Measure {
+        text,
+        width,
+        bar: None,
+    }
 }
 
 fn append_cells(row: &gtk::Box, cells: Vec<Measure>) {
@@ -565,7 +984,11 @@ fn append_cells(row: &gtk::Box, cells: Vec<Measure>) {
             bar.set_valign(gtk::Align::Center);
             holder.append(&bar);
         }
-        let label = gtk::Label::builder().label(&cell.text).xalign(1.0).hexpand(true).build();
+        let label = gtk::Label::builder()
+            .label(&cell.text)
+            .xalign(1.0)
+            .hexpand(true)
+            .build();
         label.add_css_class("number");
         holder.append(&label);
         row.append(&holder);
@@ -576,7 +999,13 @@ fn process_row(name: &str, pid: u32, cells: Vec<Measure>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row.add_css_class("row");
     row.add_css_class("process");
-    let label = gtk::Label::builder().label(name).xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).tooltip_text(format!("pid {pid}")).build();
+    let label = gtk::Label::builder()
+        .label(name)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(pango::EllipsizeMode::End)
+        .tooltip_text(format!("pid {pid}"))
+        .build();
     label.add_css_class("name");
     row.append(&label);
     append_cells(&row, cells);
@@ -586,14 +1015,23 @@ fn process_row(name: &str, pid: u32, cells: Vec<Measure>) -> gtk::Box {
 fn card(title: &str, big: &str, lines: &[String], meter: Option<f64>) -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
     card.add_css_class("card");
+    card.add_css_class("app-card");
     let title = gtk::Label::builder().label(title).xalign(0.0).build();
     title.add_css_class("card-title");
-    let big = gtk::Label::builder().label(big).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build();
+    let big = gtk::Label::builder()
+        .label(big)
+        .xalign(0.0)
+        .ellipsize(pango::EllipsizeMode::End)
+        .build();
     big.add_css_class("big");
     card.append(&title);
     card.append(&big);
     for line in lines {
-        let label = gtk::Label::builder().label(line).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build();
+        let label = gtk::Label::builder()
+            .label(line)
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::End)
+            .build();
         label.add_css_class("line");
         card.append(&label);
     }
@@ -616,8 +1054,20 @@ fn meter(value: f64, warm: bool) -> gtk::DrawingArea {
         let rounded = |w: f64| {
             let r = (height / 2.0).min(w / 2.0);
             cr.new_sub_path();
-            cr.arc(w - r, r, r, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-            cr.arc(r, r, r, std::f64::consts::FRAC_PI_2, 3.0 * std::f64::consts::FRAC_PI_2);
+            cr.arc(
+                w - r,
+                r,
+                r,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                r,
+                r,
+                r,
+                std::f64::consts::FRAC_PI_2,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            );
             cr.close_path();
         };
         rounded(width);
@@ -627,10 +1077,20 @@ fn meter(value: f64, warm: bool) -> gtk::DrawingArea {
         let filled = width * value.clamp(0.0, 100.0) / 100.0;
         if filled >= 1.0 {
             rounded(filled.max(height));
-            theme::set_source(cr, if warm { &palette.warning } else { &palette.accent }, 1.0);
+            theme::set_source(
+                cr,
+                if warm {
+                    &palette.warning
+                } else {
+                    &palette.accent
+                },
+                1.0,
+            );
             let _ = cr.fill();
         }
     });
+    // Built afresh on every refresh; the listener goes with the meter.
+    theme::redraw_on_change(&area);
     area
 }
 
@@ -642,7 +1102,12 @@ pub fn app_icon(app: &App, size: i32) -> gtk::Widget {
         image.set_valign(gtk::Align::Center);
         return image.upcast();
     }
-    let letter = app.name.chars().next().map(|c| c.to_string()).unwrap_or_default();
+    let letter = app
+        .name
+        .chars()
+        .next()
+        .map(|c| c.to_string())
+        .unwrap_or_default();
     let tile = gtk::Label::new(Some(&letter));
     tile.add_css_class("tile");
     tile.set_size_request(size, size);
@@ -658,7 +1123,12 @@ fn desktop_icon(desktop_id: &str) -> Option<gio::Icon> {
     ICONS.with_borrow_mut(|icons| {
         icons
             .entry(desktop_id.to_owned())
-            .or_insert_with(|| gio::AppInfo::all().into_iter().find(|info| info.id().as_deref() == Some(desktop_id)).and_then(|info| info.icon()))
+            .or_insert_with(|| {
+                gio::AppInfo::all()
+                    .into_iter()
+                    .find(|info| info.id().as_deref() == Some(desktop_id))
+                    .and_then(|info| info.icon())
+            })
             .clone()
     })
 }
@@ -671,9 +1141,17 @@ fn clear(container: &gtk::Box) {
 
 fn bytes(n: u64) -> String {
     let n = n as f64;
-    if n >= 1e9 { format!("{:.1} GB", n / 1e9) } else { format!("{:.0} MB", n / 1e6) }
+    if n >= 1e9 {
+        format!("{:.1} GB", n / 1e9)
+    } else {
+        format!("{:.0} MB", n / 1e6)
+    }
 }
 
 fn rate(n: f64) -> String {
-    if n >= 1e6 { format!("{:.1} MB/s", n / 1e6) } else { format!("{:.0} KB/s", n / 1e3) }
+    if n >= 1e6 {
+        format!("{:.1} MB/s", n / 1e6)
+    } else {
+        format!("{:.0} KB/s", n / 1e3)
+    }
 }

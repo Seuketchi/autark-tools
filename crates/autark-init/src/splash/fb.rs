@@ -64,8 +64,10 @@ pub fn write_pixels(memory: &mut [u8], layout: &Layout, canvas: &Canvas) {
     let width = layout.width.min(canvas.width);
     for y in 0..layout.height.min(canvas.height) {
         let start = (y + layout.y_offset) * layout.stride;
-        let Some(row) = memory.get_mut(start..start + width * 4) else { return };
-        for (x, out) in row.chunks_exact_mut(4).enumerate() {
+        let Some(row) = memory.get_mut(start..start + width * 4) else {
+            return;
+        };
+        for (x, out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let p = canvas.pixels[y * canvas.width + x];
             let value = (((p >> 16) & 0xff) << rs) | (((p >> 8) & 0xff) << gs) | ((p & 0xff) << bs);
             out.copy_from_slice(&value.to_le_bytes());
@@ -85,13 +87,27 @@ unsafe impl Send for Framebuffer {}
 
 impl Framebuffer {
     pub fn open() -> Result<Framebuffer, String> {
-        let file: OwnedFd = OpenOptions::new().read(true).write(true).open("/dev/fb0").map_err(|error| format!("/dev/fb0: {error}"))?.into();
+        let file: OwnedFd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fb0")
+            .map_err(|error| format!("/dev/fb0: {error}"))?
+            .into();
         // SAFETY: FBIOGET_VSCREENINFO (the bare number 0x4600, not an `_IOR` one) fills a `struct fb_var_screeninfo`, which `VarScreenInfo` matches.
-        let info: VarScreenInfo = unsafe { ioctl(&file, Getter::<FBIOGET_VSCREENINFO, VarScreenInfo>::new()) }.map_err(|error| format!("reading the screen's size: {error}"))?;
+        let info: VarScreenInfo =
+            unsafe { ioctl(&file, Getter::<FBIOGET_VSCREENINFO, VarScreenInfo>::new()) }
+                .map_err(|error| format!("reading the screen's size: {error}"))?;
         if info.bits_per_pixel != 32 || info.xres == 0 || info.yres == 0 {
-            return Err(format!("a {}x{} screen with {} bits per pixel (only 32 is handled)", info.xres, info.yres, info.bits_per_pixel));
+            return Err(format!(
+                "a {}x{} screen with {} bits per pixel (only 32 is handled)",
+                info.xres, info.yres, info.bits_per_pixel
+            ));
         }
-        let stride: usize = std::fs::read_to_string("/sys/class/graphics/fb0/stride").map_err(|error| format!("/sys/class/graphics/fb0/stride: {error}"))?.trim().parse().map_err(|_| "the screen's stride isn't a number".to_owned())?;
+        let stride: usize = std::fs::read_to_string("/sys/class/graphics/fb0/stride")
+            .map_err(|error| format!("/sys/class/graphics/fb0/stride: {error}"))?
+            .trim()
+            .parse()
+            .map_err(|_| "the screen's stride isn't a number".to_owned())?;
         let layout = Layout {
             width: info.xres as usize,
             height: info.yres as usize,
@@ -100,12 +116,30 @@ impl Framebuffer {
             shifts: (info.red.offset, info.green.offset, info.blue.offset),
         };
         if stride < layout.width * 4 {
-            return Err(format!("a stride of {stride} bytes is too small for {} pixels", layout.width));
+            return Err(format!(
+                "a stride of {stride} bytes is too small for {} pixels",
+                layout.width
+            ));
         }
         let length = layout.bytes();
         // SAFETY: a shared read-write mapping of the device, unmapped in Drop; nothing else holds a reference into it.
-        let base = unsafe { mmap(std::ptr::null_mut(), length, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &file, 0) }.map_err(|error| format!("mapping {length} bytes of the screen: {error}"))?;
-        Ok(Framebuffer { layout, base: base.cast(), length, _file: file })
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                length,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &file,
+                0,
+            )
+        }
+        .map_err(|error| format!("mapping {length} bytes of the screen: {error}"))?;
+        Ok(Framebuffer {
+            layout,
+            base: base.cast(),
+            length,
+            _file: file,
+        })
     }
 
     pub fn present(&mut self, canvas: &Canvas) {
@@ -129,7 +163,13 @@ mod tests {
     use super::*;
 
     fn layout(shifts: (u32, u32, u32)) -> Layout {
-        Layout { width: 4, height: 2, stride: 20, y_offset: 0, shifts }
+        Layout {
+            width: 4,
+            height: 2,
+            stride: 20,
+            y_offset: 0,
+            shifts,
+        }
     }
 
     #[test]
@@ -151,14 +191,24 @@ mod tests {
         let mut memory = vec![0xAAu8; 40];
         write_pixels(&mut memory, &layout((16, 8, 0)), &canvas);
         assert_eq!(&memory[16..20], &[0xAA; 4], "the row's padding was written");
-        assert_eq!(&memory[20..24], &[0xff, 0xff, 0xff, 0x00], "the second row starts at the stride");
+        assert_eq!(
+            &memory[20..24],
+            &[0xff, 0xff, 0xff, 0x00],
+            "the second row starts at the stride"
+        );
     }
 
     #[test]
     fn a_visible_area_below_row_zero_is_respected() {
         let mut canvas = Canvas::new(4, 1);
         canvas.clear(0xffffff);
-        let shifted = Layout { width: 4, height: 1, stride: 16, y_offset: 2, shifts: (16, 8, 0) };
+        let shifted = Layout {
+            width: 4,
+            height: 1,
+            stride: 16,
+            y_offset: 2,
+            shifts: (16, 8, 0),
+        };
         let mut memory = vec![0u8; shifted.bytes()];
         write_pixels(&mut memory, &shifted, &canvas);
         assert!(memory[..32].iter().all(|&b| b == 0));

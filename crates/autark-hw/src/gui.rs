@@ -23,7 +23,9 @@ struct Snapshot {
 }
 
 fn kernel() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease").map(|text| text.trim().to_owned()).unwrap_or_default()
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn snapshot() -> Snapshot {
@@ -32,10 +34,27 @@ fn snapshot() -> Snapshot {
     let aliases = aliases::load(&kernel);
     let loaded = doctor::loaded_modules();
     let notes = kernel_log::read();
-    let findings = doctor::diagnose(&Machine { devices: &devices, aliases: &aliases, loaded: &loaded, notes: &notes, firmware_root: Path::new("/lib/firmware") });
-    let loose = doctor::loose_notes(&findings, &notes, &doctor::loaded_modules()).into_iter().cloned().collect();
-    let lighting = doctor::lighting_devices(&findings).into_iter().map(|device| device.title()).collect();
-    Snapshot { kernel, findings, loose, lighting }
+    let findings = doctor::diagnose(&Machine {
+        devices: &devices,
+        aliases: &aliases,
+        loaded: &loaded,
+        notes: &notes,
+        firmware_root: Path::new("/lib/firmware"),
+    });
+    let loose = doctor::loose_notes(&findings, &notes, &doctor::loaded_modules())
+        .into_iter()
+        .cloned()
+        .collect();
+    let lighting = doctor::lighting_devices(&findings)
+        .into_iter()
+        .map(|device| device.title())
+        .collect();
+    Snapshot {
+        kernel,
+        findings,
+        loose,
+        lighting,
+    }
 }
 
 /// Sets a backlight or LED through logind, which lets the person at the keyboard do it without root.
@@ -61,38 +80,82 @@ fn set_level(subsystem: &str, name: &str, value: u32) {
 /// Calls the root helper (see `autark-hw-helper`), which polkit lets act for the person at the keyboard. When it isn't
 /// installed that's said plainly, as that's the likeliest reason it fails.
 fn helper(method: &str, arguments: glib::Variant) -> Result<(), String> {
-    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).map_err(|error| error.message().to_owned())?;
+    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)
+        .map_err(|error| error.message().to_owned())?;
     // A password may be asked for, so there's time to type it.
-    bus.call_sync(Some("org.autark.Hardware1"), "/org/autark/Hardware1", "org.autark.Hardware1", method, Some(&arguments), None, gio::DBusCallFlags::NONE, 120_000, gio::Cancellable::NONE)
-        .map(drop)
-        .map_err(|error| {
-            let message = error.message().to_owned();
-            if message.contains("ServiceUnknown") || message.contains("not provided by any .service") {
-                "The hardware helper isn’t installed. It needs root once: see hardware/README.md.".to_owned()
-            } else {
-                message.rsplit_once(": ").map_or(message.clone(), |(_, rest)| rest.to_owned())
-            }
-        })
+    bus.call_sync(
+        Some("org.autark.Hardware1"),
+        "/org/autark/Hardware1",
+        "org.autark.Hardware1",
+        method,
+        Some(&arguments),
+        None,
+        gio::DBusCallFlags::NONE,
+        120_000,
+        gio::Cancellable::NONE,
+    )
+    .map(drop)
+    .map_err(|error| {
+        let message = error.message().to_owned();
+        if message.contains("ServiceUnknown") || message.contains("not provided by any .service") {
+            "The hardware helper isn’t installed. It needs root once: see hardware/README.md."
+                .to_owned()
+        } else {
+            message
+                .rsplit_once(": ")
+                .map_or(message.clone(), |(_, rest)| rest.to_owned())
+        }
+    })
 }
 
 /// Sets a sysfs setting: directly if this user may, and through the helper if not.
 fn apply_setting(path: &std::path::Path, value: &str) -> Result<(), String> {
     match controls::write_value(path, value) {
         Ok(()) => Ok(()),
-        Err(_) => helper("WriteSetting", (path.to_string_lossy().as_ref(), value).to_variant()),
+        Err(_) => helper(
+            "WriteSetting",
+            (path.to_string_lossy().as_ref(), value).to_variant(),
+        ),
     }
 }
 
 fn card() -> gtk::Box {
     let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
     card.add_css_class("card");
+    card.add_css_class("app-group");
     card
 }
 
 fn heading(text: &str) -> gtk::Label {
-    let label = gtk::Label::builder().label(text.to_uppercase()).xalign(0.0).build();
+    let label = autark_common::app::section(&text.to_uppercase());
     label.add_css_class("heading");
     label
+}
+
+/// A row of choices, one picked at a time, as a segmented control; `pick` is told which one is chosen when the user
+/// changes it, not when it is first set.
+fn choices(labels: &[String], current: &str, pick: impl Fn(&str) + Clone + 'static) -> gtk::Box {
+    let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let row = autark_common::app::segmented(&names);
+    // Linen spaces its choices apart, as loose buttons.
+    row.set_spacing(4);
+    let mut next = row.first_child();
+    for label in labels {
+        let Some(button) = next.and_then(|widget| widget.downcast::<gtk::ToggleButton>().ok())
+        else {
+            break;
+        };
+        button.add_css_class("choice");
+        button.set_active(label == current);
+        let (label, pick) = (label.clone(), pick.clone());
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                pick(&label);
+            }
+        });
+        next = button.next_sibling();
+    }
+    row
 }
 
 /// A row: a title and what to know about it on the left, a control or a value on the right.
@@ -104,7 +167,12 @@ fn line(title: &str, detail: &str, trailing: Option<&gtk::Widget>) -> gtk::Box {
     text.set_valign(gtk::Align::Center);
     text.append(&name);
     if !detail.is_empty() {
-        let note = gtk::Label::builder().label(detail).xalign(0.0).wrap(true).wrap_mode(pango::WrapMode::WordChar).build();
+        let note = gtk::Label::builder()
+            .label(detail)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .build();
         note.add_css_class("detail");
         text.append(&note);
     }
@@ -164,29 +232,38 @@ fn status_chip(finding: &Finding) -> gtk::Label {
 
 impl Hardware {
     fn new(app: &gtk::Application) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Hardware").default_width(760).default_height(780).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Hardware")
+            .default_width(760)
+            .default_height(780)
+            .build();
         window.add_css_class("hw");
-        window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-        let title = gtk::Label::builder().label("Hardware").xalign(0.0).build();
-        title.add_css_class("page-title");
-        let subtitle = gtk::Label::builder().label("Scanning…").xalign(0.0).build();
-        subtitle.add_css_class("page-sub");
-        let names = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        names.set_hexpand(true);
-        names.append(&title);
-        names.append(&subtitle);
+        autark_common::app::adopt(&window);
         let rescan = gtk::Button::with_label("Rescan");
         rescan.add_css_class("plain");
-        rescan.set_valign(gtk::Align::Center);
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        top.add_css_class("top");
-        top.append(&names);
-        top.append(&rescan);
-        top.append(&autark_common::chrome::controls(true));
-        let handle = gtk::WindowHandle::builder().child(&top).build();
+        let top = autark_common::app::Header::new("Hardware")
+            .subtitle("Scanning…")
+            .class("top")
+            .end(&rescan)
+            .install(&window);
+        // Linen's own rules name the title and subtitle by these.
+        top.title.add_css_class("page-title");
+        top.subtitle.add_css_class("page-sub");
+        let (title, subtitle) = (top.title, top.subtitle);
 
-        let (attention, laptop, live, radios, list) = (gtk::Box::new(gtk::Orientation::Vertical, 10), card(), card(), card(), gtk::Box::new(gtk::Orientation::Vertical, 0));
-        let message = gtk::Label::builder().xalign(0.0).wrap(true).visible(false).build();
+        let (attention, laptop, live, radios, list) = (
+            gtk::Box::new(gtk::Orientation::Vertical, 10),
+            card(),
+            card(),
+            card(),
+            gtk::Box::new(gtk::Orientation::Vertical, 0),
+        );
+        let message = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .build();
         message.add_css_class("message");
         let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
         page.add_css_class("page");
@@ -198,13 +275,29 @@ impl Hardware {
         page.append(&radios);
         page.append(&heading("Devices"));
         page.append(&list);
-        let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&page).build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&page)
+            .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&handle);
+        content.add_css_class("app-content");
         content.append(&scroller);
         window.set_child(Some(&content));
 
-        let me = Rc::new(Self { window, title, subtitle, rescan, attention, laptop, message, live, radios, list, controls: RefCell::default() });
+        let me = Rc::new(Self {
+            window,
+            title,
+            subtitle,
+            rescan,
+            attention,
+            laptop,
+            message,
+            live,
+            radios,
+            list,
+            controls: RefCell::default(),
+        });
         me.rescan.connect_clicked({
             let me = Rc::downgrade(&me);
             move |_| {
@@ -255,14 +348,33 @@ impl Hardware {
     fn show(self: &Rc<Self>, shot: &Snapshot) {
         self.message.set_visible(false);
         let controls = controls::detect(Path::new("/sys"));
-        let problems: Vec<&Finding> = shot.findings.iter().filter(|finding| finding.is_problem()).collect();
-        self.title.set_text(&format!("{} {}", controls.vendor, controls.product).trim().replace("Micro-Star International Co., Ltd.", "MSI"));
+        let problems: Vec<&Finding> = shot
+            .findings
+            .iter()
+            .filter(|finding| finding.is_problem())
+            .collect();
+        self.title.set_text(
+            &format!("{} {}", controls.vendor, controls.product)
+                .trim()
+                .replace("Micro-Star International Co., Ltd.", "MSI"),
+        );
         let count = problems.len() + shot.loose.len();
         self.subtitle.set_text(&format!(
             "Linux {} · {} devices · {}",
             shot.kernel,
             shot.findings.len(),
-            if count == 0 { "everything that needs a driver has one".to_owned() } else { format!("{count} {} attention", if count == 1 { "thing needs" } else { "things need" }) }
+            if count == 0 {
+                "everything that needs a driver has one".to_owned()
+            } else {
+                format!(
+                    "{count} {} attention",
+                    if count == 1 {
+                        "thing needs"
+                    } else {
+                        "things need"
+                    }
+                )
+            }
         ));
 
         // What needs attention.
@@ -276,7 +388,11 @@ impl Hardware {
             for note in &finding.unsupported {
                 text.push_str(&format!("\nKernel: {note}"));
             }
-            let title = line(&finding.device.title(), text.trim(), Some(status_chip(finding).upcast_ref()));
+            let title = line(
+                &finding.device.title(),
+                text.trim(),
+                Some(status_chip(finding).upcast_ref()),
+            );
             item.append(&title);
             if let Status::Loadable(modules) = &finding.status {
                 let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -308,17 +424,33 @@ impl Hardware {
                 "The kernel has a driver called {} for this machine, but it doesn’t support this model. It’s the part that normally runs the fans, the keyboard light and the battery limit.\nKernel: {}",
                 note.driver, note.text
             );
-            item.append(&line(&format!("Laptop controller ({})", note.driver), &text, Some(chip("Not supported", "warn").upcast_ref())));
+            item.append(&line(
+                &format!("Laptop controller ({})", note.driver),
+                &text,
+                Some(chip("Not supported", "warn").upcast_ref()),
+            ));
             self.attention.append(&item);
         }
 
         // The controls that are fixed for now.
         clear(&self.laptop);
         for slider in &controls.brightness {
-            self.laptop.append(&slider_line(&slider.label, slider.subsystem, &slider.name, slider.value, slider.max));
+            self.laptop.append(&slider_line(
+                &slider.label,
+                slider.subsystem,
+                &slider.name,
+                slider.value,
+                slider.max,
+            ));
         }
         for slider in &controls.lights {
-            self.laptop.append(&slider_line(&slider.label, slider.subsystem, &slider.name, slider.value, slider.max));
+            self.laptop.append(&slider_line(
+                &slider.label,
+                slider.subsystem,
+                &slider.name,
+                slider.value,
+                slider.max,
+            ));
         }
         if controls.lights.is_empty() {
             let mut why = "The kernel doesn’t offer one for this laptop.".to_owned();
@@ -329,56 +461,63 @@ impl Hardware {
         }
         match &controls.profile {
             Some(profile) => {
-                let choices = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                for choice in &profile.choices {
-                    let button = gtk::ToggleButton::with_label(choice);
-                    button.add_css_class("choice");
-                    button.set_active(*choice == profile.current);
-                    let (me, path, value) = (Rc::downgrade(self), profile.path.clone(), choice.clone());
-                    button.connect_clicked(move |_| {
-                        if let (Some(me), Err(error)) = (me.upgrade(), apply_setting(&path, &value)) {
+                let choices = choices(&profile.choices, &profile.current, {
+                    let (me, path) = (Rc::downgrade(self), profile.path.clone());
+                    move |value| {
+                        if let (Some(me), Err(error)) = (me.upgrade(), apply_setting(&path, value))
+                        {
                             me.say(&format!("Couldn’t change the power profile: {error}"));
                         }
-                    });
-                    choices.append(&button);
-                }
-                self.laptop.append(&line("Power profile", "How hard the machine works against how hot and loud it gets.", Some(choices.upcast_ref())));
-            }
-            None => self.laptop.append(&line("Power profile", "The kernel doesn’t offer one for this laptop.", None)),
-        }
-        for mode in &controls.modes {
-            let choices = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            let mut group: Option<gtk::ToggleButton> = None;
-            for choice in &mode.choices {
-                let button = gtk::ToggleButton::with_label(choice);
-                button.add_css_class("choice");
-                button.set_active(*choice == mode.current);
-                button.set_group(group.as_ref());
-                group.get_or_insert(button.clone());
-                let (me, path, value, label) = (Rc::downgrade(self), mode.path.clone(), choice.clone(), mode.label);
-                button.connect_toggled(move |button| {
-                    if !button.is_active() {
-                        return;
-                    }
-                    if let (Some(me), Err(error)) = (me.upgrade(), apply_setting(&path, &value)) {
-                        me.say(&format!("Couldn’t change {}: {error}", label.to_lowercase()));
                     }
                 });
-                choices.append(&button);
+                self.laptop.append(&line(
+                    "Power profile",
+                    "How hard the machine works against how hot and loud it gets.",
+                    Some(choices.upcast_ref()),
+                ));
             }
-            self.laptop.append(&line(mode.label, mode.note, Some(choices.upcast_ref())));
+            None => self.laptop.append(&line(
+                "Power profile",
+                "The kernel doesn’t offer one for this laptop.",
+                None,
+            )),
+        }
+        for mode in &controls.modes {
+            let choices = choices(&mode.choices, &mode.current, {
+                let (me, path, label) = (Rc::downgrade(self), mode.path.clone(), mode.label);
+                move |value| {
+                    if let (Some(me), Err(error)) = (me.upgrade(), apply_setting(&path, value)) {
+                        me.say(&format!(
+                            "Couldn’t change {}: {error}",
+                            label.to_lowercase()
+                        ));
+                    }
+                }
+            });
+            self.laptop
+                .append(&line(mode.label, mode.note, Some(choices.upcast_ref())));
         }
         for battery in &controls.batteries {
             match &battery.limit {
                 Some(limit) => {
-                    let slider = Slider::new(f64::from(limit.percent.saturating_sub(50)) / 50.0);
+                    let shown_percent = u32::from(limit.percent).clamp(controls::LIMIT_MIN, 100);
+                    let slider = Slider::new(controls::limit_position(shown_percent));
                     slider.widget.set_size_request(180, 20);
                     let (me, path) = (Rc::downgrade(self), limit.path.clone());
+                    // The number beside the slider is where it is now, as the brightness sliders' are.
+                    let shown = gtk::Label::new(Some(&format!("{shown_percent}%")));
+                    shown.add_css_class("detail");
+                    shown.set_width_chars(4);
                     // Written when the slider is let go, not at every step of the drag: each write may ask for a password.
                     let pending = Rc::new(std::cell::Cell::new(None::<u32>));
                     slider.connect_changed({
                         let pending = pending.clone();
-                        move |fraction| pending.set(Some(50 + (fraction * 50.0).round() as u32))
+                        let shown = shown.clone();
+                        move |fraction| {
+                            let percent = controls::limit_at(fraction);
+                            shown.set_text(&format!("{percent}%"));
+                            pending.set(Some(percent));
+                        }
                     });
                     let drag = gtk::GestureClick::new();
                     drag.connect_released(move |_, _, _, _| {
@@ -389,19 +528,32 @@ impl Hardware {
                         }
                     });
                     slider.widget.add_controller(drag);
-                    let widget = slider.widget.clone();
+                    let both = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                    both.append(slider.widget.upcast_ref::<gtk::Widget>());
+                    both.append(&shown);
                     // The slider's handlers live as long as its widget does.
                     std::mem::forget(slider);
-                    self.laptop.append(&line("Charge limit", &format!("Stopping short of full makes a battery last longer. It’s {}% now.", limit.percent), Some(widget.upcast_ref())));
+                    self.laptop.append(&line(
+                        "Charge limit",
+                        "Stopping short of full makes a battery last longer.",
+                        Some(both.upcast_ref()),
+                    ));
                 }
-                None => self.laptop.append(&line("Charge limit", "The kernel doesn’t offer one for this laptop.", None)),
+                None => self.laptop.append(&line(
+                    "Charge limit",
+                    "The kernel doesn’t offer one for this laptop.",
+                    None,
+                )),
             }
         }
 
         // Radios.
         clear(&self.radios);
         for radio in &controls.radios {
-            let switch = gtk::Switch::builder().active(!radio.soft_blocked && !radio.hard_blocked).sensitive(!radio.hard_blocked).build();
+            let switch = gtk::Switch::builder()
+                .active(!radio.soft_blocked && !radio.hard_blocked)
+                .sensitive(!radio.hard_blocked)
+                .build();
             let index = radio.index;
             switch.connect_state_set(move |_, on| {
                 if let Err(error) = controls::set_radio(index, !on) {
@@ -415,8 +567,13 @@ impl Hardware {
                 "wwan" => "Mobile data",
                 other => other,
             };
-            let detail = if radio.hard_blocked { "Turned off by a switch on the laptop.".to_owned() } else { radio.name.clone() };
-            self.radios.append(&line(name, &detail, Some(switch.upcast_ref())));
+            let detail = if radio.hard_blocked {
+                "Turned off by a switch on the laptop.".to_owned()
+            } else {
+                radio.name.clone()
+            };
+            self.radios
+                .append(&line(name, &detail, Some(switch.upcast_ref())));
         }
         self.radios.set_visible(!controls.radios.is_empty());
         *self.controls.borrow_mut() = controls;
@@ -433,12 +590,23 @@ impl Hardware {
                 }
                 shown = Some(finding.device.class);
                 group = card();
-                let title = gtk::Label::builder().label(finding.device.class.label()).xalign(0.0).build();
+                let title = gtk::Label::builder()
+                    .label(finding.device.class.label())
+                    .xalign(0.0)
+                    .build();
                 title.add_css_class("group");
                 group.append(&title);
             }
-            let drivers = if finding.device.drivers.is_empty() { "no driver".to_owned() } else { finding.device.drivers.join(", ") };
-            let row = line(&finding.device.title(), &format!("{} · {drivers}", finding.device.id), Some(status_chip(finding).upcast_ref()));
+            let drivers = if finding.device.drivers.is_empty() {
+                "no driver".to_owned()
+            } else {
+                finding.device.drivers.join(", ")
+            };
+            let row = line(
+                &finding.device.title(),
+                &format!("{} · {drivers}", finding.device.id),
+                Some(status_chip(finding).upcast_ref()),
+            );
             group.append(&row);
         }
         if shown.is_some() {
@@ -451,7 +619,10 @@ impl Hardware {
         let now = controls::detect(Path::new("/sys"));
         clear(&self.live);
         for battery in &now.batteries {
-            let mut parts = vec![format!("{}%", battery.percent), battery.status.to_lowercase()];
+            let mut parts = vec![
+                format!("{}%", battery.percent),
+                battery.status.to_lowercase(),
+            ];
             if let Some(health) = battery.health {
                 parts.push(format!("{health}% of its original capacity"));
             }
@@ -460,9 +631,15 @@ impl Hardware {
             }
             self.live.append(&line("Battery", &parts.join(" · "), None));
         }
-        let gauges: Vec<String> = now.temperatures.iter().chain(&now.fans).map(|reading| format!("{} {}", reading.label, reading.value)).collect();
+        let gauges: Vec<String> = now
+            .temperatures
+            .iter()
+            .chain(&now.fans)
+            .map(|reading| format!("{} {}", reading.label, reading.value))
+            .collect();
         if !gauges.is_empty() {
-            self.live.append(&line("Cooling and temperature", &gauges.join(" · "), None));
+            self.live
+                .append(&line("Cooling and temperature", &gauges.join(" · "), None));
         }
         self.live.set_visible(self.live.first_child().is_some());
     }
@@ -472,15 +649,27 @@ impl Hardware {
 fn slider_line(label: &str, subsystem: &'static str, name: &str, value: u32, max: u32) -> gtk::Box {
     let slider = Slider::new(f64::from(value) / f64::from(max));
     slider.widget.set_size_request(180, 20);
-    let shown = gtk::Label::new(Some(&format!("{}%", (f64::from(value) / f64::from(max) * 100.0).round())));
+    let shown = gtk::Label::new(Some(&format!(
+        "{}%",
+        (f64::from(value) / f64::from(max) * 100.0).round()
+    )));
     shown.add_css_class("detail");
     shown.set_width_chars(4);
     let (shown_label, name) = (shown.clone(), name.to_owned());
     slider.connect_changed(move |fraction| {
         // A screen never goes fully dark: at nothing it looks off, and the keyboard's levels are few.
-        let raw = if subsystem == "backlight" { ((f64::from(max) * fraction).round() as u32).max(max / 20).max(1) } else { (f64::from(max) * fraction).round() as u32 };
+        let raw = if subsystem == "backlight" {
+            ((f64::from(max) * fraction).round() as u32)
+                .max(max / 20)
+                .max(1)
+        } else {
+            (f64::from(max) * fraction).round() as u32
+        };
         set_level(subsystem, &name, raw);
-        shown_label.set_text(&format!("{}%", (f64::from(raw) / f64::from(max) * 100.0).round()));
+        shown_label.set_text(&format!(
+            "{}%",
+            (f64::from(raw) / f64::from(max) * 100.0).round()
+        ));
     });
     let both = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     both.append(slider.widget.upcast_ref::<gtk::Widget>());
@@ -491,8 +680,10 @@ fn slider_line(label: &str, subsystem: &'static str, name: &str, value: u32, max
 }
 
 pub fn run() -> ExitCode {
-    let app = gtk::Application::builder().application_id("org.autark.Hardware").build();
-    app.connect_startup(|_| autark_common::theme::install(include_str!("hw.css")));
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Hardware")
+        .build();
+    app.connect_startup(|_| autark_common::app::install(include_str!("hw.css")));
     app.connect_activate(|app| {
         if let Some(window) = app.active_window() {
             window.present();

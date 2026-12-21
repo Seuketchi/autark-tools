@@ -1,0 +1,11 @@
+# A tool run by hand, not part of the build: it is its own workspace so that cargo does not look for this one's.
+[workspace]
+
+[package]
+name = "stroke-to-fill"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+usvg = { version = "0.45.1", default-features = false }

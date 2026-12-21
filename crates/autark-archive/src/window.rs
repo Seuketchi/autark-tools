@@ -41,66 +41,105 @@ fn size_text(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    if unit == 0 { format!("{bytes} B") } else { format!("{value:.1} {}", UNITS[unit]) }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// A path with the home folder shown as `~`.
 fn display(path: &Path) -> String {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    path.strip_prefix(&home).map_or_else(|_| path.display().to_string(), |rest| format!("~/{}", rest.display()))
+    path.strip_prefix(&home).map_or_else(
+        |_| path.display().to_string(),
+        |rest| format!("~/{}", rest.display()),
+    )
 }
-
 
 impl Window {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Archive").default_width(780).default_height(560).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Archive")
+            .default_width(780)
+            .default_height(560)
+            .build();
         window.add_css_class("archive");
-        window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        autark_common::app::adopt(&window);
 
-        let title = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Middle).build();
+        let top = autark_common::app::Header::new("")
+            .subtitle("")
+            .class("top")
+            .install(&window);
+        let (title, info) = (top.title, top.subtitle);
+        title.set_ellipsize(pango::EllipsizeMode::Middle);
+        // Linen's own rules name the title and the line beside it by these.
         title.add_css_class("title");
-        let info = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
         info.add_css_class("info");
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        top.add_css_class("top");
-        top.append(&title);
-        top.append(&info);
-        top.append(&autark_common::chrome::controls(true));
-        let handle = gtk::WindowHandle::builder().child(&top).build();
 
         let model = gtk::StringList::new(&[]);
         let selection = gtk::MultiSelection::new(Some(model.clone()));
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(|_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else { return };
+            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
             let icon = gtk::Image::new();
             icon.add_css_class("kind");
-            let path = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::Middle).build();
+            let path = gtk::Label::builder()
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::Middle)
+                .build();
             let size = gtk::Label::builder().xalign(1.0).width_chars(9).build();
             size.add_css_class("size");
             let date = gtk::Label::builder().xalign(0.0).width_chars(13).build();
             date.add_css_class("size");
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             line.add_css_class("entry");
-            for widget in [icon.upcast_ref::<gtk::Widget>(), path.upcast_ref(), size.upcast_ref(), date.upcast_ref()] {
+            for widget in [
+                icon.upcast_ref::<gtk::Widget>(),
+                path.upcast_ref(),
+                size.upcast_ref(),
+                date.upcast_ref(),
+            ] {
                 line.append(widget);
             }
             item.set_child(Some(&line));
         });
         factory.connect_bind(|_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else { return };
-            let (Some(text), Some(line)) = (item.item().and_downcast::<gtk::StringObject>(), item.child()) else { return };
+            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let (Some(text), Some(line)) = (
+                item.item().and_downcast::<gtk::StringObject>(),
+                item.child(),
+            ) else {
+                return;
+            };
             let parts: Vec<String> = text.string().split(SEPARATOR).map(str::to_owned).collect();
-            let [path, size, dir, date] = parts.as_slice() else { return };
-            let mut children = std::iter::successors(line.first_child(), |child| child.next_sibling());
+            let [path, size, dir, date] = parts.as_slice() else {
+                return;
+            };
+            let mut children =
+                std::iter::successors(line.first_child(), |child| child.next_sibling());
             if let Some(icon) = children.next().and_downcast::<gtk::Image>() {
-                icon.set_icon_name(Some(if dir == "1" { "folder-symbolic" } else { "text-x-generic-symbolic" }));
+                icon.set_icon_name(Some(if dir == "1" {
+                    "folder-symbolic"
+                } else {
+                    "text-x-generic-symbolic"
+                }));
             }
             if let Some(label) = children.next().and_downcast::<gtk::Label>() {
                 label.set_text(path.trim_end_matches('/'));
             }
             if let Some(label) = children.next().and_downcast::<gtk::Label>() {
-                label.set_text(&if dir == "1" { String::new() } else { size_text(size.parse().unwrap_or(0)) });
+                label.set_text(&if dir == "1" {
+                    String::new()
+                } else {
+                    size_text(size.parse().unwrap_or(0))
+                });
             }
             if let Some(label) = children.next().and_downcast::<gtk::Label>() {
                 label.set_text(date);
@@ -108,24 +147,42 @@ impl Window {
         });
         let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
         list.add_css_class("contents");
+        list.add_css_class("app-list");
         list.set_show_separators(false);
         list.set_visible(false);
-        let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&list).build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&list)
+            .build();
 
         let open = gtk::Button::with_label("Open an archive");
         open.add_css_class("open");
+        open.add_css_class("primary");
+        open.set_halign(gtk::Align::Center);
         open.set_action_name(Some("win.open"));
         let hint = gtk::Label::new(Some("Zip, tar, 7z and more. Or drop one here."));
         hint.add_css_class("hint");
         let empty = gtk::Box::new(gtk::Orientation::Vertical, 14);
+        empty.add_css_class("app-empty");
         empty.set_halign(gtk::Align::Center);
         empty.set_valign(gtk::Align::Center);
         empty.set_vexpand(true);
-        empty.append(&gtk::Image::builder().icon_name("package-x-generic-symbolic").pixel_size(56).css_classes(["glyph"]).build());
+        empty.append(
+            &gtk::Image::builder()
+                .icon_name("package-x-generic-symbolic")
+                .pixel_size(56)
+                .css_classes(["glyph"])
+                .build(),
+        );
         empty.append(&open);
         empty.append(&hint);
 
-        let status = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+        let status = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::Middle)
+            .build();
         status.add_css_class("status");
         let show = gtk::Button::with_label("Show");
         show.add_css_class("plain");
@@ -138,12 +195,17 @@ impl Window {
         all.set_sensitive(false);
         let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         bottom.add_css_class("bottom");
-        for widget in [status.upcast_ref::<gtk::Widget>(), show.upcast_ref(), selected.upcast_ref(), all.upcast_ref()] {
+        for widget in [
+            status.upcast_ref::<gtk::Widget>(),
+            show.upcast_ref(),
+            selected.upcast_ref(),
+            all.upcast_ref(),
+        ] {
             bottom.append(widget);
         }
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&handle);
+        content.add_css_class("app-content");
         content.append(&empty);
         content.append(&scroller);
         content.append(&bottom);
@@ -221,7 +283,10 @@ impl Window {
         let drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
         drop.connect_drop({
             let weak = weak.clone();
-            move |_, value, _, _| match (weak.upgrade(), value.get::<gio::File>().ok().and_then(|file| file.path())) {
+            move |_, value, _, _| match (
+                weak.upgrade(),
+                value.get::<gio::File>().ok().and_then(|file| file.path()),
+            ) {
                 (Some(me), Some(path)) => {
                     me.open(&path);
                     true
@@ -252,7 +317,10 @@ impl Window {
     /// Looks inside `path`.
     pub fn open(self: &Rc<Self>, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.title.set_text(&name);
         self.window.set_title(Some(&name));
         self.info.set_text("");
@@ -279,16 +347,34 @@ impl Window {
     }
 
     fn show_entries(&self, path: PathBuf, entries: Vec<Entry>) {
-        let rows: Vec<String> = entries.iter().map(|entry| [entry.path.as_str(), &entry.size.to_string(), if entry.dir { "1" } else { "0" }, &entry.modified].join(&SEPARATOR.to_string())).collect();
+        let rows: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                [
+                    entry.path.as_str(),
+                    &entry.size.to_string(),
+                    if entry.dir { "1" } else { "0" },
+                    &entry.modified,
+                ]
+                .join(&SEPARATOR.to_string())
+            })
+            .collect();
         let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
         self.model.splice(0, self.model.n_items(), &rows);
         let files = entries.iter().filter(|entry| !entry.dir).count();
         let total: u64 = entries.iter().map(|entry| entry.size).sum();
-        self.info.set_text(&format!("{files} {} · {} unpacked", if files == 1 { "file" } else { "files" }, size_text(total)));
+        self.info.set_text(&format!(
+            "{files} {} · {} unpacked",
+            if files == 1 { "file" } else { "files" },
+            size_text(total)
+        ));
         self.empty.set_visible(false);
         self.list.set_visible(true);
         self.show.set_visible(false);
-        self.say(&format!("In {}", display(path.parent().unwrap_or_else(|| Path::new(".")))));
+        self.say(&format!(
+            "In {}",
+            display(path.parent().unwrap_or_else(|| Path::new(".")))
+        ));
         *self.archive.borrow_mut() = Some(path);
         *self.entries.borrow_mut() = entries;
         self.sync();
@@ -297,24 +383,37 @@ impl Window {
     /// Which buttons can be pressed.
     fn sync(&self) {
         let ready = self.archive.borrow().is_some() && !self.busy.get();
-        self.all.set_sensitive(ready && !self.entries.borrow().is_empty());
-        self.selected.set_sensitive(ready && self.selection.selection().size() > 0);
+        self.all
+            .set_sensitive(ready && !self.entries.borrow().is_empty());
+        self.selected
+            .set_sensitive(ready && self.selection.selection().size() > 0);
     }
 
     fn choose_archive(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder().title("Open an archive").build();
         let me = Rc::downgrade(self);
-        dialog.open(Some(&self.window), None::<&gio::Cancellable>, move |result| {
-            if let (Some(me), Ok(file)) = (me.upgrade(), result)
-                && let Some(path) = file.path()
-            {
-                me.open(&path);
-            }
-        });
+        dialog.open(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let (Some(me), Ok(file)) = (me.upgrade(), result)
+                    && let Some(path) = file.path()
+                {
+                    me.open(&path);
+                }
+            },
+        );
     }
 
     fn extract_all(self: &Rc<Self>) {
-        let Some(parent) = self.archive.borrow().as_ref().and_then(|path| path.parent().map(Path::to_path_buf)) else { return };
+        let Some(parent) = self
+            .archive
+            .borrow()
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        else {
+            return;
+        };
         self.extract(parent, Vec::new());
     }
 
@@ -323,19 +422,27 @@ impl Window {
         if picked.is_empty() {
             return;
         }
-        let start = self.archive.borrow().as_ref().and_then(|path| path.parent().map(Path::to_path_buf));
+        let start = self
+            .archive
+            .borrow()
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
         let dialog = gtk::FileDialog::builder().title("Extract to").build();
         if let Some(start) = start {
             dialog.set_initial_folder(Some(&gio::File::for_path(start)));
         }
         let me = Rc::downgrade(self);
-        dialog.select_folder(Some(&self.window), None::<&gio::Cancellable>, move |result| {
-            if let (Some(me), Ok(folder)) = (me.upgrade(), result)
-                && let Some(path) = folder.path()
-            {
-                me.extract(path, picked.clone());
-            }
-        });
+        dialog.select_folder(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let (Some(me), Ok(folder)) = (me.upgrade(), result)
+                    && let Some(path) = folder.path()
+                {
+                    me.extract(path, picked.clone());
+                }
+            },
+        );
     }
 
     /// The paths of what's selected.
@@ -349,7 +456,9 @@ impl Window {
 
     /// Takes `picked` (everything, when empty) out into `dest`, off the main thread.
     fn extract(self: &Rc<Self>, dest: PathBuf, picked: Vec<String>) {
-        let Some(path) = self.archive.borrow().clone() else { return };
+        let Some(path) = self.archive.borrow().clone() else {
+            return;
+        };
         let entries = self.entries.borrow().clone();
         self.busy.set(true);
         self.say("Extracting…");
@@ -357,14 +466,23 @@ impl Window {
         self.sync();
         let me = self.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || archive::extract(&path, &dest, &picked, &entries)).await;
+            let result =
+                gio::spawn_blocking(move || archive::extract(&path, &dest, &picked, &entries))
+                    .await;
             me.busy.set(false);
             match result {
                 Ok(Ok(made)) => {
                     let first = made.first().cloned();
                     me.say(&match (made.len(), first.as_deref()) {
                         (1, Some(one)) => format!("Extracted to {}", display(one)),
-                        (count, _) => format!("Extracted {count} items to {}", display(made.first().and_then(|path| path.parent()).unwrap_or_else(|| Path::new(".")))),
+                        (count, _) => format!(
+                            "Extracted {count} items to {}",
+                            display(
+                                made.first()
+                                    .and_then(|path| path.parent())
+                                    .unwrap_or_else(|| Path::new("."))
+                            )
+                        ),
                     });
                     *me.last.borrow_mut() = first;
                     me.show.set_visible(true);
@@ -377,12 +495,25 @@ impl Window {
     }
 
     /// Shows what was just extracted in Files.
-    fn show_result(&self) {
-        let Some(path) = self.last.borrow().clone() else { return };
-        let target = if path.is_dir() { path } else { path.parent().map(Path::to_path_buf).unwrap_or(path) };
-        if let Err(error) = std::process::Command::new("autark-files").arg(&target).spawn() {
-            self.fail(&format!("Couldn’t open Files: {error}"));
-        }
+    fn show_result(self: &Rc<Self>) {
+        let Some(path) = self.last.borrow().clone() else {
+            return;
+        };
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        };
+        let request = autark_common::launch::Request::program([
+            std::ffi::OsString::from("autark-files"),
+            target.into_os_string(),
+        ]);
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            if let Err(error) = autark_common::launch::launch(&request).await {
+                me.fail(&format!("Couldn’t open Files: {error}"));
+            }
+        });
     }
 }
 
@@ -395,7 +526,10 @@ mod tests {
         assert_eq!(size_text(0), "0 B");
         assert_eq!(size_text(1536), "1.5 KB");
         let home = std::env::var("HOME").unwrap_or_default();
-        assert_eq!(display(&PathBuf::from(format!("{home}/Downloads/a.zip"))), "~/Downloads/a.zip");
+        assert_eq!(
+            display(&PathBuf::from(format!("{home}/Downloads/a.zip"))),
+            "~/Downloads/a.zip"
+        );
         assert_eq!(display(Path::new("/tmp/a.zip")), "/tmp/a.zip");
     }
 }

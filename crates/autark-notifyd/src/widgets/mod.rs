@@ -23,7 +23,7 @@ use crate::shared::Shared;
 use resources::Feed;
 use settings::Settings;
 
-/// How often batteries are reread while shown.
+/// How often batteries and tasks are reread while shown.
 const REFRESH: Duration = Duration::from_secs(30);
 const WEATHER_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often suggestions are read again with nothing changed, as each stands for an hour.
@@ -33,6 +33,7 @@ pub struct Sources {
     now: Shared<glib::DateTime>,
     batteries: Shared<Vec<battery::Battery>>,
     feed: Shared<Feed>,
+    tasks: Shared<Vec<kith::Task>>,
     suggestion: Shared<Option<kith::Suggestion>>,
     /// What Kith is doing, for its face.
     kith: Shared<autark_common::visor::State>,
@@ -44,6 +45,8 @@ pub struct Sources {
     showing: RefCell<Option<async_channel::Sender<()>>>,
     weather_fetched: Cell<Option<Instant>>,
     _watch: RefCell<Option<autark_common::watch::Watch>>,
+    /// The task following Kith's suggestions, while `suggestions` is on in `notifyd.toml`.
+    following: RefCell<Option<glib::JoinHandle<()>>>,
     me: Weak<Sources>,
 }
 
@@ -53,6 +56,7 @@ impl Sources {
             now: clock::source(),
             batteries: Shared::new(Vec::new()),
             feed: Shared::new(Feed::Waiting),
+            tasks: Shared::new(Vec::new()),
             suggestion: Shared::new(None),
             kith: Shared::new(autark_common::visor::State::Idle),
             note: note::Source::new(config.note.clone()),
@@ -62,21 +66,43 @@ impl Sources {
             showing: RefCell::default(),
             weather_fetched: Cell::new(None),
             _watch: RefCell::default(),
+            following: RefCell::default(),
             me: me.clone(),
         });
         let me = Rc::downgrade(&sources);
-        *sources._watch.borrow_mut() = Some(autark_common::watch::files(&[settings::file()], move || {
-            if let Some(sources) = me.upgrade() {
-                let settings = Settings::load();
-                if settings != sources.settings.get() {
-                    sources.settings.set(settings);
+        *sources._watch.borrow_mut() = Some(autark_common::watch::files(
+            &[settings::file()],
+            move || {
+                if let Some(sources) = me.upgrade() {
+                    let settings = Settings::load();
+                    if settings != sources.settings.get() {
+                        sources.settings.set(settings);
+                    }
                 }
-            }
-        }));
-        if config.suggestions {
-            glib::spawn_future_local(follow_suggestions(Rc::downgrade(&sources)));
-        }
+            },
+        ));
+        sources.set_suggestions(config.suggestions);
         sources
+    }
+
+    /// Starts or stops following Kith's suggestions. Off, the widget shows none.
+    pub fn set_suggestions(&self, on: bool) {
+        let mut following = self.following.borrow_mut();
+        match (on, following.is_some()) {
+            (true, false) => {
+                *following = Some(glib::spawn_future_local(follow_suggestions(
+                    self.me.clone(),
+                )));
+            }
+            (false, true) => {
+                if let Some(task) = following.take() {
+                    task.abort();
+                }
+                drop(following);
+                self.suggestion.set(None);
+            }
+            _ => {}
+        }
     }
 
     /// Starts or stops reading for the centre's Widgets view.
@@ -98,6 +124,7 @@ impl Sources {
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let system = zbus::Connection::system().await;
+            let session = zbus::Connection::session().await;
             loop {
                 let Some(sources) = me.upgrade() else { return };
                 if let Ok(system) = &system {
@@ -109,9 +136,17 @@ impl Sources {
                         }
                     }
                 }
+                if let Ok(session) = &session {
+                    match kith::tasks(session).await {
+                        Ok(tasks) => sources.tasks.set(tasks),
+                        Err(err) => eprintln!("notifyd: listing Kith's task timers: {err}"),
+                    }
+                }
                 drop(sources);
                 let wait = std::pin::pin!(glib::timeout_future(REFRESH));
-                if let futures_util::future::Either::Right(_) = futures_util::future::select(wait, std::pin::pin!(stopped.recv())).await {
+                if let futures_util::future::Either::Right(_) =
+                    futures_util::future::select(wait, std::pin::pin!(stopped.recv())).await
+                {
                     return;
                 }
             }
@@ -127,7 +162,11 @@ impl Sources {
             self.weather.set(None);
             return;
         };
-        if self.weather_fetched.get().is_some_and(|at| at.elapsed() < WEATHER_EVERY) {
+        if self
+            .weather_fetched
+            .get()
+            .is_some_and(|at| at.elapsed() < WEATHER_EVERY)
+        {
             return;
         }
         self.weather_fetched.set(Some(Instant::now()));
@@ -155,12 +194,31 @@ impl Sources {
     }
 
     fn answer(&self, answer: kith::Answer) {
-        let Some(suggestion) = self.suggestion.get() else { return };
+        let Some(suggestion) = self.suggestion.get() else {
+            return;
+        };
         self.suggestion.set(None);
         glib::spawn_future_local(async move {
-            let answered = async { kith::AiProxy::new(&zbus::Connection::session().await?).await?.answer_suggestion(suggestion.entry, answer.word()).await };
-            match answered.await {
-                Ok(result) if !result.is_empty() => eprintln!("notifyd: {}: {result}", suggestion.offer),
+            // Accepting runs the offer, so it is the card's approval at Kith's Gate, not a bus call.
+            let answered = if matches!(answer, kith::Answer::Accept) {
+                let entry = suggestion.entry;
+                gio::spawn_blocking(move || kith::accept(entry))
+                    .await
+                    .unwrap_or_else(|_| Err("asking Kith's Gate stopped".to_owned()))
+            } else {
+                async {
+                    kith::AiProxy::new(&zbus::Connection::session().await?)
+                        .await?
+                        .answer_suggestion(suggestion.entry, answer.word())
+                        .await
+                }
+                .await
+                .map_err(|err| err.to_string())
+            };
+            match answered {
+                Ok(result) if !result.is_empty() => {
+                    eprintln!("notifyd: {}: {result}", suggestion.offer)
+                }
                 Ok(_) => {}
                 Err(err) => eprintln!("notifyd: answering Kith's suggestion: {err}"),
             }
@@ -168,19 +226,28 @@ impl Sources {
     }
 }
 
-/// Reads Kith's open suggestions whenever they change, and every few minutes, since each stands only an hour.
+/// Reads Kith's open suggestions whenever its conversation changes, and every few minutes, since each
+/// stands only an hour.
 async fn follow_suggestions(sources: Weak<Sources>) {
     let followed = async {
         let connection = zbus::Connection::session().await?;
         let ai = kith::AiProxy::new(&connection).await?;
-        let mut changes = ai.receive_suggestions_changed().await?;
+        let mut changes = ai.receive_history_changed().await?;
         let mut states = ai.receive_state_changed().await?;
         if let (Some(sources), Ok(state)) = (sources.upgrade(), ai.state().await) {
-            sources.kith.set(autark_common::visor::State::from_word(&state));
+            sources
+                .kith
+                .set(autark_common::visor::State::from_word(&state));
         }
         loop {
-            let Some(live) = sources.upgrade() else { return Ok::<(), zbus::Error>(()) };
-            let found = ai.open_suggestions().await.ok().and_then(|json| kith::newest(&json));
+            let Some(live) = sources.upgrade() else {
+                return Ok::<(), zbus::Error>(());
+            };
+            let found = ai
+                .open_suggestions()
+                .await
+                .ok()
+                .and_then(|json| kith::newest(&json));
             if live.suggestion.get() != found {
                 live.suggestion.set(found);
             }
@@ -190,10 +257,19 @@ async fn follow_suggestions(sources: Weak<Sources>) {
                 let again = std::pin::pin!(glib::timeout_future(SUGGESTIONS_AGAIN));
                 let state = std::pin::pin!(states.next());
                 let changed = std::pin::pin!(changes.next());
-                match futures_util::future::select(futures_util::future::select(again, changed), state).await {
+                match futures_util::future::select(
+                    futures_util::future::select(again, changed),
+                    state,
+                )
+                .await
+                {
                     futures_util::future::Either::Right((Some(signal), _)) => {
-                        let Some(live) = sources.upgrade() else { return Ok(()) };
-                        live.kith.set(autark_common::visor::State::from_word(&signal.args()?.state));
+                        let Some(live) = sources.upgrade() else {
+                            return Ok(());
+                        };
+                        live.kith.set(autark_common::visor::State::from_word(
+                            &signal.args()?.state,
+                        ));
                     }
                     _ => break,
                 }
@@ -213,7 +289,12 @@ pub fn caption(text: &str) -> gtk::Label {
 }
 
 /// Shows `widget` while `shown` says so, rechecked whenever `settings` or `extra` changes.
-fn show_while<T: 'static>(widget: &impl IsA<gtk::Widget>, settings: &Shared<Settings>, extra: &Shared<T>, shown: impl Fn(&Settings, &T) -> bool + 'static) {
+fn show_while<T: 'static>(
+    widget: &impl IsA<gtk::Widget>,
+    settings: &Shared<Settings>,
+    extra: &Shared<T>,
+    shown: impl Fn(&Settings, &T) -> bool + 'static,
+) {
     let shown = Rc::new(shown);
     let (settings_now, extra_now) = (settings.clone(), extra.clone());
     let check = Rc::new(move |widget: &gtk::Widget| {
@@ -231,12 +312,21 @@ fn show_while<T: 'static>(widget: &impl IsA<gtk::Widget>, settings: &Shared<Sett
 pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
     let settings = &sources.settings;
     let clock = clock::view(&sources.now, false);
-    show_while(&clock, settings, settings, |settings, _| settings.shows("clock"));
+    show_while(&clock, settings, settings, |settings, _| {
+        settings.shows("clock")
+    });
 
     let batteries = battery::view(&sources.batteries);
-    show_while(&batteries, settings, &sources.batteries, |settings, batteries| settings.shows("battery") && !batteries.is_empty());
+    show_while(
+        &batteries,
+        settings,
+        &sources.batteries,
+        |settings, batteries| settings.shows("battery") && !batteries.is_empty(),
+    );
     let resources = resources::view(&sources.feed);
-    show_while(&resources, settings, settings, |settings, _| settings.shows("resources"));
+    show_while(&resources, settings, settings, |settings, _| {
+        settings.shows("resources")
+    });
     let pair = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     pair.set_homogeneous(true);
     pair.append(&batteries);
@@ -244,14 +334,24 @@ pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
 
     let weather = weather::view(&sources.weather);
     let me = Rc::downgrade(sources);
-    let kith = kith::view(&sources.suggestion, &sources.kith, move |answer| {
-        if let Some(sources) = me.upgrade() {
-            sources.answer(answer);
-        }
+    let kith = kith::view(
+        &sources.tasks,
+        &sources.now,
+        &sources.suggestion,
+        &sources.kith,
+        move |answer| {
+            if let Some(sources) = me.upgrade() {
+                sources.answer(answer);
+            }
+        },
+    );
+    show_while(&kith, settings, settings, |settings, _| {
+        settings.shows("kith")
     });
-    show_while(&kith, settings, settings, |settings, _| settings.shows("kith"));
     let note = note::view(&sources.note.note);
-    show_while(&note, settings, settings, |settings, _| settings.shows("note"));
+    show_while(&note, settings, settings, |settings, _| {
+        settings.shows("note")
+    });
 
     let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
     page.add_css_class("widgets");
@@ -266,9 +366,16 @@ pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
 }
 
 fn footer(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
-    let note = gtk::Label::builder().xalign(0.0).hexpand(true).wrap(true).build();
+    let note = gtk::Label::builder()
+        .xalign(0.0)
+        .hexpand(true)
+        .wrap(true)
+        .build();
     note.add_css_class("detail");
-    let edit = gtk::MenuButton::builder().label("Edit widgets").popover(&edit_popover(sources)).build();
+    let edit = gtk::MenuButton::builder()
+        .label("Edit widgets")
+        .popover(&edit_popover(sources))
+        .build();
     edit.add_css_class("edit");
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("footer");
@@ -276,7 +383,11 @@ fn footer(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
     footer.append(&edit);
     let has_location = sources.location.is_some();
     sources.settings.watch(&note, move |note, settings| {
-        note.set_label(if settings.weather && has_location { "Weather from Open-Meteo" } else { "Weather is off: it sends your location" });
+        note.set_label(if settings.weather && has_location {
+            "Weather from Open-Meteo"
+        } else {
+            "Weather is off: it sends your location"
+        });
     });
     (footer, edit)
 }
@@ -288,8 +399,15 @@ fn edit_popover(sources: &Rc<Sources>) -> gtk::Popover {
     list.add_css_class("edit-list");
     let settings = sources.settings.get();
     let row = |name: &str, active: bool, on_change: OnSwitch| {
-        let label = gtk::Label::builder().label(name).xalign(0.0).hexpand(true).build();
-        let switch = gtk::Switch::builder().active(active).valign(gtk::Align::Center).build();
+        let label = gtk::Label::builder()
+            .label(name)
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        let switch = gtk::Switch::builder()
+            .active(active)
+            .valign(gtk::Align::Center)
+            .build();
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         line.add_css_class("edit-row");
         line.append(&label);
@@ -328,11 +446,17 @@ fn edit_popover(sources: &Rc<Sources>) -> gtk::Popover {
     );
     if sources.location.is_none() {
         switch.set_sensitive(false);
-        weather.set_tooltip_text(Some("Set [weather] with your latitude and longitude in notifyd.toml first"));
+        weather.set_tooltip_text(Some(
+            "Set [weather] with your latitude and longitude in notifyd.toml first",
+        ));
     }
     list.append(&weather);
     list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let (desktop, _) = row("Show on desktop", settings.desktop, Box::new(|sources, on| sources.change_settings(|settings| settings.desktop = on)));
+    let (desktop, _) = row(
+        "Show on desktop",
+        settings.desktop,
+        Box::new(|sources, on| sources.change_settings(|settings| settings.desktop = on)),
+    );
     list.append(&desktop);
 
     let popover = gtk::Popover::builder().child(&list).build();
@@ -353,18 +477,25 @@ pub fn desktop(app: &gtk::Application, sources: &Rc<Sources>) -> gtk::Applicatio
     window.set_keyboard_mode(KeyboardMode::None);
     window.add_css_class("notifications");
     window.add_css_class("desktop-widgets");
+    crate::frost::mark(&window, false);
 
     let settings = &sources.settings;
     let clock = clock::view(&sources.now, true);
-    show_while(&clock, settings, settings, |settings, _| settings.shows("clock"));
+    show_while(&clock, settings, settings, |settings, _| {
+        settings.shows("clock")
+    });
     let note = note::desktop_view(&sources.note.note);
-    show_while(&note, settings, &sources.note.note, |settings, note| settings.shows("note") && note.is_some());
+    show_while(&note, settings, &sources.note.note, |settings, note| {
+        settings.shows("note") && note.is_some()
+    });
     let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
     column.set_size_request(344, -1);
     column.append(&clock);
     column.append(&note);
     window.set_child(Some(&column));
 
-    show_while(&window, settings, &sources.note.note, |settings, note| settings.desktop && (settings.shows("clock") || (settings.shows("note") && note.is_some())));
+    show_while(&window, settings, &sources.note.note, |settings, note| {
+        settings.desktop && (settings.shows("clock") || (settings.shows("note") && note.is_some()))
+    });
     window
 }

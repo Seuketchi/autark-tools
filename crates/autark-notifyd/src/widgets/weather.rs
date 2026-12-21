@@ -40,15 +40,34 @@ pub fn fetch(location: &Location) -> Result<Weather, String> {
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
         location.latitude, location.longitude
     );
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).build().into();
-    let text = agent.get(&url).call().map_err(|err| err.to_string())?.body_mut().read_to_string().map_err(|err| err.to_string())?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .into();
+    let text = agent
+        .get(&url)
+        .call()
+        .map_err(|err| err.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| err.to_string())?;
     let answer: Answer = serde_json::from_str(&text).map_err(|err| err.to_string())?;
     Ok(Weather {
         place: location.place.clone(),
         temperature: answer.current.temperature_2m,
         code: answer.current.weather_code,
-        high: answer.daily.temperature_2m_max.first().copied().unwrap_or(f64::NAN),
-        low: answer.daily.temperature_2m_min.first().copied().unwrap_or(f64::NAN),
+        high: answer
+            .daily
+            .temperature_2m_max
+            .first()
+            .copied()
+            .unwrap_or(f64::NAN),
+        low: answer
+            .daily
+            .temperature_2m_min
+            .first()
+            .copied()
+            .unwrap_or(f64::NAN),
     })
 }
 

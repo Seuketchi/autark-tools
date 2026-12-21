@@ -15,7 +15,10 @@ pub struct Address {
 
 impl Address {
     pub fn parse_list(value: &str) -> Vec<Address> {
-        split_addresses(value).into_iter().filter_map(|part| Address::parse(&part)).collect()
+        split_addresses(value)
+            .into_iter()
+            .filter_map(|part| Address::parse(&part))
+            .collect()
     }
 
     fn parse(text: &str) -> Option<Address> {
@@ -24,14 +27,24 @@ impl Address {
             && open < close
         {
             let name = decode_words(text[..open].trim().trim_matches('"'));
-            return Some(Address { name: name.trim().to_owned(), email: text[open + 1..close].trim().to_owned() });
+            return Some(Address {
+                name: name.trim().to_owned(),
+                email: text[open + 1..close].trim().to_owned(),
+            });
         }
-        text.contains('@').then(|| Address { name: String::new(), email: text.to_owned() })
+        text.contains('@').then(|| Address {
+            name: String::new(),
+            email: text.to_owned(),
+        })
     }
 
     /// The name if there is one, else the address.
     pub fn display(&self) -> &str {
-        if self.name.is_empty() { &self.email } else { &self.name }
+        if self.name.is_empty() {
+            &self.email
+        } else {
+            &self.name
+        }
     }
 }
 
@@ -82,7 +95,10 @@ pub struct Message {
 
 /// Headers (unfolded, names in lower case) and the body after them.
 fn split_message(raw: &[u8]) -> (Vec<(String, String)>, &[u8]) {
-    let (head, body) = match find(raw, b"\r\n\r\n").map(|at| (at, 4)).or_else(|| find(raw, b"\n\n").map(|at| (at, 2))) {
+    let (head, body) = match find(raw, b"\r\n\r\n")
+        .map(|at| (at, 4))
+        .or_else(|| find(raw, b"\n\n").map(|at| (at, 2)))
+    {
         Some((at, gap)) => (&raw[..at], &raw[at + gap..]),
         None => (raw, &raw[raw.len()..]),
     };
@@ -102,23 +118,40 @@ fn split_message(raw: &[u8]) -> (Vec<(String, String)>, &[u8]) {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
-    headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str()).unwrap_or_default()
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default()
 }
 
 /// `text/plain; charset=utf-8; name="a.txt"`: the type in lower case and the parameters.
 fn content_type(value: &str) -> (String, Vec<(String, String)>) {
     let mut parts = value.split(';');
     let kind = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-    let params = parts.filter_map(|part| part.split_once('=')).map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().trim_matches('"').to_owned())).collect();
+    let params = parts
+        .filter_map(|part| part.split_once('='))
+        .map(|(key, value)| {
+            (
+                key.trim().to_ascii_lowercase(),
+                value.trim().trim_matches('"').to_owned(),
+            )
+        })
+        .collect();
     (kind, params)
 }
 
 fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    params.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    params
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
 }
 
 /// Reads a whole message.
@@ -140,7 +173,11 @@ pub fn parse(raw: &[u8]) -> Message {
 
 /// Adds one part (and its children) to `message`.
 fn part(headers: &[(String, String)], body: &[u8], message: &mut Message) {
-    let (kind, params) = content_type(if header(headers, "content-type").is_empty() { "text/plain" } else { header(headers, "content-type") });
+    let (kind, params) = content_type(if header(headers, "content-type").is_empty() {
+        "text/plain"
+    } else {
+        header(headers, "content-type")
+    });
     if let Some(boundary) = param(&params, "boundary").filter(|_| kind.starts_with("multipart/")) {
         for child in multipart(body, boundary) {
             let (child_headers, child_body) = split_message(child);
@@ -151,10 +188,18 @@ fn part(headers: &[(String, String)], body: &[u8], message: &mut Message) {
     let data = decode_body(body, header(headers, "content-transfer-encoding"));
     let disposition = header(headers, "content-disposition");
     let (disposition_kind, disposition_params) = content_type(disposition);
-    let name = param(&disposition_params, "filename").or_else(|| param(&params, "name")).map(decode_words);
-    let attached = disposition_kind == "attachment" || (name.is_some() && !kind.starts_with("text/")) || (!kind.starts_with("text/") && !kind.starts_with("multipart/"));
+    let name = param(&disposition_params, "filename")
+        .or_else(|| param(&params, "name"))
+        .map(decode_words);
+    let attached = disposition_kind == "attachment"
+        || (name.is_some() && !kind.starts_with("text/"))
+        || (!kind.starts_with("text/") && !kind.starts_with("multipart/"));
     if attached {
-        message.attachments.push(Attachment { name: name.unwrap_or_else(|| "attachment".to_owned()), content_type: kind, data });
+        message.attachments.push(Attachment {
+            name: name.unwrap_or_else(|| "attachment".to_owned()),
+            content_type: kind,
+            data,
+        });
         return;
     }
     let text = decode_charset(&data, param(&params, "charset").unwrap_or("utf-8"));
@@ -190,7 +235,10 @@ fn multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         if let Some(line_end) = section.iter().position(|b| *b == b'\n') {
             section = &section[line_end + 1..];
         }
-        section = section.strip_suffix(b"\r\n").or_else(|| section.strip_suffix(b"\n")).unwrap_or(section);
+        section = section
+            .strip_suffix(b"\r\n")
+            .or_else(|| section.strip_suffix(b"\n"))
+            .unwrap_or(section);
         parts.push(section);
     }
     parts
@@ -199,7 +247,11 @@ fn multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
 fn decode_body(body: &[u8], encoding: &str) -> Vec<u8> {
     match encoding.trim().to_ascii_lowercase().as_str() {
         "base64" => {
-            let clean: Vec<u8> = body.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+            let clean: Vec<u8> = body
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
             STANDARD.decode(clean).unwrap_or_default()
         }
         "quoted-printable" => quoted_printable(body, false),
@@ -219,7 +271,10 @@ fn quoted_printable(input: &[u8], q: bool) -> Vec<u8> {
                     at += 3;
                 } else if input.get(at + 1) == Some(&b'\n') {
                     at += 2;
-                } else if let (Some(high), Some(low)) = (input.get(at + 1).and_then(|b| hex(*b)), input.get(at + 2).and_then(|b| hex(*b))) {
+                } else if let (Some(high), Some(low)) = (
+                    input.get(at + 1).and_then(|b| hex(*b)),
+                    input.get(at + 2).and_then(|b| hex(*b)),
+                ) {
                     out.push(high * 16 + low);
                     at += 3;
                 } else {
@@ -353,13 +408,25 @@ fn encode_word(text: &str) -> String {
 fn address_header(addresses: &[Address]) -> String {
     addresses
         .iter()
-        .map(|a| if a.name.is_empty() { a.email.clone() } else { format!("{} <{}>", encode_word(&a.name).replace('"', ""), a.email) })
+        .map(|a| {
+            if a.name.is_empty() {
+                a.email.clone()
+            } else {
+                format!("{} <{}>", encode_word(&a.name).replace('"', ""), a.email)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 fn wrap_base64(data: &[u8]) -> String {
-    STANDARD.encode(data).as_bytes().chunks(76).map(|chunk| String::from_utf8_lossy(chunk).into_owned()).collect::<Vec<_>>().join("\r\n")
+    STANDARD
+        .encode(data)
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join("\r\n")
 }
 
 /// The message as RFC 5322 text, CRLF line ends. The body goes out as UTF-8 in base64 when it isn't plain
@@ -381,15 +448,28 @@ pub fn build(message: &Outgoing) -> String {
     header("MIME-Version", "1.0");
     let body = |text: &str| -> (&'static str, String) {
         let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-        if text.is_ascii() { ("7bit", text) } else { ("base64", wrap_base64(text.as_bytes())) }
+        if text.is_ascii() {
+            ("7bit", text)
+        } else {
+            ("base64", wrap_base64(text.as_bytes()))
+        }
     };
     let (encoding, text) = body(&message.text);
     if message.attachments.is_empty() {
         out.push_str(&format!("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{text}\r\n"));
         return out;
     }
-    let boundary = format!("autark-{}", message.message_id.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>());
-    out.push_str(&format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"));
+    let boundary = format!(
+        "autark-{}",
+        message
+            .message_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+    );
+    out.push_str(&format!(
+        "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+    ));
     out.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{text}\r\n"));
     for attachment in &message.attachments {
         let name = encode_word(&attachment.name).replace('"', "'");
@@ -409,18 +489,32 @@ mod tests {
 
     #[test]
     fn addresses_with_names_commas_and_encoded_words() {
-        let list = Address::parse_list("\"Lovelace, Ada\" <ada@example.com>, =?utf-8?B?SsO8cmdlbg==?= <j@example.com>, bare@example.com");
+        let list = Address::parse_list(
+            "\"Lovelace, Ada\" <ada@example.com>, =?utf-8?B?SsO8cmdlbg==?= <j@example.com>, bare@example.com",
+        );
         assert_eq!(list.len(), 3);
-        assert_eq!((list[0].name.as_str(), list[0].email.as_str()), ("Lovelace, Ada", "ada@example.com"));
+        assert_eq!(
+            (list[0].name.as_str(), list[0].email.as_str()),
+            ("Lovelace, Ada", "ada@example.com")
+        );
         assert_eq!(list[1].name, "Jürgen");
         assert_eq!(list[2].display(), "bare@example.com");
     }
 
     #[test]
     fn encoded_words_join_and_decode() {
-        assert_eq!(decode_words("=?utf-8?Q?Caf=C3=A9_menu?= =?utf-8?Q?_today?="), "Café menu today");
-        assert_eq!(decode_words("Re: =?iso-8859-1?Q?caf=E9?= plain"), "Re: café plain");
-        assert_eq!(decode_words("no words = here =?broken"), "no words = here =?broken");
+        assert_eq!(
+            decode_words("=?utf-8?Q?Caf=C3=A9_menu?= =?utf-8?Q?_today?="),
+            "Café menu today"
+        );
+        assert_eq!(
+            decode_words("Re: =?iso-8859-1?Q?caf=E9?= plain"),
+            "Re: café plain"
+        );
+        assert_eq!(
+            decode_words("no words = here =?broken"),
+            "no words = here =?broken"
+        );
     }
 
     #[test]
@@ -431,12 +525,20 @@ mod tests {
         assert_eq!(message.from[0].name, "Ada");
         assert_eq!(message.text, "Café open");
         assert_eq!(message.html.as_deref(), Some("<p>Caf&eacute;</p>"));
-        assert_eq!(message.attachments, vec![Attachment { name: "a.pdf".into(), content_type: "application/pdf".into(), data: b"PDF".to_vec() }]);
+        assert_eq!(
+            message.attachments,
+            vec![Attachment {
+                name: "a.pdf".into(),
+                content_type: "application/pdf".into(),
+                data: b"PDF".to_vec()
+            }]
+        );
     }
 
     #[test]
     fn latin1_and_plain_messages() {
-        let mut raw = b"Subject: x\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf".to_vec();
+        let mut raw =
+            b"Subject: x\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf".to_vec();
         raw.push(0xe9);
         assert_eq!(parse(&raw).text, "café");
         assert_eq!(parse(b"Subject: only headers\n\nbody\n").text, "body\n");
@@ -445,13 +547,23 @@ mod tests {
     #[test]
     fn built_messages_read_back() {
         let out = Outgoing {
-            from: Address { name: "Ada Lovelace".into(), email: "ada@example.com".into() },
-            to: vec![Address { name: "Jürgen".into(), email: "j@example.com".into() }],
+            from: Address {
+                name: "Ada Lovelace".into(),
+                email: "ada@example.com".into(),
+            },
+            to: vec![Address {
+                name: "Jürgen".into(),
+                email: "j@example.com".into(),
+            }],
             subject: "Café plans".into(),
             text: "Meet at noon — café?\nBring notes.".into(),
             message_id: "<abc123@example.com>".into(),
             date: "Mon, 19 Oct 2026 09:00:00 +0000".into(),
-            attachments: vec![Attachment { name: "n.txt".into(), content_type: "text/plain".into(), data: b"hello".to_vec() }],
+            attachments: vec![Attachment {
+                name: "n.txt".into(),
+                content_type: "text/plain".into(),
+                data: b"hello".to_vec(),
+            }],
             ..Default::default()
         };
         let text = build(&out);
@@ -459,9 +571,17 @@ mod tests {
         let back = parse(text.as_bytes());
         assert_eq!(back.subject, "Café plans");
         assert_eq!(back.to[0].name, "Jürgen");
-        assert_eq!(back.text.replace("\r\n", "\n").trim_end(), "Meet at noon — café?\nBring notes.");
+        assert_eq!(
+            back.text.replace("\r\n", "\n").trim_end(),
+            "Meet at noon — café?\nBring notes."
+        );
         assert_eq!(back.attachments[0].data, b"hello");
-        let plain = build(&Outgoing { text: "hi".into(), subject: "s".into(), attachments: Vec::new(), ..out });
+        let plain = build(&Outgoing {
+            text: "hi".into(),
+            subject: "s".into(),
+            attachments: Vec::new(),
+            ..out
+        });
         assert!(plain.contains("Content-Transfer-Encoding: 7bit") && !plain.contains("multipart"));
     }
 }

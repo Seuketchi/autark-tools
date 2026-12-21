@@ -22,35 +22,65 @@ struct File {
 
 /// Opens `path`, which exists and is a file. Text only: a file that isn't UTF-8 is left alone.
 pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindow> {
-    let text = match std::fs::read(path).map_err(|err| err.to_string()).and_then(|bytes| String::from_utf8(bytes).map_err(|_| "it isn't UTF-8 text".to_owned())) {
+    let text = match std::fs::read(path)
+        .map_err(|err| err.to_string())
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "it isn't UTF-8 text".to_owned()))
+    {
         Ok(text) => text,
         Err(err) => {
             eprintln!("notes: {}: {err}", path.display());
             return None;
         }
     };
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let window = gtk::ApplicationWindow::builder().application(app).default_width(820).default_height(640).build();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let window = gtk::ApplicationWindow::builder()
+        .application(app)
+        .default_width(820)
+        .default_height(640)
+        .build();
     window.add_css_class("notes");
     window.add_css_class("file");
+    autark_common::app::adopt(&window);
     window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
     let buffer = gtk::TextBuffer::new(None);
     buffer.set_text(&text);
     buffer.set_enable_undo(true);
-    let view = gtk::TextView::builder().buffer(&buffer).monospace(true).wrap_mode(gtk::WrapMode::None).vexpand(true).build();
+    let view = gtk::TextView::builder()
+        .buffer(&buffer)
+        .monospace(true)
+        .wrap_mode(gtk::WrapMode::None)
+        .vexpand(true)
+        .build();
     view.add_css_class("code");
-    let scroller = gtk::ScrolledWindow::builder().vexpand(true).child(&view).build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .child(&view)
+        .build();
 
-    let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::Start).build();
+    let title = gtk::Label::builder()
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(pango::EllipsizeMode::Start)
+        .build();
     title.add_css_class("path");
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     bar.add_css_class("toolbar");
+    bar.add_css_class("app-header");
     bar.append(&title);
-    bar.append(&autark_common::chrome::controls(true));
+    autark_common::chrome::place_in_box(&bar, &autark_common::chrome::controls(true));
 
-    let find = gtk::SearchEntry::builder().placeholder_text("Find").hexpand(true).build();
-    let replace = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
+    let find = gtk::SearchEntry::builder()
+        .placeholder_text("Find")
+        .hexpand(true)
+        .build();
+    let replace = gtk::Entry::builder()
+        .placeholder_text("Replace with")
+        .hexpand(true)
+        .build();
     let previous = gtk::Button::from_icon_name("go-up-symbolic");
     let next = gtk::Button::from_icon_name("go-down-symbolic");
     let replace_one = gtk::Button::with_label("Replace");
@@ -58,25 +88,50 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
     let close_find = gtk::Button::from_icon_name("window-close-symbolic");
     let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     find_bar.add_css_class("find");
-    for widget in [find.upcast_ref::<gtk::Widget>(), replace.upcast_ref(), previous.upcast_ref(), next.upcast_ref(), replace_one.upcast_ref(), replace_all.upcast_ref(), close_find.upcast_ref()] {
+    for widget in [
+        find.upcast_ref::<gtk::Widget>(),
+        replace.upcast_ref(),
+        previous.upcast_ref(),
+        next.upcast_ref(),
+        replace_one.upcast_ref(),
+        replace_all.upcast_ref(),
+        close_find.upcast_ref(),
+    ] {
         find_bar.append(widget);
     }
     let revealer = gtk::Revealer::builder().child(&find_bar).build();
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.add_css_class("main");
     content.append(&gtk::WindowHandle::builder().child(&bar).build());
     content.append(&revealer);
     content.append(&scroller);
     window.set_child(Some(&content));
 
-    let file = Rc::new(File { window: window.clone(), buffer, view, path: path.to_owned(), name, dirty: Cell::new(false), matches: RefCell::default() });
+    let file = Rc::new(File {
+        window: window.clone(),
+        buffer,
+        view,
+        path: path.to_owned(),
+        name,
+        dirty: Cell::new(false),
+        matches: RefCell::default(),
+    });
     let retitle = {
         let file = file.clone();
         let title = title.clone();
         move || {
-            let shown = format!("{}{}", crate::window::display(&file.path), if file.dirty.get() { "  •" } else { "" });
+            let shown = format!(
+                "{}{}",
+                crate::window::display(&file.path),
+                if file.dirty.get() { "  •" } else { "" }
+            );
             title.set_text(&shown);
-            file.window.set_title(Some(&format!("{}{}", if file.dirty.get() { "• " } else { "" }, file.name)));
+            file.window.set_title(Some(&format!(
+                "{}{}",
+                if file.dirty.get() { "• " } else { "" },
+                file.name
+            )));
         }
     };
     retitle();
@@ -95,7 +150,9 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
         let file = file.clone();
         let retitle = retitle.clone();
         move || -> bool {
-            let text = file.buffer.text(&file.buffer.start_iter(), &file.buffer.end_iter(), true);
+            let text = file
+                .buffer
+                .text(&file.buffer.start_iter(), &file.buffer.end_iter(), true);
             match write(&file.path, &text) {
                 Ok(()) => {
                     file.dirty.set(false);
@@ -104,7 +161,10 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
                 }
                 Err(err) => {
                     eprintln!("notes: saving {}: {err}", file.path.display());
-                    let dialog = gtk::AlertDialog::builder().message("Couldn't save").detail(format!("{}: {err}", file.path.display())).build();
+                    let dialog = gtk::AlertDialog::builder()
+                        .message("Couldn't save")
+                        .detail(format!("{}: {err}", file.path.display()))
+                        .build();
                     dialog.show(Some(&file.window));
                     false
                 }
@@ -133,7 +193,11 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
                     if let Some((start, end)) = file.buffer.selection_bounds() {
                         find.set_text(&file.buffer.text(&start, &end, false));
                     }
-                    if key == gtk::gdk::Key::h { replace.grab_focus() } else { find.grab_focus() };
+                    if key == gtk::gdk::Key::h {
+                        replace.grab_focus()
+                    } else {
+                        find.grab_focus()
+                    };
                     glib::Propagation::Stop
                 }
                 (false, gtk::gdk::Key::Escape) if revealer.reveals_child() => {
@@ -209,14 +273,18 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
             let window = window.clone();
             let file = file.clone();
             let save = save.clone();
-            dialog.choose(Some(&window.clone()), gtk::gio::Cancellable::NONE, move |choice| {
-                match choice {
-                    Ok(2) if save() => file.dirty.set(false),
-                    Ok(1) => file.dirty.set(false),
-                    _ => return,
-                }
-                window.close();
-            });
+            dialog.choose(
+                Some(&window.clone()),
+                gtk::gio::Cancellable::NONE,
+                move |choice| {
+                    match choice {
+                        Ok(2) if save() => file.dirty.set(false),
+                        Ok(1) => file.dirty.set(false),
+                        _ => return,
+                    }
+                    window.close();
+                },
+            );
             glib::Propagation::Stop
         });
     }
@@ -232,12 +300,17 @@ impl File {
         let mut matches = Vec::new();
         if !query.is_empty() {
             let mut at = self.buffer.start_iter();
-            while let Some((start, end)) = at.forward_search(query, gtk::TextSearchFlags::CASE_INSENSITIVE, None) {
+            while let Some((start, end)) =
+                at.forward_search(query, gtk::TextSearchFlags::CASE_INSENSITIVE, None)
+            {
                 matches.push((start.offset(), end.offset()));
                 at = end;
             }
         }
-        let first = matches.iter().position(|(start, _)| *start >= from).or((!matches.is_empty()).then_some(0));
+        let first = matches
+            .iter()
+            .position(|(start, _)| *start >= from)
+            .or((!matches.is_empty()).then_some(0));
         *self.matches.borrow_mut() = matches;
         if let Some(index) = first {
             self.select(index);
@@ -245,10 +318,16 @@ impl File {
     }
 
     fn select(&self, index: usize) {
-        let Some((start, end)) = self.matches.borrow().get(index).copied() else { return };
-        let (start, end) = (self.buffer.iter_at_offset(start), self.buffer.iter_at_offset(end));
+        let Some((start, end)) = self.matches.borrow().get(index).copied() else {
+            return;
+        };
+        let (start, end) = (
+            self.buffer.iter_at_offset(start),
+            self.buffer.iter_at_offset(end),
+        );
         self.buffer.select_range(&start, &end);
-        self.view.scroll_to_iter(&mut start.clone(), 0.2, false, 0.0, 0.0);
+        self.view
+            .scroll_to_iter(&mut start.clone(), 0.2, false, 0.0, 0.0);
     }
 
     /// The next match (`1`) or the previous (`-1`) from the cursor, wrapping round.
@@ -260,9 +339,15 @@ impl File {
         let cursor = self.cursor();
         let matches = self.matches.borrow().clone();
         let index = if direction > 0 {
-            matches.iter().position(|(start, _)| *start > self.selection_start()).unwrap_or(0)
+            matches
+                .iter()
+                .position(|(start, _)| *start > self.selection_start())
+                .unwrap_or(0)
         } else {
-            matches.iter().rposition(|(start, _)| *start < self.selection_start().min(cursor)).unwrap_or(matches.len() - 1)
+            matches
+                .iter()
+                .rposition(|(start, _)| *start < self.selection_start().min(cursor))
+                .unwrap_or(matches.len() - 1)
         };
         self.select(index);
     }
@@ -272,7 +357,9 @@ impl File {
     }
 
     fn selection_start(&self) -> i32 {
-        self.buffer.selection_bounds().map_or_else(|| self.cursor(), |(start, _)| start.offset())
+        self.buffer
+            .selection_bounds()
+            .map_or_else(|| self.cursor(), |(start, _)| start.offset())
     }
 
     fn replace_selected(&self, query: &str, with: &str) {
@@ -281,7 +368,8 @@ impl File {
         {
             let at = start.offset();
             self.buffer.delete(&mut start, &mut end);
-            self.buffer.insert(&mut self.buffer.iter_at_offset(at), with);
+            self.buffer
+                .insert(&mut self.buffer.iter_at_offset(at), with);
             self.search(query, at + with.chars().count() as i32);
         } else {
             self.step(query, 1);
@@ -297,8 +385,12 @@ impl File {
         // One undo step for the lot, and from the end so earlier offsets hold.
         self.buffer.begin_user_action();
         for (start, end) in matches.into_iter().rev() {
-            self.buffer.delete(&mut self.buffer.iter_at_offset(start), &mut self.buffer.iter_at_offset(end));
-            self.buffer.insert(&mut self.buffer.iter_at_offset(start), with);
+            self.buffer.delete(
+                &mut self.buffer.iter_at_offset(start),
+                &mut self.buffer.iter_at_offset(end),
+            );
+            self.buffer
+                .insert(&mut self.buffer.iter_at_offset(start), with);
         }
         self.buffer.end_user_action();
     }
@@ -308,10 +400,14 @@ impl File {
 /// executable, a private file private) and writing through a symlink to the file it points at.
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let path = std::fs::canonicalize(path)?;
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let temporary = path.with_file_name(format!(".{name}.saving"));
     std::fs::write(&temporary, text)?;
-    let result = std::fs::set_permissions(&temporary, std::fs::metadata(&path)?.permissions()).and_then(|()| std::fs::rename(&temporary, &path));
+    let result = std::fs::set_permissions(&temporary, std::fs::metadata(&path)?.permissions())
+        .and_then(|()| std::fs::rename(&temporary, &path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }

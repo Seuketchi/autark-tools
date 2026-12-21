@@ -17,6 +17,11 @@ pub struct Lock {
 
 impl Default for Lock {
     fn default() -> Self {
-        Self { pam_service: "autark-lock".to_owned(), lock_on_sleep: true, fingerprint: true, notification_text: false }
+        Self {
+            pam_service: "autark-lock".to_owned(),
+            lock_on_sleep: true,
+            fingerprint: true,
+            notification_text: false,
+        }
     }
 }

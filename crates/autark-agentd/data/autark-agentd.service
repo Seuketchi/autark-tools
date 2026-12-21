@@ -1,0 +1,19 @@
+# For the autark repo: config/systemd/user/autark-agentd.service
+[Unit]
+Description=Track coding-agent turns and tokens from their logs (read-only)
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/autark-agentd
+Restart=on-failure
+RestartSec=10
+# It only reads the agents' logs under $HOME and talks to the session bus.
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=256M
+
+[Install]
+WantedBy=graphical-session.target

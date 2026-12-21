@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{bus, ui};
 
-#[zbus::proxy(interface = "org.autark.Displays1", default_service = "org.autark.Displays1", default_path = "/org/autark/Displays1")]
+#[zbus::proxy(
+    interface = "org.autark.Displays1",
+    default_service = "org.autark.Displays1",
+    default_path = "/org/autark/Displays1"
+)]
 trait Displays {
     fn list(&self) -> zbus::Result<String>;
     fn apply(&self, outputs: &str) -> zbus::Result<()>;
@@ -20,7 +24,11 @@ trait Displays {
     fn changed(&self, heads: &str) -> zbus::Result<()>;
 }
 
-#[zbus::proxy(interface = "org.freedesktop.login1.Session", default_service = "org.freedesktop.login1", default_path = "/org/freedesktop/login1/session/auto")]
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Session",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1/session/auto"
+)]
 trait Session {
     fn set_brightness(&self, subsystem: &str, name: &str, brightness: u32) -> zbus::Result<()>;
 }
@@ -38,12 +46,21 @@ struct Mode {
 
 impl Mode {
     fn text(&self) -> String {
-        format!("{}x{}@{:.2}", self.width, self.height, f64::from(self.refresh) / 1000.0)
+        format!(
+            "{}x{}@{:.2}",
+            self.width,
+            self.height,
+            f64::from(self.refresh) / 1000.0
+        )
     }
 
     fn hertz(&self) -> String {
         let hertz = f64::from(self.refresh) / 1000.0;
-        if (hertz - hertz.round()).abs() < 0.05 { format!("{hertz:.0} Hz") } else { format!("{hertz:.2} Hz") }
+        if (hertz - hertz.round()).abs() < 0.05 {
+            format!("{hertz:.0} Hz")
+        } else {
+            format!("{hertz:.2} Hz")
+        }
     }
 }
 
@@ -66,14 +83,21 @@ struct Head {
 
 impl Head {
     fn internal(&self) -> bool {
-        ["eDP", "LVDS", "DSI"].iter().any(|prefix| self.name.starts_with(prefix))
+        ["eDP", "LVDS", "DSI"]
+            .iter()
+            .any(|prefix| self.name.starts_with(prefix))
     }
 
     fn title(&self) -> String {
         if self.internal() {
             return "Built-in display".into();
         }
-        let name = [self.make.as_str(), self.model.as_str()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" ");
+        let name = [self.make.as_str(), self.model.as_str()]
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
         if !self.model.is_empty() {
             self.model.clone()
         } else if !name.is_empty() {
@@ -88,13 +112,20 @@ impl Head {
     /// "BOE NE160QDM-NY1 · 16″", or "Dell Inc. · 27″ · DisplayPort".
     fn details(&self) -> String {
         let mut parts = Vec::new();
-        let name = if self.internal() { format!("{} {}", self.make, self.model) } else { self.make.clone() };
+        let name = if self.internal() {
+            format!("{} {}", self.make, self.model)
+        } else {
+            self.make.clone()
+        };
         if !name.trim().is_empty() {
             parts.push(name.trim().to_owned());
         }
         let (width, height) = self.physical;
         if width > 0 && height > 0 {
-            parts.push(format!("{:.0}″", f64::from(width).hypot(f64::from(height)) / 25.4));
+            parts.push(format!(
+                "{:.0}″",
+                f64::from(width).hypot(f64::from(height)) / 25.4
+            ));
         }
         let connector = self.name.split('-').next().unwrap_or_default();
         let kind = match connector {
@@ -112,14 +143,30 @@ impl Head {
 
     /// Size on the desktop in logical pixels, as it is now.
     fn logical(&self) -> (i32, i32) {
-        let Some(mode) = &self.mode else { return (0, 0) };
-        let (width, height) = if self.transform.ends_with("90") || self.transform.ends_with("270") { (mode.height, mode.width) } else { (mode.width, mode.height) };
+        let Some(mode) = &self.mode else {
+            return (0, 0);
+        };
+        let (width, height) = if self.transform.ends_with("90") || self.transform.ends_with("270") {
+            (mode.height, mode.width)
+        } else {
+            (mode.width, mode.height)
+        };
         let scale = self.scale.max(0.25);
-        ((f64::from(width) / scale).round() as i32, (f64::from(height) / scale).round() as i32)
+        (
+            (f64::from(width) / scale).round() as i32,
+            (f64::from(height) / scale).round() as i32,
+        )
     }
 
     fn output(&self) -> Output {
-        Output { id: self.name.clone(), enabled: self.enabled, mode: self.mode.as_ref().map(Mode::text), position: (self.x, self.y), scale: self.scale, transform: self.transform.clone() }
+        Output {
+            id: self.name.clone(),
+            enabled: self.enabled,
+            mode: self.mode.as_ref().map(Mode::text),
+            position: (self.x, self.y),
+            scale: self.scale,
+            transform: self.transform.clone(),
+        }
     }
 }
 
@@ -136,7 +183,12 @@ struct Output {
 }
 
 const SCALES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
-const ROTATIONS: [(&str, &str); 4] = [("normal", "Standard"), ("90", "90°"), ("180", "180°"), ("270", "270°")];
+const ROTATIONS: [(&str, &str); 4] = [
+    ("normal", "Standard"),
+    ("90", "90°"),
+    ("180", "180°"),
+    ("270", "270°"),
+];
 
 /// A monitor in the arrangement: where it's drawn, in pixels.
 struct Tile {
@@ -163,7 +215,10 @@ pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Display", None));
 
-    let area = gtk::DrawingArea::builder().hexpand(true).content_height(150).build();
+    let area = gtk::DrawingArea::builder()
+        .hexpand(true)
+        .content_height(150)
+        .build();
     let fixed = gtk::Fixed::new();
     let overlay = gtk::Overlay::builder().child(&area).build();
     overlay.add_overlay(&fixed);
@@ -224,7 +279,10 @@ async fn watch(display: Rc<Display>) {
     let (proxy, mut changes, json) = match connected.await {
         Ok(connected) => connected,
         Err(error) => {
-            display.fail(&bus::message(error, "The displays daemon (autark-displays)"));
+            display.fail(&bus::message(
+                error,
+                "The displays daemon (autark-displays)",
+            ));
             return;
         }
     };
@@ -245,7 +303,9 @@ impl Display {
     }
 
     fn update(self: &Rc<Self>, json: &str) {
-        let Ok(heads) = serde_json::from_str::<Vec<Head>>(json) else { return };
+        let Ok(heads) = serde_json::from_str::<Vec<Head>>(json) else {
+            return;
+        };
         if *self.heads.borrow() == heads && !self.tiles.borrow().is_empty() {
             return;
         }
@@ -253,8 +313,13 @@ impl Display {
             let mut selected = self.selected.borrow_mut();
             if !heads.iter().any(|head| head.name == *selected) {
                 // The built-in panel first, as it's the one nearest.
-                *selected =
-                    heads.iter().find(|head| head.internal() && head.enabled).or_else(|| heads.iter().find(|head| head.enabled)).or(heads.first()).map(|head| head.name.clone()).unwrap_or_default();
+                *selected = heads
+                    .iter()
+                    .find(|head| head.internal() && head.enabled)
+                    .or_else(|| heads.iter().find(|head| head.enabled))
+                    .or(heads.first())
+                    .map(|head| head.name.clone())
+                    .unwrap_or_default();
             }
         }
         *self.heads.borrow_mut() = heads;
@@ -290,17 +355,29 @@ impl Display {
             let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
             labels.set_vexpand(true);
             labels.set_valign(gtk::Align::Center);
-            let short = gtk::Label::new(Some(&if head.internal() { "Built-in".to_owned() } else { head.title() }));
+            let short = gtk::Label::new(Some(&if head.internal() {
+                "Built-in".to_owned()
+            } else {
+                head.title()
+            }));
             short.add_css_class("monitor-name");
             short.set_ellipsize(gtk::pango::EllipsizeMode::End);
             labels.append(&short);
             let (width, height) = head.logical();
-            let looks = gtk::Label::new(Some(&if head.enabled { format!("{width} × {height}") } else { "Off".into() }));
+            let looks = gtk::Label::new(Some(&if head.enabled {
+                format!("{width} × {height}")
+            } else {
+                "Off".into()
+            }));
             looks.add_css_class("monitor-size");
             labels.append(&looks);
             widget.append(&labels);
             self.fixed.put(&widget, 0.0, 0.0);
-            tiles.push(Tile { head: index, widget, rect: (0.0, 0.0, 0.0, 0.0) });
+            tiles.push(Tile {
+                head: index,
+                widget,
+                rect: (0.0, 0.0, 0.0, 0.0),
+            });
         }
         drop(heads);
         *self.tiles.borrow_mut() = tiles;
@@ -310,8 +387,14 @@ impl Display {
     /// Lays the tiles out to fit the area: monitors where they are on the desktop, switched-off ones after.
     fn place(&self) {
         let heads = self.heads.borrow();
-        let (area_width, area_height) = (f64::from(self.area.width().max(300)), f64::from(self.area.height().max(150)));
-        let on: Vec<&Head> = heads.iter().filter(|head| head.enabled && head.mode.is_some()).collect();
+        let (area_width, area_height) = (
+            f64::from(self.area.width().max(300)),
+            f64::from(self.area.height().max(150)),
+        );
+        let on: Vec<&Head> = heads
+            .iter()
+            .filter(|head| head.enabled && head.mode.is_some())
+            .collect();
         let off = heads.iter().filter(|head| !head.enabled).count();
         let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for head in &on {
@@ -324,7 +407,8 @@ impl Display {
         }
         // Room for each switched-off monitor as a small 16:10 tile.
         let off_width = 1920 * off as i32;
-        let (total_width, total_height) = (f64::from(right - left + off_width), f64::from(bottom - top));
+        let (total_width, total_height) =
+            (f64::from(right - left + off_width), f64::from(bottom - top));
         let k = ((area_width - 60.0) / total_width).min((area_height - 34.0) / total_height);
         let origin_x = (area_width - total_width * k) / 2.0 - f64::from(left) * k;
         let origin_y = (area_height - total_height * k) / 2.0 - f64::from(top) * k;
@@ -335,9 +419,19 @@ impl Display {
             let head = &heads[tile.head];
             let rect = if head.enabled && head.mode.is_some() {
                 let (width, height) = head.logical();
-                (origin_x + f64::from(head.x) * k + 2.0, origin_y + f64::from(head.y) * k + 2.0, f64::from(width) * k - 4.0, f64::from(height) * k - 4.0)
+                (
+                    origin_x + f64::from(head.x) * k + 2.0,
+                    origin_y + f64::from(head.y) * k + 2.0,
+                    f64::from(width) * k - 4.0,
+                    f64::from(height) * k - 4.0,
+                )
             } else {
-                let rect = (next_off, origin_y + f64::from(top) * k, 1800.0 * k, 1125.0 * k);
+                let rect = (
+                    next_off,
+                    origin_y + f64::from(top) * k,
+                    1800.0 * k,
+                    1125.0 * k,
+                );
                 next_off += 1920.0 * k;
                 rect
             };
@@ -350,7 +444,8 @@ impl Display {
             if let Some(labels) = labels {
                 labels.set_visible(rect.3 >= 28.0);
             }
-            tile.widget.set_size_request(rect.2.max(24.0) as i32, rect.3.max(12.0) as i32);
+            tile.widget
+                .set_size_request(rect.2.max(24.0) as i32, rect.3.max(12.0) as i32);
             self.fixed.move_(&tile.widget, rect.0, rect.1);
             if head.name == *selected {
                 tile.widget.add_css_class("selected");
@@ -368,31 +463,49 @@ impl Display {
         gesture.connect_drag_begin({
             let (display, pressed) = (Rc::downgrade(self), pressed.clone());
             move |_, x, y| {
-                let Some(display) = display.upgrade() else { return };
+                let Some(display) = display.upgrade() else {
+                    return;
+                };
                 let tiles = display.tiles.borrow();
-                let hit = tiles.iter().find(|tile| x >= tile.rect.0 && x <= tile.rect.0 + tile.rect.2 && y >= tile.rect.1 && y <= tile.rect.1 + tile.rect.3);
+                let hit = tiles.iter().find(|tile| {
+                    x >= tile.rect.0
+                        && x <= tile.rect.0 + tile.rect.2
+                        && y >= tile.rect.1
+                        && y <= tile.rect.1 + tile.rect.3
+                });
                 pressed.set(hit.map(|tile| tile.head));
             }
         });
         gesture.connect_drag_update({
             let (display, pressed) = (Rc::downgrade(self), pressed.clone());
             move |gesture, dx, dy| {
-                let (Some(display), Some(index)) = (display.upgrade(), pressed.get()) else { return };
+                let (Some(display), Some(index)) = (display.upgrade(), pressed.get()) else {
+                    return;
+                };
                 if !display.movable(index) || dx.hypot(dy) <= 3.0 {
                     return;
                 }
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 let tiles = display.tiles.borrow();
                 if let Some(tile) = tiles.iter().find(|tile| tile.head == index) {
-                    display.fixed.move_(&tile.widget, tile.rect.0 + dx, tile.rect.1 + dy);
+                    display
+                        .fixed
+                        .move_(&tile.widget, tile.rect.0 + dx, tile.rect.1 + dy);
                 }
             }
         });
         gesture.connect_drag_end({
             let display = Rc::downgrade(self);
             move |_, dx, dy| {
-                let (Some(display), Some(index)) = (display.upgrade(), pressed.take()) else { return };
-                let name = display.heads.borrow().get(index).map(|head| head.name.clone()).unwrap_or_default();
+                let (Some(display), Some(index)) = (display.upgrade(), pressed.take()) else {
+                    return;
+                };
+                let name = display
+                    .heads
+                    .borrow()
+                    .get(index)
+                    .map(|head| head.name.clone())
+                    .unwrap_or_default();
                 display.select(&name);
                 if display.movable(index) && dx.hypot(dy) > 3.0 {
                     display.dropped(index, dx, dy);
@@ -405,14 +518,18 @@ impl Display {
     /// Whether a monitor can be dragged: it's on, and there's another on to put it against.
     fn movable(&self, index: usize) -> bool {
         let heads = self.heads.borrow();
-        heads.get(index).is_some_and(|head| head.enabled) && heads.iter().filter(|head| head.enabled).count() >= 2
+        heads.get(index).is_some_and(|head| head.enabled)
+            && heads.iter().filter(|head| head.enabled).count() >= 2
     }
 
     fn dropped(self: &Rc<Self>, index: usize, dx: f64, dy: f64) {
         let (k, _, _) = self.view.get();
         let mut heads = self.heads.borrow().clone();
         let size = heads[index].logical();
-        let wanted = (heads[index].x + (dx / k).round() as i32, heads[index].y + (dy / k).round() as i32);
+        let wanted = (
+            heads[index].x + (dx / k).round() as i32,
+            heads[index].y + (dy / k).round() as i32,
+        );
         let others: Vec<(i32, i32, i32, i32)> = heads
             .iter()
             .enumerate()
@@ -426,24 +543,35 @@ impl Display {
         (heads[index].x, heads[index].y) = (x, y);
         // The desktop starts at 0, 0.
         let enabled = heads.iter().filter(|head| head.enabled);
-        let (left, top) = enabled.fold((i32::MAX, i32::MAX), |(left, top), head| (left.min(head.x), top.min(head.y)));
+        let (left, top) = enabled.fold((i32::MAX, i32::MAX), |(left, top), head| {
+            (left.min(head.x), top.min(head.y))
+        });
         for head in heads.iter_mut().filter(|head| head.enabled) {
             (head.x, head.y) = (head.x - left, head.y - top);
         }
-        let outputs: Vec<Output> = heads.iter().filter(|head| head.enabled).map(Head::output).collect();
+        let outputs: Vec<Output> = heads
+            .iter()
+            .filter(|head| head.enabled)
+            .map(Head::output)
+            .collect();
         self.apply(outputs);
     }
 
     /// Sends outputs to the daemon; the tiles follow its `Changed`, or snap back on a refusal.
     fn apply(self: &Rc<Self>, outputs: Vec<Output>) {
-        let Some(proxy) = self.proxy.borrow().clone() else { return };
+        let Some(proxy) = self.proxy.borrow().clone() else {
+            return;
+        };
         let display = self.clone();
         glib::spawn_future_local(async move {
             let json = serde_json::to_string(&outputs).unwrap_or_default();
             match proxy.apply(&json).await {
                 Ok(()) => display.status.set_visible(false),
                 Err(error) => {
-                    display.fail(&bus::message(error, "The displays daemon (autark-displays)"));
+                    display.fail(&bus::message(
+                        error,
+                        "The displays daemon (autark-displays)",
+                    ));
                     display.place();
                     display.rows();
                 }
@@ -454,7 +582,15 @@ impl Display {
     /// Changes the chosen monitor and applies it.
     fn change(self: &Rc<Self>, change: impl FnOnce(&mut Head)) {
         let selected = self.selected.borrow().clone();
-        let Some(mut head) = self.heads.borrow().iter().find(|head| head.name == selected).cloned() else { return };
+        let Some(mut head) = self
+            .heads
+            .borrow()
+            .iter()
+            .find(|head| head.name == selected)
+            .cloned()
+        else {
+            return;
+        };
         change(&mut head);
         self.apply(vec![head.output()]);
     }
@@ -464,19 +600,24 @@ impl Display {
         ui::clear(&self.monitor);
         let heads = self.heads.borrow();
         let selected = self.selected.borrow().clone();
-        let Some(head) = heads.iter().find(|head| head.name == selected).cloned() else { return };
+        let Some(head) = heads.iter().find(|head| head.name == selected).cloned() else {
+            return;
+        };
         let several = heads.len() > 1;
         drop(heads);
         let group = ui::group();
         let aside = gtk::Label::new(Some(&head.details()));
-        self.monitor.append(&ui::section(&head.title(), Some(&aside), &group));
+        self.monitor
+            .append(&ui::section(&head.title(), Some(&aside), &group));
 
         if several {
             let display = self.clone();
             let use_it = ui::switch(head.enabled, move |on| display.switched(on));
             group.append(&ui::row("Use this display", None, &use_it));
         }
-        let Some(mode) = head.mode.clone().filter(|_| head.enabled) else { return };
+        let Some(mode) = head.mode.clone().filter(|_| head.enabled) else {
+            return;
+        };
 
         // Resolutions, largest first, and the refresh rates of the one in use.
         let mut sizes: Vec<(i32, i32)> = Vec::new();
@@ -486,47 +627,107 @@ impl Display {
             }
         }
         sizes.sort_by_key(|(width, height)| std::cmp::Reverse((width * height, *width)));
-        let values: Vec<String> = sizes.iter().map(|(width, height)| format!("{width}x{height}")).collect();
-        let labels: Vec<String> = sizes.iter().map(|(width, height)| format!("{width} × {height}")).collect();
-        let options: Vec<(&str, &str)> = values.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
+        let values: Vec<String> = sizes
+            .iter()
+            .map(|(width, height)| format!("{width}x{height}"))
+            .collect();
+        let labels: Vec<String> = sizes
+            .iter()
+            .map(|(width, height)| format!("{width} × {height}"))
+            .collect();
+        let options: Vec<(&str, &str)> = values
+            .iter()
+            .map(String::as_str)
+            .zip(labels.iter().map(String::as_str))
+            .collect();
         let modes = head.modes.clone();
         let refresh = mode.refresh;
         let display = self.clone();
-        let resolution = ui::choice(&options, &format!("{}x{}", mode.width, mode.height), move |value| {
-            let Some((width, height)) = value.split_once('x').and_then(|(width, height)| Some((width.parse::<i32>().ok()?, height.parse::<i32>().ok()?))) else { return };
-            // Keep the refresh rate where the new size has it, else take its fastest.
-            let same: Vec<&Mode> = modes.iter().filter(|offered| offered.width == width && offered.height == height).collect();
-            let Some(chosen) = same.iter().find(|offered| (offered.refresh - refresh).abs() <= 500).or_else(|| same.iter().max_by_key(|offered| offered.refresh)) else { return };
-            let chosen = (*chosen).clone();
-            display.change(|head| head.mode = Some(chosen));
-        });
+        let resolution = ui::choice(
+            &options,
+            &format!("{}x{}", mode.width, mode.height),
+            move |value| {
+                let Some((width, height)) = value.split_once('x').and_then(|(width, height)| {
+                    Some((width.parse::<i32>().ok()?, height.parse::<i32>().ok()?))
+                }) else {
+                    return;
+                };
+                // Keep the refresh rate where the new size has it, else take its fastest.
+                let same: Vec<&Mode> = modes
+                    .iter()
+                    .filter(|offered| offered.width == width && offered.height == height)
+                    .collect();
+                let Some(chosen) = same
+                    .iter()
+                    .find(|offered| (offered.refresh - refresh).abs() <= 500)
+                    .or_else(|| same.iter().max_by_key(|offered| offered.refresh))
+                else {
+                    return;
+                };
+                let chosen = (*chosen).clone();
+                display.change(|head| head.mode = Some(chosen));
+            },
+        );
         group.append(&ui::row("Resolution", None, &resolution));
 
-        let mut rates: Vec<Mode> = head.modes.iter().filter(|offered| offered.width == mode.width && offered.height == mode.height).cloned().collect();
+        let mut rates: Vec<Mode> = head
+            .modes
+            .iter()
+            .filter(|offered| offered.width == mode.width && offered.height == mode.height)
+            .cloned()
+            .collect();
         rates.sort_by_key(|offered| std::cmp::Reverse(offered.refresh));
         rates.dedup_by_key(|offered| offered.refresh);
         if rates.len() > 1 {
             let values: Vec<String> = rates.iter().map(|rate| rate.refresh.to_string()).collect();
             let labels: Vec<String> = rates.iter().map(Mode::hertz).collect();
-            let options: Vec<(&str, &str)> = values.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
-            let current = rates.iter().min_by_key(|rate| (rate.refresh - mode.refresh).abs()).map(|rate| rate.refresh.to_string()).unwrap_or_default();
+            let options: Vec<(&str, &str)> = values
+                .iter()
+                .map(String::as_str)
+                .zip(labels.iter().map(String::as_str))
+                .collect();
+            let current = rates
+                .iter()
+                .min_by_key(|rate| (rate.refresh - mode.refresh).abs())
+                .map(|rate| rate.refresh.to_string())
+                .unwrap_or_default();
             let display = self.clone();
             let refresh = ui::choice(&options, &current, move |value| {
-                let Some(chosen) = rates.iter().find(|rate| rate.refresh.to_string() == value).cloned() else { return };
+                let Some(chosen) = rates
+                    .iter()
+                    .find(|rate| rate.refresh.to_string() == value)
+                    .cloned()
+                else {
+                    return;
+                };
                 display.change(|head| head.mode = Some(chosen));
             });
             group.append(&ui::row("Refresh rate", None, &refresh));
         }
 
         let mut scales: Vec<f64> = SCALES.to_vec();
-        if !scales.iter().any(|scale| (scale - head.scale).abs() < 0.005) {
+        if !scales
+            .iter()
+            .any(|scale| (scale - head.scale).abs() < 0.005)
+        {
             scales.push(head.scale);
             scales.sort_by(f64::total_cmp);
         }
         let values: Vec<String> = scales.iter().map(|scale| format!("{scale}")).collect();
-        let labels: Vec<String> = scales.iter().map(|scale| format!("{:.0}%", scale * 100.0)).collect();
-        let options: Vec<(&str, &str)> = values.iter().map(String::as_str).zip(labels.iter().map(String::as_str)).collect();
-        let current = scales.iter().find(|scale| (*scale - head.scale).abs() < 0.005).map(|scale| format!("{scale}")).unwrap_or_default();
+        let labels: Vec<String> = scales
+            .iter()
+            .map(|scale| format!("{:.0}%", scale * 100.0))
+            .collect();
+        let options: Vec<(&str, &str)> = values
+            .iter()
+            .map(String::as_str)
+            .zip(labels.iter().map(String::as_str))
+            .collect();
+        let current = scales
+            .iter()
+            .find(|scale| (*scale - head.scale).abs() < 0.005)
+            .map(|scale| format!("{scale}"))
+            .unwrap_or_default();
         let display = self.clone();
         let scale = ui::segmented(&options, &current, move |value| {
             if let Ok(scale) = value.parse::<f64>() {
@@ -540,7 +741,15 @@ impl Display {
         if head.internal() {
             if let Some(backlight) = &self.backlight {
                 let backlight = backlight.clone();
-                let slider = ui::slider(5.0, 100.0, 1.0, backlight.percent(), "☼", "☀", move |percent| backlight.set(percent));
+                let slider = ui::slider(
+                    5.0,
+                    100.0,
+                    1.0,
+                    backlight.percent(),
+                    "☼",
+                    "☀",
+                    move |percent| backlight.set(percent),
+                );
                 group.append(&ui::row("Brightness", None, &slider));
             }
         } else {
@@ -555,11 +764,23 @@ impl Display {
 
     /// Turns the chosen monitor on, to the right of the others at its preferred mode, or off.
     fn switched(self: &Rc<Self>, on: bool) {
-        let right = self.heads.borrow().iter().filter(|head| head.enabled).map(|head| head.x + head.logical().0).max().unwrap_or(0);
+        let right = self
+            .heads
+            .borrow()
+            .iter()
+            .filter(|head| head.enabled)
+            .map(|head| head.x + head.logical().0)
+            .max()
+            .unwrap_or(0);
         self.change(|head| {
             head.enabled = on;
             if on {
-                head.mode = head.modes.iter().find(|mode| mode.preferred).or(head.modes.first()).cloned();
+                head.mode = head
+                    .modes
+                    .iter()
+                    .find(|mode| mode.preferred)
+                    .or(head.modes.first())
+                    .cloned();
                 (head.x, head.y) = (right, 0);
                 if head.scale <= 0.0 {
                     head.scale = 1.0;
@@ -573,21 +794,39 @@ impl Display {
 /// it, without covering any; lined up with that monitor's top, bottom or middle when close.
 fn snap(size: (i32, i32), wanted: (i32, i32), others: &[(i32, i32, i32, i32)]) -> (i32, i32) {
     let (width, height) = size;
-    let overlaps = |(x, y): (i32, i32)| others.iter().any(|&(ox, oy, ow, oh)| x < ox + ow && ox < x + width && y < oy + oh && oy < y + height);
+    let overlaps = |(x, y): (i32, i32)| {
+        others.iter().any(|&(ox, oy, ow, oh)| {
+            x < ox + ow && ox < x + width && y < oy + oh && oy < y + height
+        })
+    };
     let mut candidates = Vec::new();
     for &(ox, oy, ow, oh) in others {
         let free_y = wanted.1.clamp(oy - height + 1, oy + oh - 1);
         let free_x = wanted.0.clamp(ox - width + 1, ox + ow - 1);
         let align = |free: i32, start: i32, length: i32, own: i32| {
             let threshold = (own.min(length) / 10).max(1);
-            [start, start + length - own, start + (length - own) / 2].into_iter().filter(|line| (free - line).abs() <= threshold).min_by_key(|line| (free - line).abs()).unwrap_or(free)
+            [start, start + length - own, start + (length - own) / 2]
+                .into_iter()
+                .filter(|line| (free - line).abs() <= threshold)
+                .min_by_key(|line| (free - line).abs())
+                .unwrap_or(free)
         };
         let y = align(free_y, oy, oh, height);
         let x = align(free_x, ox, ow, width);
-        candidates.extend([(ox + ow, y), (ox - width, y), (x, oy + oh), (x, oy - height)]);
+        candidates.extend([
+            (ox + ow, y),
+            (ox - width, y),
+            (x, oy + oh),
+            (x, oy - height),
+        ]);
     }
-    let distance = |(x, y): (i32, i32)| (i64::from(x - wanted.0)).pow(2) + (i64::from(y - wanted.1)).pow(2);
-    candidates.into_iter().filter(|candidate| !overlaps(*candidate)).min_by_key(|candidate| distance(*candidate)).unwrap_or(wanted)
+    let distance =
+        |(x, y): (i32, i32)| (i64::from(x - wanted.0)).pow(2) + (i64::from(y - wanted.1)).pow(2);
+    candidates
+        .into_iter()
+        .filter(|candidate| !overlaps(*candidate))
+        .min_by_key(|candidate| distance(*candidate))
+        .unwrap_or(wanted)
 }
 
 /// The laptop's backlight, set through logind.
@@ -609,7 +848,10 @@ impl Backlight {
         glib::spawn_future_local(async move {
             let set = async {
                 let connection = bus::system().await?;
-                SessionProxy::new(&connection).await?.set_brightness("backlight", &name, value).await
+                SessionProxy::new(&connection)
+                    .await?
+                    .set_brightness("backlight", &name, value)
+                    .await
             };
             if let Err(error) = set.await {
                 eprintln!("settings: brightness: {error}");

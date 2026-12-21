@@ -1,0 +1,38 @@
+# systemd unit for the VPN helper, started by D-Bus on demand. openvpn is its child: stopping the helper stops the tunnels.
+[Unit]
+Description=Autark VPN helper (connect your own OpenVPN profiles)
+
+[Service]
+Type=dbus
+BusName=org.autark.Vpn1
+ExecStart=/usr/libexec/autark-vpn-helper
+User=root
+# Each tunnel's sanitised config, keys and management socket, readable by root alone.
+RuntimeDirectory=autark-vpn
+RuntimeDirectoryMode=0700
+# openvpn makes the tunnel and its routes (CAP_NET_ADMIN); the helper reads profiles in homes that aren't root's
+# (CAP_DAC_READ_SEARCH), and never writes there.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+# AF_UNIX for D-Bus (dns-updown talks to systemd-resolved) and the management socket, AF_NETLINK for routes.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources
+UMask=0077

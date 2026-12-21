@@ -1,0 +1,62 @@
+# Query parameters that only say where a click came from, and that a link works without. One per line, in lower case; a
+# name ending in * stands for every parameter that starts so. Lines starting with # and empty lines are ignored.
+#
+# Add your own in ~/.config/autark/tracking-params.txt (the same format). Only add what is certainly a tracker: a link that needs
+# a parameter to work stops working without it.
+
+# Google Analytics and Ads
+utm_*
+gclid
+gclsrc
+dclid
+gbraid
+wbraid
+_ga
+_gl
+# Facebook, Instagram, Messenger
+fbclid
+fb_action_ids
+fb_action_types
+fb_source
+fb_ref
+igshid
+igsh
+# Microsoft, Bing
+msclkid
+# Twitter / X
+twclid
+ref_src
+ref_url
+# TikTok, LinkedIn, Pinterest, Snapchat, Yandex, Reddit
+ttclid
+li_fat_id
+epik
+sccid
+yclid
+rdt_cid
+# Email marketing
+mc_cid
+mc_eid
+mkt_tok
+_hsenc
+_hsmi
+hsa_*
+vero_id
+vero_conv
+oly_enc_id
+oly_anon_id
+trk_contact
+trk_msg
+trk_module
+trk_sid
+sc_cid
+s_cid
+# Matomo / Piwik
+pk_*
+mtm_*
+piwik_*
+matomo_*
+# Others
+cmpid
+spm
+ocid

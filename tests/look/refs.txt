@@ -1,0 +1,58 @@
+# One public reference image per surface for compare.sh. Nothing from here is committed as a picture: compare.sh
+# fetches each URL into ~/.cache/autark-look/ and writes a side-by-side next to our screenshot.
+#
+# Format:  surface  url  [frame=N]      (# starts a note; frame=N picks that frame, counting from 1, of a GIF)
+# A surface may appear on several lines: compare.sh uses the first, and `compare.sh <surface> <n>` the n-th.
+# Apple's images are the real macOS UI as Apple's support pages show it (macOS Tahoe 26, light). They are looked at,
+# measured and drawn over by us; none is copied into this repository. Picked 2026-11-02.
+
+# The menu bar: 1146x310, left half the app menus, right half the status items and clock, over a blue wallpaper.
+# From https://support.apple.com/guide/mac-help/mchlp1446/26/mac/26
+bar        https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/62a24ce3b2745abaa8344ab3ce1d050f.png
+# A whole desktop with the bar, the dock and the Spotlight field (1144x745). Use it for the bar's full width too.
+bar        https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/fe66109d1c446abfb01861b47ef61791.png
+
+# The dock: its shelf, divider, recent apps and Trash (1144x320).
+# From https://support.apple.com/guide/mac-help/mh35859/26/mac/26
+dock       https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/4b2d563d0b7bfabac8dfb13fde101e57.png
+dock       https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/fe66109d1c446abfb01861b47ef61791.png
+
+# Spotlight: the empty capsule with no dimmed backdrop and the category buttons beside it (1144x745).
+# From https://support.apple.com/guide/mac-help/mchlp1008/26/mac/26
+launcher   https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/fe66109d1c446abfb01861b47ef61791.png
+
+# A notification banner at the top right with its action menu (852x734).
+# From https://support.apple.com/guide/mac-help/mh40609/26/mac/26
+notify     https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/dde97adb7f94b12c6996052a9ae96538.png
+
+# Control Center: the round tiles, the lit ones filled with the accent (1038x1374, annotated).
+# From https://support.apple.com/guide/mac-help/mchl50f94f8f/26/mac/26
+control    https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/5f1603a45534476fcfc0d06e26ee5b4e.png
+# Vorssaint's panels: the 18 px glass panel with cards, 12 px padding and the uppercase labels.
+panel      https://github.com/vorssaint/vorssaint-utils/raw/main/docs/assets/readme/panel-mixer.png
+panel      https://github.com/vorssaint/vorssaint-utils/raw/main/docs/assets/readme/panel-system.png
+panel      https://github.com/vorssaint/vorssaint-utils/raw/main/docs/assets/readme/panel-controls.png
+panel      https://github.com/vorssaint/vorssaint-utils/raw/main/docs/assets/readme/panel-utilities.png
+
+# The lock screen on a laptop (980x653, a photo in a frame): date and the big clock at the top, name and field below.
+# From https://www.apple.com/newsroom/2025/06/macos-tahoe-26-makes-the-mac-more-capable-productive-and-intelligent-than-ever/
+lock       https://www.apple.com/newsroom/images/2025/06/macos-tahoe-26-makes-the-mac-more-capable-productive-and-intelligent-than-ever/article/Apple-WWDC25-macOS-Tahoe-26-Lock-Screen-250609_big.jpg.large.jpg
+
+# System Settings, Appearance pane: translucent sidebar, capsule search, coloured tiles, accent row, inset cards,
+# window dots at the top left (1144x1224).
+# From https://support.apple.com/guide/mac-help/change-system-settings-mh15217/26/mac/26
+settings   https://help.apple.com/assets/69DD569682238CF8EC0621E2/69DD569982238CF8EC0621E9/en_US/1a55c8ea0fef87ffd5215a0ef88a615c.png
+settings   https://github.com/vorssaint/vorssaint-utils/raw/main/docs/assets/readme/features-hub.png
+
+# The window switcher: a dark glass tray, light edge, accent ring on the current one (a GIF, frame 20).
+switcher   https://github.com/vorssaint/vorssaint-utils/raw/main/docs/assets/readme/window-switcher.gif frame=20
+
+# The wallpaper, for mood only (never its shapes): Apple's Tahoe hero image, a laptop showing the blue wave (a photo).
+# From https://www.apple.com/newsroom/2025/06/macos-tahoe-26-makes-the-mac-more-capable-productive-and-intelligent-than-ever/
+wall       https://www.apple.com/newsroom/images/2025/06/macos-tahoe-26-makes-the-mac-more-capable-productive-and-intelligent-than-ever/article/Apple-WWDC25-macOS-Tahoe-26-hero-250609_big.jpg.large.jpg
+
+# The Island's module grid has no public picture: the owner's own screenshot is the reference (a 540 px card, five columns of
+# tiles with an icon, a name and a key-cap, three rows in view, dots at the right edge). Whoever has a public one adds a line here.
+
+# Not picked yet: osd (the macOS volume HUD; Apple's support pages don't show one) and the Island (Vorssaint's README
+# has no picture of it). Whoever needs one adds a line here.

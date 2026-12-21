@@ -8,8 +8,11 @@ use gtk::{gio, glib};
 
 fn main() -> glib::ExitCode {
     // Each run has its window; `HANDLES_OPEN` gives it the files from the command line.
-    let app = gtk::Application::builder().application_id("org.autark.Viewer").flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE).build();
-    app.connect_startup(|_| autark_common::theme::install(include_str!("viewer.css")));
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Viewer")
+        .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_startup(|_| autark_common::app::install(include_str!("viewer.css")));
     app.connect_activate(|app| view::Viewer::new(app).window.present());
     app.connect_open(|app, files, _| {
         for file in files {

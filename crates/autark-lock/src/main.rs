@@ -5,9 +5,13 @@
 //! If this process dies while locked, the compositor keeps the screen locked.
 
 mod auth;
+mod backdrop;
+mod blur;
 mod config;
 mod daemon;
 mod fingerprint;
+mod frost;
+mod getty;
 mod notifications;
 
 use std::cell::{Cell, RefCell};
@@ -43,7 +47,10 @@ fn main() -> glib::ExitCode {
     }
     // Locking with no PAM service would leave no way back in.
     if !Path::new("/etc/pam.d").join(&config.pam_service).exists() {
-        eprintln!("lock: not locking: /etc/pam.d/{} doesn't exist, so no password could unlock", config.pam_service);
+        eprintln!(
+            "lock: not locking: /etc/pam.d/{} doesn't exist, so no password could unlock",
+            config.pam_service
+        );
         return glib::ExitCode::FAILURE;
     }
 
@@ -73,11 +80,20 @@ impl User {
             .lines()
             .map(|line| line.split(':').collect::<Vec<_>>())
             .find(|fields| fields.first() == Some(&name.as_str()))
-            .and_then(|fields| fields.get(4).map(|gecos| gecos.split(',').next().unwrap_or("").to_owned()))
+            .and_then(|fields| {
+                fields
+                    .get(4)
+                    .map(|gecos| gecos.split(',').next().unwrap_or("").to_owned())
+            })
             .filter(|full| !full.is_empty())
             .unwrap_or_else(|| name.clone());
-        let avatar = Some(format!("/var/lib/AccountsService/icons/{name}")).filter(|path| Path::new(path).is_file());
-        Self { name, display_name, avatar }
+        let avatar = Some(format!("/var/lib/AccountsService/icons/{name}"))
+            .filter(|path| Path::new(path).is_file());
+        Self {
+            name,
+            display_name,
+            avatar,
+        }
     }
 }
 
@@ -174,7 +190,9 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
                     lock.hint(FINGERPRINT_HINT);
                 }
                 fingerprint::Event::Matched => lock.instance.unlock(),
-                fingerprint::Event::NotRecognised => lock.hint("Fingerprint not recognised. Try again"),
+                fingerprint::Event::NotRecognised => {
+                    lock.hint("Fingerprint not recognised. Try again")
+                }
                 fingerprint::Event::GaveUp => {
                     *lock.idle_hint.borrow_mut() = PASSWORD_HINT;
                     lock.hint("Fingerprint unavailable. Type your password");
@@ -203,7 +221,11 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     let notifications = gtk::Box::new(gtk::Orientation::Vertical, 8);
     notifications.add_css_class("notifications");
     notifications.set_halign(gtk::Align::Center);
-    notifications::fill(&notifications, &lock.groups.borrow(), lock.config.notification_text);
+    notifications::fill(
+        &notifications,
+        &lock.groups.borrow(),
+        lock.config.notification_text,
+    );
     lock.notifications.borrow_mut().push(notifications.clone());
     // Between the clock and the form, taking only the room left: on a short screen the cards that
     // don't fit are left out rather than drawn over the form.
@@ -227,7 +249,14 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
             picture.upcast()
         }
         None => {
-            let initial = lock.user.display_name.chars().next().unwrap_or('?').to_uppercase().to_string();
+            let initial = lock
+                .user
+                .display_name
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
             gtk::Label::new(Some(&initial)).upcast()
         }
     };
@@ -236,7 +265,10 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     let name = gtk::Label::new(Some(&lock.user.display_name));
     name.add_css_class("name");
 
-    let entry = gtk::PasswordEntry::builder().placeholder_text("Password").hexpand(true).build();
+    let entry = gtk::PasswordEntry::builder()
+        .placeholder_text("Password")
+        .hexpand(true)
+        .build();
     let submit = gtk::Button::from_icon_name("go-next-symbolic");
     submit.add_css_class("submit");
     submit.set_tooltip_text(Some("Unlock"));
@@ -261,17 +293,31 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     power.add_css_class("power");
     power.set_halign(gtk::Align::End);
     power.set_valign(gtk::Align::End);
-    for (icon, label, restart) in [("system-reboot-symbolic", "Restart", true), ("system-shutdown-symbolic", "Shut down", false)] {
+    for (icon, label, restart) in [
+        ("system-reboot-symbolic", "Restart", true),
+        ("system-shutdown-symbolic", "Shut down", false),
+    ] {
         let button = gtk::Button::from_icon_name(icon);
         button.set_tooltip_text(Some(label));
         button.connect_clicked(move |_| {
             glib::spawn_future_local(async move {
                 let result = async {
                     let power = PowerProxy::new(&zbus::Connection::system().await?).await?;
-                    if restart { power.reboot(false).await } else { power.power_off(false).await }
+                    if restart {
+                        power.reboot(false).await
+                    } else {
+                        power.power_off(false).await
+                    }
                 };
                 if let Err(err) = result.await {
-                    eprintln!("lock: {}: {err}", if restart { "restarting" } else { "shutting down" });
+                    eprintln!(
+                        "lock: {}: {err}",
+                        if restart {
+                            "restarting"
+                        } else {
+                            "shutting down"
+                        }
+                    );
                 }
             });
         });
@@ -283,6 +329,9 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
     backdrop.add_css_class("backdrop");
     overlay.set_child(Some(&backdrop));
+    // Frost's blurred wallpaper, between the backdrop and the form. It is hidden under Linen.
+    let wallpaper = backdrop::area();
+    overlay.add_overlay(&wallpaper);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.append(&clock);
     column.append(&between);
@@ -300,7 +349,8 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
             entry.set_text("");
             entry.set_sensitive(false);
             hint.set_label("Checking…");
-            let (lock, entry, hint, field) = (lock.clone(), entry.clone(), hint.clone(), field.clone());
+            let (lock, entry, hint, field) =
+                (lock.clone(), entry.clone(), hint.clone(), field.clone());
             glib::spawn_future_local(async move {
                 let user = lock.user.name.clone();
                 if auth::check(lock.config.pam_service.clone(), user, password).await {
@@ -312,7 +362,9 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
                 entry.set_sensitive(true);
                 entry.grab_focus();
                 lock.checking.set(false);
-                glib::timeout_add_local_once(Duration::from_millis(600), move || field.remove_css_class("error"));
+                glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                    field.remove_css_class("error")
+                });
             });
         }
     };
@@ -328,6 +380,24 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
     let window = gtk::Window::new();
     window.add_css_class("lock-window");
     window.set_child(Some(&overlay));
+    // The look: the `frost` class, the blurred wallpaper, and Inter Display on the clock, only while the look is Frost.
+    frost::follow(&window, {
+        let (wallpaper, time) = (wallpaper.downgrade(), time.downgrade());
+        move |frost| {
+            if let Some(wallpaper) = wallpaper.upgrade() {
+                wallpaper.set_visible(frost);
+            }
+            if let Some(time) = time.upgrade()
+                && time.has_css_class(frost::DISPLAY) != frost
+            {
+                if frost {
+                    time.add_css_class(frost::DISPLAY);
+                } else {
+                    time.remove_css_class(frost::DISPLAY);
+                }
+            }
+        }
+    });
     window.connect_map(move |_| {
         entry.grab_focus();
     });

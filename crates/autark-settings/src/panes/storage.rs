@@ -1,8 +1,20 @@
 //! Storage: how full each mounted disk is, what the Trash and cache hold, and the biggest folders in your home. Sizes of
 //! folders are worked out in the background (`du` can take a while on a big disk), so the pane opens at once.
+//!
+//! Clean up: the Trash, the cache (`~/.cache`), and `autark-reclaim`, the cleaner behind the "Free up space" notice.
+//! The last two never delete on the first press: they work out what would go (the cache here, `autark-reclaim --auto` as
+//! the dry run it is by default), show it in a dialog, and delete only when that is confirmed. Deleting goes through
+//! `autark-reclaim`'s `fsx`, which works through directory descriptors and never follows a link, and leaves alone what
+//! `autark-reclaim` never deletes (keys, keyrings, git repositories).
 
-use std::path::PathBuf;
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
+
+use autark_reclaim::fsx::{Kind, Root};
+use autark_reclaim::plan::Env;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -15,12 +27,27 @@ pub fn build() -> gtk::Widget {
 
     let disks = ui::group();
     for disk in mounted() {
-        let fraction = if disk.size == 0 { 0.0 } else { disk.used as f64 / disk.size as f64 };
-        let bar = gtk::LevelBar::builder().min_value(0.0).max_value(1.0).value(fraction).width_request(220).valign(gtk::Align::Center).build();
+        let fraction = if disk.size == 0 {
+            0.0
+        } else {
+            disk.used as f64 / disk.size as f64
+        };
+        let bar = gtk::LevelBar::builder()
+            .min_value(0.0)
+            .max_value(1.0)
+            .value(fraction)
+            .width_request(220)
+            .valign(gtk::Align::Center)
+            .build();
         bar.add_offset_value("low", 0.8);
         bar.add_offset_value("high", 0.9);
         bar.add_offset_value("full", 1.0);
-        let note = format!("{} used of {} · {}", size(disk.used), size(disk.size), disk.kind);
+        let note = format!(
+            "{} used of {} · {}",
+            size(disk.used),
+            size(disk.size),
+            disk.kind
+        );
         disks.append(&ui::row(&disk.target, Some(&note), &bar));
     }
     column.append(&ui::section("Disks", None, &disks));
@@ -46,10 +73,56 @@ pub fn build() -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     line.append(&trash_size);
     line.append(&empty);
-    tidy.append(&ui::row("Trash", Some("Shared with Files and every app that moves things to the Trash"), &line));
+    tidy.append(&ui::row(
+        "Trash",
+        Some("Shared with Files and every app that moves things to the Trash"),
+        &line,
+    ));
     let cache_size = ui::value("Working it out…");
-    tidy.append(&ui::row("Caches", Some("~/.cache: thumbnails and downloads apps can fetch again"), &cache_size));
+    let result = ui::note("");
+    result.set_wrap(true);
+    result.set_visible(false);
+    let problem = ui::note("");
+    problem.add_css_class("error");
+    problem.set_wrap(true);
+    problem.set_visible(false);
+    let report: Report = {
+        let (result, problem) = (result.clone(), problem.clone());
+        Rc::new(move |outcome: Result<String, String>| {
+            result.set_visible(outcome.is_ok());
+            problem.set_visible(outcome.is_err());
+            match outcome {
+                Ok(text) => result.set_label(&text),
+                Err(text) => problem.set_label(&text),
+            }
+        })
+    };
+    let clear = ui::button("Clear…", {
+        let (home, cache_size, report) = (home.clone(), cache_size.clone(), report.clone());
+        move |button| {
+            clear_cache_flow(button, &home, &cache_size, &report);
+        }
+    });
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    line.append(&cache_size);
+    line.append(&clear);
+    tidy.append(&ui::row(
+        "Caches",
+        Some("~/.cache: thumbnails and downloads apps can fetch again. You see what goes before it does"),
+        &line,
+    ));
+    let free_up = ui::button("Free up…", {
+        let report = report.clone();
+        move |button| free_up_flow(button, RECLAIM, &report)
+    });
+    tidy.append(&ui::row(
+        "Free up space",
+        Some("Old downloads, build caches and other leftovers the cleaner (autark-reclaim) knows are safe. You see what goes before it does"),
+        &free_up,
+    ));
     column.append(&ui::section("Clean up", None, &tidy));
+    column.append(&result);
+    column.append(&problem);
 
     let biggest = ui::group();
     let waiting = ui::note("Looking at your home folder…");
@@ -65,7 +138,9 @@ pub fn build() -> gtk::Widget {
                 (trash_bytes, cache_bytes, children(&home))
             })
             .await;
-            let Ok((trash_bytes, cache_bytes, top)) = sizes else { return };
+            let Ok((trash_bytes, cache_bytes, top)) = sizes else {
+                return;
+            };
             if trash_bytes > 0 {
                 trash_size.set_label(&size(trash_bytes));
             } else {
@@ -92,7 +167,20 @@ struct Disk {
 /// The real mounted file systems, from `df`.
 fn mounted() -> Vec<Disk> {
     let output = Command::new("df")
-        .args(["-B1", "--output=target,size,used,fstype", "-x", "tmpfs", "-x", "devtmpfs", "-x", "efivarfs", "-x", "squashfs", "-x", "overlay"])
+        .args([
+            "-B1",
+            "--output=target,size,used,fstype",
+            "-x",
+            "tmpfs",
+            "-x",
+            "devtmpfs",
+            "-x",
+            "efivarfs",
+            "-x",
+            "squashfs",
+            "-x",
+            "overlay",
+        ])
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();
@@ -101,15 +189,31 @@ fn mounted() -> Vec<Disk> {
         .skip(1)
         .filter_map(|line| {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            let [target, total, used, kind] = parts[..] else { return None };
-            Some(Disk { target: target.to_owned(), size: total.parse().ok()?, used: used.parse().ok()?, kind: kind.to_owned() })
+            let [target, total, used, kind] = parts[..] else {
+                return None;
+            };
+            Some(Disk {
+                target: target.to_owned(),
+                size: total.parse().ok()?,
+                used: used.parse().ok()?,
+                kind: kind.to_owned(),
+            })
         })
         .collect()
 }
 
 fn folder_size(path: &std::path::Path) -> u64 {
-    let output = Command::new("du").args(["-sxb"]).arg(path).output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
-    output.split_whitespace().next().and_then(|bytes| bytes.parse().ok()).unwrap_or(0)
+    let output = Command::new("du")
+        .args(["-sxb"])
+        .arg(path)
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    output
+        .split_whitespace()
+        .next()
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Each folder directly in `home`, biggest first (hidden ones left out).
@@ -118,13 +222,743 @@ fn children(home: &std::path::Path) -> Vec<(String, u64)> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.'))
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), folder_size(&entry.path())))
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !entry.file_name().to_string_lossy().starts_with('.')
+        })
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                folder_size(&entry.path()),
+            )
+        })
         .collect();
-    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     found
 }
 
 fn size(bytes: u64) -> String {
     glib::format_size(bytes).to_string()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Asking first
+
+/// A question in a window of its own: nothing happens unless `go` is pressed. However the window goes without that
+/// (Cancel, Escape, the close button), `cancelled` is called, so the caller can let its button be pressed again.
+fn confirm(
+    parent: Option<gtk::Window>,
+    title: &str,
+    body: &str,
+    ok: &str,
+    go: impl FnOnce() + 'static,
+    cancelled: impl FnOnce() + 'static,
+) {
+    let window = gtk::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .default_width(420)
+        .build();
+    window.set_transient_for(parent.as_ref());
+    window.set_application(
+        parent
+            .as_ref()
+            .and_then(|parent| parent.application())
+            .as_ref(),
+    );
+    window.add_css_class("settings");
+    window.add_css_class("dialog");
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    column.add_css_class("page");
+    let heading = gtk::Label::builder().label(title).xalign(0.0).build();
+    heading.add_css_class("title");
+    column.append(&heading);
+    let text = ui::note(body);
+    text.set_wrap(true);
+    column.append(&text);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    buttons.append(&ui::button("Cancel", {
+        let window = window.downgrade();
+        move |_| {
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+        }
+    }));
+    let go = Rc::new(Cell::new(Some(go)));
+    let cancelled = Cell::new(Some(cancelled));
+    window.connect_close_request({
+        let go = go.clone();
+        move |_| {
+            // Closed with `go` still waiting: it was not confirmed.
+            if go.take().is_some()
+                && let Some(cancelled) = cancelled.take()
+            {
+                cancelled();
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    let confirm = ui::button(ok, {
+        let window = window.downgrade();
+        move |_| {
+            // Taken before the window closes, so closing it is not a cancel.
+            let go = go.take();
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+            if let Some(go) = go {
+                go();
+            }
+        }
+    });
+    confirm.add_css_class("suggested");
+    buttons.append(&confirm);
+    column.append(&buttons);
+    window.set_child(Some(&column));
+    window.present();
+}
+
+fn window_of(button: &gtk::Button) -> Option<gtk::Window> {
+    button.root().and_downcast::<gtk::Window>()
+}
+
+type Report = Rc<dyn Fn(Result<String, String>)>;
+
+/// The cache: work out what would go, ask, then clear it.
+fn clear_cache_flow(button: &gtk::Button, home: &Path, size_label: &gtk::Label, report: &Report) {
+    button.set_sensitive(false);
+    let (button, home, size_label, report) = (
+        button.clone(),
+        home.to_owned(),
+        size_label.clone(),
+        report.clone(),
+    );
+    glib::spawn_future_local(async move {
+        let looked = {
+            let home = home.clone();
+            gio::spawn_blocking(move || cache_plan(&home)).await
+        };
+        let plan = looked.unwrap_or_else(|_| Err("Looking at ~/.cache stopped".to_owned()));
+        let plan = match plan {
+            Ok(plan) if plan.removable() == 0 => {
+                report(Ok("There is nothing in ~/.cache to clear.".to_owned()));
+                button.set_sensitive(true);
+                return;
+            }
+            Ok(plan) => plan,
+            Err(error) => {
+                report(Err(error));
+                button.set_sensitive(true);
+                return;
+            }
+        };
+        let body = plan.describe();
+        let window = window_of(&button);
+        let reopen = {
+            let button = button.clone();
+            move || button.set_sensitive(true)
+        };
+        confirm(
+            window,
+            "Clear the cache?",
+            &body,
+            "Clear",
+            {
+                let button = button.clone();
+                move || {
+                    glib::spawn_future_local(async move {
+                        let home_for_size = home.clone();
+                        let cleared = gio::spawn_blocking(move || {
+                            let cleared = clear_cache(&home, &plan);
+                            (cleared, folder_size(&home_for_size.join(".cache")))
+                        })
+                        .await;
+                        match cleared {
+                            Ok((cleared, left)) => {
+                                size_label.set_label(&size(left));
+                                report(cleared.map(|done| done.describe()));
+                            }
+                            Err(_) => report(Err("Clearing ~/.cache stopped".to_owned())),
+                        }
+                        button.set_sensitive(true);
+                    });
+                }
+            },
+            reopen,
+        );
+        // The button stays off while the question is up and while the work runs: it comes back on cancel and when the
+        // work is over, so two runs can never overlap.
+    });
+}
+
+/// The cleaner: its dry run first, then its real run once that is confirmed. The real run plans again for itself, from
+/// the disk as it is then, so the dialog says what the cleaner is about to do and about how much, not an exact list.
+fn free_up_flow(button: &gtk::Button, program: &'static str, report: &Report) {
+    button.set_sensitive(false);
+    let (button, report) = (button.clone(), report.clone());
+    glib::spawn_future_local(async move {
+        let looked = gio::spawn_blocking(move || {
+            let dry = run_reclaim(program, false);
+            // The names are for the dialog only; without them it still says how much.
+            let auto = list_auto(program).unwrap_or_default();
+            (dry, auto)
+        })
+        .await;
+        let (dry, auto) = match looked {
+            Ok(looked) => looked,
+            Err(_) => (Err("The cleaner stopped".to_owned()), Vec::new()),
+        };
+        let summary = match dry {
+            Ok(summary) if summary.items == 0 => {
+                report(Ok("The cleaner found nothing to free up.".to_owned()));
+                button.set_sensitive(true);
+                return;
+            }
+            Ok(summary) => summary,
+            Err(error) => {
+                report(Err(error));
+                button.set_sensitive(true);
+                return;
+            }
+        };
+        let body = free_up_question(&summary, &auto);
+        let window = window_of(&button);
+        let reopen = {
+            let button = button.clone();
+            move || button.set_sensitive(true)
+        };
+        confirm(
+            window,
+            "Free up space?",
+            &body,
+            "Free up",
+            {
+                let button = button.clone();
+                move || {
+                    glib::spawn_future_local(async move {
+                        let applied = gio::spawn_blocking(move || run_reclaim(program, true)).await;
+                        let applied =
+                            applied.unwrap_or_else(|_| Err("The cleaner stopped".to_owned()));
+                        report(applied.and_then(|done| {
+                            if done.applied {
+                                Ok(format!(
+                                    "Freed {} by removing {}.",
+                                    done.size,
+                                    plural(done.items)
+                                ))
+                            } else {
+                                Err(format!(
+                                    "Nothing was removed: {}",
+                                    done.held
+                                        .unwrap_or_else(|| "the cleaner held back".to_owned())
+                                ))
+                            }
+                        }));
+                        button.set_sensitive(true);
+                    });
+                }
+            },
+            reopen,
+        );
+    });
+}
+
+/// What the dialog says. The numbers are from the dry run, and the real run looks again, so they are "about".
+fn free_up_question(summary: &Summary, auto: &[Listed]) -> String {
+    const SHOWN: usize = 5;
+    let mut text = format!(
+        "The cleaner will remove what its automatic rules allow at the moment you press Free up: about {} in {} now. \
+         These are the same things its timer may remove, never your documents, keys or git repositories, and it keeps a log in ~/.local/state/autark/reclaim.log.",
+        summary.size,
+        plural(summary.items)
+    );
+    if !auto.is_empty() {
+        text.push_str("\n\nFor example:");
+        for item in auto.iter().take(SHOWN) {
+            text.push_str(&format!("\n• {} ({})", item.label, item.size));
+        }
+        if auto.len() > SHOWN {
+            text.push_str(&format!("\n• and {} more", auto.len() - SHOWN));
+        }
+    }
+    text
+}
+
+fn plural(items: usize) -> String {
+    if items == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{items} items")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cache
+
+/// What is in `~/.cache`, one entry of its top level at a time, as looked at for the question.
+struct CacheEntry {
+    name: OsString,
+    bytes: u64,
+    dev: u64,
+    ino: u64,
+    /// Why this one will be left alone (it holds keys or a repository, or sits on another file system).
+    keep: Option<String>,
+}
+
+struct CachePlan {
+    entries: Vec<CacheEntry>,
+}
+
+impl CachePlan {
+    fn removable(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.keep.is_none())
+            .count()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|entry| entry.keep.is_none())
+            .map(|entry| entry.bytes)
+            .sum()
+    }
+
+    fn describe(&self) -> String {
+        let mut text = format!(
+            "{} in {} in ~/.cache will be deleted. Apps fetch again what they need, and may be slower the first time they start.",
+            size(self.bytes()),
+            plural(self.removable())
+        );
+        let kept = self.entries.len() - self.removable();
+        if kept > 0 {
+            text.push_str(&format!(" {} will be left alone.", plural(kept)));
+        }
+        text
+    }
+}
+
+struct Cleared {
+    freed: u64,
+    removed: usize,
+    left: usize,
+}
+
+impl Cleared {
+    fn describe(&self) -> String {
+        let mut text = format!(
+            "Cleared {} from ~/.cache ({}).",
+            size(self.freed),
+            plural(self.removed)
+        );
+        if self.left > 0 {
+            text.push_str(&format!(
+                " {} could not be removed and was left alone.",
+                plural(self.left)
+            ));
+        }
+        text
+    }
+}
+
+fn euid() -> u32 {
+    // SAFETY: `geteuid` takes nothing, cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
+}
+
+/// `~/.cache` as the cleaner would see it: the home must be sane (not root's, not `/`, ours), and the cache must be
+/// inside it. `None` if there is no cache.
+fn cache_root(home: &Path) -> Result<Option<(PathBuf, Root)>, String> {
+    let env =
+        Env::for_home(home, euid()).map_err(|error| format!("Not touching ~/.cache: {error}"))?;
+    let cache = match std::fs::canonicalize(env.home.join(".cache")) {
+        Ok(cache) => cache,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("~/.cache: {error}")),
+    };
+    if let Some(reason) = env.refuse(&cache) {
+        return Err(format!("Not touching ~/.cache: {reason}."));
+    }
+    let root = Root::open(&cache).map_err(|error| format!("~/.cache: {error}"))?;
+    Ok(Some((cache, root)))
+}
+
+/// The dry run: what is in the cache, and what would stay. Deletes nothing.
+fn cache_plan(home: &Path) -> Result<CachePlan, String> {
+    let Some((_, root)) = cache_root(home)? else {
+        return Ok(CachePlan {
+            entries: Vec::new(),
+        });
+    };
+    let children = root
+        .children()
+        .map_err(|error| format!("~/.cache: {error}"))?;
+    let entries = children
+        .into_iter()
+        .map(|child| {
+            let (bytes, keep) = if child.kind == Kind::Dir {
+                match root.scan(&child.name) {
+                    Ok(scan) => (scan.bytes, scan.forbidden),
+                    Err(error) => (child.bytes, Some(error.to_string())),
+                }
+            } else {
+                (child.bytes, None)
+            };
+            CacheEntry {
+                name: child.name,
+                bytes,
+                dev: child.dev,
+                ino: child.ino,
+                keep,
+            }
+        })
+        .collect();
+    Ok(CachePlan { entries })
+}
+
+/// Deletes what the dry run listed, each entry only if it is still the one that was listed.
+fn clear_cache(home: &Path, plan: &CachePlan) -> Result<Cleared, String> {
+    let Some((_, root)) = cache_root(home)? else {
+        return Ok(Cleared {
+            freed: 0,
+            removed: 0,
+            left: 0,
+        });
+    };
+    let mut done = Cleared {
+        freed: 0,
+        removed: 0,
+        left: 0,
+    };
+    for entry in plan.entries.iter().filter(|entry| entry.keep.is_none()) {
+        match root.remove(&entry.name, Some((entry.dev, entry.ino))) {
+            Ok(freed) => {
+                done.freed += freed;
+                done.removed += 1;
+            }
+            Err(error) => {
+                eprintln!(
+                    "settings: clearing {}: {error}",
+                    entry.name.to_string_lossy()
+                );
+                done.left += 1;
+            }
+        }
+    }
+    Ok(done)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cleaner
+
+const RECLAIM: &str = "autark-reclaim";
+
+/// The line `autark-reclaim --auto` ends with: `would free 1.2 GiB in 5 items`, or `freed ...` when it deleted.
+#[derive(Debug, PartialEq, Eq)]
+struct Summary {
+    applied: bool,
+    size: String,
+    items: usize,
+    /// Why a real run stayed a dry run, from its stderr.
+    held: Option<String>,
+}
+
+fn parse_summary(stdout: &str) -> Option<Summary> {
+    stdout.lines().rev().find_map(|line| {
+        let line = line
+            .trim()
+            .strip_prefix("autark-reclaim: ")
+            .unwrap_or(line.trim());
+        let (applied, rest) = match line.strip_prefix("would free ") {
+            Some(rest) => (false, rest),
+            None => (true, line.strip_prefix("freed ")?),
+        };
+        let (size, count) = rest.rsplit_once(" in ")?;
+        let items = count.strip_suffix(" items")?.parse().ok()?;
+        Some(Summary {
+            applied,
+            size: size.to_owned(),
+            items,
+            held: None,
+        })
+    })
+}
+
+/// One thing the cleaner could remove, from `--list`.
+#[derive(Debug, PartialEq, Eq)]
+struct Listed {
+    size: String,
+    label: String,
+}
+
+/// The AUTO lines of `autark-reclaim --list` (`auto<TAB>size<TAB>id<TAB>label`); the ASK ones need a confirm each, in the
+/// cleaner's own picker, and are not part of this.
+fn parse_list(stdout: &str) -> Vec<Listed> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            let (tier, size, _id, label) =
+                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            (tier == "auto").then(|| Listed {
+                size: size.to_owned(),
+                label: label.to_owned(),
+            })
+        })
+        .collect()
+}
+
+fn list_auto(program: &str) -> Option<Vec<Listed>> {
+    let output = Command::new(program).arg("--list").output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| parse_list(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Runs the cleaner's AUTO tier: a dry run, which only logs and says what it would free, or with `apply` the real one.
+fn run_reclaim(program: &str, apply: bool) -> Result<Summary, String> {
+    let mut command = Command::new(program);
+    command.arg("--auto");
+    if apply {
+        command.arg("--apply");
+    }
+    let output = command.output().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "The cleaner (autark-reclaim) isn't installed.".to_owned()
+        } else {
+            format!("Starting the cleaner: {error}")
+        }
+    })?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The last line: the cleaner says what held a real run back after the problems it found (one line each).
+    let note = stderr
+        .lines()
+        .map(|line| {
+            line.trim()
+                .strip_prefix("autark-reclaim: ")
+                .unwrap_or(line.trim())
+        })
+        .rfind(|line| !line.is_empty())
+        .map(str::to_owned);
+    if !output.status.success() {
+        return Err(format!(
+            "The cleaner failed: {}",
+            note.unwrap_or_else(|| output.status.to_string())
+        ));
+    }
+    let mut summary = parse_summary(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "The cleaner said something this version doesn't understand.".to_owned())?;
+    summary.held = note;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "autark-settings-storage-{name}-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, bytes: usize) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![b'x'; bytes]).unwrap();
+    }
+
+    #[test]
+    fn the_cleaners_last_line_is_read() {
+        assert_eq!(
+            parse_summary("autark-reclaim: would free 1.5 GiB in 3 items\n"),
+            Some(Summary {
+                applied: false,
+                size: "1.5 GiB".into(),
+                items: 3,
+                held: None
+            })
+        );
+        let done = parse_summary("noise\nautark-reclaim: freed 12 MiB in 1 items\n").unwrap();
+        assert!(done.applied && done.size == "12 MiB" && done.items == 1);
+        assert_eq!(parse_summary("autark-reclaim: something else\n"), None);
+        assert_eq!(parse_summary(""), None);
+    }
+
+    #[test]
+    fn only_the_automatic_items_are_listed_for_the_dialog() {
+        let listed = parse_list(
+            "auto\t1.2 GB\tcargo-registry-cache\tCargo's downloaded crates\nask\t4.0 GB\tdownloads\tDownloads\nauto\t35.0 MB\tthumbnails\tThumbnails\nnot a line\n",
+        );
+        assert_eq!(
+            listed,
+            [
+                Listed {
+                    size: "1.2 GB".into(),
+                    label: "Cargo's downloaded crates".into()
+                },
+                Listed {
+                    size: "35.0 MB".into(),
+                    label: "Thumbnails".into()
+                },
+            ]
+        );
+        let summary = Summary {
+            applied: false,
+            size: "1.2 GB".into(),
+            items: 2,
+            held: None,
+        };
+        let text = free_up_question(&summary, &listed);
+        assert!(
+            text.contains("about 1.2 GB in 2 items")
+                && text.contains("at the moment you press Free up")
+        );
+        assert!(text.contains("• Thumbnails (35.0 MB)") && !text.contains("Downloads"));
+        let many: Vec<Listed> = (0..8)
+            .map(|n| Listed {
+                size: "1 kB".into(),
+                label: format!("item {n}"),
+            })
+            .collect();
+        let text = free_up_question(&summary, &many);
+        assert!(text.contains("item 4") && !text.contains("item 5") && text.contains("and 3 more"));
+        assert!(!free_up_question(&summary, &[]).contains("For example"));
+    }
+
+    #[test]
+    fn a_real_run_that_was_held_back_says_why_in_the_last_line() {
+        let dir = temp("held");
+        let script = dir.join("held-reclaim");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'autark-reclaim: 00-autark.toml: a problem' >&2\necho 'autark-reclaim: not deleting anything: a contract has a problem' >&2\necho 'autark-reclaim: would free 1.0 GB in 2 items'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = run_reclaim(script.to_str().unwrap(), true).unwrap();
+        assert!(!held.applied);
+        assert_eq!(
+            held.held.as_deref(),
+            Some("not deleting anything: a contract has a problem")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_dry_run_deletes_nothing_and_the_clear_deletes_what_it_listed_in_the_temp_home_only() {
+        let home = temp("cache");
+        let cache = home.join(".cache");
+        write(&cache.join("thumbnails/a.png"), 4000);
+        write(&cache.join("mozilla/b"), 4000);
+        write(&cache.join("loose"), 100);
+        // Something that must never go, in a folder that would otherwise: it stays, and so does the folder.
+        write(&cache.join("tool/keyrings/login"), 10);
+        // Beside the cache, in the same home: not ours to touch.
+        write(&home.join("Documents/thesis.odt"), 500);
+        write(&home.join(".local/share/Trash/files/old"), 500);
+
+        let plan = cache_plan(&home).unwrap();
+        assert_eq!(plan.entries.len(), 4);
+        assert_eq!(plan.removable(), 3);
+        assert!(plan.bytes() >= 8000);
+        assert!(
+            plan.describe().contains("3 items")
+                && plan.describe().contains("1 item will be left alone")
+        );
+        // Looking deleted nothing.
+        assert!(
+            cache.join("thumbnails/a.png").exists() && cache.join("tool/keyrings/login").exists()
+        );
+
+        let done = clear_cache(&home, &plan).unwrap();
+        assert_eq!((done.removed, done.left), (3, 0));
+        assert!(
+            !cache.join("thumbnails").exists()
+                && !cache.join("mozilla").exists()
+                && !cache.join("loose").exists()
+        );
+        assert!(cache.join("tool/keyrings/login").exists());
+        assert!(home.join("Documents/thesis.odt").exists());
+        assert!(home.join(".local/share/Trash/files/old").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_entry_swapped_after_the_question_is_not_deleted() {
+        let home = temp("swapped");
+        let cache = home.join(".cache");
+        write(&cache.join("a/x"), 10);
+        let plan = cache_plan(&home).unwrap();
+        // The listed folder is replaced by another with the same name before "Clear" is pressed.
+        // (Moved aside, not deleted, so the new one cannot be handed the old one's inode number.)
+        std::fs::rename(cache.join("a"), cache.join("a.old")).unwrap();
+        write(&cache.join("a/precious"), 10);
+        let done = clear_cache(&home, &plan).unwrap();
+        assert_eq!((done.removed, done.left), (0, 1));
+        assert!(cache.join("a/precious").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_link_for_a_cache_is_followed_to_a_place_inside_home_only() {
+        let home = temp("linked");
+        write(&home.join("elsewhere/x"), 10);
+        std::os::unix::fs::symlink(home.join("elsewhere"), home.join(".cache")).unwrap();
+        // Inside the home and not one of the owner's folders: the cache is what the link points at.
+        assert_eq!(cache_plan(&home).unwrap().removable(), 1);
+        // Pointing at the owner's Documents: refused.
+        std::fs::remove_file(home.join(".cache")).unwrap();
+        write(&home.join("Documents/thesis.odt"), 10);
+        std::os::unix::fs::symlink(home.join("Documents"), home.join(".cache")).unwrap();
+        assert!(cache_plan(&home).is_err());
+        assert!(home.join("Documents/thesis.odt").exists());
+        // No cache at all is nothing to clear, not an error.
+        std::fs::remove_file(home.join(".cache")).unwrap();
+        assert_eq!(cache_plan(&home).unwrap().removable(), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_cleaner_is_asked_for_a_dry_run_first_and_for_deleting_only_when_told() {
+        let dir = temp("fake");
+        let log = dir.join("calls");
+        let script = dir.join("fake-reclaim");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in\n*--apply*) echo 'autark-reclaim: freed 2.0 GiB in 4 items';;\n*) echo 'autark-reclaim: would free 2.0 GiB in 4 items';;\nesac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = script.to_str().unwrap();
+        let dry = run_reclaim(program, false).unwrap();
+        assert!(!dry.applied && dry.items == 4);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "--auto\n");
+        let real = run_reclaim(program, true).unwrap();
+        assert!(real.applied && real.size == "2.0 GiB");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--auto\n--auto --apply\n"
+        );
+        assert!(
+            run_reclaim("/nonexistent/autark-reclaim", false)
+                .unwrap_err()
+                .contains("isn't installed")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -17,13 +17,19 @@ pub fn on(noon: i64, latitude: f64, longitude: f64) -> Sun {
     let julian = noon as f64 / 86400.0 + 2440587.5;
     let day = (julian - 2451545.0 + 0.0008 + longitude / 360.0).round();
     let mean_noon = day - longitude / 360.0;
-    let anomaly = (357.5291 + 0.98560028 * mean_noon).rem_euclid(360.0).to_radians();
-    let centre = 1.9148 * anomaly.sin() + 0.02 * (2.0 * anomaly).sin() + 0.0003 * (3.0 * anomaly).sin();
-    let ecliptic = (anomaly.to_degrees() + centre + 180.0 + 102.9372).rem_euclid(360.0).to_radians();
+    let anomaly = (357.5291 + 0.98560028 * mean_noon)
+        .rem_euclid(360.0)
+        .to_radians();
+    let centre =
+        1.9148 * anomaly.sin() + 0.02 * (2.0 * anomaly).sin() + 0.0003 * (3.0 * anomaly).sin();
+    let ecliptic = (anomaly.to_degrees() + centre + 180.0 + 102.9372)
+        .rem_euclid(360.0)
+        .to_radians();
     let transit = 2451545.0 + mean_noon + 0.0053 * anomaly.sin() - 0.0069 * (2.0 * ecliptic).sin();
     let declination = (ecliptic.sin() * 23.4397f64.to_radians().sin()).asin();
     let latitude = latitude.to_radians();
-    let hour_angle = ((-0.833f64).to_radians().sin() - latitude.sin() * declination.sin()) / (latitude.cos() * declination.cos());
+    let hour_angle = ((-0.833f64).to_radians().sin() - latitude.sin() * declination.sin())
+        / (latitude.cos() * declination.cos());
     if hour_angle > 1.0 {
         return Sun::AlwaysDown;
     }
@@ -32,7 +38,10 @@ pub fn on(noon: i64, latitude: f64, longitude: f64) -> Sun {
     }
     let half = hour_angle.acos().to_degrees() / 360.0;
     let unix = |julian: f64| ((julian - 2440587.5) * 86400.0).round() as i64;
-    Sun::Rises { rise: unix(transit - half), set: unix(transit + half) }
+    Sun::Rises {
+        rise: unix(transit - half),
+        set: unix(transit + half),
+    }
 }
 
 #[cfg(test)]
@@ -57,17 +66,37 @@ mod tests {
     #[test]
     fn new_york_midwinter() {
         // 07:17 and 16:32 Eastern Standard Time (UTC-5).
-        let Sun::Rises { rise, set } = on(utc(2026, 12, 21, 17, 0), 40.71, -74.01) else { panic!() };
-        assert!(near(rise, utc(2026, 12, 21, 12, 17)), "{}", (rise - utc(2026, 12, 21, 12, 17)) / 60);
-        assert!(near(set, utc(2026, 12, 21, 21, 32)), "{}", (set - utc(2026, 12, 21, 21, 32)) / 60);
+        let Sun::Rises { rise, set } = on(utc(2026, 12, 21, 17, 0), 40.71, -74.01) else {
+            panic!()
+        };
+        assert!(
+            near(rise, utc(2026, 12, 21, 12, 17)),
+            "{}",
+            (rise - utc(2026, 12, 21, 12, 17)) / 60
+        );
+        assert!(
+            near(set, utc(2026, 12, 21, 21, 32)),
+            "{}",
+            (set - utc(2026, 12, 21, 21, 32)) / 60
+        );
     }
 
     #[test]
     fn london_midsummer() {
         // 04:43 and 21:21 British Summer Time (UTC+1).
-        let Sun::Rises { rise, set } = on(utc(2026, 6, 21, 12, 0), 51.5, -0.13) else { panic!() };
-        assert!(near(rise, utc(2026, 6, 21, 3, 43)), "{}", (rise - utc(2026, 6, 21, 3, 43)) / 60);
-        assert!(near(set, utc(2026, 6, 21, 20, 21)), "{}", (set - utc(2026, 6, 21, 20, 21)) / 60);
+        let Sun::Rises { rise, set } = on(utc(2026, 6, 21, 12, 0), 51.5, -0.13) else {
+            panic!()
+        };
+        assert!(
+            near(rise, utc(2026, 6, 21, 3, 43)),
+            "{}",
+            (rise - utc(2026, 6, 21, 3, 43)) / 60
+        );
+        assert!(
+            near(set, utc(2026, 6, 21, 20, 21)),
+            "{}",
+            (set - utc(2026, 6, 21, 20, 21)) / 60
+        );
     }
 
     #[test]

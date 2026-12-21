@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use autark_common::app as sheet;
+use autark_common::theme::{self, Design};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 
@@ -58,51 +60,99 @@ pub struct Notes {
     replace_row: gtk::Box,
     replace_entry: gtk::Entry,
     find_index: Cell<usize>,
+    /// What sits in the two header rows beside the search field and the path: stretched to their height in Linen,
+    /// centred at its own in Frost.
+    header_items: Vec<gtk::Widget>,
+    sidebar: gtk::Box,
+    list_pane: gtk::Box,
+    /// The window buttons, the toolbar they sit in under Linen and the sidebar's top row they sit in under Frost.
+    controls: gtk::WindowControls,
+    toolbar: gtk::Box,
+    sidebar_head: gtk::Box,
 }
 
 impl Notes {
     pub fn new(app: &gtk::Application, root: &Path) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Notes").default_width(1240).default_height(760).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Notes")
+            .default_width(1240)
+            .default_height(760)
+            .build();
         window.add_css_class("notes");
+        sheet::adopt(&window);
         window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
-        let vault_label = gtk::Label::builder().xalign(0.0).ellipsize(pango::EllipsizeMode::Start).build();
+        let vault_label = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(pango::EllipsizeMode::Start)
+            .build();
         vault_label.add_css_class("heading");
         let folders = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let tags_heading = gtk::Label::builder().label("TAGS").xalign(0.0).build();
         tags_heading.add_css_class("heading");
-        let tags = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).column_spacing(6).row_spacing(6).homogeneous(false).build();
+        tags_heading.add_css_class("app-section");
+        let tags = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(6)
+            .row_spacing(6)
+            .homogeneous(false)
+            .build();
         tags.add_css_class("tags");
         let sidebar_content = gtk::Box::new(gtk::Orientation::Vertical, 2);
         sidebar_content.append(&vault_label);
         sidebar_content.append(&folders);
         sidebar_content.append(&tags_heading);
         sidebar_content.append(&tags);
-        let sidebar_scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&sidebar_content).build();
+        let sidebar_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&sidebar_content)
+            .build();
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
         sidebar.add_css_class("sidebar");
+        sidebar.add_css_class("app-sidebar");
         sidebar.set_size_request(210, -1);
+        // Frost's window buttons sit here, at the top of the full-height sidebar, as a Finder window has them.
+        let sidebar_head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sidebar_head.add_css_class("sidebar-head");
+        sidebar_head.set_visible(false);
+        sidebar.append(&gtk::WindowHandle::builder().child(&sidebar_head).build());
         sidebar.append(&sidebar_scroller);
 
-        let search = gtk::SearchEntry::builder().placeholder_text("Search all notes").hexpand(true).build();
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search all notes")
+            .hexpand(true)
+            .build();
+        search.add_css_class("app-search");
         let new = gtk::Button::from_icon_name("list-add-symbolic");
         new.set_tooltip_text(Some("New note (Ctrl+N)"));
         new.add_css_class("new");
+        new.add_css_class("primary");
         new.set_action_name(Some("win.new-note"));
         let list_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         list_header.add_css_class("list-header");
+        list_header.add_css_class("app-header");
         list_header.append(&search);
         list_header.append(&new);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         list.add_css_class("note-list");
-        let list_scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&list).build();
+        let list_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&list)
+            .build();
         let list_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
         list_pane.add_css_class("list-pane");
         list_pane.set_size_request(300, -1);
         list_pane.append(&gtk::WindowHandle::builder().child(&list_header).build());
         list_pane.append(&list_scroller);
 
-        let path = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::Start).build();
+        let path = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::Start)
+            .build();
         path.add_css_class("path");
         let checklist = gtk::Button::from_icon_name("view-list-bullet-symbolic");
         checklist.set_tooltip_text(Some("Checklist"));
@@ -113,27 +163,44 @@ impl Notes {
         link.add_css_class("link-tool");
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         toolbar.add_css_class("toolbar");
+        toolbar.add_css_class("app-header");
         toolbar.append(&path);
         toolbar.append(&checklist);
         toolbar.append(&link);
-        let note_view = gtk::ToggleButton::builder().label("Note").active(true).build();
-        let graph_view = gtk::ToggleButton::builder().label("Graph").group(&note_view).build();
+        let note_view = gtk::ToggleButton::builder()
+            .label("Note")
+            .active(true)
+            .build();
+        let graph_view = gtk::ToggleButton::builder()
+            .label("Graph")
+            .group(&note_view)
+            .build();
         let views = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         views.add_css_class("views");
+        views.add_css_class("app-segmented");
         views.append(&note_view);
         views.append(&graph_view);
         toolbar.append(&views);
-        toolbar.append(&autark_common::chrome::controls(true));
+        let controls = autark_common::chrome::controls(true);
 
         let editor = Editor::new();
         let backlinks_title = gtk::Label::builder().xalign(0.0).build();
         backlinks_title.add_css_class("heading");
-        let backlinks = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).column_spacing(8).row_spacing(8).build();
+        backlinks_title.add_css_class("app-section");
+        let backlinks = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .column_spacing(8)
+            .row_spacing(8)
+            .build();
         let footer = gtk::Box::new(gtk::Orientation::Vertical, 8);
         footer.add_css_class("backlinks");
+        backlinks.add_css_class("app-card");
         footer.append(&backlinks_title);
         footer.append(&backlinks);
-        let find_entry = gtk::SearchEntry::builder().placeholder_text("Find").hexpand(true).build();
+        let find_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Find")
+            .hexpand(true)
+            .build();
         let find_count = gtk::Label::new(None);
         find_count.add_css_class("count");
         let previous = gtk::Button::from_icon_name("go-up-symbolic");
@@ -143,10 +210,19 @@ impl Notes {
         let close_find = gtk::Button::from_icon_name("window-close-symbolic");
         close_find.set_tooltip_text(Some("Close (Esc)"));
         let find_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        for widget in [find_entry.upcast_ref::<gtk::Widget>(), find_count.upcast_ref(), previous.upcast_ref(), next.upcast_ref(), close_find.upcast_ref()] {
+        for widget in [
+            find_entry.upcast_ref::<gtk::Widget>(),
+            find_count.upcast_ref(),
+            previous.upcast_ref(),
+            next.upcast_ref(),
+            close_find.upcast_ref(),
+        ] {
             find_row.append(widget);
         }
-        let replace_entry = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
+        let replace_entry = gtk::Entry::builder()
+            .placeholder_text("Replace with")
+            .hexpand(true)
+            .build();
         let replace_one = gtk::Button::with_label("Replace");
         let replace_all = gtk::Button::with_label("All");
         let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -157,7 +233,13 @@ impl Notes {
         find_bar.add_css_class("find");
         find_bar.append(&find_row);
         find_bar.append(&replace_row);
-        let find = gtk::Revealer::builder().child(&find_bar).reveal_child(false).build();
+        let find = gtk::Revealer::builder()
+            .child(&find_bar)
+            .reveal_child(false)
+            .transition_duration(autark_common::motion::millis(
+                autark_common::motion::STANDARD,
+            ))
+            .build();
 
         let note_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         note_page.append(&find);
@@ -165,7 +247,11 @@ impl Notes {
         note_page.append(&footer);
         let empty = gtk::Label::new(Some("No note open. Press + to write one."));
         empty.add_css_class("empty");
-        let stack = gtk::Stack::builder().vexpand(true).build();
+        let stack = gtk::Stack::builder()
+            .vexpand(true)
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(autark_common::motion::millis(autark_common::motion::FAST))
+            .build();
         stack.add_named(&note_page, Some("note"));
         stack.add_named(&empty, Some("empty"));
         let graph = Graph::new();
@@ -191,6 +277,13 @@ impl Notes {
         overlay.add_overlay(&switcher.widget);
         window.set_child(Some(&overlay));
 
+        let header_items: Vec<gtk::Widget> = vec![
+            search.clone().upcast(),
+            new.clone().upcast(),
+            checklist.clone().upcast(),
+            link.clone().upcast(),
+            views.clone().upcast(),
+        ];
         let notes = Rc::new(Self {
             window,
             vault: RefCell::new(Vault::scan(root)),
@@ -227,6 +320,19 @@ impl Notes {
             replace_row,
             replace_entry,
             find_index: Cell::new(0),
+            header_items,
+            sidebar,
+            list_pane,
+            controls,
+            toolbar,
+            sidebar_head,
+        });
+        notes.dress(&theme::look());
+        let weak = Rc::downgrade(&notes);
+        theme::on_change(move |look| {
+            if let Some(notes) = weak.upgrade() {
+                notes.dress(look);
+            }
         });
         notes.connect_find(&previous, &next, &close_find, &replace_one, &replace_all);
 
@@ -299,6 +405,35 @@ impl Notes {
         notes
     }
 
+    /// Lays the header rows out for the look: Frost centres their buttons, the view switch and the search field at
+    /// their own height, as the app header does; Linen stretches them as it always has.
+    fn dress(&self, look: &theme::Look) {
+        for item in &self.header_items {
+            item.set_valign(header_align(look.theme.design));
+        }
+        // The folder and note rows expand, which would widen the sidebar and the list with the window (and the list
+        // again once it holds a note); in Frost they keep their own widths, as Files' sidebar does. Linen's have
+        // always shared the room.
+        for pane in [&self.sidebar, &self.list_pane] {
+            if look.theme.design == Design::Frost {
+                pane.set_hexpand(false);
+            } else {
+                pane.set_hexpand_set(false);
+            }
+        }
+        let frost = look.theme.design == Design::Frost;
+        self.sidebar_head.set_visible(frost);
+        place_controls(
+            &self.controls,
+            if frost {
+                &self.sidebar_head
+            } else {
+                &self.toolbar
+            },
+            !frost && !look.theme.dots(),
+        );
+    }
+
     fn add_actions(self: &Rc<Self>, app: &gtk::Application) {
         let actions: [(&str, &[&str], Action); 11] = [
             ("new-note", &["<Control>n"], |notes| notes.new_note()),
@@ -306,12 +441,26 @@ impl Notes {
             ("search", &["<Control><Shift>f"], |notes| {
                 notes.search.grab_focus();
             }),
-            ("open-vault", &["<Control><Shift>o"], |notes| notes.choose_vault()),
-            ("quick-open", &["<Control>o"], |notes| notes.quick_open(false)),
+            ("open-vault", &["<Control><Shift>o"], |notes| {
+                notes.choose_vault()
+            }),
+            ("quick-open", &["<Control>o"], |notes| {
+                notes.quick_open(false)
+            }),
             ("new-tab", &["<Control>t"], |notes| notes.quick_open(true)),
-            ("close-tab", &["<Control>w"], |notes| notes.close_tab(notes.tab.get())),
-            ("next-tab", &["<Control>Page_Down", "<Control>Tab"], |notes| notes.cycle_tab(1)),
-            ("previous-tab", &["<Control>Page_Up", "<Control><Shift>Tab"], |notes| notes.cycle_tab(-1)),
+            ("close-tab", &["<Control>w"], |notes| {
+                notes.close_tab(notes.tab.get())
+            }),
+            (
+                "next-tab",
+                &["<Control>Page_Down", "<Control>Tab"],
+                |notes| notes.cycle_tab(1),
+            ),
+            (
+                "previous-tab",
+                &["<Control>Page_Up", "<Control><Shift>Tab"],
+                |notes| notes.cycle_tab(-1),
+            ),
             ("find", &["<Control>f"], |notes| notes.show_find(false)),
             ("replace", &["<Control>h"], |notes| notes.show_find(true)),
         ];
@@ -330,13 +479,26 @@ impl Notes {
 
     /// Shows the vault as loaded: the remembered note, or the first one.
     fn start(self: &Rc<Self>) {
-        self.vault_label.set_label(&display(&self.vault.borrow().root));
+        self.vault_label
+            .set_label(&display(&self.vault.borrow().root));
         self.watch();
         self.refresh_sidebar();
-        let tabs: Vec<String> = self.state.borrow().tabs.iter().filter(|path| self.vault.borrow().get(path).is_some()).cloned().collect();
+        let tabs: Vec<String> = self
+            .state
+            .borrow()
+            .tabs
+            .iter()
+            .filter(|path| self.vault.borrow().get(path).is_some())
+            .cloned()
+            .collect();
         self.tabs.replace(tabs);
         self.tab.set(0);
-        let remembered = self.state.borrow().open.clone().filter(|path| self.vault.borrow().get(path).is_some());
+        let remembered = self
+            .state
+            .borrow()
+            .open
+            .clone()
+            .filter(|path| self.vault.borrow().get(path).is_some());
         match remembered.or_else(|| self.shown().first().cloned()) {
             Some(path) => self.open(&path),
             None => {
@@ -360,11 +522,16 @@ impl Notes {
     }
 
     fn choose_vault(self: &Rc<Self>) {
-        let dialog = gtk::FileDialog::builder().title("Open a folder of notes").modal(true).build();
+        let dialog = gtk::FileDialog::builder()
+            .title("Open a folder of notes")
+            .modal(true)
+            .build();
         dialog.set_initial_folder(Some(&gio::File::for_path(&self.vault.borrow().root)));
         let weak = Rc::downgrade(self);
         dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            let (Some(notes), Ok(folder)) = (weak.upgrade(), result) else { return };
+            let (Some(notes), Ok(folder)) = (weak.upgrade(), result) else {
+                return;
+            };
             if let Some(path) = folder.path() {
                 notes.set_vault(&path);
             }
@@ -382,10 +549,18 @@ impl Notes {
             .notes
             .iter()
             .filter(|note| folder.as_ref().is_none_or(|folder| &note.folder == folder))
-            .filter(|note| tag.as_ref().is_none_or(|tag| note.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))))
+            .filter(|note| {
+                tag.as_ref()
+                    .is_none_or(|tag| note.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+            })
             .filter(|note| note.matches(&query))
             .collect();
-        notes.sort_by_key(|note| (!state.is_pinned(&note.path), std::cmp::Reverse(note.modified)));
+        notes.sort_by_key(|note| {
+            (
+                !state.is_pinned(&note.path),
+                std::cmp::Reverse(note.modified),
+            )
+        });
         notes.into_iter().map(|note| note.path.clone()).collect()
     }
 
@@ -399,13 +574,22 @@ impl Notes {
         for folder in &vault.folders {
             let depth = folder.matches('/').count();
             let name = folder.rsplit('/').next().unwrap_or(folder).to_owned();
-            let count = vault.notes.iter().filter(|note| &note.folder == folder).count();
+            let count = vault
+                .notes
+                .iter()
+                .filter(|note| &note.folder == folder)
+                .count();
             entries.push((Some(folder.clone()), name, depth, count));
         }
         for (folder, name, depth, count) in entries {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let icon = gtk::Image::from_icon_name("folder-symbolic");
-            let label = gtk::Label::builder().label(&name).xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+            let label = gtk::Label::builder()
+                .label(&name)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build();
             let count_label = gtk::Label::new(Some(&count.to_string()));
             count_label.add_css_class("count");
             row.append(&icon);
@@ -433,13 +617,20 @@ impl Notes {
         for (name, _) in vault.tags() {
             let button = gtk::Button::with_label(&format!("#{name}"));
             button.add_css_class("tag");
-            if tag.as_ref().is_some_and(|tag| tag.eq_ignore_ascii_case(&name)) {
+            if tag
+                .as_ref()
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(&name))
+            {
                 button.add_css_class("current");
             }
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 let Some(notes) = weak.upgrade() else { return };
-                let same = notes.tag.borrow().as_ref().is_some_and(|tag| tag.eq_ignore_ascii_case(&name));
+                let same = notes
+                    .tag
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(&name));
                 notes.tag.replace((!same).then(|| name.clone()));
                 notes.folder.replace(None);
                 notes.refresh_sidebar();
@@ -455,7 +646,11 @@ impl Notes {
         }
         let shown = self.shown();
         if shown.is_empty() {
-            let empty = gtk::Label::new(Some(if self.search.text().is_empty() { "No notes here yet" } else { "No notes match" }));
+            let empty = gtk::Label::new(Some(if self.search.text().is_empty() {
+                "No notes here yet"
+            } else {
+                "No notes match"
+            }));
             empty.add_css_class("empty");
             self.list.append(&empty);
             return;
@@ -465,24 +660,39 @@ impl Notes {
         let current = self.current.borrow().clone();
         let mut group = None;
         for path in shown {
-            let Some(note) = vault.get(&path) else { continue };
+            let Some(note) = vault.get(&path) else {
+                continue;
+            };
             let pinned = state.is_pinned(&path);
             if group != Some(pinned) {
                 group = Some(pinned);
-                let heading = gtk::Label::builder().label(if pinned { "PINNED" } else { "NOTES" }).xalign(0.0).build();
+                let heading = gtk::Label::builder()
+                    .label(if pinned { "PINNED" } else { "NOTES" })
+                    .xalign(0.0)
+                    .build();
                 heading.add_css_class("heading");
+                heading.add_css_class("app-section");
                 self.list.append(&heading);
             }
             let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             if pinned {
                 title_row.append(&gtk::Image::from_icon_name("view-pin-symbolic"));
             }
-            let title = gtk::Label::builder().label(&note.title).xalign(0.0).ellipsize(pango::EllipsizeMode::End).build();
+            let title = gtk::Label::builder()
+                .label(&note.title)
+                .xalign(0.0)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build();
             title.add_css_class("note-title");
             title_row.append(&title);
             let date = gtk::Label::new(Some(&short_date(note.modified)));
             date.add_css_class("date");
-            let preview = gtk::Label::builder().label(&note.preview).xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+            let preview = gtk::Label::builder()
+                .label(&note.preview)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build();
             preview.add_css_class("preview");
             let sub = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             sub.append(&date);
@@ -502,7 +712,9 @@ impl Notes {
                     notes.open(&open_path);
                 }
             });
-            let menu = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+            let menu = gtk::GestureClick::builder()
+                .button(gdk::BUTTON_SECONDARY)
+                .build();
             let weak = Rc::downgrade(self);
             let anchor = button.clone();
             menu.connect_pressed(move |_, _, _, _| {
@@ -571,7 +783,10 @@ impl Notes {
             eprintln!("notes: moving {path} to the trash: {err}");
             return;
         }
-        self.vault.borrow_mut().notes.retain(|note| note.path != path);
+        self.vault
+            .borrow_mut()
+            .notes
+            .retain(|note| note.path != path);
         {
             let mut state = self.state.borrow_mut();
             state.pinned.retain(|pinned| pinned != path);
@@ -581,7 +796,12 @@ impl Notes {
         self.prune_tabs();
         if was_open {
             self.current.replace(None);
-            let next = self.tabs.borrow().get(self.tab.get()).cloned().or_else(|| self.shown().first().cloned());
+            let next = self
+                .tabs
+                .borrow()
+                .get(self.tab.get())
+                .cloned()
+                .or_else(|| self.shown().first().cloned());
             match next {
                 Some(next) => self.open(&next),
                 None => self.stack.set_visible_child_name("empty"),
@@ -629,7 +849,8 @@ impl Notes {
             state.save(&self.vault.borrow().root);
         }
         self.editor.load(&title, &text);
-        self.path.set_label(&format!("{}/{path}", display(&self.vault.borrow().root)));
+        self.path
+            .set_label(&format!("{}/{path}", display(&self.vault.borrow().root)));
         self.note_view.set_active(true);
         self.stack.set_visible_child_name("note");
         self.refresh_backlinks();
@@ -648,8 +869,15 @@ impl Notes {
         self.tab_strip.set_visible(tabs.len() > 1);
         let vault = self.vault.borrow();
         for (index, path) in tabs.iter().enumerate() {
-            let title = vault.get(path).map(|note| note.title.clone()).unwrap_or_default();
-            let label = gtk::Label::builder().label(&title).ellipsize(pango::EllipsizeMode::End).max_width_chars(18).build();
+            let title = vault
+                .get(path)
+                .map(|note| note.title.clone())
+                .unwrap_or_default();
+            let label = gtk::Label::builder()
+                .label(&title)
+                .ellipsize(pango::EllipsizeMode::End)
+                .max_width_chars(18)
+                .build();
             let select = gtk::Button::builder().child(&label).build();
             let close = gtk::Button::from_icon_name("window-close-symbolic");
             close.add_css_class("close");
@@ -684,7 +912,11 @@ impl Notes {
         self.save();
         self.tabs.borrow_mut().remove(index);
         let current = self.tab.get();
-        let next = if index < current { current - 1 } else { current.min(self.tabs.borrow().len() - 1) };
+        let next = if index < current {
+            current - 1
+        } else {
+            current.min(self.tabs.borrow().len() - 1)
+        };
         self.tab.set(next);
         let path = self.tabs.borrow()[next].clone();
         self.open(&path);
@@ -703,9 +935,13 @@ impl Notes {
     /// Forgets tabs for notes that are gone.
     fn prune_tabs(self: &Rc<Self>) {
         let current = self.tabs.borrow().get(self.tab.get()).cloned();
-        self.tabs.borrow_mut().retain(|path| self.vault.borrow().get(path).is_some());
+        self.tabs
+            .borrow_mut()
+            .retain(|path| self.vault.borrow().get(path).is_some());
         let tabs = self.tabs.borrow();
-        let index = current.and_then(|current| tabs.iter().position(|tab| *tab == current)).unwrap_or(0);
+        let index = current
+            .and_then(|current| tabs.iter().position(|tab| *tab == current))
+            .unwrap_or(0);
         self.tab.set(index.min(tabs.len().saturating_sub(1)));
         drop(tabs);
         self.refresh_tabs();
@@ -722,14 +958,27 @@ impl Notes {
 
     fn show_view(self: &Rc<Self>, graph: bool) {
         if graph {
-            self.graph.show(&self.vault.borrow(), self.current.borrow().as_deref());
+            self.graph
+                .show(&self.vault.borrow(), self.current.borrow().as_deref());
             self.stack.set_visible_child_name("graph");
         } else {
-            self.stack.set_visible_child_name(if self.current.borrow().is_some() { "note" } else { "empty" });
+            self.stack
+                .set_visible_child_name(if self.current.borrow().is_some() {
+                    "note"
+                } else {
+                    "empty"
+                });
         }
     }
 
-    fn connect_find(self: &Rc<Self>, previous: &gtk::Button, next: &gtk::Button, close: &gtk::Button, replace_one: &gtk::Button, replace_all: &gtk::Button) {
+    fn connect_find(
+        self: &Rc<Self>,
+        previous: &gtk::Button,
+        next: &gtk::Button,
+        close: &gtk::Button,
+        replace_one: &gtk::Button,
+        replace_all: &gtk::Button,
+    ) {
         let weak = Rc::downgrade(self);
         self.find_entry.connect_search_changed(move |entry| {
             if let Some(notes) = weak.upgrade() {
@@ -741,7 +990,11 @@ impl Notes {
             let count = notes.editor.match_count();
             if count > 0 {
                 let index = notes.find_index.get();
-                notes.found(if forward { (index + 1) % count } else { (index + count - 1) % count });
+                notes.found(if forward {
+                    (index + 1) % count
+                } else {
+                    (index + count - 1) % count
+                });
             }
         };
         let weak = Rc::downgrade(self);
@@ -789,7 +1042,9 @@ impl Notes {
         let weak = Rc::downgrade(self);
         replace_one.connect_clicked(move |_| {
             let Some(notes) = weak.upgrade() else { return };
-            notes.editor.replace_match(notes.find_index.get(), &notes.replace_entry.text());
+            notes
+                .editor
+                .replace_match(notes.find_index.get(), &notes.replace_entry.text());
             let count = notes.editor.match_count();
             notes.found(notes.find_index.get().min(count.saturating_sub(1)));
         });
@@ -831,19 +1086,28 @@ impl Notes {
         let count = self.editor.match_count();
         self.find_index.set(index);
         if count == 0 {
-            self.find_count.set_label(if self.find_entry.text().is_empty() { "" } else { "No matches" });
+            self.find_count
+                .set_label(if self.find_entry.text().is_empty() {
+                    ""
+                } else {
+                    "No matches"
+                });
             return;
         }
         self.editor.select_match(index);
-        self.find_count.set_label(&format!("{} of {count}", index + 1));
+        self.find_count
+            .set_label(&format!("{} of {count}", index + 1));
     }
 
     fn refresh_backlinks(self: &Rc<Self>) {
         self.backlinks.remove_all();
-        let Some(current) = self.current.borrow().clone() else { return };
+        let Some(current) = self.current.borrow().clone() else {
+            return;
+        };
         let vault = self.vault.borrow();
         let links = vault.backlinks(&current);
-        self.backlinks_title.set_label(&format!("LINKED FROM ({})", links.len()));
+        self.backlinks_title
+            .set_label(&format!("LINKED FROM ({})", links.len()));
         if links.is_empty() {
             let none = gtk::Label::new(Some("No other note links here yet"));
             none.add_css_class("none");
@@ -881,7 +1145,9 @@ impl Notes {
         if !self.dirty.replace(false) {
             return;
         }
-        let Some(path) = self.current.borrow().clone() else { return };
+        let Some(path) = self.current.borrow().clone() else {
+            return;
+        };
         let text = self.editor.text();
         let full = self.vault.borrow().full_path(&path);
         if let Err(err) = write(&full, &text) {
@@ -915,14 +1181,25 @@ impl Notes {
 
     /// Removes the note made with New if it's still empty when another note opens.
     fn drop_fresh(self: &Rc<Self>, opening: &str) {
-        let Some(fresh) = self.fresh.take() else { return };
-        let empty = self.vault.borrow().get(&fresh).is_some_and(|note| note.text.trim().is_empty());
+        let Some(fresh) = self.fresh.take() else {
+            return;
+        };
+        let empty = self
+            .vault
+            .borrow()
+            .get(&fresh)
+            .is_some_and(|note| note.text.trim().is_empty());
         if fresh == opening || !empty {
             return;
         }
         let full = self.vault.borrow().full_path(&fresh);
-        if std::fs::read_to_string(&full).is_ok_and(|text| text.trim().is_empty()) && std::fs::remove_file(&full).is_ok() {
-            self.vault.borrow_mut().notes.retain(|note| note.path != fresh);
+        if std::fs::read_to_string(&full).is_ok_and(|text| text.trim().is_empty())
+            && std::fs::remove_file(&full).is_ok()
+        {
+            self.vault
+                .borrow_mut()
+                .notes
+                .retain(|note| note.path != fresh);
             self.tabs.borrow_mut().retain(|tab| *tab != fresh);
             self.refresh_sidebar();
         }
@@ -935,9 +1212,23 @@ impl Notes {
             eprintln!("notes: creating {path}: {err}");
             return false;
         }
-        let title = path.rsplit('/').next().unwrap_or(path).trim_end_matches(".md").to_owned();
-        let folder = path.rsplit_once('/').map(|(folder, _)| folder.to_owned()).unwrap_or_default();
-        self.vault.borrow_mut().notes.push(Note::new(path.to_owned(), title, folder, SystemTime::now(), text.to_owned()));
+        let title = path
+            .rsplit('/')
+            .next()
+            .unwrap_or(path)
+            .trim_end_matches(".md")
+            .to_owned();
+        let folder = path
+            .rsplit_once('/')
+            .map(|(folder, _)| folder.to_owned())
+            .unwrap_or_default();
+        self.vault.borrow_mut().notes.push(Note::new(
+            path.to_owned(),
+            title,
+            folder,
+            SystemTime::now(),
+            text.to_owned(),
+        ));
         true
     }
 
@@ -945,7 +1236,11 @@ impl Notes {
     /// exist yet, as Obsidian does.
     pub fn follow(self: &Rc<Self>, target: &str, new_tab: bool) {
         self.save();
-        let found = self.vault.borrow().resolve(target).map(|note| note.path.clone());
+        let found = self
+            .vault
+            .borrow()
+            .resolve(target)
+            .map(|note| note.path.clone());
         let path = match found {
             Some(path) => path,
             None => {
@@ -963,25 +1258,47 @@ impl Notes {
 
     /// Renames the open note's file and points every link to it at the new name.
     fn rename(self: &Rc<Self>, title: &str) {
-        let Some(old_path) = self.current.borrow().clone() else { return };
+        let Some(old_path) = self.current.borrow().clone() else {
+            return;
+        };
         let (old_title, folder) = match self.vault.borrow().get(&old_path) {
             Some(note) => (note.title.clone(), note.folder.clone()),
             None => return,
         };
-        let new_path = if folder.is_empty() { format!("{title}.md") } else { format!("{folder}/{title}.md") };
-        let taken = new_path != old_path && (self.vault.borrow().get(&new_path).is_some() || self.vault.borrow().full_path(&new_path).exists());
-        if title == old_title || title.is_empty() || title.contains('/') || title.starts_with('.') || taken {
+        let new_path = if folder.is_empty() {
+            format!("{title}.md")
+        } else {
+            format!("{folder}/{title}.md")
+        };
+        let taken = new_path != old_path
+            && (self.vault.borrow().get(&new_path).is_some()
+                || self.vault.borrow().full_path(&new_path).exists());
+        if title == old_title
+            || title.is_empty()
+            || title.contains('/')
+            || title.starts_with('.')
+            || taken
+        {
             self.editor.title.set_text(&old_title);
             return;
         }
         self.save();
-        let (old_full, new_full) = (self.vault.borrow().full_path(&old_path), self.vault.borrow().full_path(&new_path));
+        let (old_full, new_full) = (
+            self.vault.borrow().full_path(&old_path),
+            self.vault.borrow().full_path(&new_path),
+        );
         if let Err(err) = std::fs::rename(&old_full, &new_full) {
             eprintln!("notes: renaming {old_path}: {err}");
             self.editor.title.set_text(&old_title);
             return;
         }
-        let linking: Vec<String> = self.vault.borrow().backlinks(&old_path).iter().map(|note| note.path.clone()).collect();
+        let linking: Vec<String> = self
+            .vault
+            .borrow()
+            .backlinks(&old_path)
+            .iter()
+            .map(|note| note.path.clone())
+            .collect();
         {
             let mut vault = self.vault.borrow_mut();
             if let Some(note) = vault.get_mut(&old_path) {
@@ -990,8 +1307,12 @@ impl Notes {
             }
             for path in linking {
                 let full = vault.full_path(&path);
-                let Some(note) = vault.get_mut(&path) else { continue };
-                let Some(text) = Vault::relink(&note.text, &old_title, title) else { continue };
+                let Some(note) = vault.get_mut(&path) else {
+                    continue;
+                };
+                let Some(text) = Vault::relink(&note.text, &old_title, title) else {
+                    continue;
+                };
                 match write(&full, &text) {
                     Ok(()) => note.set_text(text),
                     Err(err) => eprintln!("notes: updating links in {path}: {err}"),
@@ -1000,10 +1321,19 @@ impl Notes {
         }
         {
             let mut state = self.state.borrow_mut();
-            for pinned in state.pinned.iter_mut().filter(|pinned| **pinned == old_path) {
+            for pinned in state
+                .pinned
+                .iter_mut()
+                .filter(|pinned| **pinned == old_path)
+            {
                 *pinned = new_path.clone();
             }
-            for tab in self.tabs.borrow_mut().iter_mut().filter(|tab| **tab == old_path) {
+            for tab in self
+                .tabs
+                .borrow_mut()
+                .iter_mut()
+                .filter(|tab| **tab == old_path)
+            {
                 *tab = new_path.clone();
             }
             state.open = Some(new_path.clone());
@@ -1012,7 +1342,10 @@ impl Notes {
         }
         self.current.replace(Some(new_path.clone()));
         self.refresh_tabs();
-        self.path.set_label(&format!("{}/{new_path}", display(&self.vault.borrow().root)));
+        self.path.set_label(&format!(
+            "{}/{new_path}",
+            display(&self.vault.borrow().root)
+        ));
         self.refresh_sidebar();
         self.refresh_list();
         self.refresh_backlinks();
@@ -1021,16 +1354,23 @@ impl Notes {
     /// Follows changes made outside: another editor, git, Obsidian.
     fn watch(self: &Rc<Self>) {
         let vault = self.vault.borrow();
-        let dirs = std::iter::once(vault.root.clone()).chain(vault.folders.iter().map(|folder| vault.root.join(folder)));
+        let dirs = std::iter::once(vault.root.clone())
+            .chain(vault.folders.iter().map(|folder| vault.root.join(folder)));
         let mut monitors = Vec::new();
         for dir in dirs {
-            let Ok(monitor) = gio::File::for_path(&dir).monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else {
+            let Ok(monitor) = gio::File::for_path(&dir)
+                .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+            else {
                 continue;
             };
             let weak = Rc::downgrade(self);
             monitor.connect_changed(move |_, file, other, event| {
                 let Some(notes) = weak.upgrade() else { return };
-                let file = if event == gio::FileMonitorEvent::Renamed { other.unwrap_or(file) } else { file };
+                let file = if event == gio::FileMonitorEvent::Renamed {
+                    other.unwrap_or(file)
+                } else {
+                    file
+                };
                 if notes.is_own_write(file, event) {
                     return;
                 }
@@ -1044,7 +1384,10 @@ impl Notes {
     /// Our own saves: temporary files, and notes whose content matches what we hold.
     fn is_own_write(&self, file: &gio::File, event: gio::FileMonitorEvent) -> bool {
         let Some(path) = file.path() else { return true };
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if name.starts_with('.') {
             return true;
         }
@@ -1052,8 +1395,12 @@ impl Notes {
             return false;
         }
         let vault = self.vault.borrow();
-        let Ok(rel) = path.strip_prefix(&vault.root) else { return true };
-        let Some(note) = vault.get(&rel.to_string_lossy()) else { return !name.ends_with(".md") && !path.is_dir() };
+        let Ok(rel) = path.strip_prefix(&vault.root) else {
+            return true;
+        };
+        let Some(note) = vault.get(&rel.to_string_lossy()) else {
+            return !name.ends_with(".md") && !path.is_dir();
+        };
         std::fs::read_to_string(&path).is_ok_and(|text| text == note.text)
     }
 
@@ -1077,7 +1424,9 @@ impl Notes {
         if let Some(path) = current {
             let text = self.vault.borrow().get(&path).map(|note| note.text.clone());
             match text {
-                Some(text) if !self.dirty.get() && text != self.editor.text() => self.editor.reload(&text),
+                Some(text) if !self.dirty.get() && text != self.editor.text() => {
+                    self.editor.reload(&text)
+                }
                 Some(_) => {}
                 None => {
                     self.current.replace(None);
@@ -1121,5 +1470,42 @@ fn short_date(time: SystemTime) -> String {
         time.format("%-d %b").to_string()
     } else {
         time.format("%-d %b %Y").to_string()
+    }
+}
+
+/// Puts the window buttons in `bar`, first, or last when `last` (Linen's own buttons go at the right).
+fn place_controls(controls: &gtk::WindowControls, bar: &gtk::Box, last: bool) {
+    if controls.parent().as_ref() != Some(bar.upcast_ref()) {
+        if let Some(parent) = controls.parent().and_downcast::<gtk::Box>() {
+            parent.remove(controls);
+        }
+        bar.append(controls);
+    }
+    if !last {
+        bar.reorder_child_after(controls, None::<&gtk::Widget>);
+    } else if let Some(end) = bar
+        .last_child()
+        .filter(|end| end != controls.upcast_ref::<gtk::Widget>())
+    {
+        bar.reorder_child_after(controls, Some(&end));
+    }
+}
+
+fn header_align(design: Design) -> gtk::Align {
+    if design == Design::Frost {
+        gtk::Align::Center
+    } else {
+        gtk::Align::Fill
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frost_centres_the_header_items_and_linen_stretches_them() {
+        assert_eq!(header_align(Design::Frost), gtk::Align::Center);
+        assert_eq!(header_align(Design::Linen), gtk::Align::Fill);
     }
 }

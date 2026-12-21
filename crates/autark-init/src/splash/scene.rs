@@ -38,19 +38,30 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn load() -> Option<Fonts> {
-        Some(Fonts { regular: Font::parse(super::font::REGULAR)?, semibold: Font::parse(super::font::SEMIBOLD)? })
+        Some(Fonts {
+            regular: Font::parse(super::font::REGULAR)?,
+            semibold: Font::parse(super::font::SEMIBOLD)?,
+        })
     }
 }
 
 /// The mark's outline in its 24 × 24 design box: an A drawn as one closed line.
 fn mark_outline() -> Vec<(f32, f32)> {
     let mut points = vec![(5.5, 19.5), (12.0, 4.5), (18.5, 19.5)];
-    let (p0, p1, p2, p3) = ((18.5f32, 19.5f32), (14.5f32, 16.0f32), (9.5f32, 16.0f32), (5.5f32, 19.5f32));
+    let (p0, p1, p2, p3) = (
+        (18.5f32, 19.5f32),
+        (14.5f32, 16.0f32),
+        (9.5f32, 16.0f32),
+        (5.5f32, 19.5f32),
+    );
     for i in 1..24 {
         let t = i as f32 / 24.0;
         let u = 1.0 - t;
         let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-        points.push((a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1));
+        points.push((
+            a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
+            a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
+        ));
     }
     points
 }
@@ -68,16 +79,30 @@ pub fn draw(canvas: &mut Canvas, fonts: &Fonts, scene: &Scene, ms: u64) {
     let cx = w / 2.0;
 
     // The mark, 72 px in the design, with the name under it.
-    let pulsing = matches!(scene.mode, Mode::Starting | Mode::Checking { .. } | Mode::Loading { .. });
+    let pulsing = matches!(
+        scene.mode,
+        Mode::Starting | Mode::Checking { .. } | Mode::Loading { .. }
+    );
     let mark_alpha = if pulsing { pulse(ms) } else { 1.0 };
     let (size, top) = (72.0 * s, h * 0.40 - 72.0 * s);
     let unit = size / 24.0;
-    let outline: Vec<(f32, f32)> = mark_outline().iter().map(|&(x, y)| (cx - size / 2.0 + x * unit, top + y * unit)).collect();
+    let outline: Vec<(f32, f32)> = mark_outline()
+        .iter()
+        .map(|&(x, y)| (cx - size / 2.0 + x * unit, top + y * unit))
+        .collect();
     canvas.stroke_closed(&outline, 2.4 * unit, SAGE, mark_alpha);
     let name = "Autark";
     let name_px = 28.0 * s;
     let name_y = top + size + 14.0 * s + name_px * 0.75;
-    fonts.semibold.draw(canvas, name, cx - fonts.semibold.width(name, name_px) / 2.0, name_y, name_px, INK, 1.0);
+    fonts.semibold.draw(
+        canvas,
+        name,
+        cx - fonts.semibold.width(name, name_px) / 2.0,
+        name_y,
+        name_px,
+        INK,
+        1.0,
+    );
 
     // The box, or the bar, below.
     let (box_w, box_h) = (260.0 * s, 40.0 * s);
@@ -86,12 +111,30 @@ pub fn draw(canvas: &mut Canvas, fonts: &Fonts, scene: &Scene, ms: u64) {
     let mut message_y = box_y;
     match scene.mode {
         Mode::Asking { dots } | Mode::Checking { dots } => {
-            let dim = if matches!(scene.mode, Mode::Checking { .. }) { 0.5 } else { 1.0 };
-            canvas.round_rect(cx - box_w / 2.0, box_y, box_w, box_h, box_h / 2.0, INK, 0.14 * dim);
+            let dim = if matches!(scene.mode, Mode::Checking { .. }) {
+                0.5
+            } else {
+                1.0
+            };
+            canvas.round_rect(
+                cx - box_w / 2.0,
+                box_y,
+                box_w,
+                box_h,
+                box_h / 2.0,
+                INK,
+                0.14 * dim,
+            );
             let (radius, pitch, pad) = (4.0 * s, 16.0 * s, 20.0 * s);
             let room = ((box_w - 2.0 * pad) / pitch).floor() as usize;
             for i in 0..dots.min(room) {
-                canvas.circle(cx - box_w / 2.0 + pad + radius + i as f32 * pitch, box_y + box_h / 2.0, radius, INK, dim);
+                canvas.circle(
+                    cx - box_w / 2.0 + pad + radius + i as f32 * pitch,
+                    box_y + box_h / 2.0,
+                    radius,
+                    INK,
+                    dim,
+                );
             }
             message_y = box_y + box_h + 14.0 * s;
         }
@@ -103,14 +146,37 @@ pub fn draw(canvas: &mut Canvas, fonts: &Fonts, scene: &Scene, ms: u64) {
             let (seg_w, seg_x) = (bar_w * 0.4, x + (bar_w * 1.4) * travel - bar_w * 0.4);
             let (left, right) = (seg_x.max(x), (seg_x + seg_w).min(x + bar_w));
             if right > left {
-                canvas.round_rect(left, box_y + box_h / 2.0, right - left, bar_h, bar_h / 2.0, SAGE, 1.0);
+                canvas.round_rect(
+                    left,
+                    box_y + box_h / 2.0,
+                    right - left,
+                    bar_h,
+                    bar_h / 2.0,
+                    SAGE,
+                    1.0,
+                );
             }
         }
         _ => {}
     }
-    if !scene.message.is_empty() {
-        let text_w = fonts.regular.width(&scene.message, message_px);
-        fonts.regular.draw(canvas, &scene.message, cx - text_w / 2.0, message_y + message_px * 0.8, message_px, MUTED, 1.0);
+    // One centred line per line of the message, each shrunk to fit inside the screen when it would be wider.
+    for (n, line) in scene.message.lines().enumerate() {
+        let wide = fonts.regular.width(line, message_px);
+        let px = if wide > w * 0.9 {
+            message_px * w * 0.9 / wide
+        } else {
+            message_px
+        };
+        let text_w = fonts.regular.width(line, px);
+        fonts.regular.draw(
+            canvas,
+            line,
+            cx - text_w / 2.0,
+            message_y + message_px * (0.8 + 1.4 * n as f32),
+            px,
+            MUTED,
+            1.0,
+        );
     }
 }
 
@@ -120,12 +186,23 @@ mod tests {
 
     fn render(mode: Mode, message: &str, ms: u64) -> Canvas {
         let mut canvas = Canvas::new(1280, 800);
-        draw(&mut canvas, &Fonts::load().unwrap(), &Scene { mode, message: message.to_owned() }, ms);
+        draw(
+            &mut canvas,
+            &Fonts::load().unwrap(),
+            &Scene {
+                mode,
+                message: message.to_owned(),
+            },
+            ms,
+        );
         canvas
     }
 
     fn lit(canvas: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
-        (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| canvas.at(x, y) != SKY).count()
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| canvas.at(x, y) != SKY)
+            .count()
     }
 
     #[test]
@@ -144,7 +221,11 @@ mod tests {
         let canvas = render(Mode::Starting, "", 0);
         assert!(lit(&canvas, 560, 200, 720, 320) > 500, "no mark");
         assert!(lit(&canvas, 560, 330, 720, 400) > 100, "no name");
-        assert_eq!(lit(&canvas, 0, 480, 1280, 800), 0, "something drawn where the box goes");
+        assert_eq!(
+            lit(&canvas, 0, 480, 1280, 800),
+            0,
+            "something drawn where the box goes"
+        );
     }
 
     #[test]
@@ -152,9 +233,17 @@ mod tests {
         let none = render(Mode::Asking { dots: 0 }, "Enter your disk PIN", 0);
         let four = render(Mode::Asking { dots: 4 }, "Enter your disk PIN", 0);
         assert!(lit(&none, 480, 490, 800, 560) > 5000, "no box");
-        let ink = |c: &Canvas| (490..560).flat_map(|y| (480..800).map(move |x| (x, y))).filter(|&(x, y)| c.at(x, y) > 0x808080).count();
+        let ink = |c: &Canvas| {
+            (490..560)
+                .flat_map(|y| (480..800).map(move |x| (x, y)))
+                .filter(|&(x, y)| c.at(x, y) > 0x808080)
+                .count()
+        };
         assert!(ink(&four) > ink(&none) + 100, "typing didn't add dots");
-        assert!(lit(&four, 400, 536, 880, 566) > 100, "no message under the box");
+        assert!(
+            lit(&four, 400, 536, 880, 566) > 100,
+            "no message under the box"
+        );
     }
 
     #[test]
@@ -162,7 +251,10 @@ mod tests {
         let many = render(Mode::Asking { dots: 500 }, "", 0);
         // The box is 260 × 1280/1440 wide, centred: nothing may be bright outside it.
         let (left, right) = (640 - 116, 640 + 116);
-        let bright_outside = (490..560).flat_map(|y| (0..1280).map(move |x| (x, y))).filter(|&(x, y)| (x < left - 2 || x > right + 2) && many.at(x, y) > 0x808080).count();
+        let bright_outside = (490..560)
+            .flat_map(|y| (0..1280).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x < left - 2 || x > right + 2) && many.at(x, y) > 0x808080)
+            .count();
         assert_eq!(bright_outside, 0);
     }
 
@@ -170,20 +262,79 @@ mod tests {
     fn checking_dims_the_box() {
         let asking = render(Mode::Asking { dots: 3 }, "", 0);
         let checking = render(Mode::Checking { dots: 3 }, "", 1200);
-        let brightest = |c: &Canvas| (490..560).flat_map(|y| (480..800).map(move |x| c.at(x, y) & 0xff)).max().unwrap();
+        let brightest = |c: &Canvas| {
+            (490..560)
+                .flat_map(|y| (480..800).map(move |x| c.at(x, y) & 0xff))
+                .max()
+                .unwrap()
+        };
         assert!(brightest(&checking) < brightest(&asking) - 40);
     }
 
     #[test]
     fn the_loading_bar_only_shows_when_asked_for() {
-        assert_eq!(lit(&render(Mode::Loading { bar: false }, "", 0), 0, 480, 1280, 800), 0);
-        assert!(lit(&render(Mode::Loading { bar: true }, "", 800), 0, 480, 1280, 800) > 100);
+        assert_eq!(
+            lit(
+                &render(Mode::Loading { bar: false }, "", 0),
+                0,
+                480,
+                1280,
+                800
+            ),
+            0
+        );
+        assert!(
+            lit(
+                &render(Mode::Loading { bar: true }, "", 800),
+                0,
+                480,
+                1280,
+                800
+            ) > 100
+        );
     }
 
     #[test]
     fn a_small_screen_still_draws_inside_itself() {
         let mut canvas = Canvas::new(640, 480);
-        draw(&mut canvas, &Fonts::load().unwrap(), &Scene { mode: Mode::Asking { dots: 6 }, message: "Enter your disk PIN".into() }, 0);
+        draw(
+            &mut canvas,
+            &Fonts::load().unwrap(),
+            &Scene {
+                mode: Mode::Asking { dots: 6 },
+                message: "Enter your disk PIN".into(),
+            },
+            0,
+        );
         assert!(lit(&canvas, 0, 0, 640, 480) > 1000);
+    }
+
+    #[test]
+    fn a_message_can_have_two_lines_one_under_the_other() {
+        let one = render(
+            Mode::Asking { dots: 0 },
+            "The TPM did not unlock this boot",
+            0,
+        );
+        let two = render(
+            Mode::Asking { dots: 0 },
+            "The TPM did not unlock this boot\nUse the recovery key instead.",
+            0,
+        );
+        // The box is at 62% of 800 px and the first line sits just under it; the second is further down.
+        assert_eq!(lit(&one, 0, 562, 1280, 640), 0);
+        assert!(lit(&two, 0, 562, 1280, 640) > 100);
+        // The first line is where it was.
+        assert_eq!(lit(&one, 0, 500, 1280, 562), lit(&two, 0, 500, 1280, 562));
+    }
+
+    #[test]
+    fn a_line_wider_than_the_screen_is_shrunk_to_fit_not_cut_off() {
+        let long = "The TPM did not unlock this boot (TPM_RC_POLICY_FAIL 0x99d: the policy did not match the PCRs of this boot) ".repeat(3);
+        let canvas = render(Mode::Asking { dots: 0 }, &long, 0);
+        let (w, h) = (canvas.width, canvas.height);
+        assert!(lit(&canvas, 0, 540, w / 20, h) == 0, "left edge");
+        assert!(lit(&canvas, w - w / 20, 540, w, h) == 0, "right edge");
+        assert!(lit(&canvas, 0, 540, w, h) > 100, "but it is there");
     }
 }

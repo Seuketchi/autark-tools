@@ -1,0 +1,13 @@
+# /etc/autark/net.d/*.toml: one line per app, the desktop id without ".desktop". Quote an id that has dots in it.
+# allow = everything, lan = this machine and the local network, tailnet = this machine and tailscale0, block = this machine only.
+# An app that is not listed is asked about the first time it connects; the answer is saved in 00-asked.toml, which is read first, so a line in any other file wins over it.
+# Files are read in name order; a later file wins.
+[apps]
+# firefox = "allow"
+# "org.gnome.Calculator" = "block"
+# syncthing = "lan"
+
+[defaults]
+# What to do with scopes in app.slice that Autark's launch did not make (Flatpak, D-Bus-activated apps): "allow" (the
+# default) or "block". A scope named app-autark-* is never one of them.
+# foreign = "block"

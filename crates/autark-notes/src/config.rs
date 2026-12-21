@@ -25,7 +25,9 @@ pub fn home() -> PathBuf {
 
 /// Where the last opened vault is remembered.
 fn last_vault_file() -> PathBuf {
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state"));
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".local/state"));
     state.join("autark/notes-vault")
 }
 
@@ -36,7 +38,10 @@ pub fn last_vault() -> Option<PathBuf> {
 
 pub fn remember_vault(root: &std::path::Path) {
     let file = last_vault_file();
-    let result = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, root.to_string_lossy().as_bytes()));
+    let result = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&file, root.to_string_lossy().as_bytes()));
     if let Err(err) = result {
         eprintln!("notes: remembering the vault: {err}");
     }

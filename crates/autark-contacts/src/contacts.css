@@ -1,83 +1,86 @@
-window.contacts {
+/* Linen: every rule is for a window without `frost`, so Frost (below) starts from the shared app sheet and none of
+   this reaches it, and Linen draws what it always did. */
+
+window.contacts:not(.frost) {
   background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 14px;
 }
 
-.people {
+window.contacts:not(.frost) .people {
   background-color: @sidebar;
   border-right: 1px solid @border;
 }
 
-.people searchentry,
-.people entry {
+window.contacts:not(.frost) .people searchentry,
+window.contacts:not(.frost) .people entry {
   margin: 12px;
 }
 
-.people list {
+window.contacts:not(.frost) .people list {
   background: none;
 }
 
-.people row {
+window.contacts:not(.frost) .people row {
   padding: 6px 12px;
   border-radius: 8px;
   margin: 0 6px;
 }
 
-.people row:selected {
+window.contacts:not(.frost) .people row:selected {
   background-color: @accent_soft;
   color: @accent_text;
 }
 
-.people .letter {
+window.contacts:not(.frost) .people .letter {
   color: @text3;
   font-size: 12px;
   font-weight: 600;
   padding: 10px 18px 2px;
 }
 
-.people .sub {
+window.contacts:not(.frost) .people .sub {
   color: @text3;
   font-size: 12px;
 }
 
-.detail {
+window.contacts:not(.frost) .detail {
   padding: 32px 40px;
 }
 
-.detail .name {
+window.contacts:not(.frost) .detail .name {
   font-size: 26px;
   font-weight: 600;
   color: @heading;
 }
 
-.detail .org,
-.detail .empty,
-.detail .field-label {
+window.contacts:not(.frost) .detail .org,
+window.contacts:not(.frost) .detail .empty,
+window.contacts:not(.frost) .detail .field-label {
   color: @text3;
 }
 
-.detail .field-label {
+window.contacts:not(.frost) .detail .field-label {
   font-size: 12px;
   margin-top: 14px;
 }
 
-.detail .value {
+window.contacts:not(.frost) .detail .value {
   font-size: 15px;
 }
 
-.status {
+window:not(.frost) .status {
   color: @text3;
   font-size: 12px;
   padding: 4px 12px 8px;
 }
 
-.status.error {
+window:not(.frost) .status.error {
   color: @danger;
 }
 
-window.contacts button.primary {
+window.contacts:not(.frost) button.primary {
   border-radius: 8px;
   padding: 4px 14px;
   background-color: @accent;
@@ -87,22 +90,22 @@ window.contacts button.primary {
   box-shadow: none;
 }
 
-window.contacts button.danger {
+window.contacts:not(.frost) button.danger {
   color: @danger;
 }
 
-window.editor {
+window.editor:not(.frost) {
   background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
 }
 
-window.editor .field-label {
+window.editor:not(.frost) .field-label {
   color: @text3;
   font-size: 12px;
 }
 
-window.editor button.primary {
+window.editor:not(.frost) button.primary {
   border-radius: 8px;
   background-color: @accent;
   background-image: none;
@@ -110,6 +113,97 @@ window.editor button.primary {
   border: none;
 }
 
-window.editor button.danger {
+window.editor:not(.frost) button.danger {
   color: @danger;
+}
+
+/* Frost: the shared app sheet (autark-common's app.css) draws the window, header, sidebar glass, capsule search,
+   selected rows, buttons, section labels, cards and empty states; this lays them out for Contacts. Tokens and
+   var() only. */
+
+window.contacts.frost,
+window.editor.frost {
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+window.contacts.frost .people entry.app-search {
+  margin: var(--space-3) var(--space-3) var(--space-1);
+}
+
+window.contacts.frost .people row {
+  margin: 0 var(--space-2);
+  padding: var(--space-1) var(--space-2);
+}
+
+/* A letter or an empty state sits in a row of its own, which isn't a choice: no hover, no inset. */
+window.contacts.frost .people row.heading {
+  margin: 0;
+  padding: 0;
+}
+
+window.contacts.frost .people row.heading:hover {
+  background: none;
+}
+
+window.contacts.frost .people .sub {
+  font-size: 11px;
+}
+
+window.contacts.frost .people row:not(:selected) .sub {
+  color: @text3;
+}
+
+window.contacts.frost .people row:selected .sub {
+  opacity: 0.85;
+}
+
+window.contacts.frost .status {
+  padding: var(--space-2) var(--space-3);
+  font-size: 11px;
+  color: @text3;
+}
+
+window.contacts.frost .status.error,
+window.editor.frost .status.error {
+  color: @danger;
+}
+
+window.contacts.frost .detail {
+  padding: var(--space-6);
+}
+
+window.contacts.frost .detail .name {
+  font-size: 24px;
+  font-weight: 600;
+  color: @heading;
+}
+
+window.contacts.frost .detail .org {
+  color: @text2;
+}
+
+window.contacts.frost .detail .value {
+  font-size: 13px;
+}
+
+window.contacts.frost .detail .field-label {
+  margin-top: var(--space-4);
+}
+
+/* The editor: a small panel of fields; the shared sheet draws the fields (entry, and .app-field on the notes). */
+window.editor.frost {
+  background-color: @ground;
+}
+
+window.editor.frost .field-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: @text2;
+}
+
+/* The values sit in cards of rows: a row with room above and below a wrapped line, and the line taking the width. */
+window.contacts.frost .detail .app-row {
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
 }

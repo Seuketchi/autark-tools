@@ -7,13 +7,13 @@ window.terminal-window {
 
 /* GTK styles the window's titlebar widget itself, from named colours that other apps' gtk.css can hold in the other theme's values; draw the
    window's own background through it instead. */
-window.terminal-window .titlebar {
+window.terminal-window:not(.frost) .titlebar {
   background: none;
   border: none;
   box-shadow: none;
 }
 
-.terminal-titlebar {
+window:not(.frost) .terminal-titlebar {
   min-height: 40px;
   padding: 0 14px;
   border-bottom: 1px solid alpha(@text, 0.06);
@@ -89,4 +89,9 @@ vte-terminal.autark-terminal {
 searchbar {
   background-color: @sidebar;
   border-bottom: 1px solid @border;
+}
+
+/* Frost: the header is the app sheet's, on the terminal's own window colour (so a scheme of its own shows in it). */
+window.terminal-window.frost .app-header {
+  background-color: transparent;
 }

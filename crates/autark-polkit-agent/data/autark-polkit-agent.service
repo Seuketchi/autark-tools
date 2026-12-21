@@ -1,0 +1,25 @@
+# For the autark repo: config/systemd/user/autark-polkit-agent.service
+# The session's polkit authentication agent: without one, anything that needs an administrator's password (connecting a
+# VPN, for one) is refused with nothing asked. It registers for the user's display session (logind's User.Display),
+# which is the session polkitd takes the session's programs to be in.
+[Unit]
+Description=Ask for an administrator's password when polkit needs one
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
+# A restart is for what passes (logind's display session not set yet at login, polkitd restarting); five failed starts
+# in five minutes and systemd stops trying. Another agent already holding the session is a clean exit, not a failure.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/autark-polkit-agent
+Restart=on-failure
+RestartSec=10
+# No sandboxing beyond a memory cap, on purpose: the password is checked by polkit's setuid helper,
+# /usr/lib/polkit-1/polkit-agent-helper-1, and must run as root. In a user unit, NoNewPrivileges= and every seccomp option
+# (RestrictAddressFamilies=, SystemCallFilter=, ...) set no_new_privs, and the mount options (ProtectSystem=, PrivateTmp=, ...)
+# put it in a user namespace where root isn't mapped; either way the helper runs as the user and every password fails.
+MemoryMax=256M
+
+[Install]
+WantedBy=graphical-session.target

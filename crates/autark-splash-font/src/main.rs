@@ -25,7 +25,10 @@ fn main() {
         eprintln!("usage: autark-splash-font <out-dir>");
         std::process::exit(2);
     };
-    for (file, family) in [("geist-regular.bin", "Geist"), ("geist-semibold.bin", "Geist SemiBold")] {
+    for (file, family) in [
+        ("geist-regular.bin", "Geist"),
+        ("geist-semibold.bin", "Geist SemiBold"),
+    ] {
         let bytes = render(family);
         let path = Path::new(&out).join(file);
         std::fs::write(&path, &bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()));

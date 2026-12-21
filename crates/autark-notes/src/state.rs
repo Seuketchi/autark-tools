@@ -34,7 +34,11 @@ impl State {
         let path = file(root);
         let result = toml::to_string(self)
             .map_err(std::io::Error::other)
-            .and_then(|text| path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, text)));
+            .and_then(|text| {
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&path, text))
+            });
         if let Err(err) = result {
             eprintln!("notes: saving {}: {err}", path.display());
         }

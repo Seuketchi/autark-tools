@@ -1,6 +1,8 @@
 //! Choosing what to capture, over a frozen copy of the screen: one layer-shell surface per output showing its
 //! capture, dimmed outside the choice. Drag for an area; Space switches to picking a window; Escape leaves.
 //! With the options bar (Shift+Super+5) the choice stays until Capture, and the bar switches modes.
+//! `pick` is the other use: the same surfaces over the same frozen screens, but with no area to choose. A [`Point`]
+//! is told where the pointer is and draws over it (a magnifier), and a click or Enter ends it.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -9,7 +11,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use autark_common::capture::Shot;
+use crate::capture::Shot;
 use crate::options::{Options, SaveTo};
 use crate::windows::Window;
 
@@ -25,10 +27,24 @@ pub enum Mode {
 pub enum Choice {
     Screen(usize),
     Area(usize, i32, i32, i32, i32),
+    /// The options bar's colour button: go on to the colour picker, over the same frozen screens.
+    Pick,
     Cancel,
 }
 
+/// What `pick` hands the surfaces to ask of: where the pointer is, which keys it takes, and what it draws.
+pub trait Point {
+    /// The pointer moved to (x, y) on output `index`, whose surface is `width` by `height` logical pixels.
+    fn moved(&self, index: usize, x: f64, y: f64, width: f64, height: f64);
+    /// A key other than Escape, Enter and Space (which end the pick). True if it was used: the surfaces redraw.
+    fn key(&self, key: gdk::Key) -> bool;
+    /// Draws on output `index`'s surface, over its capture, which is not dimmed.
+    fn draw(&self, cr: &gtk::cairo::Context, index: usize, shot: &Shot, width: f64, height: f64);
+}
+
 struct State {
+    /// Set when this is a `pick`: it replaces the area and window choosing.
+    point: Option<Rc<dyn Point>>,
     mode: Mode,
     /// Output index and two corners, while dragging or once dragged.
     area: Option<(usize, f64, f64, f64, f64)>,
@@ -41,18 +57,78 @@ struct State {
     surfaces: Vec<(gtk::ApplicationWindow, gtk::DrawingArea)>,
 }
 
-pub fn choose(app: &gtk::Application, shots: Rc<Vec<Shot>>, windows: Vec<Window>, options: Options, bar: bool, done: impl FnOnce(Choice, Options) + 'static) {
+/// Surfaces over every output for picking a point instead of a rectangle. A click or Enter or Space ends it with
+/// `Choice::Screen(output the pointer was on)`, Escape or any other button with `Choice::Cancel`; what is under the
+/// pointer is for `point` to remember as it is told (see [`Point`]).
+pub fn pick(
+    app: &gtk::Application,
+    shots: Rc<Vec<Shot>>,
+    point: Rc<dyn Point>,
+    done: impl FnOnce(Choice) + 'static,
+) {
+    open(
+        app,
+        shots,
+        Vec::new(),
+        Options::default(),
+        false,
+        Some(point),
+        move |choice, _| done(choice),
+    );
+}
+
+pub fn choose(
+    app: &gtk::Application,
+    shots: Rc<Vec<Shot>>,
+    windows: Vec<Window>,
+    options: Options,
+    bar: bool,
+    done: impl FnOnce(Choice, Options) + 'static,
+) {
+    open(app, shots, windows, options, bar, None, done);
+}
+
+fn open(
+    app: &gtk::Application,
+    shots: Rc<Vec<Shot>>,
+    windows: Vec<Window>,
+    options: Options,
+    bar: bool,
+    point: Option<Rc<dyn Point>>,
+    done: impl FnOnce(Choice, Options) + 'static,
+) {
     let area = options.area.as_ref().and_then(|(name, x, y, w, h)| {
         let index = shots.iter().position(|shot| shot.name == *name)?;
-        Some((index, f64::from(*x), f64::from(*y), f64::from(x + w), f64::from(y + h)))
+        Some((
+            index,
+            f64::from(*x),
+            f64::from(*y),
+            f64::from(x + w),
+            f64::from(y + h),
+        ))
     });
-    let state =
-        Rc::new(RefCell::new(State { mode: Mode::Area, area: if bar { area } else { None }, dragging: false, pointer: None, windows, options, bar, done: Some(Box::new(done)), surfaces: Vec::new() }));
-    let monitors = gdk::Display::default().map(|display| display.monitors()).into_iter().flat_map(|list| list.iter::<gdk::Monitor>().flatten().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let state = Rc::new(RefCell::new(State {
+        point,
+        mode: Mode::Area,
+        area: if bar { area } else { None },
+        dragging: false,
+        pointer: None,
+        windows,
+        options,
+        bar,
+        done: Some(Box::new(done)),
+        surfaces: Vec::new(),
+    }));
+    let monitors = gdk::Display::default()
+        .map(|display| display.monitors())
+        .into_iter()
+        .flat_map(|list| list.iter::<gdk::Monitor>().flatten().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
     let bar_output = state.borrow().area.map_or(0, |(index, ..)| index);
     for (index, shot) in shots.iter().enumerate() {
         let window = gtk::ApplicationWindow::new(app);
         window.add_css_class("shot-overlay");
+        autark_common::app::adopt(&window);
         window.init_layer_shell();
         window.set_layer(Layer::Overlay);
         window.set_namespace(Some("autark-shot"));
@@ -61,7 +137,11 @@ pub fn choose(app: &gtk::Application, shots: Rc<Vec<Shot>>, windows: Vec<Window>
         for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
             window.set_anchor(edge, true);
         }
-        if let Some(monitor) = monitors.iter().find(|monitor| monitor.connector().is_some_and(|name| name == shot.name.as_str())) {
+        if let Some(monitor) = monitors.iter().find(|monitor| {
+            monitor
+                .connector()
+                .is_some_and(|name| name == shot.name.as_str())
+        }) {
             window.set_monitor(Some(monitor));
         }
         let picture = gtk::Picture::for_paintable(&crate::texture(&shot.image));
@@ -79,7 +159,16 @@ pub fn choose(app: &gtk::Application, shots: Rc<Vec<Shot>>, windows: Vec<Window>
 
         // The one strong hold on the state; `finish` lets go of it.
         let (draw_state, draw_shots) = (state.clone(), shots.clone());
-        area.set_draw_func(move |_, cr, width, height| draw(cr, &draw_state.borrow(), index, &draw_shots[index], f64::from(width), f64::from(height)));
+        area.set_draw_func(move |_, cr, width, height| {
+            draw(
+                cr,
+                &draw_state.borrow(),
+                index,
+                &draw_shots[index],
+                f64::from(width),
+                f64::from(height),
+            )
+        });
         input(&state, &shots, index, &window, &area);
         state.borrow_mut().surfaces.push((window.clone(), area));
         window.present();
@@ -95,7 +184,11 @@ fn redraw(state: &State) {
 fn finish(state: &Rc<RefCell<State>>, choice: Choice) {
     let (done, surfaces, options) = {
         let mut state = state.borrow_mut();
-        (state.done.take(), std::mem::take(&mut state.surfaces), state.options.clone())
+        (
+            state.done.take(),
+            std::mem::take(&mut state.surfaces),
+            state.options.clone(),
+        )
     };
     for (window, area) in surfaces {
         area.set_draw_func(|_, _, _, _| {});
@@ -108,39 +201,108 @@ fn finish(state: &Rc<RefCell<State>>, choice: Choice) {
 
 /// The current choice, ready to capture.
 fn current(state: &State, shots: &[Shot]) -> Option<Choice> {
+    if state.point.is_some() {
+        return None;
+    }
     match state.mode {
         Mode::Screen => Some(Choice::Screen(state.pointer.map_or(0, |(index, ..)| index))),
         Mode::Window | Mode::Area => {
             let (index, x0, y0, x1, y1) = state.area?;
             let (x, y) = (x0.min(x1).round() as i32, y0.min(y1).round() as i32);
-            let (w, h) = ((x1 - x0).abs().round() as i32, (y1 - y0).abs().round() as i32);
+            let (w, h) = (
+                (x1 - x0).abs().round() as i32,
+                (y1 - y0).abs().round() as i32,
+            );
             let shot = shots.get(index)?;
-            (w > 1 && h > 1).then(|| Choice::Area(index, x.max(0), y.max(0), w.min(shot.width - x.max(0)), h.min(shot.height - y.max(0))))
+            (w > 1 && h > 1).then(|| {
+                Choice::Area(
+                    index,
+                    x.max(0),
+                    y.max(0),
+                    w.min(shot.width - x.max(0)),
+                    h.min(shot.height - y.max(0)),
+                )
+            })
         }
     }
 }
 
 /// The window under a point on an output, as an area on that output.
-fn window_at(state: &State, shot: &Shot, index: usize, x: f64, y: f64) -> Option<(usize, f64, f64, f64, f64)> {
+fn window_at(
+    state: &State,
+    shot: &Shot,
+    index: usize,
+    x: f64,
+    y: f64,
+) -> Option<(usize, f64, f64, f64, f64)> {
     let (gx, gy) = (x + f64::from(shot.x), y + f64::from(shot.y));
-    let window = state.windows.iter().find(|w| gx >= f64::from(w.x) && gx < f64::from(w.x + w.width) && gy >= f64::from(w.y) && gy < f64::from(w.y + w.height))?;
-    let (x0, y0) = (f64::from(window.x - shot.x).max(0.0), f64::from(window.y - shot.y).max(0.0));
-    let (x1, y1) = (f64::from(window.x + window.width - shot.x).min(f64::from(shot.width)), f64::from(window.y + window.height - shot.y).min(f64::from(shot.height)));
+    let window = state.windows.iter().find(|w| {
+        gx >= f64::from(w.x)
+            && gx < f64::from(w.x + w.width)
+            && gy >= f64::from(w.y)
+            && gy < f64::from(w.y + w.height)
+    })?;
+    let (x0, y0) = (
+        f64::from(window.x - shot.x).max(0.0),
+        f64::from(window.y - shot.y).max(0.0),
+    );
+    let (x1, y1) = (
+        f64::from(window.x + window.width - shot.x).min(f64::from(shot.width)),
+        f64::from(window.y + window.height - shot.y).min(f64::from(shot.height)),
+    );
     Some((index, x0, y0, x1, y1))
 }
 
-fn input(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>, index: usize, window: &gtk::ApplicationWindow, area: &gtk::DrawingArea) {
+/// Tells a pick's point where the pointer is on output `index`'s surface.
+fn tell_point(state: &State, index: usize, area: &gtk::DrawingArea, x: f64, y: f64) {
+    if let Some(point) = &state.point {
+        point.moved(
+            index,
+            x,
+            y,
+            f64::from(area.width()),
+            f64::from(area.height()),
+        );
+    }
+}
+
+fn input(
+    state: &Rc<RefCell<State>>,
+    shots: &Rc<Vec<Shot>>,
+    index: usize,
+    window: &gtk::ApplicationWindow,
+    area: &gtk::DrawingArea,
+) {
     let motion = gtk::EventControllerMotion::new();
     let (weak, shots_for_motion) = (Rc::downgrade(state), shots.clone());
+    let motion_area = area.downgrade();
     motion.connect_motion(move |_, x, y| {
         let Some(state) = weak.upgrade() else { return };
         let mut st = state.borrow_mut();
         st.pointer = Some((index, x, y));
+        if let Some(area) = motion_area.upgrade() {
+            tell_point(&st, index, &area, x, y);
+        }
         if st.mode == Mode::Window {
             st.area = window_at(&st, &shots_for_motion[index], index, x, y);
         }
         redraw(&st);
     });
+    // A pick that starts from a key binding has the pointer where it was, still: no motion comes, but the pointer
+    // enters the surface, and that is told to the point like a motion.
+    if state.borrow().point.is_some() {
+        let weak = Rc::downgrade(state);
+        let enter_area = area.downgrade();
+        motion.connect_enter(move |_, x, y| {
+            let (Some(state), Some(area)) = (weak.upgrade(), enter_area.upgrade()) else {
+                return;
+            };
+            let mut st = state.borrow_mut();
+            st.pointer = Some((index, x, y));
+            tell_point(&st, index, &area, x, y);
+            redraw(&st);
+        });
+    }
     area.add_controller(motion);
 
     let drag = gtk::GestureDrag::new();
@@ -174,7 +336,11 @@ fn input(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>, index: usize, window
             st.dragging = false;
             redraw(&st);
             // Without the bar a release captures, as on a Mac; a click without a drag is nothing.
-            if st.bar { None } else { current(&st, &shots_for_end) }
+            if st.bar {
+                None
+            } else {
+                current(&st, &shots_for_end)
+            }
         };
         if let Some(choice) = choice {
             finish(&state, choice);
@@ -182,21 +348,68 @@ fn input(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>, index: usize, window
     });
     area.add_controller(drag);
 
+    // A pick ends on a click: the primary button takes the pixel, any other leaves.
+    if state.borrow().point.is_some() {
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        let weak = Rc::downgrade(state);
+        let click_area = area.downgrade();
+        click.connect_released(move |gesture, _, x, y| {
+            let (Some(state), Some(area)) = (weak.upgrade(), click_area.upgrade()) else {
+                return;
+            };
+            let choice = if gesture.current_button() == gdk::BUTTON_PRIMARY {
+                // The click's own place is what is taken, whatever motion was or was not seen before it.
+                let mut st = state.borrow_mut();
+                st.pointer = Some((index, x, y));
+                tell_point(&st, index, &area, x, y);
+                Choice::Screen(index)
+            } else {
+                Choice::Cancel
+            };
+            finish(&state, choice);
+        });
+        area.add_controller(click);
+    }
+
     let keys = gtk::EventControllerKey::new();
     let (weak, shots_for_keys) = (Rc::downgrade(state), shots.clone());
     keys.connect_key_pressed(move |_, key, _, _| {
-        let Some(state) = weak.upgrade() else { return glib::Propagation::Proceed };
+        let Some(state) = weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let point = state.borrow().point.clone();
+        if let Some(point) = point {
+            match key {
+                gdk::Key::Escape => finish(&state, Choice::Cancel),
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+                    let output = state.borrow().pointer.map_or(index, |(output, ..)| output);
+                    finish(&state, Choice::Screen(output))
+                }
+                _ if point.key(key) => redraw(&state.borrow()),
+                _ => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
         match key {
             gdk::Key::Escape => finish(&state, Choice::Cancel),
             gdk::Key::space => {
                 let mut st = state.borrow_mut();
                 if !st.windows.is_empty() {
-                    st.mode = if st.mode == Mode::Window { Mode::Area } else { Mode::Window };
+                    st.mode = if st.mode == Mode::Window {
+                        Mode::Area
+                    } else {
+                        Mode::Window
+                    };
                     st.area = None;
                     if let (Mode::Window, Some((i, x, y))) = (st.mode, st.pointer) {
                         st.area = window_at(&st, &shots_for_keys[i], i, x, y);
                     }
-                    let cursor = if st.mode == Mode::Window { "pointer" } else { "crosshair" };
+                    let cursor = if st.mode == Mode::Window {
+                        "pointer"
+                    } else {
+                        "crosshair"
+                    };
                     for (_, area) in &st.surfaces {
                         area.set_cursor_from_name(Some(cursor));
                     }
@@ -216,11 +429,32 @@ fn input(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>, index: usize, window
     window.add_controller(keys);
 }
 
-fn draw(cr: &gtk::cairo::Context, state: &State, index: usize, shot: &Shot, width: f64, height: f64) {
-    let (sx, sy) = (width / f64::from(shot.width.max(1)), height / f64::from(shot.height.max(1)));
+fn draw(
+    cr: &gtk::cairo::Context,
+    state: &State,
+    index: usize,
+    shot: &Shot,
+    width: f64,
+    height: f64,
+) {
+    if let Some(point) = &state.point {
+        return point.draw(cr, index, shot, width, height);
+    }
+    let (sx, sy) = (
+        width / f64::from(shot.width.max(1)),
+        height / f64::from(shot.height.max(1)),
+    );
     let chosen = match (state.mode, state.area) {
-        (Mode::Screen, _) => state.pointer.is_none_or(|(i, ..)| i == index).then_some((0.0, 0.0, width, height)),
-        (_, Some((i, x0, y0, x1, y1))) if i == index => Some((x0.min(x1) * sx, y0.min(y1) * sy, (x1 - x0).abs() * sx, (y1 - y0).abs() * sy)),
+        (Mode::Screen, _) => state
+            .pointer
+            .is_none_or(|(i, ..)| i == index)
+            .then_some((0.0, 0.0, width, height)),
+        (_, Some((i, x0, y0, x1, y1))) if i == index => Some((
+            x0.min(x1) * sx,
+            y0.min(y1) * sy,
+            (x1 - x0).abs() * sx,
+            (y1 - y0).abs() * sy,
+        )),
         _ => None,
     };
     // Dim everything but the choice.
@@ -235,16 +469,34 @@ fn draw(cr: &gtk::cairo::Context, state: &State, index: usize, shot: &Shot, widt
         && state.mode != Mode::Screen
     {
         if state.mode == Mode::Window {
-            autark_common::theme::set_source(cr, &autark_common::theme::look().palette.accent, 0.16);
+            autark_common::theme::set_source(
+                cr,
+                &autark_common::theme::look().palette.accent,
+                0.16,
+            );
             cr.rectangle(x, y, w, h);
             let _ = cr.fill();
         }
         cr.set_line_width(1.0);
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-        cr.rectangle(x.round() + 0.5, y.round() + 0.5, w.round() - 1.0, h.round() - 1.0);
+        cr.rectangle(
+            x.round() + 0.5,
+            y.round() + 0.5,
+            w.round() - 1.0,
+            h.round() - 1.0,
+        );
         let _ = cr.stroke();
         if state.mode == Mode::Area && !state.dragging {
-            for (hx, hy) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.0, 0.5), (1.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)] {
+            for (hx, hy) in [
+                (0.0, 0.0),
+                (0.5, 0.0),
+                (1.0, 0.0),
+                (0.0, 0.5),
+                (1.0, 0.5),
+                (0.0, 1.0),
+                (0.5, 1.0),
+                (1.0, 1.0),
+            ] {
                 cr.arc(x + w * hx, y + h * hy, 4.0, 0.0, std::f64::consts::TAU);
                 cr.set_source_rgb(1.0, 1.0, 1.0);
                 let _ = cr.fill_preserve();
@@ -253,26 +505,58 @@ fn draw(cr: &gtk::cairo::Context, state: &State, index: usize, shot: &Shot, widt
             }
         }
         let scale = shot.scale();
-        label(cr, x, (y - 26.0).max(4.0), &format!("{} × {}", (w / sx * scale).round(), (h / sy * scale).round()));
+        label(
+            cr,
+            x,
+            (y - 26.0).max(4.0),
+            &format!(
+                "{} × {}",
+                (w / sx * scale).round(),
+                (h / sy * scale).round()
+            ),
+        );
     } else if let (Mode::Area, Some((i, px, py))) = (state.mode, state.pointer)
         && i == index
     {
-        label(cr, px + 14.0, py + 14.0, &format!("{}, {}", px.round(), py.round()));
+        label(
+            cr,
+            px + 14.0,
+            py + 14.0,
+            &format!("{}, {}", px.round(), py.round()),
+        );
     }
 }
 
 /// A small dark label with monospaced text, its top-left at (x, y).
 fn label(cr: &gtk::cairo::Context, x: f64, y: f64, text: &str) {
-    cr.select_font_face("Geist Mono", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
+    cr.select_font_face(
+        "Geist Mono",
+        gtk::cairo::FontSlant::Normal,
+        gtk::cairo::FontWeight::Normal,
+    );
     cr.set_font_size(11.0);
-    let Ok(extents) = cr.text_extents(text) else { return };
+    let Ok(extents) = cr.text_extents(text) else {
+        return;
+    };
     let (w, h) = (extents.x_advance() + 12.0, 20.0);
     cr.new_sub_path();
     let r = 6.0;
     cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
     cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    cr.arc(x + r, y + r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+    cr.arc(
+        x + r,
+        y + h - r,
+        r,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    cr.arc(
+        x + r,
+        y + r,
+        r,
+        std::f64::consts::PI,
+        1.5 * std::f64::consts::PI,
+    );
     cr.close_path();
     cr.set_source_rgba(36.0 / 255.0, 34.0 / 255.0, 30.0 / 255.0, 0.78);
     let _ = cr.fill();
@@ -281,7 +565,7 @@ fn label(cr: &gtk::cairo::Context, x: f64, y: f64, text: &str) {
     let _ = cr.show_text(text);
 }
 
-/// The Shift+Super+5 bar: close, the three modes, recording (later), Options and Capture.
+/// The Shift+Super+5 bar: close, the three modes, copy text, pick a colour, recording (later), Options and Capture.
 fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     bar.add_css_class("shot-bar");
@@ -303,7 +587,11 @@ fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
 
     let mut buttons: Vec<(Mode, gtk::ToggleButton)> = Vec::new();
     let has_windows = !state.borrow().windows.is_empty();
-    for (mode, tip) in [(Mode::Screen, "Capture the entire screen"), (Mode::Window, "Capture a window"), (Mode::Area, "Capture an area")] {
+    for (mode, tip) in [
+        (Mode::Screen, "Capture the entire screen"),
+        (Mode::Window, "Capture a window"),
+        (Mode::Area, "Capture an area"),
+    ] {
         let button = gtk::ToggleButton::new();
         button.add_css_class("mode");
         button.set_tooltip_text(Some(tip));
@@ -335,6 +623,39 @@ fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
     }
     bar.append(&separator());
 
+    // Copy text: Capture reads the QR code or text in what is chosen instead of saving it. QR needs nothing; text needs
+    // Tesseract, which the tip says when it is not there.
+    let text = gtk::ToggleButton::new();
+    text.add_css_class("mode");
+    text.set_child(Some(&glyph(Glyph::Text, false)));
+    text.set_tooltip_text(Some(crate::text::text_tip(crate::text::ocr_available())));
+    let weak = Rc::downgrade(state);
+    text.connect_toggled(move |button| {
+        if let Some(child) = button.child()
+            && let Ok(area) = child.downcast::<gtk::DrawingArea>()
+        {
+            set_glyph(&area, Glyph::Text, button.is_active());
+        }
+        if let Some(state) = weak.upgrade() {
+            state.borrow_mut().options.read_text = button.is_active();
+        }
+    });
+    bar.append(&text);
+
+    // Pick a colour: closes the bar and shows the magnifier over the same frozen screens.
+    let pick = gtk::Button::new();
+    pick.add_css_class("mode");
+    pick.set_child(Some(&glyph(Glyph::Pick, false)));
+    pick.set_tooltip_text(Some("Pick a colour from the screen"));
+    let weak = Rc::downgrade(state);
+    pick.connect_clicked(move |_| {
+        if let Some(state) = weak.upgrade() {
+            finish(&state, Choice::Pick);
+        }
+    });
+    bar.append(&pick);
+    bar.append(&separator());
+
     let record = gtk::Button::new();
     record.set_child(Some(&glyph(Glyph::Record, false)));
     record.set_sensitive(false);
@@ -350,12 +671,19 @@ fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
     menu.set_child(Some(&label));
     let popover = options_menu(state);
     popover.add_css_class("shot-popover");
+    follow_frost(&popover);
     popover.set_parent(&menu);
     let parented = popover.clone();
     menu.connect_destroy(move |_| parented.unparent());
     popover.set_position(gtk::PositionType::Top);
     let shown = popover.clone();
-    menu.connect_toggled(move |menu| if menu.is_active() { shown.popup() } else { shown.popdown() });
+    menu.connect_toggled(move |menu| {
+        if menu.is_active() {
+            shown.popup()
+        } else {
+            shown.popdown()
+        }
+    });
     let weak = menu.downgrade();
     popover.connect_closed(move |_| {
         if let Some(menu) = weak.upgrade() {
@@ -378,6 +706,25 @@ fn options_bar(state: &Rc<RefCell<State>>, shots: &Rc<Vec<Shot>>) -> gtk::Box {
     bar
 }
 
+/// Keeps `frost` on the popover while the look is Frost: a popover isn't inside the window, so the window's class
+/// doesn't reach it, and its rules for Frost hang on its own.
+fn follow_frost(popover: &gtk::Popover) {
+    let set = |popover: &gtk::Popover, look: &autark_common::theme::Look| {
+        if look.theme.design == autark_common::theme::Design::Frost {
+            popover.add_css_class("frost");
+        } else {
+            popover.remove_css_class("frost");
+        }
+    };
+    set(popover, &autark_common::theme::look());
+    let weak = popover.downgrade();
+    autark_common::theme::on_change(move |look| {
+        if let Some(popover) = weak.upgrade() {
+            set(&popover, look);
+        }
+    });
+}
+
 fn separator() -> gtk::Separator {
     let separator = gtk::Separator::new(gtk::Orientation::Vertical);
     separator.add_css_class("bar-separator");
@@ -397,7 +744,11 @@ fn options_menu(state: &Rc<RefCell<State>>) -> gtk::Popover {
     };
     column.append(&heading("SAVE TO"));
     let mut first: Option<gtk::CheckButton> = None;
-    for (label, value) in [("Screenshots folder", SaveTo::Folder), ("Clipboard", SaveTo::Clipboard), ("Both", SaveTo::Both)] {
+    for (label, value) in [
+        ("Screenshots folder", SaveTo::Folder),
+        ("Clipboard", SaveTo::Clipboard),
+        ("Both", SaveTo::Both),
+    ] {
         let check = gtk::CheckButton::with_label(label);
         check.set_group(first.as_ref());
         check.set_active(options.save_to == value);
@@ -431,8 +782,16 @@ fn options_menu(state: &Rc<RefCell<State>>) -> gtk::Popover {
     }
     column.append(&heading("SHOW"));
     for (label, on, set) in [
-        ("Pointer", options.pointer, (|options: &mut Options, on| options.pointer = on) as fn(&mut Options, bool)),
-        ("Thumbnail afterwards", options.thumbnail, |options: &mut Options, on| options.thumbnail = on),
+        (
+            "Pointer",
+            options.pointer,
+            (|options: &mut Options, on| options.pointer = on) as fn(&mut Options, bool),
+        ),
+        (
+            "Thumbnail afterwards",
+            options.thumbnail,
+            |options: &mut Options, on| options.thumbnail = on,
+        ),
     ] {
         let check = gtk::CheckButton::with_label(label);
         check.set_active(on);
@@ -453,11 +812,18 @@ fn options_menu(state: &Rc<RefCell<State>>) -> gtk::Popover {
 enum Glyph {
     Close,
     Mode(Mode),
+    Text,
+    Pick,
     Record,
 }
 
 fn glyph(kind: Glyph, on: bool) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::builder().content_width(22).content_height(18).build();
+    let area = gtk::DrawingArea::builder()
+        .content_width(22)
+        .content_height(18)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
     set_glyph(&area, kind, on);
     area
 }
@@ -466,7 +832,11 @@ fn glyph(kind: Glyph, on: bool) -> gtk::DrawingArea {
 fn set_glyph(area: &gtk::DrawingArea, kind: Glyph, on: bool) {
     area.set_draw_func(move |_, cr, _, _| {
         let palette = &autark_common::theme::look().palette;
-        let colour = if on { palette.accent.clone() } else { palette.text.clone() };
+        let colour = if on {
+            palette.accent.clone()
+        } else {
+            palette.text.clone()
+        };
         autark_common::theme::set_source(cr, &colour, 1.0);
         cr.set_line_width(1.5);
         match kind {
@@ -493,6 +863,36 @@ fn set_glyph(area: &gtk::DrawingArea, kind: Glyph, on: bool) {
                 autark_common::theme::set_source(cr, &colour, if on { 0.35 } else { 0.18 });
                 cr.rectangle(x, y, w, h);
                 let _ = cr.fill();
+            }
+            Glyph::Text => {
+                // A "T" in a frame whose corners are open, like a text-recognition viewfinder.
+                for (x, y, dx, dy) in [
+                    (1.0, 1.0, 1.0, 1.0),
+                    (21.0, 1.0, -1.0, 1.0),
+                    (1.0, 17.0, 1.0, -1.0),
+                    (21.0, 17.0, -1.0, -1.0),
+                ] {
+                    cr.move_to(x, y + 4.0 * dy);
+                    cr.line_to(x, y);
+                    cr.line_to(x + 4.0 * dx, y);
+                }
+                let _ = cr.stroke();
+                cr.move_to(7.0, 5.0);
+                cr.line_to(15.0, 5.0);
+                cr.move_to(11.0, 5.0);
+                cr.line_to(11.0, 13.0);
+                let _ = cr.stroke();
+            }
+            Glyph::Pick => {
+                // A dropper: a slanted tube with a bulb at the top and a tip at the bottom left.
+                cr.move_to(4.0, 15.0);
+                cr.line_to(13.0, 6.0);
+                let _ = cr.stroke();
+                cr.arc(15.5, 4.0, 2.4, 0.0, std::f64::consts::TAU);
+                let _ = cr.fill();
+                cr.move_to(3.0, 16.5);
+                cr.line_to(4.5, 14.0);
+                let _ = cr.stroke();
             }
             Glyph::Record => {
                 cr.rectangle(1.0, 1.0, 20.0, 16.0);

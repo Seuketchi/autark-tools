@@ -13,7 +13,10 @@ const MOUNT: &str = "/dbg";
 const LOG: &str = "/dbg/EFI/autark-rust/init.log";
 
 fn uptime() -> String {
-    std::fs::read_to_string("/proc/uptime").ok().and_then(|text| text.split_whitespace().next().map(str::to_owned)).unwrap_or_else(|| "?".to_owned())
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|text| text.split_whitespace().next().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 pub fn log(message: &str) {
@@ -38,9 +41,20 @@ pub fn start_file(device: &str) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     std::fs::create_dir_all(MOUNT).map_err(|error| format!("{MOUNT}: {error}"))?;
-    mount(device, MOUNT, "vfat", MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::NOATIME, None).map_err(|error| format!("mounting {device}: {error}"))?;
+    mount(
+        device,
+        MOUNT,
+        "vfat",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::NOATIME,
+        None,
+    )
+    .map_err(|error| format!("mounting {device}: {error}"))?;
     std::fs::create_dir_all("/dbg/EFI/autark-rust").map_err(|error| format!("{LOG}: {error}"))?;
-    let file = OpenOptions::new().create(true).append(true).open(LOG).map_err(|error| format!("{LOG}: {error}"))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(LOG)
+        .map_err(|error| format!("{LOG}: {error}"))?;
     if let Ok(mut slot) = FILE.lock() {
         *slot = Some(file);
     }

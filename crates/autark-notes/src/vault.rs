@@ -28,7 +28,11 @@ pub struct Vault {
 
 impl Vault {
     pub fn scan(root: &Path) -> Self {
-        let mut vault = Self { root: root.to_owned(), notes: Vec::new(), folders: Vec::new() };
+        let mut vault = Self {
+            root: root.to_owned(),
+            notes: Vec::new(),
+            folders: Vec::new(),
+        };
         vault.walk(root, "");
         vault.folders.sort_by_key(|folder| folder.to_lowercase());
         vault
@@ -44,7 +48,11 @@ impl Vault {
             if name.starts_with('.') {
                 continue;
             }
-            let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let child = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -55,8 +63,17 @@ impl Vault {
                 let Ok(text) = std::fs::read_to_string(entry.path()) else {
                     continue;
                 };
-                let modified = entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-                self.notes.push(Note::new(child, title.to_owned(), rel.to_owned(), modified, text));
+                let modified = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                self.notes.push(Note::new(
+                    child,
+                    title.to_owned(),
+                    rel.to_owned(),
+                    modified,
+                    text,
+                ));
             }
         }
     }
@@ -80,19 +97,31 @@ impl Vault {
         if target.is_empty() {
             return None;
         }
-        if let Some(note) = self.notes.iter().find(|note| note.path.trim_end_matches(".md").to_lowercase() == target) {
+        if let Some(note) = self
+            .notes
+            .iter()
+            .find(|note| note.path.trim_end_matches(".md").to_lowercase() == target)
+        {
             return Some(note);
         }
-        self.notes.iter().filter(|note| note.title.to_lowercase() == target).min_by_key(|note| note.path.matches('/').count())
+        self.notes
+            .iter()
+            .filter(|note| note.title.to_lowercase() == target)
+            .min_by_key(|note| note.path.matches('/').count())
     }
 
     /// Notes with a link to `path`, by title.
     pub fn backlinks(&self, path: &str) -> Vec<&Note> {
-        let mut found: Vec<&Note> = self
-            .notes
-            .iter()
-            .filter(|note| note.path != path && note.links.iter().any(|link| self.resolve(link).is_some_and(|target| target.path == path)))
-            .collect();
+        let mut found: Vec<&Note> =
+            self.notes
+                .iter()
+                .filter(|note| {
+                    note.path != path
+                        && note.links.iter().any(|link| {
+                            self.resolve(link).is_some_and(|target| target.path == path)
+                        })
+                })
+                .collect();
         found.sort_by_key(|note| note.title.to_lowercase());
         found
     }
@@ -101,7 +130,10 @@ impl Vault {
     pub fn tags(&self) -> Vec<(String, usize)> {
         let mut tags: Vec<(String, usize)> = Vec::new();
         for tag in self.notes.iter().flat_map(|note| &note.tags) {
-            match tags.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(tag)) {
+            match tags
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(tag))
+            {
                 Some((_, count)) => *count += 1,
                 None => tags.push((tag.clone(), 1)),
             }
@@ -113,8 +145,20 @@ impl Vault {
     /// A file name for a new note in `folder` that isn't taken: "Untitled", "Untitled 2", ….
     pub fn free_path(&self, folder: &str, title: &str) -> String {
         (1..)
-            .map(|n| if n == 1 { title.to_owned() } else { format!("{title} {n}") })
-            .map(|name| if folder.is_empty() { format!("{name}.md") } else { format!("{folder}/{name}.md") })
+            .map(|n| {
+                if n == 1 {
+                    title.to_owned()
+                } else {
+                    format!("{title} {n}")
+                }
+            })
+            .map(|name| {
+                if folder.is_empty() {
+                    format!("{name}.md")
+                } else {
+                    format!("{folder}/{name}.md")
+                }
+            })
             .find(|path| self.get(path).is_none() && !self.full_path(path).exists())
             .expect("an unbounded range always finds a free name")
     }
@@ -148,8 +192,23 @@ impl Vault {
 }
 
 impl Note {
-    pub fn new(path: String, title: String, folder: String, modified: SystemTime, text: String) -> Self {
-        let mut note = Self { path, title, folder, modified, text: String::new(), links: Vec::new(), tags: Vec::new(), preview: String::new() };
+    pub fn new(
+        path: String,
+        title: String,
+        folder: String,
+        modified: SystemTime,
+        text: String,
+    ) -> Self {
+        let mut note = Self {
+            path,
+            title,
+            folder,
+            modified,
+            text: String::new(),
+            links: Vec::new(),
+            tags: Vec::new(),
+            preview: String::new(),
+        };
         note.set_text(text);
         note
     }
@@ -165,7 +224,10 @@ impl Note {
     pub fn matches(&self, query: &str) -> bool {
         let title = self.title.to_lowercase();
         let text = self.text.to_lowercase();
-        query.split_whitespace().map(str::to_lowercase).all(|word| title.contains(&word) || text.contains(&word))
+        query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .all(|word| title.contains(&word) || text.contains(&word))
     }
 }
 
@@ -235,7 +297,11 @@ fn tags(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut add = |tag: &str| {
         let tag = tag.trim().trim_start_matches('#');
-        if !tag.is_empty() && tag.chars().all(is_tag_char) && !tag.chars().all(|c| c.is_ascii_digit()) && !found.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+        if !tag.is_empty()
+            && tag.chars().all(is_tag_char)
+            && !tag.chars().all(|c| c.is_ascii_digit())
+            && !found.iter().any(|t| t.eq_ignore_ascii_case(tag))
+        {
             found.push(tag.to_owned());
         }
     };
@@ -243,7 +309,12 @@ fn tags(text: &str) -> Vec<String> {
     let mut in_list = false;
     for line in front.lines() {
         if let Some(value) = line.strip_prefix("tags:") {
-            value.trim().trim_start_matches('[').trim_end_matches(']').split([',', ' ']).for_each(&mut add);
+            value
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split([',', ' '])
+                .for_each(&mut add);
             in_list = value.trim().is_empty();
         } else if in_list && let Some(item) = line.trim_start().strip_prefix("- ") {
             add(item);
@@ -254,9 +325,15 @@ fn tags(text: &str) -> Vec<String> {
     for line in prose_lines(body) {
         let line = without_code(line);
         for (i, c) in line.char_indices() {
-            let starts_word = line[..i].chars().next_back().is_none_or(char::is_whitespace);
+            let starts_word = line[..i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace);
             if c == '#' && starts_word {
-                let tag: String = line[i + 1..].chars().take_while(|&c| is_tag_char(c)).collect();
+                let tag: String = line[i + 1..]
+                    .chars()
+                    .take_while(|&c| is_tag_char(c))
+                    .collect();
                 add(&tag);
             }
         }
@@ -269,10 +346,16 @@ fn tags(text: &str) -> Vec<String> {
 fn preview(text: &str, title: &str) -> String {
     let line = prose_lines(split_front_matter(text).1)
         .map(str::trim)
-        .find(|line| !line.is_empty() && line.trim_start_matches('#').trim() != title && *line != "---")
+        .find(|line| {
+            !line.is_empty() && line.trim_start_matches('#').trim() != title && *line != "---"
+        })
         .unwrap_or("");
     let line = line.trim_start_matches(['#', '>', ' ']);
-    let line = line.strip_prefix("- [ ] ").or_else(|| line.strip_prefix("- [x] ")).or_else(|| line.strip_prefix("- ")).unwrap_or(line);
+    let line = line
+        .strip_prefix("- [ ] ")
+        .or_else(|| line.strip_prefix("- [x] "))
+        .or_else(|| line.strip_prefix("- "))
+        .unwrap_or(line);
     let mut out = String::new();
     let mut rest = line;
     while let Some(start) = rest.find("[[") {
@@ -296,13 +379,25 @@ mod tests {
 
     fn note(path: &str, text: &str) -> Note {
         let title = path.rsplit('/').next().unwrap().trim_end_matches(".md");
-        let folder = path.rsplit_once('/').map(|(folder, _)| folder).unwrap_or("");
-        Note::new(path.to_owned(), title.to_owned(), folder.to_owned(), SystemTime::UNIX_EPOCH, text.to_owned())
+        let folder = path
+            .rsplit_once('/')
+            .map(|(folder, _)| folder)
+            .unwrap_or("");
+        Note::new(
+            path.to_owned(),
+            title.to_owned(),
+            folder.to_owned(),
+            SystemTime::UNIX_EPOCH,
+            text.to_owned(),
+        )
     }
 
     #[test]
     fn links_and_tags() {
-        let n = note("Kith.md", "---\ntags: [kith, autark]\n---\nRuns on [[Hermes]] and [[Memory rules|rules]].\nSee [[roadmap#M7]], #weekly #2026 `[[not a link]] #notag`\n```\n[[fenced]] #fenced\n```\n# Heading");
+        let n = note(
+            "Kith.md",
+            "---\ntags: [kith, autark]\n---\nRuns on [[Hermes]] and [[Memory rules|rules]].\nSee [[roadmap#M7]], #weekly #2026 `[[not a link]] #notag`\n```\n[[fenced]] #fenced\n```\n# Heading",
+        );
         assert_eq!(n.links, ["Hermes", "Memory rules", "roadmap"]);
         assert_eq!(n.tags, ["kith", "autark", "weekly"]);
         assert_eq!(n.preview, "Runs on Hermes and rules.");
@@ -312,19 +407,31 @@ mod tests {
     fn resolve_and_backlinks() {
         let vault = Vault {
             root: PathBuf::new(),
-            notes: vec![note("Autark/Kith.md", "[[hermes]]"), note("Hermes.md", "[[Kith]]"), note("Old/Hermes.md", ""), note("Roadmap.md", "[[Autark/Kith]] [[nowhere]]")],
+            notes: vec![
+                note("Autark/Kith.md", "[[hermes]]"),
+                note("Hermes.md", "[[Kith]]"),
+                note("Old/Hermes.md", ""),
+                note("Roadmap.md", "[[Autark/Kith]] [[nowhere]]"),
+            ],
             folders: vec![],
         };
         assert_eq!(vault.resolve("hermes").unwrap().path, "Hermes.md");
         assert_eq!(vault.resolve("Old/Hermes").unwrap().path, "Old/Hermes.md");
-        let back: Vec<&str> = vault.backlinks("Autark/Kith.md").iter().map(|n| n.path.as_str()).collect();
+        let back: Vec<&str> = vault
+            .backlinks("Autark/Kith.md")
+            .iter()
+            .map(|n| n.path.as_str())
+            .collect();
         assert_eq!(back, ["Hermes.md", "Roadmap.md"]);
     }
 
     #[test]
     fn relink_keeps_headings_and_aliases() {
         let text = "[[Kith]] and [[kith#Memory]] and [[Kith|the assistant]] but not [[Kithara]]";
-        assert_eq!(Vault::relink(text, "Kith", "Assistant").unwrap(), "[[Assistant]] and [[Assistant#Memory]] and [[Assistant|the assistant]] but not [[Kithara]]");
+        assert_eq!(
+            Vault::relink(text, "Kith", "Assistant").unwrap(),
+            "[[Assistant]] and [[Assistant#Memory]] and [[Assistant|the assistant]] but not [[Kithara]]"
+        );
         assert_eq!(Vault::relink("[[Other]]", "Kith", "X"), None);
     }
 

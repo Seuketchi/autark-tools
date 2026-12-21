@@ -23,7 +23,11 @@ const LONGEST_SLEEP: Duration = Duration::from_secs(60);
 
 const USAGE: &str = "usage: autark-nightlight daemon|on|off|toggle|status|reload";
 
-#[zbus::proxy(interface = "org.autark.NightLight1", default_service = "org.autark.NightLight1", default_path = "/org/autark/NightLight1")]
+#[zbus::proxy(
+    interface = "org.autark.NightLight1",
+    default_service = "org.autark.NightLight1",
+    default_path = "/org/autark/NightLight1"
+)]
 trait Control {
     fn set_active(&self, on: bool) -> zbus::Result<()>;
     fn toggle(&self) -> zbus::Result<()>;
@@ -42,10 +46,15 @@ fn main() {
     let command = std::env::args().nth(1).unwrap_or_default();
     let result = match command.as_str() {
         "daemon" => async_io::block_on(daemon()),
-        "on" | "off" | "toggle" | "status" | "reload" => async_io::block_on(control(&command)).map_err(|error| match error {
-            zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" => "the night light daemon isn't running".to_owned(),
-            error => error.to_string(),
-        }),
+        "on" | "off" | "toggle" | "status" | "reload" => async_io::block_on(control(&command))
+            .map_err(|error| match error {
+                zbus::Error::MethodError(name, ..)
+                    if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
+                {
+                    "the night light daemon isn't running".to_owned()
+                }
+                error => error.to_string(),
+            }),
         "-h" | "--help" => {
             println!("{USAGE}");
             return;
@@ -72,7 +81,11 @@ async fn control(command: &str) -> zbus::Result<()> {
                 "custom" => "set times",
                 _ => "no schedule",
             };
-            let by_hand = if proxy.manual().await? { ", set by hand" } else { "" };
+            let by_hand = if proxy.manual().await? {
+                ", set by hand"
+            } else {
+                ""
+            };
             match proxy.active().await? {
                 true => println!("on, {} K ({schedule}{by_hand})", proxy.temperature().await?),
                 false => println!("off ({schedule}{by_hand})"),
@@ -85,15 +98,27 @@ async fn control(command: &str) -> zbus::Result<()> {
 async fn daemon() -> Result<(), String> {
     let mut gamma = gamma::Gamma::connect()?;
     let (wake, woken) = async_channel::unbounded();
-    let shared = Arc::new(Mutex::new(Shared { config: Config::load(), manual: None, active: false, temperature: schedule::DAY }));
-    let service = NightLight { shared: shared.clone(), wake };
+    let shared = Arc::new(Mutex::new(Shared {
+        config: Config::load(),
+        manual: None,
+        active: false,
+        temperature: schedule::DAY,
+    }));
+    let service = NightLight {
+        shared: shared.clone(),
+        wake,
+    };
     let connection = zbus::connection::Builder::session()
         .name("org.autark.NightLight1")
         .serve_at(server::PATH, service)
         .build()
         .await
         .map_err(|error| format!("the session bus: {error} (is another night light running?)"))?;
-    let interface = connection.object_server().interface::<_, NightLight>(server::PATH).await.map_err(|error| error.to_string())?;
+    let interface = connection
+        .object_server()
+        .interface::<_, NightLight>(server::PATH)
+        .await
+        .map_err(|error| error.to_string())?;
 
     let mut night = None;
     loop {
@@ -117,7 +142,13 @@ async fn daemon() -> Result<(), String> {
             };
             let kelvin = schedule::temperature(depth, shared.config.night());
             let fading = depth > 0.0 && depth < 1.0;
-            let sleep = if fading { FADE_STEP } else { next.and_then(|next| (next - now).to_std().ok()).unwrap_or(LONGEST_SLEEP).min(LONGEST_SLEEP) };
+            let sleep = if fading {
+                FADE_STEP
+            } else {
+                next.and_then(|next| (next - now).to_std().ok())
+                    .unwrap_or(LONGEST_SLEEP)
+                    .min(LONGEST_SLEEP)
+            };
             let changed = (shared.active != (depth > 0.0), shared.temperature != kelvin);
             (shared.active, shared.temperature) = (depth > 0.0, kelvin);
             (kelvin, sleep.max(Duration::from_millis(200)), changed)
@@ -138,7 +169,9 @@ async fn daemon() -> Result<(), String> {
         let timer = std::pin::pin!(async_io::Timer::after(sleep));
         let command = std::pin::pin!(woken.recv());
         let wayland = std::pin::pin!(gamma.dispatch());
-        match futures_util::future::select(futures_util::future::select(timer, command), wayland).await {
+        match futures_util::future::select(futures_util::future::select(timer, command), wayland)
+            .await
+        {
             futures_util::future::Either::Right((result, _)) => result?,
             futures_util::future::Either::Left(_) => {}
         }
@@ -149,7 +182,12 @@ async fn daemon() -> Result<(), String> {
 /// other apps.
 fn write_night(night: bool) {
     let path = autark_common::theme::night_path();
-    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| autark_common::files::write_atomically(&path, if night { b"1\n" } else { b"0\n" }));
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            autark_common::files::write_atomically(&path, if night { b"1\n" } else { b"0\n" })
+        });
     if let Err(error) = written {
         eprintln!("nightlight: {}: {error}", path.display());
     }

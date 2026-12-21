@@ -21,9 +21,17 @@ const KNOB: f64 = 7.0;
 impl Slider {
     /// `value` is 0 to 1.
     pub fn new(value: f64) -> Rc<Self> {
-        let widget = gtk::DrawingArea::builder().height_request(20).valign(gtk::Align::Center).build();
+        let widget = gtk::DrawingArea::builder()
+            .height_request(20)
+            .valign(gtk::Align::Center)
+            .build();
         widget.add_css_class("slider");
-        let slider = Rc::new(Self { widget, value: Cell::new(value.clamp(0.0, 1.0)), dragging: Cell::new(false), changed: RefCell::default() });
+        let slider = Rc::new(Self {
+            widget,
+            value: Cell::new(value.clamp(0.0, 1.0)),
+            dragging: Cell::new(false),
+            changed: RefCell::default(),
+        });
         slider.widget.set_draw_func({
             let slider = Rc::downgrade(&slider);
             move |_, cr, width, height| {
@@ -103,8 +111,20 @@ impl Slider {
         let x = x0 + (x1 - x0) * self.value.get();
         let track = |from: f64, to: f64| {
             cr.new_sub_path();
-            cr.arc(to - TRACK / 2.0, y, TRACK / 2.0, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-            cr.arc(from + TRACK / 2.0, y, TRACK / 2.0, std::f64::consts::FRAC_PI_2, 3.0 * std::f64::consts::FRAC_PI_2);
+            cr.arc(
+                to - TRACK / 2.0,
+                y,
+                TRACK / 2.0,
+                -std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2,
+            );
+            cr.arc(
+                from + TRACK / 2.0,
+                y,
+                TRACK / 2.0,
+                std::f64::consts::FRAC_PI_2,
+                3.0 * std::f64::consts::FRAC_PI_2,
+            );
             cr.close_path();
         };
         track(x0 - TRACK / 2.0, x1 + TRACK / 2.0);

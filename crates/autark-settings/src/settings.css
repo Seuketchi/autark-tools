@@ -1,8 +1,16 @@
 window.settings {
-  background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 13px;
+}
+
+/* Linen's window; Frost's is clear (the shared sheet), with the sidebar's glass over the compositor's blur. */
+window.settings:not(.frost) {
+  background-color: @surface;
+}
+
+window.settings.frost {
+  overflow: hidden;
 }
 
 /* Below the rules for each kind of button, which are more specific. */
@@ -26,15 +34,23 @@ window.settings .titlebar {
 /* Sidebar */
 
 .sidebar {
-  background-color: alpha(@sidebar, 0.55);
-  border-right: 1px solid alpha(@text, 0.06);
   padding: 14px 10px;
 }
 
-entry.search {
-  min-height: 32px;
+/* Linen's sidebar and search; Frost's come from the shared sheet (`app-sidebar`, `app-search`). */
+window.settings:not(.frost) .sidebar {
+  background-color: alpha(@sidebar, 0.55);
+  border-right: 1px solid alpha(@text, 0.06);
+}
+
+/* Outranks the sheet's search capsule, whose own padding is a little less. */
+window.settings entry.search {
   margin: 0 4px 10px;
   padding: 0 10px;
+}
+
+window.settings:not(.frost) entry.search {
+  min-height: 32px;
   border: none;
   border-radius: 8px;
   background-color: alpha(@text, 0.07);
@@ -47,25 +63,30 @@ entry.search image {
   color: @text3;
 }
 
-button.nav {
+/* The sidebar's rows are buttons, so the sheet's list-row accent fill doesn't reach them: they keep their own
+   rules, written to outrank the sheet's rule for every button. */
+window.settings button.nav {
   min-height: 34px;
   padding: 0 8px;
   border-radius: 8px;
+  background-color: transparent;
 }
 
-button.nav:hover {
+window.settings button.nav:hover {
   background-color: alpha(@text, 0.05);
 }
 
-button.nav.current {
+window.settings button.nav.current {
   background-color: @accent;
   color: @on_accent;
   font-weight: 600;
 }
 
-button.result {
+window.settings button.result {
+  min-height: 0;
   padding: 7px 10px;
   border-radius: 8px;
+  background-color: transparent;
 }
 
 button.result:hover,
@@ -131,19 +152,20 @@ button.result .pane-name {
   color: @danger;
 }
 
-.group {
+/* Linen's groups; Frost's are the sheet's `app-group` and `app-row`. */
+window.settings:not(.frost) .group {
   border-radius: 12px;
   background-color: alpha(@text, 0.05);
   border: 1px solid alpha(@text, 0.07);
 }
 
-.group > .row {
+window.settings:not(.frost) .group > .row {
   min-height: 48px;
   padding: 0 18px;
   border-bottom: 1px solid alpha(@text, 0.06);
 }
 
-.group > .row:last-child {
+window.settings:not(.frost) .group > .row:last-child {
   border-bottom: none;
 }
 
@@ -207,7 +229,7 @@ dropdown.choice popover row:selected {
   color: @text;
 }
 
-.segmented {
+window.settings:not(.frost) .segmented {
   padding: 2px;
   border-radius: 8px;
   background-color: alpha(@text, 0.07);
@@ -256,7 +278,7 @@ button.small:hover {
   background-color: alpha(@text, 0.11);
 }
 
-button.danger {
+window.settings button.danger {
   color: @danger;
 }
 
@@ -298,12 +320,13 @@ button.small:disabled {
 
 /* Appearance */
 
-button.card {
+window.settings button.card {
   padding: 0;
   font-size: 12px;
+  background: none;
 }
 
-button.card:hover {
+window.settings button.card:hover {
   background: none;
 }
 
@@ -327,11 +350,13 @@ button.card.picked .card-label {
   -gtk-icon-size: 20px;
 }
 
-button.dot {
+window.settings button.dot {
   min-width: 28px;
   min-height: 28px;
   margin: 4px;
+  padding: 0;
   border-radius: 50%;
+  background: none;
 }
 
 button.dot.picked {
@@ -340,9 +365,10 @@ button.dot.picked {
 
 /* Sound */
 
-button.row.pick {
+window.settings button.row.pick {
   border-radius: 0;
   border-bottom: 1px solid alpha(@text, 0.06);
+  background: none;
 }
 
 .group > button.row.pick:first-child {
@@ -409,4 +435,64 @@ list.choices row {
 
 .good {
   color: @good;
+}
+
+/* Frost: what the shared sheet (`autark-common`'s app.css) does not draw. The window, the sidebar's glass, the
+   content's ground, the search capsule, the groups and their rows, the buttons, the segmented control, the sliders
+   and the switches are the sheet's; Settings' own widgets are here. */
+
+.frost .arrangement,
+.frost .unavailable {
+  border-radius: var(--radius-card);
+  background-color: @surface;
+  border: 1px solid alpha(@text, 0.08);
+}
+
+window.settings.frost button.nav {
+  min-height: 30px;
+  border-radius: var(--radius-control);
+}
+
+window.settings.frost button.nav:hover {
+  background-color: @control;
+}
+
+window.settings.frost button.nav.current {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 500;
+}
+
+window.settings.frost button.result {
+  border-radius: var(--radius-control);
+}
+
+/* The sheet's cards are a step lighter in dark; Settings' groups and segmented control stay on the surface. */
+window.settings.frost.dark .app-group {
+  background-color: @surface;
+  border-color: alpha(@text, 0.08);
+}
+
+window.settings.frost.dark .app-segmented button:checked {
+  background-color: @surface;
+  box-shadow: 0 1px 3px alpha(@text, 0.18);
+}
+
+.frost .group > button.row.pick:first-child {
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
+}
+
+.frost dropdown.choice > button,
+.frost entry.field {
+  border-radius: var(--radius-control);
+  border-color: transparent;
+  background-color: @control;
+}
+
+window.settings.frost button.small {
+  min-height: 30px;
+}
+
+window.settings.frost .app-segmented button {
+  min-height: 26px;
 }

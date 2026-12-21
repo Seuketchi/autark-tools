@@ -1,0 +1,40 @@
+/* The Recent captures page: a rail of cards and a row of capture choices, in the island's black and white. */
+.island-captures {
+  min-width: 0;
+}
+
+.island-cap {
+  padding: 6px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.island-cap:hover {
+  background-color: rgba(255, 255, 255, 0.13);
+}
+
+.island-cap-thumb {
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.island-cap-film {
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.island-cap-kind {
+  font-size: 10px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-stage button.island-cap-button {
+  min-width: 26px;
+  min-height: 24px;
+  padding: 0;
+}
+
+.island-stage button.island-cap-choice {
+  min-height: 38px;
+  padding: 4px 0;
+}

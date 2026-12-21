@@ -3,7 +3,11 @@
 
 use futures_util::StreamExt;
 
-#[zbus::proxy(interface = "org.freedesktop.UPower", default_service = "org.freedesktop.UPower", default_path = "/org/freedesktop/UPower")]
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower"
+)]
 trait UPower {
     #[zbus(property)]
     fn lid_is_closed(&self) -> zbus::Result<bool>;
@@ -13,8 +17,12 @@ trait UPower {
 
 /// Sends whether the lid is shut, now and whenever it changes. Ends quietly without UPower.
 pub async fn watch(changes: async_channel::Sender<bool>) {
-    let Ok(connection) = zbus::Connection::system().await else { return };
-    let Ok(upower) = UPowerProxy::new(&connection).await else { return };
+    let Ok(connection) = zbus::Connection::system().await else {
+        return;
+    };
+    let Ok(upower) = UPowerProxy::new(&connection).await else {
+        return;
+    };
     if !upower.lid_is_present().await.unwrap_or(false) {
         return;
     }

@@ -7,11 +7,21 @@ use crate::recipe::Recipe;
 
 /// `wanted` and every dependency not yet installed, each after what it depends on. A dependency that's
 /// installed (at any version) is left alone; upgrades are a separate command.
-pub fn install_order(wanted: &[String], recipes: &BTreeMap<String, Recipe>, installed: &BTreeSet<String>) -> Result<Vec<String>> {
+pub fn install_order(
+    wanted: &[String],
+    recipes: &BTreeMap<String, Recipe>,
+    installed: &BTreeSet<String>,
+) -> Result<Vec<String>> {
     let mut order = Vec::new();
     let mut visiting = Vec::new();
     for name in wanted {
-        visit(name, recipes, &|other| installed.contains(other) && !wanted.iter().any(|w| w == other), &mut visiting, &mut order)?;
+        visit(
+            name,
+            recipes,
+            &|other| installed.contains(other) && !wanted.iter().any(|w| w == other),
+            &mut visiting,
+            &mut order,
+        )?;
     }
     Ok(order)
 }
@@ -22,12 +32,24 @@ pub fn sort(names: &[String], recipes: &BTreeMap<String, Recipe>) -> Result<Vec<
     let mut order = Vec::new();
     let mut visiting = Vec::new();
     for name in names {
-        visit(name, recipes, &|other| !set.contains(&other.to_owned()), &mut visiting, &mut order)?;
+        visit(
+            name,
+            recipes,
+            &|other| !set.contains(&other.to_owned()),
+            &mut visiting,
+            &mut order,
+        )?;
     }
     Ok(order)
 }
 
-fn visit(name: &str, recipes: &BTreeMap<String, Recipe>, skip: &dyn Fn(&String) -> bool, visiting: &mut Vec<String>, order: &mut Vec<String>) -> Result<()> {
+fn visit(
+    name: &str,
+    recipes: &BTreeMap<String, Recipe>,
+    skip: &dyn Fn(&String) -> bool,
+    visiting: &mut Vec<String>,
+    order: &mut Vec<String>,
+) -> Result<()> {
     if order.iter().any(|done| done == name) {
         return Ok(());
     }
@@ -54,8 +76,16 @@ fn visit(name: &str, recipes: &BTreeMap<String, Recipe>, skip: &dyn Fn(&String) 
 }
 
 /// Installed packages that depend on `name`, apart from those in `leaving`.
-pub fn dependents(name: &str, installed: &BTreeMap<String, Vec<String>>, leaving: &[String]) -> Vec<String> {
-    installed.iter().filter(|(other, depends)| !leaving.contains(other) && depends.iter().any(|d| d == name)).map(|(other, _)| other.clone()).collect()
+pub fn dependents(
+    name: &str,
+    installed: &BTreeMap<String, Vec<String>>,
+    leaving: &[String],
+) -> Vec<String> {
+    installed
+        .iter()
+        .filter(|(other, depends)| !leaving.contains(other) && depends.iter().any(|d| d == name))
+        .map(|(other, _)| other.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -76,6 +106,9 @@ mod tests {
                     depends: depends.iter().map(|d| (*d).to_owned()).collect(),
                     imports: Vec::new(),
                     mode: Mode::Staged,
+                    group: None,
+                    idle_cost: None,
+                    permissions: Vec::new(),
                     file: None,
                     imported: false,
                 };
@@ -86,16 +119,37 @@ mod tests {
 
     #[test]
     fn dependencies_come_first_and_installed_ones_are_skipped() {
-        let all = recipes(&[("wayfire", &["wlroots", "glib"]), ("wlroots", &["libdrm"]), ("libdrm", &[]), ("glib", &[])]);
+        let all = recipes(&[
+            ("wayfire", &["wlroots", "glib"]),
+            ("wlroots", &["libdrm"]),
+            ("libdrm", &[]),
+            ("glib", &[]),
+        ]);
         let installed = BTreeSet::from(["glib".to_owned()]);
-        assert_eq!(install_order(&["wayfire".into()], &all, &installed).unwrap(), ["libdrm", "wlroots", "wayfire"]);
-        assert_eq!(sort(&["wayfire".into(), "glib".into()], &all).unwrap(), ["glib", "wayfire"]);
+        assert_eq!(
+            install_order(&["wayfire".into()], &all, &installed).unwrap(),
+            ["libdrm", "wlroots", "wayfire"]
+        );
+        assert_eq!(
+            sort(&["wayfire".into(), "glib".into()], &all).unwrap(),
+            ["glib", "wayfire"]
+        );
     }
 
     #[test]
     fn cycles_and_missing_recipes_are_errors() {
         let all = recipes(&[("a", &["b"]), ("b", &["a"]), ("c", &["nothing"])]);
-        assert!(install_order(&["a".into()], &all, &BTreeSet::new()).unwrap_err().0.contains("a → b → a"));
-        assert!(install_order(&["c".into()], &all, &BTreeSet::new()).unwrap_err().0.contains("c depends on nothing"));
+        assert!(
+            install_order(&["a".into()], &all, &BTreeSet::new())
+                .unwrap_err()
+                .0
+                .contains("a → b → a")
+        );
+        assert!(
+            install_order(&["c".into()], &all, &BTreeSet::new())
+                .unwrap_err()
+                .0
+                .contains("c depends on nothing")
+        );
     }
 }

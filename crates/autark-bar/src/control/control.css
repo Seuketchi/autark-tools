@@ -1,0 +1,219 @@
+/* The Control Center: black like the Island, white on it in light and dark alike, rounded. The rules name `.control-center`
+   twice over (with and without Frost) so that neither look's panel rules win over them, and nothing here moves. */
+popover.panel.control-center > contents,
+popover.panel.control-center.frost > contents {
+  padding: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 20px;
+  background-color: #000000;
+  background-image: none;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  color: #ffffff;
+}
+
+popover.panel.control-center .control-caption,
+popover.panel.control-center.frost .control-caption {
+  margin: 4px 4px 0 4px;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+popover.panel.control-center button.control-tile {
+  min-height: 52px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.1);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+popover.panel.control-center button.control-tile:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+popover.panel.control-center .control-badge {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 17px;
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+popover.panel.control-center button.control-tile.on .control-badge {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+popover.panel.control-center .control-name {
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+popover.panel.control-center .control-sub {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+}
+
+popover.panel.control-center .control-level-row {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+popover.panel.control-center .control-level-icon,
+popover.panel.control-center button.control-level-button {
+  min-width: 28px;
+  color: #ffffff;
+}
+
+popover.panel.control-center button.control-level-button,
+popover.panel.control-center button.control-round {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 14px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+popover.panel.control-center button.control-round {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+popover.panel.control-center button.control-level-button:hover,
+popover.panel.control-center button.control-round:hover {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+popover.panel.control-center scale.control-level trough {
+  min-height: 4px;
+  border: none;
+  border-radius: 2px;
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+popover.panel.control-center scale.control-level highlight {
+  border: none;
+  border-radius: 2px;
+  background-color: #ffffff;
+}
+
+popover.panel.control-center scale.control-level slider {
+  min-width: 14px;
+  min-height: 14px;
+  margin: -6px;
+  border: none;
+  border-radius: 7px;
+  background-color: #ffffff;
+  background-image: none;
+  box-shadow: none;
+}
+
+popover.panel.control-center .control-strip {
+  padding: 8px 10px;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+popover.panel.control-center .control-cover {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.6);
+  overflow: hidden;
+}
+
+/* The Wi-Fi and Output pages: the bar's own panel rows, cards and fields, drawn in white on the black. */
+popover.panel.control-center button.control-link {
+  min-height: 36px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.1);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+popover.panel.control-center button.control-link:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+popover.panel.control-center .heading {
+  color: #ffffff;
+}
+
+popover.panel.control-center .caption {
+  color: rgba(255, 255, 255, 0.6);
+}
+
+popover.panel.control-center .card,
+popover.panel.control-center.frost .card {
+  padding: 4px;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+popover.panel.control-center .row,
+popover.panel.control-center .check,
+popover.panel.control-center .lock {
+  color: #ffffff;
+}
+
+popover.panel.control-center .row:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+popover.panel.control-center separator,
+popover.panel.control-center.frost separator {
+  min-height: 1px;
+  background-color: rgba(255, 255, 255, 0.12);
+  opacity: 1;
+}
+
+popover.panel.control-center entry,
+popover.panel.control-center.frost entry {
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+popover.panel.control-center .join {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+/* The VPN tile's line for what went wrong, and the page that asks for its code or login. */
+popover.panel.control-center .control-vpn-note {
+  padding: 0 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+popover.panel.control-center .control-vpn-prompt {
+  padding: 0 4px 4px;
+}
+
+popover.panel.control-center button.control-vpn-cancel,
+popover.panel.control-center.frost button.control-vpn-cancel {
+  border: none;
+  background-color: rgba(255, 255, 255, 0.1);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+popover.panel.control-center button.control-vpn-cancel:hover,
+popover.panel.control-center.frost button.control-vpn-cancel:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}

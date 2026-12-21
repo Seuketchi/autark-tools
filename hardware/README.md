@@ -35,9 +35,6 @@ Each line below needs your password, so run it yourself (in Claude Code, prefix 
    kernel (section 3A), then `microcode`, `rust-tools`, `mesa` and `boot-image` from the same script.
    `boot-image` needs `step6-sourceable.patch` applied first, and refuses to run without it.
 
-If the workspace stops resolving, `.cargo/config.toml` has a `[patch.crates-io]` block pointing at `vendor-extra/` (three
-crates `autark-terminal` needs: `vte4`, `vte4-sys`, `io-lifetimes`). Delete both once they're in `/sources/crates-8b`.
-
 ## 1. What's built and working now (no root needed)
 
 `autark-hw`, in `crates/autark-hw`:

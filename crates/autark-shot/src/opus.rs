@@ -8,8 +8,19 @@ struct Raw {
 }
 
 unsafe extern "C" {
-    fn opus_encoder_create(rate: i32, channels: c_int, application: c_int, error: *mut c_int) -> *mut Raw;
-    fn opus_encode_float(encoder: *mut Raw, pcm: *const f32, frame_size: c_int, data: *mut u8, max: i32) -> i32;
+    fn opus_encoder_create(
+        rate: i32,
+        channels: c_int,
+        application: c_int,
+        error: *mut c_int,
+    ) -> *mut Raw;
+    fn opus_encode_float(
+        encoder: *mut Raw,
+        pcm: *const f32,
+        frame_size: c_int,
+        data: *mut u8,
+        max: i32,
+    ) -> i32;
     fn opus_encoder_ctl(encoder: *mut Raw, request: c_int, ...) -> c_int;
     fn opus_encoder_destroy(encoder: *mut Raw);
 }
@@ -33,7 +44,14 @@ impl Encoder {
     pub fn new(bitrate: i32) -> Result<Self, String> {
         let mut error = 0;
         // SAFETY: plain values in, a pointer or null out.
-        let raw = unsafe { opus_encoder_create(RATE as i32, CHANNELS as c_int, APPLICATION_AUDIO, &mut error) };
+        let raw = unsafe {
+            opus_encoder_create(
+                RATE as i32,
+                CHANNELS as c_int,
+                APPLICATION_AUDIO,
+                &mut error,
+            )
+        };
         if raw.is_null() {
             return Err(format!("libopus couldn't start an encoder (error {error})"));
         }
@@ -43,7 +61,10 @@ impl Encoder {
             opus_encoder_ctl(raw, SET_BITRATE, bitrate);
             opus_encoder_ctl(raw, GET_LOOKAHEAD, &mut lookahead as *mut c_int);
         }
-        Ok(Self { raw, pre_skip: lookahead.clamp(0, i32::from(u16::MAX)) as u16 })
+        Ok(Self {
+            raw,
+            pre_skip: lookahead.clamp(0, i32::from(u16::MAX)) as u16,
+        })
     }
 
     /// One 20 ms frame: `FRAME * CHANNELS` interleaved samples.
@@ -51,7 +72,15 @@ impl Encoder {
         assert_eq!(pcm.len(), FRAME * CHANNELS, "a frame is 20 ms of stereo");
         let mut packet = vec![0u8; 4000];
         // SAFETY: `pcm` holds `FRAME` samples for each channel and `packet` is as long as it's told.
-        let written = unsafe { opus_encode_float(self.raw, pcm.as_ptr(), FRAME as c_int, packet.as_mut_ptr(), packet.len() as i32) };
+        let written = unsafe {
+            opus_encode_float(
+                self.raw,
+                pcm.as_ptr(),
+                FRAME as c_int,
+                packet.as_mut_ptr(),
+                packet.len() as i32,
+            )
+        };
         if written < 0 {
             return Err(format!("libopus failed to encode audio (error {written})"));
         }
@@ -86,12 +115,18 @@ mod tests {
     #[test]
     fn a_tone_becomes_a_small_packet_with_a_valid_header() {
         let mut encoder = Encoder::new(128_000).unwrap();
-        let tone: Vec<f32> = (0..FRAME).flat_map(|n| {
-            let s = (n as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.3;
-            [s, s]
-        }).collect();
+        let tone: Vec<f32> = (0..FRAME)
+            .flat_map(|n| {
+                let s = (n as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.3;
+                [s, s]
+            })
+            .collect();
         let packet = encoder.encode(&tone).unwrap();
-        assert!(!packet.is_empty() && packet.len() < 1000, "{} bytes", packet.len());
+        assert!(
+            !packet.is_empty() && packet.len() < 1000,
+            "{} bytes",
+            packet.len()
+        );
         let head = encoder.head();
         assert_eq!(&head[..8], b"OpusHead");
         assert_eq!(head.len(), 19);

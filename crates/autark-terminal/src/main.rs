@@ -14,11 +14,18 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id("org.autark.Terminal").flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
-    app.connect_startup(|_| autark_common::theme::install(include_str!("terminal.css")));
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Terminal")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    app.connect_startup(|_| autark_common::app::install(include_str!("terminal.css")));
     app.connect_command_line(|app, line| {
         // A folder given on the command line is where the first tab opens; otherwise the shell's own default (home).
-        let folder = line.arguments().get(1).map(|arg| std::path::PathBuf::from(arg)).filter(|path| path.is_dir());
+        let folder = line
+            .arguments()
+            .get(1)
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir());
         window::Window::new(app, folder.as_deref()).window.present();
         0.into()
     });

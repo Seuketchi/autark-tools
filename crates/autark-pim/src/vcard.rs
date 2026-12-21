@@ -48,7 +48,12 @@ fn unescape(value: &str) -> String {
 }
 
 fn escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\r', "").replace('\n', "\\n")
+    value
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace('\r', "")
+        .replace('\n', "\\n")
 }
 
 /// The contacts in `text`; a file can hold several cards.
@@ -56,19 +61,34 @@ pub fn parse(text: &str) -> Vec<Contact> {
     let mut contacts = Vec::new();
     let mut current: Option<Contact> = None;
     for raw in unfold(text) {
-        let Some((head, value)) = raw.split_once(':') else { continue };
-        let name = head.split(';').next().unwrap_or_default().to_ascii_uppercase();
+        let Some((head, value)) = raw.split_once(':') else {
+            continue;
+        };
+        let name = head
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
         // Grouped properties such as "item1.EMAIL" lose their group for matching.
         let name = name.rsplit('.').next().unwrap_or_default().to_owned();
         match (name.as_str(), &mut current) {
-            ("BEGIN", _) if value.eq_ignore_ascii_case("VCARD") => current = Some(Contact::default()),
+            ("BEGIN", _) if value.eq_ignore_ascii_case("VCARD") => {
+                current = Some(Contact::default())
+            }
             ("END", _) if value.eq_ignore_ascii_case("VCARD") => contacts.extend(current.take()),
             ("VERSION", Some(_)) => {}
             ("UID", Some(contact)) => contact.uid = value.to_owned(),
             ("FN", Some(contact)) => contact.name = unescape(value),
             ("EMAIL", Some(contact)) => contact.emails.push(unescape(value)),
             ("TEL", Some(contact)) => contact.phones.push(unescape(value)),
-            ("ORG", Some(contact)) => contact.organisation = value.split(';').map(unescape).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", "),
+            ("ORG", Some(contact)) => {
+                contact.organisation = value
+                    .split(';')
+                    .map(unescape)
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
             ("NOTE", Some(contact)) => contact.note = unescape(value),
             (_, Some(contact)) => contact.extra.push(raw.clone()),
             _ => {}
@@ -79,14 +99,31 @@ pub fn parse(text: &str) -> Vec<Contact> {
 
 /// Writes `contact` as a vCard 3.0 with CRLF line ends, folded at 75 bytes.
 pub fn write(contact: &Contact) -> String {
-    let mut lines = vec!["BEGIN:VCARD".to_owned(), "VERSION:3.0".to_owned(), format!("UID:{}", contact.uid), format!("FN:{}", escape(&contact.name))];
+    let mut lines = vec![
+        "BEGIN:VCARD".to_owned(),
+        "VERSION:3.0".to_owned(),
+        format!("UID:{}", contact.uid),
+        format!("FN:{}", escape(&contact.name)),
+    ];
     // `N` is required by 3.0; a display name split at its last space is the best guess.
     let (given, family) = contact.name.rsplit_once(' ').unwrap_or((&contact.name, ""));
-    if !contact.extra.iter().any(|line| line.to_ascii_uppercase().starts_with("N:") || line.to_ascii_uppercase().starts_with("N;")) {
+    if !contact.extra.iter().any(|line| {
+        line.to_ascii_uppercase().starts_with("N:") || line.to_ascii_uppercase().starts_with("N;")
+    }) {
         lines.push(format!("N:{};{};;;", escape(family), escape(given)));
     }
-    lines.extend(contact.emails.iter().map(|email| format!("EMAIL:{}", escape(email))));
-    lines.extend(contact.phones.iter().map(|phone| format!("TEL:{}", escape(phone))));
+    lines.extend(
+        contact
+            .emails
+            .iter()
+            .map(|email| format!("EMAIL:{}", escape(email))),
+    );
+    lines.extend(
+        contact
+            .phones
+            .iter()
+            .map(|phone| format!("TEL:{}", escape(phone))),
+    );
     if !contact.organisation.is_empty() {
         lines.push(format!("ORG:{}", escape(&contact.organisation)));
     }
@@ -122,21 +159,39 @@ mod tests {
         let contacts = parse(CARD);
         assert_eq!(contacts.len(), 1);
         let ada = &contacts[0];
-        assert_eq!((ada.uid.as_str(), ada.name.as_str()), ("u1", "Ada Lovelace"));
+        assert_eq!(
+            (ada.uid.as_str(), ada.name.as_str()),
+            ("u1", "Ada Lovelace")
+        );
         assert_eq!(ada.emails, vec!["ada@example.com", "ada@work.example"]);
         assert_eq!(ada.phones, vec!["+44 20 7946 0000"]);
         assert_eq!(ada.organisation, "Analytical, Ltd, Engines");
         assert_eq!(ada.note, "Met at\nthe fair");
-        assert_eq!(ada.extra, vec!["N:Lovelace;Ada;;;", "BDAY:18151210", "PHOTO;ENCODING=b;TYPE=JPEG:AAAABBBB"]);
+        assert_eq!(
+            ada.extra,
+            vec![
+                "N:Lovelace;Ada;;;",
+                "BDAY:18151210",
+                "PHOTO;ENCODING=b;TYPE=JPEG:AAAABBBB"
+            ]
+        );
     }
 
     #[test]
     fn writing_round_trips_and_adds_a_name() {
         let ada = &parse(CARD)[0];
         assert_eq!(parse(&write(ada))[0], *ada);
-        let new = Contact { uid: "n".into(), name: "Grace Brewster Hopper".into(), emails: vec!["g@example.com".into()], ..Default::default() };
+        let new = Contact {
+            uid: "n".into(),
+            name: "Grace Brewster Hopper".into(),
+            emails: vec!["g@example.com".into()],
+            ..Default::default()
+        };
         let text = write(&new);
-        assert!(text.contains("N:Hopper;Grace Brewster;;;") && text.contains("FN:Grace Brewster Hopper"));
+        assert!(
+            text.contains("N:Hopper;Grace Brewster;;;")
+                && text.contains("FN:Grace Brewster Hopper")
+        );
         assert!(text.lines().all(|line| line.len() <= 75));
     }
 

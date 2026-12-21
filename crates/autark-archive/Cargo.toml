@@ -7,5 +7,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["style"] }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["style", "launch"] }
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }

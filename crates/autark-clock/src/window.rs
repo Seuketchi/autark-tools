@@ -1,21 +1,27 @@
 //! The clock's window: three pages, Alarm, Timer and Stopwatch. Alarms and the timer are handed to systemd to ring
-//! (see `schedule`); the stopwatch only runs while the window is open.
+//! (see `schedule`). The timer, a Pomodoro phase and the stopwatch live in `clock.toml`, which the command line and the
+//! Island's Timer page write too: the window watches the file and shows what it says (a Pomodoro phase is the timer, a
+//! paused one shows what is left). The laps are the window's own.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gtk::glib;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 
 use crate::schedule;
-use crate::state::{Alarm, DAYS, State, Timer, now};
+use crate::state::{Alarm, DAYS, State, Timer, now, now_ms};
 
 /// `1:05` for 65 seconds, and `1:01:05` from an hour up.
 pub fn countdown(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes:02}:{seconds:02}") }
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
 }
 
 /// `01:05.25`, and `1:01:05.25` from an hour up.
@@ -26,7 +32,9 @@ pub fn stopwatch(time: Duration) -> String {
 
 /// How an alarm's days read: "Every day", "Weekdays", "Weekends", or the days themselves.
 pub fn days_text(days: &[String]) -> String {
-    let has = |wanted: &[&str]| days.len() == wanted.len() && wanted.iter().all(|day| days.iter().any(|d| d == day));
+    let has = |wanted: &[&str]| {
+        days.len() == wanted.len() && wanted.iter().all(|day| days.iter().any(|d| d == day))
+    };
     if days.is_empty() {
         "Once".to_owned()
     } else if days.len() == 7 {
@@ -36,7 +44,11 @@ pub fn days_text(days: &[String]) -> String {
     } else if has(&["Sat", "Sun"]) {
         "Weekends".to_owned()
     } else {
-        DAYS.iter().filter(|day| days.iter().any(|d| d == *day)).copied().collect::<Vec<_>>().join(", ")
+        DAYS.iter()
+            .filter(|day| days.iter().any(|d| d == *day))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -49,7 +61,10 @@ struct Watch {
 
 impl Watch {
     fn elapsed(&self) -> Duration {
-        self.before + self.started.map_or(Duration::ZERO, |started| started.elapsed())
+        self.before
+            + self
+                .started
+                .map_or(Duration::ZERO, |started| started.elapsed())
     }
 }
 
@@ -82,6 +97,12 @@ pub struct Clock {
     laps: gtk::Box,
     /// Counts the ticks, so slower things happen only now and then.
     ticks: Cell<u32>,
+    /// The 50 ms tick, there only while the stopwatch or a timer runs (see [`ticking`]).
+    ticker: RefCell<Option<glib::SourceId>>,
+    /// The clock itself, for the tick to hold weakly.
+    me: std::rc::Weak<Self>,
+    /// Watches `clock.toml`, so that what the command line or the Island did shows here.
+    monitor: RefCell<Option<gio::FileMonitor>>,
 }
 
 fn two_digits(spin: &gtk::SpinButton) {
@@ -106,31 +127,47 @@ fn button(label: &str, style: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("action");
     button.add_css_class(style);
+    // The app sheet's names for the same kinds of button.
+    if style == "danger" {
+        button.add_css_class("destructive");
+    }
     button
 }
 
 impl Clock {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Clock").default_width(440).default_height(620).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Clock")
+            .default_width(440)
+            .default_height(620)
+            .build();
         window.add_css_class("clock");
-        window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+        autark_common::app::adopt(&window);
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("autark-clock"));
 
         // Pages and the tabs that choose between them.
-        let stack = gtk::Stack::builder().vexpand(true).transition_type(gtk::StackTransitionType::Crossfade).build();
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let stack = gtk::Stack::builder()
+            .vexpand(true)
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .transition_duration(autark_common::motion::millis(autark_common::motion::FAST))
+            .build();
+        let names = [
+            ("alarm", "Alarm"),
+            ("timer", "Timer"),
+            ("stopwatch", "Stopwatch"),
+        ];
+        let titles: Vec<&str> = names.iter().map(|(_, title)| *title).collect();
+        let tabs = autark_common::app::segmented(&titles);
+        // Linen's own rules name the tabs by these.
         tabs.add_css_class("tabs");
-        tabs.set_halign(gtk::Align::Center);
-        let mut group: Option<gtk::ToggleButton> = None;
-        for (name, title) in [("alarm", "Alarm"), ("timer", "Timer"), ("stopwatch", "Stopwatch")] {
-            let tab = gtk::ToggleButton::with_label(title);
+        let mut next = tabs.first_child();
+        for (name, _) in names {
+            let Some(tab) = next.and_then(|widget| widget.downcast::<gtk::ToggleButton>().ok())
+            else {
+                break;
+            };
             tab.add_css_class("tab");
-            tab.set_active(name == "alarm");
-            if let Some(first) = &group {
-                tab.set_group(Some(first));
-            } else {
-                group = Some(tab.clone());
-            }
             tab.connect_toggled({
                 let stack = stack.clone();
                 move |tab| {
@@ -139,15 +176,13 @@ impl Clock {
                     }
                 }
             });
-            tabs.append(&tab);
+            next = tab.next_sibling();
         }
-        let controls = autark_common::chrome::controls(false);
-        let top = gtk::CenterBox::new();
-        top.add_css_class("top");
-        top.set_start_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-        top.set_center_widget(Some(&tabs));
-        top.set_end_widget(Some(&controls));
-        let handle = gtk::WindowHandle::builder().child(&top).build();
+        autark_common::app::Header::new("")
+            .maximize(false)
+            .class("top")
+            .segmented(&tabs)
+            .install(&window);
 
         // Alarm page.
         let alarm_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -161,7 +196,9 @@ impl Clock {
         clock_set.append(&hour);
         clock_set.append(&colon);
         clock_set.append(&minute);
-        let label = gtk::Entry::builder().placeholder_text("Label (optional)").build();
+        let label = gtk::Entry::builder()
+            .placeholder_text("Label (optional)")
+            .build();
         label.add_css_class("field");
         let days_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         days_row.set_halign(gtk::Align::Center);
@@ -185,13 +222,30 @@ impl Clock {
         buttons.append(&save);
         let form_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
         form_box.add_css_class("form");
-        for widget in [clock_set.upcast_ref::<gtk::Widget>(), label.upcast_ref(), days_row.upcast_ref(), problem.upcast_ref(), buttons.upcast_ref()] {
+        form_box.add_css_class("app-card");
+        for widget in [
+            clock_set.upcast_ref::<gtk::Widget>(),
+            label.upcast_ref(),
+            days_row.upcast_ref(),
+            problem.upcast_ref(),
+            buttons.upcast_ref(),
+        ] {
             form_box.append(widget);
         }
-        let form = gtk::Revealer::builder().child(&form_box).transition_type(gtk::RevealerTransitionType::SlideDown).build();
+        let form = gtk::Revealer::builder()
+            .child(&form_box)
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(autark_common::motion::millis(
+                autark_common::motion::STANDARD,
+            ))
+            .build();
         let add = button("New alarm", "primary");
         add.set_halign(gtk::Align::Center);
-        let list_scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&alarm_list).build();
+        let list_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&alarm_list)
+            .build();
         let alarm_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
         alarm_page.add_css_class("page");
         alarm_page.append(&form);
@@ -202,7 +256,10 @@ impl Clock {
         let (set_h, set_m, set_s) = (spin(23.0, 0.0), spin(59.0, 5.0), spin(59.0, 0.0));
         let timer_digits = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         timer_digits.set_halign(gtk::Align::Center);
-        for (n, (spin, unit)) in [(&set_h, "h"), (&set_m, "min"), (&set_s, "s")].into_iter().enumerate() {
+        for (n, (spin, unit)) in [(&set_h, "h"), (&set_m, "min"), (&set_s, "s")]
+            .into_iter()
+            .enumerate()
+        {
             if n > 0 {
                 let colon = gtk::Label::new(Some(":"));
                 colon.add_css_class("colon");
@@ -248,7 +305,11 @@ impl Clock {
         watch_buttons.append(&watch_main);
         let laps = gtk::Box::new(gtk::Orientation::Vertical, 0);
         laps.add_css_class("laps");
-        let laps_scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&laps).build();
+        let laps_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&laps)
+            .build();
         let watch_page = gtk::Box::new(gtk::Orientation::Vertical, 22);
         watch_page.add_css_class("page");
         watch_page.append(&watch_display);
@@ -259,11 +320,13 @@ impl Clock {
         stack.add_named(&timer_page, Some("timer"));
         stack.add_named(&watch_page, Some("stopwatch"));
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&handle);
+        content.add_css_class("app-content");
         content.append(&stack);
         window.set_child(Some(&content));
 
-        let clock = Rc::new(Self {
+        let clock = Rc::new_cyclic(|me| Self {
+            me: me.clone(),
+            ticker: RefCell::new(None),
             window,
             exe,
             state: RefCell::new(State::load()),
@@ -288,7 +351,10 @@ impl Clock {
             watch_side,
             laps,
             ticks: Cell::new(0),
+            monitor: RefCell::new(None),
         });
+        clock.watch_from_state();
+        clock.watch_the_file();
 
         let weak = Rc::downgrade(&clock);
         let on = |button: &gtk::Button, act: fn(&Rc<Clock>)| {
@@ -306,7 +372,12 @@ impl Clock {
         on(&cancel_timer, |c| c.cancel_timer());
         on(&clock.watch_main, |c| c.watch_toggle());
         on(&clock.watch_side, |c| c.watch_side());
-        for (name, seconds) in [("1 min", 60), ("5 min", 300), ("10 min", 600), ("30 min", 1800)] {
+        for (name, seconds) in [
+            ("1 min", 60),
+            ("5 min", 300),
+            ("10 min", 600),
+            ("30 min", 1800),
+        ] {
             let preset = button(name, "plain");
             let weak = weak.clone();
             preset.connect_clicked(move |_| {
@@ -330,16 +401,7 @@ impl Clock {
         clock.expire_once_alarms();
         clock.refresh_alarms();
         clock.sync_timer();
-        glib::timeout_add_local(Duration::from_millis(50), {
-            let weak = weak.clone();
-            move || match weak.upgrade() {
-                Some(clock) => {
-                    clock.tick();
-                    glib::ControlFlow::Continue
-                }
-                None => glib::ControlFlow::Break,
-            }
-        });
+        clock.keep_ticking();
         let keep = clock.clone();
         clock.window.connect_close_request(move |_| {
             let _ = &keep;
@@ -350,6 +412,28 @@ impl Clock {
 
     fn save(&self) {
         self.state.borrow().save();
+    }
+
+    /// Reads the file again when something else changed it.
+    fn watch_the_file(self: &Rc<Self>) {
+        let path = crate::state::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let Ok(monitor) = gio::File::for_path(&path)
+            .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(clock) = weak.upgrade() {
+                *clock.state.borrow_mut() = State::load();
+                clock.sync_timer();
+                clock.watch_from_state();
+            }
+        });
+        *self.monitor.borrow_mut() = Some(monitor);
     }
 
     // Alarms.
@@ -371,7 +455,10 @@ impl Clock {
     /// Today's date and the minute of the day, as the local clock has them.
     fn local_now() -> Option<((i32, u32, u32), u32)> {
         let time = glib::DateTime::now_local().ok()?;
-        Some(((time.year(), time.month() as u32, time.day_of_month() as u32), (time.hour() * 60 + time.minute()) as u32))
+        Some((
+            (time.year(), time.month() as u32, time.day_of_month() as u32),
+            (time.hour() * 60 + time.minute()) as u32,
+        ))
     }
 
     fn date_for(hour: u8, minute: u8) -> Option<String> {
@@ -381,13 +468,36 @@ impl Clock {
     }
 
     fn save_alarm(self: &Rc<Self>) {
-        let days: Vec<String> = DAYS.iter().zip(&self.day_buttons).filter(|(_, toggle)| toggle.is_active()).map(|(day, _)| (*day).to_owned()).collect();
-        let (hour, minute) = (self.hour.value_as_int() as u8, self.minute.value_as_int() as u8);
-        let date = if days.is_empty() { Self::date_for(hour, minute) } else { None };
-        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64);
-        let alarm = Alarm { id: millis, hour, minute, days, date, label: self.label.text().trim().to_owned(), enabled: true };
+        let days: Vec<String> = DAYS
+            .iter()
+            .zip(&self.day_buttons)
+            .filter(|(_, toggle)| toggle.is_active())
+            .map(|(day, _)| (*day).to_owned())
+            .collect();
+        let (hour, minute) = (
+            self.hour.value_as_int() as u8,
+            self.minute.value_as_int() as u8,
+        );
+        let date = if days.is_empty() {
+            Self::date_for(hour, minute)
+        } else {
+            None
+        };
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as u64);
+        let alarm = Alarm {
+            id: millis,
+            hour,
+            minute,
+            days,
+            date,
+            label: self.label.text().trim().to_owned(),
+            enabled: true,
+        };
         if let Err(error) = schedule::apply(&alarm, &self.exe) {
-            self.problem.set_text(&format!("Couldn’t set the alarm: {error}"));
+            self.problem
+                .set_text(&format!("Couldn’t set the alarm: {error}"));
             self.problem.set_visible(true);
             return;
         }
@@ -403,11 +513,23 @@ impl Clock {
 
     /// A one-time alarm whose time has passed has rung: it's turned off, ready to switch on again.
     fn expire_once_alarms(&self) {
-        let Some((today, minutes)) = Self::local_now() else { return };
+        let Some((today, minutes)) = Self::local_now() else {
+            return;
+        };
         let today = format!("{:04}-{:02}-{:02}", today.0, today.1, today.2);
         let mut changed = false;
-        for alarm in self.state.borrow_mut().alarms.iter_mut().filter(|alarm| alarm.enabled && alarm.days.is_empty()) {
-            let past = alarm.date.as_deref().is_some_and(|date| date < today.as_str() || (date == today.as_str() && u32::from(alarm.hour) * 60 + u32::from(alarm.minute) <= minutes));
+        for alarm in self
+            .state
+            .borrow_mut()
+            .alarms
+            .iter_mut()
+            .filter(|alarm| alarm.enabled && alarm.days.is_empty())
+        {
+            let past = alarm.date.as_deref().is_some_and(|date| {
+                date < today.as_str()
+                    || (date == today.as_str()
+                        && u32::from(alarm.hour) * 60 + u32::from(alarm.minute) <= minutes)
+            });
             if past {
                 alarm.enabled = false;
                 let _ = schedule::apply(alarm, &self.exe);
@@ -430,18 +552,33 @@ impl Clock {
             self.alarm_list.append(&empty);
         }
         for alarm in alarms {
-            let time = gtk::Label::builder().label(format!("{:02}:{:02}", alarm.hour, alarm.minute)).xalign(0.0).build();
+            let time = gtk::Label::builder()
+                .label(format!("{:02}:{:02}", alarm.hour, alarm.minute))
+                .xalign(0.0)
+                .build();
             time.add_css_class("alarm-time");
-            let label = if alarm.label.is_empty() { "Alarm".to_owned() } else { alarm.label.clone() };
-            let sub = gtk::Label::builder().label(format!("{label} · {}", days_text(&alarm.days))).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+            let label = if alarm.label.is_empty() {
+                "Alarm".to_owned()
+            } else {
+                alarm.label.clone()
+            };
+            let sub = gtk::Label::builder()
+                .label(format!("{label} · {}", days_text(&alarm.days)))
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
             sub.add_css_class("alarm-sub");
             let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
             text.set_hexpand(true);
             text.append(&time);
             text.append(&sub);
-            let switch = gtk::Switch::builder().active(alarm.enabled).valign(gtk::Align::Center).build();
+            let switch = gtk::Switch::builder()
+                .active(alarm.enabled)
+                .valign(gtk::Align::Center)
+                .build();
             let delete = gtk::Button::from_icon_name("user-trash-symbolic");
             delete.add_css_class("trash");
+            delete.add_css_class("flat");
             delete.set_tooltip_text(Some("Delete"));
             delete.set_valign(gtk::Align::Center);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -468,7 +605,11 @@ impl Clock {
             delete.connect_clicked(move |_| {
                 if let Some(clock) = weak.upgrade() {
                     let _ = schedule::remove(id);
-                    clock.state.borrow_mut().alarms.retain(|alarm| alarm.id != id);
+                    clock
+                        .state
+                        .borrow_mut()
+                        .alarms
+                        .retain(|alarm| alarm.id != id);
                     clock.save();
                     clock.refresh_alarms();
                 }
@@ -479,7 +620,9 @@ impl Clock {
     fn set_enabled(self: &Rc<Self>, id: u64, on: bool) {
         let alarm = {
             let mut state = self.state.borrow_mut();
-            let Some(alarm) = state.alarms.iter_mut().find(|alarm| alarm.id == id) else { return };
+            let Some(alarm) = state.alarms.iter_mut().find(|alarm| alarm.id == id) else {
+                return;
+            };
             alarm.enabled = on;
             // Switching a one-time alarm back on means its next time.
             if on && alarm.days.is_empty() {
@@ -503,7 +646,9 @@ impl Clock {
     // Timer.
 
     fn timer_seconds(&self) -> u64 {
-        (self.set_h.value_as_int() * 3600 + self.set_m.value_as_int() * 60 + self.set_s.value_as_int()) as u64
+        (self.set_h.value_as_int() * 3600
+            + self.set_m.value_as_int() * 60
+            + self.set_s.value_as_int()) as u64
     }
 
     /// Starts a timer of `seconds`, or of what the three fields say.
@@ -519,7 +664,8 @@ impl Clock {
                 self.sync_timer();
             }
             Err(error) => {
-                self.timer_display.set_text(&format!("Couldn’t start: {error}"));
+                self.timer_display
+                    .set_text(&format!("Couldn’t start: {error}"));
                 self.timer_setup.set_visible(false);
                 self.timer_running.set_visible(true);
             }
@@ -527,23 +673,70 @@ impl Clock {
     }
 
     fn cancel_timer(&self) {
-        if let Some(timer) = self.state.borrow_mut().timer.take() {
-            schedule::stop_timer(&timer.unit);
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some(timer) = state.timer.take()
+                && !timer.unit.is_empty()
+            {
+                schedule::stop_timer(&timer.unit);
+            }
+            // Cancelling a Pomodoro's phase ends the run.
+            state.pomodoro = None;
         }
         self.save();
         self.sync_timer();
     }
 
+    /// Starts the 50 ms tick if something now runs; it stops by itself once nothing does, so an open clock with
+    /// nothing running wakes nobody.
+    fn keep_ticking(&self) {
+        let wanted = ticking(
+            self.watch.borrow().started.is_some(),
+            self.state.borrow().timer.as_ref(),
+        );
+        if !wanted || self.ticker.borrow().is_some() {
+            return;
+        }
+        let me = self.me.clone();
+        let source = glib::timeout_add_local(Duration::from_millis(50), move || {
+            let Some(clock) = me.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            clock.tick();
+            if ticking(
+                clock.watch.borrow().started.is_some(),
+                clock.state.borrow().timer.as_ref(),
+            ) {
+                return glib::ControlFlow::Continue;
+            }
+            clock.ticker.borrow_mut().take();
+            glib::ControlFlow::Break
+        });
+        *self.ticker.borrow_mut() = Some(source);
+    }
+
     /// Shows the countdown while one runs, and the fields otherwise.
     fn sync_timer(&self) {
-        let remaining = self.state.borrow().timer.as_ref().map(|timer: &Timer| timer.end.saturating_sub(now()));
+        self.keep_ticking();
+        let remaining = self
+            .state
+            .borrow()
+            .timer
+            .as_ref()
+            .map(|timer: &Timer| (timer.left(now()), timer.paused()));
         match remaining {
-            Some(left) if left > 0 => {
+            Some((left, true)) => {
+                self.timer_display
+                    .set_text(&format!("Paused · {}", countdown(left)));
+                self.timer_setup.set_visible(false);
+                self.timer_running.set_visible(true);
+            }
+            Some((left, false)) if left > 0 => {
                 self.timer_display.set_text(&countdown(left));
                 self.timer_setup.set_visible(false);
                 self.timer_running.set_visible(true);
             }
-            Some(_) => {
+            Some((_, false)) => {
                 // It has rung; say so for a moment, then clear it.
                 self.timer_display.set_text("Time’s up");
                 self.timer_setup.set_visible(false);
@@ -566,6 +759,33 @@ impl Clock {
                 None => watch.started = Some(Instant::now()),
             }
         }
+        {
+            let mut state = self.state.borrow_mut();
+            let at = now_ms();
+            let stopwatch = state.stopwatch.get_or_insert_with(Default::default);
+            if stopwatch.running {
+                stopwatch.stop(at);
+            } else {
+                stopwatch.start(at);
+            }
+        }
+        self.save();
+        self.sync_watch();
+    }
+
+    /// Takes the stopwatch from the state: what the command line or the Island started is shown running here.
+    fn watch_from_state(&self) {
+        let stopwatch = self.state.borrow().stopwatch.clone();
+        {
+            let mut watch = self.watch.borrow_mut();
+            match stopwatch {
+                Some(stopwatch) => {
+                    watch.before = Duration::from_millis(stopwatch.elapsed(now_ms()));
+                    watch.started = stopwatch.running.then(Instant::now);
+                }
+                None => *watch = Watch::default(),
+            }
+        }
         self.sync_watch();
     }
 
@@ -578,31 +798,52 @@ impl Clock {
                 watch.laps.push(at);
             } else {
                 *watch = Watch::default();
+                self.state.borrow_mut().stopwatch = None;
             }
         }
+        self.save();
         self.sync_watch();
     }
 
     fn sync_watch(&self) {
+        self.keep_ticking();
         let watch = self.watch.borrow();
         let running = watch.started.is_some();
-        self.watch_main.set_label(if running { "Stop" } else { "Start" });
+        self.watch_main
+            .set_label(if running { "Stop" } else { "Start" });
         self.watch_main.remove_css_class("primary");
         self.watch_main.remove_css_class("danger");
-        self.watch_main.add_css_class(if running { "danger" } else { "primary" });
-        self.watch_side.set_label(if running { "Lap" } else { "Reset" });
-        self.watch_side.set_sensitive(running || watch.elapsed() > Duration::ZERO);
+        self.watch_main
+            .add_css_class(if running { "danger" } else { "primary" });
+        self.watch_side
+            .set_label(if running { "Lap" } else { "Reset" });
+        self.watch_side
+            .set_sensitive(running || watch.elapsed() > Duration::ZERO);
         self.watch_display.set_text(&stopwatch(watch.elapsed()));
         while let Some(child) = self.laps.first_child() {
             self.laps.remove(&child);
         }
         let mut earlier = Duration::ZERO;
-        for (n, lap) in watch.laps.iter().enumerate().rev().map(|(n, lap)| (n, *lap)) {
-            let before = if n == 0 { Duration::ZERO } else { watch.laps[n - 1] };
+        for (n, lap) in watch
+            .laps
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(n, lap)| (n, *lap))
+        {
+            let before = if n == 0 {
+                Duration::ZERO
+            } else {
+                watch.laps[n - 1]
+            };
             let split = lap - before;
             let _ = earlier;
             earlier = lap;
-            let name = gtk::Label::builder().label(format!("Lap {}", n + 1)).xalign(0.0).hexpand(true).build();
+            let name = gtk::Label::builder()
+                .label(format!("Lap {}", n + 1))
+                .xalign(0.0)
+                .hexpand(true)
+                .build();
             let split_label = gtk::Label::new(Some(&stopwatch(split)));
             split_label.add_css_class("mono");
             let total = gtk::Label::new(Some(&stopwatch(lap)));
@@ -620,14 +861,23 @@ impl Clock {
     /// About 20 times a second: the stopwatch's numbers, and now and then the timer's.
     fn tick(&self) {
         if self.watch.borrow().started.is_some() {
-            self.watch_display.set_text(&stopwatch(self.watch.borrow().elapsed()));
+            self.watch_display
+                .set_text(&stopwatch(self.watch.borrow().elapsed()));
         }
         let ticks = self.ticks.get() + 1;
         self.ticks.set(if ticks >= 4 { 0 } else { ticks });
         if ticks >= 4 && self.state.borrow().timer.is_some() {
             self.sync_timer();
             // A little after it rings, the timer is cleared.
-            let over = self.state.borrow().timer.as_ref().is_some_and(|timer| now() >= timer.end + 4);
+            // (Not a paused one, and not a Pomodoro's, whose ring starts the next phase.)
+            let over = {
+                let state = self.state.borrow();
+                state.pomodoro.is_none()
+                    && state
+                        .timer
+                        .as_ref()
+                        .is_some_and(|timer| !timer.paused() && now() >= timer.end + 4)
+            };
             if over {
                 self.state.borrow_mut().timer = None;
                 self.save();
@@ -638,9 +888,33 @@ impl Clock {
     }
 }
 
+/// Whether the clock has anything to tick for: a running stopwatch shows its hundredths, and a timer that isn't
+/// paused counts down (and is cleared a little after it rings).
+fn ticking(stopwatch_running: bool, timer: Option<&Timer>) -> bool {
+    stopwatch_running || timer.is_some_and(|timer| !timer.paused())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_ticks_only_while_something_runs() {
+        assert!(!ticking(false, None), "nothing running: no tick");
+        assert!(ticking(true, None), "the stopwatch");
+        let running = Timer {
+            end: 100,
+            total: 60,
+            ..Timer::default()
+        };
+        assert!(ticking(false, Some(&running)));
+        let paused = Timer {
+            paused_left: Some(30),
+            ..running.clone()
+        };
+        assert!(!ticking(false, Some(&paused)), "a paused timer shows still");
+        assert!(ticking(true, Some(&paused)));
+    }
 
     #[test]
     fn times_read_as_a_clock_shows_them() {
@@ -655,8 +929,14 @@ mod tests {
     fn days_read_as_people_say_them() {
         let days = |list: &[&str]| list.iter().map(|day| (*day).to_owned()).collect::<Vec<_>>();
         assert_eq!(days_text(&[]), "Once");
-        assert_eq!(days_text(&days(&["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])), "Every day");
-        assert_eq!(days_text(&days(&["Fri", "Mon", "Wed", "Thu", "Tue"])), "Weekdays");
+        assert_eq!(
+            days_text(&days(&["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])),
+            "Every day"
+        );
+        assert_eq!(
+            days_text(&days(&["Fri", "Mon", "Wed", "Thu", "Tue"])),
+            "Weekdays"
+        );
         assert_eq!(days_text(&days(&["Sun", "Sat"])), "Weekends");
         assert_eq!(days_text(&days(&["Wed", "Mon"])), "Mon, Wed");
     }

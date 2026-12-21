@@ -26,10 +26,17 @@ pub fn files(paths: &[impl AsRef<Path>], changed: impl Fn() + 'static) -> Watch 
     let monitors = paths
         .iter()
         .filter_map(|path| {
-            let monitor = gio::File::for_path(path.as_ref()).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE).ok()?;
+            let monitor = gio::File::for_path(path.as_ref())
+                .monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+                .ok()?;
             let (changed, pending) = (changed.clone(), pending.clone());
             monitor.connect_changed(move |_, _, _, event| {
-                if matches!(event, gio::FileMonitorEvent::AttributeChanged | gio::FileMonitorEvent::PreUnmount | gio::FileMonitorEvent::Unmounted) {
+                if matches!(
+                    event,
+                    gio::FileMonitorEvent::AttributeChanged
+                        | gio::FileMonitorEvent::PreUnmount
+                        | gio::FileMonitorEvent::Unmounted
+                ) {
                     return;
                 }
                 if let Some(earlier) = pending.borrow_mut().take() {
@@ -45,5 +52,7 @@ pub fn files(paths: &[impl AsRef<Path>], changed: impl Fn() + 'static) -> Watch 
             Some(monitor)
         })
         .collect();
-    Watch { _monitors: monitors }
+    Watch {
+        _monitors: monitors,
+    }
 }

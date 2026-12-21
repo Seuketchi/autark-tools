@@ -15,7 +15,11 @@ use zeroize::Zeroizing;
 use crate::iwd::{self, Snapshot};
 use crate::{bus, icon, ui};
 
-const ARCS: [&str; 3] = ["M8.5 15.5a5 5 0 0 1 7 0", "M5 12a10 10 0 0 1 14 0", "M2 8.5a15 15 0 0 1 20 0"];
+const ARCS: [&str; 3] = [
+    "M8.5 15.5a5 5 0 0 1 7 0",
+    "M5 12a10 10 0 0 1 14 0",
+    "M2 8.5a15 15 0 0 1 20 0",
+];
 const DOT: &str = "M12 19h.01";
 const LOCK: &str = "M6 11h12v10H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3";
 /// How often it scans while the page is shown and connected (iwd scans by itself while disconnected).
@@ -117,7 +121,9 @@ impl Wifi {
 
     /// Reads iwd afresh, registering the passphrase agent when iwd is new, or says it isn't running.
     async fn update(self: &Rc<Self>) {
-        let Some(connection) = self.connection() else { return };
+        let Some(connection) = self.connection() else {
+            return;
+        };
         match self.refresh().await {
             Ok(()) => {
                 if self.passphrase.borrow().is_none() {
@@ -157,10 +163,24 @@ impl Wifi {
     }
 
     fn scan(self: &Rc<Self>) {
-        let Some(connection) = self.connection() else { return };
-        let Some(device) = self.snapshot.borrow().device.clone().filter(|device| device.state.is_some()) else { return };
+        let Some(connection) = self.connection() else {
+            return;
+        };
+        let Some(device) = self
+            .snapshot
+            .borrow()
+            .device
+            .clone()
+            .filter(|device| device.state.is_some())
+        else {
+            return;
+        };
         glib::spawn_future_local(async move {
-            if let Ok(station) = iwd::StationProxy::builder(&connection).path(device.path).build().await {
+            if let Ok(station) = iwd::StationProxy::builder(&connection)
+                .path(device.path)
+                .build()
+                .await
+            {
                 // Refused while iwd is already scanning, which is as good.
                 let _ = station.scan().await;
             }
@@ -168,10 +188,14 @@ impl Wifi {
     }
 
     async fn refresh(self: &Rc<Self>) -> zbus::Result<()> {
-        let Some(connection) = self.connection() else { return Ok(()) };
+        let Some(connection) = self.connection() else {
+            return Ok(());
+        };
         let snapshot = iwd::read(&connection).await?;
         let security = match &snapshot.device {
-            Some(device) if device.connected.is_some() => iwd::security(&connection, &device.path).await,
+            Some(device) if device.connected.is_some() => {
+                iwd::security(&connection, &device.path).await
+            }
             _ => None,
         };
         let first = self.snapshot.borrow().device.is_none();
@@ -205,9 +229,23 @@ impl Wifi {
         let power = ui::switch(device.powered, move |on| {
             let (wifi, path) = (wifi.clone(), path.clone());
             glib::spawn_future_local(async move {
-                let Some(connection) = wifi.connection() else { return };
-                let result = async { iwd::DeviceProxy::builder(&connection).path(path).build().await?.set_powered(on).await };
-                wifi.report(result.await.err().map(|error| bus::message(error, iwd::DAEMON)));
+                let Some(connection) = wifi.connection() else {
+                    return;
+                };
+                let result = async {
+                    iwd::DeviceProxy::builder(&connection)
+                        .path(path)
+                        .build()
+                        .await?
+                        .set_powered(on)
+                        .await
+                };
+                wifi.report(
+                    result
+                        .await
+                        .err()
+                        .map(|error| bus::message(error, iwd::DAEMON)),
+                );
             });
         });
         power.update_property(&[gtk::accessible::Property::Label("Wi-Fi")]);
@@ -217,42 +255,81 @@ impl Wifi {
             return;
         }
 
-        let current = snapshot.networks.iter().find(|network| network.connected).cloned();
+        let current = snapshot
+            .networks
+            .iter()
+            .find(|network| network.connected)
+            .cloned();
         match (&current, device.state.as_deref()) {
             (Some(network), _) => {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-                line.add_css_class("row");
+                ui::mark_row(&line);
                 line.append(&tile());
                 let mut details = vec!["Connected".to_owned()];
                 details.extend(iwd::address(&device.interface));
-                details.push(security.unwrap_or_else(|| if network.kind == "open" { "Open".into() } else { "Secured".into() }));
+                details.push(security.unwrap_or_else(|| {
+                    if network.kind == "open" {
+                        "Open".into()
+                    } else {
+                        "Secured".into()
+                    }
+                }));
                 line.append(&texts(&network.name, &details.join(" · ")));
                 let wifi = self.clone();
                 let path = device.path.clone();
                 let disconnect = ui::button("Disconnect", move |_| {
                     let (wifi, path) = (wifi.clone(), path.clone());
                     glib::spawn_future_local(async move {
-                        let Some(connection) = wifi.connection() else { return };
-                        let result = async { iwd::StationProxy::builder(&connection).path(path).build().await?.disconnect().await };
-                        wifi.report(result.await.err().map(|error| bus::message(error, iwd::DAEMON)));
+                        let Some(connection) = wifi.connection() else {
+                            return;
+                        };
+                        let result = async {
+                            iwd::StationProxy::builder(&connection)
+                                .path(path)
+                                .build()
+                                .await?
+                                .disconnect()
+                                .await
+                        };
+                        wifi.report(
+                            result
+                                .await
+                                .err()
+                                .map(|error| bus::message(error, iwd::DAEMON)),
+                        );
                     });
                 });
                 disconnect.set_widget_name("wifi:disconnect");
                 line.append(&disconnect);
                 self.top.append(&line);
             }
-            (None, Some("connecting")) => self.top.append(&ui::row("Connecting…", None, &gtk::Spinner::builder().spinning(true).build())),
+            (None, Some("connecting")) => self.top.append(&ui::row(
+                "Connecting…",
+                None,
+                &gtk::Spinner::builder().spinning(true).build(),
+            )),
             _ => {}
         }
 
         if !snapshot.known.is_empty() {
             let group = ui::group();
             for known in &snapshot.known {
-                let in_range = snapshot.networks.iter().find(|network| network.known.as_ref() == Some(&known.path));
+                let in_range = snapshot
+                    .networks
+                    .iter()
+                    .find(|network| network.known.as_ref() == Some(&known.path));
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-                line.add_css_class("row");
+                ui::mark_row(&line);
                 line.append(&fan(in_range.map(|network| iwd::bars(network.signal))));
-                line.append(&name(&known.name, known.kind != "open", if in_range.is_none() { Some("Not in range") } else { None }));
+                line.append(&name(
+                    &known.name,
+                    known.kind != "open",
+                    if in_range.is_none() {
+                        Some("Not in range")
+                    } else {
+                        None
+                    },
+                ));
                 if let Some(network) = in_range.filter(|network| !network.connected) {
                     line.append(&self.join_button(network.path.to_string(), &network.name, false));
                 }
@@ -262,12 +339,29 @@ impl Wifi {
                 let auto = ui::switch(known.auto_connect, move |on| {
                     let (wifi, path) = (wifi.clone(), path.clone());
                     glib::spawn_future_local(async move {
-                        let Some(connection) = wifi.connection() else { return };
-                        let result = async { iwd::KnownNetworkProxy::builder(&connection).path(path).build().await?.set_auto_connect(on).await };
-                        wifi.report(result.await.err().map(|error| bus::message(error, iwd::DAEMON)));
+                        let Some(connection) = wifi.connection() else {
+                            return;
+                        };
+                        let result = async {
+                            iwd::KnownNetworkProxy::builder(&connection)
+                                .path(path)
+                                .build()
+                                .await?
+                                .set_auto_connect(on)
+                                .await
+                        };
+                        wifi.report(
+                            result
+                                .await
+                                .err()
+                                .map(|error| bus::message(error, iwd::DAEMON)),
+                        );
                     });
                 });
-                auto.update_property(&[gtk::accessible::Property::Label(&format!("Join {} automatically", known.name))]);
+                auto.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Join {} automatically",
+                    known.name
+                ))]);
                 auto.set_widget_name(&format!("wifi:auto:{}", known.path));
                 line.append(&auto);
                 let wifi = self.clone();
@@ -275,30 +369,64 @@ impl Wifi {
                 let forget = ui::button("Forget", move |_| {
                     let (wifi, path) = (wifi.clone(), path.clone());
                     glib::spawn_future_local(async move {
-                        let Some(connection) = wifi.connection() else { return };
-                        let result = async { iwd::KnownNetworkProxy::builder(&connection).path(path).build().await?.forget().await };
-                        wifi.report(result.await.err().map(|error| bus::message(error, iwd::DAEMON)));
+                        let Some(connection) = wifi.connection() else {
+                            return;
+                        };
+                        let result = async {
+                            iwd::KnownNetworkProxy::builder(&connection)
+                                .path(path)
+                                .build()
+                                .await?
+                                .forget()
+                                .await
+                        };
+                        wifi.report(
+                            result
+                                .await
+                                .err()
+                                .map(|error| bus::message(error, iwd::DAEMON)),
+                        );
                     });
                 });
                 forget.add_css_class("danger");
-                forget.update_property(&[gtk::accessible::Property::Label(&format!("Forget {}", known.name))]);
+                forget.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Forget {}",
+                    known.name
+                ))]);
                 forget.set_widget_name(&format!("wifi:forget:{}", known.path));
                 line.append(&forget);
                 group.append(&line);
             }
-            self.lists.append(&ui::section("Known networks", Some(&ui::note("Joined automatically when in range")), &group));
+            self.lists.append(&ui::section(
+                "Known networks",
+                Some(&ui::note("Joined automatically when in range")),
+                &group,
+            ));
         }
 
-        let others: Vec<_> = snapshot.networks.iter().filter(|network| network.known.is_none() && !network.connected).collect();
+        let others: Vec<_> = snapshot
+            .networks
+            .iter()
+            .filter(|network| network.known.is_none() && !network.connected)
+            .collect();
         let group = ui::group();
         for network in &others {
             let path = network.path.to_string();
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            line.add_css_class("row");
+            ui::mark_row(&line);
             line.append(&fan(Some(iwd::bars(network.signal))));
             let enterprise = network.kind == "8021x";
-            line.append(&name(&network.name, network.kind != "open", enterprise.then_some("Needs a provisioning file in /var/lib/iwd")));
-            let asking = self.asking.borrow().as_ref().filter(|(asked, _)| *asked == path).map(|(_, entry)| entry.clone());
+            line.append(&name(
+                &network.name,
+                network.kind != "open",
+                enterprise.then_some("Needs a provisioning file in /var/lib/iwd"),
+            ));
+            let asking = self
+                .asking
+                .borrow()
+                .as_ref()
+                .filter(|(asked, _)| *asked == path)
+                .map(|(_, entry)| entry.clone());
             if let Some(entry) = asking {
                 let had_focus = entry.has_focus();
                 if let Some(parent) = entry.parent().and_downcast::<gtk::Box>() {
@@ -323,15 +451,22 @@ impl Wifi {
         }
         if others.is_empty() {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            line.add_css_class("row");
-            line.append(&ui::note(if device.scanning { "Searching…" } else { "No other networks in range" }));
+            ui::mark_row(&line);
+            line.append(&ui::note(if device.scanning {
+                "Searching…"
+            } else {
+                "No other networks in range"
+            }));
             group.append(&line);
         }
         let aside = ui::note(if device.scanning { "Searching…" } else { "" });
-        self.lists.append(&ui::section("Other networks", Some(&aside), &group));
+        self.lists
+            .append(&ui::section("Other networks", Some(&aside), &group));
 
         let wifi = self.clone();
-        let hidden = ui::button("Join a hidden network…", move |button| wifi.join_hidden(button.root().and_downcast::<gtk::Window>().as_ref()));
+        let hidden = ui::button("Join a hidden network…", move |button| {
+            wifi.join_hidden(button.root().and_downcast::<gtk::Window>().as_ref())
+        });
         hidden.set_halign(gtk::Align::Start);
         hidden.set_widget_name("wifi:hidden");
         self.lists.append(&hidden);
@@ -342,30 +477,57 @@ impl Wifi {
         let wifi = self.clone();
         let label = name.to_owned();
         let widget_name = format!("wifi:join:{path}");
-        let button = ui::button(if self.joining.borrow().as_deref() == Some(path.as_str()) { "Joining…" } else { "Join" }, move |_| {
-            let typed = wifi.asking.borrow().as_ref().filter(|(asked, _)| *asked == path).map(|(_, entry)| Zeroizing::new(entry.text().to_string()));
-            match (needs_password, typed) {
-                (true, None) => {
-                    let entry = gtk::PasswordEntry::builder().placeholder_text("Password").show_peek_icon(true).width_chars(16).valign(gtk::Align::Center).build();
-                    entry.add_css_class("field");
-                    entry.update_property(&[gtk::accessible::Property::Label(&format!("Password for {label}"))]);
-                    entry.set_widget_name(&format!("wifi:password:{path}"));
-                    let (again, asked, label) = (wifi.clone(), path.clone(), label.clone());
-                    entry.connect_activate(move |entry| again.join(asked.clone(), label.clone(), Some(Zeroizing::new(entry.text().to_string()))));
-                    *wifi.asking.borrow_mut() = Some((path.clone(), entry.clone()));
-                    wifi.render();
-                    entry.grab_focus();
+        let button = ui::button(
+            if self.joining.borrow().as_deref() == Some(path.as_str()) {
+                "Joining…"
+            } else {
+                "Join"
+            },
+            move |_| {
+                let typed = wifi
+                    .asking
+                    .borrow()
+                    .as_ref()
+                    .filter(|(asked, _)| *asked == path)
+                    .map(|(_, entry)| Zeroizing::new(entry.text().to_string()));
+                match (needs_password, typed) {
+                    (true, None) => {
+                        let entry = gtk::PasswordEntry::builder()
+                            .placeholder_text("Password")
+                            .show_peek_icon(true)
+                            .width_chars(16)
+                            .valign(gtk::Align::Center)
+                            .build();
+                        entry.add_css_class("field");
+                        entry.update_property(&[gtk::accessible::Property::Label(&format!(
+                            "Password for {label}"
+                        ))]);
+                        entry.set_widget_name(&format!("wifi:password:{path}"));
+                        let (again, asked, label) = (wifi.clone(), path.clone(), label.clone());
+                        entry.connect_activate(move |entry| {
+                            again.join(
+                                asked.clone(),
+                                label.clone(),
+                                Some(Zeroizing::new(entry.text().to_string())),
+                            )
+                        });
+                        *wifi.asking.borrow_mut() = Some((path.clone(), entry.clone()));
+                        wifi.render();
+                        entry.grab_focus();
+                    }
+                    (_, typed) => wifi.join(path.clone(), label.clone(), typed),
                 }
-                (_, typed) => wifi.join(path.clone(), label.clone(), typed),
-            }
-        });
+            },
+        );
         button.update_property(&[gtk::accessible::Property::Label(&format!("Join {name}"))]);
         button.set_widget_name(&widget_name);
         button
     }
 
     fn join(self: &Rc<Self>, path: String, name: String, passphrase: Option<Zeroizing<String>>) {
-        let Some(connection) = self.connection() else { return };
+        let Some(connection) = self.connection() else {
+            return;
+        };
         if let Some(slot) = self.passphrase.borrow().as_ref()
             && let Ok(mut slot) = slot.lock()
         {
@@ -376,7 +538,14 @@ impl Wifi {
         self.render();
         let wifi = self.clone();
         glib::spawn_future_local(async move {
-            let result = async { iwd::NetworkProxy::builder(&connection).path(path.as_str()).build().await?.connect().await };
+            let result = async {
+                iwd::NetworkProxy::builder(&connection)
+                    .path(path.as_str())
+                    .build()
+                    .await?
+                    .connect()
+                    .await
+            };
             let result = result.await;
             wifi.joining.borrow_mut().take();
             wifi.clear_passphrase();
@@ -401,19 +570,31 @@ impl Wifi {
 
     /// A dialog for a network that doesn't broadcast its name: the name, and its password if it has one.
     fn join_hidden(self: &Rc<Self>, parent: Option<&gtk::Window>) {
-        let Some(device) = self.snapshot.borrow().device.clone() else { return };
-        let window = gtk::Window::builder().title("Join a hidden network").modal(true).resizable(false).default_width(380).build();
+        let Some(device) = self.snapshot.borrow().device.clone() else {
+            return;
+        };
+        let window = gtk::Window::builder()
+            .title("Join a hidden network")
+            .modal(true)
+            .resizable(false)
+            .default_width(380)
+            .build();
         window.set_transient_for(parent);
         window.set_application(parent.and_then(|parent| parent.application()).as_ref());
         window.add_css_class("settings");
         window.add_css_class("dialog");
         let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
         column.add_css_class("page");
-        let name = gtk::Entry::builder().placeholder_text("Network name").build();
+        let name = gtk::Entry::builder()
+            .placeholder_text("Network name")
+            .build();
         name.add_css_class("field");
         name.update_property(&[gtk::accessible::Property::Label("Network name")]);
         column.append(&name);
-        let password = gtk::PasswordEntry::builder().placeholder_text("Password, if it has one").show_peek_icon(true).build();
+        let password = gtk::PasswordEntry::builder()
+            .placeholder_text("Password, if it has one")
+            .show_peek_icon(true)
+            .build();
         password.add_css_class("field");
         password.update_property(&[gtk::accessible::Property::Label("Password")]);
         column.append(&password);
@@ -440,7 +621,14 @@ impl Wifi {
         window.set_child(Some(&column));
 
         let submit = {
-            let (wifi, window, name, password, problem, join) = (self.clone(), window.downgrade(), name.clone(), password.clone(), problem.clone(), join.clone());
+            let (wifi, window, name, password, problem, join) = (
+                self.clone(),
+                window.downgrade(),
+                name.clone(),
+                password.clone(),
+                problem.clone(),
+                join.clone(),
+            );
             move || {
                 let ssid = name.text().trim().to_owned();
                 if ssid.is_empty() {
@@ -448,8 +636,11 @@ impl Wifi {
                     problem.set_visible(true);
                     return;
                 }
-                let Some(connection) = wifi.connection() else { return };
-                let typed = Some(Zeroizing::new(password.text().to_string())).filter(|typed| !typed.is_empty());
+                let Some(connection) = wifi.connection() else {
+                    return;
+                };
+                let typed = Some(Zeroizing::new(password.text().to_string()))
+                    .filter(|typed| !typed.is_empty());
                 if let Some(slot) = wifi.passphrase.borrow().as_ref()
                     && let Ok(mut slot) = slot.lock()
                 {
@@ -457,9 +648,22 @@ impl Wifi {
                 }
                 join.set_sensitive(false);
                 problem.set_visible(false);
-                let (wifi, window, problem, join, path) = (wifi.clone(), window.clone(), problem.clone(), join.clone(), device.path.clone());
+                let (wifi, window, problem, join, path) = (
+                    wifi.clone(),
+                    window.clone(),
+                    problem.clone(),
+                    join.clone(),
+                    device.path.clone(),
+                );
                 glib::spawn_future_local(async move {
-                    let result = async { iwd::StationProxy::builder(&connection).path(path).build().await?.connect_hidden_network(&ssid).await };
+                    let result = async {
+                        iwd::StationProxy::builder(&connection)
+                            .path(path)
+                            .build()
+                            .await?
+                            .connect_hidden_network(&ssid)
+                            .await
+                    };
                     let result = result.await;
                     wifi.clear_passphrase();
                     join.set_sensitive(true);
@@ -495,11 +699,17 @@ impl Wifi {
 fn joining_failed(name: &str, with_password: bool, error: zbus::Error) -> String {
     match &error {
         zbus::Error::MethodError(kind, ..) => match kind.as_str() {
-            "net.connman.iwd.Failed" | "net.connman.iwd.InvalidFormat" if with_password => format!("Couldn’t join {name}. Check the password."),
+            "net.connman.iwd.Failed" | "net.connman.iwd.InvalidFormat" if with_password => {
+                format!("Couldn’t join {name}. Check the password.")
+            }
             "net.connman.iwd.Failed" => format!("Couldn’t join {name}."),
-            "net.connman.iwd.Aborted" | "net.connman.iwd.Agent.Error.Canceled" => format!("Joining {name} was cancelled."),
+            "net.connman.iwd.Aborted" | "net.connman.iwd.Agent.Error.Canceled" => {
+                format!("Joining {name} was cancelled.")
+            }
             "net.connman.iwd.NotFound" => format!("{name} isn’t in range."),
-            "net.connman.iwd.NotSupported" => format!("{name} uses security iwd can’t join from here."),
+            "net.connman.iwd.NotSupported" => {
+                format!("{name} uses security iwd can’t join from here.")
+            }
             _ => format!("Couldn’t join {name}: {}", bus::message(error, iwd::DAEMON)),
         },
         _ => format!("Couldn’t join {name}: {}", bus::message(error, iwd::DAEMON)),
@@ -508,17 +718,45 @@ fn joining_failed(name: &str, with_password: bool, error: zbus::Error) -> String
 
 /// The accent tile with the Wi-Fi fan, for the network it's on.
 fn tile() -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::builder().content_width(32).content_height(32).valign(gtk::Align::Center).build();
+    let area = gtk::DrawingArea::builder()
+        .content_width(32)
+        .content_height(32)
+        .valign(gtk::Align::Center)
+        .build();
     area.set_draw_func(|_, cr, width, height| {
         let look = theme::look();
         theme::set_source(cr, &look.palette.accent, 1.0);
         let (width, height) = (f64::from(width), f64::from(height));
         let radius = 8.0;
         cr.new_sub_path();
-        cr.arc(width - radius, radius, radius, -std::f64::consts::FRAC_PI_2, 0.0);
-        cr.arc(width - radius, height - radius, radius, 0.0, std::f64::consts::FRAC_PI_2);
-        cr.arc(radius, height - radius, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-        cr.arc(radius, radius, radius, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+        cr.arc(
+            width - radius,
+            radius,
+            radius,
+            -std::f64::consts::FRAC_PI_2,
+            0.0,
+        );
+        cr.arc(
+            width - radius,
+            height - radius,
+            radius,
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+        );
+        cr.arc(
+            radius,
+            height - radius,
+            radius,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        );
+        cr.arc(
+            radius,
+            radius,
+            radius,
+            std::f64::consts::PI,
+            1.5 * std::f64::consts::PI,
+        );
         cr.close_path();
         cr.fill().ok();
         cr.set_source_rgb(1.0, 1.0, 1.0);
@@ -534,15 +772,27 @@ fn tile() -> gtk::DrawingArea {
 
 /// The Wi-Fi fan with `bars` of three lit, or all faint when out of range.
 fn fan(bars: Option<u8>) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::builder().content_width(18).content_height(18).valign(gtk::Align::Center).build();
+    let area = gtk::DrawingArea::builder()
+        .content_width(18)
+        .content_height(18)
+        .valign(gtk::Align::Center)
+        .build();
     area.set_draw_func(move |_, cr, _, _| {
         let look = theme::look();
         let lit = bars.unwrap_or(0);
         for (index, arc) in ARCS.iter().enumerate() {
-            theme::set_source(cr, &look.palette.text, if (index as u8) < lit { 1.0 } else { 0.22 });
+            theme::set_source(
+                cr,
+                &look.palette.text,
+                if (index as u8) < lit { 1.0 } else { 0.22 },
+            );
             icon::stroke(cr, arc, 18.0);
         }
-        theme::set_source(cr, &look.palette.text, if bars.is_some() { 1.0 } else { 0.22 });
+        theme::set_source(
+            cr,
+            &look.palette.text,
+            if bars.is_some() { 1.0 } else { 0.22 },
+        );
         icon::stroke(cr, DOT, 18.0);
     });
     theme::redraw_on_change(&area);
@@ -565,7 +815,11 @@ fn name(text: &str, secured: bool, note: Option<&str>) -> gtk::Box {
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     line.append(&label);
     if secured {
-        let lock = gtk::DrawingArea::builder().content_width(12).content_height(12).valign(gtk::Align::Center).build();
+        let lock = gtk::DrawingArea::builder()
+            .content_width(12)
+            .content_height(12)
+            .valign(gtk::Align::Center)
+            .build();
         lock.set_draw_func(|_, cr, _, _| {
             theme::set_source(cr, &theme::look().palette.text2, 1.0);
             icon::stroke(cr, LOCK, 12.0);

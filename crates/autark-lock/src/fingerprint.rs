@@ -13,7 +13,10 @@ trait Manager {
     fn get_default_device(&self) -> zbus::Result<OwnedObjectPath>;
 }
 
-#[zbus::proxy(interface = "net.reactivated.Fprint.Device", default_service = "net.reactivated.Fprint")]
+#[zbus::proxy(
+    interface = "net.reactivated.Fprint.Device",
+    default_service = "net.reactivated.Fprint"
+)]
 trait Device {
     fn list_enrolled_fingers(&self, username: &str) -> zbus::Result<Vec<String>>;
     fn claim(&self, username: &str) -> zbus::Result<()>;
@@ -40,11 +43,19 @@ const ATTEMPTS: u32 = 5;
 /// sensor or no enrolled finger.
 pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
     let connection = zbus::Connection::system().await?;
-    let Ok(path) = ManagerProxy::new(&connection).await?.get_default_device().await else {
+    let Ok(path) = ManagerProxy::new(&connection)
+        .await?
+        .get_default_device()
+        .await
+    else {
         return Ok(());
     };
     let device = DeviceProxy::builder(&connection).path(path).build().await?;
-    if device.list_enrolled_fingers(user).await.map_or(true, |fingers| fingers.is_empty()) {
+    if device
+        .list_enrolled_fingers(user)
+        .await
+        .map_or(true, |fingers| fingers.is_empty())
+    {
         return Ok(());
     }
     device.claim(user).await?;

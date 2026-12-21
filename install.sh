@@ -1,0 +1,729 @@
+#!/bin/bash
+# install.sh: put autark-tools on the owner's Autark laptop in one command, and take it back out again.
+#
+#   ./install.sh                  as yourself: build the release binaries (everything but autark-init), keep the old ones, and
+#                                 install the new ones in ~/.local/bin by atomic rename (not the four shell UI programs, which
+#                                 --root puts in /usr/bin: a copy of one in ~/.local/bin is moved into the backup, once the
+#                                 /usr/bin one is root's plain 0755 file, so PATH finds the root-owned one); install the user units, the session
+#                                 D-Bus activation files, the .desktop files and the icons that are not there yet; then
+#                                 `systemctl --user daemon-reload`. It enables nothing.
+#   ./install.sh --enable         also `systemctl --user enable` the shipped user units that have an [Install] section
+#                                 (not --now: they start at the next login). Rolled back with the rest.
+#   ./install.sh --dry-run        say what would happen; build nothing, change nothing, write nothing.
+#   ./install.sh --root           print ONE `su - -c '…'` command for the pieces that belong to root, and exit. It runs nothing
+#                                 as root itself. What the command does is under "The root pieces" below.
+#   ./install.sh --rollback [TS]  undo the run TS (default: the newest one not yet rolled back): the old binaries come back, the
+#                                 files that run created go, what it enabled is disabled. Anything you changed since is left alone.
+#   ./install.sh --list           what the last run installed (the commit, each binary and whether it is still the one installed),
+#                                 the backups there are to roll back to, and the root pieces when they are installed.
+#
+# Where things go (everything is under $HOME; XDG_* variables are ignored on purpose):
+#   ~/.local/bin                                      the binaries
+#   ~/.local/share/autark-tools/backup/<TS>/          what a run replaced (bin/), a copy of installed.toml from before, and the
+#                                                     manifest rollback reads. TS is UTC, 20261102T101500Z. Old backups are kept
+#                                                     until you delete them; a binary that did not change is not backed up again.
+#   ~/.local/share/autark-tools/installed.toml        the commit sha and the binaries and files of the last run (--list reads it)
+#   ~/.config/systemd/user                            user units (Exec lines pointing at /usr/bin are pointed at ~/.local/bin)
+#   ~/.local/share/dbus-1/services                    session D-Bus activation files (same Exec rewrite)
+#   ~/.local/share/applications, ~/.local/share/icons/hicolor/scalable/apps   .desktop files and icons
+# A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
+# Never touched: ~/.config/autark*, ai.toml, wayfire.ini, or anything else of yours. Not installed to ~/.local/bin: autark-init, the
+# build tool autark-splash-font, autark-netpolicy (a root daemon), the helpers that only root runs (autark-hw-helper,
+# autark-vpn-helper, autark-stats-power, autark-settings-helper, autark-fingerprint-sudo), and the shell UI (autark-launcher, autark-dock,
+# autark-notifyd, autark-bar): the Gate approves a card only from a root-owned copy of those in /usr/bin that no one else can write,
+# so --root installs them there (see below). Exec=/usr/bin/<those four> in a unit is left as it is.
+#
+# If something fails after the first file has been changed, the run rolls itself back. ^C does the same.
+#
+# The root pieces (--root prints the command; you run it). Root must not install what a user could have written, so the command:
+#   1. has YOU (the checkout's owner, git config and replace refs switched off) bundle HEAD; root fetches the bundle into its own bare
+#      repository with fsck and refuses unless the commit is the sha printed in the command (you read it there);
+#   2. unpacks `git archive` of that commit into a root-owned folder under /var/lib/autark-tools, refusing a tree with .cargo/,
+#      rust-toolchain*, or any link;
+#   3. runs THAT copy of this script with --root-apply, which builds autark-hw-helper, autark-vpn-helper, autark-stats-power, autark-settings-helper and
+#      the four shell UI programs (autark-launcher, autark-dock, autark-notifyd, autark-bar) from that tree in a systemd-run sandbox
+#      (a throwaway user, no capabilities, only /tmp writable; the network stays on for crates.io, and Cargo.lock with --locked pins
+#      every crate by checksum), checks that the sandbox's output is ELF, and installs:
+#        /usr/libexec/autark-hw-helper, /usr/libexec/autark-vpn-helper, /usr/libexec/autark-stats-power, /usr/libexec/autark/autark-settings-helper
+#        /usr/bin/autark-{launcher,dock,notifyd,bar}   (root:root 0755; a copy with the same bytes but another owner, group or mode,
+#                                                       or a link, is replaced; a path that is not a file or a link stops the run)
+#        /usr/lib/systemd/system/autark-{hw-helper,vpn-helper,stats-power}.service
+#        /usr/share/dbus-1/system-services/org.autark.{Hardware1,Vpn1,StatsPower1}.service   (system D-Bus activation)
+#        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
+#        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
+#      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
+#      atomic rename. Then `systemctl daemon-reload` and a D-Bus config reload. It enables and restarts nothing: a shell UI that
+#      is running has the old file's inode, which the Gate does not take, so log out and back in (or restart the four) after it.
+#   4. leaves /var/lib/autark-tools/installed-root.toml and /var/lib/autark-tools/rollback.sh; the latter undoes the run:
+#        su - -c 'sh /var/lib/autark-tools/rollback.sh [TS]'
+# Not installed by either side: autark-netpolicy (a root firewall daemon that fails closed; install it by hand on purpose),
+# autark-fingerprint-sudo, reclaim.d/00-autark.toml and the other configs and examples under crates/*/data.
+#
+# Test settings (tests/install.sh; AUTARK_INSTALL_TEST=1, refused as root): AUTARK_INSTALL_ROOT=<dir> is put in front of every
+# system path that --root-apply writes, and the build output folder is under it. Nothing else is configurable.
+set -euo pipefail
+umask 022
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ME=install.sh
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '%s: %s\n' "$ME" "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
+
+# ---- arguments ---------------------------------------------------------------------------------------------------------------
+MODE=install DRY=0 ENABLE=0 ROLLBACK_TS= APPLY_SHA=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --dry-run) DRY=1 ;;
+    --enable) ENABLE=1 ;;
+    --root) MODE=root ;;
+    --list) MODE=list ;;
+    --rollback)
+      MODE=rollback
+      if [ $# -gt 1 ] && [[ $2 != -* ]]; then ROLLBACK_TS=$2; shift; fi ;;
+    --root-apply) MODE=root-apply; APPLY_SHA=${2:-}; [ $# -gt 1 ] && shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) die "unknown option $1 (try --help)" ;;
+  esac
+  shift
+done
+if [ "$ENABLE" = 1 ] && [ "$MODE" != install ]; then die "--enable goes with a plain install"; fi
+if [ "$DRY" = 1 ] && [ "$MODE" = list ]; then die "--dry-run has no meaning for --list"; fi
+
+TEST=0
+if [ -n "${AUTARK_INSTALL_ROOT+x}" ] || [ "${AUTARK_INSTALL_TEST:-}" = 1 ]; then
+  [ "$(id -u)" != 0 ] || die "AUTARK_INSTALL_ROOT / AUTARK_INSTALL_TEST are test overrides, refused as root"
+  [ "${AUTARK_INSTALL_TEST:-}" = 1 ] || die "AUTARK_INSTALL_ROOT is a test override: it needs AUTARK_INSTALL_TEST=1"
+  TEST=1
+fi
+ROOT_FS=${AUTARK_INSTALL_ROOT:-}
+ROOT_UID=0; if [ "$TEST" = 1 ]; then ROOT_UID=$(id -u); fi   # whose files count as root's (only a test is not root)
+
+if [ "$MODE" = root-apply ]; then
+  [ "$(id -u)" = 0 ] || [ "$TEST" = 1 ] || die "--root-apply is run by the command that --root prints, as root"
+else
+  [ "$(id -u)" != 0 ] || die "run it as yourself, not root; --root prints the one command for root"
+fi
+
+# ---- what is in the tree -----------------------------------------------------------------------------------------------------
+# Binaries only root runs, and a tool for building autark-init: not installed in ~/.local/bin.
+ROOT_BINS="autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-fingerprint-sudo"
+# The shell's UI: root installs these in /usr/bin (the Gate approves only a root-owned copy there), so they stay out of ~/.local/bin.
+SHELL_UI="autark-launcher autark-dock autark-notifyd autark-bar"
+SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
+# Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
+SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service"
+
+pkg_name() { # <crate dir>
+  local n
+  n=$(sed -n '/^\[package\]/,/^\[/{s/^name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p}' "$1/Cargo.toml" | head -n 1)
+  printf '%s\n' "${n:-$(basename "$1")}"
+}
+
+crate_dirs() { # every crate but autark-init
+  local d
+  for d in "$HERE"/crates/*/; do
+    d=${d%/}
+    if [ -f "$d/Cargo.toml" ] && [ "$(basename "$d")" != autark-init ]; then printf '%s\n' "$d"; fi
+  done
+}
+
+all_bins() { # the binary names the crates build, one per line
+  local d f
+  while IFS= read -r d; do
+    if [ -f "$d/src/main.rs" ]; then pkg_name "$d"; fi
+    for f in "$d"/src/bin/*.rs; do if [ -e "$f" ]; then basename "$f" .rs; fi; done
+    for f in "$d"/src/bin/*/main.rs; do if [ -e "$f" ]; then basename "$(dirname "$f")"; fi; done
+  done < <(crate_dirs) | sort -u
+}
+
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+
+user_bins() { local n; while IFS= read -r n; do if ! in_list "$n" "$SKIP_BINS" && ! in_list "$n" "$SHELL_UI"; then printf '%s\n' "$n"; fi; done < <(all_bins); }
+
+# kind<TAB>source<TAB>destination, for the data files that go in the user's folders
+data_plan() {
+  local d f base
+  while IFS= read -r d; do
+    for f in "$d"/data/*; do
+      [ -f "$f" ] || continue
+      base=$(basename "$f")
+      in_list "$base" "$SYSTEM_DATA" && continue
+      case $base in
+        *.desktop) printf 'desktop\t%s\t%s\n' "$f" "$APP_DIR/$base" ;;
+        *.svg) printf 'icon\t%s\t%s\n' "$f" "$ICON_DIR/$base" ;;
+        *.service | *.timer)
+          if grep -q '^\[D-BUS Service\]' "$f"; then printf 'dbus\t%s\t%s\n' "$f" "$DBUS_DIR/$base"
+          else printf 'unit\t%s\t%s\n' "$f" "$UNIT_DIR/$base"; fi ;;
+      esac
+    done
+  done < <(crate_dirs)
+}
+
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+# What is at a path, without ever reading through a link (a link to a FIFO would hang root): - (nothing, a dangling link is a link),
+# link:<sha of its target text>, special (a directory, FIFO, device...), or the sha256 of a regular file.
+path_state() {
+  if [ -L "$1" ]; then printf 'link:%s\n' "$(readlink "$1" | sha256sum | cut -d' ' -f1)"
+  elif [ -f "$1" ]; then sha_of "$1"
+  elif [ -e "$1" ]; then echo special
+  else echo -; fi
+}
+tilde() { printf '%s\n' "${1/#"$HOME"/\~}"; }
+
+git_info() { # sets COMMIT BRANCH DIRTY
+  COMMIT=unknown BRANCH=unknown DIRTY=false
+  if command -v git > /dev/null && git -C "$HERE" rev-parse --git-dir > /dev/null 2>&1; then
+    COMMIT=$(git -C "$HERE" rev-parse HEAD 2> /dev/null || echo unknown)
+    BRANCH=$(git -C "$HERE" rev-parse --abbrev-ref HEAD 2> /dev/null || echo unknown)
+    if [ -n "$(git -C "$HERE" status --porcelain 2> /dev/null)" ]; then DIRTY=true; fi
+  fi
+}
+
+# ---- the root side -----------------------------------------------------------------------------------------------------------
+STATE_ROOT=$ROOT_FS/var/lib/autark-tools
+BUILD_OUT=$ROOT_FS/var/lib/private/autark-tools-build
+# kind:source (a binary name, or a path in the tree):destination
+ROOT_FILES="
+bin:autark-hw-helper:/usr/libexec/autark-hw-helper
+bin:autark-vpn-helper:/usr/libexec/autark-vpn-helper
+bin:autark-stats-power:/usr/libexec/autark-stats-power
+bin:autark-settings-helper:/usr/libexec/autark/autark-settings-helper
+bin:autark-launcher:/usr/bin/autark-launcher
+bin:autark-dock:/usr/bin/autark-dock
+bin:autark-notifyd:/usr/bin/autark-notifyd
+bin:autark-bar:/usr/bin/autark-bar
+data:crates/autark-hw-helper/data/autark-hw-helper.service:/usr/lib/systemd/system/autark-hw-helper.service
+data:crates/autark-vpn-helper/data/autark-vpn-helper.service:/usr/lib/systemd/system/autark-vpn-helper.service
+data:crates/autark-stats/data/autark-stats-power.service:/usr/lib/systemd/system/autark-stats-power.service
+data:crates/autark-hw-helper/data/org.autark.Hardware1.service:/usr/share/dbus-1/system-services/org.autark.Hardware1.service
+data:crates/autark-vpn-helper/data/org.autark.Vpn1.service:/usr/share/dbus-1/system-services/org.autark.Vpn1.service
+data:crates/autark-stats/data/org.autark.StatsPower1.service:/usr/share/dbus-1/system-services/org.autark.StatsPower1.service
+data:crates/autark-hw-helper/data/org.autark.Hardware1.conf:/usr/share/dbus-1/system.d/org.autark.Hardware1.conf
+data:crates/autark-vpn-helper/data/org.autark.Vpn1.conf:/usr/share/dbus-1/system.d/org.autark.Vpn1.conf
+data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/system.d/org.autark.StatsPower1.conf
+data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
+data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
+"
+
+UI_NAMES="autark-launcher, autark-dock, autark-notifyd and autark-bar"
+UI_ALT=${SHELL_UI// /\\|}   # for sed: autark-launcher\|autark-dock\|...
+
+reload_system() {
+  systemctl daemon-reload || warn "systemctl daemon-reload failed"
+  systemctl reload dbus.service 2> /dev/null ||
+    busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 ||
+    warn "could not reload the D-Bus configuration; the new policy applies after a reboot"
+}
+
+root_files() { local line; while IFS= read -r line; do if [ -n "$line" ]; then printf '%s\n' "$line"; fi; done <<< "$ROOT_FILES"; }
+
+# --root: print the one command.
+do_root() {
+  local sha owner repo line kind src dest state cmd
+  command -v git > /dev/null || die "git is needed"
+  git -C "$HERE" rev-parse --git-dir > /dev/null 2>&1 || die "$HERE is not a git checkout: the root pieces are built from a commit"
+  sha=$(git -C "$HERE" rev-parse HEAD)
+  owner=$(id -un)
+  repo=$HERE
+  [[ $repo =~ ^/[A-Za-z0-9_./+-]+$ ]] || die "the checkout path ($repo) has characters that cannot go into the root command safely"
+  [[ $owner =~ ^[a-z_][a-z0-9_-]*$ ]] || die "the user name ($owner) has characters that cannot go into the root command safely"
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "HEAD is not a commit"
+  git_info
+  say "Root pieces, built from commit $sha"
+  say "  $(git -C "$HERE" log -1 --format=%s HEAD)"
+  say "  (branch $BRANCH; the command builds exactly that commit, not your working files)"
+  if [ "$DIRTY" = true ]; then say "  WARNING: your tree has uncommitted changes, so these are NOT the sources of the binaries in ~/.local/bin."; fi
+  say
+  say "As root, the command below will:"
+  say "  - bundle HEAD as $owner, fetch it with fsck into its own repository, and stop unless it is $sha;"
+  say "  - unpack git archive of it under /var/lib/autark-tools, and build autark-hw-helper, autark-vpn-helper, autark-stats-power,"
+  say "    autark-settings-helper and the shell UI (autark-launcher, autark-dock, autark-notifyd, autark-bar) there in a systemd-run"
+  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked);"
+  say "  - install these (the four UI programs root:root 0755 in /usr/bin, which is where the Gate wants them), copying any that differ"
+  say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing enabled or restarted):"
+  while IFS= read -r line; do
+    kind=${line%%:*} src=${line#*:} dest=${src#*:}
+    if [ -e "$dest" ]; then state=replace; else state=new; fi
+    say "      $state  $dest"
+  done < <(root_files)
+  say "  - run systemctl daemon-reload and reload D-Bus; write /var/lib/autark-tools/installed-root.toml and rollback.sh."
+  say "  Afterwards log out and back in (or restart $UI_NAMES): a shell UI that is already running has the old file's inode,"
+  say "  and the Gate approves nothing from it until it is restarted."
+  say
+  say "Run this (one line):"
+  say
+  cmd='set -eu; umask 022; install -d -m 0755 /var/lib/autark-tools; d=$(mktemp -d /var/lib/autark-tools/src.XXXXXX); trap "rm -rf $d" EXIT; chmod 0755 $d'
+  cmd+="; su -s /bin/sh $owner -c \"GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_NO_REPLACE_OBJECTS=1 git -C $repo bundle create - HEAD\" > \$d/src.bundle"
+  cmd+='; git init -q --bare $d/src.git; git -C $d/src.git -c transfer.fsckObjects=1 fetch -q --no-tags $d/src.bundle HEAD:refs/heads/c'
+  cmd+="; [ \"\$(git -C \$d/src.git rev-parse refs/heads/c)\" = $sha ] || { echo \"HEAD of $repo is no longer $sha: run install.sh --root again\" >&2; exit 1; }"
+  cmd+="; mkdir \$d/tree; git -C \$d/src.git archive $sha | tar -x --no-same-owner -C \$d/tree; bash \$d/tree/install.sh --root-apply $sha"
+  say "su - -c '$cmd'"
+  say
+  say "Undo it:  su - -c 'sh /var/lib/autark-tools/rollback.sh'   (a run's own undo: rollback.sh <ts>)"
+}
+
+# The static undo script that root-apply leaves behind. Root writes it; it is run as root, so it never comes from the checkout.
+write_root_rollback() {
+  {
+    printf '#!/bin/sh\nROOT_FS=%s\n' "'$ROOT_FS'"
+    cat << 'EOS'
+# Undo one run of `install.sh --root` (written by that run). Usage: rollback.sh [TS]   (default: the newest not rolled back)
+set -eu
+STATE=$ROOT_FS/var/lib/autark-tools
+[ "$(id -u)" = 0 ] || [ -n "$ROOT_FS" ] || { echo "rollback.sh: run it as root: su - -c 'sh $0'" >&2; exit 1; }
+ts=${1:-}
+if [ -z "$ts" ]; then
+  for d in $(ls -1 "$STATE/backup" 2> /dev/null | sort -r); do
+    if [ -f "$STATE/backup/$d/manifest" ] && [ ! -f "$STATE/backup/$d/rolled-back" ]; then ts=$d; break; fi
+  done
+fi
+[ -n "$ts" ] || { echo "rollback.sh: no root run to undo" >&2; exit 1; }
+dir=$STATE/backup/$ts
+[ -f "$dir/manifest" ] || { echo "rollback.sh: no manifest for $ts" >&2; exit 1; }
+[ ! -f "$dir/rolled-back" ] || { echo "rollback.sh: $ts is already rolled back" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+# never read through a link: a link to a FIFO would hang root (same as install.sh's path_state)
+state() {
+  if [ -L "$1" ]; then printf 'link:%s\n' "$(readlink "$1" | sha256sum | cut -d' ' -f1)"
+  elif [ -f "$1" ]; then sha "$1"
+  elif [ -e "$1" ]; then echo special
+  else echo -; fi
+}
+tab=$(printf '\t')
+while IFS="$tab" read -r kind dest newsha oldsha idx meta; do
+  [ "$kind" = file ] || continue
+  path=$ROOT_FS$dest
+  cur=$(state "$path")
+  if [ -n "${meta:-}" ]; then   # the old file had the same bytes: only its owner or mode was put right, and root's file stays
+    if [ "$cur" = "$newsha" ]; then
+      old=${meta#meta:}; mode=${old%%:*}; own=${old#*:}
+      echo "kept root's file, not restored (same bytes as before; the old one had mode $mode, owner $own): $dest"
+    else echo "left alone (changed since): $dest"; fi
+    continue
+  fi
+  if [ "$oldsha" != - ] && [ "$cur" = "$oldsha" ]; then echo "already as before: $dest"; continue; fi
+  if [ "$cur" != "$newsha" ] && [ "$cur" != - ]; then echo "left alone (changed since): $dest"; continue; fi
+  if [ "$oldsha" = - ]; then
+    rm -f "$path"; echo "removed: $dest"
+  else
+    tmp=$(dirname "$path")/.rollback.$$.$(basename "$path")
+    cp -a "$dir/files/$idx" "$tmp" && mv -f "$tmp" "$path"; echo "restored: $dest"
+  fi
+done < "$dir/manifest"
+if grep -q "^backup = \"$ts\"" "$STATE/installed-root.toml" 2> /dev/null; then
+  if [ -f "$dir/installed-root.toml.before" ]; then cp -a "$dir/installed-root.toml.before" "$STATE/installed-root.toml"; else rm -f "$STATE/installed-root.toml"; fi
+fi
+: > "$dir/rolled-back"
+systemctl daemon-reload || echo "rollback.sh: systemctl daemon-reload failed" >&2
+systemctl reload dbus.service 2> /dev/null || busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 || true
+echo "rolled back $ts. A helper that is running keeps the binary it started with until it exits; log out and back in (or restart the shell UI: autark-launcher, autark-dock, autark-notifyd and autark-bar) if /usr/bin's changed."
+EOS
+  } > "$1"
+}
+
+do_root_apply() {
+  local sha=$APPLY_SHA line kind src dest f p ts dir n idx tmp new old built path mode ui_swapped=0
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "--root-apply needs the commit sha"
+  if [ "$TEST" != 1 ]; then
+    PATH=/usr/sbin:/usr/bin; export PATH
+    [ "$(stat -c %u "$HERE")" = 0 ] || die "$HERE is not root's: --root-apply runs only from the folder the --root command unpacked"
+    for f in cargo rustc; do
+      p=$(command -v "$f") || die "$f is not installed in /usr/bin: a root build needs a root-owned toolchain"
+      p=$(readlink -f "$p")
+      [ "$(stat -c %u "$p")" = 0 ] && [ $(( 0$(stat -c %a "$p") & 022 )) = 0 ] || die "$p is not root's, or others can write it"
+    done
+  fi
+  if [ -n "$(find "$HERE" \( -name .cargo -o -name 'rust-toolchain*' \) -print -quit)" ]; then
+    die "the archive has .cargo/ or rust-toolchain: it could change what cargo runs, so it is refused"
+  fi
+  [ -z "$(find "$HERE" -type l -print -quit)" ] || die "the archive holds a link: refused"
+
+  # Build in a sandbox. Its output folder (the unit's StateDirectory) is the only thing root reads back.
+  rm -rf "$BUILD_OUT"
+  say "building autark-hw-helper, autark-vpn-helper, autark-stats-power, autark-settings-helper and $UI_NAMES from $sha in a sandbox (this takes a while)"
+  chmod -R go+rX "$HERE" 2> /dev/null || true
+  systemd-run --wait --pipe --quiet \
+    --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
+    --property=PrivateTmp=yes --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
+    --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
+    --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
+    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
+    /bin/sh -c 'set -eu; cargo build --release --locked -p autark-hw-helper -p autark-vpn-helper -p autark-stats -p autark-settings -p autark-launcher -p autark-dock -p autark-notifyd -p autark-bar --bin autark-hw-helper --bin autark-vpn-helper --bin autark-stats-power --bin autark-settings-helper --bin autark-launcher --bin autark-dock --bin autark-notifyd --bin autark-bar; for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-launcher autark-dock autark-notifyd autark-bar; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done' ||
+    die "the sandboxed build failed; nothing was installed"
+  for n in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper $SHELL_UI; do
+    f=$BUILD_OUT/$n
+    [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && head -c 4 "$f" | cmp -s - <(printf '\177ELF') || die "the build left no ELF file for $n; nothing was installed"
+  done
+
+  ts=$(date -u +%Y%m%dT%H%M%SZ); dir=$STATE_ROOT/backup/$ts
+  install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/backup"
+  n=0; while ! mkdir -m 0755 "$dir" 2> /dev/null; do n=$((n + 1)); dir=$STATE_ROOT/backup/$ts-$n; done
+  ts=$(basename "$dir"); mkdir -m 0755 "$dir/files"
+  : > "$dir/manifest"
+  if [ -f "$STATE_ROOT/installed-root.toml" ]; then cp -a "$STATE_ROOT/installed-root.toml" "$dir/installed-root.toml.before"; fi
+  write_root_rollback "$STATE_ROOT/rollback.sh"; chmod 0700 "$STATE_ROOT/rollback.sh"   # before the first change: a half-done run can be undone
+  idx=0; built=
+  while IFS= read -r line; do
+    kind=${line%%:*} src=${line#*:} dest=${src#*:} src=${src%%:*}
+    if [ "$kind" = bin ]; then f=$BUILD_OUT/$src; else f=$HERE/$src; fi
+    [ -f "$f" ] || die "$f is missing from the build"
+    new=$(sha_of "$f")
+    path=$ROOT_FS$dest
+    if [ "$kind" = bin ]; then mode=755; else mode=644; fi
+    old=$(path_state "$path") meta=
+    [ "$old" != special ] || die "$dest is not a regular file or a link: it is not touched, and nothing more is installed. Move it away and run again"
+    if [ "$old" = "$new" ]; then
+      # Same bytes are not enough: the Gate wants /usr/bin's UI files owned by root and writable by no one else. Compare the whole state.
+      if [ "$(stat -c %u:%g:%a "$path")" = "$(id -u):$(id -g):$mode" ]; then
+        say "same     $dest"; built+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'; continue
+      fi
+      meta=meta:$(stat -c %a:%u:%g "$path")   # rollback.sh keeps root's file and says what the old one was
+    fi
+    idx=$((idx + 1))
+    if [ "$old" != - ]; then cp -a "$path" "$dir/files/$idx"; fi
+    printf 'file\t%s\t%s\t%s\t%s\t%s\n' "$dest" "$new" "$old" "$idx" "$meta" >> "$dir/manifest"   # before the rename: rollback copes with a half-done run
+    install -d -m 0755 "$(dirname "$path")"
+    tmp=$(dirname "$path")/.install.$$.$(basename "$path")
+    rm -f "$tmp"
+    install -m "0$mode" "$f" "$tmp"
+    mv -f "$tmp" "$path"
+    if in_list "${dest##*/}" "$SHELL_UI" && [ "${dest%/*}" = /usr/bin ]; then ui_swapped=1; fi
+    if [ "$old" = - ]; then say "new      $dest"; else say "replaced $dest"; fi
+    built+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
+  done < <(root_files)
+  rm -rf "$BUILD_OUT"
+  if [ "$idx" = 0 ]; then
+    rm -rf "$dir"; ts=-
+    say "nothing differs: no backup was made and nothing was changed"
+    if [ -f "$STATE_ROOT/installed-root.toml" ]; then exit 0; fi
+  fi
+  {
+    printf '# Written by install.sh --root; the root pieces of autark-tools.\ncommit = "%s"\ninstalled_at = "%s"\nbackup = "%s"\nfiles = [\n%s]\n' \
+      "$sha" "$ts" "$ts" "$built"
+  } > "$STATE_ROOT/installed-root.toml.new"
+  mv -f "$STATE_ROOT/installed-root.toml.new" "$STATE_ROOT/installed-root.toml"; chmod 0644 "$STATE_ROOT/installed-root.toml"
+  if [ "$ts" != - ]; then reload_system; fi
+  say
+  say "root pieces installed (run $ts). Nothing was enabled or restarted: a helper that is running keeps its old binary until it exits"
+  say "(\`systemctl restart autark-hw-helper\` if one is). Undo: su - -c 'sh /var/lib/autark-tools/rollback.sh'"
+  if [ "$ui_swapped" = 1 ]; then
+    say
+    say "NOW: log out and back in (or restart $UI_NAMES). A running one still has the old file, which the Gate does not accept,"
+    say "so it cannot approve anything until it is restarted."
+  fi
+}
+
+# ---- the user side -----------------------------------------------------------------------------------------------------------
+if [ "$MODE" != root-apply ] && [ "$MODE" != root ]; then
+  [[ ${HOME:-} =~ ^/[A-Za-z0-9_./+-]+$ ]] || die "HOME (${HOME:-unset}) must be an absolute path without spaces or special characters"
+fi
+BIN_DIR=${HOME:-/nonexistent}/.local/bin
+STATE=${HOME:-/nonexistent}/.local/share/autark-tools
+BACKUPS=$STATE/backup
+INSTALLED=$STATE/installed.toml
+UNIT_DIR=${HOME:-/nonexistent}/.config/systemd/user
+DBUS_DIR=${HOME:-/nonexistent}/.local/share/dbus-1/services
+APP_DIR=${HOME:-/nonexistent}/.local/share/applications
+ICON_DIR=${HOME:-/nonexistent}/.local/share/icons/hicolor/scalable/apps
+TARGET=${CARGO_TARGET_DIR:-$HERE/target}
+BUILD_CMD=(cargo build --release --locked --workspace --exclude autark-init)
+
+enable_units() { # user units shipped here that have an [Install] section
+  local kind src dest
+  while IFS=$'\t' read -r kind src dest; do
+    if [ "$kind" = unit ] && grep -q '^\[Install\]' "$src"; then basename "$dest"; fi
+  done < <(data_plan)
+}
+
+do_dry_run() {
+  local n kind src dest state units
+  git_info
+  say "install.sh --dry-run: nothing is built, written or changed."
+  say
+  say "commit   $COMMIT ($BRANCH, $([ "$DIRTY" = true ] && echo 'uncommitted changes; the binaries are built from the working tree' || echo clean))"
+  say "build    ${BUILD_CMD[*]}   (in $(tilde "$HERE"); output $(tilde "$TARGET")/release)"
+  command -v cargo > /dev/null || say "         WARNING: cargo is not on PATH"
+  say "backup   old binaries that would be replaced go to $(tilde "$BACKUPS")/<ts>/bin, with a manifest"
+  say
+  say "binaries to $(tilde "$BIN_DIR") (atomic rename):"
+  while IFS= read -r n; do
+    if [ -e "$BIN_DIR/$n" ] || [ -L "$BIN_DIR/$n" ]; then state=replace; else state=new; fi
+    printf '  %-8s %s\n' "$state" "$n"
+  done < <(user_bins)
+  say "  not installed here: autark-init (skipped), $SKIP_BINS"
+  say "the shell UI comes from /usr/bin (root-owned: the Gate approves nothing else); a copy here is moved into the backup:"
+  while IFS= read -r n; do
+    printf '  %-9s %s   (./install.sh --root installs it)\n' "/usr/bin" "$n"
+    if [ -e "$BIN_DIR/$n" ] || [ -L "$BIN_DIR/$n" ]; then
+      state=$(sysbin_state "$n")
+      if [ "$state" = ok ]; then say "  would move aside  $n"
+      else say "  would keep        $n in $(tilde "$BIN_DIR") ($(sysbin_why "$n" "$state")): approvals are refused until ./install.sh --root is run, then ./install.sh again"; fi
+    fi
+  done < <(tr ' ' '\n' <<< "$SHELL_UI")
+  say
+  say "files, only if absent (an existing file is never touched):"
+  while IFS=$'\t' read -r kind src dest; do
+    if [ -e "$dest" ] || [ -L "$dest" ]; then state=keep; else state=install; fi
+    printf '  %-8s %-8s %s\n' "$state" "$kind" "$(tilde "$dest")"
+  done < <(data_plan)
+  say "  (Exec=/usr/bin/... in units and D-Bus files would be pointed at $(tilde "$BIN_DIR"))"
+  say
+  say "then    systemctl --user daemon-reload"
+  units=$(enable_units | tr '\n' ' ')
+  if [ "$ENABLE" = 1 ]; then say "enable   systemctl --user enable ${units:-nothing} (those not already enabled)"
+  else say "enable   nothing (--enable would enable: ${units:-nothing})"; fi
+  say
+  say "The root pieces are separate: ./install.sh --root prints the one command."
+}
+
+# Is $ROOT_FS/usr/bin/<name> the root-owned plain file the Gate wants? (not a link, root's, writable by no one else)
+sysbin_state() { # <name>: ok, or why not
+  local p=$ROOT_FS/usr/bin/$1
+  if [ -L "$p" ]; then echo "a link"
+  elif [ ! -e "$p" ]; then echo missing
+  elif [ ! -f "$p" ]; then echo "not a plain file"
+  elif [ "$(stat -c %u "$p")" != "$ROOT_UID" ]; then echo "not owned by root"
+  elif [ $(( 0$(stat -c %a "$p") & 022 )) != 0 ]; then echo "writable by others"
+  else echo ok; fi
+}
+sysbin_why() { # <name> <state>
+  if [ "$2" = missing ]; then printf 'no /usr/bin/%s yet' "$1"; else printf '/usr/bin/%s is %s' "$1" "$2"; fi
+}
+
+# journal lines go to the manifest before the thing they describe happens, so a rollback copes with a half-done run
+do_install() {
+  local ts dir kind src dest n new old cur tmp u rc st
+  command -v cargo > /dev/null || die "cargo is not on PATH"
+  git_info
+  mkdir -p "$STATE"
+  exec 9> "$STATE/.lock"
+  if command -v flock > /dev/null; then flock -n 9 || die "another install.sh is running"; fi
+
+  say "building: ${BUILD_CMD[*]}"
+  (cd "$HERE" && "${BUILD_CMD[@]}") || die "the build failed; nothing was installed"
+  local missing=
+  while IFS= read -r n; do
+    [ -f "$TARGET/release/$n" ] && [ -x "$TARGET/release/$n" ] || missing+=" $n"
+  done < <(user_bins)
+  [ -z "$missing" ] || die "the build did not make:$missing (looked in $TARGET/release; set CARGO_TARGET_DIR if cargo builds elsewhere). Nothing was installed"
+
+  ts=$(date -u +%Y%m%dT%H%M%SZ); dir=$BACKUPS/$ts
+  mkdir -p "$BACKUPS" "$BIN_DIR"
+  n=0; while ! mkdir "$dir" 2> /dev/null; do n=$((n + 1)); dir=$BACKUPS/$ts-$n; done
+  ts=$(basename "$dir"); mkdir "$dir/bin"
+  if [ -f "$INSTALLED" ]; then cp -a "$INSTALLED" "$dir/installed.toml.before"; fi
+  printf '# install.sh manifest\ncommit\t%s\n' "$COMMIT" > "$dir/manifest"
+
+  set +e
+  trap ':' INT TERM   # the parent outlives a ^C (a handled signal is reset to default in the subshell, which dies and is rolled back)
+  (
+    set -e
+    trap 'rm -f "$BIN_DIR"/.*.new.$$ 2> /dev/null || true' EXIT
+    BINLINES= FILELINES= ENABLED=
+    while IFS= read -r n; do
+      src=$TARGET/release/$n; dest=$BIN_DIR/$n
+      new=$(sha_of "$src")
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        cur=$(sha_of "$dest" 2> /dev/null || echo -)
+        if [ "$cur" = "$new" ]; then BINLINES+="  { name = \"$n\", sha256 = \"$new\" },"$'\n'; say "same      $n"; continue; fi
+        printf 'bin\t%s\t%s\tbackup\n' "$n" "$new" >> "$dir/manifest"
+        cp -al "$dest" "$dir/bin/$n" 2> /dev/null || cp -a "$dest" "$dir/bin/$n"
+        old=replaced
+      else
+        printf 'bin\t%s\t%s\tnone\n' "$n" "$new" >> "$dir/manifest"
+        old=new
+      fi
+      tmp=$BIN_DIR/.$n.new.$$
+      install -m 0755 "$src" "$tmp"
+      mv -f "$tmp" "$dest"
+      BINLINES+="  { name = \"$n\", sha256 = \"$new\" },"$'\n'
+      printf '%-9s %s\n' "$old" "$n"
+    done < <(user_bins)
+
+    # The shell UI is root's, in /usr/bin. A copy here comes first on PATH and would hide it: move it into the backup.
+    for n in $SHELL_UI; do
+      dest=$BIN_DIR/$n
+      st=$(sysbin_state "$n")
+      if [ "$st" != ok ]; then
+        # Moving the copy aside now would leave the shell with the old /usr/bin build, or none, so it stays until root's is there.
+        warn "$(sysbin_why "$n" "$st"): approvals are refused until ./install.sh --root is run, then ./install.sh again$([ -e "$dest" ] || [ -L "$dest" ] && echo "; the copy in ~/.local/bin stays until then")"
+      elif [ -e "$dest" ] || [ -L "$dest" ]; then
+        cur=$(sha_of "$dest" 2> /dev/null || echo -)
+        printf 'shadow\t%s\t%s\n' "$n" "$cur" >> "$dir/manifest"
+        mv -f "$dest" "$dir/bin/$n"
+        printf 'moved     %s (to the backup: PATH finds /usr/bin/%s, which only ./install.sh --root installs)\n' "$n" "$n"
+      fi
+    done
+
+    while IFS=$'\t' read -r kind src dest; do
+      if [ -e "$dest" ] || [ -L "$dest" ]; then say "kept      $(tilde "$dest") (already there)"; continue; fi
+      mkdir -p "$(dirname "$dest")"
+      tmp=$(dirname "$dest")/.$(basename "$dest").new.$$
+      if [ "$kind" = unit ] || [ "$kind" = dbus ]; then
+        { printf '# Installed by autark-tools install.sh (commit %s); Exec points at %s.\n' "$COMMIT" "$BIN_DIR"
+          sed -e "s#^\(Exec\(Start\)\{0,1\}=\)/usr/bin/\($UI_ALT\)\([[:space:]]\|\$\)#\1@SYSBIN@/\3\4#" \
+              -e "s|^\(Exec\(Start\)\{0,1\}=\)/usr/bin/|\1$BIN_DIR/|" -e "s|@SYSBIN@|/usr/bin|" "$src"; } > "$tmp"
+      else
+        cp "$src" "$tmp"
+      fi
+      chmod 0644 "$tmp"
+      new=$(sha_of "$tmp")
+      printf 'data\t%s\t%s\n' "$dest" "$new" >> "$dir/manifest"
+      mv -f "$tmp" "$dest"
+      FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
+      say "installed $(tilde "$dest")"
+    done < <(data_plan)
+
+    {
+      printf '# Written by install.sh; --list reads it. Do not edit.\ncommit = "%s"\nbranch = "%s"\ndirty = %s\ninstalled_at = "%s"\nbackup = "%s"\n' \
+        "$COMMIT" "$BRANCH" "$DIRTY" "$ts" "$ts"
+      printf 'binaries = [\n%s]\nfiles = [\n%s]\n' "$BINLINES" "$FILELINES"
+    } > "$STATE/installed.toml.new"
+    mv -f "$STATE/installed.toml.new" "$INSTALLED"
+
+    if systemctl --user daemon-reload; then say "systemctl --user daemon-reload: done"
+    else warn "systemctl --user daemon-reload failed (no user session bus here?). Run it yourself."; fi
+
+    if [ "$ENABLE" = 1 ]; then
+      for u in $(enable_units); do
+        if systemctl --user is-enabled -q "$u" 2> /dev/null; then say "enabled   $u (already)"; continue; fi
+        printf 'enabled\t%s\n' "$u" >> "$dir/manifest"
+        systemctl --user enable "$u" 2>&1 | sed 's/^/          /'
+      done
+    fi
+  )
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ]; then
+    warn "failed (status $rc) part-way; rolling back $ts"
+    do_rollback "$ts" || warn "the rollback did not finish either: ./install.sh --rollback $ts"
+    exit 1
+  fi
+  say
+  say "done: $ts, commit $COMMIT. Running programs keep their old binary: restart a program (or log out and in) to use the new one."
+  if [ "$ENABLE" != 1 ]; then say "Nothing was enabled (./install.sh --enable does that). Undo: ./install.sh --rollback"; else say "Undo: ./install.sh --rollback"; fi
+  say "The root pieces: ./install.sh --root. They include the shell UI ($UI_NAMES) in /usr/bin; after an upgrade of those,"
+  say "log out and back in (or restart the four) so they approve again."
+}
+
+latest_run() { # newest backup dir with a manifest and no rolled-back marker
+  local d
+  for d in $(ls -1 "$BACKUPS" 2> /dev/null | sort -r); do
+    if [ -f "$BACKUPS/$d/manifest" ] && [ ! -f "$BACKUPS/$d/rolled-back" ]; then printf '%s\n' "$d"; return 0; fi
+  done
+  return 1
+}
+
+do_rollback() {
+  local ts=${1:-} dir kind a b c cur backup_sha tmp path
+  if [ -z "$ts" ]; then ts=$(latest_run) || die "nothing to roll back (see ./install.sh --list)"; fi
+  [[ $ts =~ ^[0-9A-Za-z-]+$ ]] || die "not a run name: $ts"
+  dir=$BACKUPS/$ts
+  [ -f "$dir/manifest" ] || die "no manifest for $ts (see ./install.sh --list)"
+  [ ! -f "$dir/rolled-back" ] || die "$ts is already rolled back"
+  [ "$DRY" = 1 ] && say "install.sh --rollback --dry-run $ts: nothing is changed."
+  act() { if [ "$DRY" = 1 ]; then say "would: $*"; else "$@"; fi; }
+  while IFS=$'\t' read -r kind a b c; do
+    case $kind in
+      bin)  # name newsha backup|none
+        path=$BIN_DIR/$a
+        cur=-; if [ -e "$path" ] || [ -L "$path" ]; then cur=$(sha_of "$path" 2> /dev/null || echo -); fi
+        if [ "$c" = backup ]; then
+          backup_sha=$(sha_of "$dir/bin/$a" 2> /dev/null || echo -)
+          if [ "$cur" = "$backup_sha" ]; then say "as before  $a"
+          elif [ "$cur" = "$b" ] || [ "$cur" = - ]; then
+            tmp=$BIN_DIR/.$a.rb.$$
+            act cp -a "$dir/bin/$a" "$tmp"; act mv -f "$tmp" "$path"; say "restored   $a"
+          else say "left alone (changed since): $a"; fi
+        else
+          if [ "$cur" = - ]; then say "gone       $a"
+          elif [ "$cur" = "$b" ]; then act rm -f "$path"; say "removed    $a"
+          else say "left alone (changed since): $a"; fi
+        fi ;;
+      shadow)  # name sha: a shell UI copy this run moved into the backup
+        path=$BIN_DIR/$a
+        if [ -e "$path" ] || [ -L "$path" ]; then say "left alone (there again): $a"
+        else
+          tmp=$BIN_DIR/.$a.rb.$$
+          act cp -a "$dir/bin/$a" "$tmp"; act mv -f "$tmp" "$path"; say "restored   $a (the copy this run moved aside)"
+        fi ;;
+      data)  # path newsha
+        if [ ! -e "$a" ] && [ ! -L "$a" ]; then say "gone       $(tilde "$a")"
+        elif [ "$(sha_of "$a" 2> /dev/null || echo -)" = "$b" ]; then act rm -f "$a"; say "removed    $(tilde "$a")"
+        else say "left alone (changed since): $(tilde "$a")"; fi ;;
+      enabled)
+        if systemctl --user is-enabled -q "$a" 2> /dev/null; then act systemctl --user disable "$a" > /dev/null 2>&1 || true; say "disabled   $a"; fi ;;
+    esac
+  done < "$dir/manifest"
+  if [ "$DRY" != 1 ]; then
+    if [ -f "$dir/installed.toml.before" ]; then
+      if grep -q "^backup = \"$ts\"" "$INSTALLED" 2> /dev/null || [ ! -e "$INSTALLED" ]; then cp -a "$dir/installed.toml.before" "$INSTALLED"; fi
+    elif grep -q "^backup = \"$ts\"" "$INSTALLED" 2> /dev/null; then
+      rm -f "$INSTALLED"
+    fi
+    : > "$dir/rolled-back"
+    systemctl --user daemon-reload 2> /dev/null || warn "systemctl --user daemon-reload failed; run it yourself"
+    say "rolled back $ts. Running programs keep their binary until restarted."
+    if [ -r "$STATE_ROOT/installed-root.toml" ]; then say "The root pieces are separate: su - -c 'sh /var/lib/autark-tools/rollback.sh'"; fi
+  fi
+}
+
+toml_value() { sed -n "s/^$2 = \"\\{0,1\\}\\([^\"]*\\)\"\\{0,1\\}\$/\\1/p" "$1" | head -n 1; }
+
+do_list() {
+  local name sha cur ok=0 changed=0 gone=0 total=0 d runs=0 mark kind a b c nb nn
+  if [ ! -f "$INSTALLED" ]; then
+    say "install.sh has not installed anything for $USER (no $(tilde "$INSTALLED"))."
+  else
+    say "installed by install.sh: commit $(toml_value "$INSTALLED" commit)"
+    say "  branch $(toml_value "$INSTALLED" branch), uncommitted changes: $(toml_value "$INSTALLED" dirty), run $(toml_value "$INSTALLED" installed_at)"
+    say "binaries in $(tilde "$BIN_DIR"):"
+    while IFS=' ' read -r name sha; do
+      total=$((total + 1))
+      if [ ! -e "$BIN_DIR/$name" ]; then cur=missing; gone=$((gone + 1))
+      elif [ "$(sha_of "$BIN_DIR/$name")" = "$sha" ]; then cur=ok; ok=$((ok + 1))
+      else cur=changed; changed=$((changed + 1)); fi
+      printf '  %-8s %s  %s\n' "$cur" "$name" "${sha:0:12}"
+    done < <(sed -n 's/^  { name = "\([^"]*\)", sha256 = "\([^"]*\)" },$/\1 \2/p' "$INSTALLED")
+    say "  $total in all: $ok still the installed build, $changed changed since, $gone missing"
+    say "files this run created:"
+    sed -n 's/^  { path = "\([^"]*\)", sha256 = "\([^"]*\)" },$/\1/p' "$INSTALLED" | while IFS= read -r a; do
+      if [ -e "$a" ]; then cur=present; else cur=missing; fi
+      printf '  %-8s %s\n' "$cur" "$(tilde "$a")"
+    done
+  fi
+  if [ -d "$BACKUPS" ]; then
+    say "backups in $(tilde "$BACKUPS") (./install.sh --rollback TS):"
+    for d in $(ls -1 "$BACKUPS" | sort -r); do
+      [ -f "$BACKUPS/$d/manifest" ] || continue
+      runs=$((runs + 1))
+      nb=$(awk -F'\t' '$1 == "bin" && $4 == "backup"' "$BACKUPS/$d/manifest" | wc -l)
+      nn=$(awk -F'\t' '$1 == "bin" && $4 == "none"' "$BACKUPS/$d/manifest" | wc -l)
+      if [ -f "$BACKUPS/$d/rolled-back" ]; then mark="rolled back"; else mark="can be rolled back"; fi
+      printf '  %s  %s replaced, %s new; %s\n' "$d" "$nb" "$nn" "$mark"
+    done
+    [ "$runs" != 0 ] || say "  none"
+  fi
+  if [ -r "$STATE_ROOT/installed-root.toml" ]; then
+    say "root pieces: commit $(toml_value "$STATE_ROOT/installed-root.toml" commit), run $(toml_value "$STATE_ROOT/installed-root.toml" installed_at)"
+    sed -n 's/^  { path = "\([^"]*\)", sha256 = "\([^"]*\)" },$/\1 \2/p' "$STATE_ROOT/installed-root.toml" | while IFS=' ' read -r a b; do
+      if [ ! -e "$ROOT_FS$a" ]; then cur=missing; elif [ "$(sha_of "$ROOT_FS$a")" = "$b" ]; then cur=ok; else cur=changed; fi
+      printf '  %-8s %s\n' "$cur" "$a"
+    done
+    say "  undo: su - -c 'sh /var/lib/autark-tools/rollback.sh'"
+  else
+    say "root pieces: not installed by install.sh (./install.sh --root prints the command)"
+  fi
+}
+
+case $MODE in
+  install) if [ "$DRY" = 1 ]; then do_dry_run; else do_install; fi ;;
+  root) do_root ;;
+  root-apply) do_root_apply ;;
+  rollback) do_rollback "$ROLLBACK_TS" ;;
+  list) do_list ;;
+esac

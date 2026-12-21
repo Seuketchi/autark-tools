@@ -1,0 +1,41 @@
+/* The Timer page: tabs, the ruler and the big clock, in the island's black and white. No animation and no transition. */
+.island-timer {
+  min-width: 0;
+}
+
+.island-timer-amount {
+  font-size: 30px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-timer-big {
+  font-size: 44px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.island-stage button.island-start {
+  min-width: 84px;
+}
+
+.island-ruler {
+  min-height: 52px;
+}
+
+.island-ruler:focus-visible {
+  outline: 1px solid rgba(255, 255, 255, 0.5);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.island-timer menubutton.island-menu-drop > button {
+  min-height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: rgba(255, 255, 255, 0.12);
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}

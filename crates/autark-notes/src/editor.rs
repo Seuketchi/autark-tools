@@ -47,13 +47,17 @@ impl Editor {
             .vexpand(true)
             .build();
         view.add_css_class("body");
-        create_tags(&buffer);
+        create_tags(&view);
 
         let article = gtk::Box::new(gtk::Orientation::Vertical, 10);
         article.add_css_class("article");
         article.append(&title);
         article.append(&view);
-        let widget = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&article).build();
+        let widget = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&article)
+            .build();
 
         let editor = Rc::new(Self {
             widget,
@@ -110,19 +114,28 @@ impl Editor {
         });
         self.view.add_controller(focus);
 
-        let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let click = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_PRIMARY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
         let weak = Rc::downgrade(self);
         click.connect_pressed(move |gesture, presses, x, y| {
             let Some(editor) = weak.upgrade() else { return };
             let span = (presses == 1).then(|| editor.span_at(x, y)).flatten();
-            let ctrl = gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
-            let live = span.as_ref().is_some_and(|span| ctrl || editor.editing.get() != Some(editor.line_at(span.start)));
+            let ctrl = gesture
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK);
+            let live = span.as_ref().is_some_and(|span| {
+                ctrl || editor.editing.get() != Some(editor.line_at(span.start))
+            });
             *editor.pressed.borrow_mut() = span.map(|span| (span, live, ctrl));
         });
         let weak = Rc::downgrade(self);
         click.connect_released(move |_, _, x, y| {
             let Some(editor) = weak.upgrade() else { return };
-            let Some((span, live, ctrl)) = editor.pressed.take() else { return };
+            let Some((span, live, ctrl)) = editor.pressed.take() else {
+                return;
+            };
             if editor.span_at(x, y).as_ref() != Some(&span) {
                 return;
             }
@@ -144,7 +157,9 @@ impl Editor {
         motion.connect_motion(move |_, x, y| {
             let Some(editor) = weak.upgrade() else { return };
             let clickable = editor.span_at(x, y).is_some();
-            editor.view.set_cursor_from_name(Some(if clickable { "pointer" } else { "text" }));
+            editor
+                .view
+                .set_cursor_from_name(Some(if clickable { "pointer" } else { "text" }));
         });
         self.view.add_controller(motion);
 
@@ -197,7 +212,8 @@ impl Editor {
         let offset = self.buffer.cursor_position();
         self.loading.set(true);
         self.buffer.set_text(text);
-        self.buffer.place_cursor(&self.buffer.iter_at_offset(offset));
+        self.buffer
+            .place_cursor(&self.buffer.iter_at_offset(offset));
         self.loading.set(false);
         self.highlight();
     }
@@ -229,13 +245,20 @@ impl Editor {
                 Style::Checkbox(_) => "checkbox",
                 Style::Done => "done",
             };
-            let (from, to) = (self.buffer.iter_at_offset(span.start as i32), self.buffer.iter_at_offset(span.end as i32));
+            let (from, to) = (
+                self.buffer.iter_at_offset(span.start as i32),
+                self.buffer.iter_at_offset(span.end as i32),
+            );
             self.buffer.apply_tag_by_name(name, &from, &to);
         }
         self.spans.replace(spans);
         let matches = find_all(&text, &self.query.borrow());
         for &(start, end) in &matches {
-            self.buffer.apply_tag_by_name("match", &self.buffer.iter_at_offset(start as i32), &self.buffer.iter_at_offset(end as i32));
+            self.buffer.apply_tag_by_name(
+                "match",
+                &self.buffer.iter_at_offset(start as i32),
+                &self.buffer.iter_at_offset(end as i32),
+            );
         }
         self.matches.replace(matches);
     }
@@ -254,19 +277,30 @@ impl Editor {
     /// The first match at or after the cursor, wrapping to the first one.
     pub fn match_from_cursor(&self) -> usize {
         let cursor = self.buffer.cursor_position() as usize;
-        self.matches.borrow().iter().position(|&(start, _)| start >= cursor).unwrap_or(0)
+        self.matches
+            .borrow()
+            .iter()
+            .position(|&(start, _)| start >= cursor)
+            .unwrap_or(0)
     }
 
     pub fn select_match(&self, index: usize) {
-        let Some(&(start, end)) = self.matches.borrow().get(index) else { return };
-        let (from, to) = (self.buffer.iter_at_offset(start as i32), self.buffer.iter_at_offset(end as i32));
+        let Some(&(start, end)) = self.matches.borrow().get(index) else {
+            return;
+        };
+        let (from, to) = (
+            self.buffer.iter_at_offset(start as i32),
+            self.buffer.iter_at_offset(end as i32),
+        );
         self.buffer.select_range(&from, &to);
         let mut from = from;
         self.view.scroll_to_iter(&mut from, 0.1, false, 0.0, 0.0);
     }
 
     pub fn replace_match(&self, index: usize, with: &str) {
-        let Some(&(start, end)) = self.matches.borrow().get(index) else { return };
+        let Some(&(start, end)) = self.matches.borrow().get(index) else {
+            return;
+        };
         self.replace_range(start, end, with);
     }
 
@@ -306,7 +340,9 @@ impl Editor {
 
     /// The link or checkbox under a point in the view.
     fn span_at(&self, x: f64, y: f64) -> Option<Span> {
-        let (bx, by) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let (bx, by) =
+            self.view
+                .window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
         let iter = self.view.iter_at_location(bx, by)?;
         // Past the end of a line the nearest character is still "under" the pointer.
         let location = self.view.iter_location(&iter);
@@ -317,7 +353,10 @@ impl Editor {
         self.spans
             .borrow()
             .iter()
-            .find(|span| matches!(span.style, Style::Link(_) | Style::Checkbox(_)) && (span.start..span.end).contains(&offset))
+            .find(|span| {
+                matches!(span.style, Style::Link(_) | Style::Checkbox(_))
+                    && (span.start..span.end).contains(&offset)
+            })
             .cloned()
     }
 
@@ -326,28 +365,39 @@ impl Editor {
         let mut to = self.buffer.iter_at_offset(start as i32 + 2);
         self.buffer.begin_user_action();
         self.buffer.delete(&mut from, &mut to);
-        self.buffer.insert(&mut from, if checked { "x" } else { " " });
+        self.buffer
+            .insert(&mut from, if checked { "x" } else { " " });
         self.buffer.end_user_action();
     }
 
     /// Puts `[[]]` at the cursor, with the cursor inside.
     pub fn insert_link(&self) {
         self.buffer.insert_at_cursor("[[]]");
-        let cursor = self.buffer.iter_at_offset(self.buffer.cursor_position() - 2);
+        let cursor = self
+            .buffer
+            .iter_at_offset(self.buffer.cursor_position() - 2);
         self.buffer.place_cursor(&cursor);
         self.view.grab_focus();
     }
 
     /// Makes the cursor's line a checklist item, or a plain line again.
     pub fn toggle_checklist(&self) {
-        let line = self.buffer.iter_at_offset(self.buffer.cursor_position()).line();
-        let Some(start) = self.buffer.iter_at_line(line) else { return };
+        let line = self
+            .buffer
+            .iter_at_offset(self.buffer.cursor_position())
+            .line();
+        let Some(start) = self.buffer.iter_at_line(line) else {
+            return;
+        };
         let mut end = start;
         end.forward_to_line_end();
         let text = self.buffer.text(&start, &end, true);
         let indent = text.len() - text.trim_start().len();
         let rest = &text[indent..];
-        let (remove, insert) = if rest.starts_with("- [ ] ") || rest.starts_with("- [x] ") || rest.starts_with("- [X] ") {
+        let (remove, insert) = if rest.starts_with("- [ ] ")
+            || rest.starts_with("- [x] ")
+            || rest.starts_with("- [X] ")
+        {
             (6, "")
         } else if rest.starts_with("- ") {
             (2, "- [ ] ")
@@ -356,7 +406,9 @@ impl Editor {
         };
         let indent_chars = text[..indent].chars().count() as i32;
         let mut from = self.buffer.iter_at_offset(start.offset() + indent_chars);
-        let mut to = self.buffer.iter_at_offset(start.offset() + indent_chars + remove);
+        let mut to = self
+            .buffer
+            .iter_at_offset(start.offset() + indent_chars + remove);
         self.buffer.begin_user_action();
         self.buffer.delete(&mut from, &mut to);
         self.buffer.insert(&mut from, insert);
@@ -386,7 +438,8 @@ fn find_all(text: &str, query: &str) -> Vec<(usize, usize)> {
     found
 }
 
-fn create_tags(buffer: &gtk::TextBuffer) {
+fn create_tags(view: &gtk::TextView) {
+    let buffer = view.buffer();
     let table = buffer.tag_table();
     let tag = |name: &str| {
         let tag = gtk::TextTag::new(Some(name));
@@ -415,52 +468,101 @@ fn create_tags(buffer: &gtk::TextBuffer) {
     tag("done").set_strikethrough(true);
     // Find matches, used by the find bar.
     tag("match");
-    colour_tags(buffer, &theme::look().palette);
-    let buffer = buffer.downgrade();
-    theme::on_change(move |look| {
-        if let Some(buffer) = buffer.upgrade() {
-            colour_tags(&buffer, &look.palette);
+    // The tags' colours, from the theme, again whenever it changes, and on every frame of a flip between light and
+    // dark so that they fade with the rest of the window.
+    let weak = buffer.downgrade();
+    let colour = move || {
+        if let Some(buffer) = weak.upgrade() {
+            colour_tags(&buffer, &theme::look().palette);
         }
-    });
+    };
+    colour();
+    theme::on_fade(view, colour);
 }
 
-/// The tags' colours, from the theme, and again whenever it changes.
+/// Which side of a tag's text a colour paints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paint {
+    Foreground,
+    Background,
+}
+
+/// The tags' colours from `palette`, each token as `shade` has it ([`theme::now`] in the editor).
+fn tag_colours(
+    palette: &Palette,
+    shade: &dyn Fn(&str) -> String,
+) -> Vec<(&'static str, Paint, String)> {
+    let [r, g, b] = theme::rgb(&shade(&palette.text));
+    let code = format!(
+        "rgba({:.0}, {:.0}, {:.0}, 0.06)",
+        r * 255.0,
+        g * 255.0,
+        b * 255.0
+    );
+    let mut colours = vec![
+        ("code", Paint::Background, code),
+        ("quote", Paint::Foreground, shade(&palette.text2)),
+    ];
+    for name in ["link", "tag"] {
+        colours.push((name, Paint::Foreground, shade(&palette.accent_text)));
+        colours.push((name, Paint::Background, shade(&palette.accent_soft)));
+    }
+    for (name, colour) in [
+        ("marker", &palette.faint),
+        ("bullet", &palette.accent),
+        ("checkbox", &palette.accent),
+        ("done", &palette.text3),
+    ] {
+        colours.push((name, Paint::Foreground, shade(colour)));
+    }
+    colours.push((
+        "match",
+        Paint::Background,
+        theme::mix(&shade(&palette.warning), &shade(&palette.surface), 0.3),
+    ));
+    colours
+}
+
 fn colour_tags(buffer: &gtk::TextBuffer, palette: &Palette) {
     let table = buffer.tag_table();
-    let tag = |name: &str| table.lookup(name);
-    let text_alpha = |alpha: f64| {
-        let [r, g, b] = theme::rgb(&palette.text);
-        format!("rgba({:.0}, {:.0}, {:.0}, {alpha})", r * 255.0, g * 255.0, b * 255.0)
-    };
-    if let Some(code) = tag("code") {
-        code.set_background(Some(&text_alpha(0.06)));
-    }
-    if let Some(quote) = tag("quote") {
-        quote.set_foreground(Some(&palette.text2));
-    }
-    for name in ["link", "tag"] {
-        if let Some(chip) = tag(name) {
-            chip.set_foreground(Some(&palette.accent_text));
-            chip.set_background(Some(&palette.accent_soft));
+    for (name, paint, colour) in tag_colours(palette, &theme::now) {
+        let Some(tag) = table.lookup(name) else {
+            continue;
+        };
+        match paint {
+            Paint::Foreground => tag.set_foreground(Some(&colour)),
+            Paint::Background => tag.set_background(Some(&colour)),
         }
-    }
-    for (name, colour) in [("marker", &palette.faint), ("bullet", &palette.accent), ("checkbox", &palette.accent), ("done", &palette.text3)] {
-        if let Some(tag) = tag(name) {
-            tag.set_foreground(Some(colour));
-        }
-    }
-    if let Some(found) = tag("match") {
-        found.set_background(Some(&theme::mix(&palette.warning, &palette.surface, 0.3)));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::find_all;
+    use super::{Paint, find_all, tag_colours};
+
+    /// Every colour of the tags goes through the shading (what fades it on a flip), and each tag gets its own.
+    #[test]
+    fn every_tag_colour_is_shaded() {
+        let palette = autark_common::theme::Theme::default().palette();
+        let colours = tag_colours(&palette, &|_| "#010203".to_owned());
+        assert!(colours.len() >= 8, "{colours:?}");
+        for (name, _, colour) in &colours {
+            assert!(
+                colour == "#010203" || colour == "rgba(1, 2, 3, 0.06)",
+                "{name}: {colour}"
+            );
+        }
+        let plain = tag_colours(&palette, &str::to_owned);
+        assert!(plain.contains(&("bullet", Paint::Foreground, palette.accent.clone())));
+        assert!(plain.contains(&("link", Paint::Background, palette.accent_soft.clone())));
+    }
 
     #[test]
     fn find_ignores_case_and_counts_characters() {
-        assert_eq!(find_all("Kith’s kith KITH", "kith"), [(0, 4), (7, 11), (12, 16)]);
+        assert_eq!(
+            find_all("Kith’s kith KITH", "kith"),
+            [(0, 4), (7, 11), (12, 16)]
+        );
         assert_eq!(find_all("aaaa", "aa"), [(0, 2), (2, 4)]);
         assert!(find_all("text", "").is_empty());
     }

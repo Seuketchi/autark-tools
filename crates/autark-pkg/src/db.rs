@@ -63,30 +63,40 @@ impl Db {
             println!("waiting for another autark-pkg to finish");
             lock.lock().ctx(&path)?;
         }
-        Ok(Self { dir: config.db.clone(), _lock: lock })
+        Ok(Self {
+            dir: config.db.clone(),
+            _lock: lock,
+        })
     }
 
     /// Opens the database to read it, with no write access needed: a shared lock when the lock file can be opened (so it waits for a
     /// writer to finish), none when it can't (the database belongs to root, and `list` or a dry run changes nothing).
     pub fn open_read(config: &Config) -> Result<Self> {
         let lock = File::open(config.db.join(".lock")).ok();
-        if let Some(lock) = &lock {
-            if lock.try_lock_shared().is_err() {
-                println!("waiting for another autark-pkg to finish");
-                lock.lock_shared().ctx(&config.db.join(".lock"))?;
-            }
+        if let Some(lock) = &lock
+            && lock.try_lock_shared().is_err()
+        {
+            println!("waiting for another autark-pkg to finish");
+            lock.lock_shared().ctx(&config.db.join(".lock"))?;
         }
         // The guard needs a file; an unlocked read-only handle on the folder's own listing is enough when there is no lock file.
         let guard = match lock {
             Some(lock) => lock,
             None => File::open(&config.db).ctx(&config.db)?,
         };
-        Ok(Self { dir: config.db.clone(), _lock: guard })
+        Ok(Self {
+            dir: config.db.clone(),
+            _lock: guard,
+        })
     }
 
     /// For a command that only reads when `dry_run`: [`Db::open_read`], else [`Db::open`].
     pub fn open_for(config: &Config, dry_run: bool) -> Result<Self> {
-        if dry_run { Self::open_read(config) } else { Self::open(config) }
+        if dry_run {
+            Self::open_read(config)
+        } else {
+            Self::open(config)
+        }
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
@@ -127,7 +137,14 @@ impl Db {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return fail(format!("{}: {error}", path.display())),
         };
-        text.lines().filter(|line| !line.is_empty()).map(|line| parse_item(line).ok_or_else(|| crate::error::Error(format!("{}: bad line {line:?}", path.display())))).collect()
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                parse_item(line).ok_or_else(|| {
+                    crate::error::Error(format!("{}: bad line {line:?}", path.display()))
+                })
+            })
+            .collect()
     }
 
     pub fn save(&self, info: &Installed, items: &[Item]) -> Result<()> {
@@ -139,7 +156,10 @@ impl Db {
             files.push('\n');
         }
         write_atomically(&dir.join("files"), files.as_bytes())?;
-        write_atomically(&dir.join("info.toml"), toml::to_string(info).ctx("info.toml")?.as_bytes())
+        write_atomically(
+            &dir.join("info.toml"),
+            toml::to_string(info).ctx("info.toml")?.as_bytes(),
+        )
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {
@@ -179,10 +199,19 @@ fn parse_item(line: &str) -> Option<Item> {
     match tag {
         "f" => {
             let (hash, path) = rest.split_once(' ')?;
-            Some(Item { path: path.to_owned(), kind: Kind::File((hash != "-").then(|| hash.to_owned())) })
+            Some(Item {
+                path: path.to_owned(),
+                kind: Kind::File((hash != "-").then(|| hash.to_owned())),
+            })
         }
-        "l" => Some(Item { path: rest.to_owned(), kind: Kind::Link }),
-        "d" => Some(Item { path: rest.to_owned(), kind: Kind::Dir }),
+        "l" => Some(Item {
+            path: rest.to_owned(),
+            kind: Kind::Link,
+        }),
+        "d" => Some(Item {
+            path: rest.to_owned(),
+            kind: Kind::Dir,
+        }),
         _ => None,
     }
 }
@@ -198,7 +227,11 @@ fn format_item(item: &Item) -> String {
 /// Writes through a temporary file and a rename, so a crash leaves the old contents or the new, never half.
 pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
-    let temporary = path.with_file_name(format!(".{}.{}", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let temporary = path.with_file_name(format!(
+        ".{}.{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
     let mut file = File::create(&temporary).ctx(&temporary)?;
     file.write_all(contents).ctx(&temporary)?;
     file.sync_all().ctx(&temporary)?;
@@ -206,7 +239,9 @@ pub fn write_atomically(path: &std::path::Path, contents: &[u8]) -> Result<()> {
 }
 
 pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 #[cfg(test)]
@@ -215,7 +250,12 @@ mod tests {
 
     #[test]
     fn items_round_trip() {
-        for line in ["f 0a1b /usr/bin/a b", "f - /etc/x", "l /usr/lib/libz.so", "d /usr/share/z"] {
+        for line in [
+            "f 0a1b /usr/bin/a b",
+            "f - /etc/x",
+            "l /usr/lib/libz.so",
+            "d /usr/share/z",
+        ] {
             assert_eq!(format_item(&parse_item(line).unwrap()), line);
         }
         assert_eq!(parse_item("x /y"), None);
@@ -231,7 +271,11 @@ mod tests {
         std::fs::write(config.db.join("zlib/info.toml"), "name = \"zlib\"\n").unwrap();
         std::fs::write(config.db.join(".lock"), "").unwrap();
         std::fs::set_permissions(&config.db, std::fs::Permissions::from_mode(0o555)).unwrap();
-        std::fs::set_permissions(config.db.join(".lock"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(
+            config.db.join(".lock"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
         let names = Db::open_read(&config).and_then(|db| db.names());
         // Without the lock file too (a database made by an older autark-pkg).
         std::fs::set_permissions(&config.db, std::fs::Permissions::from_mode(0o755)).unwrap();

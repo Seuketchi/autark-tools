@@ -1,11 +1,17 @@
+/* Linen draws what it always did; Frost takes its window, header, tabs, buttons, switches and steppers from the app
+   sheet (`autark_common::app`) and only adds below what is the clock's own. */
+
 window.clock {
-  background-color: @surface;
   color: @text;
   font-family: "Geist", "Inter", sans-serif;
   font-size: 14px;
 }
 
-window.clock .titlebar {
+window.clock:not(.frost) {
+  background-color: @surface;
+}
+
+window.clock:not(.frost) .titlebar {
   min-height: 0;
   padding: 0;
   background: none;
@@ -13,17 +19,17 @@ window.clock .titlebar {
   box-shadow: none;
 }
 
-.top {
+window:not(.frost) .titlebar.top {
   padding: 14px 16px 6px;
 }
 
-.tabs {
+window:not(.frost) .tabs {
   padding: 3px;
   border-radius: 10px;
   background-color: alpha(@text, 0.08);
 }
 
-button.tab {
+window:not(.frost) button.tab {
   min-height: 0;
   min-width: 0;
   padding: 5px 16px;
@@ -36,7 +42,7 @@ button.tab {
   color: @text2;
 }
 
-button.tab:checked {
+window:not(.frost) button.tab:checked {
   background-color: @surface;
   color: @text;
   box-shadow: 0 1px 3px alpha(@shadow, 0.18);
@@ -66,7 +72,7 @@ button.tab:checked {
   color: @text3;
 }
 
-button.action {
+window:not(.frost) button.action {
   min-height: 0;
   min-width: 0;
   padding: 10px 22px;
@@ -78,17 +84,17 @@ button.action {
   font-weight: 500;
 }
 
-button.action.primary {
+window:not(.frost) button.action.primary {
   background-color: @accent;
   color: @surface;
 }
 
-button.action.danger {
+window:not(.frost) button.action.danger {
   background-color: @danger;
   color: @surface;
 }
 
-button.action.plain {
+window:not(.frost) button.action.plain {
   background-color: alpha(@text, 0.08);
   color: @text;
 }
@@ -120,7 +126,7 @@ button.action:disabled {
   font-size: 13px;
 }
 
-button.trash {
+window:not(.frost) button.trash {
   min-height: 0;
   min-width: 0;
   padding: 6px;
@@ -132,12 +138,12 @@ button.trash {
   color: @text3;
 }
 
-button.trash:hover {
+window:not(.frost) button.trash:hover {
   background-color: alpha(@text, 0.08);
   color: @danger;
 }
 
-.form {
+window:not(.frost) .form {
   padding: 16px;
   border-radius: 14px;
   background-color: @raised;
@@ -171,7 +177,7 @@ entry.field {
   border-radius: 10px;
 }
 
-button.day {
+window:not(.frost) button.day {
   min-height: 0;
   min-width: 0;
   padding: 6px 10px;
@@ -183,7 +189,7 @@ button.day {
   color: @text2;
 }
 
-button.day:checked {
+window:not(.frost) button.day:checked {
   background-color: @accent;
   color: @surface;
 }
@@ -215,4 +221,63 @@ switch slider {
   background-color: @surface;
   border: none;
   box-shadow: 0 1px 2px alpha(@shadow, 0.3);
+}
+
+/* Frost: what the sheet doesn't know about. */
+
+window.clock.frost button.action {
+  min-height: 36px;
+  padding: 0 var(--space-5);
+}
+
+window.clock.frost .form {
+  padding: var(--space-4);
+}
+
+window.clock.frost button.day {
+  min-width: 28px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-capsule);
+  color: @text2;
+}
+
+window.clock.frost button.day:checked {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.clock.frost entry.field {
+  min-height: 28px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-control);
+  background-color: @control;
+  box-shadow: none;
+  color: @text;
+}
+
+window.clock.frost spinbutton.digits {
+  min-width: 72px;
+}
+
+/* A stepper as one field: the digits and its two buttons on the same fill, no box inside it. */
+window.clock.frost spinbutton.digits > text {
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+
+window.clock.frost spinbutton.digits > button {
+  min-width: 0;
+  min-height: 28px;
+  margin: 2px;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+}
+
+window.clock.frost spinbutton.digits > button:hover {
+  background-color: @control_hover;
 }

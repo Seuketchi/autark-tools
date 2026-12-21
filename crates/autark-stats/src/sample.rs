@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use autark_common::stats::{App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot, Thread};
+use autark_common::stats::{App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot};
 
 /// `/proc` reports CPU time in these ticks on every architecture Autark runs on.
 const TICKS_PER_SECOND: f64 = 100.0;
@@ -31,7 +31,6 @@ struct Previous {
     energy_uj: Option<u64>,
     apps: HashMap<String, AppCounters>,
     processes: HashMap<u32, u64>,
-    threads: HashMap<u32, u64>,
 }
 
 pub struct Sampler {
@@ -43,8 +42,14 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new() -> Self {
-        let uid = std::fs::metadata("/proc/self").map(|meta| std::os::unix::fs::MetadataExt::uid(&meta)).unwrap_or(0);
-        Self { uid, previous: None, names: HashMap::new() }
+        let uid = std::fs::metadata("/proc/self")
+            .map(|meta| std::os::unix::fs::MetadataExt::uid(&meta))
+            .unwrap_or(0);
+        Self {
+            uid,
+            previous: None,
+            names: HashMap::new(),
+        }
     }
 
     /// How long ago the last sample was taken.
@@ -56,90 +61,162 @@ impl Sampler {
     /// RAPL counter ourselves.
     pub fn sample(&mut self, helper_watts: Option<f64>) -> Snapshot {
         let at = Instant::now();
-        let cpu = read("/proc/stat").map(|text| parse_stat(&text)).unwrap_or_default();
-        let memory = read("/proc/meminfo").map(|text| parse_meminfo(&text)).unwrap_or_default();
-        let disk = read("/proc/diskstats").map(|text| parse_diskstats(&text)).unwrap_or_default();
-        let network = read("/proc/net/dev").map(|text| parse_net_dev(&text, |name| Path::new("/sys/class/net").join(name).join("device").exists())).unwrap_or_default();
+        let cpu = read("/proc/stat")
+            .map(|text| parse_stat(&text))
+            .unwrap_or_default();
+        let memory = read("/proc/meminfo")
+            .map(|text| parse_meminfo(&text))
+            .unwrap_or_default();
+        let disk = read("/proc/diskstats")
+            .map(|text| parse_diskstats(&text))
+            .unwrap_or_default();
+        let network = read("/proc/net/dev")
+            .map(|text| {
+                parse_net_dev(&text, |name| {
+                    Path::new("/sys/class/net")
+                        .join(name)
+                        .join("device")
+                        .exists()
+                })
+            })
+            .unwrap_or_default();
         let energy_uj = read(RAPL).and_then(|text| text.trim().parse().ok());
         let battery = battery();
         let cgroups = self.cgroups();
 
         let previous = self.previous.take();
-        let seconds = previous.as_ref().map_or(0.0, |previous| at.duration_since(previous.at).as_secs_f64());
-        let per_second = |now: u64, then: u64| if seconds > 0.0 { (now.saturating_sub(then) as f64 / seconds) as u64 } else { 0 };
-        let rate = |now: Rate, then: Option<Rate>| then.map_or(Rate::default(), |then| Rate { read: per_second(now.read, then.read), write: per_second(now.write, then.write) });
+        let seconds = previous
+            .as_ref()
+            .map_or(0.0, |previous| at.duration_since(previous.at).as_secs_f64());
+        let per_second = |now: u64, then: u64| {
+            if seconds > 0.0 {
+                (now.saturating_sub(then) as f64 / seconds) as u64
+            } else {
+                0
+            }
+        };
+        let rate = |now: Rate, then: Option<Rate>| {
+            then.map_or(Rate::default(), |then| Rate {
+                read: per_second(now.read, then.read),
+                write: per_second(now.write, then.write),
+            })
+        };
 
         let percent = |now: CpuTimes, then: CpuTimes| {
             let total = now.total.saturating_sub(then.total);
-            if total == 0 { 0.0 } else { now.busy.saturating_sub(then.busy) as f64 * 100.0 / total as f64 }
+            if total == 0 {
+                0.0
+            } else {
+                now.busy.saturating_sub(then.busy) as f64 * 100.0 / total as f64
+            }
         };
         let cpu_percent: Vec<f64> = match &previous {
-            Some(previous) => cpu.iter().zip(&previous.cpu).map(|(&now, &then)| percent(now, then)).collect(),
+            Some(previous) => cpu
+                .iter()
+                .zip(&previous.cpu)
+                .map(|(&now, &then)| percent(now, then))
+                .collect(),
             None => vec![0.0; cpu.len()],
         };
         // All CPU time spent busy since the last sample, in microseconds, to share power out.
         let busy_usec = match (&previous, cpu.first()) {
-            (Some(previous), Some(now)) => previous.cpu.first().map_or(0.0, |then| now.busy.saturating_sub(then.busy) as f64 * 1e6 / TICKS_PER_SECOND),
+            (Some(previous), Some(now)) => previous.cpu.first().map_or(0.0, |then| {
+                now.busy.saturating_sub(then.busy) as f64 * 1e6 / TICKS_PER_SECOND
+            }),
             _ => 0.0,
         };
 
-        let power = match (energy_uj, previous.as_ref().and_then(|previous| previous.energy_uj)) {
+        let power = match (
+            energy_uj,
+            previous.as_ref().and_then(|previous| previous.energy_uj),
+        ) {
             (Some(now), Some(then)) if seconds > 0.0 => {
-                let range = read("/sys/class/powercap/intel-rapl:0/max_energy_range_uj").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(u64::MAX);
-                let used = if now >= then { now - then } else { range - then + now };
-                Some(Power { watts: used as f64 / 1e6 / seconds, source: "rapl".to_owned() })
+                let range = read("/sys/class/powercap/intel-rapl:0/max_energy_range_uj")
+                    .and_then(|text| text.trim().parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+                let used = if now >= then {
+                    now - then
+                } else {
+                    range - then + now
+                };
+                Some(Power {
+                    watts: used as f64 / 1e6 / seconds,
+                    source: "rapl".to_owned(),
+                })
             }
-            _ => helper_watts.map(|watts| Power { watts, source: "rapl".to_owned() }).or_else(|| {
-                battery.as_ref().filter(|battery| battery.status == "Discharging").and_then(|battery| battery.watts).map(|watts| Power { watts, source: "battery".to_owned() })
-            }),
+            _ => helper_watts
+                .map(|watts| Power {
+                    watts,
+                    source: "rapl".to_owned(),
+                })
+                .or_else(|| {
+                    battery
+                        .as_ref()
+                        .filter(|battery| battery.status == "Discharging")
+                        .and_then(|battery| battery.watts)
+                        .map(|watts| Power {
+                            watts,
+                            source: "battery".to_owned(),
+                        })
+                }),
         };
 
         let mut apps: Vec<App> = Vec::new();
         let mut app_counters = HashMap::new();
         let mut process_ticks = HashMap::new();
-        let mut thread_ticks = HashMap::new();
         for cgroup in cgroups {
-            let then = previous.as_ref().and_then(|previous| previous.apps.get(&cgroup.id)).copied();
-            let usage = then.map_or(0, |then| cgroup.counters.usage_usec.saturating_sub(then.usage_usec));
-            let cpu = if seconds > 0.0 && then.is_some() { usage as f64 / 1e4 / seconds } else { 0.0 };
-            let watts = power.as_ref().filter(|_| busy_usec > 0.0).map(|power| power.watts * (usage as f64 / busy_usec).min(1.0));
+            let then = previous
+                .as_ref()
+                .and_then(|previous| previous.apps.get(&cgroup.id))
+                .copied();
+            let usage = then.map_or(0, |then| {
+                cgroup.counters.usage_usec.saturating_sub(then.usage_usec)
+            });
+            let cpu = if seconds > 0.0 && then.is_some() {
+                usage as f64 / 1e4 / seconds
+            } else {
+                0.0
+            };
+            let watts = power
+                .as_ref()
+                .filter(|_| busy_usec > 0.0)
+                .map(|power| power.watts * (usage as f64 / busy_usec).min(1.0));
             let mut processes = Vec::new();
-            for (pid, name, ticks, memory) in cgroup.processes {
-                let cpu = match previous.as_ref().and_then(|previous| previous.processes.get(&pid)) {
-                    Some(&then) if seconds > 0.0 => ticks.saturating_sub(then) as f64 * 100.0 / TICKS_PER_SECOND / seconds,
+            for (pid, name, ticks, rss) in cgroup.processes {
+                let cpu = match previous
+                    .as_ref()
+                    .and_then(|previous| previous.processes.get(&pid))
+                {
+                    Some(&then) if seconds > 0.0 => {
+                        ticks.saturating_sub(then) as f64 * 100.0 / TICKS_PER_SECOND / seconds
+                    }
                     _ => 0.0,
                 };
                 process_ticks.insert(pid, ticks);
-                let mut threads = Vec::new();
-                // A process at rest has nothing to explain; only look inside the ones that work.
-                for (tid, name, ticks) in if cpu >= BUSY_THREAD { threads_of(pid) } else { Vec::new() } {
-                    thread_ticks.insert(tid, ticks);
-                    let cpu = match previous.as_ref().and_then(|previous| previous.threads.get(&tid)) {
-                        Some(&then) if seconds > 0.0 => ticks.saturating_sub(then) as f64 * 100.0 / TICKS_PER_SECOND / seconds,
-                        _ => 0.0,
-                    };
-                    if cpu >= BUSY_THREAD {
-                        threads.push(Thread { tid, name, cpu });
-                    }
-                }
-                threads.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
-                processes.push(Process { pid, name, cpu, memory, threads });
+                processes.push(Process {
+                    pid,
+                    name,
+                    cpu,
+                    memory: rss,
+                });
             }
             processes.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
             app_counters.insert(cgroup.id.clone(), cgroup.counters);
-            let memory = processes.iter().map(|process| process.memory).sum();
             let app = App {
                 id: cgroup.id,
                 name: cgroup.name,
                 desktop_id: cgroup.desktop_id,
                 cpu,
-                memory,
+                memory: cgroup.memory,
                 disk: rate(cgroup.counters.disk, then.map(|then| then.disk)),
                 watts,
                 processes,
             };
             // One app can run in several cgroups (a browser and its helpers); show it once.
-            match apps.iter_mut().find(|other| other.desktop_id.is_some() && other.desktop_id == app.desktop_id) {
+            match apps
+                .iter_mut()
+                .find(|other| other.desktop_id.is_some() && other.desktop_id == app.desktop_id)
+            {
                 Some(other) => {
                     other.cpu += app.cpu;
                     other.memory += app.memory;
@@ -156,10 +233,23 @@ impl Sampler {
         }
         apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
 
-        self.previous = Some(Previous { at, cpu: cpu.clone(), disk, network, energy_uj, apps: app_counters, processes: process_ticks, threads: thread_ticks });
+        self.previous = Some(Previous {
+            at,
+            cpu: cpu.clone(),
+            disk,
+            network,
+            energy_uj,
+            apps: app_counters,
+            processes: process_ticks,
+        });
         Snapshot {
-            time: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64),
-            cpu: Cpu { total: cpu_percent.first().copied().unwrap_or(0.0), cores: cpu_percent.iter().skip(1).copied().collect() },
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_millis() as u64),
+            cpu: Cpu {
+                total: cpu_percent.first().copied().unwrap_or(0.0),
+                cores: cpu_percent.iter().skip(1).copied().collect(),
+            },
             memory,
             disk: rate(disk, previous.as_ref().map(|previous| previous.disk)),
             network: rate(network, previous.as_ref().map(|previous| previous.network)),
@@ -171,28 +261,60 @@ impl Sampler {
 
     /// Every cgroup of yours with processes in it: apps, session services, the login session.
     fn cgroups(&mut self) -> Vec<Cgroup> {
-        let root = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{0}.slice", self.uid));
+        let root = PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{0}.slice",
+            self.uid
+        ));
         let mut leaves = Vec::new();
         collect_leaves(&root, &mut leaves);
         leaves
             .into_iter()
             .filter_map(|dir| {
-                let pids: Vec<u32> = read(dir.join("cgroup.procs"))?.lines().filter_map(|line| line.trim().parse().ok()).collect();
+                let pids: Vec<u32> = read(dir.join("cgroup.procs"))?
+                    .lines()
+                    .filter_map(|line| line.trim().parse().ok())
+                    .collect();
                 if pids.is_empty() {
                     return None;
                 }
-                let id = dir.strip_prefix("/sys/fs/cgroup").ok()?.to_string_lossy().into_owned();
+                let id = dir
+                    .strip_prefix("/sys/fs/cgroup")
+                    .ok()?
+                    .to_string_lossy()
+                    .into_owned();
                 let leaf = dir.file_name()?.to_string_lossy().into_owned();
-                let (name, desktop_id) = self.names.entry(id.clone()).or_insert_with(|| name_for(&leaf)).clone();
-                let usage_usec = read(dir.join("cpu.stat")).and_then(|text| parse_cpu_stat(&text)).unwrap_or(0);
-                let disk = read(dir.join("io.stat")).map(|text| parse_io_stat(&text)).unwrap_or_default();
-                let processes: Vec<(u32, String, u64, u64)> = pids.into_iter().filter_map(process).collect();
+                let (name, desktop_id) = self
+                    .names
+                    .entry(id.clone())
+                    .or_insert_with(|| name_for(&leaf))
+                    .clone();
+                let usage_usec = read(dir.join("cpu.stat"))
+                    .and_then(|text| parse_cpu_stat(&text))
+                    .unwrap_or(0);
+                let memory = read(dir.join("memory.current"))
+                    .and_then(|text| text.trim().parse().ok())
+                    .unwrap_or(0);
+                let disk = read(dir.join("io.stat"))
+                    .map(|text| parse_io_stat(&text))
+                    .unwrap_or_default();
+                let processes: Vec<(u32, String, u64, u64)> =
+                    pids.into_iter().filter_map(process).collect();
                 // Terminal tabs and the like get random unit names; their first process says more.
                 let name = match name.strip_suffix(GENERIC) {
-                    Some(_) => processes.iter().min_by_key(|(pid, ..)| *pid).map_or(name.clone(), |(_, comm, ..)| comm.clone()),
+                    Some(_) => processes
+                        .iter()
+                        .min_by_key(|(pid, ..)| *pid)
+                        .map_or(name.clone(), |(_, comm, ..)| comm.clone()),
                     None => name,
                 };
-                Some(Cgroup { id, name, desktop_id, counters: AppCounters { usage_usec, disk }, processes })
+                Some(Cgroup {
+                    id,
+                    name,
+                    desktop_id,
+                    counters: AppCounters { usage_usec, disk },
+                    memory,
+                    processes,
+                })
             })
             .collect()
     }
@@ -203,7 +325,8 @@ struct Cgroup {
     name: String,
     desktop_id: Option<String>,
     counters: AppCounters,
-    /// pid, name, CPU ticks so far, memory (PSS).
+    memory: u64,
+    /// pid, name, CPU ticks so far, resident memory.
     processes: Vec<(u32, String, u64, u64)>,
 }
 
@@ -219,11 +342,19 @@ fn read(path: impl AsRef<Path>) -> Option<String> {
 }
 
 fn collect_leaves(dir: &Path, leaves: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let children: Vec<PathBuf> = entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let children: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
     // A cgroup with processes of its own counts even if it has children, as systemd's
     // `user@.service` does for its manager.
-    if children.is_empty() || read(dir.join("cgroup.procs")).is_some_and(|procs| !procs.trim().is_empty()) {
+    if children.is_empty()
+        || read(dir.join("cgroup.procs")).is_some_and(|procs| !procs.trim().is_empty())
+    {
         leaves.push(dir.to_owned());
     }
     for child in children {
@@ -237,34 +368,7 @@ fn process(pid: u32) -> Option<(u32, String, u64, u64)> {
     let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
     let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
     let rss = fields.get(21)?.parse::<u64>().ok()? * PAGE_SIZE;
-    // Resident size counts every shared library in full for every process that maps it, which
-    // made the desktop look four times heavier than it is.
-    let memory = read(format!("/proc/{pid}/smaps_rollup")).and_then(|text| parse_pss(&text)).unwrap_or(rss);
-    Some((pid, name, ticks, memory))
-}
-
-/// A thread using less than this much of a core (in percent) is not worth listing.
-const BUSY_THREAD: f64 = 1.0;
-
-/// tid, name and CPU ticks so far, for each thread of a process.
-fn threads_of(pid: u32) -> Vec<(u32, String, u64)> {
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let tid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            let stat = read(entry.path().join("stat"))?;
-            let name = stat[stat.find('(')? + 1..stat.rfind(')')?].to_owned();
-            let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
-            Some((tid, name, fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?))
-        })
-        .collect()
-}
-
-/// The `Pss:` line of `/proc/<pid>/smaps_rollup`, in bytes.
-fn parse_pss(text: &str) -> Option<u64> {
-    let line = text.lines().find(|line| line.starts_with("Pss:"))?;
-    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+    Some((pid, name, ticks, rss))
 }
 
 /// Marks a name made from a random unit name, to be replaced by its first process's name.
@@ -277,7 +381,10 @@ fn name_for(leaf: &str) -> (String, Option<String>) {
     if unit.starts_with("session-") && unit.ends_with(".scope") {
         return ("Login session".to_owned(), None);
     }
-    let mut id = unit.trim_end_matches(".scope").trim_end_matches(".service").trim_end_matches(".slice");
+    let mut id = unit
+        .trim_end_matches(".scope")
+        .trim_end_matches(".service")
+        .trim_end_matches(".slice");
     id = id.split('@').next().unwrap_or(id);
     if let Some(app) = id.strip_prefix("app-") {
         id = app;
@@ -309,7 +416,15 @@ fn name_for(leaf: &str) -> (String, Option<String>) {
 /// `ptyxis-spawn-d589f33c-b1a3-4a7e-9f1e-0c3f5b2a1d44`: ends in a UUID.
 fn is_uuid_suffixed(id: &str) -> bool {
     let parts: Vec<&str> = id.rsplitn(6, '-').collect();
-    parts.len() == 6 && parts[..5].iter().rev().map(|part| part.len()).eq([8, 4, 4, 4, 12]) && parts[..5].iter().all(|part| part.chars().all(|c| c.is_ascii_hexdigit()))
+    parts.len() == 6
+        && parts[..5]
+            .iter()
+            .rev()
+            .map(|part| part.len())
+            .eq([8, 4, 4, 4, 12])
+        && parts[..5]
+            .iter()
+            .all(|part| part.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// systemd escapes unit names: `\x2d` is `-`.
@@ -318,7 +433,10 @@ fn unescape(name: &str) -> String {
     let mut rest = name;
     while let Some(start) = rest.find("\\x") {
         out.push_str(&rest[..start]);
-        match rest.get(start + 2..start + 4).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+        match rest
+            .get(start + 2..start + 4)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
             Some(byte) => {
                 out.push(byte as char);
                 rest = &rest[start + 4..];
@@ -338,11 +456,18 @@ fn parse_stat(text: &str) -> Vec<CpuTimes> {
     text.lines()
         .filter(|line| line.starts_with("cpu"))
         .map(|line| {
-            let fields: Vec<u64> = line.split_whitespace().skip(1).filter_map(|field| field.parse().ok()).collect();
+            let fields: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|field| field.parse().ok())
+                .collect();
             // user nice system idle iowait irq softirq steal; guest time is already in user.
             let total: u64 = fields.iter().take(8).sum();
             let idle = fields.get(3).copied().unwrap_or(0) + fields.get(4).copied().unwrap_or(0);
-            CpuTimes { busy: total.saturating_sub(idle), total }
+            CpuTimes {
+                busy: total.saturating_sub(idle),
+                total,
+            }
         })
         .collect()
 }
@@ -357,13 +482,25 @@ fn parse_meminfo(text: &str) -> Memory {
     };
     let (total, available) = (field("MemTotal"), field("MemAvailable"));
     let (swap_total, swap_free) = (field("SwapTotal"), field("SwapFree"));
-    Memory { total, used: total.saturating_sub(available), available, swap_total, swap_used: swap_total.saturating_sub(swap_free) }
+    Memory {
+        total,
+        used: total.saturating_sub(available),
+        available,
+        swap_total,
+        swap_used: swap_total.saturating_sub(swap_free),
+    }
 }
 
 /// Whole disks only, so partitions aren't counted twice.
 fn is_disk(name: &str) -> bool {
-    let numbered = |prefix: &str| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && !rest.contains('p'));
-    let lettered = |prefix: &str| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase()));
+    let numbered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('p'))
+    };
+    let lettered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase()))
+    };
     numbered("nvme") || numbered("mmcblk") || lettered("sd") || lettered("vd") || lettered("xvd")
 }
 
@@ -384,12 +521,17 @@ fn parse_diskstats(text: &str) -> Rate {
 fn parse_net_dev(text: &str, physical: impl Fn(&str) -> bool) -> Rate {
     let mut total = Rate::default();
     for line in text.lines().skip(2) {
-        let Some((name, counters)) = line.split_once(':') else { continue };
+        let Some((name, counters)) = line.split_once(':') else {
+            continue;
+        };
         let name = name.trim();
         if name == "lo" || !physical(name) {
             continue;
         }
-        let fields: Vec<u64> = counters.split_whitespace().filter_map(|field| field.parse().ok()).collect();
+        let fields: Vec<u64> = counters
+            .split_whitespace()
+            .filter_map(|field| field.parse().ok())
+            .collect();
         total.read += fields.first().copied().unwrap_or(0);
         total.write += fields.get(8).copied().unwrap_or(0);
     }
@@ -397,7 +539,8 @@ fn parse_net_dev(text: &str, physical: impl Fn(&str) -> bool) -> Rate {
 }
 
 fn parse_cpu_stat(text: &str) -> Option<u64> {
-    text.lines().find_map(|line| line.strip_prefix("usage_usec ")?.trim().parse().ok())
+    text.lines()
+        .find_map(|line| line.strip_prefix("usage_usec ")?.trim().parse().ok())
 }
 
 fn parse_io_stat(text: &str) -> Rate {
@@ -415,17 +558,28 @@ fn parse_io_stat(text: &str) -> Rate {
 fn battery() -> Option<Battery> {
     let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
     let dir = entries.flatten().map(|entry| entry.path()).find(|dir| {
-        read(dir.join("type")).is_some_and(|kind| kind.trim() == "Battery") && read(dir.join("scope")).is_none_or(|scope| scope.trim() != "Device")
+        read(dir.join("type")).is_some_and(|kind| kind.trim() == "Battery")
+            && read(dir.join("scope")).is_none_or(|scope| scope.trim() != "Device")
     })?;
     let number = |name: &str| read(dir.join(name)).and_then(|text| text.trim().parse::<f64>().ok());
     let full = number("energy_full").or_else(|| number("charge_full"));
     let design = number("energy_full_design").or_else(|| number("charge_full_design"));
-    let watts = number("power_now").map(|micro| micro / 1e6).or_else(|| Some(number("current_now")? * number("voltage_now")? / 1e12)).filter(|&watts| watts > 0.0);
+    let watts = number("power_now")
+        .map(|micro| micro / 1e6)
+        .or_else(|| Some(number("current_now")? * number("voltage_now")? / 1e12))
+        .filter(|&watts| watts > 0.0);
     Some(Battery {
         percent: number("capacity")?,
-        status: read(dir.join("status")).map(|text| text.trim().to_owned()).unwrap_or_default(),
-        health: full.zip(design).filter(|&(_, design)| design > 0.0).map(|(full, design)| (full / design * 100.0).min(100.0)),
-        cycles: number("cycle_count").map(|cycles| cycles as u64).filter(|&cycles| cycles > 0),
+        status: read(dir.join("status"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
+        health: full
+            .zip(design)
+            .filter(|&(_, design)| design > 0.0)
+            .map(|(full, design)| (full / design * 100.0).min(100.0)),
+        cycles: number("cycle_count")
+            .map(|cycles| cycles as u64)
+            .filter(|&cycles| cycles > 0),
         watts,
     })
 }
@@ -436,14 +590,17 @@ mod tests {
 
     #[test]
     fn stat() {
-        let times = parse_stat("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 60 0 20 400 20 0 0 0 0 0\nintr 1 2");
+        let times =
+            parse_stat("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 60 0 20 400 20 0 0 0 0 0\nintr 1 2");
         assert_eq!(times.len(), 2);
         assert_eq!((times[0].busy, times[0].total), (150, 1000));
     }
 
     #[test]
     fn meminfo() {
-        let memory = parse_meminfo("MemTotal:       16000 kB\nMemFree: 1000 kB\nMemAvailable:    6000 kB\nSwapTotal: 2000 kB\nSwapFree: 1500 kB\n");
+        let memory = parse_meminfo(
+            "MemTotal:       16000 kB\nMemFree: 1000 kB\nMemAvailable:    6000 kB\nSwapTotal: 2000 kB\nSwapFree: 1500 kB\n",
+        );
         assert_eq!(memory.used, 10000 * 1024);
         assert_eq!(memory.swap_used, 500 * 1024);
     }
@@ -451,35 +608,68 @@ mod tests {
     #[test]
     fn disks_skip_partitions() {
         assert!(is_disk("nvme0n1") && is_disk("sda") && is_disk("mmcblk0"));
-        assert!(!is_disk("nvme0n1p2") && !is_disk("sda1") && !is_disk("loop0") && !is_disk("dm-0") && !is_disk("mmcblk0p1"));
-        let rate = parse_diskstats(" 259 0 nvme0n1 10 0 100 0 5 0 40 0 0 0 0\n 259 1 nvme0n1p1 10 0 100 0 5 0 40 0 0 0 0");
-        assert_eq!(rate, Rate { read: 51200, write: 20480 });
+        assert!(
+            !is_disk("nvme0n1p2")
+                && !is_disk("sda1")
+                && !is_disk("loop0")
+                && !is_disk("dm-0")
+                && !is_disk("mmcblk0p1")
+        );
+        let rate = parse_diskstats(
+            " 259 0 nvme0n1 10 0 100 0 5 0 40 0 0 0 0\n 259 1 nvme0n1p1 10 0 100 0 5 0 40 0 0 0 0",
+        );
+        assert_eq!(
+            rate,
+            Rate {
+                read: 51200,
+                write: 20480
+            }
+        );
     }
 
     #[test]
     fn net_dev() {
         let text = "Inter-|   Receive\n face |bytes\n    lo: 500 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n wlan0: 1000 10 0 0 0 0 0 0 300 3 0 0 0 0 0 0\ntailscale0: 70 1 0 0 0 0 0 0 70 1 0 0 0 0 0 0";
-        assert_eq!(parse_net_dev(text, |name| name == "wlan0"), Rate { read: 1000, write: 300 });
+        assert_eq!(
+            parse_net_dev(text, |name| name == "wlan0"),
+            Rate {
+                read: 1000,
+                write: 300
+            }
+        );
     }
 
     #[test]
     fn cgroup_files() {
-        assert_eq!(parse_cpu_stat("usage_usec 123456\nuser_usec 1\n"), Some(123456));
-        assert_eq!(parse_io_stat("259:0 rbytes=100 wbytes=50 rios=1\n8:0 rbytes=1 wbytes=2"), Rate { read: 101, write: 52 });
-    }
-
-    #[test]
-    fn pss_line() {
-        assert_eq!(parse_pss("00400000-ff Rss: 5 kB\nRss:        900 kB\nPss:        300 kB\nPss_Anon: 1 kB\n"), Some(300 * 1024));
-        assert_eq!(parse_pss("Rss: 1 kB\n"), None);
+        assert_eq!(
+            parse_cpu_stat("usage_usec 123456\nuser_usec 1\n"),
+            Some(123456)
+        );
+        assert_eq!(
+            parse_io_stat("259:0 rbytes=100 wbytes=50 rios=1\n8:0 rbytes=1 wbytes=2"),
+            Rate {
+                read: 101,
+                write: 52
+            }
+        );
     }
 
     #[test]
     fn unit_names() {
-        assert_eq!(unescape("app-gnome-google\\x2dchrome-2219790.scope"), "app-gnome-google-chrome-2219790.scope");
+        assert_eq!(
+            unescape("app-gnome-google\\x2dchrome-2219790.scope"),
+            "app-gnome-google-chrome-2219790.scope"
+        );
         assert_eq!(name_for("session-3.scope").0, "Login session");
-        assert_eq!(name_for("app-gnome-not\\x2dinstalled\\x2dapp-42.scope").0, "not-installed-app");
+        assert_eq!(
+            name_for("app-gnome-not\\x2dinstalled\\x2dapp-42.scope").0,
+            "not-installed-app"
+        );
         assert_eq!(name_for("pipewire.service").0, "pipewire");
-        assert!(name_for("app-ptyxis-spawn-d589f33c-b1a3-4a7e-9f1e-0c3f5b2a1d44.scope").0.ends_with(GENERIC));
+        assert!(
+            name_for("app-ptyxis-spawn-d589f33c-b1a3-4a7e-9f1e-0c3f5b2a1d44.scope")
+                .0
+                .ends_with(GENERIC)
+        );
     }
 }

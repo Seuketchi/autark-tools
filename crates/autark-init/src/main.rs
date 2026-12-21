@@ -19,6 +19,7 @@ mod console;
 mod cryptsetup;
 mod debug;
 mod devices;
+mod keyring;
 mod splash;
 mod tpm;
 mod unlock;
@@ -28,8 +29,8 @@ use std::time::Duration;
 
 use console::{Console, Terminal};
 use splash::console::SplashConsole;
-use zeroize::Zeroizing;
 use unlock::{Failure, How};
+use zeroize::Zeroizing;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,7 +41,9 @@ fn main() {
         Some("check") if !is_init => check(&args[1..]),
         _ if is_init => run_as_init(),
         _ => {
-            eprintln!("autark-init is the initramfs's init; run as PID 1 it boots the system.\nTo try it: autark-init parse [file] | scan | check <device> [--tpm2]");
+            eprintln!(
+                "autark-init is the initramfs's init; run as PID 1 it boots the system.\nTo try it: autark-init parse [file] | scan | check <device> [--tpm2]"
+            );
             std::process::exit(2);
         }
     }
@@ -48,11 +51,14 @@ fn main() {
 
 /// PID 1 must never exit or panic: that's a kernel panic. So every way out of here is a message and a restart.
 fn run_as_init() -> ! {
-    let outcome = std::panic::catch_unwind(boot).unwrap_or_else(|_| Err("autark-init stopped unexpectedly".to_owned()));
+    let outcome = std::panic::catch_unwind(boot)
+        .unwrap_or_else(|_| Err("autark-init stopped unexpectedly".to_owned()));
     let Err(error) = outcome;
     let mut console = Terminal;
     console.say(&format!("\nautark-init: {error}"));
-    console.wait_for_enter("The old initramfs is in the boot menu as a way back in. Press Enter to restart.");
+    console.wait_for_enter(
+        "The old initramfs is in the boot menu as a way back in. Press Enter to restart.",
+    );
     boot::reboot()
 }
 
@@ -67,6 +73,13 @@ impl Console for Screen {
         match self {
             Screen::Text(console) => console.say(text),
             Screen::Splash(console) => console.say(text),
+        }
+    }
+
+    fn notice(&mut self, text: &str) {
+        match self {
+            Screen::Text(console) => console.notice(text),
+            Screen::Splash(console) => console.notice(text),
         }
     }
 
@@ -94,19 +107,26 @@ impl Console for Screen {
 fn boot() -> Result<Infallible, String> {
     boot::mount_special()?;
     boot::attach_console();
-    let line = std::fs::read_to_string("/proc/cmdline").map_err(|error| format!("/proc/cmdline: {error}"))?;
+    let line = std::fs::read_to_string("/proc/cmdline")
+        .map_err(|error| format!("/proc/cmdline: {error}"))?;
     let cmdline = cmdline::parse(&line);
-    if let Some(device) = &cmdline.log_device {
-        if let Err(error) = debug::start_file(device) {
-            eprintln!("autark-init: no boot log on {device}: {error}");
-        }
+    if let Some(device) = &cmdline.log_device
+        && let Err(error) = debug::start_file(device)
+    {
+        eprintln!("autark-init: no boot log on {device}: {error}");
     }
-    debug::log(&format!("starting: splash {}, {} encrypted volume(s)", if cmdline.splash { "requested" } else { "off" }, cmdline.luks.len()));
+    debug::log(&format!(
+        "starting: splash {}, {} encrypted volume(s)",
+        if cmdline.splash { "requested" } else { "off" },
+        cmdline.luks.len()
+    ));
     // Before the TPM is asked for anything: the extend systemd's initramfs does first, which a key sealed from a running Autark expects.
     if cmdline.luks.iter().any(|volume| volume.options.tpm2) {
         match tpm::extend_os_separator() {
             Ok(()) => debug::log("TPM: PCRs 0-7 extended with the OS separator"),
-            Err(why) => debug::log(&format!("TPM: no OS separator extend ({why}); the TPM will probably refuse, the passphrase still works")),
+            Err(why) => debug::log(&format!(
+                "TPM: no OS separator extend ({why}); the TPM will probably refuse, the passphrase still works"
+            )),
         }
     }
     // A splash that can't draw is the text prompt, not a failure.
@@ -121,25 +141,58 @@ fn boot() -> Result<Infallible, String> {
     if cmdline.luks.is_empty() {
         console.say("No rd.luks.name= on the command line: not unlocking anything.");
     }
+    let mut keeper = keyring::Keeper::default();
     for volume in &cmdline.luks {
         if cmdline.debug && !volume.options.ignored.is_empty() {
-            console.say(&format!("Ignoring options for {}: {}", volume.name, volume.options.ignored.join(", ")));
+            console.say(&format!(
+                "Ignoring options for {}: {}",
+                volume.name,
+                volume.options.ignored.join(", ")
+            ));
         }
         console.say(&format!("Looking for the encrypted disk {}…", volume.uuid));
-        let path = devices::find(&volume.uuid, Duration::from_secs(cmdline.timeout)).ok_or_else(|| format!("the encrypted disk {} didn't appear within {} seconds", volume.uuid, cmdline.timeout))?;
+        let path =
+            devices::find(&volume.uuid, Duration::from_secs(cmdline.timeout)).ok_or_else(|| {
+                format!(
+                    "the encrypted disk {} didn't appear within {} seconds",
+                    volume.uuid, cmdline.timeout
+                )
+            })?;
         let mut luks = cryptsetup::open(&path, Some(&volume.name), &volume.options)?;
-        match unlock::unlock(&mut luks, &mut console, volume.options.tpm2) {
-            Ok(How::Tpm) => console.say(&format!("{} unlocked with the TPM.", volume.name)),
-            Ok(How::Passphrase) => console.say(&format!("{} unlocked.", volume.name)),
-            Err(failure) => return Err(describe(&failure, &volume.name)),
+        let how = unlock::unlock(&mut luks, &mut console, volume.options.tpm2)
+            .map_err(|failure| describe(&failure, &volume.name))?;
+        match &how {
+            How::Tpm | How::TpmPin(_) => {
+                console.say(&format!("{} unlocked with the TPM.", volume.name))
+            }
+            How::Passphrase => console.say(&format!("{} unlocked.", volume.name)),
         }
+        // A PIN that opened the disk is kept in root's keyring for a minute, for the session that starts next. Failing to keep
+        // it never fails the boot; the log says why, never what the PIN was.
+        match keeper.keep(&how, &mut keyring::Kernel) {
+            keyring::Kept::Stored => debug::log(&format!(
+                "the PIN is in the keyring for {} seconds",
+                keyring::SECONDS
+            )),
+            keyring::Kept::AlreadyThere => debug::log("the PIN is already in the keyring"),
+            keyring::Kept::Nothing => {}
+            keyring::Kept::Failed(why) => {
+                debug::log(&format!("the PIN was not kept in the keyring: {why}"))
+            }
+        }
+        drop(how);
         debug::log(&format!("{} is unlocked", volume.name));
         console.unlocked();
     }
     boot::mount_root(&cmdline)?;
     debug::log("root is mounted; handing over to the system");
     debug::stop_file();
-    let init = boot::pick_init(cmdline.init.as_deref(), |path| std::path::Path::new(boot::SYSROOT).join(path.trim_start_matches('/')).exists()).ok_or("there's no init (systemd) on the root file system")?;
+    let init = boot::pick_init(cmdline.init.as_deref(), |path| {
+        std::path::Path::new(boot::SYSROOT)
+            .join(path.trim_start_matches('/'))
+            .exists()
+    })
+    .ok_or("there's no init (systemd) on the root file system")?;
     boot::switch_root(&init)
 }
 
@@ -155,8 +208,11 @@ fn describe(failure: &Failure, name: &str) -> String {
 
 fn parse(file: Option<&String>) {
     let line = match file {
-        Some(file) => std::fs::read_to_string(file).unwrap_or_else(|error| fail(&format!("{file}: {error}"))),
-        None => std::fs::read_to_string("/proc/cmdline").unwrap_or_else(|error| fail(&format!("/proc/cmdline: {error}"))),
+        Some(file) => {
+            std::fs::read_to_string(file).unwrap_or_else(|error| fail(&format!("{file}: {error}")))
+        }
+        None => std::fs::read_to_string("/proc/cmdline")
+            .unwrap_or_else(|error| fail(&format!("/proc/cmdline: {error}"))),
     };
     println!("{:#?}", cmdline::parse(&line));
 }
@@ -172,14 +228,20 @@ fn scan() {
 }
 
 fn check(args: &[String]) {
-    let Some(device) = args.first() else { fail("check needs a device or an image") };
+    let Some(device) = args.first() else {
+        fail("check needs a device or an image")
+    };
     let tpm2 = args.iter().any(|arg| arg == "--tpm2");
-    let options = cmdline::Options { tpm2, ..cmdline::Options::default() };
+    let options = cmdline::Options {
+        tpm2,
+        ..cmdline::Options::default()
+    };
     // No name: libcryptsetup only checks the secret and activates nothing.
-    let mut luks = cryptsetup::open(std::path::Path::new(device), None, &options).unwrap_or_else(|error| fail(&error));
+    let mut luks = cryptsetup::open(std::path::Path::new(device), None, &options)
+        .unwrap_or_else(|error| fail(&error));
     let mut console = Terminal;
     match unlock::unlock(&mut luks, &mut console, tpm2) {
-        Ok(How::Tpm) => println!("The TPM would unlock {device}."),
+        Ok(How::Tpm | How::TpmPin(_)) => println!("The TPM would unlock {device}."),
         Ok(How::Passphrase) => println!("That opens {device}."),
         Err(failure) => fail(&describe(&failure, device)),
     }

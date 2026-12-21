@@ -31,7 +31,9 @@ const SHOWN: usize = 8;
 
 impl Switcher {
     pub fn new() -> Rc<Self> {
-        let entry = gtk::Entry::builder().placeholder_text("Find or create a note").build();
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Find or create a note")
+            .build();
         let results = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 6);
         widget.add_css_class("switcher");
@@ -67,12 +69,18 @@ impl Switcher {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&switcher);
         keys.connect_key_pressed(move |_, key, _, _| {
-            let Some(switcher) = weak.upgrade() else { return glib::Propagation::Proceed };
+            let Some(switcher) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
             let count = switcher.picks.borrow().len();
             match key {
                 gdk::Key::Escape => switcher.hide(),
-                gdk::Key::Down if count > 0 => switcher.select((switcher.selected.get() + 1) % count),
-                gdk::Key::Up if count > 0 => switcher.select((switcher.selected.get() + count - 1) % count),
+                gdk::Key::Down if count > 0 => {
+                    switcher.select((switcher.selected.get() + 1) % count)
+                }
+                gdk::Key::Up if count > 0 => {
+                    switcher.select((switcher.selected.get() + count - 1) % count)
+                }
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -86,7 +94,13 @@ impl Switcher {
     }
 
     pub fn show(self: &Rc<Self>, vault: &Vault) {
-        self.titles.replace(vault.notes.iter().map(|note| (note.path.clone(), note.title.clone(), note.modified)).collect());
+        self.titles.replace(
+            vault
+                .notes
+                .iter()
+                .map(|note| (note.path.clone(), note.title.clone(), note.modified))
+                .collect(),
+        );
         self.entry.set_text("");
         self.update();
         self.widget.set_visible(true);
@@ -104,11 +118,19 @@ impl Switcher {
     fn update(self: &Rc<Self>) {
         let query = self.entry.text().trim().to_owned();
         let titles = self.titles.borrow();
-        let mut ranked: Vec<(u32, &(String, String, std::time::SystemTime))> =
-            titles.iter().filter_map(|entry| score(&entry.1, &query).map(|score| (score, entry))).collect();
+        let mut ranked: Vec<(u32, &(String, String, std::time::SystemTime))> = titles
+            .iter()
+            .filter_map(|entry| score(&entry.1, &query).map(|score| (score, entry)))
+            .collect();
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.2.cmp(&a.1.2)));
-        let mut picks: Vec<Pick> = ranked.iter().take(SHOWN).map(|(_, (path, ..))| Pick::Open(path.clone())).collect();
-        let exact = titles.iter().any(|(_, title, _)| title.eq_ignore_ascii_case(&query));
+        let mut picks: Vec<Pick> = ranked
+            .iter()
+            .take(SHOWN)
+            .map(|(_, (path, ..))| Pick::Open(path.clone()))
+            .collect();
+        let exact = titles
+            .iter()
+            .any(|(_, title, _)| title.eq_ignore_ascii_case(&query));
         if !query.is_empty() && !exact {
             picks.push(Pick::Create(query.clone()));
         }
@@ -119,12 +141,26 @@ impl Switcher {
         for (i, pick) in picks.iter().enumerate() {
             let (text, detail) = match pick {
                 Pick::Open(path) => {
-                    let title = titles.iter().find(|(p, ..)| p == path).map(|(_, title, _)| title.clone()).unwrap_or_default();
-                    (title, path.rsplit_once('/').map(|(folder, _)| folder.to_owned()).unwrap_or_default())
+                    let title = titles
+                        .iter()
+                        .find(|(p, ..)| p == path)
+                        .map(|(_, title, _)| title.clone())
+                        .unwrap_or_default();
+                    (
+                        title,
+                        path.rsplit_once('/')
+                            .map(|(folder, _)| folder.to_owned())
+                            .unwrap_or_default(),
+                    )
                 }
                 Pick::Create(title) => (format!("Create “{title}”"), String::new()),
             };
-            let label = gtk::Label::builder().label(&text).xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+            let label = gtk::Label::builder()
+                .label(&text)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(pango::EllipsizeMode::End)
+                .build();
             let folder = gtk::Label::new(Some(&detail));
             folder.add_css_class("folder-name");
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -180,14 +216,21 @@ fn score(title: &str, query: &str) -> Option<u32> {
     if title.starts_with(&query) {
         return Some(400);
     }
-    if title.split_whitespace().any(|word| word.starts_with(&query)) {
+    if title
+        .split_whitespace()
+        .any(|word| word.starts_with(&query))
+    {
         return Some(300);
     }
     if title.contains(&query) {
         return Some(200);
     }
     let mut letters = title.chars();
-    query.chars().filter(|c| !c.is_whitespace()).all(|c| letters.any(|t| t == c)).then_some(100)
+    query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|c| letters.any(|t| t == c))
+        .then_some(100)
 }
 
 #[cfg(test)]

@@ -36,8 +36,24 @@ build
 
 /// Paths a tracked build's scan never looks in: other filesystems' mount points, scratch space, logs, and
 /// autark-pkg's own folders.
-const SKIP: &[&str] =
-    &["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/log", "/var/cache", "/var/lib/autark", "/root", "/home", "/mnt", "/media", "/sources", "/lost+found", "/etc/ld.so.cache"];
+const SKIP: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/tmp",
+    "/var/tmp",
+    "/var/log",
+    "/var/cache",
+    "/var/lib/autark",
+    "/root",
+    "/home",
+    "/mnt",
+    "/media",
+    "/sources",
+    "/lost+found",
+    "/etc/ld.so.cache",
+];
 
 pub struct Built {
     pub archive: PathBuf,
@@ -46,12 +62,37 @@ pub struct Built {
 }
 
 /// `owners` is who owns each path now: a tracked build only claims files that are new or already a package's.
-pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &HashMap<String, String>) -> Result<Built> {
+pub fn build(
+    config: &Config,
+    recipe: &Recipe,
+    sources: &[PathBuf],
+    owners: &HashMap<String, String>,
+) -> Result<Built> {
+    lower_priority();
     let live_root = config.is_live() && is_root();
+    // Root runs recipe code (or installs what it staged), so the recipes must be ones only root can change, wherever
+    // `--root` points. Everything below reads them through the checked path with its symlinks resolved.
+    let recipes = if is_root() {
+        crate::trust::require_root_owned(&config.recipes)?
+    } else {
+        config.recipes.clone()
+    };
+    let recipe_file = recipe
+        .file
+        .as_deref()
+        .map(|file| match file.strip_prefix(&config.recipes) {
+            Ok(rest) => recipes.join(rest),
+            Err(_) => file.to_path_buf(),
+        });
     if recipe.mode == Mode::Tracked && config.is_live() && !is_root() {
-        return fail(format!("{} is a tracked recipe: it installs as it builds, so it needs root", recipe.name));
+        return fail(format!(
+            "{} is a tracked recipe: it installs as it builds, so it needs root",
+            recipe.name
+        ));
     }
-    let work = config.builds.join(format!("{}-{}", recipe.name, recipe.full_version()));
+    let work = config
+        .builds
+        .join(format!("{}-{}", recipe.name, recipe.full_version()));
     if work.exists() {
         std::fs::remove_dir_all(&work).ctx(&work)?;
     }
@@ -72,7 +113,10 @@ pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &Has
     let mut command = Command::new("bash");
     if recipe.mode == Mode::Staged && live_root {
         let Some((uid, gid)) = user(&config.build_user) else {
-            return fail(format!("no user {}: create it (useradd -r -U -d /var/tmp/autark-pkg -s /usr/bin/false {}) so builds don't run as root", config.build_user, config.build_user));
+            return fail(format!(
+                "no user {}: create it (useradd -r -U -d /var/tmp/autark-pkg -s /usr/bin/false {}) so builds don't run as root",
+                config.build_user, config.build_user
+            ));
         };
         std::fs::create_dir_all(&dest).ctx(&dest)?;
         chown_tree(&work, uid, gid)?;
@@ -81,10 +125,12 @@ pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &Has
     } else if recipe.mode == Mode::Staged {
         std::fs::create_dir_all(&dest).ctx(&dest)?;
     }
-    // A build can keep every core busy for an hour; it shouldn't take the desktop with it.
-    // SAFETY: lower_priority makes only async-signal-safe calls, as is required between fork and exec.
-    unsafe { command.pre_exec(lower_priority) };
-    command.arg(&driver).args(sources.first().filter(|first| is_archive(first)).map(|first| first.file_name().unwrap_or_default().to_owned()));
+    command.arg(&driver).args(
+        sources
+            .first()
+            .filter(|first| is_archive(first))
+            .map(|first| first.file_name().unwrap_or_default().to_owned()),
+    );
     command
         .env_clear()
         .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
@@ -92,8 +138,11 @@ pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &Has
         .env("TERM", "dumb")
         .env("LC_ALL", "C.UTF-8")
         .env("srcdir", &src)
-        .env("RECIPES", &config.recipes)
-        .env("RECIPE_FILE", recipe.file.as_deref().unwrap_or(Path::new("")))
+        .env("RECIPES", &recipes)
+        .env(
+            "RECIPE_FILE",
+            recipe_file.as_deref().unwrap_or(Path::new("")),
+        )
         .env("PACKAGE", &recipe.name)
         .env("LOGS", &work)
         .env("ROOT", &config.root)
@@ -104,18 +153,39 @@ pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &Has
         command.env("DESTDIR", &dest);
     }
 
-    println!("== {} {}: building ({}), log in {}", recipe.name, recipe.full_version(), recipe.mode.name(), log_path.display());
+    println!(
+        "== {} {}: building ({}), log in {}",
+        recipe.name,
+        recipe.full_version(),
+        recipe.mode.name(),
+        log_path.display()
+    );
     let started = SystemTime::now();
-    let before = if recipe.mode == Mode::Tracked { existing(config)? } else { HashSet::new() };
+    let before = if recipe.mode == Mode::Tracked {
+        existing(config)?
+    } else {
+        HashSet::new()
+    };
     let status = command.status().ctx("bash")?;
     if !status.success() {
-        outcome(&log_path, &format!("{} {} failed ({status})", recipe.name, recipe.full_version()));
+        outcome(
+            &log_path,
+            &format!(
+                "{} {} failed ({status})",
+                recipe.name,
+                recipe.full_version()
+            ),
+        );
         let text = std::fs::read_to_string(&log_path).unwrap_or_default();
         let tail: Vec<&str> = text.lines().rev().take(25).collect();
         for line in tail.into_iter().rev() {
             println!("   | {line}");
         }
-        return fail(format!("{}: build failed ({status}); the build folder {} is kept", recipe.name, work.display()));
+        return fail(format!(
+            "{}: build failed ({status}); the build folder {} is kept",
+            recipe.name,
+            work.display()
+        ));
     }
     if let Ok(text) = std::fs::read_to_string(&failures) {
         print!("{text}");
@@ -126,19 +196,41 @@ pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &Has
     }
     let taken = started.elapsed().map_or(0, |taken| taken.as_secs());
     println!("   built in {taken}s");
-    outcome(&log_path, &format!("{} {} built in {taken}s", recipe.name, recipe.full_version()));
+    outcome(
+        &log_path,
+        &format!(
+            "{} {} built in {taken}s",
+            recipe.name,
+            recipe.full_version()
+        ),
+    );
 
-    let info = PkgInfo { name: recipe.name.clone(), version: recipe.full_version(), depends: recipe.depends.clone(), mode: recipe.mode.name().into(), built: db::now() };
+    let info = PkgInfo {
+        name: recipe.name.clone(),
+        version: recipe.full_version(),
+        depends: recipe.depends.clone(),
+        mode: recipe.mode.name().into(),
+        built: db::now(),
+    };
     std::fs::create_dir_all(&config.cache).ctx(&config.cache)?;
     let out = config.cache.join(info.file_name());
     let installed = match recipe.mode {
         Mode::Staged => {
             let paths = archive::tree(&dest)?;
-            if !paths.iter().any(|path| !std::fs::symlink_metadata(crate::config::under(&dest, Path::new(path))).is_ok_and(|meta| meta.is_dir())) {
-                return fail(format!("{}: build() installed nothing into $DESTDIR", recipe.name));
+            if !paths.iter().any(|path| {
+                !std::fs::symlink_metadata(crate::config::under(&dest, Path::new(path)))
+                    .is_ok_and(|meta| meta.is_dir())
+            }) {
+                return fail(format!(
+                    "{}: build() installed nothing into $DESTDIR",
+                    recipe.name
+                ));
             }
             if let Some(path) = inside_itself(&paths, &dest) {
-                return fail(format!("{}: the build installed under its own staging folder ({path}): $DESTDIR was applied twice, for example a Makefile that takes DESTDIR and prefix=$DESTDIR/usr", recipe.name));
+                return fail(format!(
+                    "{}: the build installed under its own staging folder ({path}): $DESTDIR was applied twice, for example a Makefile that takes DESTDIR and prefix=$DESTDIR/usr",
+                    recipe.name
+                ));
             }
             archive::pack(config, &dest, &paths, &info, true, &out)?;
             false
@@ -154,7 +246,10 @@ pub fn build(config: &Config, recipe: &Recipe, sources: &[PathBuf], owners: &Has
         }
     };
     std::fs::remove_dir_all(&work).ctx(&work)?;
-    Ok(Built { archive: out, installed })
+    Ok(Built {
+        archive: out,
+        installed,
+    })
 }
 
 fn is_archive(path: &Path) -> bool {
@@ -166,7 +261,10 @@ fn is_archive(path: &Path) -> bool {
 fn inside_itself<'a>(paths: &'a [String], dest: &Path) -> Option<&'a str> {
     let nested = dest.to_string_lossy();
     let nested = nested.trim_matches('/');
-    paths.iter().map(String::as_str).find(|path| !nested.is_empty() && path.trim_start_matches('/').starts_with(nested))
+    paths
+        .iter()
+        .map(String::as_str)
+        .find(|path| !nested.is_empty() && path.trim_start_matches('/').starts_with(nested))
 }
 
 pub fn is_root() -> bool {
@@ -177,7 +275,13 @@ pub fn is_root() -> bool {
 /// did (Autark's util-linux is built without setpriv): no supplementary groups, real, effective and saved ids all the
 /// user's, and no setuid program can raise them again.
 pub fn drop_to(uid: u32, gid: u32) -> std::io::Result<()> {
-    let check = |rc: libc::c_int| if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    let check = |rc: libc::c_int| {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
     // Groups and gid first: once the uid is dropped neither can change.
     // SAFETY: plain system calls with valid arguments.
     unsafe {
@@ -188,25 +292,14 @@ pub fn drop_to(uid: u32, gid: u32) -> std::io::Result<()> {
     }
 }
 
-/// Makes the calling process, and what it starts, yield to everything else: CPU niceness 10 and the idle I/O class.
-pub fn lower_priority() -> std::io::Result<()> {
-    // IOPRIO_WHO_PROCESS = 1, class IDLE = 3, in the top bits of the value.
-    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-    const IOPRIO_CLASS_IDLE: libc::c_long = 3 << 13;
-    // SAFETY: plain system calls with valid arguments. Failing to lower the priority is not worth failing the build.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0 as libc::c_long, IOPRIO_CLASS_IDLE);
-    }
-    Ok(())
-}
-
 /// The uid and gid of a user in this system's passwd.
 pub fn user(name: &str) -> Option<(u32, u32)> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
-        (fields.len() > 3 && fields[0] == name).then(|| Some((fields[2].parse().ok()?, fields[3].parse().ok()?))).flatten()
+        (fields.len() > 3 && fields[0] == name)
+            .then(|| Some((fields[2].parse().ok()?, fields[3].parse().ok()?)))
+            .flatten()
     })
 }
 
@@ -226,7 +319,16 @@ fn chown_tree(dir: &Path, uid: u32, gid: u32) -> Result<()> {
 /// Calls `each` for every path on the root's filesystem the scan looks at.
 fn scan(config: &Config, each: &mut dyn FnMut(&Path, &std::fs::Metadata)) -> Result<()> {
     let device = std::fs::metadata(&config.root).ctx(&config.root)?.dev();
-    let skip: Vec<PathBuf> = SKIP.iter().map(|path| config.path(path)).chain(config.own.iter().map(|path| config.path(&path.to_string_lossy()))).collect();
+    let skip: Vec<PathBuf> = SKIP
+        .iter()
+        .map(|path| config.path(path))
+        .chain(
+            config
+                .own
+                .iter()
+                .map(|path| config.path(&path.to_string_lossy())),
+        )
+        .collect();
     let mut stack = vec![config.root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -261,12 +363,25 @@ fn existing(config: &Config) -> Result<HashSet<PathBuf>> {
 /// which catches files a `make install` overwrote as well as new ones), plus folders that are new. A file that
 /// was already there and no package owns (/etc/group after a `groupadd`) is reported, not claimed: removing
 /// the package would delete it.
-fn changed(config: &Config, since: SystemTime, before: &HashSet<PathBuf>, owners: &HashMap<String, String>) -> Result<Vec<String>> {
+fn changed(
+    config: &Config,
+    since: SystemTime,
+    before: &HashSet<PathBuf>,
+    owners: &HashMap<String, String>,
+) -> Result<Vec<String>> {
     // Inode times come from a coarse clock that can trail the real one by a tick: start a little early.
-    let since = since.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |at| at.as_nanos() as i128) - 2_000_000_000;
+    let since = since
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |at| at.as_nanos() as i128)
+        - 2_000_000_000;
     let (mut out, mut unclaimed) = (Vec::new(), Vec::new());
     scan(config, &mut |path, meta| {
-        let name = format!("/{}", path.strip_prefix(&config.root).unwrap_or(path).to_string_lossy());
+        let name = format!(
+            "/{}",
+            path.strip_prefix(&config.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+        );
         let existed = before.contains(path);
         if meta.is_dir() {
             if !existed {
@@ -296,9 +411,168 @@ fn changed(config: &Config, since: SystemTime, before: &HashSet<PathBuf>, owners
 /// `== autark-pkg: gcc 15.2.0 built in 812s`.
 fn outcome(log: &Path, text: &str) {
     use std::io::Write;
-    let written = std::fs::OpenOptions::new().append(true).open(log).and_then(|mut file| writeln!(file, "== autark-pkg: {text}"));
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(log)
+        .and_then(|mut file| writeln!(file, "== autark-pkg: {text}"));
     if let Err(err) = written {
         eprintln!("autark-pkg: {}: {err}", log.display());
+    }
+}
+
+/// What a build may use: memory above this is reclaimed hard, and the CPU goes to anything the person is using first.
+pub const SCOPE_LIMITS: [&str; 2] = ["MemoryHigh=8G", "CPUWeight=20"];
+/// Set in the environment of the run inside the scope, so it does not make another one.
+pub const SCOPE_MARKER: &str = "AUTARK_PKG_SCOPE";
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+
+/// Whether this run should move into a transient scope: the commands that build, on the running system, for real, and
+/// not when already inside one.
+pub fn wants_scope(command: &str, dry_run: bool, live: bool, marked: bool) -> bool {
+    matches!(command, "build" | "install" | "upgrade") && !dry_run && live && !marked
+}
+
+/// `systemd-run`'s arguments for running `exe args` in a scope with [`SCOPE_LIMITS`], in the slice that yields the CPU to
+/// the desktop (`autark-pkg.slice`, a unit with a low `CPUWeight=` that the system ships).
+pub fn scope_arguments(exe: &Path, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut all: Vec<std::ffi::OsString> = [
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--description=autark-pkg",
+        "--slice=autark-pkg.slice",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec();
+    for limit in SCOPE_LIMITS {
+        all.push("-p".into());
+        all.push(limit.into());
+    }
+    all.push("--".into());
+    all.push(exe.into());
+    all.extend(args.iter().cloned());
+    all
+}
+
+/// Builds run at nice 10 (never raising the priority they already have), so the desktop wins whenever it wants the CPU.
+pub fn lower_priority() {
+    // SAFETY: plain calls on this process (thread) with valid arguments; failing to lower is not worth failing a build.
+    unsafe {
+        let now = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if now < 10 {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+    }
+}
+
+/// Moves this run into a transient scope with [`SCOPE_LIMITS`] by running itself again under `systemd-run --scope`, and
+/// does not return when it does. Returns normally, to carry on unlimited, when the run should not be scoped or systemd
+/// cannot make a scope here (not booted with systemd, a container): a build is not worth refusing for that, but it says so.
+/// Only root gets here: a change to the running system is refused for anyone else before this.
+pub fn enter_scope(command: &str, dry_run: bool, live: bool) -> Result<()> {
+    let marked = std::env::var_os(SCOPE_MARKER).is_some();
+    if !wants_scope(command, dry_run, live, marked) || !is_root() {
+        return Ok(());
+    }
+    if !Path::new(SYSTEMD_RUN).exists() || !Path::new("/run/systemd/system").exists() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().ctx("this program")?;
+    // The same scope with `true` inside: if systemd cannot make it, the real run is not lost to the failure.
+    let probe = Command::new(SYSTEMD_RUN)
+        .args(scope_arguments(Path::new("/usr/bin/true"), &[]))
+        .env(SCOPE_MARKER, "1")
+        .stdin(Stdio::null())
+        .output();
+    match probe {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let why = String::from_utf8_lossy(&out.stderr);
+            let why = why.lines().next().unwrap_or("it failed");
+            eprintln!(
+                "autark-pkg: no transient scope here ({why}); going on without the memory and CPU limits"
+            );
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!(
+                "autark-pkg: no transient scope here ({error}); going on without the memory and CPU limits"
+            );
+            return Ok(());
+        }
+    }
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let error = Command::new(SYSTEMD_RUN)
+        .args(scope_arguments(&exe, &args))
+        .env(SCOPE_MARKER, "1")
+        .exec();
+    fail(format!("{SYSTEMD_RUN}: {error}"))
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn only_the_commands_that_build_move_into_a_scope_and_only_for_real_on_the_live_system() {
+        for command in ["build", "install", "upgrade"] {
+            assert!(wants_scope(command, false, true, false), "{command}");
+            assert!(
+                !wants_scope(command, true, true, false),
+                "{command} dry run"
+            );
+            assert!(
+                !wants_scope(command, false, false, false),
+                "{command} elsewhere"
+            );
+            assert!(
+                !wants_scope(command, false, true, true),
+                "{command} already in"
+            );
+        }
+        for command in [
+            "search", "info", "list", "files", "owns", "remove", "rollback", "import", "arch",
+            "refresh", "keygen", "publish", "verify", "clean",
+        ] {
+            assert!(!wants_scope(command, false, true, false), "{command}");
+        }
+    }
+
+    #[test]
+    fn the_scope_has_the_limits_and_runs_the_same_command_again() {
+        let args: Vec<OsString> = ["--root", "/", "build", "zlib"]
+            .map(OsString::from)
+            .to_vec();
+        let got = scope_arguments(Path::new("/usr/bin/autark-pkg"), &args);
+        let want: Vec<OsString> = [
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--description=autark-pkg",
+            "--slice=autark-pkg.slice",
+            "-p",
+            "MemoryHigh=8G",
+            "-p",
+            "CPUWeight=20",
+            "--",
+            "/usr/bin/autark-pkg",
+            "--root",
+            "/",
+            "build",
+            "zlib",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn builds_run_at_a_lower_priority_than_the_desktop() {
+        lower_priority();
+        // SAFETY: reads this thread's own niceness.
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        assert!(nice >= 10, "nice is {nice}");
     }
 }
 
@@ -310,20 +584,14 @@ mod tests {
     fn files_staged_under_the_staging_folder_itself_are_found() {
         let dest = Path::new("/var/tmp/autark-pkg/hexedit-1.6-3/dest");
         let fine = ["/usr/".to_owned(), "/usr/bin/hexedit".to_owned()];
-        let doubled = ["/var/".to_owned(), "/var/tmp/autark-pkg/hexedit-1.6-3/dest/usr/bin/hexedit".to_owned()];
+        let doubled = [
+            "/var/".to_owned(),
+            "/var/tmp/autark-pkg/hexedit-1.6-3/dest/usr/bin/hexedit".to_owned(),
+        ];
         assert_eq!(inside_itself(&fine, dest), None);
-        assert_eq!(inside_itself(&doubled, dest), Some("/var/tmp/autark-pkg/hexedit-1.6-3/dest/usr/bin/hexedit"));
-    }
-
-    #[test]
-    fn a_build_runs_niced() {
-        let mut command = Command::new("cat");
-        command.arg("/proc/self/stat");
-        // SAFETY: lower_priority makes only async-signal-safe calls.
-        unsafe { command.pre_exec(lower_priority) };
-        let stat = String::from_utf8(command.output().unwrap().stdout).unwrap();
-        // After the `(name)`: state is the first field and nice is the seventeenth. A runner already nicer than 10 stays so.
-        let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 1..].split_whitespace().collect();
-        assert!(fields[16].parse::<i32>().unwrap() >= 10, "nice was {}", fields[16]);
+        assert_eq!(
+            inside_itself(&doubled, dest),
+            Some("/var/tmp/autark-pkg/hexedit-1.6-3/dest/usr/bin/hexedit")
+        );
     }
 }

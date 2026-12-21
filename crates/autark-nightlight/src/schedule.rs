@@ -42,7 +42,15 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { schedule: Kind::Sun, latitude: None, longitude: None, from: "22:00".into(), to: "07:00".into(), temperature: 4000, fade_minutes: 30 }
+        Self {
+            schedule: Kind::Sun,
+            latitude: None,
+            longitude: None,
+            from: "22:00".into(),
+            to: "07:00".into(),
+            temperature: 4000,
+            fade_minutes: 30,
+        }
     }
 }
 
@@ -77,20 +85,47 @@ impl Config {
             match self.kind() {
                 Kind::Off => {}
                 Kind::Custom => {
-                    let (Some(from), Some(to)) = (parse_time(&self.from), parse_time(&self.to)) else { continue };
-                    let end_day = if to <= from { day + Duration::days(1) } else { day };
+                    let (Some(from), Some(to)) = (parse_time(&self.from), parse_time(&self.to))
+                    else {
+                        continue;
+                    };
+                    let end_day = if to <= from {
+                        day + Duration::days(1)
+                    } else {
+                        day
+                    };
                     if let (Some(start), Some(end)) = (local(day, from), local(end_day, to)) {
                         nights.push((start, end));
                     }
                 }
                 Kind::Sun => {
-                    let (latitude, longitude) = (self.latitude.unwrap_or_default(), self.longitude.unwrap_or_default());
-                    let Some(midnight) = local(day, NaiveTime::MIN) else { continue };
-                    let noon = |date: NaiveDate| local(date, NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN)).map(|time| time.timestamp());
-                    let (Some(noon_today), Some(noon_tomorrow)) = (noon(day), noon(day + Duration::days(1))) else { continue };
+                    let (latitude, longitude) = (
+                        self.latitude.unwrap_or_default(),
+                        self.longitude.unwrap_or_default(),
+                    );
+                    let Some(midnight) = local(day, NaiveTime::MIN) else {
+                        continue;
+                    };
+                    let noon = |date: NaiveDate| {
+                        local(
+                            date,
+                            NaiveTime::from_hms_opt(12, 0, 0).unwrap_or(NaiveTime::MIN),
+                        )
+                        .map(|time| time.timestamp())
+                    };
+                    let (Some(noon_today), Some(noon_tomorrow)) =
+                        (noon(day), noon(day + Duration::days(1)))
+                    else {
+                        continue;
+                    };
                     let at = |seconds: i64| Local.timestamp_opt(seconds, 0).single();
-                    match (sun::on(noon_today, latitude, longitude), sun::on(noon_tomorrow, latitude, longitude)) {
-                        (Sun::AlwaysDown, _) => nights.push((midnight, midnight + Duration::days(1))),
+                    match (
+                        sun::on(noon_today, latitude, longitude),
+                        sun::on(noon_tomorrow, latitude, longitude),
+                    ) {
+                        (Sun::AlwaysDown, _) => {
+                            nights.push((midnight, midnight + Duration::days(1)))
+                        }
                         (Sun::Rises { set, .. }, Sun::Rises { rise, .. }) => {
                             if let (Some(set), Some(rise)) = (at(set), at(rise)) {
                                 nights.push((set, rise));
@@ -104,8 +139,10 @@ impl Config {
                         (Sun::AlwaysUp, _) | (Sun::Rises { .. }, Sun::AlwaysUp) => {}
                     }
                     // The night that ends today's polar night, at tomorrow's first sunrise.
-                    if let (Sun::AlwaysDown, Sun::Rises { rise, .. }) = (sun::on(noon_today, latitude, longitude), sun::on(noon_tomorrow, latitude, longitude))
-                        && let Some(rise) = at(rise)
+                    if let (Sun::AlwaysDown, Sun::Rises { rise, .. }) = (
+                        sun::on(noon_today, latitude, longitude),
+                        sun::on(noon_tomorrow, latitude, longitude),
+                    ) && let Some(rise) = at(rise)
                     {
                         nights.push((midnight + Duration::days(1), rise));
                     }
@@ -131,7 +168,11 @@ impl Config {
             .map(|(start, end)| {
                 let since = (now - *start).num_seconds() as f64;
                 let until = (*end - now).num_seconds() as f64;
-                if since < 0.0 || until < 0.0 { 0.0 } else { (since / fade).min(until / fade).min(1.0) }
+                if since < 0.0 || until < 0.0 {
+                    0.0
+                } else {
+                    (since / fade).min(until / fade).min(1.0)
+                }
             })
             .fold(0.0, f64::max)
     }
@@ -139,14 +180,28 @@ impl Config {
     /// Whether the auto theme is dark at `now`: night by this schedule, or by the sun (else the set times)
     /// when night light's own schedule is off.
     pub fn theme_night(&self, now: DateTime<Local>) -> bool {
-        let config = if self.schedule == Kind::Off { Config { schedule: Kind::Sun, ..self.clone() } } else { self.clone() };
-        config.nights(now).iter().any(|(start, end)| *start <= now && now < *end)
+        let config = if self.schedule == Kind::Off {
+            Config {
+                schedule: Kind::Sun,
+                ..self.clone()
+            }
+        } else {
+            self.clone()
+        };
+        config
+            .nights(now)
+            .iter()
+            .any(|(start, end)| *start <= now && now < *end)
     }
 
     /// The next time the schedule starts or finishes a fade after `now`.
     pub fn next_change(&self, now: DateTime<Local>) -> Option<DateTime<Local>> {
         let fade = self.fade();
-        self.nights(now).iter().flat_map(|(start, end)| [*start, *start + fade, *end - fade, *end]).filter(|time| *time > now).min()
+        self.nights(now)
+            .iter()
+            .flat_map(|(start, end)| [*start, *start + fade, *end - fade, *end])
+            .filter(|time| *time > now)
+            .min()
     }
 }
 
@@ -162,7 +217,11 @@ fn parse_time(text: &str) -> Option<NaiveTime> {
 /// A local wall-clock time; the earlier one when clocks go back, and the hour after when they skip it.
 fn local(date: NaiveDate, time: NaiveTime) -> Option<DateTime<Local>> {
     let naive = date.and_time(time);
-    Local.from_local_datetime(&naive).earliest().or_else(|| Local.from_local_datetime(&(naive + Duration::hours(1))).earliest())
+    Local.from_local_datetime(&naive).earliest().or_else(|| {
+        Local
+            .from_local_datetime(&(naive + Duration::hours(1)))
+            .earliest()
+    })
 }
 
 /// Red, green and blue multipliers for a colour temperature, 6500 K being 1, 1, 1 (Tanner Helland's fit to
@@ -170,8 +229,16 @@ fn local(date: NaiveDate, time: NaiveTime) -> Option<DateTime<Local>> {
 pub fn white_point(kelvin: u32) -> [f64; 3] {
     fn rgb(kelvin: f64) -> [f64; 3] {
         let t = kelvin / 100.0;
-        let red = if t <= 66.0 { 255.0 } else { 329.698727446 * (t - 60.0).powf(-0.1332047592) };
-        let green = if t <= 66.0 { 99.4708025861 * t.ln() - 161.1195681661 } else { 288.1221695283 * (t - 60.0).powf(-0.0755148492) };
+        let red = if t <= 66.0 {
+            255.0
+        } else {
+            329.698727446 * (t - 60.0).powf(-0.1332047592)
+        };
+        let green = if t <= 66.0 {
+            99.4708025861 * t.ln() - 161.1195681661
+        } else {
+            288.1221695283 * (t - 60.0).powf(-0.0755148492)
+        };
         let blue = if t >= 66.0 {
             255.0
         } else if t <= 19.0 {
@@ -181,7 +248,10 @@ pub fn white_point(kelvin: u32) -> [f64; 3] {
         };
         [red, green, blue].map(|value| value.clamp(0.0, 255.0) / 255.0)
     }
-    let (colour, white) = (rgb(f64::from(kelvin.clamp(1000, 10000))), rgb(f64::from(DAY)));
+    let (colour, white) = (
+        rgb(f64::from(kelvin.clamp(1000, 10000))),
+        rgb(f64::from(DAY)),
+    );
     [0, 1, 2].map(|channel| (colour[channel] / white[channel]).min(1.0))
 }
 
@@ -191,7 +261,11 @@ pub fn ramps(size: usize, kelvin: u32) -> Vec<u16> {
     let mut table = Vec::with_capacity(size * 3);
     for multiplier in point {
         for step in 0..size {
-            let level = if size > 1 { step as f64 / (size - 1) as f64 } else { 1.0 };
+            let level = if size > 1 {
+                step as f64 / (size - 1) as f64
+            } else {
+                1.0
+            };
             table.push((level * multiplier * 65535.0).round() as u16);
         }
     }
@@ -203,11 +277,19 @@ mod tests {
     use super::*;
 
     fn at(text: &str) -> DateTime<Local> {
-        Local.from_local_datetime(&chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()).earliest().unwrap()
+        Local
+            .from_local_datetime(
+                &chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap(),
+            )
+            .earliest()
+            .unwrap()
     }
 
     fn custom() -> Config {
-        Config { schedule: Kind::Custom, ..Config::default() }
+        Config {
+            schedule: Kind::Custom,
+            ..Config::default()
+        }
     }
 
     #[test]
@@ -218,16 +300,33 @@ mod tests {
         assert_eq!(config.depth(at("2026-10-18 02:00")), 1.0);
         assert!((config.depth(at("2026-10-18 06:45")) - 0.5).abs() < 0.01);
         assert_eq!(config.depth(at("2026-10-18 07:01")), 0.0);
-        assert_eq!(config.next_change(at("2026-10-17 12:00")), Some(at("2026-10-17 22:00")));
-        assert_eq!(config.next_change(at("2026-10-17 22:10")), Some(at("2026-10-17 22:30")));
+        assert_eq!(
+            config.next_change(at("2026-10-17 12:00")),
+            Some(at("2026-10-17 22:00"))
+        );
+        assert_eq!(
+            config.next_change(at("2026-10-17 22:10")),
+            Some(at("2026-10-17 22:30"))
+        );
         assert_eq!(temperature(0.5, 4000), 5250);
     }
 
     #[test]
     fn sun_without_coordinates_uses_the_custom_times_and_off_has_no_nights() {
         assert_eq!(Config::default().kind(), Kind::Custom);
-        assert_eq!(Config { latitude: Some(7.0), longitude: Some(125.6), ..Config::default() }.kind(), Kind::Sun);
-        let off = Config { schedule: Kind::Off, ..Config::default() };
+        assert_eq!(
+            Config {
+                latitude: Some(7.0),
+                longitude: Some(125.6),
+                ..Config::default()
+            }
+            .kind(),
+            Kind::Sun
+        );
+        let off = Config {
+            schedule: Kind::Off,
+            ..Config::default()
+        };
         assert!(off.nights(at("2026-10-17 23:00")).is_empty());
         // The auto theme still has its nights, from the set times here.
         assert!(off.theme_night(at("2026-10-17 23:00")));
@@ -237,18 +336,33 @@ mod tests {
 
     #[test]
     fn sun_nights_run_from_sunset_to_sunrise() {
-        let config = Config { latitude: Some(7.07), longitude: Some(125.61), ..Config::default() };
+        let config = Config {
+            latitude: Some(7.07),
+            longitude: Some(125.61),
+            ..Config::default()
+        };
         let nights = config.nights(at("2026-10-17 12:00"));
         assert!(!nights.is_empty());
         for (start, end) in &nights {
             let hours = (*end - *start).num_minutes() as f64 / 60.0;
-            assert!((11.0..13.5).contains(&hours), "a night near the equator lasts about 12 hours, not {hours}");
+            assert!(
+                (11.0..13.5).contains(&hours),
+                "a night near the equator lasts about 12 hours, not {hours}"
+            );
         }
         // Polar night: no gap between days, so no fade at midnight.
-        let polar = Config { latitude: Some(78.2), longitude: Some(15.6), ..Config::default() };
+        let polar = Config {
+            latitude: Some(78.2),
+            longitude: Some(15.6),
+            ..Config::default()
+        };
         assert_eq!(polar.depth(at("2026-12-21 00:00")), 1.0);
         assert_eq!(polar.depth(at("2026-12-21 12:00")), 1.0);
-        let summer = Config { latitude: Some(78.2), longitude: Some(15.6), ..Config::default() };
+        let summer = Config {
+            latitude: Some(78.2),
+            longitude: Some(15.6),
+            ..Config::default()
+        };
         assert_eq!(summer.depth(at("2026-06-21 00:00")), 0.0);
     }
 
@@ -258,7 +372,10 @@ mod tests {
         let [red, green, blue] = white_point(4000);
         assert!(red == 1.0 && green < 1.0 && blue < green);
         let table = ramps(256, DAY);
-        assert_eq!((table.len(), table[0], table[255], table[256 + 255]), (768, 0, 65535, 65535));
+        assert_eq!(
+            (table.len(), table[0], table[255], table[256 + 255]),
+            (768, 0, 65535, 65535)
+        );
         assert!(ramps(256, 3000)[512 + 255] < 50000);
     }
 }

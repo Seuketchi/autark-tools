@@ -16,14 +16,27 @@ impl Backlight {
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
-                let read = |file: &str| std::fs::read_to_string(path.join(file)).map(|text| text.trim().to_owned()).ok();
-                let max = read("max_brightness")?.parse().ok().filter(|max| *max > 0)?;
+                let read = |file: &str| {
+                    std::fs::read_to_string(path.join(file))
+                        .map(|text| text.trim().to_owned())
+                        .ok()
+                };
+                let max = read("max_brightness")?
+                    .parse()
+                    .ok()
+                    .filter(|max| *max > 0)?;
                 let rank = match read("type").as_deref() {
                     Some("firmware") => 0,
                     Some("platform") => 1,
                     _ => 2,
                 };
-                Some((rank, Self { name: entry.file_name().to_string_lossy().into_owned(), max }))
+                Some((
+                    rank,
+                    Self {
+                        name: entry.file_name().to_string_lossy().into_owned(),
+                        max,
+                    },
+                ))
             })
             .collect();
         found.sort_by_key(|(rank, _)| *rank);
@@ -32,7 +45,11 @@ impl Backlight {
 
     /// Now, from 5 to 100: below 5% a screen looks off.
     pub fn percent(&self) -> f64 {
-        let now: f64 = std::fs::read_to_string(format!("/sys/class/backlight/{}/brightness", self.name)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(f64::from(self.max));
+        let now: f64 =
+            std::fs::read_to_string(format!("/sys/class/backlight/{}/brightness", self.name))
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(f64::from(self.max));
         (now / f64::from(self.max) * 100.0).clamp(5.0, 100.0)
     }
 
@@ -48,7 +65,10 @@ mod tests {
 
     #[test]
     fn percentages_become_raw_values() {
-        let backlight = Backlight { name: "intel_backlight".into(), max: 19200 };
+        let backlight = Backlight {
+            name: "intel_backlight".into(),
+            max: 19200,
+        };
         assert_eq!(backlight.value(30.0), 5760);
         assert_eq!(backlight.value(0.0), 1);
         assert_eq!(backlight.value(100.0), 19200);

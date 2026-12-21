@@ -12,6 +12,13 @@
 //! [plugged_in]
 //! screen_off = 5
 //! sleep = 30
+//!
+//! # CPU policy (see `qos`)
+//! efficient_cores = "battery"      # background work on the E-cores of a hybrid CPU: "battery", "always" or "never"
+//! power_profiles = true            # set power-profiles-daemon's profile when the power source changes
+//! battery_profile = "power-saver"  # "power-saver", "balanced" or "performance"
+//! plugged_in_profile = "balanced"
+//! focus_boost = true               # the focused app's scope gets a higher CPU weight
 //! ```
 
 use std::time::Duration;
@@ -26,6 +33,36 @@ pub struct Timers {
     pub sleep: Option<u32>,
 }
 
+/// When background work is kept on the efficiency cores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EfficientCores {
+    #[default]
+    Battery,
+    Always,
+    Never,
+}
+
+/// A power-profiles-daemon profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+
+impl Profile {
+    /// The name power-profiles-daemon knows it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::PowerSaver => "power-saver",
+            Profile::Balanced => "balanced",
+            Profile::Performance => "performance",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Power {
@@ -33,11 +70,26 @@ pub struct Power {
     pub lock_after: i64,
     pub battery: Timers,
     pub plugged_in: Timers,
+    pub efficient_cores: EfficientCores,
+    pub power_profiles: bool,
+    pub battery_profile: Profile,
+    pub plugged_in_profile: Profile,
+    pub focus_boost: bool,
 }
 
 impl Default for Power {
     fn default() -> Self {
-        Self { low_battery: 10, lock_after: 0, battery: Timers::default(), plugged_in: Timers::default() }
+        Self {
+            low_battery: 10,
+            lock_after: 0,
+            battery: Timers::default(),
+            plugged_in: Timers::default(),
+            efficient_cores: EfficientCores::default(),
+            power_profiles: true,
+            battery_profile: Profile::PowerSaver,
+            plugged_in_profile: Profile::Balanced,
+            focus_boost: true,
+        }
     }
 }
 
@@ -53,9 +105,17 @@ impl Power {
 
     /// The screen-off and sleep timeouts for now, none where it's never.
     pub fn timeouts(&self, on_battery: bool) -> (Option<Duration>, Option<Duration>) {
-        let (timers, (screen_off, sleep)) = if on_battery { (self.battery, (2, 10)) } else { (self.plugged_in, (5, 30)) };
-        let minutes = |minutes: u32| (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
-        (minutes(timers.screen_off.unwrap_or(screen_off)), minutes(timers.sleep.unwrap_or(sleep)))
+        let (timers, (screen_off, sleep)) = if on_battery {
+            (self.battery, (2, 10))
+        } else {
+            (self.plugged_in, (5, 30))
+        };
+        let minutes =
+            |minutes: u32| (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60));
+        (
+            minutes(timers.screen_off.unwrap_or(screen_off)),
+            minutes(timers.sleep.unwrap_or(sleep)),
+        )
     }
 }
 
@@ -64,11 +124,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cpu_policy_reads_from_toml_and_defaults_on() {
+        let power: Power = toml::from_str("").unwrap();
+        assert_eq!(power.efficient_cores, EfficientCores::Battery);
+        assert!(power.power_profiles && power.focus_boost);
+        assert_eq!(power.battery_profile.name(), "power-saver");
+        assert_eq!(power.plugged_in_profile.name(), "balanced");
+        let power: Power = toml::from_str(
+            "efficient_cores = \"always\"\nbattery_profile = \"balanced\"\nplugged_in_profile = \"performance\"\nfocus_boost = false",
+        )
+        .unwrap();
+        assert_eq!(power.efficient_cores, EfficientCores::Always);
+        assert_eq!(power.plugged_in_profile, Profile::Performance);
+        assert!(!power.focus_boost);
+    }
+
+    #[test]
     fn timers_follow_the_power_source() {
         let power: Power = toml::from_str("[plugged_in]\nsleep = 0").unwrap();
-        assert_eq!(power.timeouts(true), (Some(Duration::from_secs(120)), Some(Duration::from_secs(600))));
-        assert_eq!(power.timeouts(false), (Some(Duration::from_secs(300)), None));
+        assert_eq!(
+            power.timeouts(true),
+            (
+                Some(Duration::from_secs(120)),
+                Some(Duration::from_secs(600))
+            )
+        );
+        assert_eq!(
+            power.timeouts(false),
+            (Some(Duration::from_secs(300)), None)
+        );
         assert_eq!(power.lock_delay(), Some(Duration::ZERO));
-        assert_eq!(Power { lock_after: -1, ..power }.lock_delay(), None);
+        assert_eq!(
+            Power {
+                lock_after: -1,
+                ..power
+            }
+            .lock_delay(),
+            None
+        );
     }
 }

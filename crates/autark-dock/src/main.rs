@@ -2,13 +2,13 @@
 //! always or only when the pointer reaches its edge. `dock.toml` is watched, so Settings' changes apply at once.
 
 mod config;
-mod snapshot;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use autark_common::motion::{self, Drive, SPRING_FOLLOW, SPRING_SETTLE, Spring, SpringValue};
 use autark_common::toplevels::{self, Toplevels, Window};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -24,19 +24,11 @@ const SPREAD: f64 = 2.2;
 const MARGIN: i32 = 6;
 /// How long the pointer must be gone before a hiding dock goes.
 const HIDE_AFTER: Duration = Duration::from_millis(400);
-/// How long the pointer rests on an app with several windows before its list of them shows, so passing over the dock doesn't.
-const LIST_AFTER: Duration = Duration::from_millis(250);
-/// How long the list stays once the pointer has left, enough to cross the gap onto it.
-const LIST_LINGER: Duration = Duration::from_millis(300);
-/// How long a window has to keep focus before its picture is taken, so it has drawn what it opens with.
-const SETTLE: Duration = Duration::from_millis(600);
-/// A window's picture in the list, in pixels.
-const THUMB: (i32, i32) = (160, 100);
-/// The windows in the list sit side by side, this many to a line at most.
-const PER_LINE: u32 = 4;
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id("org.autark.Dock").build();
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Dock")
+        .build();
     app.connect_startup(|_| load_css());
     app.connect_activate(start);
     app.run()
@@ -56,21 +48,21 @@ struct Dock {
     window: gtk::ApplicationWindow,
     /// Slides the panel out of sight when it hides.
     revealer: gtk::Revealer,
+    /// The nearly clear strip along the screen edge that keeps the window painted (see `start`).
+    edge: gtk::Box,
     panel: gtk::Box,
     /// One per app, in order, with the separator before the first unpinned app.
     icons: RefCell<Vec<gtk::Image>>,
-    /// The box each icon sits in, in the same order, which an app's window list hangs off.
-    items: RefCell<Vec<gtk::Box>>,
-    /// The list of an app's windows, shown while the pointer is on its icon, and the app it's for.
-    list: RefCell<Option<(String, gtk::Popover)>>,
-    /// Whether the pointer is on that list.
-    on_list: Cell<bool>,
-    /// Counts hovers, so a wait that began for an earlier one knows it's stale.
-    hover_epoch: Cell<u32>,
-    /// Each window's picture as last taken, by window ID, for the window list.
-    pictures: RefCell<HashMap<u32, gdk::Texture>>,
-    /// The window that had focus at the last update.
-    focused: Cell<u32>,
+    /// The widget that draws each icon offset while its app launches, in the same order.
+    lifts: RefCell<Vec<Lift>>,
+    /// Each icon's size on its spring, stepped on the window's frame clock only while one is on its way.
+    magnifier: RefCell<Magnifier>,
+    magnifying: Drive,
+    /// Icons are growing or shrinking: clicks land on a pad around the dock (see [`input_rect`]).
+    moving: Cell<bool>,
+    /// The apps that were clicked to start and have shown no window yet, by app ID, bouncing.
+    launching: RefCell<HashMap<String, Launch>>,
+    bouncing: Drive,
     apps: RefCell<Vec<App>>,
     /// The open windows as last reported, to rebuild from when the config changes.
     windows: RefCell<Vec<Window>>,
@@ -96,21 +88,35 @@ fn start(app: &gtk::Application) {
 
     let panel = gtk::Box::new(gtk::Orientation::Horizontal, GAP);
     panel.add_css_class("panel");
-    let revealer = gtk::Revealer::builder().child(&panel).reveal_child(true).transition_duration(180).build();
-    window.set_child(Some(&revealer));
+    let revealer = gtk::Revealer::builder()
+        .child(&panel)
+        .reveal_child(true)
+        .transition_duration(motion::millis(motion::STANDARD))
+        .build();
+    // A window with nothing painted gets no buffer, and the compositor never maps a surface without one: a hidden dock
+    // would never see the pointer reach its edge. The strip along the edge is painted, nearly clear.
+    let edge = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    edge.add_css_class("edge");
+    edge.set_can_target(false);
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&revealer));
+    overlay.add_overlay(&edge);
+    overlay.set_measure_overlay(&edge, false);
+    window.set_child(Some(&overlay));
 
     let dock = Rc::new(Dock {
         config: RefCell::new(config::Dock::load()),
         window,
         revealer,
+        edge,
         panel,
         icons: RefCell::default(),
-        items: RefCell::default(),
-        list: RefCell::default(),
-        on_list: Cell::new(false),
-        hover_epoch: Cell::new(0),
-        pictures: RefCell::default(),
-        focused: Cell::new(0),
+        lifts: RefCell::default(),
+        magnifier: RefCell::new(Magnifier::new(0, 0)),
+        magnifying: Drive::default(),
+        moving: Cell::new(false),
+        launching: RefCell::default(),
+        bouncing: Drive::default(),
         apps: RefCell::default(),
         windows: RefCell::default(),
         toplevels: RefCell::default(),
@@ -158,7 +164,9 @@ fn start(app: &gtk::Application) {
     dock.window.connect_realize({
         let dock = Rc::downgrade(&dock);
         move |window| {
-            let Some(surface) = window.surface() else { return };
+            let Some(surface) = window.surface() else {
+                return;
+            };
             let (dock, size) = (dock.clone(), Cell::new((0, 0)));
             surface.connect_layout(move |_, width, height| {
                 if size.replace((width, height)) != (width, height)
@@ -190,8 +198,6 @@ fn start(app: &gtk::Application) {
     match toplevels::watch(move |windows| {
         if let Some(dock) = watched.upgrade() {
             *dock.windows.borrow_mut() = windows.to_vec();
-            dock.pictures.borrow_mut().retain(|id, _| windows.iter().any(|window| window.id == *id));
-            dock.focus_moved(windows);
             dock.update();
         }
     }) {
@@ -232,23 +238,71 @@ impl Dock {
         // clicks pass through everywhere but the dock (see `update_input_region`).
         let vertical = config.position != Position::Bottom;
         for side in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-            let along = if vertical { matches!(side, Edge::Top | Edge::Bottom) } else { matches!(side, Edge::Left | Edge::Right) };
+            let along = if vertical {
+                matches!(side, Edge::Top | Edge::Bottom)
+            } else {
+                matches!(side, Edge::Left | Edge::Right)
+            };
             self.window.set_anchor(side, side == edge || along);
             self.window.set_margin(side, 0);
         }
-        self.panel.set_orientation(if vertical { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal });
+        self.panel.set_orientation(if vertical {
+            gtk::Orientation::Vertical
+        } else {
+            gtk::Orientation::Horizontal
+        });
         let (halign, valign, transition) = match config.position {
-            Position::Bottom => (gtk::Align::Center, gtk::Align::End, gtk::RevealerTransitionType::SlideUp),
-            Position::Left => (gtk::Align::Start, gtk::Align::Center, gtk::RevealerTransitionType::SlideRight),
-            Position::Right => (gtk::Align::End, gtk::Align::Center, gtk::RevealerTransitionType::SlideLeft),
+            Position::Bottom => (
+                gtk::Align::Center,
+                gtk::Align::End,
+                gtk::RevealerTransitionType::SlideUp,
+            ),
+            Position::Left => (
+                gtk::Align::Start,
+                gtk::Align::Center,
+                gtk::RevealerTransitionType::SlideRight,
+            ),
+            Position::Right => (
+                gtk::Align::End,
+                gtk::Align::Center,
+                gtk::RevealerTransitionType::SlideLeft,
+            ),
         };
+        // The edge strip lies along the screen edge the dock is on, as thick as the pointer's trigger.
+        let (edge_halign, edge_valign, edge_size) = match config.position {
+            Position::Bottom => (gtk::Align::Fill, gtk::Align::End, (1, EDGE)),
+            Position::Left => (gtk::Align::Start, gtk::Align::Fill, (EDGE, 1)),
+            Position::Right => (gtk::Align::End, gtk::Align::Fill, (EDGE, 1)),
+        };
+        self.edge.set_halign(edge_halign);
+        self.edge.set_valign(edge_valign);
+        self.edge.set_size_request(edge_size.0, edge_size.1);
         self.revealer.set_halign(halign);
         self.revealer.set_valign(valign);
         self.revealer.set_transition_type(transition);
-        self.revealer.set_margin_bottom(if config.position == Position::Bottom { MARGIN } else { 0 });
-        self.revealer.set_margin_start(if config.position == Position::Left { MARGIN } else { 0 });
-        self.revealer.set_margin_end(if config.position == Position::Right { MARGIN } else { 0 });
-        for (class, position) in [("bottom", Position::Bottom), ("left", Position::Left), ("right", Position::Right)] {
+        self.revealer
+            .set_margin_bottom(if config.position == Position::Bottom {
+                MARGIN
+            } else {
+                0
+            });
+        self.revealer
+            .set_margin_start(if config.position == Position::Left {
+                MARGIN
+            } else {
+                0
+            });
+        self.revealer
+            .set_margin_end(if config.position == Position::Right {
+                MARGIN
+            } else {
+                0
+            });
+        for (class, position) in [
+            ("bottom", Position::Bottom),
+            ("left", Position::Left),
+            ("right", Position::Right),
+        ] {
             if config.position == position {
                 self.window.add_css_class(class);
             } else {
@@ -260,40 +314,63 @@ impl Dock {
         } else {
             self.window.remove_css_class("dots");
         }
-        self.revealer.set_transition_duration(if autark_common::theme::look().theme.reduce_motion { 0 } else { 180 });
+        if frost() {
+            self.window.add_css_class("frost");
+        } else {
+            self.window.remove_css_class("frost");
+        }
+        self.revealer.set_transition_duration(if motion::enabled() {
+            motion::millis(motion::STANDARD)
+        } else {
+            0
+        });
         self.revealer.set_reveal_child(!config.autohide);
     }
 
     /// Rebuilds the icons from the pinned list and the open windows.
     fn update(self: &Rc<Self>) {
-        // The list hangs off an icon that's about to be replaced; it comes back on the new one below.
-        let reopen = self.close_list();
         let installed = gio::AppInfo::all();
-        let find = |id: &str| installed.iter().find(|info| info.id().is_some_and(|known| known == id)).cloned();
+        let find = |id: &str| find_installed(&installed, id);
         let config = self.config.borrow().clone();
 
-        let mut apps: Vec<App> = config
+        let pinned: Vec<(String, gio::AppInfo)> = config
             .pinned
             .iter()
-            .map(|id| if id.ends_with(".desktop") { id.clone() } else { format!("{id}.desktop") })
-            .filter_map(|id| Some(App { info: Some(find(&id)?), id, pinned: true, windows: Vec::new() }))
+            .map(|id| desktop_file_id(id))
+            .filter_map(|id| Some((id.clone(), find(&id)?)))
             .collect();
-        for window in self.windows.borrow().iter().filter(|window| !window.app_id.is_empty()) {
-            let id = self.desktop_ids.borrow_mut().entry(window.app_id.clone()).or_insert_with(|| autark_common::desktop::desktop_id(&window.app_id)).clone().unwrap_or_else(|| window.app_id.clone());
-            match apps.iter_mut().find(|app| app.id == id) {
-                Some(app) => app.windows.push(window.clone()),
-                None => apps.push(App { info: find(&id), id, pinned: false, windows: vec![window.clone()] }),
-            }
-        }
+        let pinned_ids: Vec<String> = pinned.iter().map(|(id, _)| id.clone()).collect();
+        let windows = self.windows.borrow();
+        let groups = group(&pinned_ids, &windows, |app_id| {
+            self.desktop_ids
+                .borrow_mut()
+                .entry(app_id.to_owned())
+                .or_insert_with(|| autark_common::desktop::desktop_id(app_id))
+                .clone()
+        });
+        drop(windows);
+        let apps: Vec<App> = groups
+            .into_iter()
+            .map(|group| App {
+                info: find(&group.id),
+                id: group.id,
+                pinned: group.pinned,
+                windows: group.windows,
+            })
+            .collect();
 
         while let Some(child) = self.panel.first_child() {
             self.panel.remove(&child);
         }
         let vertical = config.position != Position::Bottom;
         let mut icons = Vec::new();
-        let mut items = Vec::new();
+        let mut lifts = Vec::new();
         for (index, app) in apps.iter().enumerate() {
-            if !app.pinned && apps.get(index.wrapping_sub(1)).is_some_and(|before| before.pinned) {
+            if !app.pinned
+                && apps
+                    .get(index.wrapping_sub(1))
+                    .is_some_and(|before| before.pinned)
+            {
                 let separator = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 separator.add_css_class("separator");
                 let length = config.size * 85 / 100;
@@ -304,18 +381,21 @@ impl Dock {
                 }
                 self.panel.append(&separator);
             }
-            let (item, icon) = self.item(app, index, &config);
+            let (item, icon, lift) = self.item(app, index, &config);
             self.panel.append(&item);
             icons.push(icon);
-            items.push(item);
+            lifts.push(lift);
+        }
+        {
+            // New icons start at their size; the same icons keep where they are.
+            let mut magnifier = self.magnifier.borrow_mut();
+            if !magnifier.fits(icons.len(), config.size) {
+                *magnifier = Magnifier::new(icons.len(), config.size);
+            }
         }
         *self.icons.borrow_mut() = icons;
-        *self.items.borrow_mut() = items;
+        *self.lifts.borrow_mut() = lifts;
         *self.apps.borrow_mut() = apps;
-        let reopened = reopen.and_then(|id| self.apps.borrow().iter().position(|app| app.id == id));
-        if let Some(index) = reopened {
-            self.show_list(index);
-        }
 
         // The window is as deep as the dock at its most magnified, so it never resizes under the pointer.
         let depth = config.size * 3 / 2 + 30;
@@ -326,17 +406,24 @@ impl Dock {
             self.window.set_default_size(-1, depth);
             self.window.set_size_request(-1, depth);
         }
-        self.window.set_exclusive_zone(if config.autohide { 0 } else { config.size + 30 });
+        self.window
+            .set_exclusive_zone(if config.autohide { 0 } else { config.size + 30 });
         self.magnify();
     }
 
-    fn item(self: &Rc<Self>, app: &App, index: usize, config: &config::Dock) -> (gtk::Box, gtk::Image) {
+    fn item(
+        self: &Rc<Self>,
+        app: &App,
+        index: usize,
+        config: &config::Dock,
+    ) -> (gtk::Box, gtk::Image, Lift) {
         let icon = match &app.info {
             Some(info) => info.icon().map(|icon| gtk::Image::from_gicon(&icon)),
             None => None,
         }
         .unwrap_or_else(|| gtk::Image::from_icon_name("application-x-executable"));
         icon.set_pixel_size(config.size);
+        let lift = Lift::new(&icon);
         let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         dot.add_css_class("dot");
         dot.set_halign(gtk::Align::Center);
@@ -347,7 +434,7 @@ impl Dock {
             Position::Bottom => {
                 let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 item.set_valign(gtk::Align::End);
-                item.append(&icon);
+                item.append(&lift);
                 item.append(&dot);
                 item
             }
@@ -355,13 +442,13 @@ impl Dock {
                 let item = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 item.set_halign(gtk::Align::Start);
                 item.append(&dot);
-                item.append(&icon);
+                item.append(&lift);
                 item
             }
             Position::Right => {
                 let item = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 item.set_halign(gtk::Align::End);
-                item.append(&icon);
+                item.append(&lift);
                 item.append(&dot);
                 item
             }
@@ -369,235 +456,111 @@ impl Dock {
         if !app.windows.is_empty() {
             item.add_css_class("running");
         }
-        let name = app.info.as_ref().map(|info| info.display_name().to_string()).unwrap_or_else(|| app.id.clone());
-        if app.windows.len() < 2 {
-            item.set_tooltip_text(Some(&name));
-        } else {
-            // Its windows are listed instead, which says the name too.
-            let motion = gtk::EventControllerMotion::new();
-            motion.connect_enter({
-                let dock = Rc::downgrade(self);
-                move |_, _, _| {
-                    if let Some(dock) = dock.upgrade() {
-                        dock.hover(index, true);
-                    }
-                }
-            });
-            motion.connect_leave({
-                let dock = Rc::downgrade(self);
-                move |_| {
-                    if let Some(dock) = dock.upgrade() {
-                        dock.hover(index, false);
-                    }
-                }
-            });
-            item.add_controller(motion);
-        }
+        let name = app
+            .info
+            .as_ref()
+            .map(|info| info.display_name().to_string())
+            .unwrap_or_else(|| app.id.clone());
+        let text = tooltip(&name, &app.windows);
+        item.set_tooltip_text(Some(&text));
+        // Under Frost the tooltip is a glass capsule, which needs its window to carry the `frost` class; the plain text
+        // tooltip stays for Linen.
+        item.connect_query_tooltip(move |_, _, _, _, tooltip| {
+            if !frost() {
+                return false;
+            }
+            let label = gtk::Label::new(Some(&text));
+            tooltip.set_custom(Some(&label));
+            if let Some(native) = label.native() {
+                native.add_css_class("frost");
+            }
+            true
+        });
 
         let click = gtk::GestureClick::builder().button(0).build();
         click.connect_released({
-            let dock = Rc::downgrade(self);
+            let (dock, item) = (Rc::downgrade(self), item.downgrade());
             move |gesture, _, _, _| {
-                if let Some(dock) = dock.upgrade() {
+                let (Some(dock), Some(item)) = (dock.upgrade(), item.upgrade()) else {
+                    return;
+                };
+                match gesture.current_button() {
+                    // Right-click lists the app's windows by title.
+                    gdk::BUTTON_SECONDARY => dock.list_windows(index, &item),
                     // Middle-click opens another window of the app.
-                    dock.open(index, gesture.current_button() == gdk::BUTTON_MIDDLE);
+                    button => dock.open(index, button == gdk::BUTTON_MIDDLE),
                 }
             }
         });
         item.add_controller(click);
-        (item, icon)
+        (item, icon, lift)
     }
 
-    /// Focuses the app's window, the next one if it already has focus, or launches it.
-    fn open(&self, index: usize, new_window: bool) {
+    /// What a click on the app does (see [`click`]). Windows are focused and put away through
+    /// wlr-foreign-toplevel-management, which Wayfire offers for it; ext-foreign-toplevel-list only lists.
+    fn open(self: &Rc<Self>, index: usize, new_window: bool) {
         let apps = self.apps.borrow();
         let Some(app) = apps.get(index) else {
             return;
         };
-        if new_window || app.windows.is_empty() {
-            let Some(info) = &app.info else {
-                return;
-            };
-            let context = WidgetExt::display(&self.window).app_launch_context();
-            if let Err(err) = info.launch(&[], Some(&context)) {
-                eprintln!("dock: launching {}: {err}", app.id);
+        match click(&app.windows, new_window) {
+            Click::Launch => {
+                let Some(info) = &app.info else {
+                    return;
+                };
+                let context = WidgetExt::display(&self.window).app_launch_context();
+                autark_common::launch::launch_app_later("dock", info, &context);
+                let id = app.id.clone();
+                drop(apps);
+                self.bounce(id);
             }
-            return;
-        }
-        let focused = app.windows.iter().position(|window| window.activated);
-        let next = match focused {
-            Some(position) => (position + 1) % app.windows.len(),
-            None => 0,
-        };
-        if Some(next) != focused
-            && let Some(toplevels) = &*self.toplevels.borrow()
-        {
-            toplevels.activate(app.windows[next].id);
+            Click::Activate(id) => {
+                if let Some(toplevels) = &*self.toplevels.borrow() {
+                    toplevels.activate(id);
+                }
+            }
+            Click::Minimize(id) => {
+                if let Some(toplevels) = &*self.toplevels.borrow() {
+                    toplevels.set_minimized(id, true);
+                }
+            }
         }
     }
 
-    /// A window that has just taken focus gets its picture once it has settled.
-    fn focus_moved(self: &Rc<Self>, windows: &[Window]) {
-        let focused = windows.iter().find(|window| window.activated).map_or(0, |window| window.id);
-        if self.focused.replace(focused) == focused || focused == 0 {
-            return;
-        }
-        let dock = Rc::downgrade(self);
-        glib::timeout_add_local_once(SETTLE, move || {
-            if let Some(dock) = dock.upgrade()
-                && dock.focused.get() == focused
-            {
-                dock.take_picture(focused);
-            }
-        });
-    }
-
-    /// Takes the focused window's picture, unless the window list is up: it would be in the picture.
-    fn take_picture(&self, id: u32) {
-        if self.list.borrow().is_some() {
-            return;
-        }
-        if let Some(texture) = snapshot::focused() {
-            self.pictures.borrow_mut().insert(id, texture);
-        }
-        // A capture is a few screens' worth of pixels, copied a few times. Freed, they would stay in the heap, and the
-        // dock would keep the biggest capture it ever took (tens of megabytes) for as long as it runs.
-        // SAFETY: malloc_trim only hands back free memory.
-        unsafe { libc::malloc_trim(0) };
-    }
-
-    /// The pointer reached or left an icon: after a short wait, show that app's list of windows or take it away.
-    fn hover(self: &Rc<Self>, index: usize, entered: bool) {
-        let epoch = self.hover_epoch.get().wrapping_add(1);
-        self.hover_epoch.set(epoch);
-        let dock = Rc::downgrade(self);
-        glib::timeout_add_local_once(if entered { LIST_AFTER } else { LIST_LINGER }, move || {
-            let Some(dock) = dock.upgrade() else { return };
-            if dock.hover_epoch.get() != epoch {
-                return;
-            }
-            if entered {
-                dock.show_list(index);
-            } else if !dock.on_list.get() {
-                dock.close_list();
-            }
-        });
-    }
-
-    /// Lists the app's windows by title above its icon (beside it, for a dock on a side): click one to focus it.
-    fn show_list(self: &Rc<Self>, index: usize) {
+    /// A menu of the app's windows by title, to pick one.
+    fn list_windows(self: &Rc<Self>, index: usize, item: &gtk::Box) {
         let apps = self.apps.borrow();
-        let Some(app) = apps.get(index).filter(|app| app.windows.len() >= 2) else { return };
-        if self.list.borrow().as_ref().is_some_and(|(id, _)| *id == app.id) {
+        let Some(app) = apps.get(index).filter(|app| !app.windows.is_empty()) else {
             return;
-        }
-        let Some(item) = self.items.borrow().get(index).cloned() else { return };
-        self.close_list();
-        let name = app.info.as_ref().map(|info| info.display_name().to_string()).unwrap_or_else(|| app.id.clone());
-        let (side, offset) = match self.config.borrow().position {
-            Position::Bottom => (gtk::PositionType::Top, (0, -8)),
-            Position::Left => (gtk::PositionType::Right, (8, 0)),
-            Position::Right => (gtk::PositionType::Left, (-8, 0)),
         };
-        let popover = gtk::Popover::builder().autohide(false).has_arrow(false).position(side).build();
-        popover.set_offset(offset.0, offset.1);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let popover = gtk::Popover::builder().child(&list).build();
         popover.add_css_class("windows");
-        let rows = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).min_children_per_line(1).max_children_per_line(PER_LINE.min(app.windows.len() as u32)).row_spacing(4).column_spacing(4).homogeneous(true).build();
         for window in &app.windows {
-            let title = if window.title.is_empty() { name.as_str() } else { window.title.as_str() };
-            let label = gtk::Label::builder().label(title).xalign(0.5).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(20).build();
-            // The picture, or the app's icon where the window hasn't had one taken yet.
-            let thumb = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            thumb.add_css_class("thumb");
-            thumb.set_size_request(THUMB.0, THUMB.1);
-            thumb.set_overflow(gtk::Overflow::Hidden);
-            match self.pictures.borrow().get(&window.id) {
-                Some(texture) => {
-                    let picture = gtk::Picture::builder().paintable(texture).content_fit(gtk::ContentFit::Contain).can_shrink(true).vexpand(true).build();
-                    thumb.append(&picture);
-                }
-                None => {
-                    let icon = match app.info.as_ref().and_then(|info| info.icon()) {
-                        Some(icon) => gtk::Image::from_gicon(&icon),
-                        None => gtk::Image::from_icon_name("application-x-executable"),
-                    };
-                    icon.set_pixel_size(32);
-                    icon.set_vexpand(true);
-                    thumb.append(&icon);
-                }
+            let button = gtk::Button::with_label(&window_label(window));
+            button.add_css_class("flat");
+            if let Some(label) = button.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
             }
-            let contents = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            contents.append(&thumb);
-            contents.append(&label);
-            let row = gtk::Button::builder().child(&contents).build();
-            row.add_css_class("window-row");
-            if window.activated {
-                row.add_css_class("focused");
-            }
-            if window.minimized {
-                row.add_css_class("minimized");
-            }
-            row.connect_clicked({
-                let (dock, id) = (Rc::downgrade(self), window.id);
+            button.connect_clicked({
+                let (dock, popover, id) = (Rc::downgrade(self), popover.clone(), window.id);
                 move |_| {
-                    let Some(dock) = dock.upgrade() else { return };
-                    if let Some(toplevels) = &*dock.toplevels.borrow() {
+                    popover.popdown();
+                    if let Some(dock) = dock.upgrade()
+                        && let Some(toplevels) = &*dock.toplevels.borrow()
+                    {
                         toplevels.activate(id);
                     }
-                    // Not closed here: this handler belongs to a widget the list owns.
-                    let dock = Rc::downgrade(&dock);
-                    glib::idle_add_local_once(move || {
-                        if let Some(dock) = dock.upgrade() {
-                            dock.close_list();
-                        }
-                    });
                 }
             });
-            rows.insert(&row, -1);
+            list.append(&button);
         }
-        popover.set_child(Some(&rows));
-        let motion = gtk::EventControllerMotion::new();
-        motion.connect_enter({
-            let dock = Rc::downgrade(self);
-            move |_, _, _| {
-                if let Some(dock) = dock.upgrade() {
-                    dock.on_list.set(true);
-                    dock.hover_epoch.set(dock.hover_epoch.get().wrapping_add(1));
-                }
-            }
+        popover.set_parent(item);
+        item.connect_destroy({
+            let popover = popover.clone();
+            move |_| popover.unparent()
         });
-        motion.connect_leave({
-            let dock = Rc::downgrade(self);
-            move |_| {
-                let Some(dock) = dock.upgrade() else { return };
-                dock.on_list.set(false);
-                let epoch = dock.hover_epoch.get().wrapping_add(1);
-                dock.hover_epoch.set(epoch);
-                let dock = Rc::downgrade(&dock);
-                glib::timeout_add_local_once(LIST_LINGER, move || {
-                    if let Some(dock) = dock.upgrade()
-                        && dock.hover_epoch.get() == epoch
-                        && !dock.on_list.get()
-                    {
-                        dock.close_list();
-                        dock.hide_soon();
-                    }
-                });
-            }
-        });
-        popover.add_controller(motion);
-        popover.set_parent(&item);
         popover.popup();
-        *self.list.borrow_mut() = Some((app.id.clone(), popover));
-    }
-
-    /// Takes the window list away, saying which app's it was.
-    fn close_list(&self) -> Option<String> {
-        let (id, popover) = self.list.borrow_mut().take()?;
-        self.on_list.set(false);
-        popover.popdown();
-        popover.unparent();
-        Some(id)
     }
 
     /// Brings a hiding dock back while the pointer is on it.
@@ -619,7 +582,7 @@ impl Dock {
         let id = glib::timeout_add_local_once(HIDE_AFTER, move || {
             if let Some(dock) = dock.upgrade() {
                 dock.hide_timer.borrow_mut().take();
-                if dock.pointer.get().is_none() && !dock.on_list.get() {
+                if dock.pointer.get().is_none() {
                     dock.revealer.set_reveal_child(false);
                     dock.update_input_region();
                 }
@@ -628,68 +591,1075 @@ impl Dock {
         *self.hide_timer.borrow_mut() = Some(id);
     }
 
-    /// Sizes the icons for the pointer's position, measured against the unmagnified layout so
-    /// growing icons don't move what's under the pointer.
-    fn magnify(&self) {
-        let icons = self.icons.borrow();
+    /// Sends the icons to the sizes for the pointer's position (see [`magnified_sizes`]): each follows its target on
+    /// its own spring, stepped on the window's frame clock rather than once per motion event, and eases back with
+    /// the settling spring when the pointer has left. With `magnify = false` or reduced motion the icons stay
+    /// still and nothing ticks.
+    fn magnify(self: &Rc<Self>) {
         let config = self.config.borrow();
-        let size = f64::from(config.size);
-        let slot = size + f64::from(GAP);
         let vertical = config.position != Position::Bottom;
-        let length = if vertical { self.window.height() } else { self.window.width() };
-        let centre = f64::from(length) / 2.0;
-        let start = centre - slot * icons.len() as f64 / 2.0;
-        let along = self.pointer.get().map(|(x, y)| if vertical { y } else { x });
-        // Reduced motion leaves the icons still.
-        let magnify = config.magnify && !autark_common::theme::look().theme.reduce_motion;
-        let hovered = along.filter(|_| magnify).map(|along| (along - start) / slot - 0.5);
-        for (index, icon) in icons.iter().enumerate() {
-            let closeness = hovered.map_or(0.0, |hovered| (1.0 - (index as f64 - hovered).abs() / SPREAD).max(0.0));
-            icon.set_pixel_size((size * (1.0 + 0.5 * closeness)).round() as i32);
+        let length = if vertical {
+            self.window.height()
+        } else {
+            self.window.width()
+        };
+        let animate = config.magnify && motion::enabled();
+        let pointer = self.pointer.get();
+        let along = pointer
+            .filter(|_| animate)
+            .map(|(x, y)| if vertical { y } else { x });
+        let targets = magnified_sizes(
+            self.icons.borrow().len(),
+            config.size,
+            f64::from(length),
+            along,
+        );
+        let spring = if pointer.is_some() {
+            SPRING_FOLLOW
+        } else {
+            SPRING_SETTLE
+        };
+        drop(config);
+        self.magnifier
+            .borrow_mut()
+            .retarget(&targets, spring, animate);
+        self.apply_sizes();
+        let running = self.magnifier.borrow().running();
+        if !running && !self.magnifying.running() {
+            // Once GTK has laid out what changed, set where clicks land.
+            let dock = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                if let Some(dock) = dock.upgrade() {
+                    dock.update_input_region();
+                }
+            });
+            return;
         }
-        drop((icons, config));
-        // Once GTK has laid out the new sizes, set where clicks land.
-        let window = self.window.downgrade();
-        let (revealer, position, region) = (self.revealer.downgrade(), self.config.borrow().position, self.region.clone());
-        glib::idle_add_local_once(move || {
-            if let (Some(window), Some(revealer)) = (window.upgrade(), revealer.upgrade()) {
-                set_input_region(&window, &revealer, position, &region);
+        if running && !self.magnifying.running() {
+            // The icons are about to grow: clicks land on a pad around the dock until they have settled.
+            self.moving.set(true);
+            self.update_input_region();
+        }
+        let (dock, settled) = (Rc::downgrade(self), Cell::new(false));
+        self.magnifying.start(&self.window, move |frame_time| {
+            let Some(dock) = dock.upgrade() else {
+                return false;
+            };
+            let more = dock.magnifier.borrow_mut().step(frame_time);
+            dock.apply_sizes();
+            if more {
+                settled.set(false);
+                return true;
             }
+            // One more frame, so that the layout of the final sizes is done when the region is read.
+            if !settled.replace(true) {
+                return true;
+            }
+            dock.moving.set(false);
+            dock.update_input_region();
+            false
         });
     }
 
-    fn update_input_region(&self) {
-        set_input_region(&self.window, &self.revealer, self.config.borrow().position, &self.region);
+    /// Gives the icons the sizes their springs are at; an icon whose size didn't change is left alone.
+    fn apply_sizes(&self) {
+        for (icon, size) in self
+            .icons
+            .borrow()
+            .iter()
+            .zip(self.magnifier.borrow().sizes())
+        {
+            if icon.pixel_size() != size {
+                icon.set_pixel_size(size);
+            }
+        }
     }
+
+    /// Makes the icon of the app with this ID bounce, until its first window shows up or it has bounced three times.
+    /// Not with `magnify = false` or reduced motion.
+    fn bounce(self: &Rc<Self>, id: String) {
+        if !self.config.borrow().magnify || !motion::enabled() {
+            return;
+        }
+        self.launching
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(Launch::new);
+        if self.bouncing.running() {
+            return;
+        }
+        let dock = Rc::downgrade(self);
+        self.bouncing.start(&self.window, move |frame_time| {
+            let Some(dock) = dock.upgrade() else {
+                return false;
+            };
+            dock.step_bounces(frame_time)
+        });
+    }
+
+    /// One frame of every bouncing icon; says whether any is still bouncing.
+    fn step_bounces(&self, frame_time: i64) -> bool {
+        let (apps, lifts) = (self.apps.borrow(), self.lifts.borrow());
+        let config = self.config.borrow();
+        let size = f64::from(config.size);
+        let mut launching = self.launching.borrow_mut();
+        launching.retain(|id, launch| {
+            let Some(index) = apps.iter().position(|app| &app.id == id) else {
+                return false;
+            };
+            if !apps[index].windows.is_empty() {
+                launch.finish(frame_time);
+            }
+            let lift = launch.lift(frame_time, size);
+            if let Some(widget) = lifts.get(index) {
+                let up = lift.unwrap_or(0.0) as f32;
+                // Away from the screen edge the dock sits on.
+                let (x, y) = match config.position {
+                    Position::Bottom => (0.0, -up),
+                    Position::Left => (up, 0.0),
+                    Position::Right => (-up, 0.0),
+                };
+                widget.set_offset(x, y);
+            }
+            lift.is_some()
+        });
+        !launching.is_empty()
+    }
+
+    fn update_input_region(&self) {
+        let pad = if self.moving.get() {
+            self.config.borrow().size
+        } else {
+            0
+        };
+        set_input_region(
+            &self.window,
+            &self.revealer,
+            self.config.borrow().position,
+            &self.region,
+            pad,
+        );
+    }
+}
+
+/// How thick the strip along the screen edge is that brings a hidden dock back, in pixels.
+const EDGE: i32 = 2;
+
+/// Where clicks and the pointer land while the dock is hidden, in a window (surface) of `window` size: a thin strip
+/// along the screen edge. None while the surface has no size yet: an empty region would take the pointer nowhere.
+fn hidden_rect(position: Position, window: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let (width, height) = window;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(match position {
+        Position::Bottom => (0, height - EDGE, width, EDGE),
+        Position::Left => (0, 0, EDGE, height),
+        Position::Right => (width - EDGE, 0, EDGE, height),
+    })
 }
 
 /// Clicks land on the dock and the gap between it and the screen edge, or, while it's hidden, on a thin strip
 /// along the edge that brings it back. Everywhere else they pass through to the windows below.
-fn set_input_region(window: &gtk::ApplicationWindow, revealer: &gtk::Revealer, position: Position, last: &Cell<(i32, i32, i32, i32)>) {
-    let Some(surface) = window.surface() else { return };
-    let (width, height) = (window.width(), window.height());
-    let shown = revealer.reveals_child() || revealer.is_child_revealed();
-    let rectangle = match (shown, revealer.child().and_then(|panel| panel.compute_bounds(window))) {
-        (true, Some(bounds)) => {
-            let (x, y, w, h) = (bounds.x() as i32, bounds.y() as i32, bounds.width().ceil() as i32, bounds.height().ceil() as i32);
-            match position {
-                Position::Bottom => gtk::cairo::RectangleInt::new(x, y, w, height - y),
-                Position::Left => gtk::cairo::RectangleInt::new(0, y, x + w, h),
-                Position::Right => gtk::cairo::RectangleInt::new(x, y, width - x, h),
-            }
-        }
-        _ => match position {
-            Position::Bottom => gtk::cairo::RectangleInt::new(0, height - 2, width, 2),
-            Position::Left => gtk::cairo::RectangleInt::new(0, 0, 2, height),
-            Position::Right => gtk::cairo::RectangleInt::new(width - 2, 0, 2, height),
-        },
+fn set_input_region(
+    window: &gtk::ApplicationWindow,
+    revealer: &gtk::Revealer,
+    position: Position,
+    last: &Cell<(i32, i32, i32, i32)>,
+    pad: i32,
+) {
+    let Some(surface) = window.surface() else {
+        return;
     };
-    let key = (rectangle.x(), rectangle.y(), rectangle.width(), rectangle.height());
+    // The surface's own size, which the compositor gave: the window's allocation may not have caught up with it yet,
+    // and a region worked out from nothing would take the pointer nowhere.
+    let (width, height) = (surface.width(), surface.height());
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let shown = revealer.reveals_child() || revealer.is_child_revealed();
+    let rect = match (
+        shown,
+        revealer
+            .child()
+            .and_then(|panel| panel.compute_bounds(window)),
+    ) {
+        (true, Some(bounds)) => {
+            let panel = (
+                bounds.x() as i32,
+                bounds.y() as i32,
+                bounds.width().ceil() as i32,
+                bounds.height().ceil() as i32,
+            );
+            Some(input_rect(position, panel, (width, height), pad))
+        }
+        _ => hidden_rect(position, (width, height)),
+    };
+    let Some((x, y, w, h)) = rect else {
+        return;
+    };
+    let rectangle = gtk::cairo::RectangleInt::new(x, y, w, h);
+    let key = (
+        rectangle.x(),
+        rectangle.y(),
+        rectangle.width(),
+        rectangle.height(),
+    );
     if last.replace(key) != key {
         surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&rectangle)));
     }
 }
 
+/// An icon's worth of windows: what the dock shows for one app.
+#[derive(Debug, PartialEq)]
+struct Group {
+    /// The desktop file name, or the window's app ID when no desktop entry matches.
+    id: String,
+    pinned: bool,
+    windows: Vec<Window>,
+}
+
+/// Sorts the open windows into the dock's icons: the pinned apps first, in order, each with its windows, then
+/// the other running apps in the order their first window opened. A window belongs to the pinned app whose
+/// desktop file name is its app ID with `.desktop` (any case), or else to the one `resolve` names for the app ID
+/// (the compositor's app ID need not be the file name: see `autark_common::desktop::desktop_id`), or else to an
+/// icon of its own named by the app ID. Windows with no app ID are left out. Needs no compositor.
+fn group(
+    pinned: &[String],
+    windows: &[Window],
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> Vec<Group> {
+    let mut groups: Vec<Group> = pinned
+        .iter()
+        .map(|id| Group {
+            id: id.clone(),
+            pinned: true,
+            windows: Vec::new(),
+        })
+        .collect();
+    for window in windows.iter().filter(|window| !window.app_id.is_empty()) {
+        let named = format!("{}.desktop", window.app_id);
+        let id = groups
+            .iter()
+            .find(|group| group.pinned && group.id.eq_ignore_ascii_case(&named))
+            .map(|group| group.id.clone())
+            .or_else(|| resolve(&window.app_id))
+            .unwrap_or_else(|| window.app_id.clone());
+        match groups.iter_mut().find(|group| group.id == id) {
+            Some(group) => group.windows.push(window.clone()),
+            None => groups.push(Group {
+                id,
+                pinned: false,
+                windows: vec![window.clone()],
+            }),
+        }
+    }
+    groups
+}
+
+/// The icons' target sizes (pixels, not rounded) for a pointer at `along` (its position along the dock, in the
+/// window), or none: measured against the unmagnified layout, so growing icons don't move what's under the pointer.
+/// `length` is the window's length along the dock.
+fn magnified_sizes(count: usize, size: i32, length: f64, along: Option<f64>) -> Vec<f64> {
+    let size = f64::from(size);
+    let slot = size + f64::from(GAP);
+    let start = length / 2.0 - slot * count as f64 / 2.0;
+    let hovered = along.map(|along| (along - start) / slot - 0.5);
+    (0..count)
+        .map(|index| {
+            let closeness = hovered.map_or(0.0, |hovered| {
+                (1.0 - (index as f64 - hovered).abs() / SPREAD).max(0.0)
+            });
+            size * (1.0 + 0.5 * closeness)
+        })
+        .collect()
+}
+
+/// Every icon's size on its own spring: the stepped state of the magnification, with no GTK in it.
+struct Magnifier {
+    base: i32,
+    springs: Vec<SpringValue>,
+}
+
+impl Magnifier {
+    fn new(count: usize, size: i32) -> Self {
+        Self {
+            base: size,
+            springs: (0..count)
+                .map(|_| SpringValue::new(SPRING_SETTLE, f64::from(size)))
+                .collect(),
+        }
+    }
+
+    /// Whether this is for `count` icons of `size`, else it is made again.
+    fn fits(&self, count: usize, size: i32) -> bool {
+        self.base == size && self.springs.len() == count
+    }
+
+    /// Sends every icon to its target: with `spring`, or at once when `animate` is off.
+    fn retarget(&mut self, targets: &[f64], spring: Spring, animate: bool) {
+        for (value, target) in self.springs.iter_mut().zip(targets) {
+            if animate {
+                value.go_with(spring, *target);
+            } else {
+                value.set(*target);
+            }
+        }
+    }
+
+    /// Moves on to the frame at `frame_time`; says whether any icon is still on its way.
+    fn step(&mut self, frame_time: i64) -> bool {
+        for value in &mut self.springs {
+            value.step(frame_time);
+        }
+        self.running()
+    }
+
+    fn running(&self) -> bool {
+        self.springs.iter().any(SpringValue::running)
+    }
+
+    fn sizes(&self) -> Vec<i32> {
+        self.springs
+            .iter()
+            .map(|value| value.value().round() as i32)
+            .collect()
+    }
+}
+
+/// How long one bounce of a launching icon takes, and how many it makes at most.
+const BOUNCE: Duration = Duration::from_millis(560);
+const BOUNCES: u32 = 3;
+
+/// A launching app's icon bouncing: up by a third of its size and back, [`BOUNCES`] times at most.
+struct Launch {
+    started: Option<i64>,
+    bounces: u32,
+}
+
+impl Launch {
+    fn new() -> Self {
+        Self {
+            started: None,
+            bounces: BOUNCES,
+        }
+    }
+
+    /// The app's first window is up: the bounce in the air comes down, and there is no other.
+    fn finish(&mut self, frame_time: i64) {
+        self.bounces = match self.started {
+            None => 0,
+            Some(started) => {
+                let current = (frame_time - started).max(0) as f64 / (BOUNCE.as_secs_f64() * 1e6);
+                self.bounces.min(current as u32 + 1)
+            }
+        };
+    }
+
+    /// How far up the icon is at the frame at `frame_time`, or none once the bouncing is over. A rise is the
+    /// motion curve and the fall is the same backwards.
+    fn lift(&mut self, frame_time: i64, size: f64) -> Option<f64> {
+        if self.bounces == 0 {
+            return None;
+        }
+        let started = *self.started.get_or_insert(frame_time);
+        let elapsed = (frame_time - started).max(0) as f64 / 1e6;
+        let bounce = BOUNCE.as_secs_f64();
+        if elapsed >= f64::from(self.bounces) * bounce {
+            return None;
+        }
+        let phase = (elapsed % bounce) / bounce;
+        let share = if phase < 0.5 {
+            motion::ease(2.0 * phase)
+        } else {
+            motion::ease(2.0 * (1.0 - phase))
+        };
+        Some(size / 3.0 * share)
+    }
+}
+
+/// An icon that can be drawn offset from where it is laid out: the bounce of a launching app. Only the drawing
+/// moves; nothing is measured or allocated again, so the dock's surface never changes.
+mod lift {
+    use std::cell::{Cell, RefCell};
+
+    use gtk::glib;
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct Lift {
+            pub offset: Cell<(f32, f32)>,
+            pub child: RefCell<Option<gtk::Widget>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Lift {
+            const NAME: &'static str = "AutarkDockLift";
+            type Type = super::Lift;
+            type ParentType = gtk::Widget;
+
+            fn class_init(class: &mut Self::Class) {
+                class.set_layout_manager_type::<gtk::BinLayout>();
+            }
+        }
+
+        impl ObjectImpl for Lift {
+            fn dispose(&self) {
+                if let Some(child) = self.child.take() {
+                    child.unparent();
+                }
+            }
+        }
+
+        impl WidgetImpl for Lift {
+            fn snapshot(&self, snapshot: &gtk::Snapshot) {
+                let (x, y) = self.offset.get();
+                if x == 0.0 && y == 0.0 {
+                    self.parent_snapshot(snapshot);
+                    return;
+                }
+                snapshot.save();
+                snapshot.translate(&gtk::graphene::Point::new(x, y));
+                self.parent_snapshot(snapshot);
+                snapshot.restore();
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct Lift(ObjectSubclass<imp::Lift>)
+            @extends gtk::Widget,
+            @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+    }
+
+    impl Lift {
+        pub fn new(child: &impl IsA<gtk::Widget>) -> Self {
+            let lift: Self = glib::Object::new();
+            child.set_parent(&lift);
+            *lift.imp().child.borrow_mut() = Some(child.clone().upcast());
+            lift
+        }
+
+        /// Draws the child `(x, y)` pixels from where it is.
+        pub fn set_offset(&self, x: f32, y: f32) {
+            if self.imp().offset.replace((x, y)) != (x, y) {
+                self.queue_draw();
+            }
+        }
+    }
+}
+
+use lift::Lift;
+
+/// The rectangle clicks land on (x, y, width, height) for a shown dock whose panel is at `panel` in a window of
+/// `window` size: the panel and the gap between it and the screen edge, or, while icons are moving, that and `pad`
+/// more all round, for icons that are about to grow into it.
+fn input_rect(
+    position: Position,
+    panel: (i32, i32, i32, i32),
+    window: (i32, i32),
+    pad: i32,
+) -> (i32, i32, i32, i32) {
+    let ((x, y, w, h), (width, height)) = (panel, window);
+    let (left, top) = ((x - pad).max(0), (y - pad).max(0));
+    let (right, bottom) = ((x + w + pad).min(width), (y + h + pad).min(height));
+    match position {
+        // Down to the screen edge.
+        Position::Bottom => (left, top, right - left, height - top),
+        Position::Left => (0, top, right, bottom - top),
+        Position::Right => (left, top, width - left, bottom - top),
+    }
+}
+
+/// What a plain click on an icon does.
+#[derive(Debug, PartialEq)]
+enum Click {
+    /// Start the app: it has no window, or a new one was asked for.
+    Launch,
+    Activate(u32),
+    Minimize(u32),
+}
+
+/// A click on an app's icon: it starts the app if it has no window; it brings up the app's first window if none has
+/// focus; with focus on one of several windows it goes on to the next; and with focus on its only window it puts
+/// that window away. `new_window` (middle click) always starts another.
+fn click(windows: &[Window], new_window: bool) -> Click {
+    if new_window || windows.is_empty() {
+        return Click::Launch;
+    }
+    match windows.iter().position(|window| window.activated) {
+        None => Click::Activate(windows[0].id),
+        Some(_) if windows.len() == 1 => Click::Minimize(windows[0].id),
+        Some(focused) => Click::Activate(windows[(focused + 1) % windows.len()].id),
+    }
+}
+
+/// The longest title shown in a tooltip or a menu.
+const TITLE_WIDTH: usize = 48;
+/// The most windows a tooltip lists before it counts the rest.
+const TOOLTIP_WINDOWS: usize = 8;
+
+/// A window's title for a label: cut to [`TITLE_WIDTH`] characters, with a note if it is put away.
+fn window_label(window: &Window) -> String {
+    let title = if window.title.is_empty() {
+        window.app_id.as_str()
+    } else {
+        window.title.as_str()
+    };
+    let mut label: String = title.chars().take(TITLE_WIDTH).collect();
+    if title.chars().count() > TITLE_WIDTH {
+        label.push('…');
+    }
+    if window.minimized {
+        label.push_str(" (minimised)");
+    }
+    label
+}
+
+/// The app's name, then a line for each window's title when it has any.
+fn tooltip(name: &str, windows: &[Window]) -> String {
+    let mut text = name.to_owned();
+    for window in windows.iter().take(TOOLTIP_WINDOWS) {
+        text.push('\n');
+        text.push_str(if window.activated { "▸ " } else { "• " });
+        text.push_str(&window_label(window));
+    }
+    if windows.len() > TOOLTIP_WINDOWS {
+        text.push_str(&format!("\n+ {} more", windows.len() - TOOLTIP_WINDOWS));
+    }
+    text
+}
+
+/// Whether the desktop is in the Frost look now.
+fn frost() -> bool {
+    autark_common::theme::look().theme.design == autark_common::theme::Design::Frost
+}
+
 fn load_css() {
     autark_common::theme::install(include_str!("dock.css"));
+    // Frost's rules, which only apply under the `frost` class (see `Dock::arrange`).
+    autark_common::theme::install(include_str!("frost.css"));
+}
+
+/// The desktop file name for a pinned entry, which may leave off the `.desktop`.
+fn desktop_file_id(pinned: &str) -> String {
+    if pinned.ends_with(".desktop") {
+        pinned.to_string()
+    } else {
+        format!("{pinned}.desktop")
+    }
+}
+
+/// The installed app with this desktop file name.
+fn find_installed(installed: &[gio::AppInfo], id: &str) -> Option<gio::AppInfo> {
+    installed
+        .iter()
+        .find(|info| info.id().is_some_and(|known| known == id))
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHILD: &str = "AUTARK_TEST_DOCK_CHILD";
+
+    /// Frame times at `hz` from 1 s, in microseconds.
+    fn frames(hz: f64) -> impl Iterator<Item = i64> {
+        (0..).map(move |n| 1_000_000 + (f64::from(n) * 1e6 / hz).round() as i64)
+    }
+
+    #[test]
+    fn with_no_pointer_every_icon_is_its_size() {
+        assert_eq!(magnified_sizes(5, 48, 600.0, None), vec![48.0; 5]);
+    }
+
+    #[test]
+    fn the_icon_under_the_pointer_grows_by_half_and_its_neighbours_less() {
+        // Five 48 px icons with 8 px gaps are 280 px wide, centred in 600: the middle icon is at 300.
+        let sizes = magnified_sizes(5, 48, 600.0, Some(300.0));
+        assert!((sizes[2] - 72.0).abs() < 1e-9, "{sizes:?}");
+        assert!(sizes[1] > 48.0 && sizes[1] < sizes[2], "{sizes:?}");
+        assert!((sizes[1] - sizes[3]).abs() < 1e-9, "symmetric: {sizes:?}");
+        assert!(sizes[0] >= 48.0 && sizes[0] < sizes[1], "{sizes:?}");
+        // Far away from the dock nothing grows.
+        assert_eq!(magnified_sizes(5, 48, 600.0, Some(5.0)), vec![48.0; 5]);
+    }
+
+    #[test]
+    fn the_icons_follow_the_pointer_over_frames_and_settle_back_after_it_leaves() {
+        let mut magnifier = Magnifier::new(5, 48);
+        assert!(!magnifier.running());
+        assert!(!magnifier.step(1_000_000), "at rest nothing steps");
+        magnifier.retarget(
+            &magnified_sizes(5, 48, 600.0, Some(300.0)),
+            SPRING_FOLLOW,
+            true,
+        );
+        assert!(magnifier.running());
+        assert_eq!(magnifier.sizes(), vec![48; 5], "it has not moved yet");
+        let mut times = frames(144.0);
+        let (mut moving, mut last) = (0, 48);
+        let mut frames_taken = 0;
+        for time in times.by_ref() {
+            let more = magnifier.step(time);
+            let middle = magnifier.sizes()[2];
+            assert!(middle >= last && middle <= 72, "{middle} after {last}");
+            if middle != last {
+                moving += 1;
+            }
+            last = middle;
+            frames_taken += 1;
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(magnifier.sizes()[2], 72);
+        assert!(moving >= 8, "{moving} frames with a new size");
+        assert!(frames_taken < 72, "settled in {frames_taken} frames");
+        // The pointer leaves: back to its size with the settling spring, never below it.
+        magnifier.retarget(&magnified_sizes(5, 48, 600.0, None), SPRING_SETTLE, true);
+        let mut taken = 0;
+        let mut now = 0;
+        for time in times {
+            let more = magnifier.step(time);
+            for size in magnifier.sizes() {
+                assert!(size >= 48, "{size}");
+            }
+            taken += 1;
+            now = time;
+            if !more {
+                break;
+            }
+        }
+        assert!(now > 0 && taken > 10, "it eased back over {taken} frames");
+        assert_eq!(magnifier.sizes(), vec![48; 5]);
+        assert!(!magnifier.running(), "nothing ticks once it is back");
+    }
+
+    #[test]
+    fn a_target_changed_halfway_carries_on_from_where_the_icon_is() {
+        let mut magnifier = Magnifier::new(5, 48);
+        magnifier.retarget(
+            &magnified_sizes(5, 48, 600.0, Some(300.0)),
+            SPRING_FOLLOW,
+            true,
+        );
+        let mut times = frames(144.0);
+        for _ in 0..6 {
+            magnifier.step(times.next().unwrap());
+        }
+        let before = magnifier.sizes();
+        assert!(before[2] > 48 && before[2] < 72);
+        magnifier.retarget(
+            &magnified_sizes(5, 48, 600.0, Some(220.0)),
+            SPRING_FOLLOW,
+            true,
+        );
+        assert_eq!(magnifier.sizes(), before, "no jump when the target moves");
+    }
+
+    #[test]
+    fn without_motion_the_icons_jump_to_their_sizes_and_nothing_runs() {
+        let mut magnifier = Magnifier::new(5, 48);
+        magnifier.retarget(
+            &magnified_sizes(5, 48, 600.0, Some(300.0)),
+            SPRING_FOLLOW,
+            false,
+        );
+        assert!(!magnifier.running());
+        assert_eq!(magnifier.sizes()[2], 72);
+    }
+
+    #[test]
+    fn a_launching_icon_bounces_a_third_of_its_size_three_times_and_stops() {
+        let mut launch = Launch::new();
+        let size = 48.0;
+        let mut lifts = Vec::new();
+        for time in frames(144.0) {
+            match launch.lift(time, size) {
+                Some(lift) => lifts.push(((time - 1_000_000) as f64 / 1000.0, lift)),
+                None => break,
+            }
+        }
+        let (end, _) = *lifts.last().unwrap();
+        assert!((1670.0..=1690.0).contains(&end), "over at {end} ms");
+        let peak = lifts.iter().map(|&(_, lift)| lift).fold(0.0, f64::max);
+        assert!((peak - 16.0).abs() < 0.2, "peak {peak}");
+        assert!(lifts.iter().all(|&(_, lift)| lift >= 0.0));
+        // Three peaks, one per 560 ms, at the middle of each.
+        for bounce in 0..3 {
+            let middle = f64::from(bounce) * 560.0 + 280.0;
+            let near = lifts
+                .iter()
+                .min_by(|a, b| (a.0 - middle).abs().total_cmp(&(b.0 - middle).abs()))
+                .unwrap();
+            assert!(near.1 > 15.5, "bounce {bounce}: {near:?}");
+        }
+        // Down on the ground between them.
+        let between = lifts
+            .iter()
+            .min_by(|a, b| (a.0 - 560.0).abs().total_cmp(&(b.0 - 560.0).abs()))
+            .unwrap();
+        assert!(between.1 < 0.5, "{between:?}");
+        // Rising is the ease curve, falling is the same backwards.
+        let rise = lifts.iter().find(|&&(time, _)| time >= 70.0).unwrap();
+        let fall = lifts.iter().find(|&&(time, _)| time >= 490.0).unwrap();
+        assert!(
+            (rise.1 / 16.0 - motion::ease((rise.0 / 280.0).min(1.0))).abs() < 0.02,
+            "{rise:?}"
+        );
+        assert!(
+            (fall.1 / 16.0 - motion::ease(((560.0 - fall.0) / 280.0).min(1.0))).abs() < 0.02,
+            "{fall:?}"
+        );
+    }
+
+    #[test]
+    fn a_bounce_in_the_air_comes_down_when_the_window_appears_and_none_follows() {
+        let mut launch = Launch::new();
+        let mut times = frames(144.0);
+        let mut last = None;
+        // A window appears 700 ms in: the second bounce is in its rising half.
+        let mut over = None;
+        for time in times.by_ref() {
+            let elapsed = (time - 1_000_000) / 1000;
+            if elapsed >= 700 {
+                launch.finish(time);
+                last = Some(time);
+                break;
+            }
+            launch.lift(time, 48.0).expect("still bouncing");
+        }
+        for time in times {
+            if launch.lift(time, 48.0).is_none() {
+                over = Some((time - 1_000_000) as f64 / 1000.0);
+                break;
+            }
+        }
+        let over = over.expect("it ends");
+        assert!(last.is_some());
+        assert!((1110.0..=1130.0).contains(&over), "ends at {over} ms");
+        // Before the first frame: no bounce at all.
+        let mut early = Launch::new();
+        early.finish(1_000_000);
+        assert_eq!(early.lift(1_000_000, 48.0), None);
+    }
+
+    #[test]
+    fn clicks_land_on_the_dock_and_on_a_pad_around_it_while_icons_move() {
+        let window = (800, 100);
+        let panel = (200, 40, 400, 60);
+        assert_eq!(
+            input_rect(Position::Bottom, panel, window, 0),
+            (200, 40, 400, 60)
+        );
+        assert_eq!(
+            input_rect(Position::Bottom, panel, window, 24),
+            (176, 16, 448, 84)
+        );
+        // Never outside the window.
+        assert_eq!(
+            input_rect(Position::Bottom, (10, 5, 780, 95), window, 24),
+            (0, 0, 800, 100)
+        );
+        // Along a side: from the screen edge to the panel's far side, and the pad along and across.
+        let tall = (100, 800);
+        assert_eq!(
+            input_rect(Position::Left, (8, 200, 60, 400), tall, 0),
+            (0, 200, 68, 400)
+        );
+        assert_eq!(
+            input_rect(Position::Left, (8, 200, 60, 400), tall, 24),
+            (0, 176, 92, 448)
+        );
+        assert_eq!(
+            input_rect(Position::Right, (32, 200, 60, 400), tall, 0),
+            (32, 200, 68, 400)
+        );
+        assert_eq!(
+            input_rect(Position::Right, (32, 200, 60, 400), tall, 24),
+            (8, 176, 92, 448)
+        );
+    }
+
+    #[test]
+    fn a_hidden_dock_takes_the_pointer_on_a_strip_along_its_edge() {
+        assert_eq!(
+            hidden_rect(Position::Bottom, (1920, 108)),
+            Some((0, 106, 1920, 2))
+        );
+        assert_eq!(
+            hidden_rect(Position::Left, (108, 1080)),
+            Some((0, 0, 2, 1080))
+        );
+        assert_eq!(
+            hidden_rect(Position::Right, (108, 1080)),
+            Some((106, 0, 2, 1080))
+        );
+        // Before the compositor has given the surface a size there is no strip, rather than an empty region.
+        assert_eq!(hidden_rect(Position::Bottom, (0, 0)), None);
+        assert_eq!(hidden_rect(Position::Bottom, (1920, 0)), None);
+    }
+
+    #[test]
+    fn the_hidden_dock_has_something_painted_or_the_compositor_never_maps_it() {
+        // A window with nothing painted gets no buffer, so Wayfire never maps it and its strip never sees the
+        // pointer. The strip along the edge is painted nearly clear (see `Dock::arrange`).
+        let rule = include_str!("dock.css")
+            .split('}')
+            .find(|rule| rule.contains(".edge"))
+            .expect("a rule for the edge strip");
+        let alpha: f64 = rule
+            .split("rgba(")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|colour| colour.split(',').nth(3))
+            .and_then(|alpha| alpha.trim().parse().ok())
+            .expect("a colour with an alpha");
+        assert!(alpha > 0.0 && alpha <= 0.05, "{alpha}");
+    }
+
+    #[test]
+    fn pinned_names_may_leave_off_the_extension() {
+        assert_eq!(desktop_file_id("ubuntu-firefox"), "ubuntu-firefox.desktop");
+        assert_eq!(
+            desktop_file_id("ubuntu-firefox.desktop"),
+            "ubuntu-firefox.desktop"
+        );
+    }
+
+    fn window(id: u32, app_id: &str, title: &str) -> Window {
+        Window {
+            id,
+            app_id: app_id.to_owned(),
+            title: title.to_owned(),
+            ..Window::default()
+        }
+    }
+
+    fn pins(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_window_joins_the_pinned_app_named_by_its_app_id() {
+        let windows = [
+            window(1, "org.gnome.Nautilus", ""),
+            window(2, "firefox", ""),
+        ];
+        let groups = group(
+            &pins(&["firefox.desktop", "org.gnome.Nautilus.desktop"]),
+            &windows,
+            |_| None,
+        );
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].windows, [window(2, "firefox", "")]);
+        assert_eq!(groups[1].windows, [window(1, "org.gnome.Nautilus", "")]);
+        assert!(groups.iter().all(|group| group.pinned));
+    }
+
+    #[test]
+    fn the_case_of_the_app_id_does_not_matter_for_a_pinned_app() {
+        let groups = group(
+            &pins(&["firefox.desktop"]),
+            &[window(1, "Firefox", "")],
+            |_| None,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, "firefox.desktop");
+        assert_eq!(groups[0].windows.len(), 1);
+    }
+
+    #[test]
+    fn an_app_id_that_is_not_a_file_name_goes_through_the_resolver() {
+        let windows = [window(1, "Navigator", "")];
+        let groups = group(&pins(&["firefox.desktop"]), &windows, |app_id| {
+            (app_id == "Navigator").then(|| "firefox.desktop".to_owned())
+        });
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].windows.len(), 1);
+    }
+
+    #[test]
+    fn other_running_apps_follow_the_pinned_ones_and_share_an_icon_per_app() {
+        let windows = [
+            window(1, "gimp", "a"),
+            window(2, "firefox", "b"),
+            window(3, "gimp", "c"),
+            window(4, "", "untitled"),
+        ];
+        let groups = group(&pins(&["firefox.desktop"]), &windows, |_| None);
+        let ids: Vec<&str> = groups.iter().map(|group| group.id.as_str()).collect();
+        assert_eq!(ids, ["firefox.desktop", "gimp"]);
+        assert!(groups[0].pinned && !groups[1].pinned);
+        assert_eq!(groups[1].windows.len(), 2);
+    }
+
+    #[test]
+    fn a_pinned_app_with_no_window_still_has_its_icon() {
+        let groups = group(&pins(&["firefox.desktop"]), &[], |_| None);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].windows.is_empty());
+    }
+
+    /// The selectors of a stylesheet: what comes before each `{`, with comments left out.
+    fn selectors(css: &str) -> Vec<String> {
+        let mut plain = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            plain.push_str(&rest[..start]);
+            rest = rest[start..]
+                .split_once("*/")
+                .map_or("", |(_, after)| after);
+        }
+        plain.push_str(rest);
+        plain
+            .split('}')
+            .filter_map(|rule| rule.split_once('{'))
+            .map(|(selector, _)| selector.trim().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn frosts_rules_only_apply_under_its_class() {
+        // Linen's dock is dock.css alone: nothing in frost.css may reach it, so every selector says `.frost`.
+        let found = selectors(include_str!("frost.css"));
+        assert!(found.len() >= 4, "{found:?}");
+        for selector in found {
+            assert!(
+                selector.split(',').all(|one| one.contains(".frost")),
+                "{selector} would apply to Linen's dock"
+            );
+        }
+    }
+
+    #[test]
+    fn frosts_sheet_uses_tokens_and_lengths_that_exist() {
+        use autark_common::theme::{Design, Palette, lengths};
+        let css = include_str!("frost.css");
+        let palette = Palette::frost(false, "blue", false, true);
+        let tokens: Vec<&str> = palette.tokens().iter().map(|(name, _)| *name).collect();
+        let variables = lengths(Design::Frost);
+        for part in css.split('@').skip(1) {
+            let name: String = part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            assert!(tokens.contains(&name.as_str()), "@{name} is not a token");
+        }
+        for part in css.split("var(--").skip(1) {
+            let name: String = part.chars().take_while(|c| *c != ')').collect();
+            assert!(
+                variables.contains(&format!("--{name}:")),
+                "--{name} is not a variable"
+            );
+        }
+    }
+
+    fn focused(mut window: Window) -> Window {
+        window.activated = true;
+        window
+    }
+
+    #[test]
+    fn clicks_launch_focus_cycle_or_put_away() {
+        assert_eq!(click(&[], false), Click::Launch);
+        let (a, b) = (window(1, "x", ""), window(2, "x", ""));
+        assert_eq!(click(&[a.clone(), b.clone()], true), Click::Launch);
+        // No window has focus: the first comes up.
+        assert_eq!(click(&[a.clone(), b.clone()], false), Click::Activate(1));
+        // One of several has focus: the next.
+        assert_eq!(
+            click(&[focused(a.clone()), b.clone()], false),
+            Click::Activate(2)
+        );
+        assert_eq!(click(&[a.clone(), focused(b)], false), Click::Activate(1));
+        // The only window has focus: it goes away.
+        assert_eq!(click(&[focused(a)], false), Click::Minimize(1));
+    }
+
+    #[test]
+    fn a_tooltip_lists_the_titles() {
+        let mut away = window(2, "x", "Notes");
+        away.minimized = true;
+        let text = tooltip("Editor", &[focused(window(1, "x", "main.rs")), away]);
+        assert_eq!(text, "Editor\n▸ main.rs\n• Notes (minimised)");
+        assert_eq!(tooltip("Editor", &[]), "Editor");
+    }
+
+    #[test]
+    fn long_titles_are_cut_and_the_rest_counted() {
+        let long = "x".repeat(TITLE_WIDTH + 10);
+        assert_eq!(
+            window_label(&window(1, "x", &long)),
+            format!("{}…", "x".repeat(TITLE_WIDTH))
+        );
+        assert_eq!(window_label(&window(1, "gimp", "")), "gimp");
+        let many: Vec<Window> = (0..TOOLTIP_WINDOWS as u32 + 3)
+            .map(|i| window(i, "x", "w"))
+            .collect();
+        assert!(tooltip("X", &many).ends_with("\n+ 3 more"));
+    }
+
+    /// GIO reads `$XDG_DATA_HOME` once per process, so this runs `pinned_in_a_fresh_process` with a folder of its own.
+    #[test]
+    fn exported_apps_in_the_users_applications_folder_can_be_pinned() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("dock-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("data/applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(root.join("system")).unwrap();
+        // What distrobox-export and autark-box.sh write, with /bin/sh as the program (GIO leaves out an entry whose program
+        // is not there).
+        for (file, name) in [
+            ("ubuntu-firefox.desktop", "Firefox (on ubuntu)"),
+            ("untrusted-viber.desktop", "Viber"),
+        ] {
+            let text = format!(
+                "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/sh %u\nIcon=application-x-executable\n"
+            );
+            std::fs::write(apps.join(file), text).unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::pinned_in_a_fresh_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_DATA_DIRS", root.join("system"))
+            .env_remove("XDG_CURRENT_DESKTOP")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    fn pinned_in_a_fresh_process() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let installed = gio::AppInfo::all();
+        for (pinned, name) in [
+            ("ubuntu-firefox", "Firefox (on ubuntu)"),
+            ("untrusted-viber.desktop", "Viber"),
+        ] {
+            let app = find_installed(&installed, &desktop_file_id(pinned))
+                .unwrap_or_else(|| panic!("{pinned} is not found"));
+            assert_eq!(app.display_name(), name);
+        }
+        assert!(find_installed(&installed, "not-installed.desktop").is_none());
+    }
 }

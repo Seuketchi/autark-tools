@@ -1,0 +1,17 @@
+[package]
+name = "autark-vpn-helper"
+description = "Root helper that connects a user's own OpenVPN profiles for the GUI, after polkit agrees, and asks the GUI for logins and codes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-io = "2.6.0"
+blocking = "1.7.0"
+futures-util = "0.3.34"
+rustix = { version = "1.1.5", features = ["fs", "process"] }
+zbus = "6.0.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

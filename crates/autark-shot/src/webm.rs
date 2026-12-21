@@ -28,7 +28,12 @@ struct Cluster {
 
 impl Writer {
     /// `audio` is an Opus header (see `opus::Encoder::head`) and its pre-skip, if there's a second track.
-    pub fn create(path: &Path, width: u32, height: u32, audio: Option<(&[u8], u16)>) -> io::Result<Self> {
+    pub fn create(
+        path: &Path,
+        width: u32,
+        height: u32,
+        audio: Option<(&[u8], u16)>,
+    ) -> io::Result<Self> {
         let mut file = File::create(path)?;
         let mut header = Vec::new();
         let mut ebml = Vec::new();
@@ -41,7 +46,9 @@ impl Writer {
         uint(&mut ebml, &[0x42, 0x85], 2);
         master(&mut header, &[0x1A, 0x45, 0xDF, 0xA3], &ebml);
         // A segment of unknown length, as a recording that may be cut short needs.
-        header.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        header.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
         let segment = header.len() as u64;
 
         let mut info = Vec::new();
@@ -77,7 +84,11 @@ impl Writer {
             uint(&mut entry, &[0x83], 2);
             text(&mut entry, &[0x86], "A_OPUS");
             master(&mut entry, &[0x63, 0xA2], head);
-            uint(&mut entry, &[0x56, 0xAA], u64::from(pre_skip) * 1_000_000_000 / 48_000);
+            uint(
+                &mut entry,
+                &[0x56, 0xAA],
+                u64::from(pre_skip) * 1_000_000_000 / 48_000,
+            );
             uint(&mut entry, &[0x56, 0xBB], 80_000_000);
             master(&mut entry, &[0xE1], &sound);
             master(&mut tracks, &[0xAE], &entry);
@@ -85,7 +96,14 @@ impl Writer {
         master(&mut header, &[0x16, 0x54, 0xAE, 0x6B], &tracks);
 
         file.write_all(&header)?;
-        Ok(Self { file, segment, duration_at, cluster: None, cues: Vec::new(), last: 0 })
+        Ok(Self {
+            file,
+            segment,
+            duration_at,
+            cluster: None,
+            cues: Vec::new(),
+            last: 0,
+        })
     }
 
     /// Adds a video frame shown at `pts` milliseconds. A key frame starts a new cluster, which the seek index points at.
@@ -100,10 +118,18 @@ impl Writer {
 
     fn block(&mut self, track: u8, pts: i64, key: bool, data: &[u8]) -> io::Result<()> {
         let starts = track == 1 && key;
-        if self.cluster.as_ref().is_some_and(|cluster| starts || pts - cluster.start > CLUSTER_MS) {
+        if self
+            .cluster
+            .as_ref()
+            .is_some_and(|cluster| starts || pts - cluster.start > CLUSTER_MS)
+        {
             self.flush_cluster()?;
         }
-        let cluster = self.cluster.get_or_insert_with(|| Cluster { start: pts, key: starts, blocks: Vec::new() });
+        let cluster = self.cluster.get_or_insert_with(|| Cluster {
+            start: pts,
+            key: starts,
+            blocks: Vec::new(),
+        });
         let mut block = vec![0x80 | track];
         block.extend_from_slice(&((pts - cluster.start) as i16).to_be_bytes());
         block.push(if key || track == 2 { 0x80 } else { 0 });
@@ -114,7 +140,9 @@ impl Writer {
     }
 
     fn flush_cluster(&mut self) -> io::Result<()> {
-        let Some(cluster) = self.cluster.take() else { return Ok(()) };
+        let Some(cluster) = self.cluster.take() else {
+            return Ok(());
+        };
         let position = self.file.stream_position()? - self.segment;
         if cluster.key {
             self.cues.push((cluster.start, position));
@@ -144,7 +172,8 @@ impl Writer {
         master(&mut cues, &[0x1C, 0x53, 0xBB, 0x6B], &points);
         self.file.write_all(&cues)?;
         self.file.seek(SeekFrom::Start(self.duration_at))?;
-        self.file.write_all(&((self.last + frame_ms) as f64).to_be_bytes())?;
+        self.file
+            .write_all(&((self.last + frame_ms) as f64).to_be_bytes())?;
         self.file.flush()
     }
 }
@@ -176,7 +205,9 @@ mod tests {
     use super::*;
 
     fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        haystack.windows(needle.len()).position(|window| window == needle)
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
     }
 
     #[test]
@@ -185,12 +216,18 @@ mod tests {
         uint(&mut out, &[0xB0], 0);
         uint(&mut out, &[0xB0], 1920);
         uint(&mut out, &[0xB0], 1_000_000);
-        assert_eq!(out, [0xB0, 0x81, 0, 0xB0, 0x82, 0x07, 0x80, 0xB0, 0x83, 0x0F, 0x42, 0x40]);
+        assert_eq!(
+            out,
+            [
+                0xB0, 0x81, 0, 0xB0, 0x82, 0x07, 0x80, 0xB0, 0x83, 0x0F, 0x42, 0x40
+            ]
+        );
     }
 
     #[test]
     fn a_recording_has_its_parts_and_its_duration() {
-        let path = std::env::temp_dir().join(format!("autark-shot-webm-{}.webm", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("autark-shot-webm-{}.webm", std::process::id()));
         let mut writer = Writer::create(&path, 640, 480, Some((b"OpusHead-test", 312))).unwrap();
         writer.frame(0, true, b"key-one").unwrap();
         writer.sound(10, b"audio-one").unwrap();
@@ -200,16 +237,35 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(bytes[..4], [0x1A, 0x45, 0xDF, 0xA3]);
-        for part in [&b"webm"[..], b"V_VP8", b"A_OPUS", b"OpusHead-test", b"audio-one", b"key-one", b"delta", b"key-two"] {
-            assert!(find(&bytes, part).is_some(), "{}", String::from_utf8_lossy(part));
+        for part in [
+            &b"webm"[..],
+            b"V_VP8",
+            b"A_OPUS",
+            b"OpusHead-test",
+            b"audio-one",
+            b"key-one",
+            b"delta",
+            b"key-two",
+        ] {
+            assert!(
+                find(&bytes, part).is_some(),
+                "{}",
+                String::from_utf8_lossy(part)
+            );
         }
         // Two clusters, as the second key frame starts one, and a seek index with a point for each.
-        let clusters = bytes.windows(4).filter(|window| *window == [0x1F, 0x43, 0xB6, 0x75]).count();
+        let clusters = bytes
+            .windows(4)
+            .filter(|window| *window == [0x1F, 0x43, 0xB6, 0x75])
+            .count();
         assert_eq!(clusters, 2);
         assert!(find(&bytes, &[0x1C, 0x53, 0xBB, 0x6B]).is_some());
         // The duration was patched in after the info block's id and size: 66 + 33 ms.
         let info = find(&bytes, &[0x15, 0x49, 0xA9, 0x66]).unwrap();
         let at = find(&bytes[info..], &[0x44, 0x89, 0x88]).unwrap() + info + 3;
-        assert_eq!(f64::from_be_bytes(bytes[at..at + 8].try_into().unwrap()), 99.0);
+        assert_eq!(
+            f64::from_be_bytes(bytes[at..at + 8].try_into().unwrap()),
+            99.0
+        );
     }
 }

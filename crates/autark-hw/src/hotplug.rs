@@ -22,36 +22,60 @@ pub fn parse_events(text: &str) -> Vec<Event> {
             continue;
         }
         let mut words = line.split_whitespace();
-        let Some(_origin) = words.next() else { continue };
+        let Some(_origin) = words.next() else {
+            continue;
+        };
         // A real event has its time in brackets next; the monitor's own introduction ("UDEV - the event which…") doesn't.
         if !words.next().is_some_and(|time| time.starts_with('[')) {
             continue;
         }
         let Some(action) = words.next() else { continue };
-        let subsystem = line.rsplit_once('(').and_then(|(_, rest)| rest.strip_suffix(')')).unwrap_or("").to_owned();
-        events.push(Event { action: action.to_owned(), subsystem });
+        let subsystem = line
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .unwrap_or("")
+            .to_owned();
+        events.push(Event {
+            action: action.to_owned(),
+            subsystem,
+        });
     }
     events
 }
 
 /// Whether an event could mean new hardware worth a second look: something added or removed on the buses that carry it.
 pub fn worth_a_look(event: &Event) -> bool {
-    matches!(event.action.as_str(), "add" | "remove") && matches!(event.subsystem.as_str(), "usb" | "pci" | "thunderbolt" | "bluetooth" | "drm")
+    matches!(event.action.as_str(), "add" | "remove")
+        && matches!(
+            event.subsystem.as_str(),
+            "usb" | "pci" | "thunderbolt" | "bluetooth" | "drm"
+        )
 }
 
 /// What identifies a problem, so the same one isn't announced twice: the device, and what's wrong.
 pub fn key(finding: &Finding) -> String {
-    format!("{}|{}|{:?}|{}", finding.device.address, finding.device.id, finding.status, finding.missing_firmware.join(","))
+    format!(
+        "{}|{}|{:?}|{}",
+        finding.device.address,
+        finding.device.id,
+        finding.status,
+        finding.missing_firmware.join(",")
+    )
 }
 
 /// The problems in `now` that weren't in `before`.
 pub fn newly_wrong<'a>(before: &HashSet<String>, now: &'a [Finding]) -> Vec<&'a Finding> {
-    now.iter().filter(|finding| finding.is_problem() && !before.contains(&key(finding))).collect()
+    now.iter()
+        .filter(|finding| finding.is_problem() && !before.contains(&key(finding)))
+        .collect()
 }
 
 /// The keys of every current problem, to compare the next look against.
 pub fn problem_keys(now: &[Finding]) -> HashSet<String> {
-    now.iter().filter(|finding| finding.is_problem()).map(key).collect()
+    now.iter()
+        .filter(|finding| finding.is_problem())
+        .map(key)
+        .collect()
 }
 
 #[cfg(test)]
@@ -75,10 +99,19 @@ UDEV  [1240.001] remove   /devices/virtual/net/tun0 (net)
 ";
         let events = parse_events(text);
         assert_eq!(events.len(), 3, "{events:?}");
-        assert_eq!(events[0], Event { action: "add".into(), subsystem: "usb".into() });
+        assert_eq!(
+            events[0],
+            Event {
+                action: "add".into(),
+                subsystem: "usb".into()
+            }
+        );
         assert!(worth_a_look(&events[0]));
         assert!(!worth_a_look(&events[1]), "a bind isn't new hardware");
-        assert!(!worth_a_look(&events[2]), "a network interface isn't a device to look at");
+        assert!(
+            !worth_a_look(&events[2]),
+            "a network interface isn't a device to look at"
+        );
     }
 
     fn finding(address: &str, status: Status, firmware: &[&str]) -> Finding {
@@ -102,12 +135,23 @@ UDEV  [1240.001] remove   /devices/virtual/net/tun0 (net)
 
     #[test]
     fn only_a_problem_that_is_new_is_announced() {
-        let before_findings = [finding("1-1", Status::NoDriver, &[]), finding("1-2", Status::Working, &[])];
+        let before_findings = [
+            finding("1-1", Status::NoDriver, &[]),
+            finding("1-2", Status::Working, &[]),
+        ];
         let before = problem_keys(&before_findings);
         assert_eq!(before.len(), 1);
-        let now = [finding("1-1", Status::NoDriver, &[]), finding("1-2", Status::Working, &[]), finding("1-3", Status::NoDriver, &[]), finding("1-4", Status::Working, &["x.bin"])];
+        let now = [
+            finding("1-1", Status::NoDriver, &[]),
+            finding("1-2", Status::Working, &[]),
+            finding("1-3", Status::NoDriver, &[]),
+            finding("1-4", Status::Working, &["x.bin"]),
+        ];
         let new = newly_wrong(&before, &now);
-        let addresses: Vec<&str> = new.iter().map(|finding| finding.device.address.as_str()).collect();
+        let addresses: Vec<&str> = new
+            .iter()
+            .map(|finding| finding.device.address.as_str())
+            .collect();
         assert_eq!(addresses, ["1-3", "1-4"]);
         // Looked at again with nothing changed, nothing is new.
         assert!(newly_wrong(&problem_keys(&now), &now).is_empty());

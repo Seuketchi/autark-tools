@@ -19,7 +19,10 @@ struct Account {
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Users & Accounts", Some("Changing an account asks for your password.")));
+    column.append(&ui::title(
+        "Users & Accounts",
+        Some("Changing an account asks for your password."),
+    ));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
@@ -37,7 +40,10 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
     let admins = administrators();
     let shells = shells();
     let accounts = accounts();
-    let mut ordered: Vec<&Account> = accounts.iter().filter(|account| account.name == me).collect();
+    let mut ordered: Vec<&Account> = accounts
+        .iter()
+        .filter(|account| account.name == me)
+        .collect();
     ordered.extend(accounts.iter().filter(|account| account.name != me));
     for account in ordered {
         let yours = account.name == me;
@@ -48,40 +54,87 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
         };
 
         let name_field = ui::field(&account.full_name, 24, {
-            let (name, old, status, refresh) = (account.name.clone(), account.full_name.clone(), status.clone(), refresh.clone());
+            let (name, old, status, refresh) = (
+                account.name.clone(),
+                account.full_name.clone(),
+                status.clone(),
+                refresh.clone(),
+            );
             move |text| {
                 let text = text.trim();
                 if text == old {
                     return true;
                 }
-                if text.len() > 60 || text.chars().any(|c| c.is_control() || matches!(c, ':' | ',' | '=' | '\\' | '"')) {
+                if text.len() > 60
+                    || text
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, ':' | ',' | '=' | '\\' | '"'))
+                {
                     return false;
                 }
                 let refresh = refresh.clone();
-                privileged::apply(&status.clone(), "change the name", &["user-fullname", &name, text], None, &status, move |_| refresh());
+                privileged::apply(
+                    &status.clone(),
+                    "change the name",
+                    &["user-fullname", &name, text],
+                    None,
+                    &status,
+                    move |_| refresh(),
+                );
                 true
             }
         });
         name_field.set_placeholder_text(Some(&account.name));
-        group.append(&ui::row("Full name", Some(&format!("Login name: {}", account.name)), &name_field));
+        group.append(&ui::row(
+            "Full name",
+            Some(&format!("Login name: {}", account.name)),
+            &name_field,
+        ));
 
         let admin = ui::switch(admins.contains(&account.name), {
             let (name, status, refresh) = (account.name.clone(), status.clone(), refresh.clone());
             move |on| {
                 let refresh = refresh.clone();
-                privileged::apply(&status.clone(), "change what the account can do", &["user-admin", &name, if on { "yes" } else { "no" }], None, &status, move |_| refresh());
+                privileged::apply(
+                    &status.clone(),
+                    "change what the account can do",
+                    &["user-admin", &name, if on { "yes" } else { "no" }],
+                    None,
+                    &status,
+                    move |_| refresh(),
+                );
             }
         });
         admin.set_sensitive(!yours);
-        group.append(&ui::row("Administrator", Some(if yours { "You can't change your own while logged in" } else { "Can use su and sudo, and change other accounts" }), &admin));
+        group.append(&ui::row(
+            "Administrator",
+            Some(if yours {
+                "You can't change your own while logged in"
+            } else {
+                "Can use su and sudo, and change other accounts"
+            }),
+            &admin,
+        ));
 
-        let options: Vec<(&str, &str)> = shells.iter().map(|shell| (shell.as_str(), shell.as_str())).collect();
+        let options: Vec<(&str, &str)> = shells
+            .iter()
+            .map(|shell| (shell.as_str(), shell.as_str()))
+            .collect();
         group.append(&ui::row(
             "Shell",
             None,
             &ui::choice(&options, &account.shell, {
                 let (name, status) = (account.name.clone(), status.clone());
-                move |shell| privileged::apply(&status.clone(), "change the shell", &["user-shell", &name, shell], None, &status, |_| {})
+                move |shell| {
+                    privileged::apply(
+                        &status.clone(),
+                        "change the shell",
+                        &["user-shell", &name, shell],
+                        None,
+                        &status,
+                        |_| {},
+                    )
+                }
             }),
         ));
 
@@ -98,16 +151,31 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
                 move |button| {
                     let (name, status) = (name.clone(), status.clone());
                     let parent = button.root().and_downcast::<gtk::Window>();
-                    form(parent.as_ref(), &format!("New password for {name}"), "", &[("New password", true), ("Again", true)], None, "Change password", {
-                        let parent = parent.clone();
-                        move |values, _| {
-                            check_password(&values[0], &values[1])?;
-                            let widget = status.clone();
-                            let _ = &parent;
-                            privileged::apply(&widget, "change the password", &["user-password", &name], Some(Zeroizing::new(values[0].clone())), &status, |_| {});
-                            Ok(())
-                        }
-                    });
+                    form(
+                        parent.as_ref(),
+                        &format!("New password for {name}"),
+                        "",
+                        &[("New password", true), ("Again", true)],
+                        None,
+                        "Change password",
+                        {
+                            let parent = parent.clone();
+                            move |values, _| {
+                                check_password(&values[0], &values[1])?;
+                                let widget = status.clone();
+                                let _ = &parent;
+                                privileged::apply(
+                                    &widget,
+                                    "change the password",
+                                    &["user-password", &name],
+                                    Some(Zeroizing::new(values[0].clone())),
+                                    &status,
+                                    |_| {},
+                                );
+                                Ok(())
+                            }
+                        },
+                    );
                 }
             }));
             actions.append(&ui::button("Remove account…", {
@@ -124,7 +192,15 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
             }));
         }
         group.append(&ui::row("Password and account", None, &actions));
-        body.append(&ui::section(&if yours { format!("You · {}", account.name) } else { account.name.clone() }, None, &group));
+        body.append(&ui::section(
+            &if yours {
+                format!("You · {}", account.name)
+            } else {
+                account.name.clone()
+            },
+            None,
+            &group,
+        ));
     }
 
     let add = ui::button("Add an account…", {
@@ -136,29 +212,62 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
                 parent.as_ref(),
                 "Add an account",
                 "Login names are lower-case letters, digits, - and _, starting with a letter.",
-                &[("Login name", false), ("Full name (optional)", false), ("Password", true), ("Again", true)],
+                &[
+                    ("Login name", false),
+                    ("Full name (optional)", false),
+                    ("Password", true),
+                    ("Again", true),
+                ],
                 Some(("Administrator", false)),
                 "Add account",
                 move |values, admin| {
                     let (login, full) = (values[0].trim().to_owned(), values[1].trim().to_owned());
                     let mut chars = login.chars();
-                    let fine = chars.next().is_some_and(|first| first.is_ascii_lowercase() || first == '_') && login.len() <= 32 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+                    let fine = chars
+                        .next()
+                        .is_some_and(|first| first.is_ascii_lowercase() || first == '_')
+                        && login.len() <= 32
+                        && chars.all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-'
+                        });
                     if !fine {
                         return Err("That isn't a good login name: lower-case letters, digits, - and _, starting with a letter.".to_owned());
                     }
-                    if full.len() > 60 || full.chars().any(|c| c.is_control() || matches!(c, ':' | ',' | '=' | '\\' | '"')) {
-                        return Err("The full name can't have colons, commas, quotes or equals signs.".to_owned());
+                    if full.len() > 60
+                        || full
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, ':' | ',' | '=' | '\\' | '"'))
+                    {
+                        return Err(
+                            "The full name can't have colons, commas, quotes or equals signs."
+                                .to_owned(),
+                        );
                     }
                     check_password(&values[2], &values[3])?;
-                    let (status_after, body_after, login_after) = (status.clone(), body.clone(), login.clone());
-                    privileged::apply(&status.clone(), "add the account", &["user-add", &login, if admin { "yes" } else { "no" }], Some(Zeroizing::new(values[2].clone())), &status, move |_| {
-                        if full.is_empty() {
-                            fill(&body_after, &status_after);
-                            return;
-                        }
-                        let (status, body) = (status_after.clone(), body_after.clone());
-                        privileged::apply(&status_after.clone(), "name the account", &["user-fullname", &login_after, &full], None, &status_after, move |_| fill(&body, &status));
-                    });
+                    let (status_after, body_after, login_after) =
+                        (status.clone(), body.clone(), login.clone());
+                    privileged::apply(
+                        &status.clone(),
+                        "add the account",
+                        &["user-add", &login, if admin { "yes" } else { "no" }],
+                        Some(Zeroizing::new(values[2].clone())),
+                        &status,
+                        move |_| {
+                            if full.is_empty() {
+                                fill(&body_after, &status_after);
+                                return;
+                            }
+                            let (status, body) = (status_after.clone(), body_after.clone());
+                            privileged::apply(
+                                &status_after.clone(),
+                                "name the account",
+                                &["user-fullname", &login_after, &full],
+                                None,
+                                &status_after,
+                                move |_| fill(&body, &status),
+                            );
+                        },
+                    );
                     Ok(())
                 },
             );
@@ -183,8 +292,21 @@ fn check_password(first: &str, again: &str) -> Result<(), String> {
 
 /// A small dialog: `fields` are (label, hidden), `toggle` is an optional switch (label, starting value); `submit` gets the
 /// texts and the switch and either closes it (`Ok`) or says what's wrong in the dialog (`Err`).
-fn form(parent: Option<&gtk::Window>, title: &str, note: &str, fields: &[(&str, bool)], toggle: Option<(&str, bool)>, ok: &str, submit: impl Fn(Vec<String>, bool) -> Result<(), String> + 'static) {
-    let window = gtk::Window::builder().title(title).modal(true).resizable(false).default_width(380).build();
+fn form(
+    parent: Option<&gtk::Window>,
+    title: &str,
+    note: &str,
+    fields: &[(&str, bool)],
+    toggle: Option<(&str, bool)>,
+    ok: &str,
+    submit: impl Fn(Vec<String>, bool) -> Result<(), String> + 'static,
+) {
+    let window = gtk::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .default_width(380)
+        .build();
     window.set_transient_for(parent);
     window.set_application(parent.and_then(|parent| parent.application()).as_ref());
     window.add_css_class("settings");
@@ -229,10 +351,21 @@ fn form(parent: Option<&gtk::Window>, title: &str, note: &str, fields: &[(&str, 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
     let go = {
-        let (window, entries, switch, error) = (window.downgrade(), entries.clone(), switch.clone(), error.clone());
+        let (window, entries, switch, error) = (
+            window.downgrade(),
+            entries.clone(),
+            switch.clone(),
+            error.clone(),
+        );
         Rc::new(move || {
-            let values: Vec<String> = entries.iter().map(|entry| entry.text().to_string()).collect();
-            match submit(values, switch.as_ref().is_some_and(|switch| switch.is_active())) {
+            let values: Vec<String> = entries
+                .iter()
+                .map(|entry| entry.text().to_string())
+                .collect();
+            match submit(
+                values,
+                switch.as_ref().is_some_and(|switch| switch.is_active()),
+            ) {
                 Ok(()) => {
                     if let Some(window) = window.upgrade() {
                         window.close();
@@ -274,15 +407,29 @@ fn form(parent: Option<&gtk::Window>, title: &str, note: &str, fields: &[(&str, 
 }
 
 fn shells() -> Vec<String> {
-    let mut found: Vec<String> = std::fs::read_to_string("/etc/shells").unwrap_or_default().lines().filter(|line| line.starts_with('/') && std::path::Path::new(line).is_file()).map(str::to_owned).collect();
+    let mut found: Vec<String> = std::fs::read_to_string("/etc/shells")
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with('/') && std::path::Path::new(line).is_file())
+        .map(str::to_owned)
+        .collect();
     found.dedup();
     found
 }
 
 fn administrators() -> Vec<String> {
     let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
-    let line = group.lines().find(|line| line.starts_with("wheel:")).unwrap_or("");
-    line.split(':').nth(3).unwrap_or("").split(',').filter(|name| !name.is_empty()).map(str::to_owned).collect()
+    let line = group
+        .lines()
+        .find(|line| line.starts_with("wheel:"))
+        .unwrap_or("");
+    line.split(':')
+        .nth(3)
+        .unwrap_or("")
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The people's accounts in `/etc/passwd` (user IDs from 1000, apart from `nobody`).
@@ -292,9 +439,16 @@ fn accounts() -> Vec<Account> {
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split(':').collect();
-            let [name, _, uid, _, full_name, home, shell] = fields[..] else { return None };
+            let [name, _, uid, _, full_name, home, shell] = fields[..] else {
+                return None;
+            };
             let uid: u32 = uid.parse().ok()?;
-            (uid >= 1000 && uid < 65000 && name != "nobody").then(|| Account { name: name.to_owned(), full_name: full_name.split(',').next().unwrap_or("").to_owned(), shell: shell.to_owned(), home: home.to_owned() })
+            ((1000..65000).contains(&uid) && name != "nobody").then(|| Account {
+                name: name.to_owned(),
+                full_name: full_name.split(',').next().unwrap_or("").to_owned(),
+                shell: shell.to_owned(),
+                home: home.to_owned(),
+            })
         })
         .collect()
 }

@@ -19,18 +19,31 @@ pub fn import(config: &Config, names: &[String]) -> Result<()> {
         return fail("recipes come from --recipes here, so nothing can be imported");
     };
     if !config.arch_importer.exists() {
-        return fail(format!("no importer at {}: it is scripts/arch-import.py in the autark repo", config.arch_importer.display()));
+        return fail(format!(
+            "no importer at {}: it is scripts/arch-import.py in the autark repo",
+            config.arch_importer.display()
+        ));
     }
+    // Root runs the importer script, which reads the recipes: both must be ones only root can change, wherever `--root`
+    // points, and are used by their resolved paths so a symlink cannot be repointed after the check.
+    let (importer, recipes) = if build::is_root() {
+        (
+            crate::trust::require_root_owned(&config.arch_importer)?,
+            crate::trust::require_root_owned(&config.recipes)?,
+        )
+    } else {
+        (config.arch_importer.clone(), config.recipes.clone())
+    };
     std::fs::create_dir_all(imported).ctx(imported)?;
     std::fs::create_dir_all(&config.arch_cache).ctx(&config.arch_cache)?;
     let mut command = Command::new("python3");
     command
         .arg("-I")
-        .arg(&config.arch_importer)
+        .arg(&importer)
         .args(["-r", "--out"])
         .arg(imported)
         .arg("--recipes")
-        .arg(&config.recipes)
+        .arg(&recipes)
         .arg("--cache")
         .arg(&config.arch_cache)
         .args(names)
@@ -41,7 +54,10 @@ pub fn import(config: &Config, names: &[String]) -> Result<()> {
         .stdin(Stdio::null());
     if config.is_live() && build::is_root() {
         let Some((uid, gid)) = build::user(&config.build_user) else {
-            return fail(format!("no user {}: the importer does not run as root", config.build_user));
+            return fail(format!(
+                "no user {}: the importer does not run as root",
+                config.build_user
+            ));
         };
         for dir in [imported, &config.arch_cache] {
             std::os::unix::fs::lchown(dir, Some(uid), Some(gid)).ctx(dir)?;
@@ -66,14 +82,25 @@ pub fn confirm(missing: &[String], yes: bool) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         return fail("import them from Arch Linux with `autark-pkg arch <names>`, or pass -y");
     }
-    print!("import {} from Arch Linux, and build it as the build user? [y/N] ", if missing.len() == 1 { "it" } else { "them" });
+    print!(
+        "import {} from Arch Linux, and build it as the build user? [y/N] ",
+        if missing.len() == 1 { "it" } else { "them" }
+    );
     std::io::stdout().flush().ctx("stdout")?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer).ctx("stdin")?;
-    if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") { Ok(()) } else { fail("not imported") }
+    if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        fail("not imported")
+    }
 }
 
 /// The imported recipes' names, for `refresh` with no names.
 pub fn imported_names(recipes: &BTreeMap<String, Recipe>) -> Vec<String> {
-    recipes.values().filter(|recipe| recipe.imported).map(|recipe| recipe.name.clone()).collect()
+    recipes
+        .values()
+        .filter(|recipe| recipe.imported)
+        .map(|recipe| recipe.name.clone())
+        .collect()
 }

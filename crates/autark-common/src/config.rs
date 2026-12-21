@@ -7,8 +7,13 @@ use serde::de::DeserializeOwned;
 /// Loads `<name>.toml` from the user's config, then the system's, falling back to defaults.
 /// A file that fails to parse is reported and skipped, so a typo never stops the desktop starting.
 pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
-    for path in paths(name) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+    load_from(&paths(name))
+}
+
+/// Loads the first of `paths` that is there and parses, falling back to defaults: [`load`] with the files named.
+pub fn load_from<T: DeserializeOwned + Default>(paths: &[PathBuf]) -> T {
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
         match toml::from_str(&text) {

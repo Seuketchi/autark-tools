@@ -1,0 +1,23 @@
+/* Quick Look: FILES-06. Linen rules first, each with :not(.frost). */
+
+window:not(.frost).quicklook .quicklook-caption {
+  color: @text3;
+  font-size: 12px;
+}
+
+window:not(.frost).quicklook .quicklook-text {
+  font-family: monospace;
+  font-size: 13px;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost.quicklook .quicklook-caption {
+  color: @text3;
+  font-size: 12px;
+}
+
+window.files.frost.quicklook .quicklook-text {
+  font-family: monospace;
+  font-size: 13px;
+}

@@ -74,8 +74,13 @@ fn words(line: &str) -> Vec<String> {
 
 /// A UUID as written on the command line (`UUID=…`, `luks-…`, upper case) in the form libcryptsetup prints.
 pub fn normalise_uuid(text: &str) -> String {
-    let text = text.strip_prefix("UUID=").or_else(|| text.strip_prefix("uuid=")).unwrap_or(text);
-    text.strip_prefix("luks-").unwrap_or(text).to_ascii_lowercase()
+    let text = text
+        .strip_prefix("UUID=")
+        .or_else(|| text.strip_prefix("uuid="))
+        .unwrap_or(text);
+    text.strip_prefix("luks-")
+        .unwrap_or(text)
+        .to_ascii_lowercase()
 }
 
 fn options(list: &str) -> Options {
@@ -93,22 +98,39 @@ fn options(list: &str) -> Options {
 }
 
 pub fn parse(line: &str) -> Cmdline {
-    let mut parsed = Cmdline { read_only: true, timeout: DEFAULT_TIMEOUT, ..Cmdline::default() };
+    let mut parsed = Cmdline {
+        read_only: true,
+        timeout: DEFAULT_TIMEOUT,
+        ..Cmdline::default()
+    };
     // `rd.luks.options=<UUID>=…` can come before or after its `rd.luks.name=`, so collect both, then join them.
     let mut per_volume: Vec<(String, Options)> = Vec::new();
     let mut for_all: Option<Options> = None;
     for word in words(line) {
-        let (key, value) = word.split_once('=').map_or((word.as_str(), ""), |(key, value)| (key, value));
+        let (key, value) = word
+            .split_once('=')
+            .map_or((word.as_str(), ""), |(key, value)| (key, value));
         match key {
             "rd.luks.name" => {
                 if let Some((uuid, name)) = value.rsplit_once('=') {
-                    parsed.luks.push(Luks { uuid: normalise_uuid(uuid), name: name.to_owned(), options: Options::default() });
+                    parsed.luks.push(Luks {
+                        uuid: normalise_uuid(uuid),
+                        name: name.to_owned(),
+                        options: Options::default(),
+                    });
                 }
             }
-            "rd.luks.options" => match value.strip_prefix("UUID=").or_else(|| value.strip_prefix("uuid=")).unwrap_or(value).split_once('=') {
+            "rd.luks.options" => match value
+                .strip_prefix("UUID=")
+                .or_else(|| value.strip_prefix("uuid="))
+                .unwrap_or(value)
+                .split_once('=')
+            {
                 // `<UUID>=<options>`; a bare list (`discard`) applies to every volume. A UUID has no commas and the
                 // first `=` of an option list is the one after the option's name, so look at what's before it.
-                Some((first, rest)) if looks_like_uuid(first) => per_volume.push((normalise_uuid(first), options(rest))),
+                Some((first, rest)) if looks_like_uuid(first) => {
+                    per_volume.push((normalise_uuid(first), options(rest)))
+                }
                 _ => for_all = Some(options(value)),
             },
             "root" => parsed.root = Some(value.to_owned()),
@@ -126,9 +148,24 @@ pub fn parse(line: &str) -> Cmdline {
     }
     for volume in &mut parsed.luks {
         if let Some((_, found)) = per_volume.iter().find(|(uuid, _)| *uuid == volume.uuid) {
-            volume.options = Options { ignored: found.ignored.clone(), ..Options { tpm2: found.tpm2, discard: found.discard, no_read_workqueue: found.no_read_workqueue, no_write_workqueue: found.no_write_workqueue, ignored: Vec::new() } };
+            volume.options = Options {
+                ignored: found.ignored.clone(),
+                ..Options {
+                    tpm2: found.tpm2,
+                    discard: found.discard,
+                    no_read_workqueue: found.no_read_workqueue,
+                    no_write_workqueue: found.no_write_workqueue,
+                    ignored: Vec::new(),
+                }
+            };
         } else if let Some(found) = &for_all {
-            volume.options = Options { tpm2: found.tpm2, discard: found.discard, no_read_workqueue: found.no_read_workqueue, no_write_workqueue: found.no_write_workqueue, ignored: found.ignored.clone() };
+            volume.options = Options {
+                tpm2: found.tpm2,
+                discard: found.discard,
+                no_read_workqueue: found.no_read_workqueue,
+                no_write_workqueue: found.no_write_workqueue,
+                ignored: found.ignored.clone(),
+            };
         }
     }
     parsed
@@ -138,7 +175,10 @@ pub fn parse(line: &str) -> Cmdline {
 fn looks_like_uuid(text: &str) -> bool {
     let text = normalise_uuid(text);
     let parts: Vec<&str> = text.split('-').collect();
-    parts.len() == 5 && [8, 4, 4, 4, 12].iter().zip(&parts).all(|(length, part)| part.len() == *length && part.chars().all(|c| c.is_ascii_hexdigit()))
+    parts.len() == 5
+        && [8, 4, 4, 4, 12].iter().zip(&parts).all(|(length, part)| {
+            part.len() == *length && part.chars().all(|c| c.is_ascii_hexdigit())
+        })
 }
 
 #[cfg(test)]
@@ -149,7 +189,9 @@ mod tests {
 
     #[test]
     fn the_boot_images_command_line() {
-        let line = format!("rd.luks.name={UUID}=autark rd.luks.options={UUID}=tpm2-device=auto root=/dev/mapper/autark rw");
+        let line = format!(
+            "rd.luks.name={UUID}=autark rd.luks.options={UUID}=tpm2-device=auto root=/dev/mapper/autark rw"
+        );
         let cmdline = parse(&line);
         assert_eq!(cmdline.luks.len(), 1);
         assert_eq!(cmdline.luks[0].uuid, UUID);
@@ -162,7 +204,8 @@ mod tests {
 
     #[test]
     fn options_can_come_before_the_name() {
-        let line = format!("rd.luks.options={UUID}=tpm2-device=auto,discard rd.luks.name={UUID}=autark");
+        let line =
+            format!("rd.luks.options={UUID}=tpm2-device=auto,discard rd.luks.name={UUID}=autark");
         let cmdline = parse(&line);
         assert!(cmdline.luks[0].options.tpm2 && cmdline.luks[0].options.discard);
     }
@@ -179,14 +222,23 @@ mod tests {
     #[test]
     fn a_bare_option_list_is_for_every_volume() {
         let other = "11111111-2222-3333-4444-555555555555";
-        let line = format!("rd.luks.name={UUID}=autark rd.luks.name={other}=home rd.luks.options=discard,tpm2-device=auto");
+        let line = format!(
+            "rd.luks.name={UUID}=autark rd.luks.name={other}=home rd.luks.options=discard,tpm2-device=auto"
+        );
         let cmdline = parse(&line);
-        assert!(cmdline.luks.iter().all(|volume| volume.options.discard && volume.options.tpm2));
+        assert!(
+            cmdline
+                .luks
+                .iter()
+                .all(|volume| volume.options.discard && volume.options.tpm2)
+        );
     }
 
     #[test]
     fn a_volume_without_options_asks_for_a_passphrase_only() {
-        let cmdline = parse(&format!("rd.luks.name={UUID}=autark root=/dev/mapper/autark"));
+        let cmdline = parse(&format!(
+            "rd.luks.name={UUID}=autark root=/dev/mapper/autark"
+        ));
         assert!(!cmdline.luks[0].options.tpm2);
     }
 
@@ -200,14 +252,24 @@ mod tests {
 
     #[test]
     fn unknown_options_are_kept_not_fatal() {
-        let line = format!("rd.luks.name={UUID}=autark rd.luks.options={UUID}=tpm2-device=auto,tries=5,x-systemd.device-timeout=30");
+        let line = format!(
+            "rd.luks.name={UUID}=autark rd.luks.options={UUID}=tpm2-device=auto,tries=5,x-systemd.device-timeout=30"
+        );
         let ignored = &parse(&line).luks[0].options.ignored;
-        assert_eq!(ignored, &["tries=5".to_owned(), "x-systemd.device-timeout=30".to_owned()]);
+        assert_eq!(
+            ignored,
+            &[
+                "tries=5".to_owned(),
+                "x-systemd.device-timeout=30".to_owned()
+            ]
+        );
     }
 
     #[test]
     fn quotes_keep_a_word_together_and_other_words_are_left_alone() {
-        let cmdline = parse(r#"quiet splash root="/dev/mapper/my root" rootfstype=ext4 rootflags=noatime,discard init=/usr/lib/systemd/systemd rd.timeout=90"#);
+        let cmdline = parse(
+            r#"quiet splash root="/dev/mapper/my root" rootfstype=ext4 rootflags=noatime,discard init=/usr/lib/systemd/systemd rd.timeout=90"#,
+        );
         assert_eq!(cmdline.root.as_deref(), Some("/dev/mapper/my root"));
         assert_eq!(cmdline.root_fstype.as_deref(), Some("ext4"));
         assert_eq!(cmdline.root_flags.as_deref(), Some("noatime,discard"));
@@ -222,7 +284,12 @@ mod tests {
 
     #[test]
     fn a_log_device_is_taken_only_when_named() {
-        assert_eq!(parse("root=/dev/x autark.log=/dev/nvme0n1p6").log_device.as_deref(), Some("/dev/nvme0n1p6"));
+        assert_eq!(
+            parse("root=/dev/x autark.log=/dev/nvme0n1p6")
+                .log_device
+                .as_deref(),
+            Some("/dev/nvme0n1p6")
+        );
         assert_eq!(parse("autark.log=").log_device, None);
         assert_eq!(parse("root=/dev/x").log_device, None);
     }

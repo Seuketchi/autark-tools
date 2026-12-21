@@ -12,7 +12,11 @@ use crate::shared::Shared;
 
 pub const DEFAULT_FORMAT: &str = "%a %-d %b  %H:%M";
 
-#[zbus::proxy(interface = "org.freedesktop.login1.Manager", default_service = "org.freedesktop.login1", default_path = "/org/freedesktop/login1")]
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
 trait Login {
     #[zbus(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
@@ -63,10 +67,15 @@ fn tick(shared: Shared<String>, generation: u32) {
         return;
     }
     show(&shared);
-    let seconds = FORMAT.with_borrow(|format| ["%S", "%T", "%X", "%r", "%s"].iter().any(|spec| format.contains(spec)));
+    let seconds = FORMAT.with_borrow(|format| {
+        ["%S", "%T", "%X", "%r", "%s"]
+            .iter()
+            .any(|spec| format.contains(spec))
+    });
     let interval = if seconds { 1 } else { 60 };
     let now = Local::now();
-    let wait = Duration::from_secs((interval - now.timestamp() % interval) as u64).saturating_sub(Duration::from_nanos(now.timestamp_subsec_nanos().into()));
+    let wait = Duration::from_secs((interval - now.timestamp() % interval) as u64)
+        .saturating_sub(Duration::from_nanos(now.timestamp_subsec_nanos().into()));
     glib::timeout_add_local_once(wait, move || tick(shared, generation));
 }
 
@@ -74,7 +83,10 @@ fn tick(shared: Shared<String>, generation: u32) {
 async fn refresh_after_sleep(shared: Shared<String>) {
     let watch = async {
         let connection = zbus::Connection::system().await?;
-        let mut signals = LoginProxy::new(&connection).await?.receive_prepare_for_sleep().await?;
+        let mut signals = LoginProxy::new(&connection)
+            .await?
+            .receive_prepare_for_sleep()
+            .await?;
         while let Some(signal) = signals.next().await {
             if !signal.args()?.start {
                 show(&shared);

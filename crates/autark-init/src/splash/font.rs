@@ -31,7 +31,9 @@ impl Font {
         let count = u16::from_le_bytes([*bytes.get(7)?, *bytes.get(8)?]) as usize;
         let table = bytes.get(9..9 + count * 12)?;
         let glyphs = table
-            .chunks_exact(12)
+            .as_chunks::<12>()
+            .0
+            .iter()
             .map(|g| Glyph {
                 ch: u16::from_le_bytes([g[0], g[1]]),
                 advance: u16::from_le_bytes([g[2], g[3]]) as f32 / 16.0,
@@ -42,7 +44,11 @@ impl Font {
                 offset: u32::from_le_bytes([g[8], g[9], g[10], g[11]]) as usize,
             })
             .collect();
-        Some(Font { size, glyphs, alpha: bytes.get(9 + count * 12..)? })
+        Some(Font {
+            size,
+            glyphs,
+            alpha: bytes.get(9 + count * 12..)?,
+        })
     }
 
     fn glyph(&self, ch: char) -> Option<&Glyph> {
@@ -53,26 +59,58 @@ impl Font {
     /// How wide `text` is when drawn at `px` pixels tall.
     pub fn width(&self, text: &str, px: f32) -> f32 {
         let scale = px / self.size;
-        text.chars().filter_map(|c| self.glyph(c)).map(|g| g.advance * scale).sum()
+        text.chars()
+            .filter_map(|c| self.glyph(c))
+            .map(|g| g.advance * scale)
+            .sum()
     }
 
     /// Draws `text` with its left edge at `x` and its baseline at `y`.
     #[allow(clippy::too_many_arguments)] // drawing primitives: where, how big, what colour
-    pub fn draw(&self, canvas: &mut Canvas, text: &str, x: f32, y: f32, px: f32, color: Color, opacity: f32) {
+    pub fn draw(
+        &self,
+        canvas: &mut Canvas,
+        text: &str,
+        x: f32,
+        y: f32,
+        px: f32,
+        color: Color,
+        opacity: f32,
+    ) {
         let scale = px / self.size;
         let mut pen = x;
         for ch in text.chars() {
             let Some(g) = self.glyph(ch) else { continue };
             if g.w > 0 && g.h > 0 {
-                self.draw_glyph(canvas, g, pen + g.left as f32 * scale, y - g.top as f32 * scale, scale, color, opacity);
+                self.draw_glyph(
+                    canvas,
+                    g,
+                    pen + g.left as f32 * scale,
+                    y - g.top as f32 * scale,
+                    scale,
+                    color,
+                    opacity,
+                );
             }
             pen += g.advance * scale;
         }
     }
 
     #[allow(clippy::too_many_arguments)] // drawing primitives: where, how big, what colour
-    fn draw_glyph(&self, canvas: &mut Canvas, g: &Glyph, x: f32, y: f32, scale: f32, color: Color, opacity: f32) {
-        let (out_w, out_h) = ((g.w as f32 * scale).ceil() as i32 + 1, (g.h as f32 * scale).ceil() as i32 + 1);
+    fn draw_glyph(
+        &self,
+        canvas: &mut Canvas,
+        g: &Glyph,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: Color,
+        opacity: f32,
+    ) {
+        let (out_w, out_h) = (
+            (g.w as f32 * scale).ceil() as i32 + 1,
+            (g.h as f32 * scale).ceil() as i32 + 1,
+        );
         let (x0, y0) = (x.floor() as i32, y.floor() as i32);
         for oy in 0..out_h {
             for ox in 0..out_w {
@@ -96,7 +134,8 @@ impl Font {
                 let weight = weight_y * ((sx + 1.0).min(x1) - sx.max(x0));
                 area += weight;
                 if sx >= 0.0 && sy >= 0.0 && (sx as usize) < g.w && (sy as usize) < g.h {
-                    sum += weight * self.alpha[g.offset + sy as usize * g.w + sx as usize] as f32 / 255.0;
+                    sum += weight * self.alpha[g.offset + sy as usize * g.w + sx as usize] as f32
+                        / 255.0;
                 }
                 sx += 1.0;
             }
@@ -114,7 +153,8 @@ mod tests {
     fn both_shipped_fonts_parse_and_have_the_letters_the_splash_says() {
         for bytes in [REGULAR, SEMIBOLD] {
             let font = Font::parse(bytes).expect("font file");
-            for ch in "Autark Enter your disk PIN. Wrong PIN. That isn’t right… 0123456789".chars() {
+            for ch in "Autark Enter your disk PIN. Wrong PIN. That isn’t right… 0123456789".chars()
+            {
                 assert!(font.glyph(ch).is_some(), "no glyph for {ch:?}");
             }
         }
@@ -124,7 +164,10 @@ mod tests {
     fn text_has_a_width_that_scales_with_its_size() {
         let font = Font::parse(REGULAR).unwrap();
         let (small, large) = (font.width("Autark", 20.0), font.width("Autark", 40.0));
-        assert!(small > 20.0 && (large / small - 2.0).abs() < 0.01, "{small} {large}");
+        assert!(
+            small > 20.0 && (large / small - 2.0).abs() < 0.01,
+            "{small} {large}"
+        );
     }
 
     #[test]
@@ -133,10 +176,19 @@ mod tests {
         let mut canvas = Canvas::new(200, 60);
         canvas.clear(0x000000);
         font.draw(&mut canvas, "Autark", 10.0, 40.0, 30.0, 0xffffff, 1.0);
-        let lit = |y0: usize, y1: usize| (y0..y1).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| canvas.at(x, y) != 0).count();
+        let lit = |y0: usize, y1: usize| {
+            (y0..y1)
+                .flat_map(|y| (0..200).map(move |x| (x, y)))
+                .filter(|&(x, y)| canvas.at(x, y) != 0)
+                .count()
+        };
         assert!(lit(10, 45) > 150, "the text left almost no ink");
         assert_eq!(lit(0, 8), 0);
-        assert_eq!(lit(50, 60), 0, "no descenders in Autark: nothing below the baseline");
+        assert_eq!(
+            lit(50, 60),
+            0,
+            "no descenders in Autark: nothing below the baseline"
+        );
     }
 
     #[test]

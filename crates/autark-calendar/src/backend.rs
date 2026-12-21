@@ -37,18 +37,39 @@ pub struct Backend {
 /// Credentials from the accounts service, as a CalDAV login.
 fn credentials(account: &Account) -> Result<Auth, String> {
     async_io::block_on(async {
-        let connection = zbus::Connection::session().await.map_err(|err| format!("the session bus: {err}"))?;
-        let accounts = AccountsProxy::new(&connection).await.map_err(|err| format!("the accounts service: {err}"))?;
-        let (kind, user, secret) = accounts.credentials(&account.id).await.map_err(|err| format!("{}: {err}", account.name))?;
-        Ok(if kind == "oauth" { Auth::Bearer(secret) } else { Auth::Basic { user, password: secret } })
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        let accounts = AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?;
+        let (kind, user, secret) = accounts
+            .credentials(&account.id)
+            .await
+            .map_err(|err| format!("{}: {err}", account.name))?;
+        Ok(if kind == "oauth" {
+            Auth::Bearer(secret)
+        } else {
+            Auth::Basic {
+                user,
+                password: secret,
+            }
+        })
     })
 }
 
 fn accounts() -> Result<Vec<Account>, String> {
     async_io::block_on(async {
-        let connection = zbus::Connection::session().await.map_err(|err| format!("the session bus: {err}"))?;
-        let accounts = AccountsProxy::new(&connection).await.map_err(|err| format!("the accounts service: {err}"))?;
-        let text = accounts.list().await.map_err(|err| format!("the accounts service: {err}"))?;
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        let accounts = AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?;
+        let text = accounts
+            .list()
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?;
         serde_json::from_str(&text).map_err(|err| format!("the accounts list: {err}"))
     })
 }
@@ -59,11 +80,19 @@ fn utc(day: NaiveDate) -> String {
 
 impl Backend {
     pub fn snapshot(&self) -> Vec<Cal> {
-        self.calendars.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        self.calendars
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn with<T>(&self, change: impl FnOnce(&mut Vec<Cal>) -> T) -> T {
-        change(&mut self.calendars.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+        change(
+            &mut self
+                .calendars
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// Fetches the events from `from` up to (not including) `to` for every account with a calendar. One
@@ -84,11 +113,18 @@ impl Backend {
         }
         let known: Vec<&str> = accounts.iter().map(|account| account.id.as_str()).collect();
         self.with(|calendars| {
-            calendars.retain(|cal| known.contains(&cal.account.as_str()) && !fresh.iter().any(|(id, _)| *id == cal.account));
+            calendars.retain(|cal| {
+                known.contains(&cal.account.as_str())
+                    && !fresh.iter().any(|(id, _)| *id == cal.account)
+            });
             for (_, new) in fresh {
                 calendars.extend(new);
             }
-            calendars.sort_by(|a, b| a.account_name.cmp(&b.account_name).then(a.name.cmp(&b.name)));
+            calendars.sort_by(|a, b| {
+                a.account_name
+                    .cmp(&b.account_name)
+                    .then(a.name.cmp(&b.name))
+            });
         });
         problems
     }
@@ -96,13 +132,24 @@ impl Backend {
     /// A stored item, with the calendar it is in.
     pub fn find(&self, resource: &str, uid: &str) -> Option<(Cal, Item)> {
         self.snapshot().into_iter().find_map(|cal| {
-            let item = cal.resources.iter().find(|stored| stored.url == resource)?.parsed.items.iter().find(|item| item.uid == uid && item.recurrence_id.is_none())?.clone();
+            let item = cal
+                .resources
+                .iter()
+                .find(|stored| stored.url == resource)?
+                .parsed
+                .items
+                .iter()
+                .find(|item| item.uid == uid && item.recurrence_id.is_none())?
+                .clone();
             Some((cal, item))
         })
     }
 
     fn dav_for(&self, account_id: &str) -> Result<Dav, String> {
-        let account = accounts()?.into_iter().find(|account| account.id == account_id).ok_or_else(|| format!("no account called “{account_id}”"))?;
+        let account = accounts()?
+            .into_iter()
+            .find(|account| account.id == account_id)
+            .ok_or_else(|| format!("no account called “{account_id}”"))?;
         Ok(Dav::new(credentials(&account)?))
     }
 
@@ -110,10 +157,21 @@ impl Backend {
     pub fn create(&self, account_id: &str, calendar_url: &str, item: Item) -> Result<(), String> {
         let dav = self.dav_for(account_id)?;
         let url = format!("{}/{}.ics", calendar_url.trim_end_matches('/'), item.uid);
-        let parsed = Parsed { prelude: Vec::new(), items: vec![item] };
-        let etag = dav.put(&url, &ical::write(&parsed), "text/calendar; charset=utf-8", None)?;
+        let parsed = Parsed {
+            prelude: Vec::new(),
+            items: vec![item],
+        };
+        let etag = dav.put(
+            &url,
+            &ical::write(&parsed),
+            "text/calendar; charset=utf-8",
+            None,
+        )?;
         self.with(|calendars| {
-            if let Some(cal) = calendars.iter_mut().find(|cal| cal.account == account_id && cal.url == calendar_url) {
+            if let Some(cal) = calendars
+                .iter_mut()
+                .find(|cal| cal.account == account_id && cal.url == calendar_url)
+            {
                 cal.resources.push(Stored { url, etag, parsed });
             }
         });
@@ -125,17 +183,31 @@ impl Backend {
     pub fn update(&self, resource_url: &str, item: Item) -> Result<(), String> {
         let (cal, mut stored) = self.stored(resource_url)?;
         let dav = self.dav_for(&cal.account)?;
-        let slot = stored.parsed.items.iter_mut().find(|old| old.uid == item.uid && old.recurrence_id.is_none()).ok_or("that event is no longer there")?;
+        let slot = stored
+            .parsed
+            .items
+            .iter_mut()
+            .find(|old| old.uid == item.uid && old.recurrence_id.is_none())
+            .ok_or("that event is no longer there")?;
         let mut new = item;
         // Lines the editor never reads stay as they were.
         new.extra = slot.extra.clone();
         new.exdates = slot.exdates.clone();
         new.rrule = slot.rrule.clone();
         *slot = new;
-        let etag = dav.put(resource_url, &ical::write(&stored.parsed), "text/calendar; charset=utf-8", Some(&stored.etag))?;
+        let etag = dav.put(
+            resource_url,
+            &ical::write(&stored.parsed),
+            "text/calendar; charset=utf-8",
+            Some(&stored.etag),
+        )?;
         stored.etag = etag;
         self.with(|calendars| {
-            if let Some(old) = calendars.iter_mut().flat_map(|cal| cal.resources.iter_mut()).find(|old| old.url == resource_url) {
+            if let Some(old) = calendars
+                .iter_mut()
+                .flat_map(|cal| cal.resources.iter_mut())
+                .find(|old| old.url == resource_url)
+            {
                 *old = stored;
             }
         });
@@ -145,7 +217,8 @@ impl Backend {
     /// Deletes the whole resource (all showings of a repeating event).
     pub fn delete(&self, resource_url: &str) -> Result<(), String> {
         let (cal, stored) = self.stored(resource_url)?;
-        self.dav_for(&cal.account)?.delete(resource_url, &stored.etag)?;
+        self.dav_for(&cal.account)?
+            .delete(resource_url, &stored.etag)?;
         self.with(|calendars| {
             for cal in calendars.iter_mut() {
                 cal.resources.retain(|old| old.url != resource_url);
@@ -158,7 +231,11 @@ impl Backend {
         self.snapshot()
             .into_iter()
             .find_map(|cal| {
-                let stored = cal.resources.iter().find(|stored| stored.url == resource_url)?.clone();
+                let stored = cal
+                    .resources
+                    .iter()
+                    .find(|stored| stored.url == resource_url)?
+                    .clone();
                 Some((cal, stored))
             })
             .ok_or_else(|| "that event is no longer there".to_owned())
@@ -167,22 +244,45 @@ impl Backend {
 
 fn fetch(account: &Account, from: NaiveDate, to: NaiveDate) -> Result<Vec<Cal>, String> {
     let dav = Dav::new(credentials(account)?);
-    let mut collections: Vec<Collection> = dav.discover(&account.caldav).unwrap_or_default().into_iter().filter(|collection| collection.kind == CollectionKind::Calendar).collect();
-    collections.retain(|collection| collection.components.is_empty() || collection.components.iter().any(|name| name == "VEVENT"));
+    let mut collections: Vec<Collection> = dav
+        .discover(&account.caldav)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|collection| collection.kind == CollectionKind::Calendar)
+        .collect();
+    collections.retain(|collection| {
+        collection.components.is_empty()
+            || collection.components.iter().any(|name| name == "VEVENT")
+    });
     // A server address that is itself a calendar (Google's) has nothing to discover.
     if collections.is_empty() {
-        collections.push(Collection { url: account.caldav.clone(), name: account.name.clone(), kind: CollectionKind::Calendar, components: Vec::new(), color: String::new() });
+        collections.push(Collection {
+            url: account.caldav.clone(),
+            name: account.name.clone(),
+            kind: CollectionKind::Calendar,
+            components: Vec::new(),
+            color: String::new(),
+        });
     }
     let mut calendars = Vec::new();
     for collection in collections {
-        let resources: Vec<Resource> = dav.events(&collection.url, &utc(from), &utc(to)).map_err(|why| format!("{}: {why}", account.name))?;
+        let resources: Vec<Resource> = dav
+            .events(&collection.url, &utc(from), &utc(to))
+            .map_err(|why| format!("{}: {why}", account.name))?;
         calendars.push(Cal {
             account: account.id.clone(),
             account_name: account.name.clone(),
             url: collection.url,
             name: collection.name,
             color: crate::logic::colour(&collection.color),
-            resources: resources.into_iter().map(|resource| Stored { parsed: ical::parse(&resource.data), url: resource.url, etag: resource.etag }).collect(),
+            resources: resources
+                .into_iter()
+                .map(|resource| Stored {
+                    parsed: ical::parse(&resource.data),
+                    url: resource.url,
+                    etag: resource.etag,
+                })
+                .collect(),
         });
     }
     Ok(calendars)

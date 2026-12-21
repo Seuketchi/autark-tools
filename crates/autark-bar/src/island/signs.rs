@@ -1,0 +1,352 @@
+//! The signs the notch draws for live things (see [`super::live`]): the sound wave, Kith's dots, a recording's red dot, an
+//! app's icon, the agent dot and a cup.
+//!
+//! Each is made once. The notch moves them with [`Signs::apply`] (which sign goes at which end) and [`Signs::step`] (the
+//! 4 Hz beat, which redraws only the wave and Kith's dots, and only when they are shown). The wave is not the audio: a
+//! row of bars that steps through a fixed list of heights, because a real spectrum would need a frame clock.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk::prelude::*;
+
+use super::live::{Glyph, Slots};
+use super::pages::LiveSign;
+
+/// Bars in the wave, and the heights a bar takes (1 is a speck, [`LEVELS`] the full height).
+pub const BARS: usize = 4;
+pub const LEVELS: u8 = 5;
+/// Frames in the wave's loop.
+pub const FRAMES: usize = 8;
+
+const PATTERNS: [[u8; BARS]; FRAMES] = [
+    [2, 4, 3, 1],
+    [3, 5, 2, 2],
+    [4, 3, 5, 3],
+    [2, 5, 4, 1],
+    [1, 3, 5, 4],
+    [3, 2, 4, 5],
+    [5, 3, 2, 3],
+    [4, 1, 3, 4],
+];
+
+/// The bar heights at beat `phase`: a loop of [`FRAMES`] steps.
+pub fn wave(phase: u32) -> [u8; BARS] {
+    PATTERNS[phase as usize % FRAMES]
+}
+
+/// Which of Kith's three dots is lit at beat `phase`.
+pub fn kith_lit(phase: u32) -> usize {
+    phase as usize % 3
+}
+
+/// The names to try for an app's icon, best first: the desktop entry the player gave, then its name as the icon themes
+/// spell such things, then a generic one that every theme has.
+pub fn icon_names(desktop: &str, identity: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut add = |name: String| {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    let desktop = desktop.trim().trim_end_matches(".desktop");
+    add(desktop.to_owned());
+    add(desktop.to_lowercase());
+    // `org.mozilla.firefox` is `firefox` in most themes.
+    if let Some(last) = desktop.rsplit('.').next() {
+        add(last.to_lowercase());
+    }
+    add(identity.trim().to_lowercase().replace(' ', "-"));
+    add("multimedia-player".to_owned());
+    add("audio-x-generic".to_owned());
+    names
+}
+
+const WAVE_W: i32 = 18;
+const WAVE_H: i32 = 14;
+
+fn drawing(width: i32, height: i32, class: &str) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(width)
+        .content_height(height)
+        .valign(gtk::Align::Center)
+        .build();
+    area.add_css_class(class);
+    area
+}
+
+/// The signs of one notch.
+pub struct Signs {
+    /// The two ends the signs go in.
+    pub lead: gtk::Box,
+    pub trail: gtk::Box,
+    /// The agent dot, which [`super::pulse`] dims and brightens.
+    pub agent: gtk::Box,
+    app: gtk::Image,
+    wave: gtk::DrawingArea,
+    kith: gtk::DrawingArea,
+    rec: gtk::DrawingArea,
+    cup: gtk::Image,
+    /// A page's sign: its icon and a few words.
+    page: gtk::Box,
+    page_icon: gtk::Image,
+    page_text: gtk::Label,
+    phase: Rc<Cell<u32>>,
+    app_of: RefCell<(String, String)>,
+    placed: RefCell<Option<Slots>>,
+    shown: RefCell<Vec<Glyph>>,
+}
+
+impl Signs {
+    pub fn new() -> Signs {
+        let phase = Rc::new(Cell::new(0u32));
+        let wave_area = drawing(WAVE_W, WAVE_H, "island-wave");
+        wave_area.set_draw_func({
+            let phase = phase.clone();
+            move |area, cr, width, height| {
+                cr.set_source_color(&area.color());
+                let (gap, bar) = (2.0, 3.0);
+                let heights = wave(phase.get());
+                let middle = f64::from(height) / 2.0;
+                let total = BARS as f64 * bar + (BARS as f64 - 1.0) * gap;
+                let left = (f64::from(width) - total) / 2.0;
+                for (index, level) in heights.iter().enumerate() {
+                    let tall = f64::from(height) * f64::from(*level) / f64::from(LEVELS);
+                    let x = left + index as f64 * (bar + gap);
+                    cr.rectangle(x, middle - tall / 2.0, bar, tall);
+                }
+                let _ = cr.fill();
+            }
+        });
+        let kith = drawing(14, 8, "island-kith");
+        kith.set_draw_func({
+            let phase = phase.clone();
+            move |area, cr, width, height| {
+                let color = area.color();
+                let lit = kith_lit(phase.get());
+                for index in 0..3 {
+                    let alpha = if index == lit { 1.0 } else { 0.35 };
+                    cr.set_source_rgba(
+                        f64::from(color.red()),
+                        f64::from(color.green()),
+                        f64::from(color.blue()),
+                        alpha,
+                    );
+                    cr.arc(
+                        2.0 + index as f64 * 5.0,
+                        f64::from(height) / 2.0,
+                        2.0,
+                        0.0,
+                        std::f64::consts::TAU,
+                    );
+                    let _ = cr.fill();
+                }
+                let _ = width;
+            }
+        });
+        let rec = drawing(10, 10, "island-rec");
+        rec.set_draw_func(|area, cr, width, height| {
+            cr.set_source_color(&area.color());
+            cr.arc(
+                f64::from(width) / 2.0,
+                f64::from(height) / 2.0,
+                f64::from(width.min(height)) / 2.0,
+                0.0,
+                std::f64::consts::TAU,
+            );
+            let _ = cr.fill();
+        });
+        let app = gtk::Image::from_icon_name("multimedia-player");
+        app.set_pixel_size(16);
+        app.add_css_class("island-app");
+        let cup = gtk::Image::from_icon_name("lucide-coffee-symbolic");
+        cup.set_pixel_size(14);
+        cup.add_css_class("island-cup");
+        let page = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        page.add_css_class("island-page-sign");
+        let page_icon = gtk::Image::new();
+        page_icon.set_pixel_size(14);
+        let page_text = gtk::Label::new(None);
+        page_text.add_css_class("island-page-text");
+        page_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        page_text.set_max_width_chars(10);
+        page.append(&page_icon);
+        page.append(&page_text);
+        let agent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        agent.add_css_class("island-dot");
+        agent.set_valign(gtk::Align::Center);
+        let lead = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        lead.add_css_class("island-lead");
+        let trail = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        trail.add_css_class("island-trail");
+        Signs {
+            lead,
+            trail,
+            agent,
+            app,
+            wave: wave_area,
+            kith,
+            rec,
+            cup,
+            page,
+            page_icon,
+            page_text,
+            phase,
+            app_of: RefCell::default(),
+            placed: RefCell::default(),
+            shown: RefCell::default(),
+        }
+    }
+
+    fn widget(&self, glyph: Glyph) -> gtk::Widget {
+        match glyph {
+            Glyph::Rec => self.rec.clone().upcast(),
+            Glyph::App => self.app.clone().upcast(),
+            Glyph::Wave => self.wave.clone().upcast(),
+            Glyph::Agent => self.agent.clone().upcast(),
+            Glyph::Kith => self.kith.clone().upcast(),
+            Glyph::Cup => self.cup.clone().upcast(),
+            Glyph::Page => self.page.clone().upcast(),
+        }
+    }
+
+    /// What a page says in the closed Island. Nothing is touched when it is as it was.
+    pub fn set_page(&self, sign: &LiveSign) {
+        if self.page_icon.icon_name().as_deref() != Some(sign.icon) {
+            self.page_icon.set_icon_name(Some(sign.icon));
+        }
+        if self.page_text.label() != sign.text {
+            self.page_text.set_label(&sign.text);
+        }
+    }
+
+    /// Puts the signs at their ends. Nothing is touched when the slots are as they were.
+    pub fn apply(&self, slots: &Slots) {
+        if self.placed.borrow().as_ref() == Some(slots) {
+            return;
+        }
+        for glyph in self.shown.borrow().iter() {
+            let widget = self.widget(*glyph);
+            if let Some(parent) = widget.parent().and_downcast::<gtk::Box>() {
+                parent.remove(&widget);
+            }
+        }
+        let mut shown = Vec::new();
+        if let Some(glyph) = slots.lead {
+            self.lead.append(&self.widget(glyph));
+            shown.push(glyph);
+        }
+        for glyph in &slots.trail {
+            self.trail.append(&self.widget(*glyph));
+            shown.push(*glyph);
+        }
+        *self.shown.borrow_mut() = shown;
+        *self.placed.borrow_mut() = Some(slots.clone());
+    }
+
+    /// Names the app that plays: its icon from the desktop entry's file, else the first themed name that exists. Nothing
+    /// is looked up again for the same player.
+    pub fn set_app(&self, desktop: &str, identity: &str) {
+        let key = (desktop.to_owned(), identity.to_owned());
+        if *self.app_of.borrow() == key {
+            return;
+        }
+        *self.app_of.borrow_mut() = key;
+        let id = format!("{}.desktop", desktop.trim_end_matches(".desktop"));
+        if !desktop.is_empty()
+            && let Some(icon) = gtk::gio::AppInfo::all()
+                .into_iter()
+                .find(|info| info.id().is_some_and(|found| found == id))
+                .and_then(|info| info.icon())
+        {
+            self.app.set_from_gicon(&icon);
+            return;
+        }
+        let theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
+        let name = theme
+            .and_then(|theme| {
+                icon_names(desktop, identity)
+                    .into_iter()
+                    .find(|name| theme.has_icon(name))
+            })
+            .unwrap_or_else(|| "multimedia-player".to_owned());
+        self.app.set_icon_name(Some(&name));
+    }
+
+    /// One beat: the wave and Kith's dots take their next step, if they are shown.
+    pub fn step(&self) {
+        self.phase.set(self.phase.get().wrapping_add(1));
+        let shown = self.shown.borrow();
+        if shown.contains(&Glyph::Wave) {
+            self.wave.queue_draw();
+        }
+        if shown.contains(&Glyph::Kith) {
+            self.kith.queue_draw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wave_stays_inside_its_levels_whatever_the_beat() {
+        for phase in 0..(FRAMES as u32 * 3) {
+            for level in wave(phase) {
+                assert!((1..=LEVELS).contains(&level), "{level} at {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_step_of_the_wave_changes_it_and_the_loop_closes() {
+        for phase in 0..FRAMES as u32 {
+            assert_ne!(wave(phase), wave(phase + 1), "the wave stalls at {phase}");
+        }
+        assert_eq!(wave(0), wave(FRAMES as u32));
+    }
+
+    #[test]
+    fn the_wave_moves_every_bar_over_a_loop() {
+        for bar in 0..BARS {
+            let heights: std::collections::BTreeSet<u8> =
+                (0..FRAMES as u32).map(|p| wave(p)[bar]).collect();
+            assert!(heights.len() >= 3, "bar {bar} hardly moves: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn kith_lights_its_dots_in_turn() {
+        assert_eq!(
+            (0..6).map(kith_lit).collect::<Vec<_>>(),
+            vec![0, 1, 2, 0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn an_apps_icon_is_looked_up_by_its_entry_then_its_name_then_a_generic_one() {
+        assert_eq!(
+            icon_names("org.mozilla.Firefox", "Firefox"),
+            vec![
+                "org.mozilla.Firefox",
+                "org.mozilla.firefox",
+                "firefox",
+                "multimedia-player",
+                "audio-x-generic"
+            ]
+        );
+        assert_eq!(
+            icon_names("spotify.desktop", "Spotify"),
+            vec!["spotify", "multimedia-player", "audio-x-generic"]
+        );
+        assert_eq!(
+            icon_names("", "Music Player"),
+            vec!["music-player", "multimedia-player", "audio-x-generic"]
+        );
+        assert_eq!(
+            icon_names("", ""),
+            vec!["multimedia-player", "audio-x-generic"]
+        );
+    }
+}

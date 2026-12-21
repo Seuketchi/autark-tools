@@ -19,10 +19,20 @@ pub enum Request {
 /// The daemon's answer: what to tell the person (empty for an apply), or why not.
 pub type Reply = async_channel::Sender<Result<String, String>>;
 
-async fn ask(requests: &async_channel::Sender<(Request, Reply)>, request: Request) -> zbus::fdo::Result<String> {
+async fn ask(
+    requests: &async_channel::Sender<(Request, Reply)>,
+    request: Request,
+) -> zbus::fdo::Result<String> {
     let (reply, answer) = async_channel::bounded(1);
-    requests.send((request, reply)).await.map_err(|_| zbus::fdo::Error::Failed("the daemon is stopping".into()))?;
-    answer.recv().await.map_err(|_| zbus::fdo::Error::Failed("no answer".into()))?.map_err(zbus::fdo::Error::Failed)
+    requests
+        .send((request, reply))
+        .await
+        .map_err(|_| zbus::fdo::Error::Failed("the daemon is stopping".into()))?;
+    answer
+        .recv()
+        .await
+        .map_err(|_| zbus::fdo::Error::Failed("no answer".into()))?
+        .map_err(zbus::fdo::Error::Failed)
 }
 
 pub struct Displays {
@@ -40,8 +50,11 @@ impl Displays {
 
     /// Sets monitors as given (others stay as they are), and remembers it for this set of monitors.
     async fn apply(&self, outputs: &str) -> zbus::fdo::Result<()> {
-        let outputs: Vec<Output> = serde_json::from_str(outputs).map_err(|error| zbus::fdo::Error::InvalidArgs(error.to_string()))?;
-        ask(&self.requests, Request::Apply(outputs)).await.map(|_| ())
+        let outputs: Vec<Output> = serde_json::from_str(outputs)
+            .map_err(|error| zbus::fdo::Error::InvalidArgs(error.to_string()))?;
+        ask(&self.requests, Request::Apply(outputs))
+            .await
+            .map(|_| ())
     }
 
     /// The projection key: the next of the laptop's panel only, the panel and the others side by side, the others only. Remembered like an

@@ -9,7 +9,8 @@ use std::io::{Read, Write};
 
 /// SHA-256 of `os-separator`, which is the value systemd extends.
 const DIGEST: [u8; 32] = [
-    0xff, 0x5b, 0x9d, 0x73, 0xda, 0xd7, 0x09, 0x63, 0x3a, 0xe7, 0x6a, 0xdf, 0x44, 0x40, 0x12, 0xb5, 0x7e, 0x91, 0x3a, 0x12, 0xed, 0x74, 0x03, 0xc3, 0x93, 0x11, 0x45, 0x86, 0x2f, 0x35, 0xf8, 0x41,
+    0xff, 0x5b, 0x9d, 0x73, 0xda, 0xd7, 0x09, 0x63, 0x3a, 0xe7, 0x6a, 0xdf, 0x44, 0x40, 0x12, 0xb5,
+    0x7e, 0x91, 0x3a, 0x12, 0xed, 0x74, 0x03, 0xc3, 0x93, 0x11, 0x45, 0x86, 0x2f, 0x35, 0xf8, 0x41,
 ];
 const PCRS: std::ops::RangeInclusive<u32> = 0..=7;
 const DEVICES: [&str; 2] = ["/dev/tpmrm0", "/dev/tpm0"];
@@ -35,18 +36,32 @@ fn command(pcr: u32) -> Vec<u8> {
 /// The response code in a TPM response (zero is success).
 fn response_code(response: &[u8]) -> Result<u32, String> {
     if response.len() < 10 {
-        return Err(format!("the TPM's answer was {} bytes, too short", response.len()));
+        return Err(format!(
+            "the TPM's answer was {} bytes, too short",
+            response.len()
+        ));
     }
-    Ok(u32::from_be_bytes([response[6], response[7], response[8], response[9]]))
+    Ok(u32::from_be_bytes([
+        response[6],
+        response[7],
+        response[8],
+        response[9],
+    ]))
 }
 
 fn extend(device: &mut (impl Read + Write), pcr: u32) -> Result<(), String> {
-    device.write_all(&command(pcr)).map_err(|error| format!("writing to the TPM: {error}"))?;
+    device
+        .write_all(&command(pcr))
+        .map_err(|error| format!("writing to the TPM: {error}"))?;
     let mut response = [0u8; 4096];
-    let length = device.read(&mut response).map_err(|error| format!("reading from the TPM: {error}"))?;
+    let length = device
+        .read(&mut response)
+        .map_err(|error| format!("reading from the TPM: {error}"))?;
     match response_code(&response[..length])? {
         0 => Ok(()),
-        code => Err(format!("the TPM refused the extend of PCR {pcr}: response code {code:#x}")),
+        code => Err(format!(
+            "the TPM refused the extend of PCR {pcr}: response code {code:#x}"
+        )),
     }
 }
 
@@ -103,11 +118,19 @@ mod tests {
     fn the_command_is_a_well_formed_pcr_extend() {
         let bytes = command(7);
         assert_eq!(bytes.len(), 65);
-        assert_eq!(u32::from_be_bytes(bytes[2..6].try_into().unwrap()) as usize, bytes.len(), "the size field says how long it is");
+        assert_eq!(
+            u32::from_be_bytes(bytes[2..6].try_into().unwrap()) as usize,
+            bytes.len(),
+            "the size field says how long it is"
+        );
         assert_eq!(bytes[..2], [0x80, 0x02]);
         assert_eq!(bytes[6..10], [0, 0, 0x01, 0x82]);
         assert_eq!(bytes[10..14], [0, 0, 0, 7], "PCR 7");
-        assert_eq!(bytes[14..18], [0, 0, 0, 9], "an authorisation area of nine bytes");
+        assert_eq!(
+            bytes[14..18],
+            [0, 0, 0, 9],
+            "an authorisation area of nine bytes"
+        );
         assert_eq!(bytes[18..22], [0x40, 0, 0, 0x09], "the password session");
         assert_eq!(bytes[27..33], [0, 0, 0, 1, 0, 0x0b], "one digest, SHA-256");
         assert_eq!(bytes[33..], DIGEST);
@@ -115,7 +138,10 @@ mod tests {
 
     #[test]
     fn it_extends_every_pcr_from_0_to_7_once() {
-        let mut tpm = Fake { code: 0, sent: Vec::new() };
+        let mut tpm = Fake {
+            code: 0,
+            sent: Vec::new(),
+        };
         for pcr in PCRS {
             extend(&mut tpm, pcr).unwrap();
         }
@@ -125,7 +151,10 @@ mod tests {
 
     #[test]
     fn a_refusal_is_reported_with_its_code() {
-        let mut tpm = Fake { code: 0x98e, sent: Vec::new() };
+        let mut tpm = Fake {
+            code: 0x98e,
+            sent: Vec::new(),
+        };
         assert!(extend(&mut tpm, 7).unwrap_err().contains("0x98e"));
     }
 

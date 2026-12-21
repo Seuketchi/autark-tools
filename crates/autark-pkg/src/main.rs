@@ -3,19 +3,20 @@
 mod arch;
 mod archive;
 mod build;
-mod catalog;
 mod config;
 mod db;
 mod deps;
-mod error;
 mod fetch;
 mod ops;
-mod recipe;
 mod repo;
+mod trust;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+// The recipe reader is the library's, so Settings can read recipes without the rest; `crate::error` and `crate::recipe`
+// name it for the modules below.
+use autark_pkg::{error, recipe};
 use config::Config;
 use db::{Db, Installed, Item, Kind};
 use error::{Context, Result, fail};
@@ -26,7 +27,6 @@ const USAGE: &str = "usage: autark-pkg [options] <command> [names…]
   search <words>       recipes whose name or description has every word
   info <name>          a recipe and what's installed of it
   list                 installed packages
-  catalog              every known package as JSON (recipe, installed, upgrade due, kept builds), for programs
   files <name>         what an installed package owns
   owns <path>          which package owns a file
   install <names>      build (unless a build is cached) and install, dependencies first
@@ -41,6 +41,8 @@ const USAGE: &str = "usage: autark-pkg [options] <command> [names…]
   release-keygen <dir> make the offline release key pair (password-protected) in <dir>
   publish <dir> [names]  copy the newest builds to <dir>, signed with --key, with an index (all packages by default)
   verify <archive>     check an archive's signature
+  clean                keep the newest builds of each package (`keep` in the settings, 2 by default, and the installed
+                       one too) and drop older archives and build folders left by failed builds over a week ago
 
 options:
   --root <dir>         act on a system in <dir> instead of /
@@ -77,10 +79,21 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut root, mut config_file, mut recipes_dir) = (PathBuf::from("/"), None, None);
-    let mut options = Options { dry_run: false, force: false, yes: false, no_arch: false, no_repo: false, key: None, password_file: None };
+    let mut options = Options {
+        dry_run: false,
+        force: false,
+        yes: false,
+        no_arch: false,
+        no_repo: false,
+        key: None,
+        password_file: None,
+    };
     let mut words = Vec::new();
     while let Some(arg) = args.next() {
-        let mut value = |flag: &str| args.next().ok_or_else(|| error::Error(format!("{flag} needs a value")));
+        let mut value = |flag: &str| {
+            args.next()
+                .ok_or_else(|| error::Error(format!("{flag} needs a value")))
+        };
         match arg.as_str() {
             "--root" => root = PathBuf::from(value("--root")?),
             "--config" => config_file = Some(PathBuf::from(value("--config")?)),
@@ -91,7 +104,9 @@ fn run() -> Result<()> {
             "--no-arch" => options.no_arch = true,
             "--no-repo" => options.no_repo = true,
             "--key" => options.key = Some(PathBuf::from(value("--key")?)),
-            "--password-file" => options.password_file = Some(PathBuf::from(value("--password-file")?)),
+            "--password-file" => {
+                options.password_file = Some(PathBuf::from(value("--password-file")?))
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -108,12 +123,30 @@ fn run() -> Result<()> {
     };
     let root = std::fs::canonicalize(&root).ctx(&root)?;
     let config = Config::load(&root, config_file.as_deref(), recipes_dir.as_deref())?;
-    let changes = matches!(command.as_str(), "install" | "remove" | "upgrade" | "rollback" | "build" | "import" | "keygen" | "arch" | "refresh");
+    let changes = matches!(
+        command.as_str(),
+        "install"
+            | "remove"
+            | "upgrade"
+            | "rollback"
+            | "build"
+            | "import"
+            | "keygen"
+            | "arch"
+            | "refresh"
+            | "clean"
+    );
     if changes && !options.dry_run && config.is_live() && !build::is_root() {
         return fail(format!("{command} changes the system: run it as root"));
     }
+    // Builds run in a transient scope so they cannot starve the desktop; this runs the same command again inside one.
+    build::enter_scope(command, options.dry_run, config.is_live())?;
     let need = |what: &str| {
-        if names.is_empty() { fail(format!("{command} needs {what}")) } else { Ok(()) }
+        if names.is_empty() {
+            fail(format!("{command} needs {what}"))
+        } else {
+            Ok(())
+        }
     };
     match command.as_str() {
         "search" => search(&config, names),
@@ -122,7 +155,6 @@ fn run() -> Result<()> {
             names.iter().try_for_each(|name| info(&config, name))
         }
         "list" => list(&config),
-        "catalog" => catalog::print(&config),
         "files" => {
             need("a name")?;
             let db = Db::open_read(&config)?;
@@ -131,7 +163,11 @@ fn run() -> Result<()> {
                     return fail(format!("{name} isn't installed"));
                 }
                 for item in db.files(name)? {
-                    println!("{}{}", item.path, if item.kind == Kind::Dir { "/" } else { "" });
+                    println!(
+                        "{}{}",
+                        item.path,
+                        if item.kind == Kind::Dir { "/" } else { "" }
+                    );
                 }
             }
             Ok(())
@@ -158,7 +194,9 @@ fn run() -> Result<()> {
         "upgrade" => upgrade(&config, names, &options),
         "rollback" => {
             need("a name")?;
-            names.iter().try_for_each(|name| rollback(&config, name, &options))
+            names
+                .iter()
+                .try_for_each(|name| rollback(&config, name, &options))
         }
         "build" => {
             need("names")?;
@@ -168,12 +206,23 @@ fn run() -> Result<()> {
                     return fail(format!("no recipe named {name}"));
                 };
                 if recipe.mode == recipe::Mode::Tracked {
-                    return fail(format!("{name} is tracked: it installs as it builds, so use install"));
+                    return fail(format!(
+                        "{name} is tracked: it installs as it builds, so use install"
+                    ));
                 }
                 if !options.dry_run {
                     let sources = fetch::sources(&config, recipe)?;
                     let built = build::build(&config, recipe, &sources, &Default::default())?;
-                    prune(&config, name, None)?;
+                    // The installed build's archive is never pruned, however many newer ones were built since.
+                    match Db::open_read(&config) {
+                        Ok(db) => {
+                            let installed = ops::installed_archive(&config, &db, name);
+                            prune(&config, name, installed.as_deref())?;
+                        }
+                        Err(why) => println!(
+                            "   old builds not pruned: the package database can't be read: {why}"
+                        ),
+                    }
                     println!("   {}", built.archive.display());
                 }
             }
@@ -195,20 +244,56 @@ fn run() -> Result<()> {
             }
             arch::import(&config, &wanted)
         }
+        "clean" => {
+            if !names.is_empty() {
+                return fail("clean takes no names");
+            }
+            let db = Db::open_for(&config, options.dry_run)?;
+            let cleaned = ops::clean(&config, &db, std::time::SystemTime::now(), options.dry_run)?;
+            let verb = if options.dry_run {
+                "would remove"
+            } else {
+                "removed"
+            };
+            for path in cleaned.archives.iter().chain(&cleaned.trees) {
+                println!("{verb} {}", path.display());
+            }
+            println!(
+                "{verb} {} archives and {} build folders, {} KiB",
+                cleaned.archives.len(),
+                cleaned.trees.len(),
+                cleaned.bytes / 1024
+            );
+            Ok(())
+        }
         "keygen" => {
             let path = archive::keygen(&config)?;
-            println!("secret key: {} (root only)\npublic key: {}", config.secret_key.display(), path.display());
-            println!("check an archive with: minisign -V -p {} -m <archive>", path.display());
+            println!(
+                "secret key: {} (root only)\npublic key: {}",
+                config.secret_key.display(),
+                path.display()
+            );
+            println!(
+                "check an archive with: minisign -V -p {} -m <archive>",
+                path.display()
+            );
             Ok(())
         }
         "release-keygen" => {
             need("a folder")?;
-            let password = repo::password("Password for the release key", options.password_file.as_deref())?;
+            let password = repo::password(
+                "Password for the release key",
+                options.password_file.as_deref(),
+            )?;
             if options.password_file.is_none() && repo::password("Again", None)? != password {
                 return fail("the two passwords differ");
             }
             let (secret, public) = archive::release_keygen(Path::new(&names[0]), &password)?;
-            println!("secret key: {} (keep it offline, with its password)\npublic key: {} (put it in the keys folder of systems that should trust releases)", secret.display(), public.display());
+            println!(
+                "secret key: {} (keep it offline, with its password)\npublic key: {} (put it in the keys folder of systems that should trust releases)",
+                secret.display(),
+                public.display()
+            );
             Ok(())
         }
         "publish" => {
@@ -216,9 +301,13 @@ fn run() -> Result<()> {
             let Some(key) = &options.key else {
                 return fail("publish needs --key <the release secret key>");
             };
-            let password = repo::password("Release key password", options.password_file.as_deref())?;
+            let password =
+                repo::password("Release key password", options.password_file.as_deref())?;
             let count = repo::publish(&config, Path::new(&names[0]), key, &password, &names[1..])?;
-            println!("published {count} package(s) to {}: upload the folder's files to the repository", names[0]);
+            println!(
+                "published {count} package(s) to {}: upload the folder's files to the repository",
+                names[0]
+            );
             Ok(())
         }
         "verify" => {
@@ -234,8 +323,16 @@ fn run() -> Result<()> {
 }
 
 /// The hand-written recipes, and below them the ones imported from Arch Linux.
+///
+/// Root reads them only from a folder only root can change (see [`trust`]), and through its resolved path, so every
+/// command that goes on to fetch, build or install what a recipe says has been through the check.
 fn load_recipes(config: &Config) -> Result<BTreeMap<String, Recipe>> {
-    let mut all = recipe::load_all(&config.recipes)?;
+    let recipes = if build::is_root() {
+        trust::require_root_owned(&config.recipes)?
+    } else {
+        config.recipes.clone()
+    };
+    let mut all = recipe::load_all(&recipes)?;
     if let Some(dir) = &config.imported {
         for (name, recipe) in recipe::load_imported(dir) {
             all.entry(name).or_insert(recipe);
@@ -246,14 +343,25 @@ fn load_recipes(config: &Config) -> Result<BTreeMap<String, Recipe>> {
 
 /// The recipes with every wanted name present: a name nobody has a recipe for is imported from Arch Linux first
 /// (after asking), unless --no-arch. A dry run only says that it would.
-fn recipes_for(config: &Config, wanted: &[String], options: &Options) -> Result<BTreeMap<String, Recipe>> {
+fn recipes_for(
+    config: &Config,
+    wanted: &[String],
+    options: &Options,
+) -> Result<BTreeMap<String, Recipe>> {
     let mut recipes = load_recipes(config)?;
-    let missing: Vec<String> = wanted.iter().filter(|name| !recipes.contains_key(*name)).cloned().collect();
+    let missing: Vec<String> = wanted
+        .iter()
+        .filter(|name| !recipes.contains_key(*name))
+        .cloned()
+        .collect();
     if missing.is_empty() || options.no_arch || config.imported.is_none() {
         return Ok(recipes);
     }
     if options.dry_run {
-        println!("not in Autark's recipes: {} (would be imported from Arch Linux)", missing.join(", "));
+        println!(
+            "not in Autark's recipes: {} (would be imported from Arch Linux)",
+            missing.join(", ")
+        );
         return Ok(recipes);
     }
     arch::confirm(&missing, options.yes)?;
@@ -274,8 +382,16 @@ fn search(config: &Config, words: &[String]) -> Result<()> {
                 Some(info) => format!("  [installed {}]", info.version),
                 None => String::new(),
             };
-            let description = if recipe.description.is_empty() { String::new() } else { format!("\n    {}", recipe.description) };
-            println!("{} {}{state}{description}", recipe.name, recipe.full_version());
+            let description = if recipe.description.is_empty() {
+                String::new()
+            } else {
+                format!("\n    {}", recipe.description)
+            };
+            println!(
+                "{} {}{state}{description}",
+                recipe.name,
+                recipe.full_version()
+            );
         }
     }
     Ok(())
@@ -291,7 +407,16 @@ fn info(config: &Config, name: &str) -> Result<()> {
     }
     println!("{name}");
     if let Some(recipe) = recipe {
-        println!("  recipe:      {} ({}{})", recipe.full_version(), recipe.mode.name(), if recipe.imported { ", imported from Arch Linux" } else { "" });
+        println!(
+            "  recipe:      {} ({}{})",
+            recipe.full_version(),
+            recipe.mode.name(),
+            if recipe.imported {
+                ", imported from Arch Linux"
+            } else {
+                ""
+            }
+        );
         if !recipe.description.is_empty() {
             println!("  description: {}", recipe.description);
         }
@@ -304,21 +429,45 @@ fn info(config: &Config, name: &str) -> Result<()> {
     }
     match installed {
         Some(info) => {
-            println!("  installed:   {}{}, {} paths", info.version, if info.held { " (held after a rollback)" } else { "" }, db.files(name)?.len());
-            println!("  from:        {}", info.archive.as_deref().unwrap_or("the phase scripts (imported)"));
+            println!(
+                "  installed:   {}{}, {} paths",
+                info.version,
+                if info.held {
+                    " (held after a rollback)"
+                } else {
+                    ""
+                },
+                db.files(name)?.len()
+            );
+            println!(
+                "  from:        {}",
+                info.archive
+                    .as_deref()
+                    .unwrap_or("the phase scripts (imported)")
+            );
         }
         None => println!("  installed:   no"),
     }
     let kept = cached(config, name)?;
     if !kept.is_empty() {
-        println!("  kept builds: {}", kept.iter().map(|(version, _)| version.as_str()).collect::<Vec<_>>().join(", "));
+        println!(
+            "  kept builds: {}",
+            kept.iter()
+                .map(|(version, _)| version.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     Ok(())
 }
 
 fn list(config: &Config) -> Result<()> {
     for (name, info) in Db::open_read(config)?.all()? {
-        println!("{name} {}{}", info.version, if info.held { " (held)" } else { "" });
+        println!(
+            "{name} {}{}",
+            info.version,
+            if info.held { " (held)" } else { "" }
+        );
     }
     Ok(())
 }
@@ -335,9 +484,14 @@ fn install(config: &Config, names: &[String], options: &Options) -> Result<()> {
     let order: Vec<String> = order
         .into_iter()
         .filter(|name| {
-            let same = installed.get(name).is_some_and(|info| info.version == recipes[name].full_version() && !info.held);
+            let same = installed
+                .get(name)
+                .is_some_and(|info| info.version == recipes[name].full_version() && !info.held);
             if same {
-                println!("{name} {} is already installed", recipes[name].full_version());
+                println!(
+                    "{name} {} is already installed",
+                    recipes[name].full_version()
+                );
             }
             !same
         })
@@ -345,7 +499,14 @@ fn install(config: &Config, names: &[String], options: &Options) -> Result<()> {
     if order.is_empty() {
         return Ok(());
     }
-    println!("to install: {}", order.iter().map(|name| format!("{name} {}", recipes[name].full_version())).collect::<Vec<_>>().join(", "));
+    println!(
+        "to install: {}",
+        order
+            .iter()
+            .map(|name| format!("{name} {}", recipes[name].full_version()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     if options.dry_run {
         return Ok(());
     }
@@ -357,27 +518,53 @@ fn install(config: &Config, names: &[String], options: &Options) -> Result<()> {
 
 /// Installs the recipe's version: from the cache if that build is kept, otherwise built first.
 fn put(config: &Config, db: &Db, recipe: &Recipe, options: &Options) -> Result<()> {
-    let cached = config.cache.join(archive::file_name(&recipe.name, &recipe.full_version()));
-    let from_repo = if cached.exists() || options.no_repo { None } else { repo::prebuilt(config, &recipe.name, &recipe.full_version())? };
+    let cached = config
+        .cache
+        .join(archive::file_name(&recipe.name, &recipe.full_version()));
+    let from_repo = if cached.exists() || options.no_repo {
+        None
+    } else {
+        repo::prebuilt(config, &recipe.name, &recipe.full_version())?
+    };
     let (archive, extract) = if cached.exists() && archive::signature_path(&cached).exists() {
-        println!("== {} {}: from the kept build", recipe.name, recipe.full_version());
+        println!(
+            "== {} {}: from the kept build",
+            recipe.name,
+            recipe.full_version()
+        );
         (cached, true)
     } else if let Some(downloaded) = from_repo {
-        println!("== {} {}: prebuilt, from the repository", recipe.name, recipe.full_version());
+        println!(
+            "== {} {}: prebuilt, from the repository",
+            recipe.name,
+            recipe.full_version()
+        );
         (downloaded, true)
     } else {
         let sources = fetch::sources(config, recipe)?;
         let built = build::build(config, recipe, &sources, &db.owners()?)?;
         (built.archive, !built.installed)
     };
-    ops::install(config, db, &ops::Install { archive: &archive, extract, held: false, force: options.force })?;
+    ops::install(
+        config,
+        db,
+        &ops::Install {
+            archive: &archive,
+            extract,
+            held: false,
+            force: options.force,
+        },
+    )?;
     prune(config, &recipe.name, Some(&archive))
 }
 
 fn remove(config: &Config, names: &[String], options: &Options) -> Result<()> {
     let db = Db::open_for(config, options.dry_run)?;
     let installed = db.all()?;
-    let depends: BTreeMap<String, Vec<String>> = installed.iter().map(|(name, info)| (name.clone(), info.depends.clone())).collect();
+    let depends: BTreeMap<String, Vec<String>> = installed
+        .iter()
+        .map(|(name, info)| (name.clone(), info.depends.clone()))
+        .collect();
     for name in names {
         if !installed.contains_key(name) {
             return fail(format!("{name} isn't installed"));
@@ -391,7 +578,9 @@ fn remove(config: &Config, names: &[String], options: &Options) -> Result<()> {
     if options.dry_run {
         return Ok(());
     }
-    names.iter().try_for_each(|name| ops::remove(config, &db, name))
+    names
+        .iter()
+        .try_for_each(|name| ops::remove(config, &db, name))
 }
 
 fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
@@ -401,7 +590,14 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
     let candidates: Vec<&Installed> = if names.is_empty() {
         installed.values().collect()
     } else {
-        names.iter().map(|name| installed.get(name).ok_or_else(|| error::Error(format!("{name} isn't installed")))).collect::<Result<_>>()?
+        names
+            .iter()
+            .map(|name| {
+                installed
+                    .get(name)
+                    .ok_or_else(|| error::Error(format!("{name} isn't installed")))
+            })
+            .collect::<Result<_>>()?
     };
     let (mut due, mut held) = (Vec::new(), 0);
     for info in candidates {
@@ -412,7 +608,13 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
             continue;
         }
         if info.held {
-            println!("{} is held at {} after a rollback; `autark-pkg install {}` takes the recipe's {}", info.name, info.version, info.name, recipe.full_version());
+            println!(
+                "{} is held at {} after a rollback; `autark-pkg install {}` takes the recipe's {}",
+                info.name,
+                info.version,
+                info.name,
+                recipe.full_version()
+            );
             held += 1;
             continue;
         }
@@ -425,7 +627,17 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
         return Ok(());
     }
     let due = deps::sort(&due, &recipes)?;
-    println!("to upgrade: {}", due.iter().map(|name| format!("{name} {} → {}", installed[name].version, recipes[name].full_version())).collect::<Vec<_>>().join(", "));
+    println!(
+        "to upgrade: {}",
+        due.iter()
+            .map(|name| format!(
+                "{name} {} → {}",
+                installed[name].version,
+                recipes[name].full_version()
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     if options.dry_run {
         return Ok(());
     }
@@ -442,14 +654,29 @@ fn rollback(config: &Config, name: &str, options: &Options) -> Result<()> {
     let Some(info) = db.get(name)? else {
         return fail(format!("{name} isn't installed"));
     };
-    let Some((version, archive)) = cached(config, name)?.into_iter().find(|(version, _)| *version != info.version) else {
-        return fail(format!("no other build of {name} is kept (the cache keeps {})", config.keep));
+    let Some((version, archive)) = cached(config, name)?
+        .into_iter()
+        .find(|(version, _)| *version != info.version)
+    else {
+        return fail(format!(
+            "no other build of {name} is kept (the cache keeps {})",
+            config.keep
+        ));
     };
     println!("to roll back: {name} {} → {version}", info.version);
     if options.dry_run {
         return Ok(());
     }
-    ops::install(config, &db, &ops::Install { archive: &archive, extract: true, held: true, force: options.force })
+    ops::install(
+        config,
+        &db,
+        &ops::Install {
+            archive: &archive,
+            extract: true,
+            held: true,
+            force: options.force,
+        },
+    )
 }
 
 /// The kept builds of a package, newest first.
@@ -462,18 +689,27 @@ fn cached(config: &Config, name: &str) -> Result<Vec<(String, PathBuf)>> {
     for entry in entries {
         let entry = entry.ctx(&config.cache)?;
         let file = entry.file_name().to_string_lossy().into_owned();
-        let Some(version) = file.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".tar.zst")) else {
+        let Some(version) = file
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".tar.zst"))
+        else {
             continue;
         };
         // "foo-bar-1.0-1" also starts with "foo-": a version starts with a digit and holds one dash.
         if !version.starts_with(|c: char| c.is_ascii_digit()) || version.matches('-').count() != 1 {
             continue;
         }
-        let modified = entry.metadata().and_then(|meta| meta.modified()).ctx(&config.cache)?;
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ctx(&config.cache)?;
         out.push((modified, version.to_owned(), entry.path()));
     }
     out.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    Ok(out.into_iter().map(|(_, version, path)| (version, path)).collect())
+    Ok(out
+        .into_iter()
+        .map(|(_, version, path)| (version, path))
+        .collect())
 }
 
 /// Keeps the newest `keep` builds of a package, and always the one just installed.
@@ -496,20 +732,36 @@ fn import(config: &Config, options: &Options) -> Result<()> {
     let mut lists: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(&dir).ctx(&dir)? {
         let entry = entry.ctx(&dir)?;
-        let modified = entry.metadata().and_then(|meta| meta.modified()).ctx(&dir)?;
-        lists.push((modified, entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ctx(&dir)?;
+        lists.push((
+            modified,
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        ));
     }
     // Oldest first, so a rebuild's list (systemd-pam after systemd) wins a path both name.
     lists.sort();
     let mut owner: BTreeMap<String, String> = BTreeMap::new();
     let mut claimed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (_, list, path) in &lists {
-        let Some(recipe) = recipes.values().find(|recipe| recipe.name == list.to_lowercase() || recipe.imports.iter().any(|other| other == list)) else {
+        let Some(recipe) = recipes.values().find(|recipe| {
+            recipe.name == list.to_lowercase() || recipe.imports.iter().any(|other| other == list)
+        }) else {
             println!("skipped {list}: no recipe claims it");
             continue;
         };
-        claimed.entry(recipe.name.clone()).or_default().push(list.clone());
-        for line in std::fs::read_to_string(path).ctx(path)?.lines().filter(|line| line.starts_with('/')) {
+        claimed
+            .entry(recipe.name.clone())
+            .or_default()
+            .push(list.clone());
+        for line in std::fs::read_to_string(path)
+            .ctx(path)?
+            .lines()
+            .filter(|line| line.starts_with('/'))
+        {
             owner.insert(line.to_owned(), recipe.name.clone());
         }
     }
@@ -527,7 +779,10 @@ fn import(config: &Config, options: &Options) -> Result<()> {
         } else {
             continue;
         };
-        by_package.entry(name).or_default().push(Item { path, kind });
+        by_package
+            .entry(name)
+            .or_default()
+            .push(Item { path, kind });
     }
     for (name, items) in by_package {
         let recipe = &recipes[&name];
@@ -535,12 +790,60 @@ fn import(config: &Config, options: &Options) -> Result<()> {
             println!("skipped {name}: already installed ({})", present.version);
             continue;
         }
-        println!("{name} {}: {} paths from {}", recipe.full_version(), items.len(), claimed[&name].join(", "));
+        println!(
+            "{name} {}: {} paths from {}",
+            recipe.full_version(),
+            items.len(),
+            claimed[&name].join(", ")
+        );
         if options.dry_run {
             continue;
         }
-        let info = Installed { name: name.clone(), version: recipe.full_version(), depends: recipe.depends.clone(), mode: recipe.mode.name().into(), installed: db::now(), archive: None, held: false };
+        let info = Installed {
+            name: name.clone(),
+            version: recipe.full_version(),
+            depends: recipe.depends.clone(),
+            mode: recipe.mode.name().into(),
+            installed: db::now(),
+            archive: None,
+            held: false,
+        };
         db.save(&info, &items)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `build` prunes old builds and has to leave the installed one, however many newer ones came since.
+    #[test]
+    fn prune_leaves_the_path_it_is_told_is_installed_whatever_its_age() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let config = Config::load(&root, None, Some(&root)).unwrap();
+        std::fs::create_dir_all(&config.cache).unwrap();
+        let now = std::time::SystemTime::now();
+        let made: Vec<PathBuf> = (0..4u64)
+            .map(|n| {
+                let path = config.cache.join(format!("zlib-1.{n}-1.tar.zst"));
+                std::fs::write(&path, "x").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(now - std::time::Duration::from_secs(10_000 - n * 1000))
+                    .unwrap();
+                path
+            })
+            .collect();
+        prune(&config, "zlib", Some(&made[0])).unwrap();
+        assert!(made[0].exists(), "the installed, oldest build stays");
+        assert!(!made[1].exists(), "an unneeded old one goes");
+        assert!(made[2].exists() && made[3].exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

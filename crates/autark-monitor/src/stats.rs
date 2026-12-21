@@ -8,7 +8,11 @@ use autark_common::stats::Snapshot;
 use futures_util::StreamExt;
 use gtk::glib;
 
-#[zbus::proxy(interface = "org.autark.Stats1", default_service = "org.autark.Stats1", default_path = "/org/autark/Stats1")]
+#[zbus::proxy(
+    interface = "org.autark.Stats1",
+    default_service = "org.autark.Stats1",
+    default_path = "/org/autark/Stats1"
+)]
 trait Stats {
     fn watch(&self, interval_ms: u32) -> zbus::Result<()>;
     #[zbus(signal)]
@@ -40,7 +44,9 @@ pub fn follow(on_event: impl Fn(Event) + 'static) {
                 zbus::Result::Ok(())
             };
             if let Err(err) = result.await {
-                on_event(Event::Unavailable(format!("autark-stats isn't running ({err})")));
+                on_event(Event::Unavailable(format!(
+                    "autark-stats isn't running ({err})"
+                )));
             }
             glib::timeout_future(Duration::from_secs(5)).await;
         }
@@ -73,7 +79,11 @@ const FLAG_AFTER: Duration = Duration::from_secs(120);
 
 impl History {
     pub fn add(&mut self, snapshot: &Snapshot) {
-        let memory = if snapshot.memory.total > 0 { snapshot.memory.used as f64 * 100.0 / snapshot.memory.total as f64 } else { 0.0 };
+        let memory = if snapshot.memory.total > 0 {
+            snapshot.memory.used as f64 * 100.0 / snapshot.memory.total as f64
+        } else {
+            0.0
+        };
         self.samples.push_back(Sample {
             cpu: snapshot.cpu.total,
             memory,
@@ -87,7 +97,12 @@ impl History {
             self.samples.pop_front();
         }
         let now = Instant::now();
-        self.busy_since.retain(|id, _| snapshot.apps.iter().any(|app| &app.id == id && app.cpu >= BUSY));
+        self.busy_since.retain(|id, _| {
+            snapshot
+                .apps
+                .iter()
+                .any(|app| &app.id == id && app.cpu >= BUSY)
+        });
         for app in snapshot.apps.iter().filter(|app| app.cpu >= BUSY) {
             self.busy_since.entry(app.id.clone()).or_insert(now);
         }

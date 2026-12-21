@@ -1,3 +1,8 @@
+/* The player's window is black in light and dark alike: it is a screen, so the literal black and white below are the
+   screen's and the Island's material, not a theme's. Linen draws what it always did; Frost takes
+   the rounded window, the primary button and the control bar (`.app-hud`, the Island's black material) from the app
+   sheet (`autark_common::app`), and only adds below what is the player's own. */
+
 window.player {
   background-color: #000;
   color: #fff;
@@ -5,12 +10,17 @@ window.player {
   font-size: 13px;
 }
 
-window.player .titlebar {
+window.player:not(.frost) .titlebar {
   min-height: 0;
   padding: 0;
   background: none;
   border: none;
   box-shadow: none;
+}
+
+/* The picture runs to the rounded corners of the window and is cut by them. */
+window.player.frost {
+  overflow: hidden;
 }
 
 window.player picture {
@@ -47,7 +57,7 @@ window.player picture {
 
 .top,
 .controls {
-  transition: opacity 220ms ease;
+  transition: opacity var(--dur) var(--ease);
 }
 
 .faded {
@@ -66,6 +76,9 @@ window.player picture {
 
 .controls {
   margin: 0 24px 22px;
+}
+
+window:not(.frost) .controls {
   padding: 10px 16px;
   border-radius: 14px;
   background-color: alpha(@surface, 0.88);
@@ -73,7 +86,7 @@ window.player picture {
   box-shadow: 0 12px 36px alpha(@shadow, 0.35);
 }
 
-.controls button.control {
+window:not(.frost) .controls button.control {
   min-height: 0;
   min-width: 0;
   padding: 6px;
@@ -86,11 +99,11 @@ window.player picture {
   color: @text;
 }
 
-.controls button.control:hover {
+window:not(.frost) .controls button.control:hover {
   background-color: alpha(@text, 0.08);
 }
 
-.controls button.control.primary {
+window:not(.frost) .controls button.control.primary {
   padding: 8px;
   border-radius: 999px;
   background-color: @accent;
@@ -99,7 +112,30 @@ window.player picture {
 
 .controls .time {
   min-width: 40px;
-  color: @text2;
   font-family: "Geist Mono", monospace;
   font-size: 12px;
+}
+
+window:not(.frost) .controls .time {
+  color: @text2;
+}
+
+/* Frost: the bar is the sheet's `.app-hud`; the header over the picture is the sheet's, on a fade from black. */
+
+window.player.frost .top {
+  background-color: transparent;
+  box-shadow: none;
+}
+
+window.player.frost .controls .time {
+  color: alpha(white, 0.7);
+}
+
+window.player.frost .controls button.control.primary {
+  background-color: white;
+  color: black;
+}
+
+window.player.frost .controls button.control.primary:hover {
+  background-color: alpha(white, 0.85);
 }

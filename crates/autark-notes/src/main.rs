@@ -18,12 +18,14 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gtk::prelude::*;
 use gtk::glib;
+use gtk::prelude::*;
 
 fn main() -> glib::ExitCode {
     let arg = std::env::args().nth(1).map(PathBuf::from);
-    let app = gtk::Application::builder().application_id("org.autark.Notes").build();
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Notes")
+        .build();
     app.connect_startup(|_| load_css());
     let notes: RefCell<Option<Rc<window::Notes>>> = RefCell::default();
     app.connect_activate(move |app| {
@@ -61,5 +63,45 @@ fn vault_root(arg: Option<PathBuf>) -> PathBuf {
 }
 
 fn load_css() {
-    autark_common::theme::install(include_str!("notes.css"));
+    autark_common::app::install(include_str!("notes.css"));
+}
+
+#[cfg(test)]
+mod tests {
+    /// The selectors of every rule in `css`, comments dropped.
+    fn selectors(css: &str) -> Vec<String> {
+        let mut plain = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            plain.push_str(&rest[..start]);
+            rest = rest[start..]
+                .split_once("*/")
+                .map_or("", |(_, after)| after);
+        }
+        plain.push_str(rest);
+        plain
+            .split('}')
+            .filter_map(|rule| rule.split_once('{'))
+            .flat_map(|(head, _)| head.split(',').map(|s| s.trim().to_owned()))
+            .filter(|selector| !selector.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn linen_rules_stay_out_of_frost_and_frost_rules_out_of_linen() {
+        let css = include_str!("notes.css");
+        let at = css.find("/* Frost:").expect("a Frost section");
+        let (linen, frost) = css.split_at(at);
+        for selector in selectors(linen) {
+            assert!(selector.contains(":not(.frost)"), "{selector}");
+        }
+        let frost = selectors(frost);
+        assert!(frost.len() > 20);
+        for selector in frost {
+            assert!(
+                selector.starts_with("window.notes.") && selector.contains(".frost"),
+                "{selector}"
+            );
+        }
+    }
 }

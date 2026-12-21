@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Install as /usr/share/polkit-1/actions/org.autark.netpolicy.policy -->
+<policyconfig>
+  <vendor>Autark</vendor>
+
+  <!-- NetPolicy1.SetPolicy: Settings' App access. The daemon asks polkit about the calling bus connection. -->
+  <action id="org.autark.netpolicy.set-policy">
+    <description>Change which apps may use the network</description>
+    <message>Authentication is required to change which apps may use the network</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

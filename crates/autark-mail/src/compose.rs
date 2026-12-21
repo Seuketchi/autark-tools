@@ -2,6 +2,8 @@
 
 use std::rc::Rc;
 
+use autark_common::app::{self, Header};
+use autark_common::theme::{self, Design};
 use autark_pim::mime::{Address, Outgoing};
 use gtk::glib;
 use gtk::prelude::*;
@@ -35,18 +37,46 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
     if accounts.is_empty() {
         return;
     }
-    let window = gtk::Window::builder().title("New message").transient_for(&mail.window).default_width(620).default_height(520).build();
+    let window = gtk::Window::builder()
+        .title("New message")
+        .transient_for(&mail.window)
+        .default_width(620)
+        .default_height(520)
+        .build();
     window.add_css_class("compose");
-    let names: Vec<String> = accounts.iter().map(|account| format!("{} <{}>", account.name, account.email)).collect();
+    app::adopt(&window);
+    // Frost's small header with the dots; Linen keeps GTK's title bar.
+    if theme::look().theme.design == Design::Frost {
+        Header::new("New message")
+            .maximize(false)
+            .compact()
+            .install(&window);
+    }
+    let names: Vec<String> = accounts
+        .iter()
+        .map(|account| format!("{} <{}>", account.name, account.email))
+        .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let from = gtk::DropDown::from_strings(&refs);
     from.set_selected(draft.account.min(accounts.len() - 1) as u32);
     let to = gtk::Entry::builder().text(&draft.to).build();
     let cc = gtk::Entry::builder().text(&draft.cc).build();
     let subject = gtk::Entry::builder().text(&draft.subject).build();
-    let body = gtk::TextView::builder().wrap_mode(gtk::WrapMode::Word).left_margin(6).right_margin(6).top_margin(6).build();
+    let body = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::Word)
+        .left_margin(6)
+        .right_margin(6)
+        .top_margin(6)
+        .build();
     body.buffer().set_text(&draft.body);
-    let scroller = gtk::ScrolledWindow::builder().child(&body).vexpand(true).min_content_height(220).build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&body)
+        .vexpand(true)
+        .min_content_height(220)
+        .build();
+    // Frost draws the box as a field; Linen has no rule for it.
+    scroller.add_css_class("body");
+    scroller.add_css_class("app-field");
     let error = gtk::Label::builder().xalign(0.0).wrap(true).build();
     error.add_css_class("status");
     error.add_css_class("error");
@@ -85,11 +115,16 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
         }
         let buffer = body.buffer();
         let message = Outgoing {
-            from: Address { name: String::new(), email: account.email.clone() },
+            from: Address {
+                name: String::new(),
+                email: account.email.clone(),
+            },
             to: to_list,
             cc: cc_list,
             subject: subject.text().trim().to_owned(),
-            text: buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string(),
+            text: buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .to_string(),
             in_reply_to: draft.in_reply_to.clone(),
             message_id: logic::message_id(&new_id(), &account.email),
             ..Default::default()
@@ -119,6 +154,8 @@ pub fn new_id() -> String {
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         let _ = std::io::Read::read_exact(&mut file, &mut random);
     }
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
     format!("{nanos:x}.{:016x}", u64::from_le_bytes(random))
 }

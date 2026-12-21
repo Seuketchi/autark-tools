@@ -88,11 +88,13 @@ pub fn load() -> Config {
     autark_common::config::load::<Config>("terminal").sane()
 }
 
+/// A listener to a config change: it returns whether it's still wanted, so a closed tab's drops out.
+type Listener = Rc<dyn Fn(&Config) -> bool>;
+
 #[derive(Default)]
 struct State {
     current: Option<Rc<Config>>,
-    /// Each returns whether it's still wanted, so a closed tab's drops out.
-    listeners: Vec<Rc<dyn Fn(&Config) -> bool>>,
+    listeners: Vec<Listener>,
     watch: Option<autark_common::watch::Watch>,
 }
 

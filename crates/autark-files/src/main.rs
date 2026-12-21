@@ -1,15 +1,36 @@
 //! Files: browse, open, copy, move and trash files, with icon and list views, an info pane and
 //! search. `autark-files [folder…]` opens a window on each folder, or on the home folder.
 
+//!
+//! `window.rs` is the layout; what a window does comes from the modules `features.rs` lists, and
+//! the context menu from their items (`menus.rs`).
+
+mod code;
 mod drives;
+mod edit;
 mod entry;
+mod features;
+mod filing;
+mod fm1;
 mod icons;
+mod inbox;
 mod info;
+mod listing;
+mod menus;
+mod mount;
+mod nav;
+mod open;
 mod ops;
+mod progress;
+mod quicklook;
+mod recents;
 mod search;
 mod sidebar;
 mod state;
+mod templates;
 mod thumbnails;
+mod tidy;
+mod tidy_report;
 mod views;
 mod window;
 
@@ -20,7 +41,17 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
-use window::{Location, Window};
+use window::Window;
+
+/// The app's style sheets: `(file, its text)`, and all of them as one sheet.
+macro_rules! sheets {
+    ($($path:literal),+) => {
+        #[cfg(test)]
+        const SHEETS: &[(&str, &str)] = &[$(($path, include_str!($path))),+];
+        const CSS: &str = concat!($(include_str!($path)),+);
+    };
+}
+sheets!("files.css", "css/quicklook.css", "css/progress.css");
 
 /// What every window shares.
 pub struct App {
@@ -48,37 +79,75 @@ impl App {
 }
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id("org.autark.Files").flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
-    let shared = Rc::new(App { state: RefCell::new(state::State::load()), clipboard: RefCell::default(), thumbnails: Default::default(), windows: RefCell::default() });
-    app.connect_startup(|app| {
-        load_css();
-        for (action, keys) in [
-            ("win.new-window", &["<Control>n"][..]),
-            ("win.close", &["<Control>w"]),
-            ("win.find", &["<Control>f"]),
-            ("win.show-hidden", &["<Control>h"]),
-            ("win.view-grid", &["<Control>1"]),
-            ("win.view-list", &["<Control>2"]),
-            ("win.new-folder", &["<Control><Shift>n"]),
-            ("win.back", &["<Alt>Left", "<Control>bracketleft"]),
-            ("win.up", &["<Alt>Up"]),
-        ] {
-            app.set_accels_for_action(action, keys);
-        }
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Files")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    let shared = Rc::new(App {
+        state: RefCell::new(state::State::load()),
+        clipboard: RefCell::default(),
+        thumbnails: Default::default(),
+        windows: RefCell::default(),
+    });
+    let service = shared.clone();
+    app.connect_startup(move |app| {
+        autark_common::app::install(CSS);
+        features::accels(app);
+        fm1::serve(app, &service);
     });
     app.connect_command_line(move |app, command_line| {
-        let folders: Vec<PathBuf> = command_line.arguments().iter().skip(1).map(|argument| command_line.create_file_for_arg(argument)).filter_map(|file| file.path()).collect();
-        let folders = if folders.is_empty() { vec![glib::home_dir()] } else { folders };
-        for folder in folders {
-            // A file opens its folder with the file selected.
-            let location = if folder.is_dir() { folder } else { folder.parent().map_or_else(glib::home_dir, PathBuf::from) };
-            Window::new(app, &shared, Location::Folder(location)).window.present();
-        }
-        glib::ExitCode::SUCCESS
+        open::command_line(app, &shared, command_line)
     });
     app.run()
 }
 
-fn load_css() {
-    autark_common::theme::install(include_str!("files.css"));
+#[cfg(test)]
+mod tests {
+    /// The selectors of every rule in `css`, comments dropped.
+    fn selectors(css: &str) -> Vec<String> {
+        let mut plain = String::new();
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            plain.push_str(&rest[..start]);
+            rest = rest[start..]
+                .split_once("*/")
+                .map_or("", |(_, after)| after);
+        }
+        plain.push_str(rest);
+        plain
+            .split('}')
+            .filter_map(|rule| rule.split_once('{'))
+            .flat_map(|(head, _)| head.split(',').map(|s| s.trim().to_owned()))
+            .filter(|selector| !selector.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn linen_rules_stay_out_of_frost_and_frost_rules_out_of_linen() {
+        for (file, css) in super::SHEETS {
+            let at = css
+                .find("/* Frost:")
+                .unwrap_or_else(|| panic!("{file}: no Frost section"));
+            let (linen, frost) = css.split_at(at);
+            for selector in selectors(linen) {
+                assert!(selector.contains(":not(.frost)"), "{file}: {selector}");
+            }
+            let frost = selectors(frost);
+            if *file == "files.css" {
+                assert!(frost.len() > 20);
+            }
+            for selector in frost {
+                assert!(
+                    selector.starts_with("window.files.frost"),
+                    "{file}: {selector}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_sheet_is_every_file_in_order() {
+        let joined: String = super::SHEETS.iter().map(|(_, css)| *css).collect();
+        assert_eq!(joined, super::CSS);
+    }
 }

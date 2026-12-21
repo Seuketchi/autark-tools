@@ -1,3 +1,6 @@
+/* Linen draws what it always did. Under Frost the toolbar is a bar panel's glass with the app sheet's buttons, and its
+   options menu is a panel too; the windows themselves are layer surfaces, so the sheet's window corners are taken off. */
+
 window.shot-overlay {
   background-color: transparent;
   color: @text;
@@ -63,7 +66,7 @@ window.shot-overlay {
 }
 
 /* The options menu, in Linen rather than the system theme, with the design's ticks for marks. */
-popover.shot-popover > contents {
+popover.shot-popover:not(.frost) > contents {
   padding: 6px;
   border: 1px solid alpha(@text, 0.10);
   border-radius: 10px;
@@ -72,7 +75,7 @@ popover.shot-popover > contents {
   box-shadow: 0 8px 24px alpha(@text, 0.16);
 }
 
-popover.shot-popover > arrow {
+popover.shot-popover:not(.frost) > arrow {
   border-color: alpha(@text, 0.10);
   background-color: @surface;
 }
@@ -142,4 +145,79 @@ window.shot-thumb {
   background-color: alpha(@surface, 0.85);
   font-size: 11px;
   color: @text2;
+}
+
+/* Frost */
+
+window.shot-overlay.autark-app,
+window.shot-thumb.autark-app {
+  border-radius: 0;
+  background-color: transparent;
+}
+
+window.shot-overlay.frost .shot-bar {
+  padding: var(--space-1);
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-panel);
+  background-color: @glass;
+  box-shadow: var(--shadow-panel);
+}
+
+window.shot-overlay.frost .shot-bar button {
+  min-height: 34px;
+  min-width: 40px;
+  padding: 0;
+  border-radius: var(--radius-control);
+  background-color: transparent;
+  color: @text;
+}
+
+window.shot-overlay.frost .shot-bar button:hover {
+  background-color: @card_on_glass;
+}
+
+window.shot-overlay.frost .shot-bar button.mode:checked {
+  background-color: @accent_soft;
+}
+
+window.shot-overlay.frost .shot-bar button.options {
+  padding: 0 var(--space-3);
+}
+
+window.shot-overlay.frost .shot-bar button.options:checked {
+  background-color: @card_on_glass;
+}
+
+window.shot-overlay.frost .shot-bar button.capture {
+  margin-left: 2px;
+  padding: 0 var(--space-4);
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.shot-overlay.frost .shot-bar button.capture:hover {
+  background-color: @accent;
+  filter: brightness(1.06);
+}
+
+window.shot-overlay.frost .bar-separator {
+  background-color: alpha(@text, 0.12);
+}
+
+window.shot-thumb.frost .thumb-frame {
+  border-radius: var(--radius-card);
+  background-color: @glass;
+  box-shadow: var(--shadow-panel), 0 0 0 1px @glass_line;
+}
+
+window.shot-thumb.frost .thumb-label {
+  border-color: @glass_line;
+  border-radius: var(--radius-control);
+  background-color: @glass;
+}
+
+/* The options menu is a popover, outside the window's tree, so it carries `frost` itself; its glass is the sheet's. */
+popover.shot-popover.frost .shot-menu checkbutton:hover {
+  background-color: @card_on_glass;
 }

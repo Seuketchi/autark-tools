@@ -45,12 +45,22 @@ impl When {
 
     fn parse(value: &str, params: &[(String, String)]) -> Option<When> {
         let value = value.trim();
-        let param = |name: &str| params.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
-        if param("VALUE").is_some_and(|kind| kind.eq_ignore_ascii_case("DATE")) || (value.len() == 8 && !value.contains('T')) {
-            return NaiveDate::parse_from_str(value, "%Y%m%d").ok().map(When::Date);
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        if param("VALUE").is_some_and(|kind| kind.eq_ignore_ascii_case("DATE"))
+            || (value.len() == 8 && !value.contains('T'))
+        {
+            return NaiveDate::parse_from_str(value, "%Y%m%d")
+                .ok()
+                .map(When::Date);
         }
         let utc = value.ends_with('Z');
-        let at = NaiveDateTime::parse_from_str(value.trim_end_matches('Z'), "%Y%m%dT%H%M%S").ok()?;
+        let at =
+            NaiveDateTime::parse_from_str(value.trim_end_matches('Z'), "%Y%m%dT%H%M%S").ok()?;
         Some(match (utc, param("TZID")) {
             (true, _) => When::Utc(at),
             (false, Some(zone)) => When::Zoned(at, zone.to_owned()),
@@ -64,7 +74,10 @@ impl When {
             When::Date(date) => (";VALUE=DATE".to_owned(), date.format("%Y%m%d").to_string()),
             When::Floating(at) => (String::new(), at.format("%Y%m%dT%H%M%S").to_string()),
             When::Utc(at) => (String::new(), at.format("%Y%m%dT%H%M%SZ").to_string()),
-            When::Zoned(at, zone) => (format!(";TZID={zone}"), at.format("%Y%m%dT%H%M%S").to_string()),
+            When::Zoned(at, zone) => (
+                format!(";TZID={zone}"),
+                at.format("%Y%m%dT%H%M%S").to_string(),
+            ),
         }
     }
 }
@@ -191,8 +204,16 @@ fn split(raw: &str) -> Option<Line> {
     let (head, value) = (&raw[..colon], &raw[colon + 1..]);
     let mut parts = head.split(';');
     let name = parts.next()?.to_ascii_uppercase();
-    let params = parts.filter_map(|part| part.split_once('=')).map(|(key, value)| (key.to_ascii_uppercase(), value.trim_matches('"').to_owned())).collect();
-    Some(Line { name, params, value: value.to_owned(), raw: raw.to_owned() })
+    let params = parts
+        .filter_map(|part| part.split_once('='))
+        .map(|(key, value)| (key.to_ascii_uppercase(), value.trim_matches('"').to_owned()))
+        .collect();
+    Some(Line {
+        name,
+        params,
+        value: value.to_owned(),
+        raw: raw.to_owned(),
+    })
 }
 
 fn unescape(value: &str) -> String {
@@ -253,7 +274,11 @@ pub fn parse(text: &str) -> Calendar {
         }
         match upper.as_str() {
             "BEGIN:VEVENT" | "BEGIN:VTODO" => {
-                let kind = if upper.ends_with("VEVENT") { Kind::Event } else { Kind::Todo };
+                let kind = if upper.ends_with("VEVENT") {
+                    Kind::Event
+                } else {
+                    Kind::Todo
+                };
                 current = Some(Item::new(kind, "", ""));
                 continue;
             }
@@ -297,7 +322,11 @@ fn read(item: &mut Item, line: Line) {
         "STATUS" => item.status = line.value.to_ascii_uppercase(),
         "RRULE" => item.rrule = Some(line.value),
         "RECURRENCE-ID" => item.recurrence_id = when(),
-        "EXDATE" => item.exdates.extend(line.value.split(',').filter_map(|part| When::parse(part, &line.params))),
+        "EXDATE" => item.exdates.extend(
+            line.value
+                .split(',')
+                .filter_map(|part| When::parse(part, &line.params)),
+        ),
         // A duration in place of an end.
         "DURATION" => {
             if let (Some(start), Some(length)) = (&item.start, duration(&line.value)) {
@@ -341,18 +370,31 @@ fn duration(value: &str) -> Option<Duration> {
 
 /// Writes `calendar` as a `VCALENDAR` with CRLF line ends, long lines folded at 75 bytes.
 pub fn write(calendar: &Calendar) -> String {
-    let mut lines: Vec<String> = vec!["BEGIN:VCALENDAR".into(), "VERSION:2.0".into(), "PRODID:-//Autark//autark-pim//EN".into()];
+    let mut lines: Vec<String> = vec![
+        "BEGIN:VCALENDAR".into(),
+        "VERSION:2.0".into(),
+        "PRODID:-//Autark//autark-pim//EN".into(),
+    ];
     lines.extend(calendar.prelude.iter().cloned());
     for item in &calendar.items {
         lines.push(format!("BEGIN:{}", item.kind.name()));
         lines.push(format!("UID:{}", item.uid));
         lines.push(format!("SUMMARY:{}", escape(&item.summary)));
-        for (name, text) in [("DESCRIPTION", &item.description), ("LOCATION", &item.location)] {
+        for (name, text) in [
+            ("DESCRIPTION", &item.description),
+            ("LOCATION", &item.location),
+        ] {
             if !text.is_empty() {
                 lines.push(format!("{name}:{}", escape(text)));
             }
         }
-        for (name, when) in [("RECURRENCE-ID", &item.recurrence_id), ("DTSTART", &item.start), ("DTEND", &item.end), ("DUE", &item.due), ("COMPLETED", &item.completed)] {
+        for (name, when) in [
+            ("RECURRENCE-ID", &item.recurrence_id),
+            ("DTSTART", &item.start),
+            ("DTEND", &item.end),
+            ("DUE", &item.due),
+            ("COMPLETED", &item.completed),
+        ] {
             if let Some(when) = when {
                 let (params, value) = when.write();
                 lines.push(format!("{name}{params}:{value}"));
@@ -404,24 +446,44 @@ pub struct Occurrence {
 /// `COUNT` and `UNTIL`; a rule it can't read shows the event once. Edited occurrences (`recurrence_id`) are not
 /// removed here: callers pass the series and the overrides to `with_overrides`.
 pub fn occurrences(item: &Item, from: NaiveDateTime, to: NaiveDateTime) -> Vec<Occurrence> {
-    let Some(start) = &item.start else { return Vec::new() };
+    let Some(start) = &item.start else {
+        return Vec::new();
+    };
     let length = item.length();
-    let at = |moment: NaiveDateTime| Occurrence { start: start.moved(moment), end: start.moved(moment + length) };
-    let overlaps = |moment: NaiveDateTime| moment < to && (moment + length > from || (length.is_zero() && moment >= from));
+    let at = |moment: NaiveDateTime| Occurrence {
+        start: start.moved(moment),
+        end: start.moved(moment + length),
+    };
+    let overlaps = |moment: NaiveDateTime| {
+        moment < to && (moment + length > from || (length.is_zero() && moment >= from))
+    };
     let first = start.naive();
     let Some(rule) = item.rrule.as_deref().and_then(Rule::parse) else {
-        return if overlaps(first) { vec![at(first)] } else { Vec::new() };
+        return if overlaps(first) {
+            vec![at(first)]
+        } else {
+            Vec::new()
+        };
     };
     let skipped: Vec<NaiveDateTime> = item.exdates.iter().map(When::naive).collect();
     let mut found = Vec::new();
     let mut count = 0u32;
     for moment in rule.starts(first) {
-        if rule.until.is_some_and(|until| moment > until) || rule.count.is_some_and(|max| count >= max) || moment >= to {
+        if rule.until.is_some_and(|until| moment > until)
+            || rule.count.is_some_and(|max| count >= max)
+            || moment >= to
+        {
             break;
         }
         count += 1;
         // Date-only exclusions match on the day.
-        let excluded = item.exdates.iter().any(|ex| if ex.is_date() { ex.naive().date() == moment.date() } else { ex.naive() == moment }) || skipped.contains(&moment);
+        let excluded = item.exdates.iter().any(|ex| {
+            if ex.is_date() {
+                ex.naive().date() == moment.date()
+            } else {
+                ex.naive() == moment
+            }
+        }) || skipped.contains(&moment);
         if !excluded && overlaps(moment) {
             found.push(at(moment));
         }
@@ -443,14 +505,28 @@ struct Rule {
 
 impl Rule {
     fn parse(text: &str) -> Option<Rule> {
-        let mut rule = Rule { freq: String::new(), interval: 1, count: None, until: None, days: Vec::new() };
+        let mut rule = Rule {
+            freq: String::new(),
+            interval: 1,
+            count: None,
+            until: None,
+            days: Vec::new(),
+        };
         for part in text.split(';') {
             let (key, value) = part.split_once('=')?;
             match key.to_ascii_uppercase().as_str() {
                 "FREQ" => rule.freq = value.to_ascii_uppercase(),
                 "INTERVAL" => rule.interval = value.parse().ok().filter(|n| *n > 0)?,
                 "COUNT" => rule.count = Some(value.parse().ok()?),
-                "UNTIL" => rule.until = When::parse(value, &[]).map(|when| if when.is_date() { when.naive() + Duration::days(1) - Duration::seconds(1) } else { when.naive() }),
+                "UNTIL" => {
+                    rule.until = When::parse(value, &[]).map(|when| {
+                        if when.is_date() {
+                            when.naive() + Duration::days(1) - Duration::seconds(1)
+                        } else {
+                            when.naive()
+                        }
+                    })
+                }
                 "BYDAY" => {
                     for day in value.split(',') {
                         // Ordinals ("2MO") aren't supported.
@@ -472,11 +548,16 @@ impl Rule {
                 }
                 "WKST" => {}
                 // BYMONTHDAY, BYSETPOS and the like: not supported, so the event shows once.
-                "BYMONTHDAY" | "BYMONTH" | "BYSETPOS" | "BYYEARDAY" | "BYWEEKNO" | "BYHOUR" | "BYMINUTE" | "BYSECOND" => return None,
+                "BYMONTHDAY" | "BYMONTH" | "BYSETPOS" | "BYYEARDAY" | "BYWEEKNO" | "BYHOUR"
+                | "BYMINUTE" | "BYSECOND" => return None,
                 _ => {}
             }
         }
-        matches!(rule.freq.as_str(), "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY").then_some(rule)
+        matches!(
+            rule.freq.as_str(),
+            "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+        )
+        .then_some(rule)
     }
 
     /// Every start from `first` on, in order.
@@ -486,11 +567,22 @@ impl Rule {
         match self.freq.as_str() {
             "DAILY" => Box::new((0i64..).map(move |n| first + Duration::days(n * interval))),
             "WEEKLY" => {
-                let days: Vec<Weekday> = if self.days.is_empty() { vec![first.weekday()] } else { self.days.clone() };
-                let monday = first.date() - Duration::days(i64::from(first.weekday().num_days_from_monday()));
+                let days: Vec<Weekday> = if self.days.is_empty() {
+                    vec![first.weekday()]
+                } else {
+                    self.days.clone()
+                };
+                let monday = first.date()
+                    - Duration::days(i64::from(first.weekday().num_days_from_monday()));
                 Box::new((0i64..).flat_map(move |week| {
                     let base = monday + Duration::weeks(week * interval);
-                    let mut week_days: Vec<NaiveDateTime> = days.iter().map(|day| (base + Duration::days(i64::from(day.num_days_from_monday()))).and_time(time)).collect();
+                    let mut week_days: Vec<NaiveDateTime> = days
+                        .iter()
+                        .map(|day| {
+                            (base + Duration::days(i64::from(day.num_days_from_monday())))
+                                .and_time(time)
+                        })
+                        .collect();
                     week_days.sort();
                     week_days.into_iter().filter(move |moment| *moment >= first)
                 }))
@@ -505,7 +597,11 @@ impl Rule {
 /// months are skipped, as iCalendar says.
 fn add_months(at: NaiveDateTime, months: i64) -> Option<NaiveDateTime> {
     let total = i64::from(at.year()) * 12 + i64::from(at.month0()) + months;
-    let date = NaiveDate::from_ymd_opt(i32::try_from(total.div_euclid(12)).ok()?, u32::try_from(total.rem_euclid(12)).ok()? + 1, at.day())?;
+    let date = NaiveDate::from_ymd_opt(
+        i32::try_from(total.div_euclid(12)).ok()?,
+        u32::try_from(total.rem_euclid(12)).ok()? + 1,
+        at.day(),
+    )?;
     Some(date.and_time(at.time()))
 }
 
@@ -514,7 +610,9 @@ mod tests {
     use super::*;
 
     fn day(y: i32, m: u32, d: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_time(NaiveTime::MIN)
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_time(NaiveTime::MIN)
     }
 
     const SAMPLE: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/London\r\nBEGIN:STANDARD\r\nDTSTART:19701025T020000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:abc@example.com\r\nSUMMARY:Stand-up\\, daily\r\nDESCRIPTION:Line one\\nLine two that is quite long and so it folds somewhere around\r\n  here for sure\r\nDTSTART;TZID=Europe/London:20261019T090000\r\nDTEND;TZID=Europe/London:20261019T093000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4\r\nATTENDEE;CN=\"Sam; B\":mailto:sam@example.com\r\nBEGIN:VALARM\r\nTRIGGER:-PT10M\r\nACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
@@ -524,12 +622,27 @@ mod tests {
         let calendar = parse(SAMPLE);
         assert_eq!(calendar.items.len(), 1);
         let item = &calendar.items[0];
-        assert_eq!((item.uid.as_str(), item.summary.as_str()), ("abc@example.com", "Stand-up, daily"));
-        assert!(item.description.starts_with("Line one\nLine two") && item.description.ends_with(" here for sure"));
-        assert_eq!(item.start, Some(When::Zoned(day(2026, 10, 19) + Duration::hours(9), "Europe/London".into())));
+        assert_eq!(
+            (item.uid.as_str(), item.summary.as_str()),
+            ("abc@example.com", "Stand-up, daily")
+        );
+        assert!(
+            item.description.starts_with("Line one\nLine two")
+                && item.description.ends_with(" here for sure")
+        );
+        assert_eq!(
+            item.start,
+            Some(When::Zoned(
+                day(2026, 10, 19) + Duration::hours(9),
+                "Europe/London".into()
+            ))
+        );
         assert_eq!(item.length(), Duration::minutes(30));
         assert_eq!(item.extra.len(), 5, "{:?}", item.extra);
-        assert_eq!(calendar.prelude.first().map(String::as_str), Some("BEGIN:VTIMEZONE"));
+        assert_eq!(
+            calendar.prelude.first().map(String::as_str),
+            Some("BEGIN:VTIMEZONE")
+        );
     }
 
     #[test]
@@ -537,7 +650,11 @@ mod tests {
         let again = parse(&write(&parse(SAMPLE)));
         assert_eq!(again, parse(SAMPLE));
         let text = write(&parse(SAMPLE));
-        assert!(text.contains("BEGIN:VALARM") && text.contains("TZID:Europe/London") && text.contains("ATTENDEE;CN=\"Sam; B\":mailto:sam@example.com"));
+        assert!(
+            text.contains("BEGIN:VALARM")
+                && text.contains("TZID:Europe/London")
+                && text.contains("ATTENDEE;CN=\"Sam; B\":mailto:sam@example.com")
+        );
         assert!(text.lines().all(|line| line.len() <= 75), "{text}");
     }
 
@@ -547,7 +664,15 @@ mod tests {
         let found = occurrences(item, day(2026, 10, 1), day(2027, 1, 1));
         let starts: Vec<NaiveDateTime> = found.iter().map(|o| o.start.naive()).collect();
         let nine = Duration::hours(9);
-        assert_eq!(starts, vec![day(2026, 10, 19) + nine, day(2026, 10, 21) + nine, day(2026, 10, 26) + nine, day(2026, 10, 28) + nine]);
+        assert_eq!(
+            starts,
+            vec![
+                day(2026, 10, 19) + nine,
+                day(2026, 10, 21) + nine,
+                day(2026, 10, 26) + nine,
+                day(2026, 10, 28) + nine
+            ]
+        );
     }
 
     #[test]
@@ -555,17 +680,33 @@ mod tests {
         let text = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Bins\nDTSTART;VALUE=DATE:20261020\nRRULE:FREQ=DAILY;INTERVAL=2\nEXDATE;VALUE=DATE:20261022\nEND:VEVENT\nEND:VCALENDAR\n";
         let item = &parse(text).items[0];
         assert_eq!(item.length(), Duration::days(1));
-        let starts: Vec<NaiveDate> = occurrences(item, day(2026, 10, 20), day(2026, 10, 27)).iter().map(|o| o.start.naive().date()).collect();
-        assert_eq!(starts, vec![NaiveDate::from_ymd_opt(2026, 10, 20).unwrap(), NaiveDate::from_ymd_opt(2026, 10, 24).unwrap(), NaiveDate::from_ymd_opt(2026, 10, 26).unwrap()]);
+        let starts: Vec<NaiveDate> = occurrences(item, day(2026, 10, 20), day(2026, 10, 27))
+            .iter()
+            .map(|o| o.start.naive().date())
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                NaiveDate::from_ymd_opt(2026, 10, 20).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 10, 24).unwrap(),
+                NaiveDate::from_ymd_opt(2026, 10, 26).unwrap()
+            ]
+        );
     }
 
     #[test]
     fn monthly_skips_missing_days_and_unknown_rules_show_once() {
         let text = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:2\nSUMMARY:Rent\nDTSTART:20260131T100000Z\nRRULE:FREQ=MONTHLY\nEND:VEVENT\nBEGIN:VEVENT\nUID:3\nSUMMARY:Odd\nDTSTART:20261001T100000Z\nRRULE:FREQ=MONTHLY;BYSETPOS=-1;BYDAY=FR\nEND:VEVENT\nEND:VCALENDAR\n";
         let calendar = parse(text);
-        let months: Vec<u32> = occurrences(&calendar.items[0], day(2026, 1, 1), day(2026, 6, 1)).iter().map(|o| o.start.naive().month()).collect();
+        let months: Vec<u32> = occurrences(&calendar.items[0], day(2026, 1, 1), day(2026, 6, 1))
+            .iter()
+            .map(|o| o.start.naive().month())
+            .collect();
         assert_eq!(months, vec![1, 3, 5]);
-        assert_eq!(occurrences(&calendar.items[1], day(2026, 1, 1), day(2027, 6, 1)).len(), 1);
+        assert_eq!(
+            occurrences(&calendar.items[1], day(2026, 1, 1), day(2027, 6, 1)).len(),
+            1
+        );
     }
 
     #[test]

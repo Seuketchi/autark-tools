@@ -7,12 +7,19 @@ use gtk::prelude::*;
 
 use crate::shared::Shared;
 
-#[zbus::proxy(interface = "org.freedesktop.UPower", default_service = "org.freedesktop.UPower", default_path = "/org/freedesktop/UPower")]
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower"
+)]
 trait UPower {
     fn enumerate_devices(&self) -> zbus::Result<Vec<zbus::OwnedObjectPath>>;
 }
 
-#[zbus::proxy(interface = "org.freedesktop.UPower.Device", default_service = "org.freedesktop.UPower")]
+#[zbus::proxy(
+    interface = "org.freedesktop.UPower.Device",
+    default_service = "org.freedesktop.UPower"
+)]
 trait Device {
     #[zbus(property, name = "Type")]
     fn kind(&self) -> zbus::Result<u32>;
@@ -50,7 +57,10 @@ pub struct Battery {
 
 pub async fn read(connection: &zbus::Connection) -> zbus::Result<Vec<Battery>> {
     let mut found = Vec::new();
-    let laptop = DeviceProxy::builder(connection).path(DISPLAY_DEVICE).build().await?;
+    let laptop = DeviceProxy::builder(connection)
+        .path(DISPLAY_DEVICE)
+        .build()
+        .await?;
     if laptop.is_present().await? && laptop.kind().await? == BATTERY {
         let percent = laptop.percentage().await?;
         let detail = match laptop.state().await? {
@@ -62,27 +72,54 @@ pub async fn read(connection: &zbus::Connection) -> zbus::Result<Vec<Battery>> {
             },
             _ => format!("{percent:.0}%"),
         };
-        found.push(Battery { name: "This laptop".to_owned(), percent, detail });
+        found.push(Battery {
+            name: "This laptop".to_owned(),
+            percent,
+            detail,
+        });
     }
-    for path in UPowerProxy::new(connection).await?.enumerate_devices().await? {
+    for path in UPowerProxy::new(connection)
+        .await?
+        .enumerate_devices()
+        .await?
+    {
         let device = DeviceProxy::builder(connection).path(path).build().await?;
         let kind = device.kind().await?;
         // Devices that power the laptop are already in the display device.
-        if device.power_supply().await? || kind == LINE_POWER || !device.is_present().await.unwrap_or(true) {
+        if device.power_supply().await?
+            || kind == LINE_POWER
+            || !device.is_present().await.unwrap_or(true)
+        {
             continue;
         }
         let percent = device.percentage().await?;
         let model = device.model().await.unwrap_or_default();
-        let name = if model.trim().is_empty() { kind_name(kind).to_owned() } else { model.trim().to_owned() };
-        let detail = if percent < LOW { format!("{percent:.0}%  ·  low") } else { format!("{percent:.0}%") };
-        found.push(Battery { name, percent, detail });
+        let name = if model.trim().is_empty() {
+            kind_name(kind).to_owned()
+        } else {
+            model.trim().to_owned()
+        };
+        let detail = if percent < LOW {
+            format!("{percent:.0}%  ·  low")
+        } else {
+            format!("{percent:.0}%")
+        };
+        found.push(Battery {
+            name,
+            percent,
+            detail,
+        });
     }
     Ok(found)
 }
 
 fn duration(seconds: i64) -> String {
     let minutes = seconds / 60;
-    if minutes < 60 { format!("{minutes} min") } else { format!("{} h {} min", minutes / 60, minutes % 60) }
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    }
 }
 
 /// UPower's names for device types, for devices that don't give a model.
@@ -124,7 +161,10 @@ pub fn view(source: &Shared<Vec<Battery>>) -> gtk::Box {
 
 fn row(battery: &Battery) -> gtk::Box {
     let percent = battery.percent.clamp(0.0, 100.0);
-    let ring = gtk::DrawingArea::builder().content_width(30).content_height(30).build();
+    let ring = gtk::DrawingArea::builder()
+        .content_width(30)
+        .content_height(30)
+        .build();
     ring.add_css_class("ring");
     if percent < LOW {
         ring.add_css_class("low");
@@ -134,22 +174,53 @@ fn row(battery: &Battery) -> gtk::Box {
         let radius = x.min(y) - 2.0;
         cr.set_line_width(3.5);
         let color = area.color();
-        cr.set_source_rgba(f64::from(color.red()), f64::from(color.green()), f64::from(color.blue()), 0.12);
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            0.12,
+        );
         cr.arc(x, y, radius, 0.0, 2.0 * PI);
         let _ = cr.stroke();
         let palette = &autark_common::theme::look().palette;
-        autark_common::theme::set_source(cr, if percent < LOW { &palette.danger } else { &palette.accent }, 1.0);
-        cr.arc(x, y, radius, -PI / 2.0, -PI / 2.0 + 2.0 * PI * percent / 100.0);
+        autark_common::theme::set_source(
+            cr,
+            if percent < LOW {
+                &palette.danger
+            } else {
+                &palette.accent
+            },
+            1.0,
+        );
+        cr.arc(
+            x,
+            y,
+            radius,
+            -PI / 2.0,
+            -PI / 2.0 + 2.0 * PI * percent / 100.0,
+        );
         let _ = cr.stroke();
     });
+    // Rebuilt whenever the battery changes; the listener goes with the ring.
+    autark_common::theme::redraw_on_change(&ring);
     let number = gtk::Label::new(Some(&format!("{percent:.0}")));
     number.add_css_class("ring-number");
-    let badge = gtk::Overlay::builder().child(&ring).valign(gtk::Align::Center).build();
+    let badge = gtk::Overlay::builder()
+        .child(&ring)
+        .valign(gtk::Align::Center)
+        .build();
     badge.add_overlay(&number);
 
-    let name = gtk::Label::builder().label(&battery.name).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+    let name = gtk::Label::builder()
+        .label(&battery.name)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
     name.add_css_class("name");
-    let detail = gtk::Label::builder().label(&battery.detail).xalign(0.0).build();
+    let detail = gtk::Label::builder()
+        .label(&battery.detail)
+        .xalign(0.0)
+        .build();
     detail.add_css_class("detail");
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
     text.set_valign(gtk::Align::Center);

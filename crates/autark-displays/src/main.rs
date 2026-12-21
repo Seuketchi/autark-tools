@@ -22,7 +22,11 @@ const USAGE: &str = "usage: autark-displays daemon
        autark-displays set <connector or id> [--on|--off] [--mode 2560x1600@60] [--scale 1.5] [--position X,Y] [--transform normal|90|180|270|flipped…]
        autark-displays project     the projection key: laptop screen only → both side by side → the other screen only → …";
 
-#[zbus::proxy(interface = "org.autark.Displays1", default_service = "org.autark.Displays1", default_path = "/org/autark/Displays1")]
+#[zbus::proxy(
+    interface = "org.autark.Displays1",
+    default_service = "org.autark.Displays1",
+    default_path = "/org/autark/Displays1"
+)]
 trait Control {
     fn list(&self) -> zbus::Result<String>;
     fn apply(&self, outputs: &str) -> zbus::Result<()>;
@@ -50,7 +54,11 @@ fn main() {
 
 fn bus_error(error: zbus::Error) -> String {
     match error {
-        zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" => "the displays daemon isn't running".into(),
+        zbus::Error::MethodError(name, ..)
+            if name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown" =>
+        {
+            "the displays daemon isn't running".into()
+        }
         zbus::Error::MethodError(_, Some(message), _) => message,
         zbus::Error::FDO(error) => match *error {
             zbus::fdo::Error::Failed(message) => message,
@@ -66,45 +74,85 @@ async fn heads(proxy: &ControlProxy<'_>) -> Result<Vec<Head>, String> {
 }
 
 async fn list() -> Result<(), String> {
-    let connection = zbus::Connection::session().await.map_err(|error| error.to_string())?;
+    let connection = zbus::Connection::session()
+        .await
+        .map_err(|error| error.to_string())?;
     let proxy = ControlProxy::new(&connection).await.map_err(bus_error)?;
     for head in heads(&proxy).await? {
         let built_in = if head.internal() { ", built in" } else { "" };
         println!("{}  {}{built_in}", head.name, head.id());
         match (&head.mode, head.enabled) {
-            (Some(mode), true) => println!("  on: {} at {},{}, scale {}, {}", mode.text(), head.x, head.y, head.scale, head.transform),
+            (Some(mode), true) => println!(
+                "  on: {} at {},{}, scale {}, {}",
+                mode.text(),
+                head.x,
+                head.y,
+                head.scale,
+                head.transform
+            ),
             _ => println!("  off"),
         }
-        let modes: Vec<String> = head.modes.iter().map(|mode| if mode.preferred { format!("{}*", mode.text()) } else { mode.text() }).collect();
+        let modes: Vec<String> = head
+            .modes
+            .iter()
+            .map(|mode| {
+                if mode.preferred {
+                    format!("{}*", mode.text())
+                } else {
+                    mode.text()
+                }
+            })
+            .collect();
         println!("  modes: {}", modes.join(", "));
     }
     Ok(())
 }
 
 async fn set(args: &[String]) -> Result<(), String> {
-    let Some(target) = args.first() else { return Err(USAGE.to_owned()) };
-    let connection = zbus::Connection::session().await.map_err(|error| error.to_string())?;
+    let Some(target) = args.first() else {
+        return Err(USAGE.to_owned());
+    };
+    let connection = zbus::Connection::session()
+        .await
+        .map_err(|error| error.to_string())?;
     let proxy = ControlProxy::new(&connection).await.map_err(bus_error)?;
     let heads = heads(&proxy).await?;
-    let head = heads.iter().find(|head| head.name == *target || head.id() == *target).ok_or_else(|| format!("no monitor {target:?}; `autark-displays list` shows them"))?;
+    let head = heads
+        .iter()
+        .find(|head| head.name == *target || head.id() == *target)
+        .ok_or_else(|| format!("no monitor {target:?}; `autark-displays list` shows them"))?;
     let mut output = layout::current(head);
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
-        let mut value = || rest.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
+        let mut value = || {
+            rest.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
         match flag.as_str() {
             "--on" => output.enabled = true,
             "--off" => output.enabled = false,
             "--mode" => output.mode = Some(value()?),
-            "--scale" => output.scale = value()?.parse().map_err(|_| "--scale takes a number like 1.5".to_owned())?,
+            "--scale" => {
+                output.scale = value()?
+                    .parse()
+                    .map_err(|_| "--scale takes a number like 1.5".to_owned())?
+            }
             "--position" => {
                 let text = value()?;
                 let (x, y) = text.split_once(',').ok_or("--position takes X,Y")?;
-                output.position = (x.trim().parse().map_err(|_| "--position takes X,Y")?, y.trim().parse().map_err(|_| "--position takes X,Y")?);
+                output.position = (
+                    x.trim().parse().map_err(|_| "--position takes X,Y")?,
+                    y.trim().parse().map_err(|_| "--position takes X,Y")?,
+                );
             }
             "--transform" => {
                 let text = value()?;
                 if !heads::TRANSFORMS.contains(&text.as_str()) {
-                    return Err(format!("--transform takes one of {}", heads::TRANSFORMS.join(", ")));
+                    return Err(format!(
+                        "--transform takes one of {}",
+                        heads::TRANSFORMS.join(", ")
+                    ));
                 }
                 output.transform = text;
             }
@@ -117,7 +165,9 @@ async fn set(args: &[String]) -> Result<(), String> {
 
 /// Goes to the next way of using the screens and prints which it is.
 async fn project() -> Result<(), String> {
-    let connection = zbus::Connection::session().await.map_err(|error| error.to_string())?;
+    let connection = zbus::Connection::session()
+        .await
+        .map_err(|error| error.to_string())?;
     let proxy = ControlProxy::new(&connection).await.map_err(bus_error)?;
     println!("{}", proxy.project().await.map_err(bus_error)?);
     Ok(())
@@ -144,11 +194,21 @@ async fn daemon() -> Result<(), String> {
     let (requests, requested) = async_channel::unbounded();
     let connection = zbus::connection::Builder::session()
         .name("org.autark.Displays1")
-        .serve_at(server::PATH, Displays { heads: shared.clone(), requests: requests.clone() })
+        .serve_at(
+            server::PATH,
+            Displays {
+                heads: shared.clone(),
+                requests: requests.clone(),
+            },
+        )
         .build()
         .await
-        .map_err(|error| format!("the session bus: {error} (is another displays daemon running?)"))?;
-    let emitter = zbus::object_server::SignalEmitter::new(&connection, server::PATH).map_err(|error| error.to_string())?.into_owned();
+        .map_err(|error| {
+            format!("the session bus: {error} (is another displays daemon running?)")
+        })?;
+    let emitter = zbus::object_server::SignalEmitter::new(&connection, server::PATH)
+        .map_err(|error| error.to_string())?
+        .into_owned();
     let watcher = lid_changes.clone();
     let lid = async move {
         lid::watch(watcher).await;
@@ -199,7 +259,9 @@ async fn daemon() -> Result<(), String> {
                 let request = pin!(requested.recv());
                 match select(select(wayland, lid), request).await {
                     Either::Left((Either::Left((result, _)), _)) => Event::Wayland(result),
-                    Either::Left((Either::Right((closed, _)), _)) => Event::Lid(closed.unwrap_or(false)),
+                    Either::Left((Either::Right((closed, _)), _)) => {
+                        Event::Lid(closed.unwrap_or(false))
+                    }
                     Either::Right((request, _)) => match request {
                         Ok(request) => Event::Request(request),
                         Err(_) => continue,
@@ -217,20 +279,32 @@ async fn daemon() -> Result<(), String> {
                     // What to set, and what to tell the caller once it is.
                     let wanted = match request {
                         server::Request::Apply(wanted) => Ok((wanted, String::new())),
-                        server::Request::Project => project::next(&heads, &saved).map(|(way, wanted)| (wanted, way.title(heads.iter().filter(|head| !head.internal()).count()).to_owned())),
+                        server::Request::Project => {
+                            project::next(&heads, &saved).map(|(way, wanted)| {
+                                (
+                                    wanted,
+                                    way.title(heads.iter().filter(|head| !head.internal()).count())
+                                        .to_owned(),
+                                )
+                            })
+                        }
                     };
                     let result = match wanted {
                         Ok((wanted, said)) => match layout::settings(&heads, &wanted, true) {
                             Ok(settings) => match outputs.apply(&settings).await {
                                 Ok(true) => {
                                     // Remembered as asked for, not as next reported: Wayfire may reset it first.
-                                    if saved.remember(&layout::applied(&heads, &settings), lid_closed) {
+                                    if saved
+                                        .remember(&layout::applied(&heads, &settings), lid_closed)
+                                    {
                                         save(&saved);
                                     }
                                     tries = 0;
                                     Ok(said)
                                 }
-                                Ok(false) => Err("the monitors changed meanwhile; try again".into()),
+                                Ok(false) => {
+                                    Err("the monitors changed meanwhile; try again".into())
+                                }
                                 Err(error) => Err(error),
                             },
                             Err(error) => Err(error),

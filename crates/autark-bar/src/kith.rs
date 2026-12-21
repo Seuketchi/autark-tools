@@ -1,5 +1,5 @@
 //! Kith's small Visor, shown while AI is on in ai.toml: it pulses while Kith thinks or answers, has a dot
-//! while a suggestion is open, and opens the launcher, where Ask Kith is, when clicked.
+//! while a suggestion is open, and opens the Assistant panel when clicked.
 
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ trait Ai {
     #[zbus(signal)]
     fn state_changed(&self, state: String) -> zbus::Result<()>;
     #[zbus(signal)]
-    fn suggestions_changed(&self) -> zbus::Result<()>;
+    fn history_changed(&self) -> zbus::Result<()>;
 }
 
 /// Only ai.toml's switch matters here.
@@ -38,6 +38,13 @@ pub struct Kith {
     pub on: bool,
     pub state: State,
     pub suggestion: bool,
+}
+
+impl Kith {
+    /// Whether Kith is at work on something, which the Island's notch shows: thinking or answering, and only while AI is on.
+    pub fn busy(&self) -> bool {
+        self.on && matches!(self.state, State::Thinking | State::Speaking)
+    }
 }
 
 /// Kith as the bar shows it, watched once for every bar.
@@ -80,7 +87,7 @@ async fn follow(shared: &Shared<Kith>) -> zbus::Result<()> {
     let connection = zbus::Connection::session().await?;
     let ai = AiProxy::new(&connection).await?;
     let mut states = ai.receive_state_changed().await?;
-    let mut changes = ai.receive_suggestions_changed().await?;
+    let mut changes = ai.receive_history_changed().await?;
     let open = |json: &str| {
         serde_json::from_str::<Vec<serde_json::Value>>(json).is_ok_and(|open| !open.is_empty())
     };
@@ -112,6 +119,8 @@ async fn follow(shared: &Shared<Kith>) -> zbus::Result<()> {
 pub fn view(source: &Shared<Kith>) -> gtk::Button {
     let visor = Visor::new(22);
     visor.set_blinks(false);
+    // Always on screen: steps, not frames. A face on the frame clock commits the whole bar 60 times a second.
+    visor.set_calm(true);
     let dot = gtk::Box::builder()
         .halign(gtk::Align::End)
         .valign(gtk::Align::Start)
@@ -125,7 +134,7 @@ pub fn view(source: &Shared<Kith>) -> gtk::Button {
         .build();
     button.add_css_class("item");
     button.add_css_class("icon");
-    button.connect_clicked(|_| open_launcher());
+    button.connect_clicked(|_| open_panel());
     source.watch(&button, move |button, kith| {
         button.set_visible(kith.on);
         visor.set_state(kith.state);
@@ -141,16 +150,26 @@ pub fn view(source: &Shared<Kith>) -> gtk::Button {
     button
 }
 
-/// The launcher, opened or closed by running it again.
-fn open_launcher() {
-    let mut command = std::process::Command::new("autark-launcher");
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match std::os::unix::process::CommandExt::process_group(&mut command, 0).spawn() {
-        // Waited for, so it doesn't linger as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(err) => eprintln!("kith: opening the launcher: {err}"),
+/// The Assistant panel, opened or closed by the launcher.
+fn open_panel() {
+    autark_common::launch::run_later("kith", &["autark-launcher", "--assistant"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kith_is_busy_while_it_thinks_or_answers_and_only_when_ai_is_on() {
+        let kith = |on, state| Kith {
+            on,
+            state,
+            suggestion: false,
+        };
+        assert!(kith(true, State::Thinking).busy());
+        assert!(kith(true, State::Speaking).busy());
+        assert!(!kith(true, State::Idle).busy());
+        assert!(!kith(true, State::Listening).busy());
+        assert!(!kith(false, State::Thinking).busy());
     }
 }

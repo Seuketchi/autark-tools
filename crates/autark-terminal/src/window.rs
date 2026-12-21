@@ -30,17 +30,29 @@ pub struct Window {
 
 impl Window {
     pub fn new(app: &gtk::Application, folder: Option<&Path>) -> Rc<Self> {
-        let notebook = gtk::Notebook::builder().scrollable(true).show_border(false).hexpand(true).vexpand(true).build();
+        let notebook = gtk::Notebook::builder()
+            .scrollable(true)
+            .show_border(false)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
         notebook.add_css_class("tabs");
         let add = gtk::Button::from_icon_name("list-add-symbolic");
         add.add_css_class("flat");
         add.set_tooltip_text(Some("New tab (Ctrl+Shift+T)"));
         notebook.set_action_widget(&add, gtk::PackType::End);
 
-        let search = gtk::SearchEntry::builder().hexpand(true).placeholder_text("Search").build();
+        let search = gtk::SearchEntry::builder()
+            .hexpand(true)
+            .placeholder_text("Search")
+            .build();
         let search_bar = gtk::SearchBar::builder().child(&search).build();
 
-        let warning_text = gtk::Label::builder().xalign(0.0).hexpand(true).wrap(true).build();
+        let warning_text = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .build();
         let paste_anyway = gtk::Button::with_label("Paste anyway");
         let cancel = gtk::Button::with_label("Cancel");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -48,31 +60,52 @@ impl Window {
         row.append(&warning_text);
         row.append(&cancel);
         row.append(&paste_anyway);
-        let warning = gtk::Revealer::builder().child(&row).transition_type(gtk::RevealerTransitionType::SlideDown).build();
+        let warning = gtk::Revealer::builder()
+            .child(&row)
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(autark_common::motion::millis(
+                autark_common::motion::STANDARD,
+            ))
+            .build();
 
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.append(&search_bar);
         column.append(&warning);
         column.append(&notebook);
 
-        let window = gtk::ApplicationWindow::builder().application(app).default_width(900).default_height(560).title("Terminal").child(&column).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .default_width(900)
+            .default_height(560)
+            .title("Terminal")
+            .child(&column)
+            .build();
         window.add_css_class("terminal-window");
 
         // When the terminal's own scheme (terminal.toml) isn't the desktop's, the window's chrome follows the terminal, not the desktop.
         let chrome = gtk::CssProvider::new();
         if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &chrome, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 10);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &chrome,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 10,
+            );
         }
         let restyle = {
             let (window, chrome) = (window.downgrade(), chrome.clone());
             std::rc::Rc::new(move |look: &Look, config: &Config| -> bool {
-                let Some(window) = window.upgrade() else { return false };
+                let Some(window) = window.upgrade() else {
+                    return false;
+                };
                 if config.scheme == Scheme::Follow {
                     window.remove_css_class("scheme-override");
                     chrome.load_from_string("");
                 } else {
                     window.add_css_class("scheme-override");
-                    chrome.load_from_string(&colors::chrome_css(&colors::scheme(look, config).0));
+                    chrome.load_from_string(&colors::chrome_css(
+                        &colors::scheme(look, config).0,
+                        look.theme.dots(),
+                    ));
                 }
                 true
             })
@@ -98,17 +131,27 @@ impl Window {
             }
         });
 
-        // The title bar: the title centred, the window buttons at the right.
-        let title = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End).build();
-        title.add_css_class("window-title");
-        window.bind_property("title", &title, "label").sync_create().build();
-        let bar = gtk::CenterBox::new();
-        bar.add_css_class("terminal-titlebar");
-        bar.set_center_widget(Some(&title));
-        bar.set_end_widget(Some(&autark_common::chrome::controls(true)));
-        window.set_titlebar(Some(&gtk::WindowHandle::builder().child(&bar).build()));
+        // The title bar: the window's title, which the shell changes as it goes, in the app header.
+        autark_common::app::adopt(&window);
+        let top = autark_common::app::Header::new("Terminal")
+            .class("terminal-titlebar")
+            .install(&window);
+        top.title.add_css_class("window-title");
+        window
+            .bind_property("title", &top.title, "label")
+            .sync_create()
+            .build();
 
-        let this = Rc::new(Self { window, notebook, search_bar, search, warning, warning_text, held: RefCell::default(), zoom: Cell::new(1.0) });
+        let this = Rc::new(Self {
+            window,
+            notebook,
+            search_bar,
+            search,
+            warning,
+            warning_text,
+            held: RefCell::default(),
+            zoom: Cell::new(1.0),
+        });
 
         add.connect_clicked({
             let this = this.clone();
@@ -173,7 +216,9 @@ impl Window {
     }
 
     fn current(&self) -> Option<Terminal> {
-        self.notebook.nth_page(self.notebook.current_page()).and_downcast::<Terminal>()
+        self.notebook
+            .nth_page(self.notebook.current_page())
+            .and_downcast::<Terminal>()
     }
 
     fn current_folder(&self) -> Option<std::path::PathBuf> {
@@ -191,7 +236,11 @@ impl Window {
         });
         terminal.set_font_scale(self.zoom.get());
 
-        let title = gtk::Label::builder().label("Terminal").ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(22).build();
+        let title = gtk::Label::builder()
+            .label("Terminal")
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(22)
+            .build();
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.add_css_class("flat");
         close.add_css_class("tab-close");
@@ -236,7 +285,11 @@ impl Window {
         let zoom = factor.map_or(1.0, |factor| (self.zoom.get() * factor).clamp(0.5, 4.0));
         self.zoom.set(zoom);
         for page in 0..self.notebook.n_pages() {
-            if let Some(terminal) = self.notebook.nth_page(Some(page)).and_downcast::<Terminal>() {
+            if let Some(terminal) = self
+                .notebook
+                .nth_page(Some(page))
+                .and_downcast::<Terminal>()
+            {
                 terminal.set_font_scale(zoom);
             }
         }
@@ -268,7 +321,11 @@ impl Window {
             return;
         };
         let this = self.clone();
-        let source = if selection { terminal.primary_clipboard() } else { terminal.clipboard() };
+        let source = if selection {
+            terminal.primary_clipboard()
+        } else {
+            terminal.clipboard()
+        };
         source.read_text_async(None::<&gio::Cancellable>, move |result| {
             let Ok(Some(text)) = result else { return };
             let text = text.to_string();
@@ -279,7 +336,10 @@ impl Window {
             let held = text.clone();
             check::rate(&text, move |rating| match rating {
                 Some(rating) if rating.risk >= check::ASK_AT => {
-                    this.warning_text.set_label(&format!("This paste could do damage: {}. Paste it anyway?", rating.reason));
+                    this.warning_text.set_label(&format!(
+                        "This paste could do damage: {}. Paste it anyway?",
+                        rating.reason
+                    ));
                     *this.held.borrow_mut() = Some((terminal, held));
                     this.warning.set_reveal_child(true);
                 }
@@ -342,7 +402,9 @@ impl Window {
                 let this = this.clone();
                 move || {
                     if let Some(app) = this.window.application() {
-                        Window::new(&app, this.current_folder().as_deref()).window.present();
+                        Window::new(&app, this.current_folder().as_deref())
+                            .window
+                            .present();
                     }
                 }
             }),
@@ -442,7 +504,11 @@ impl Window {
 
 /// What a terminal's title is for the tab: the program's, or "Terminal".
 fn title_of(terminal: &Terminal) -> String {
-    terminal.window_title().map(|title| title.to_string()).filter(|title| !title.is_empty()).unwrap_or_else(|| "Terminal".to_owned())
+    terminal
+        .window_title()
+        .map(|title| title.to_string())
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| "Terminal".to_owned())
 }
 
 // `gdk` is for the clipboard's types when the bindings need them spelled out.

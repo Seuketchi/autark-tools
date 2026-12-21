@@ -1,12 +1,16 @@
 //! The look: `theme.toml` (light, dark or auto, the accent, wallpaper, text size, font, reduced motion and
 //! more contrast) and the colour tokens it gives. Linen is taken from `design/canvas/Colors.dc.html` in the
-//! Autark repo; its dark side is derived from the four dark tokens there. With the `style` feature,
-//! [`install`] loads a tool's stylesheet with the tokens and restyles it live when the theme changes.
+//! Autark repo; its dark side is derived from the four dark tokens there. Frost is the macOS-like second look
+//! (`docs/design/macos-look.md`). With the `style` feature, [`install`] loads a tool's stylesheet with the tokens
+//! and the length variables and restyles it live when the theme changes.
 //!
 //! ```toml
 //! theme = "auto"        # "light", "dark", or "auto" (dark from sunset to sunrise, as night light works it out)
+//! look = "linen"        # linen, or frost: the macOS-like look
+//! blur = true           # Frost only: false makes every glass fill near-opaque, for a compositor that can't blur
+//! controls = "dots"     # Frost only: "dots" (coloured, top left) or "quiet" (Linen's grey buttons, top right)
 //! accent = "sage"       # sage, blue, teal, plum, coral or stone
-//! wallpaper = "linen"   # linen, ridge, dusk, daylight, or a picture's path
+//! wallpaper = "linen"   # linen, ridge, dusk, daylight, frost, or a picture's path (missing: the look's own)
 //! text_size = 100       # percent: 100, 115 or 130
 //! font = "Geist"        # Geist or Inter
 //! reduce_motion = false
@@ -26,12 +30,92 @@ pub enum Mode {
     Auto,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// Which design the look follows: Linen, or Frost (the macOS-like one). It is `theme.toml`'s `look` key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Design {
+    #[default]
+    Linen,
+    Frost,
+}
+
+/// The window buttons: coloured dots at the top left, or Linen's quiet grey ones at the top right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Controls {
+    #[default]
+    Dots,
+    Quiet,
+}
+
+/// `theme.toml` as written. [`Theme`] is this with what's missing filled in for the design.
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct RawTheme {
+    theme: Mode,
+    #[serde(rename = "look")]
+    design: Design,
+    blur: bool,
+    controls: Controls,
+    accent: Option<String>,
+    wallpaper: Option<String>,
+    text_size: u32,
+    font: Option<String>,
+    reduce_motion: bool,
+    contrast: bool,
+}
+
+impl Default for RawTheme {
+    fn default() -> Self {
+        Self {
+            theme: Mode::Light,
+            design: Design::Linen,
+            blur: true,
+            controls: Controls::Dots,
+            accent: None,
+            wallpaper: None,
+            text_size: 100,
+            font: None,
+            reduce_motion: false,
+            contrast: false,
+        }
+    }
+}
+
+impl From<RawTheme> for Theme {
+    fn from(raw: RawTheme) -> Self {
+        let set = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+        let (accent, font, wallpaper) = match raw.design {
+            Design::Linen => ("sage", "Geist", "linen"),
+            Design::Frost => ("blue", "Inter", "frost"),
+        };
+        Self {
+            theme: raw.theme,
+            design: raw.design,
+            blur: raw.blur,
+            controls: raw.controls,
+            accent: set(raw.accent).unwrap_or_else(|| accent.into()),
+            wallpaper: set(raw.wallpaper).unwrap_or_else(|| wallpaper.into()),
+            text_size: raw.text_size,
+            font: set(raw.font).unwrap_or_else(|| font.into()),
+            reduce_motion: raw.reduce_motion,
+            contrast: raw.contrast,
+        }
+    }
+}
+
+/// `theme.toml`. A missing `accent`, `font` or `wallpaper` is the design's own: sage, Geist and the linen scene for
+/// Linen, blue, Inter and the frost scene for Frost; so these three always hold a name.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(from = "RawTheme")]
 pub struct Theme {
     pub theme: Mode,
-    /// The id of the look chosen in Settings (see `looks`), or empty: its colour tokens apply over Linen's.
-    pub look: String,
+    /// The `look` key.
+    pub design: Design,
+    /// Whether the compositor blurs glass. Off makes Frost's glass fills near-opaque; Linen is unaffected.
+    pub blur: bool,
+    /// Frost's window buttons. Linen always has the quiet ones, whatever this says: see [`Theme::dots`].
+    pub controls: Controls,
     pub accent: String,
     pub wallpaper: String,
     pub text_size: u32,
@@ -42,7 +126,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self { theme: Mode::Light, look: String::new(), accent: "sage".into(), wallpaper: "linen".into(), text_size: 100, font: "Geist".into(), reduce_motion: false, contrast: false }
+        RawTheme::default().into()
     }
 }
 
@@ -70,19 +154,18 @@ impl Theme {
         }
     }
 
+    /// The colour tokens for this look.
     pub fn palette(&self) -> Palette {
-        self.palette_for(self.dark())
+        match self.design {
+            Design::Linen => Palette::linen(self.dark(), &self.accent, self.contrast),
+            Design::Frost => Palette::frost(self.dark(), &self.accent, self.contrast, self.blur),
+        }
     }
 
-    /// The palette in the light or dark theme: Linen with this accent and contrast, then the chosen look's tokens.
-    pub fn palette_for(&self, dark: bool) -> Palette {
-        let mut palette = Palette::linen(dark, &self.accent, self.contrast);
-        if !self.look.is_empty()
-            && let Some(look) = crate::looks::find(&self.look)
-        {
-            look.apply(&mut palette, dark);
-        }
-        palette
+    /// Whether the window buttons are Frost's coloured dots: only in the Frost look, and only with
+    /// `controls = "dots"`.
+    pub fn dots(&self) -> bool {
+        self.design == Design::Frost && self.controls == Controls::Dots
     }
 
     /// The font stack for CSS, the chosen font first.
@@ -94,6 +177,15 @@ impl Theme {
         }
     }
 
+    /// The font stack for large text (the `.display` class, see [`adjust`]): Inter Display when the font is Inter,
+    /// since Inter's text cut is drawn for small sizes; otherwise the chosen font's stack.
+    pub fn display_stack(&self) -> String {
+        match self.font.as_str() {
+            "Inter" => "\"Inter Display\", \"Inter\", sans-serif".into(),
+            _ => self.font_stack(),
+        }
+    }
+
     pub fn text_scale(&self) -> f64 {
         f64::from(self.text_size.clamp(80, 200)) / 100.0
     }
@@ -102,7 +194,9 @@ impl Theme {
 /// `$XDG_RUNTIME_DIR/autark/night`: "1" from sunset to sunrise, written by the night light daemon for the
 /// auto theme.
 pub fn night_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     runtime.join("autark").join("night")
 }
 
@@ -117,14 +211,29 @@ const GTK_FONT_POINTS: f64 = 11.0;
 /// font and its size. Other keys and lines in those files stay. GTK reads them as an app starts, so it's
 /// apps opened afterwards that follow.
 pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-    let font = if theme.font.is_empty() { "Geist" } else { &theme.font };
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    let font = if theme.font.is_empty() {
+        "Geist"
+    } else {
+        &theme.font
+    };
     let points = (GTK_FONT_POINTS * theme.text_scale()).round();
     let keys = [
-        ("gtk-application-prefer-dark-theme", if theme.dark() { "1".to_owned() } else { "0".to_owned() }),
+        (
+            "gtk-application-prefer-dark-theme",
+            if theme.dark() {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            },
+        ),
         ("gtk-font-name", format!("{font} {points}")),
-        // Minimise, maximise and close at the right, as Autark's own apps have them.
-        ("gtk-decoration-layout", ":minimize,maximize,close".to_owned()),
+        // Where the window buttons go: Frost's dots at the left, Autark's quiet ones at the right.
+        ("gtk-decoration-layout", gtk_decoration_layout(theme).into()),
     ];
     for version in ["gtk-3.0", "gtk-4.0"] {
         let path = config.join(version).join("settings.ini");
@@ -137,26 +246,77 @@ pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
     }
     // libadwaita apps (the browser) learn the system is dark from GNOME's colour-scheme setting, which they only read with the portal
     // off (ADW_DISABLE_PORTAL=1, set for the session and in the browser's launcher). Without it their pages stay light.
-    let _ = std::process::Command::new("gsettings").args(["set", "org.gnome.desktop.interface", "color-scheme", if theme.dark() { "prefer-dark" } else { "default" }]).output();
-    write_gtk_css(&config.join("gtk-4.0"), &theme.palette())
+    let _ = std::process::Command::new("gsettings")
+        .args([
+            "set",
+            "org.gnome.desktop.interface",
+            "color-scheme",
+            if theme.dark() {
+                "prefer-dark"
+            } else {
+                "default"
+            },
+        ])
+        .output();
+    write_gtk_css(&config.join("gtk-4.0"), theme)
+}
+
+/// Where other GTK apps put the window buttons: the dots at the left, in a Mac's order, or Autark's quiet ones
+/// at the right.
+fn gtk_decoration_layout(theme: &Theme) -> &'static str {
+    if theme.dots() {
+        "close,minimize,maximize:"
+    } else {
+        ":minimize,maximize,close"
+    }
 }
 
 const GTK_CSS_MARK: &str = "/* Written by Autark (theme.rs)";
 
-/// `gtk-4.0/gtk.css`: Linen for libadwaita apps (the browser, and anything else built on it), as the named colours it
-/// reads and the same window buttons. It replaces only a file this wrote, found by its first line, so a `gtk.css` of
-/// your own is left alone. Autark's own apps aren't affected: they don't read these names, and their buttons carry
-/// `autark-controls`, which the button rules skip.
-fn write_gtk_css(folder: &Path, palette: &Palette) -> std::io::Result<()> {
+/// `gtk-4.0/gtk.css`: the look for libadwaita apps (the browser, and anything else built on it), as the named colours
+/// it reads and the same window buttons. It replaces only a file this wrote, found by its first line, so a `gtk.css`
+/// of your own is left alone. Autark's own apps read it too, as every GTK app does, and their buttons carry
+/// `autark-controls`, which the button rules skip. It defines none of the names their stylesheets read (`@text`, the
+/// dots' colours): GTK loads this above an app's own stylesheet and only as the app starts, so such a name would pin
+/// the app to the colours of that moment, and the auto theme's flip would leave its text as it was.
+fn write_gtk_css(folder: &Path, theme: &Theme) -> std::io::Result<()> {
     let path = folder.join("gtk.css");
     if let Ok(existing) = std::fs::read_to_string(&path)
         && !existing.starts_with(GTK_CSS_MARK)
     {
         return Ok(());
     }
-    let p = palette;
-    let text = format!(
-        "{GTK_CSS_MARK}: Linen for libadwaita apps. Edits here are overwritten when the theme changes; delete the first line to keep your own. */
+    let text = gtk_css_text(theme);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(&path, text)
+}
+
+/// What `gtk-4.0/gtk.css` holds for this theme.
+fn gtk_css_text(theme: &Theme) -> String {
+    let palette = theme.palette();
+    let p = &palette;
+    let (look, buttons) = if theme.dots() {
+        // The colours as values, not as `@define-color` names: this file outlives a change of the theme in every GTK app
+        // that is already running, and Autark's own read those names too (see `resolve_tokens`).
+        (
+            "Frost",
+            resolve_tokens(&dots_css("windowcontrols:not(.autark-controls)"), p),
+        )
+    } else {
+        (
+            if theme.design == Design::Frost {
+                "Frost"
+            } else {
+                "Linen"
+            },
+            quiet_buttons_css(p),
+        )
+    };
+    format!(
+        "{GTK_CSS_MARK}: {look} for libadwaita apps. Edits here are overwritten when the theme changes; delete the first line to keep your own. */
 @define-color window_bg_color {surface};
 @define-color window_fg_color {text};
 @define-color view_bg_color {surface};
@@ -180,7 +340,23 @@ fn write_gtk_css(folder: &Path, palette: &Palette) -> std::io::Result<()> {
 @define-color destructive_bg_color {danger};
 @define-color error_bg_color {danger};
 
-windowcontrols:not(.autark-controls) button {{
+{buttons}",
+        surface = p.surface,
+        text = p.text,
+        sidebar = p.sidebar,
+        border = p.border,
+        raised = p.raised,
+        accent = p.accent,
+        on_accent = p.on_accent,
+        accent_text = p.accent_text,
+        danger = p.danger,
+    )
+}
+
+/// Linen's window buttons for libadwaita apps: quiet rounded buttons, close turning red under the pointer.
+fn quiet_buttons_css(p: &Palette) -> String {
+    format!(
+        "windowcontrols:not(.autark-controls) button {{
   min-width: 28px;
   min-height: 28px;
   margin: 0 0 0 2px;
@@ -202,22 +378,88 @@ windowcontrols:not(.autark-controls) button.close:hover {{
   color: #FFFFFF;
 }}
 ",
-        surface = p.surface,
         text = p.text,
         text2 = p.text2,
-        sidebar = p.sidebar,
-        border = p.border,
-        raised = p.raised,
-        accent = p.accent,
-        on_accent = p.on_accent,
-        accent_text = p.accent_text,
         danger = p.danger,
-    );
-    if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
-        return Ok(());
+    )
+}
+
+/// `css` with each `@token` of the palette written as its value, for a stylesheet that must not define the names (see
+/// `write_gtk_css`).
+fn resolve_tokens(css: &str, palette: &Palette) -> String {
+    let tokens = palette.tokens();
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        match tokens.iter().find(|(name, _)| *name == &after[..end]) {
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[at..at + 1 + end]),
+        }
+        rest = &after[end..];
     }
-    std::fs::create_dir_all(folder)?;
-    std::fs::write(&path, text)
+    out.push_str(rest);
+    out
+}
+
+/// Frost's window buttons as CSS for the `windowcontrols` matched by `controls`: three 12 px dots in
+/// `@dot_close`, `@dot_minimize` and `@dot_zoom`, going grey when the window isn't focused, each showing its glyph
+/// only while the pointer is over the group. It needs those three colours and `@text` defined. The dots are CSS
+/// circles with the icon theme's own symbolic glyphs; nothing is drawn from Apple's artwork.
+pub fn dots_css(controls: &str) -> String {
+    format!(
+        "{controls} {{
+  margin: 0 6px;
+}}
+
+{controls} button {{
+  min-width: 12px;
+  min-height: 12px;
+  margin: 0 4px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  box-shadow: none;
+  background: none;
+  color: alpha(#000000, 0.62);
+}}
+
+{controls} button.close {{
+  background-color: @dot_close;
+}}
+
+{controls} button.minimize {{
+  background-color: @dot_minimize;
+}}
+
+{controls} button.maximize {{
+  background-color: @dot_zoom;
+}}
+
+{controls} button:backdrop {{
+  background-color: alpha(@text, 0.18);
+}}
+
+{controls} button:active {{
+  filter: brightness(0.82);
+}}
+
+{controls} button image {{
+  -gtk-icon-size: 8px;
+  min-width: 0;
+  min-height: 0;
+  opacity: 0;
+}}
+
+{controls}:hover button image {{
+  opacity: 1;
+}}
+"
+    )
 }
 
 /// `text` with `keys` set in its `[Settings]` section, which is added when there isn't one.
@@ -233,14 +475,21 @@ fn set_ini(text: &str, keys: &[(&str, String)]) -> String {
             lines.len() - 1
         }
     };
-    let end = lines.iter().skip(start + 1).position(|line| line.trim_start().starts_with('[')).map_or(lines.len(), |offset| start + 1 + offset);
+    let end = lines
+        .iter()
+        .skip(start + 1)
+        .position(|line| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |offset| start + 1 + offset);
     let mut insert_at = end;
     while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
         insert_at -= 1;
     }
     for (key, value) in keys {
         let line = format!("{key}={value}");
-        let existing = lines[start + 1..insert_at].iter().position(|line| line.split_once('=').is_some_and(|(name, _)| name.trim() == *key));
+        let existing = lines[start + 1..insert_at].iter().position(|line| {
+            line.split_once('=')
+                .is_some_and(|(name, _)| name.trim() == *key)
+        });
         match existing {
             Some(offset) => lines[start + 1 + offset] = line,
             None => {
@@ -252,6 +501,34 @@ fn set_ini(text: &str, keys: &[(&str, String)]) -> String {
     lines.join("\n") + "\n"
 }
 
+/// Frost's accents, which are also Apple's accent row: name, light hex, dark hex, and the text on it. Blue is what
+/// controls measure as on a Mac today (`#007AFF`), a little off the HIG's 2025 `#0088FF`.
+pub const FROST_ACCENTS: [(&str, &str, &str, &str); 9] = [
+    ("blue", "#007AFF", "#0A84FF", "#FFFFFF"),
+    ("purple", "#CB30E0", "#DB34F2", "#FFFFFF"),
+    ("pink", "#FF2D55", "#FF375F", "#FFFFFF"),
+    ("red", "#FF383C", "#FF4245", "#FFFFFF"),
+    ("orange", "#FF8D28", "#FF9230", "#FFFFFF"),
+    ("yellow", "#FFCC00", "#FFD600", "#1D1D1F"),
+    ("green", "#34C759", "#30D158", "#FFFFFF"),
+    ("teal", "#00C3D0", "#00D2E0", "#FFFFFF"),
+    ("graphite", "#8E8E93", "#8E8E93", "#FFFFFF"),
+];
+
+/// Linen's accent names, as Frost knows them.
+const FROST_ALIASES: [(&str, &str); 4] = [
+    ("sage", "green"),
+    ("plum", "purple"),
+    ("coral", "red"),
+    ("stone", "graphite"),
+];
+
+/// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
+/// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
+///
+/// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
+/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. Linen has the same tokens
+/// with its present, nearly opaque values, so shared CSS works in both looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub ground: String,
@@ -282,16 +559,132 @@ pub struct Palette {
     pub good: String,
     /// The colour shadows are made from.
     pub shadow: String,
+    /// The menu bar and the dock.
+    pub glass_thin: String,
+    /// Drop-downs, Control Center, notifications, Spotlight, the switcher, the Island expanded.
+    pub glass: String,
+    /// The Settings sidebar, lock-screen cards, the OSD.
+    pub glass_thick: String,
+    /// Grouped rows inside a glass panel.
+    pub card_on_glass: String,
+    /// A 1 px highlight just inside a glass edge.
+    pub glass_edge: String,
+    /// A 1 px hairline just outside a glass edge.
+    pub glass_line: String,
+    /// A button, pop-up or field.
+    pub control: String,
+    pub control_hover: String,
+    /// A slider's or progress bar's groove.
+    pub track: String,
+    /// The selected row when its window isn't focused.
+    pub selection_inactive: String,
+    /// Frost's window dots.
+    pub dot_close: String,
+    pub dot_minimize: String,
+    pub dot_zoom: String,
+    /// The system colours (Apple's Human Interface Guidelines table): settings icon tiles, badges.
+    pub sys_red: String,
+    pub sys_orange: String,
+    pub sys_yellow: String,
+    pub sys_green: String,
+    pub sys_mint: String,
+    pub sys_teal: String,
+    pub sys_cyan: String,
+    pub sys_blue: String,
+    pub sys_indigo: String,
+    pub sys_purple: String,
+    pub sys_pink: String,
+    pub sys_gray: String,
+}
+
+/// `hex` with `alpha`, as `rgba(r, g, b, a)`.
+fn rgba(hex: &str, alpha: f64) -> String {
+    let [r, g, b] = channels(hex);
+    format!("rgba({r}, {g}, {b}, {alpha:.2})")
 }
 
 impl Palette {
+    /// Every token empty, for the constructors to fill in.
+    fn blank() -> Self {
+        Self {
+            ground: String::new(),
+            surface: String::new(),
+            sidebar: String::new(),
+            border: String::new(),
+            text: String::new(),
+            text2: String::new(),
+            text3: String::new(),
+            heading: String::new(),
+            faint: String::new(),
+            accent: String::new(),
+            on_accent: String::new(),
+            accent_soft: String::new(),
+            accent_text: String::new(),
+            wall: String::new(),
+            bar: String::new(),
+            raised: String::new(),
+            danger: String::new(),
+            warning: String::new(),
+            good: String::new(),
+            shadow: String::new(),
+            glass_thin: String::new(),
+            glass: String::new(),
+            glass_thick: String::new(),
+            card_on_glass: String::new(),
+            glass_edge: String::new(),
+            glass_line: String::new(),
+            control: String::new(),
+            control_hover: String::new(),
+            track: String::new(),
+            selection_inactive: String::new(),
+            dot_close: String::new(),
+            dot_minimize: String::new(),
+            dot_zoom: String::new(),
+            sys_red: String::new(),
+            sys_orange: String::new(),
+            sys_yellow: String::new(),
+            sys_green: String::new(),
+            sys_mint: String::new(),
+            sys_teal: String::new(),
+            sys_cyan: String::new(),
+            sys_blue: String::new(),
+            sys_indigo: String::new(),
+            sys_purple: String::new(),
+            sys_pink: String::new(),
+            sys_gray: String::new(),
+        }
+    }
+
+    /// The tokens both looks share: the window dots and the system colours.
+    fn system(dark: bool) -> Self {
+        let pick = |light: &str, dark_hex: &str| if dark { dark_hex } else { light }.to_owned();
+        Self {
+            dot_close: "#EC6765".into(),
+            dot_minimize: "#F7CE46".into(),
+            dot_zoom: "#65C466".into(),
+            sys_red: pick("#FF383C", "#FF4245"),
+            sys_orange: pick("#FF8D28", "#FF9230"),
+            sys_yellow: pick("#FFCC00", "#FFD600"),
+            sys_green: pick("#34C759", "#30D158"),
+            sys_mint: pick("#00C8B3", "#00DAC3"),
+            sys_teal: pick("#00C3D0", "#00D2E0"),
+            sys_cyan: pick("#00C0E8", "#3CD3FE"),
+            sys_blue: pick("#0088FF", "#0091FF"),
+            sys_indigo: pick("#6155F5", "#6D7CFF"),
+            sys_purple: pick("#CB30E0", "#DB34F2"),
+            sys_pink: pick("#FF2D55", "#FF375F"),
+            sys_gray: "#8E8E93".into(),
+            ..Self::blank()
+        }
+    }
+
     /// Linen, light or dark, with an accent from [`ACCENTS`] (sage when unknown).
     pub fn linen(dark: bool, accent: &str, contrast: bool) -> Self {
-        let custom = custom_accent(accent);
-        let (name, light_hex, dark_hex, on_dark): (&str, &str, &str, &str) = match &custom {
-            Some((name, light, dark, on_dark)) => (name, light, dark, on_dark),
-            None => ACCENTS.iter().find(|(name, ..)| *name == accent).copied().unwrap_or(ACCENTS[0]),
-        };
+        let (name, light_hex, dark_hex, on_dark) = ACCENTS
+            .iter()
+            .find(|(name, ..)| *name == accent)
+            .copied()
+            .unwrap_or(ACCENTS[0]);
         let mut palette = if dark {
             let surface = "#26241F";
             Self {
@@ -315,10 +708,18 @@ impl Palette {
                 warning: "#E3B866".into(),
                 good: "#7FB89A".into(),
                 shadow: "#000000".into(),
+                ..Self::system(true)
             }
         } else {
             // Sage's soft and text shades are the design's own; the others are mixed the same way.
-            let (soft, text) = if name == "sage" { ("#E1EDE6".to_owned(), "#336650".to_owned()) } else { (mix(light_hex, "#FFFFFF", 0.14), mix(light_hex, "#000000", 0.84)) };
+            let (soft, text) = if name == "sage" {
+                ("#E1EDE6".to_owned(), "#336650".to_owned())
+            } else {
+                (
+                    mix(light_hex, "#FFFFFF", 0.14),
+                    mix(light_hex, "#000000", 0.84),
+                )
+            };
             Self {
                 ground: "#F6F4EF".into(),
                 surface: "#FFFFFF".into(),
@@ -340,50 +741,155 @@ impl Palette {
                 warning: "#A9741E".into(),
                 good: "#336650".into(),
                 shadow: "#463A28".into(),
+                ..Self::system(false)
             }
         };
+        // Linen's answers to Frost's tokens, from what it draws today.
+        palette.glass_thin = palette.bar.clone();
+        palette.glass = rgba(&palette.surface, 0.94);
+        palette.glass_thick = rgba(&palette.sidebar, 0.94);
+        palette.card_on_glass = palette.raised.clone();
+        palette.glass_edge = "transparent".into();
+        palette.glass_line = rgba(&palette.text, 0.10);
+        palette.control = rgba(&palette.text, 0.06);
+        palette.control_hover = rgba(&palette.text, 0.12);
+        palette.track = rgba(&palette.text, 0.12);
+        palette.selection_inactive = rgba(&palette.text, 0.08);
         if contrast {
-            let (text2, text3, border, faint) = if dark { ("#CFC8BD", "#B3AC9F", "#5A554D", "#7D776C") } else { ("#4A453F", "#57524B", "#C2BAAC", "#9E978B") };
-            (palette.text2, palette.text3, palette.border, palette.faint) = (text2.into(), text3.into(), border.into(), faint.into());
+            let (text2, text3, border, faint) = if dark {
+                ("#CFC8BD", "#B3AC9F", "#5A554D", "#7D776C")
+            } else {
+                ("#4A453F", "#57524B", "#C2BAAC", "#9E978B")
+            };
+            (palette.text2, palette.text3, palette.border, palette.faint) =
+                (text2.into(), text3.into(), border.into(), faint.into());
         }
         palette
     }
 
-    /// Sets the token called `name` to `value`; false when there is no such token.
-    pub fn set(&mut self, name: &str, value: &str) -> bool {
-        let field = match name {
-            "ground" => &mut self.ground,
-            "surface" => &mut self.surface,
-            "sidebar" => &mut self.sidebar,
-            "border" => &mut self.border,
-            "text" => &mut self.text,
-            "text2" => &mut self.text2,
-            "text3" => &mut self.text3,
-            "heading" => &mut self.heading,
-            "faint" => &mut self.faint,
-            "accent" => &mut self.accent,
-            "on_accent" => &mut self.on_accent,
-            "accent_soft" => &mut self.accent_soft,
-            "accent_text" => &mut self.accent_text,
-            "wall" => &mut self.wall,
-            "bar" => &mut self.bar,
-            "raised" => &mut self.raised,
-            "danger" => &mut self.danger,
-            "warning" => &mut self.warning,
-            "good" => &mut self.good,
-            "shadow" => &mut self.shadow,
-            _ => return false,
+    /// Frost, light or dark, with an accent from [`FROST_ACCENTS`] (Linen's names work too; blue when unknown).
+    /// With `blur` off, or `contrast` on, the glass fills are made near-opaque (alpha 0.94 and 0.92 at the least)
+    /// so text stays readable without the blur behind it.
+    pub fn frost(dark: bool, accent: &str, contrast: bool, blur: bool) -> Self {
+        let accent = FROST_ALIASES
+            .iter()
+            .find(|(linen, _)| *linen == accent)
+            .map_or(accent, |(_, frost)| frost);
+        let (name, light_hex, dark_hex, on_accent) = FROST_ACCENTS
+            .iter()
+            .find(|(name, ..)| *name == accent)
+            .copied()
+            .unwrap_or(FROST_ACCENTS[0]);
+        let floor = if !blur {
+            0.94
+        } else if contrast {
+            0.92
+        } else {
+            0.0
         };
-        *field = value.to_owned();
-        true
+        let glass = |hex: &str, alpha: f64| rgba(hex, alpha.max(floor));
+        let accent_hex = if dark { dark_hex } else { light_hex };
+        // Blue's text shades are measured; the others are mixed the same way.
+        let accent_text = match (name, dark) {
+            ("blue", false) => "#0062CC".to_owned(),
+            ("blue", true) => "#4DA3FF".to_owned(),
+            (_, false) => mix(light_hex, "#000000", 0.80),
+            (_, true) => mix(dark_hex, "#FFFFFF", 0.74),
+        };
+        let mut palette = if dark {
+            let surface = "#2A2928";
+            let glass_thin = glass("#1E1E1E", 0.34);
+            Self {
+                ground: "#1E1E1E".into(),
+                surface: surface.into(),
+                sidebar: "#2C2A28".into(),
+                border: "#3D3C3B".into(),
+                text: "#F5F5F7".into(),
+                text2: "#A1A1A6".into(),
+                text3: "#8E8E93".into(),
+                heading: "#E5E5EA".into(),
+                faint: "#48484A".into(),
+                accent: accent_hex.into(),
+                on_accent: on_accent.into(),
+                accent_soft: mix(accent_hex, surface, 0.22),
+                accent_text,
+                wall: "#1C1C1E".into(),
+                bar: glass_thin.clone(),
+                raised: "#292929".into(),
+                danger: "#FF4245".into(),
+                warning: "#FF9230".into(),
+                good: "#30D158".into(),
+                shadow: "#000000".into(),
+                glass_thin,
+                glass: glass("#181818", 0.74),
+                glass_thick: glass("#2C2A28", 0.84),
+                card_on_glass: rgba("#FFFFFF", 0.07),
+                glass_edge: rgba("#FFFFFF", 0.10),
+                glass_line: rgba("#000000", 0.55),
+                control: "#434343".into(),
+                control_hover: "#4D4D4D".into(),
+                track: "#484847".into(),
+                selection_inactive: "#464646".into(),
+                ..Self::system(true)
+            }
+        } else {
+            let surface = "#FFFFFF";
+            let glass_thin = glass("#FFFFFF", 0.28);
+            Self {
+                ground: "#ECECEC".into(),
+                surface: surface.into(),
+                sidebar: "#E8E8E8".into(),
+                border: "#D8D8D8".into(),
+                text: "#1D1D1F".into(),
+                text2: "#6E6E73".into(),
+                text3: "#8E8E93".into(),
+                heading: "#1D1D1F".into(),
+                faint: "#C7C7CC".into(),
+                accent: accent_hex.into(),
+                on_accent: on_accent.into(),
+                accent_soft: mix(accent_hex, surface, 0.16),
+                accent_text,
+                wall: "#D9DEE6".into(),
+                bar: glass_thin.clone(),
+                raised: "#F5F5F7".into(),
+                danger: "#FF383C".into(),
+                warning: "#C76E00".into(),
+                good: "#248A3D".into(),
+                shadow: "#000000".into(),
+                glass_thin,
+                glass: glass("#F6F6F6", 0.72),
+                glass_thick: glass("#ECECEC", 0.84),
+                card_on_glass: rgba("#FFFFFF", 0.55),
+                glass_edge: rgba("#FFFFFF", 0.55),
+                glass_line: rgba("#000000", 0.12),
+                control: rgba("#000000", 0.05),
+                control_hover: rgba("#000000", 0.09),
+                track: "#D1D1D6".into(),
+                selection_inactive: "#DCDCDC".into(),
+                ..Self::system(false)
+            }
+        };
+        if contrast {
+            let (text2, text3, border, faint) = if dark {
+                ("#D1D1D6", "#AEAEB2", "#636366", "#7C7C80")
+            } else {
+                ("#48484A", "#636366", "#B5B5BA", "#A1A1A6")
+            };
+            (palette.text2, palette.text3, palette.border, palette.faint) =
+                (text2.into(), text3.into(), border.into(), faint.into());
+        }
+        palette
     }
 
     /// GTK CSS `@define-color` lines, so stylesheets say `@accent` instead of a hex value.
     pub fn gtk_css(&self) -> String {
-        self.tokens().iter().map(|(name, value)| format!("@define-color {name} {value};\n")).collect()
+        self.tokens()
+            .iter()
+            .map(|(name, value)| format!("@define-color {name} {value};\n"))
+            .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); 20] {
+    pub fn tokens(&self) -> [(&'static str, &str); 45] {
         [
             ("ground", &self.ground),
             ("surface", &self.surface),
@@ -405,19 +911,99 @@ impl Palette {
             ("warning", &self.warning),
             ("good", &self.good),
             ("shadow", &self.shadow),
+            ("glass_thin", &self.glass_thin),
+            ("glass", &self.glass),
+            ("glass_thick", &self.glass_thick),
+            ("card_on_glass", &self.card_on_glass),
+            ("glass_edge", &self.glass_edge),
+            ("glass_line", &self.glass_line),
+            ("control", &self.control),
+            ("control_hover", &self.control_hover),
+            ("track", &self.track),
+            ("selection_inactive", &self.selection_inactive),
+            ("dot_close", &self.dot_close),
+            ("dot_minimize", &self.dot_minimize),
+            ("dot_zoom", &self.dot_zoom),
+            ("sys_red", &self.sys_red),
+            ("sys_orange", &self.sys_orange),
+            ("sys_yellow", &self.sys_yellow),
+            ("sys_green", &self.sys_green),
+            ("sys_mint", &self.sys_mint),
+            ("sys_teal", &self.sys_teal),
+            ("sys_cyan", &self.sys_cyan),
+            ("sys_blue", &self.sys_blue),
+            ("sys_indigo", &self.sys_indigo),
+            ("sys_purple", &self.sys_purple),
+            ("sys_pink", &self.sys_pink),
+            ("sys_gray", &self.sys_gray),
         ]
     }
 }
 
-/// An accent given as `#RRGGBB` instead of a name: it is the light theme's accent as it is, and the dark theme's is
-/// the same hue lightened, with the text on it made nearly black. `None` for a name.
-fn custom_accent(accent: &str) -> Option<(String, String, String, String)> {
-    crate::looks::is_hex(accent).then(|| ("custom".to_owned(), accent.to_ascii_uppercase(), mix(accent, "#FFFFFF", 0.65), mix(accent, "#000000", 0.15)))
+/// The length variables as CSS custom properties on `:root`: radii, spacing on the 4 px grid, bar and row heights,
+/// shadows, easing and durations. [`install`] puts them before every stylesheet, so a stylesheet says
+/// `border-radius: var(--radius-panel)`. Linen's are what its surfaces use today (16 px panels, 8 px controls, a
+/// 31 px bar), so moving a stylesheet onto `var()` changes nothing under Linen.
+pub fn lengths(skin: Design) -> String {
+    let (window, panel, card, control, dock, bar, panel_shadow, window_shadow) = match skin {
+        Design::Linen => (
+            "12px",
+            "16px",
+            "12px",
+            "8px",
+            "20px",
+            "31px",
+            "0 6px 22px rgba(0, 0, 0, 0.16)",
+            "0 10px 30px rgba(0, 0, 0, 0.22)",
+        ),
+        Design::Frost => (
+            "12px",
+            "18px",
+            "10px",
+            "6px",
+            "24px",
+            "24px",
+            "0 10px 32px rgba(0, 0, 0, 0.25)",
+            "0 22px 70px rgba(0, 0, 0, 0.35)",
+        ),
+    };
+    format!(
+        ":root {{
+  --radius-window: {window};
+  --radius-panel: {panel};
+  --radius-card: {card};
+  --radius-control: {control};
+  --radius-capsule: 999px;
+  --radius-dock: {dock};
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --bar-height: {bar};
+  --row-height: 28px;
+  --menu-row: 22px;
+  --shadow-panel: {panel_shadow};
+  --shadow-window: {window_shadow};
+  --ease: {ease};
+  --ease-spring: cubic-bezier(0.34, 1.3, 0.64, 1);
+  --dur-fast: {fast}ms;
+  --dur: {standard}ms;
+  --dur-spring: 300ms;
+}}
+",
+        ease = crate::motion::EASE_CSS,
+        fast = crate::motion::millis(crate::motion::FAST),
+        standard = crate::motion::millis(crate::motion::STANDARD),
+    )
 }
 
 fn channels(hex: &str) -> [f64; 3] {
     let hex = hex.trim_start_matches('#');
-    let channel = |at: usize| u8::from_str_radix(hex.get(at..at + 2).unwrap_or("00"), 16).map_or(0.0, f64::from);
+    let channel = |at: usize| {
+        u8::from_str_radix(hex.get(at..at + 2).unwrap_or("00"), 16).map_or(0.0, f64::from)
+    };
     [channel(0), channel(2), channel(4)]
 }
 
@@ -429,12 +1015,30 @@ pub fn rgb(hex: &str) -> [f64; 3] {
 /// `amount` of `a` and the rest of `b`, as `#RRGGBB`.
 pub fn mix(a: &str, b: &str, amount: f64) -> String {
     let (a, b) = (channels(a), channels(b));
-    let mixed: Vec<String> = (0..3).map(|index| format!("{:02X}", (a[index] * amount + b[index] * (1.0 - amount)).round() as u8)).collect();
+    let mixed: Vec<String> = (0..3)
+        .map(|index| {
+            format!(
+                "{:02X}",
+                (a[index] * amount + b[index] * (1.0 - amount)).round() as u8
+            )
+        })
+        .collect();
     format!("#{}", mixed.concat())
 }
 
+/// Whether `css` has a selector for the class `name`, and not for one that only starts like it.
+fn uses_class(css: &str, name: &str) -> bool {
+    let needle = format!(".{name}");
+    css.match_indices(&needle).any(|(at, _)| {
+        !css[at + needle.len()..]
+            .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
 /// A stylesheet adjusted for the theme: the chosen font where the Linen stack is named, font sizes scaled
-/// for the text size, and the faint `alpha(@text, …)` lines and fills made stronger for more contrast.
+/// for the text size, and the faint `alpha(@text, …)` lines and fills made stronger for more contrast. A
+/// stylesheet that uses a `.display` class gets that class its `font-family` from [`Theme::display_stack`]: put
+/// it on large labels (titles, the Spotlight field, the lock-screen clock) and leave their font to it.
 pub fn adjust(css: &str, theme: &Theme) -> String {
     let css = css.replace("\"Geist\", \"Inter\", sans-serif", &theme.font_stack());
     let scale = theme.text_scale();
@@ -444,9 +1048,14 @@ pub fn adjust(css: &str, theme: &Theme) -> String {
         let (before, after) = rest.split_at(at + "font-size:".len());
         out.push_str(before);
         let spaces = after.len() - after.trim_start().len();
-        let digits = after[spaces..].find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(0);
+        let digits = after[spaces..]
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(0);
         let number = &after[spaces..spaces + digits];
-        match (number.parse::<f64>(), after[spaces + digits..].starts_with("px")) {
+        match (
+            number.parse::<f64>(),
+            after[spaces + digits..].starts_with("px"),
+        ) {
             (Ok(size), true) if (scale - 1.0).abs() > 0.001 => {
                 out.push_str(&after[..spaces]);
                 out.push_str(&format!("{}", (size * scale * 10.0).round() / 10.0));
@@ -456,6 +1065,12 @@ pub fn adjust(css: &str, theme: &Theme) -> String {
         rest = &after[spaces + digits..];
     }
     out.push_str(rest);
+    if uses_class(&out, "display") {
+        out.push_str(&format!(
+            "\n.display {{ font-family: {}; }}\n",
+            theme.display_stack()
+        ));
+    }
     if !theme.contrast {
         return out;
     }
@@ -475,8 +1090,41 @@ pub fn adjust(css: &str, theme: &Theme) -> String {
     boosted
 }
 
+/// What every stylesheet ends with while the look fades between light and dark: each colour eases to its new value
+/// over [`crate::motion::STANDARD`], in every process at once, as GTK transitions the colours a reloaded stylesheet
+/// changes. A widget whose own rule sets `transition` keeps its own.
+pub fn fading_css() -> String {
+    format!(
+        "* {{ transition-property: color, background-color, border-color, outline-color, box-shadow; \
+         transition-duration: {}ms; transition-timing-function: {}; }}\n",
+        crate::motion::millis(crate::motion::STANDARD),
+        crate::motion::EASE_CSS,
+    )
+}
+
+/// `hex`, a token of the palette `to`, as it is `progress` (0 to 1, eased) of the way from the same token of `from`.
+/// A colour that is no token of `to`, or not `#RRGGBB` in both, is `hex` as it is.
+pub fn faded(hex: &str, from: &Palette, to: &Palette, progress: f64) -> String {
+    let old = to
+        .tokens()
+        .iter()
+        .zip(from.tokens())
+        .find(|((_, new), _)| new.eq_ignore_ascii_case(hex))
+        .map(|(_, (_, old))| old);
+    match old {
+        Some(old) if progress < 1.0 && old.starts_with('#') && hex.starts_with('#') => {
+            mix(hex, old, progress.clamp(0.0, 1.0))
+        }
+        _ => hex.to_owned(),
+    }
+}
+
 #[cfg(feature = "style")]
-pub use style::{Look, install, look, on_change, redraw_on_change, set_source};
+pub use style::{Look, install, look, now, on_change, on_fade, redraw_on_change, set_source};
+#[cfg(feature = "style")]
+pub(crate) use style::{Sheet, install_sheet};
+#[cfg(all(test, feature = "style"))]
+pub(crate) use style::{apply, fading, listeners, on_change_while, text};
 
 #[cfg(feature = "style")]
 mod style {
@@ -485,9 +1133,11 @@ mod style {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use gtk::glib;
     use gtk::prelude::*;
 
     use super::{Palette, Theme, adjust, night_path};
+    use crate::motion;
 
     /// The theme as it is now, with its palette worked out.
     #[derive(Clone, Debug, PartialEq)]
@@ -501,8 +1151,12 @@ mod style {
         fn now() -> Self {
             let theme = Theme::load();
             let dark = theme.dark();
-            let palette = theme.palette_for(dark);
-            Self { theme, dark, palette }
+            let palette = theme.palette();
+            Self {
+                theme,
+                dark,
+                palette,
+            }
         }
     }
 
@@ -511,50 +1165,178 @@ mod style {
     #[derive(Default)]
     struct State {
         look: Option<Rc<Look>>,
-        sheets: Vec<(gtk::CssProvider, &'static str)>,
-        listeners: Vec<Listener>,
+        sheets: Vec<(gtk::CssProvider, &'static str, Sheet)>,
+        /// Each with its number, so one tied to a widget can be let go of when the widget goes.
+        listeners: Vec<(u64, Listener)>,
+        /// The last listener's number.
+        listened: u64,
         watch: Option<crate::watch::Watch>,
+        /// A fade between light and dark under way, if one is.
+        fade: Option<Fade>,
+        /// Counts fades, so the end of one that another replaced does nothing.
+        fades: u64,
+    }
+
+    /// A fade from one palette to the current one, started at `start` (monotonic microseconds).
+    struct Fade {
+        from: Rc<Palette>,
+        start: i64,
+    }
+
+    impl Fade {
+        /// How far it is, eased; 1 once it is over.
+        fn progress(&self, now: i64) -> f64 {
+            let length = motion::STANDARD.as_micros() as f64;
+            motion::ease((now - self.start) as f64 / length)
+        }
+    }
+
+    /// Whether the look is fading between light and dark now.
+    pub(crate) fn fading() -> bool {
+        STATE.with_borrow(|state| state.fade.is_some())
     }
 
     thread_local!(static STATE: RefCell<State> = RefCell::default());
 
     /// The current look, for colours drawn in code.
     pub fn look() -> Rc<Look> {
-        STATE.with_borrow_mut(|state| state.look.get_or_insert_with(|| Rc::new(Look::now())).clone())
+        STATE.with_borrow_mut(|state| {
+            state
+                .look
+                .get_or_insert_with(|| Rc::new(Look::now()))
+                .clone()
+        })
     }
 
-    /// Calls `changed` whenever the look changes (after the stylesheets are reloaded).
+    /// Calls `changed` whenever the look changes (after the stylesheets are reloaded), for as long as the process
+    /// runs.
     pub fn on_change(changed: impl Fn(&Look) + 'static) {
-        STATE.with_borrow_mut(|state| state.listeners.push(Rc::new(changed)));
+        listen(changed);
     }
 
-    /// Redraws `widget` when the look changes, for colours drawn in code.
+    fn listen(changed: impl Fn(&Look) + 'static) -> u64 {
+        STATE.with_borrow_mut(|state| {
+            state.listened += 1;
+            state.listeners.push((state.listened, Rc::new(changed)));
+            state.listened
+        })
+    }
+
+    /// Calls `changed` whenever the look changes, until `object` is gone: then the listener goes too, so a widget
+    /// built and thrown away on every refresh leaves nothing behind.
+    pub(crate) fn on_change_while(
+        object: &impl IsA<glib::Object>,
+        changed: impl Fn(&Look) + 'static,
+    ) {
+        let id = listen(changed);
+        object.add_weak_ref_notify_local(move || {
+            // Dropped once out of the state, in case dropping it lets go of a widget whose own listener goes too. The
+            // state may be gone already at the thread's end.
+            let gone = STATE
+                .try_with(|state| {
+                    let mut state = state.try_borrow_mut().ok()?;
+                    let at = state
+                        .listeners
+                        .iter()
+                        .position(|(listener, _)| *listener == id)?;
+                    Some(state.listeners.remove(at))
+                })
+                .ok()
+                .flatten();
+            drop(gone);
+        });
+    }
+
+    /// How many listeners there are, for the tests.
+    #[cfg(test)]
+    pub(crate) fn listeners() -> usize {
+        STATE.with_borrow(|state| state.listeners.len())
+    }
+
+    /// Calls `step` when the look changes and, while light and dark fade into each other, on every frame of
+    /// `widget`'s until the fade is over: the last call comes once it is, so [`now`] gives the new colours
+    /// themselves. At rest nothing runs. The listener goes with the widget.
+    pub fn on_fade(widget: &impl IsA<gtk::Widget>, step: impl Fn() + 'static) {
+        let step = Rc::new(step);
+        let weak = widget.downgrade();
+        on_change_while(widget.upcast_ref::<gtk::Widget>(), move |_| {
+            let Some(widget) = weak.upgrade() else {
+                return;
+            };
+            step();
+            if !fading() {
+                return;
+            }
+            let step = step.clone();
+            motion::drive(&widget, move |_| {
+                step();
+                fading()
+            });
+        });
+    }
+
+    /// Redraws `widget` when the look changes, for colours drawn in code; while light and dark fade into each
+    /// other, on every frame until the fade is over, so that its [`set_source`] colours fade with the stylesheets.
+    /// The listener goes with the widget.
     pub fn redraw_on_change(widget: &impl IsA<gtk::Widget>) {
-        let widget = widget.downgrade();
-        on_change(move |_| {
-            if let Some(widget) = widget.upgrade() {
+        let weak = widget.downgrade();
+        on_fade(widget, move || {
+            if let Some(widget) = weak.upgrade() {
                 widget.queue_draw();
             }
         });
     }
 
-    /// Paints with a `#RRGGBB` token at `alpha`.
+    /// `hex` as it is to be shown now: while light and dark fade into each other, a `#RRGGBB` token of the palette
+    /// is as far between its old and new colour as the stylesheets are; otherwise, and for any other colour, `hex`.
+    /// For colours that are not painted with cairo (a terminal's palette, a text tag), with [`on_fade`].
+    pub fn now(hex: &str) -> String {
+        STATE
+            .with_borrow(|state| {
+                let (fade, look) = (state.fade.as_ref()?, state.look.as_ref()?);
+                let progress = fade.progress(glib::monotonic_time());
+                Some(super::faded(hex, &fade.from, &look.palette, progress))
+            })
+            .unwrap_or_else(|| hex.to_owned())
+    }
+
+    /// Paints with a `#RRGGBB` token at `alpha`. While light and dark fade into each other, a token of the palette
+    /// is painted as far between its old and new colour as the stylesheets are.
     pub fn set_source(cr: &gtk::cairo::Context, hex: &str, alpha: f64) {
-        let [r, g, b] = super::rgb(hex);
+        let [r, g, b] = super::rgb(&now(hex));
         cr.set_source_rgba(r, g, b, alpha);
     }
 
-    /// Loads `css` for the whole display with the theme's tokens, and keeps it current.
+    /// Loads `css` for the whole display with the theme's tokens, and keeps it current. This is the shell's way
+    /// (the bar, the dock, the launcher...); an app window loads its stylesheet with [`crate::app::install`], which
+    /// adds the shared app sheet under Frost.
     pub fn install(css: &'static str) {
+        install_sheet(css, Sheet::Shell);
+    }
+
+    /// Whose stylesheet it is: the shell's, or an app's, which gets the shared app sheet (`app.css`) while the look
+    /// is Frost.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Sheet {
+        Shell,
+        App,
+    }
+
+    pub(crate) fn install_sheet(css: &'static str, sheet: Sheet) {
         let provider = gtk::CssProvider::new();
         let look = look();
-        load(&provider, css, &look);
+        provider.load_from_string(&sheet_text(css, &look, sheet, fading()));
         if let Some(display) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
         }
         prefer_dark(look.dark);
+        animate(&look.theme);
         STATE.with_borrow_mut(|state| {
-            state.sheets.push((provider, css));
+            state.sheets.push((provider, css, sheet));
             if state.watch.is_none() {
                 let mut paths = crate::config::paths("theme");
                 paths.push(night_path());
@@ -563,14 +1345,52 @@ mod style {
         });
     }
 
-    fn load(provider: &gtk::CssProvider, css: &str, look: &Look) {
+    /// What a provider is loaded with: the tokens, the length variables, the shared app sheet (for an app, under
+    /// Frost), the window buttons and then `css`, all adjusted for the theme.
+    pub(crate) fn text(css: &str, look: &Look, sheet: Sheet) -> String {
         let mut text = look.palette.gtk_css();
+        text.push_str(&super::lengths(look.theme.design));
         if look.theme.reduce_motion {
             text.push_str("* { transition-duration: 0s; animation: none; }\n");
         }
-        text.push_str(crate::chrome::CSS);
+        // The app sheet goes before the window buttons, so none of its button rules can reach the dots.
+        if sheet == Sheet::App {
+            text.push_str(&adjust(crate::app::sheet(look.theme.design), &look.theme));
+        }
+        text.push_str(&crate::chrome::css(look.theme.dots()));
         text.push_str(&adjust(css, &look.theme));
-        provider.load_from_string(&text);
+        text
+    }
+
+    /// [`text`], ending with [`super::fading_css`] while light and dark fade into each other.
+    fn sheet_text(css: &str, look: &Look, sheet: Sheet, fading: bool) -> String {
+        let mut text = text(css, look, sheet);
+        if fading {
+            text.push_str(&super::fading_css());
+        }
+        text
+    }
+
+    /// Reloads every stylesheet for the current look.
+    fn reload_sheets(look: &Look, sheets: &[(gtk::CssProvider, &'static str, Sheet)]) {
+        let fading = fading();
+        for (provider, css, sheet) in sheets {
+            provider.load_from_string(&sheet_text(css, look, *sheet, fading));
+        }
+    }
+
+    /// Ends fade `which`, unless another took its place: the stylesheets lose their transitions again, so that a
+    /// hover still changes colour as quickly as its own rules say.
+    fn end_fade(which: u64) {
+        let (look, sheets) = STATE.with_borrow_mut(|state| {
+            if state.fades != which || state.fade.take().is_none() {
+                return (None, Vec::new());
+            }
+            (state.look.clone(), state.sheets.clone())
+        });
+        if let Some(look) = look {
+            reload_sheets(&look, &sheets);
+        }
     }
 
     fn prefer_dark(dark: bool) {
@@ -579,23 +1399,60 @@ mod style {
         }
     }
 
+    /// GTK's own animations (Revealer, Stack, Popover) follow `reduce_motion` too, as [`crate::motion::enabled`]
+    /// does.
+    fn animate(theme: &Theme) {
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(!theme.reduce_motion);
+        }
+    }
+
     fn reload() {
-        let look = Rc::new(Look::now());
-        let (sheets, listeners) = STATE.with_borrow_mut(|state| {
+        apply(Look::now());
+    }
+
+    /// Makes `look` the current look: reloads every stylesheet and tells the listeners, unless it is the look
+    /// already. `reload` calls it with what the files say; a test calls it with a look of its own.
+    ///
+    /// Between light and dark, with motion on, the change fades over [`motion::STANDARD`]: the stylesheets carry
+    /// [`super::fading_css`] until it is over, and one timeout then reloads them without it. At rest nothing runs.
+    pub(crate) fn apply(look: Look) {
+        let look = Rc::new(look);
+        animate(&look.theme);
+        let moving = !look.theme.reduce_motion
+            && gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations());
+        let (sheets, listeners, fade) = STATE.with_borrow_mut(|state| {
             if state.look.as_deref() == Some(&look) {
-                return (Vec::new(), Vec::new());
+                return (Vec::new(), Vec::new(), None);
             }
-            state.look = Some(look.clone());
-            (state.sheets.clone(), state.listeners.clone())
+            let before = state.look.replace(look.clone());
+            let shown = !(state.sheets.is_empty() && state.listeners.is_empty());
+            let mut fade = None;
+            match before {
+                Some(before) if before.dark != look.dark && moving && shown => {
+                    state.fades += 1;
+                    fade = Some(state.fades);
+                    state.fade = Some(Fade {
+                        from: Rc::new(before.palette.clone()),
+                        start: glib::monotonic_time(),
+                    });
+                }
+                _ if !moving => state.fade = None,
+                _ => {}
+            }
+            (state.sheets.clone(), state.listeners.clone(), fade)
         });
         if sheets.is_empty() && listeners.is_empty() {
             return;
         }
         prefer_dark(look.dark);
-        for (provider, css) in &sheets {
-            load(provider, css, &look);
+        reload_sheets(&look, &sheets);
+        if let Some(which) = fade {
+            // A frame past the end, so the last frame of every transition is drawn first.
+            let after = motion::STANDARD + std::time::Duration::from_millis(50);
+            glib::timeout_add_local_once(after, move || end_fade(which));
         }
-        for listener in listeners {
+        for (_, listener) in listeners {
             listener(&look);
         }
     }
@@ -607,26 +1464,999 @@ mod tests {
 
     #[test]
     fn stylesheets_follow_the_theme() {
-        let theme = Theme { text_size: 115, font: "Inter".into(), contrast: true, ..Theme::default() };
+        let theme = Theme {
+            text_size: 115,
+            font: "Inter".into(),
+            contrast: true,
+            ..Theme::default()
+        };
         let css = "window { font-family: \"Geist\", \"Inter\", sans-serif; font-size: 13px; border: 1px solid alpha(@text, 0.06); } .big { font-size:22px; }";
-        assert_eq!(adjust(css, &theme), "window { font-family: \"Inter\", \"Geist\", sans-serif; font-size: 15px; border: 1px solid alpha(@text, 0.11); } .big { font-size:25.3px; }");
+        assert_eq!(
+            adjust(css, &theme),
+            "window { font-family: \"Inter\", \"Geist\", sans-serif; font-size: 15px; border: 1px solid alpha(@text, 0.11); } .big { font-size:25.3px; }"
+        );
         assert_eq!(adjust(css, &Theme::default()), css);
     }
 
     #[test]
     fn gtk_settings_keep_other_lines() {
-        let keys = [("gtk-application-prefer-dark-theme", "1".to_owned()), ("gtk-font-name", "Inter 13".to_owned())];
-        assert_eq!(set_ini("", &keys), "[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-font-name=Inter 13\n");
+        let keys = [
+            ("gtk-application-prefer-dark-theme", "1".to_owned()),
+            ("gtk-font-name", "Inter 13".to_owned()),
+        ];
+        assert_eq!(
+            set_ini("", &keys),
+            "[Settings]\ngtk-application-prefer-dark-theme=1\ngtk-font-name=Inter 13\n"
+        );
         let text = "# mine\n[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-font-name = Cantarell 11\n\n[Other]\na=b\n";
-        assert_eq!(set_ini(text, &keys), "# mine\n[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-font-name=Inter 13\ngtk-application-prefer-dark-theme=1\n\n[Other]\na=b\n");
+        assert_eq!(
+            set_ini(text, &keys),
+            "# mine\n[Settings]\ngtk-icon-theme-name=Adwaita\ngtk-font-name=Inter 13\ngtk-application-prefer-dark-theme=1\n\n[Other]\na=b\n"
+        );
     }
 
     #[test]
     fn accents_mix_their_shades() {
         assert_eq!(mix("#000000", "#FFFFFF", 0.5), "#808080");
         let light = Palette::linen(false, "blue", false);
-        assert_eq!((light.accent.as_str(), light.on_accent.as_str()), ("#3D63E8", "#FFFFFF"));
+        assert_eq!(
+            (light.accent.as_str(), light.on_accent.as_str()),
+            ("#3D63E8", "#FFFFFF")
+        );
         let dark = Palette::linen(true, "nonsense", false);
         assert_eq!(dark.accent, "#7FC1A1");
+    }
+
+    fn token<'a>(palette: &'a Palette, name: &str) -> &'a str {
+        palette
+            .tokens()
+            .iter()
+            .find(|(token, _)| *token == name)
+            .unwrap_or_else(|| panic!("no token {name}"))
+            .1
+    }
+
+    /// The alpha of an `rgba(r, g, b, a)` token.
+    fn alpha_of(value: &str) -> f64 {
+        let inner = value
+            .strip_prefix("rgba(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not an rgba: {value}"));
+        inner.rsplit(',').next().unwrap().trim().parse().unwrap()
+    }
+
+    #[test]
+    fn theme_keys_for_the_new_look() {
+        let theme = Theme::default();
+        assert_eq!(
+            (theme.design, theme.blur, theme.controls),
+            (Design::Linen, true, Controls::Dots)
+        );
+        assert!(!theme.dots(), "Linen keeps its grey buttons by default");
+        let theme: Theme =
+            toml::from_str("look = \"frost\"\nblur = false\ncontrols = \"quiet\"\n").unwrap();
+        assert_eq!(
+            (theme.design, theme.blur, theme.controls),
+            (Design::Frost, false, Controls::Quiet)
+        );
+        assert!(!theme.dots());
+        let theme: Theme = toml::from_str("look = \"frost\"").unwrap();
+        assert!(theme.dots());
+        assert!(toml::from_str::<Theme>("look = \"aqua\"").is_err());
+    }
+
+    #[test]
+    fn a_missing_accent_and_font_are_the_designs_own() {
+        let linen = Theme::default();
+        assert_eq!(
+            (linen.accent.as_str(), linen.font.as_str()),
+            ("sage", "Geist")
+        );
+        let frost: Theme = toml::from_str("look = \"frost\"").unwrap();
+        assert_eq!(
+            (frost.accent.as_str(), frost.font.as_str()),
+            ("blue", "Inter")
+        );
+        assert_eq!(frost.palette().accent, "#007AFF");
+        // Said out loud, they stay: sage in Frost is green.
+        let said: Theme =
+            toml::from_str("look = \"frost\"\naccent = \"sage\"\nfont = \"Geist\"\n").unwrap();
+        assert_eq!(
+            (said.accent.as_str(), said.font.as_str()),
+            ("sage", "Geist")
+        );
+        assert_eq!(said.palette().accent, "#34C759");
+        // An empty one is a missing one.
+        let empty: Theme =
+            toml::from_str("look = \"frost\"\naccent = \"\"\nfont = \" \"\n").unwrap();
+        assert_eq!(
+            (empty.accent.as_str(), empty.font.as_str()),
+            ("blue", "Inter")
+        );
+        let linen: Theme = toml::from_str("theme = \"dark\"").unwrap();
+        assert_eq!(linen.accent, "sage");
+        assert!(toml::from_str::<Theme>("colour = \"red\"").is_err());
+    }
+
+    #[test]
+    fn a_missing_wallpaper_is_the_designs_own() {
+        assert_eq!(Theme::default().wallpaper, "linen");
+        let frost: Theme = toml::from_str("look = \"frost\"").unwrap();
+        assert_eq!(frost.wallpaper, "frost");
+        let linen: Theme = toml::from_str("look = \"linen\"\ntheme = \"dark\"").unwrap();
+        assert_eq!(linen.wallpaper, "linen");
+        // Said out loud, it stays, a picture's path included.
+        let said: Theme = toml::from_str("look = \"frost\"\nwallpaper = \"linen\"").unwrap();
+        assert_eq!(said.wallpaper, "linen");
+        let path: Theme =
+            toml::from_str("look = \"frost\"\nwallpaper = \"/home/me/sea.png\"").unwrap();
+        assert_eq!(path.wallpaper, "/home/me/sea.png");
+        let other: Theme = toml::from_str("wallpaper = \"dusk\"").unwrap();
+        assert_eq!(other.wallpaper, "dusk");
+        // An empty one is a missing one.
+        let empty: Theme = toml::from_str("look = \"frost\"\nwallpaper = \" \"").unwrap();
+        assert_eq!(empty.wallpaper, "frost");
+    }
+
+    #[test]
+    fn large_text_uses_inter_display() {
+        let inter = Theme {
+            font: "Inter".into(),
+            ..Theme::default()
+        };
+        assert_eq!(inter.font_stack(), "\"Inter\", \"Geist\", sans-serif");
+        assert_eq!(
+            inter.display_stack(),
+            "\"Inter Display\", \"Inter\", sans-serif"
+        );
+        let geist = Theme::default();
+        assert_eq!(geist.display_stack(), geist.font_stack());
+        let css = ".clock.display { font-size: 96px; }\n.displayed { color: red; }";
+        assert_eq!(
+            adjust(css, &inter),
+            format!(
+                "{css}\n.display {{ font-family: \"Inter Display\", \"Inter\", sans-serif; }}\n"
+            )
+        );
+        assert_eq!(
+            adjust(".displayed { color: red; }", &inter),
+            ".displayed { color: red; }"
+        );
+        // Sizes scale for the display class as for any other.
+        let big = Theme {
+            text_size: 130,
+            ..inter
+        };
+        assert!(adjust(css, &big).contains("font-size: 124.8px;"));
+    }
+
+    #[test]
+    fn linen_gtk_css_is_what_it_always_was() {
+        let old = "/* Written by Autark (theme.rs): Linen for libadwaita apps. Edits here are overwritten when the theme changes; delete the first line to keep your own. */
+@define-color window_bg_color #FFFFFF;
+@define-color window_fg_color #24221E;
+@define-color view_bg_color #FFFFFF;
+@define-color view_fg_color #24221E;
+@define-color headerbar_bg_color #EFECE5;
+@define-color headerbar_fg_color #24221E;
+@define-color headerbar_backdrop_color #EFECE5;
+@define-color headerbar_border_color #E2DDD3;
+@define-color sidebar_bg_color #EFECE5;
+@define-color sidebar_fg_color #24221E;
+@define-color sidebar_backdrop_color #EFECE5;
+@define-color card_bg_color #FBFAF7;
+@define-color card_fg_color #24221E;
+@define-color popover_bg_color #FBFAF7;
+@define-color popover_fg_color #24221E;
+@define-color dialog_bg_color #FBFAF7;
+@define-color dialog_fg_color #24221E;
+@define-color accent_bg_color #3F7A5F;
+@define-color accent_fg_color #FFFFFF;
+@define-color accent_color #336650;
+@define-color destructive_bg_color #C4503C;
+@define-color error_bg_color #C4503C;
+
+windowcontrols:not(.autark-controls) button {
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0 0 0 2px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
+  background: none;
+  color: #68625A;
+}
+
+windowcontrols:not(.autark-controls) button:hover {
+  background-color: alpha(#24221E, 0.08);
+  color: #24221E;
+}
+
+windowcontrols:not(.autark-controls) button.close:hover {
+  background-color: #C4503C;
+  color: #FFFFFF;
+}
+";
+        assert_eq!(gtk_css_text(&Theme::default()), old);
+        // Frost with the quiet buttons keeps those rules too.
+        let quiet = Theme {
+            design: Design::Frost,
+            controls: Controls::Quiet,
+            ..Theme::default()
+        };
+        assert!(gtk_css_text(&quiet).ends_with("color: #FFFFFF;\n}\n"));
+        let dots = gtk_css_text(&Theme {
+            controls: Controls::Dots,
+            ..quiet
+        });
+        assert!(!dots.contains("@define-color dot_close"));
+        assert!(dots.contains("background-color: #EC6765;"));
+        assert!(dots.contains("windowcontrols:not(.autark-controls) button.close {"));
+        assert!(dots.ends_with("}\n"));
+    }
+
+    /// `gtk-4.0/gtk.css` is GTK's user stylesheet, read once as an app starts and above every stylesheet an app loads
+    /// itself, so a token it defined (`@text` was one, for Frost's dots) would hold the colour of the moment the app
+    /// started: after the auto theme flipped, the bar's and the widgets' text stayed dark on dark while their
+    /// backgrounds followed.
+    #[test]
+    fn gtk_css_defines_none_of_the_names_autark_stylesheets_read() {
+        for theme in [
+            Theme::default(),
+            Theme {
+                design: Design::Frost,
+                controls: Controls::Dots,
+                ..Theme::default()
+            },
+            Theme {
+                design: Design::Frost,
+                controls: Controls::Quiet,
+                ..Theme::default()
+            },
+        ] {
+            let css = gtk_css_text(&theme);
+            for (name, _) in theme.palette().tokens() {
+                assert!(
+                    !css.contains(&format!("@define-color {name} ")),
+                    "gtk.css defines @{name}, which every Autark stylesheet reads: it would outlive a flip of the theme"
+                );
+                assert!(
+                    !css.contains(&format!("@{name};")) && !css.contains(&format!("@{name},")),
+                    "gtk.css uses @{name}, which it doesn't define for apps that aren't Autark's"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_look_picks_the_palette() {
+        let linen = Theme::default();
+        assert_eq!(linen.palette(), Palette::linen(false, "sage", false));
+        let frost = Theme {
+            design: Design::Frost,
+            ..Theme::default()
+        };
+        assert_eq!(frost.palette(), Palette::frost(false, "sage", false, true));
+        let opaque = Theme {
+            blur: false,
+            ..frost
+        };
+        assert_eq!(
+            opaque.palette(),
+            Palette::frost(false, "sage", false, false)
+        );
+    }
+
+    #[test]
+    fn frost_colours_follow_the_design() {
+        let light = Palette::frost(false, "blue", false, true);
+        let dark = Palette::frost(true, "blue", false, true);
+        for (name, want_light, want_dark) in [
+            ("ground", "#ECECEC", "#1E1E1E"),
+            ("surface", "#FFFFFF", "#2A2928"),
+            ("sidebar", "#E8E8E8", "#2C2A28"),
+            ("border", "#D8D8D8", "#3D3C3B"),
+            ("text", "#1D1D1F", "#F5F5F7"),
+            ("text2", "#6E6E73", "#A1A1A6"),
+            ("text3", "#8E8E93", "#8E8E93"),
+            ("heading", "#1D1D1F", "#E5E5EA"),
+            ("faint", "#C7C7CC", "#48484A"),
+            ("accent", "#007AFF", "#0A84FF"),
+            ("on_accent", "#FFFFFF", "#FFFFFF"),
+            ("accent_text", "#0062CC", "#4DA3FF"),
+            ("wall", "#D9DEE6", "#1C1C1E"),
+            ("raised", "#F5F5F7", "#292929"),
+            ("danger", "#FF383C", "#FF4245"),
+            ("warning", "#C76E00", "#FF9230"),
+            ("good", "#248A3D", "#30D158"),
+            ("shadow", "#000000", "#000000"),
+            (
+                "glass_thin",
+                "rgba(255, 255, 255, 0.28)",
+                "rgba(30, 30, 30, 0.34)",
+            ),
+            ("bar", "rgba(255, 255, 255, 0.28)", "rgba(30, 30, 30, 0.34)"),
+            (
+                "glass",
+                "rgba(246, 246, 246, 0.72)",
+                "rgba(24, 24, 24, 0.74)",
+            ),
+            (
+                "glass_thick",
+                "rgba(236, 236, 236, 0.84)",
+                "rgba(44, 42, 40, 0.84)",
+            ),
+            (
+                "card_on_glass",
+                "rgba(255, 255, 255, 0.55)",
+                "rgba(255, 255, 255, 0.07)",
+            ),
+            (
+                "glass_edge",
+                "rgba(255, 255, 255, 0.55)",
+                "rgba(255, 255, 255, 0.10)",
+            ),
+            ("glass_line", "rgba(0, 0, 0, 0.12)", "rgba(0, 0, 0, 0.55)"),
+            ("control", "rgba(0, 0, 0, 0.05)", "#434343"),
+            ("control_hover", "rgba(0, 0, 0, 0.09)", "#4D4D4D"),
+            ("track", "#D1D1D6", "#484847"),
+            ("selection_inactive", "#DCDCDC", "#464646"),
+            ("dot_close", "#EC6765", "#EC6765"),
+            ("dot_minimize", "#F7CE46", "#F7CE46"),
+            ("dot_zoom", "#65C466", "#65C466"),
+            ("sys_red", "#FF383C", "#FF4245"),
+            ("sys_orange", "#FF8D28", "#FF9230"),
+            ("sys_yellow", "#FFCC00", "#FFD600"),
+            ("sys_green", "#34C759", "#30D158"),
+            ("sys_mint", "#00C8B3", "#00DAC3"),
+            ("sys_teal", "#00C3D0", "#00D2E0"),
+            ("sys_cyan", "#00C0E8", "#3CD3FE"),
+            ("sys_blue", "#0088FF", "#0091FF"),
+            ("sys_indigo", "#6155F5", "#6D7CFF"),
+            ("sys_purple", "#CB30E0", "#DB34F2"),
+            ("sys_pink", "#FF2D55", "#FF375F"),
+            ("sys_gray", "#8E8E93", "#8E8E93"),
+        ] {
+            assert_eq!(token(&light, name), want_light, "{name}, light");
+            assert_eq!(token(&dark, name), want_dark, "{name}, dark");
+        }
+        // The soft accent shade is mixed from the surface, as Linen does it.
+        assert_eq!(light.accent_soft, mix("#007AFF", "#FFFFFF", 0.16));
+        assert_eq!(dark.accent_soft, mix("#0A84FF", "#2A2928", 0.22));
+    }
+
+    #[test]
+    fn frost_accents_map_across() {
+        let accent = |dark, name| Palette::frost(dark, name, false, true).accent;
+        for (linen, frost) in [
+            ("sage", "green"),
+            ("teal", "teal"),
+            ("plum", "purple"),
+            ("coral", "red"),
+            ("stone", "graphite"),
+            ("blue", "blue"),
+        ] {
+            assert_eq!(accent(false, linen), accent(false, frost), "{linen}");
+            assert_eq!(accent(true, linen), accent(true, frost), "{linen}");
+        }
+        assert_eq!(accent(false, "orange"), "#FF8D28");
+        assert_eq!(accent(true, "pink"), "#FF375F");
+        assert_eq!(accent(false, "yellow"), "#FFCC00");
+        assert_eq!(accent(false, "graphite"), "#8E8E93");
+        assert_eq!(
+            accent(false, "nonsense"),
+            "#007AFF",
+            "Frost's own default is blue"
+        );
+        // Yellow is too light for white text.
+        assert_eq!(
+            Palette::frost(false, "yellow", false, true).on_accent,
+            "#1D1D1F"
+        );
+    }
+
+    #[test]
+    fn glass_blurs_only_when_translucent_enough() {
+        for dark in [false, true] {
+            let glass = Palette::frost(dark, "blue", false, true);
+            for name in ["glass_thin", "glass", "glass_thick", "bar"] {
+                let alpha = alpha_of(token(&glass, name));
+                assert!(alpha >= 0.26, "{name} is {alpha}: too clear to blur well");
+                assert!(alpha < 0.9, "{name} is {alpha}: nothing to see through");
+            }
+            // No blur: near-opaque, so text stays readable. More contrast: at least 0.92.
+            let opaque = Palette::frost(dark, "blue", false, false);
+            let contrast = Palette::frost(dark, "blue", true, true);
+            for name in ["glass_thin", "glass", "glass_thick", "bar"] {
+                assert_eq!(alpha_of(token(&opaque, name)), 0.94, "{name}");
+                assert!(alpha_of(token(&contrast, name)) >= 0.92, "{name}");
+            }
+            // The tint stays whatever the alpha.
+            assert_eq!(
+                token(&opaque, "glass").rsplit_once(',').unwrap().0,
+                token(&glass, "glass").rsplit_once(',').unwrap().0
+            );
+        }
+    }
+
+    #[test]
+    fn frost_contrast_raises_the_quiet_greys() {
+        let plain = Palette::frost(false, "blue", false, true);
+        let more = Palette::frost(false, "blue", true, true);
+        assert_ne!(more.text2, plain.text2);
+        assert_ne!(more.text3, plain.text3);
+        assert_ne!(more.border, plain.border);
+        assert_ne!(more.faint, plain.faint);
+    }
+
+    #[test]
+    fn linen_keeps_its_values_and_gives_the_new_tokens() {
+        let light = Palette::linen(false, "sage", false);
+        let dark = Palette::linen(true, "sage", false);
+        // Unchanged.
+        assert_eq!(light.surface, "#FFFFFF");
+        assert_eq!(light.bar, "rgba(255, 253, 249, 0.75)");
+        assert_eq!(dark.bar, "rgba(38, 36, 31, 0.78)");
+        assert_eq!(dark.accent_text, mix("#7FC1A1", "#FFFFFF", 0.82));
+        // New: the Linen values the design lists, so shared CSS works in both looks.
+        assert_eq!(token(&light, "glass_thin"), light.bar);
+        assert_eq!(token(&light, "glass"), "rgba(255, 255, 255, 0.94)");
+        assert_eq!(token(&dark, "glass"), "rgba(38, 36, 31, 0.94)");
+        assert_eq!(token(&light, "glass_thick"), "rgba(239, 236, 229, 0.94)");
+        assert_eq!(token(&light, "card_on_glass"), light.raised);
+        assert_eq!(token(&light, "glass_edge"), "transparent");
+        assert_eq!(token(&light, "glass_line"), "rgba(36, 34, 30, 0.10)");
+        assert_eq!(token(&light, "control"), "rgba(36, 34, 30, 0.06)");
+        assert_eq!(token(&light, "control_hover"), "rgba(36, 34, 30, 0.12)");
+        assert_eq!(token(&light, "track"), "rgba(36, 34, 30, 0.12)");
+        assert_eq!(
+            token(&light, "selection_inactive"),
+            "rgba(36, 34, 30, 0.08)"
+        );
+        // The system colours are the same in both looks.
+        let frost = Palette::frost(false, "sage", false, true);
+        for (name, _) in light
+            .tokens()
+            .iter()
+            .filter(|(name, _)| name.starts_with("sys_"))
+        {
+            assert_eq!(token(&light, name), token(&frost, name));
+        }
+        assert_eq!(token(&light, "dot_close"), "#EC6765");
+    }
+
+    #[test]
+    fn tokens_are_unique_and_all_emitted() {
+        let palette = Palette::frost(true, "blue", false, true);
+        let tokens = palette.tokens();
+        assert_eq!(tokens.len(), 45);
+        let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), tokens.len());
+        let css = palette.gtk_css();
+        assert_eq!(css.lines().count(), tokens.len());
+        assert!(css.contains("@define-color glass rgba(24, 24, 24, 0.74);\n"));
+    }
+
+    #[test]
+    fn a_flip_fades_every_colour_on_the_standard_curve() {
+        let css = fading_css();
+        assert!(css.starts_with("* {"));
+        for property in ["color", "background-color", "border-color", "box-shadow"] {
+            assert!(css.contains(property), "{property}");
+        }
+        assert!(css.contains("transition-duration: 200ms;"));
+        assert!(css.contains("transition-timing-function: cubic-bezier(0.25, 0.1, 0.25, 1);"));
+    }
+
+    #[test]
+    fn a_drawn_token_fades_from_its_old_colour() {
+        let light = Palette::linen(false, "sage", false);
+        let dark = Palette::linen(true, "sage", false);
+        let text = dark.text.clone();
+        assert_eq!(faded(&text, &light, &dark, 0.0), light.text.to_uppercase());
+        assert_eq!(faded(&text, &light, &dark, 1.0), text);
+        let half = faded(&text, &light, &dark, 0.5);
+        assert_eq!(half, mix(&text, &light.text, 0.5));
+        assert_ne!(half, text);
+        // Not one of the palette's colours: as it is.
+        assert_eq!(faded("#123456", &light, &dark, 0.5), "#123456");
+    }
+
+    #[test]
+    fn lengths_carry_the_motion_tokens() {
+        for design in [Design::Linen, Design::Frost] {
+            let css = lengths(design);
+            assert!(css.contains("--dur-fast: 150ms;"));
+            assert!(css.contains("--dur: 200ms;"));
+            assert!(css.contains("--ease: cubic-bezier(0.25, 0.1, 0.25, 1);"));
+        }
+    }
+
+    #[test]
+    fn lengths_are_custom_properties_per_look() {
+        let linen = lengths(Design::Linen);
+        let frost = lengths(Design::Frost);
+        for css in [&linen, &frost] {
+            assert!(css.starts_with(":root {"));
+            for name in [
+                "radius-window",
+                "radius-panel",
+                "radius-card",
+                "radius-control",
+                "radius-capsule",
+                "radius-dock",
+                "space-1",
+                "space-6",
+                "bar-height",
+                "row-height",
+                "menu-row",
+                "shadow-panel",
+                "shadow-window",
+                "ease",
+                "ease-spring",
+                "dur-fast",
+                "dur",
+                "dur-spring",
+            ] {
+                assert!(css.contains(&format!("--{name}: ")), "{name}");
+            }
+        }
+        // Linen's present values: 16px panels, 8px controls, a 31px bar.
+        assert!(linen.contains("--radius-panel: 16px;"));
+        assert!(linen.contains("--radius-control: 8px;"));
+        assert!(linen.contains("--bar-height: 31px;"));
+        assert!(frost.contains("--radius-window: 12px;"));
+        assert!(frost.contains("--radius-panel: 18px;"));
+        assert!(frost.contains("--radius-card: 10px;"));
+        assert!(frost.contains("--radius-control: 6px;"));
+        assert!(frost.contains("--radius-dock: 24px;"));
+        assert!(frost.contains("--bar-height: 24px;"));
+        assert!(frost.contains("--row-height: 28px;"));
+        assert!(frost.contains("--menu-row: 22px;"));
+        assert!(frost.contains("--shadow-panel: 0 10px 32px rgba(0, 0, 0, 0.25);"));
+        assert!(frost.contains("--ease: cubic-bezier(0.25, 0.1, 0.25, 1);"));
+        assert!(frost.contains("--dur-spring: 300ms;"));
+    }
+
+    #[test]
+    fn gtk_settings_layout_follows_the_buttons() {
+        assert_eq!(
+            gtk_decoration_layout(&Theme::default()),
+            ":minimize,maximize,close"
+        );
+        let frost = Theme {
+            design: Design::Frost,
+            ..Theme::default()
+        };
+        assert_eq!(gtk_decoration_layout(&frost), "close,minimize,maximize:");
+        let quiet = Theme {
+            controls: Controls::Quiet,
+            ..frost
+        };
+        assert_eq!(gtk_decoration_layout(&quiet), ":minimize,maximize,close");
+    }
+}
+
+/// Renders real GTK widgets to pixels, to check what the CSS does: that `var()` lengths apply, and that the Frost
+/// dots show their colours. They need a display, so they are ignored by default. Run them against a headless
+/// compositor, with a `theme.toml` that says `look = "frost"`:
+///
+/// ```sh
+/// XDG_CONFIG_HOME=$dir WAYLAND_DISPLAY=... cargo test -p autark-common --features style render -- --ignored --test-threads=1
+/// ```
+#[cfg(all(test, feature = "style"))]
+mod render {
+    use gtk::prelude::*;
+
+    use super::*;
+
+    const PROBE_CSS: &str = "
+window.probe { background: none; }
+/* As Budget's: an app's own rule for every button in its window must not stretch the dots into pills. */
+window.probe button { min-height: 0; padding: 6px 14px; border-radius: 8px; }
+.corner {
+  min-width: 80px;
+  min-height: 80px;
+  background-color: #FF0000;
+  border-radius: var(--radius-panel);
+}
+";
+
+    struct Shot {
+        width: usize,
+        data: Vec<u8>,
+    }
+
+    impl Shot {
+        /// The (premultiplied) BGRA pixel at `x`, `y` as `[r, g, b, a]`.
+        fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
+            let at = (y * self.width + x) * 4;
+            [
+                self.data[at + 2],
+                self.data[at + 1],
+                self.data[at],
+                self.data[at + 3],
+            ]
+        }
+    }
+
+    fn pump(context: &glib::MainContext, rounds: u32) {
+        for _ in 0..rounds {
+            while context.iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// What the CSS paints for `widget`'s background and border at `width` x `height`, as pixels. A headless
+    /// compositor sends no frame callbacks, so this draws the widget's style directly instead of waiting for a
+    /// frame; `window` only supplies a renderer.
+    #[allow(deprecated)] // GtkStyleContext rendering is the one way to draw CSS without a frame.
+    fn paint(
+        window: &gtk::Window,
+        widget: &impl IsA<gtk::Widget>,
+        width: usize,
+        height: usize,
+    ) -> Shot {
+        let context = glib::MainContext::default();
+        window.present();
+        for _ in 0..100 {
+            pump(&context, 1);
+            if window.is_mapped() {
+                break;
+            }
+        }
+        let snapshot = gtk::Snapshot::new();
+        snapshot.render_background(
+            &widget.style_context(),
+            0.0,
+            0.0,
+            width as f64,
+            height as f64,
+        );
+        snapshot.render_frame(
+            &widget.style_context(),
+            0.0,
+            0.0,
+            width as f64,
+            height as f64,
+        );
+        let node = snapshot.to_node().expect("something was drawn");
+        let renderer = window.native().and_then(|native| native.renderer());
+        let texture = renderer
+            .expect("a realized window has a renderer")
+            .render_texture(&node, None);
+        let mut data = vec![0; width * height * 4];
+        texture.download(&mut data, width * 4);
+        Shot { width, data }
+    }
+
+    fn hex(pixel: [u8; 4]) -> String {
+        format!("#{:02X}{:02X}{:02X}", pixel[0], pixel[1], pixel[2])
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display and a Frost theme.toml"]
+    fn lengths_and_dots_render() {
+        gtk::init().expect("a display to draw on");
+        assert_eq!(
+            look().theme.design,
+            Design::Frost,
+            "point XDG_CONFIG_HOME at a theme.toml with look = \"frost\""
+        );
+        install(PROBE_CSS);
+
+        // A box with `border-radius: var(--radius-panel)`: the corner's missing area tells the radius.
+        let window = gtk::Window::builder()
+            .decorated(false)
+            .css_classes(["probe"])
+            .default_width(80)
+            .default_height(80)
+            .build();
+        let corner = gtk::Box::builder().css_classes(["corner"]).build();
+        window.set_child(Some(&corner));
+        let shot = paint(&window, &corner, 80, 80);
+        let probe = 24;
+        let covered: f64 = (0..probe)
+            .flat_map(|y| (0..probe).map(move |x| (x, y)))
+            .map(|(x, y)| f64::from(shot.pixel(x, y)[3]) / 255.0)
+            .sum();
+        let missing = (probe * probe) as f64 - covered;
+        let radius = (missing / (1.0 - std::f64::consts::FRAC_PI_4)).sqrt();
+        eprintln!("corner radius measured: {radius:.2} px");
+        assert!(
+            (radius - 18.0).abs() < 0.75,
+            "var(--radius-panel) should render as 18 px, measured {radius:.2}"
+        );
+        assert_eq!(hex(shot.pixel(40, 40)), "#FF0000");
+        window.destroy();
+
+        // The window buttons: three dots at the top left in the dots' colours.
+        let window = gtk::Window::builder()
+            .decorated(false)
+            .css_classes(["probe"])
+            .default_width(200)
+            .default_height(40)
+            .build();
+        let controls = crate::chrome::controls(true);
+        window.set_child(Some(&controls));
+        let mut buttons = Vec::new();
+        let mut stack = vec![controls.clone().upcast::<gtk::Widget>()];
+        while let Some(widget) = stack.pop() {
+            if widget.css_name() == "button" {
+                buttons.push(widget.clone());
+            }
+            let mut child = widget.last_child();
+            while let Some(next) = child {
+                child = next.prev_sibling();
+                stack.push(next);
+            }
+        }
+        // Left to right in the order they are packed.
+        assert_eq!(controls.side(), gtk::PackType::Start);
+        assert_eq!(controls.halign(), gtk::Align::Start, "at the top left");
+        assert_eq!(buttons.len(), 3, "close, minimise and zoom");
+        let colours: Vec<String> = buttons
+            .iter()
+            .map(|button| {
+                let shot = paint(&window, button, 12, 12);
+                assert_eq!(shot.pixel(0, 0)[3], 0, "a round dot has no corner");
+                hex(shot.pixel(6, 6))
+            })
+            .collect();
+        assert_eq!(colours, ["#EC6765", "#F7CE46", "#65C466"]);
+        // Their real size, not the 12 px that was painted: the symbol inside must not hold a dot open.
+        for button in &buttons {
+            let size = (button.width(), button.height());
+            eprintln!("a dot measures {size:?}");
+            assert_eq!(size, (12, 12), "a dot is 12 px across");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "style"))]
+mod listening {
+    use super::*;
+
+    /// A listener tied to an object goes once the object does, not at the next change; one for the whole process
+    /// stays.
+    #[test]
+    fn a_listener_goes_with_its_object() {
+        let before = listeners();
+        let object = gtk::glib::Object::new::<gtk::glib::Object>();
+        on_change_while(&object, |_| {});
+        on_change_while(&object, |_| {});
+        assert_eq!(listeners(), before + 2);
+        drop(object);
+        assert_eq!(listeners(), before, "both went with it");
+        on_change(|_| {});
+        assert_eq!(listeners(), before + 1, "a plain listener stays");
+    }
+
+    /// Out of a fade a colour is itself.
+    #[test]
+    fn at_rest_a_colour_is_itself() {
+        assert_eq!(now("#123456"), "#123456");
+        assert_eq!(now("transparent"), "transparent");
+    }
+}
+
+#[cfg(all(test, feature = "style"))]
+mod fade {
+    use std::time::{Duration, Instant};
+
+    use gtk::prelude::*;
+
+    use super::*;
+
+    fn look(dark: bool, reduce_motion: bool) -> Look {
+        let theme = Theme {
+            theme: if dark { Mode::Dark } else { Mode::Light },
+            reduce_motion,
+            ..Theme::default()
+        };
+        Look {
+            palette: theme.palette(),
+            dark,
+            theme,
+        }
+    }
+
+    fn pump(ms: u64) {
+        let context = gtk::glib::MainContext::default();
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn hex(colour: gtk::gdk::RGBA) -> String {
+        let channel = |value: f32| (value * 255.0).round() as u8;
+        format!(
+            "#{:02X}{:02X}{:02X}",
+            channel(colour.red()),
+            channel(colour.green()),
+            channel(colour.blue())
+        )
+    }
+
+    /// A stylesheet with no transition of its own: a flip fades its colour all the same, over about 200 ms, and
+    /// the fade's rule is gone once it is over. With reduced motion it is at once.
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_flip_between_light_and_dark_fades() {
+        gtk::init().expect("a display");
+        apply(look(false, false));
+        install("label.probe { color: @text; }");
+        let window = gtk::Window::new();
+        let label = gtk::Label::new(Some("probe"));
+        label.add_css_class("probe");
+        window.set_child(Some(&label));
+        window.present();
+        pump(400);
+        let (light, dark) = (
+            look(false, false).palette.text,
+            look(true, false).palette.text,
+        );
+        assert_eq!(hex(label.color()), light.to_uppercase());
+
+        // Drawn in code: a widget that redraws on change, painting the text token.
+        let area = gtk::DrawingArea::builder()
+            .content_width(20)
+            .content_height(20)
+            .build();
+        let draws = std::rc::Rc::new(std::cell::Cell::new(0));
+        let painted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        area.set_draw_func({
+            let (draws, painted) = (draws.clone(), painted.clone());
+            move |_, cr, _, _| {
+                draws.set(draws.get() + 1);
+                set_source(cr, &super::style::look().palette.text, 1.0);
+                if let Ok(pattern) = gtk::cairo::SolidPattern::try_from(cr.source()) {
+                    painted
+                        .borrow_mut()
+                        .push(pattern.rgba().map(|(r, _, _, _)| r).unwrap_or(0.0));
+                }
+            }
+        });
+        redraw_on_change(&area);
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.set_child(Some(&row));
+        row.append(&label);
+        row.append(&area);
+        pump(300);
+        draws.set(0);
+        painted.borrow_mut().clear();
+
+        let start = Instant::now();
+        apply(look(true, false));
+        assert!(fading());
+        let mut seen = Vec::new();
+        while start.elapsed() < Duration::from_millis(400) {
+            pump(8);
+            seen.push((start.elapsed().as_millis(), hex(label.color())));
+        }
+        eprintln!("{seen:?}");
+        let between: Vec<_> = seen
+            .iter()
+            .filter(|(_, colour)| *colour != light.to_uppercase() && *colour != dark.to_uppercase())
+            .collect();
+        assert!(between.len() >= 5, "colours on the way: {between:?}");
+        let last_between = between.last().unwrap().0;
+        assert!(
+            (120..=260).contains(&last_between),
+            "the fade is about 200 ms long, ended at {last_between} ms"
+        );
+        assert_eq!(seen.last().unwrap().1, dark.to_uppercase());
+        assert!(
+            !fading(),
+            "over, and the stylesheets have no transition left"
+        );
+        let painted = painted.borrow().clone();
+        eprintln!("drawn {} times: {painted:?}", draws.get());
+        assert!(draws.get() >= 10, "redrawn on every frame of the fade");
+        let (from, to) = (rgb(&light)[0], rgb(&dark)[0]);
+        assert!(
+            painted
+                .windows(2)
+                .all(|pair| (pair[1] - pair[0]) * (to - from) >= -1e-9),
+            "one way"
+        );
+        assert!(
+            (painted.last().unwrap() - to).abs() < 1e-3,
+            "ends on the new colour"
+        );
+        assert!(
+            painted
+                .iter()
+                .filter(|&&r| (r - from).abs() > 0.01 && (r - to).abs() > 0.01)
+                .count()
+                >= 5,
+            "colours on the way"
+        );
+
+        // Reduced motion: no fade at all.
+        apply(look(false, true));
+        assert!(!fading());
+        pump(30);
+        assert_eq!(hex(label.color()), light.to_uppercase());
+        window.destroy();
+    }
+
+    /// A widget drawn in code and thrown away leaves no listener behind once it is gone.
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_dropped_widget_lets_go_of_the_look() {
+        gtk::init().expect("a display");
+        let before = listeners();
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for _ in 0..20 {
+            let area = gtk::DrawingArea::new();
+            redraw_on_change(&area);
+            on_fade(&area, || {});
+            row.append(&area);
+        }
+        assert_eq!(listeners(), before + 40);
+        while let Some(child) = row.first_child() {
+            row.remove(&child);
+        }
+        assert_eq!(listeners(), before, "each went with its widget");
+    }
+
+    /// A colour that isn't painted with cairo: `on_fade` steps it on every frame of a flip with `now`'s colour,
+    /// one way, ending on the new colour itself; then, at rest, nothing calls it.
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_fade_steps_a_colour_set_in_code() {
+        gtk::init().expect("a display");
+        apply(look(false, false));
+        install("label.probe { color: @text; }");
+        let window = gtk::Window::new();
+        let label = gtk::Label::new(Some("probe"));
+        window.set_child(Some(&label));
+        window.present();
+        pump(300);
+        let (light, dark) = (
+            look(false, false).palette.text,
+            look(true, false).palette.text,
+        );
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        on_fade(&label, {
+            let seen = seen.clone();
+            move || {
+                seen.borrow_mut()
+                    .push(now(&super::style::look().palette.text))
+            }
+        });
+        apply(look(true, false));
+        pump(400);
+        let steps = seen.borrow().clone();
+        eprintln!("{} steps: {steps:?}", steps.len());
+        assert!(steps.len() >= 10, "a step on every frame of the fade");
+        let between = steps
+            .iter()
+            .filter(|colour| {
+                !colour.eq_ignore_ascii_case(&light) && !colour.eq_ignore_ascii_case(&dark)
+            })
+            .count();
+        assert!(between >= 5, "colours on the way");
+        let (from, to) = (rgb(&light)[0], rgb(&dark)[0]);
+        assert!(
+            steps
+                .windows(2)
+                .all(|pair| (rgb(&pair[1])[0] - rgb(&pair[0])[0]) * (to - from) >= -1e-9),
+            "one way"
+        );
+        assert!(
+            steps.last().unwrap().eq_ignore_ascii_case(&dark),
+            "ends on the new colour itself"
+        );
+        let done = steps.len();
+        pump(300);
+        assert_eq!(seen.borrow().len(), done, "nothing at rest");
+        window.destroy();
     }
 }

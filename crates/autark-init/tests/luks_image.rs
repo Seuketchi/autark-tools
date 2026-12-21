@@ -11,19 +11,49 @@ use libcryptsetup_rs::{CryptInit, CryptPbkdfType, Either};
 
 fn image(name: &str, passphrase: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("autark-init-{}-{name}.img", std::process::id()));
-    std::fs::File::create(&path).unwrap().set_len(32 * 1024 * 1024).unwrap();
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
     let mut device = CryptInit::init(&path).unwrap();
     // The cheapest key derivation allowed, so the test takes a moment and not a second of memory-hard hashing.
-    let kdf = CryptPbkdfType { type_: CryptKdf::Pbkdf2, hash: Some("sha256".to_owned()), time_ms: 0, iterations: 1000, max_memory_kb: 0, parallel_threads: 0, flags: CryptPbkdf::NO_BENCHMARK };
+    let kdf = CryptPbkdfType {
+        type_: CryptKdf::Pbkdf2,
+        hash: Some("sha256".to_owned()),
+        time_ms: 0,
+        iterations: 1000,
+        max_memory_kb: 0,
+        parallel_threads: 0,
+        flags: CryptPbkdf::NO_BENCHMARK,
+    };
     device.settings_handle().set_pbkdf_type(&kdf).unwrap();
-    device.context_handle().format::<()>(EncryptionFormat::Luks2, ("aes", "xts-plain64"), None, Either::Right(64), None).unwrap();
-    device.keyslot_handle().add_by_key(None, None, passphrase.as_bytes(), CryptVolumeKey::empty()).unwrap();
+    device
+        .context_handle()
+        .format::<()>(
+            EncryptionFormat::Luks2,
+            ("aes", "xts-plain64"),
+            None,
+            Either::Right(64),
+            None,
+        )
+        .unwrap();
+    device
+        .keyslot_handle()
+        .add_by_key(None, None, passphrase.as_bytes(), CryptVolumeKey::empty())
+        .unwrap();
     path
 }
 
 /// Runs `autark-init check <image>` typing `typed` (one line each), and gives the exit status and what it printed.
 fn check(image: &std::path::Path, typed: &[&str]) -> (bool, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_autark-init")).arg("check").arg(image).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_autark-init"))
+        .arg("check")
+        .arg(image)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
         for line in typed {
@@ -31,7 +61,14 @@ fn check(image: &std::path::Path, typed: &[&str]) -> (bool, String) {
         }
     }
     let output = child.wait_with_output().unwrap();
-    (output.status.success(), format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))
+    (
+        output.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
 }
 
 #[test]
@@ -83,11 +120,26 @@ fn without_tpm2_the_token_is_not_tried_and_a_passphrase_is_asked_for_straight_aw
 #[test]
 fn asking_for_the_tpm_on_a_volume_without_one_falls_back_to_the_passphrase() {
     let path = image("tpmless", "pw");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_autark-init")).args(["check"]).arg(&path).arg("--tpm2").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_autark-init"))
+        .args(["check"])
+        .arg(&path)
+        .arg("--tpm2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     writeln!(child.stdin.take().unwrap(), "pw").unwrap();
     let output = child.wait_with_output().unwrap();
     std::fs::remove_file(&path).unwrap();
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(output.status.success(), "{said}{}", String::from_utf8_lossy(&output.stderr));
-    assert!(said.contains("passphrase or the recovery key instead"), "{said}");
+    assert!(
+        output.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        said.contains("passphrase or the recovery key instead"),
+        "{said}"
+    );
 }

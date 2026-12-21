@@ -37,7 +37,10 @@ fn used(then: u64, now: u64) -> u64 {
     if now >= then {
         now - then
     } else {
-        let range = std::fs::read_to_string(RANGE).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(u64::MAX);
+        let range = std::fs::read_to_string(RANGE)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(u64::MAX);
         range - then + now
     }
 }
@@ -69,17 +72,31 @@ impl Power {
             async_io::Timer::after(wait).await;
         }
         let (now, energy) = (Instant::now(), counter()?);
-        let watts = used(start_energy, energy) as f64 / 1e6 / now.duration_since(start).as_secs_f64();
-        *self.reading.lock().unwrap() = Reading { last: Some((now, energy)), watts: Some(watts) };
+        let watts =
+            used(start_energy, energy) as f64 / 1e6 / now.duration_since(start).as_secs_f64();
+        *self.reading.lock().unwrap() = Reading {
+            last: Some((now, energy)),
+            watts: Some(watts),
+        };
         Ok(watts)
     }
 }
 
 fn main() {
     let result = async_io::block_on(async {
-        let power = Power { reading: Mutex::default(), called: Mutex::new(Instant::now()) };
-        let connection = zbus::connection::Builder::system().name("org.autark.StatsPower1").serve_at("/org/autark/StatsPower1", power).build().await?;
-        let iface = connection.object_server().interface::<_, Power>("/org/autark/StatsPower1").await?;
+        let power = Power {
+            reading: Mutex::default(),
+            called: Mutex::new(Instant::now()),
+        };
+        let connection = zbus::connection::Builder::system()
+            .name("org.autark.StatsPower1")
+            .serve_at("/org/autark/StatsPower1", power)
+            .build()
+            .await?;
+        let iface = connection
+            .object_server()
+            .interface::<_, Power>("/org/autark/StatsPower1")
+            .await?;
         loop {
             async_io::Timer::after(Duration::from_secs(10)).await;
             if iface.get().await.called.lock().unwrap().elapsed() > IDLE {

@@ -15,7 +15,12 @@ use crate::ui;
 const SERVICE: &str = "passwd";
 
 pub fn open(parent: Option<&gtk::Window>) {
-    let window = gtk::Window::builder().title("Change password").modal(true).resizable(false).default_width(380).build();
+    let window = gtk::Window::builder()
+        .title("Change password")
+        .modal(true)
+        .resizable(false)
+        .default_width(380)
+        .build();
     window.set_transient_for(parent);
     // Settings' own app id, so the bar and dock count it as Settings.
     window.set_application(parent.and_then(|parent| parent.application()).as_ref());
@@ -24,13 +29,20 @@ pub fn open(parent: Option<&gtk::Window>) {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
     column.add_css_class("page");
     let field = |label: &str| {
-        let entry = gtk::PasswordEntry::builder().show_peek_icon(true).placeholder_text(label).build();
+        let entry = gtk::PasswordEntry::builder()
+            .show_peek_icon(true)
+            .placeholder_text(label)
+            .build();
         entry.add_css_class("field");
         entry.update_property(&[gtk::accessible::Property::Label(label)]);
         column.append(&entry);
         entry
     };
-    let (current, new, again) = (field("Current password"), field("New password"), field("New password again"));
+    let (current, new, again) = (
+        field("Current password"),
+        field("New password"),
+        field("New password again"),
+    );
     let error = ui::note("");
     error.add_css_class("error");
     error.set_wrap(true);
@@ -61,9 +73,19 @@ pub fn open(parent: Option<&gtk::Window>) {
         }
     };
     let submit = {
-        let (window, current, new, again, change) = (window.downgrade(), current.clone(), new.clone(), again.clone(), change.clone());
+        let (window, current, new, again, change) = (
+            window.downgrade(),
+            current.clone(),
+            new.clone(),
+            again.clone(),
+            change.clone(),
+        );
         move || {
-            let (old, fresh, repeated) = (Zeroizing::new(current.text().to_string()), Zeroizing::new(new.text().to_string()), Zeroizing::new(again.text().to_string()));
+            let (old, fresh, repeated) = (
+                Zeroizing::new(current.text().to_string()),
+                Zeroizing::new(new.text().to_string()),
+                Zeroizing::new(again.text().to_string()),
+            );
             if let Err(problem) = check(&old, &fresh, &repeated) {
                 show(problem);
                 return;
@@ -72,7 +94,8 @@ pub fn open(parent: Option<&gtk::Window>) {
             change.set_sensitive(false);
             let (window, change, show) = (window.clone(), change.clone(), show.clone());
             glib::spawn_future_local(async move {
-                let result = chauthtok(glib::user_name().to_string_lossy().into_owned(), old, fresh).await;
+                let result =
+                    chauthtok(glib::user_name().to_string_lossy().into_owned(), old, fresh).await;
                 change.set_sensitive(true);
                 match result {
                     Ok(()) => {
@@ -136,14 +159,25 @@ impl ConversationHandler for Change {
     fn text_info(&mut self, _message: &CStr) {}
 
     fn error_msg(&mut self, message: &CStr) {
-        self.errors.push(message.to_string_lossy().trim().to_owned());
+        self.errors
+            .push(message.to_string_lossy().trim().to_owned());
     }
 }
 
-async fn chauthtok(user: String, current: Zeroizing<String>, new: Zeroizing<String>) -> Result<(), String> {
+async fn chauthtok(
+    user: String,
+    current: Zeroizing<String>,
+    new: Zeroizing<String>,
+) -> Result<(), String> {
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        let conversation = Change { user: user.clone(), current, new, asked: 0, errors: Vec::new() };
+        let conversation = Change {
+            user: user.clone(),
+            current,
+            new,
+            asked: 0,
+            errors: Vec::new(),
+        };
         let result = match Context::new(SERVICE, Some(&user), conversation) {
             Ok(mut context) => {
                 let changed = context.chauthtok(Flag::NONE);
@@ -154,7 +188,10 @@ async fn chauthtok(user: String, current: Zeroizing<String>, new: Zeroizing<Stri
         };
         let _ = sender.send_blocking(result);
     });
-    receiver.recv().await.unwrap_or_else(|_| Err("The password change stopped unexpectedly.".into()))
+    receiver
+        .recv()
+        .await
+        .unwrap_or_else(|_| Err("The password change stopped unexpectedly.".into()))
 }
 
 #[cfg(test)]
@@ -163,12 +200,22 @@ mod tests {
 
     #[test]
     fn questions_get_the_right_password() {
-        let mut change = Change { user: "tan".into(), current: Zeroizing::new("old".into()), new: Zeroizing::new("New1pass".into()), asked: 0, errors: Vec::new() };
+        let mut change = Change {
+            user: "tan".into(),
+            current: Zeroizing::new("old".into()),
+            new: Zeroizing::new("New1pass".into()),
+            asked: 0,
+            errors: Vec::new(),
+        };
         assert_eq!(change.answer("Current password: "), "old");
         assert_eq!(change.answer("New password: "), "New1pass");
         assert_eq!(change.answer("Retype new password: "), "New1pass");
         let mut change = Change { asked: 0, ..change };
-        assert_eq!(change.answer("Password: "), "old", "an unlabelled first question is the current one");
+        assert_eq!(
+            change.answer("Password: "),
+            "old",
+            "an unlabelled first question is the current one"
+        );
     }
 
     #[test]

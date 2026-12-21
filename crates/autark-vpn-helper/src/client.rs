@@ -1,0 +1,943 @@
+//! The client of `org.autark.Vpn1` for the GUI: the helper's calls and signals, on the system bus, and what Settings
+//! and the bar share around them: the errors by name and what they mean, the states as words, what a prompt asks
+//! for, following the helper without starting it, and the user's own files (profiles, a saved login, the last one
+//! used). Kept here and not in autark-common so the helper and its client change together. Nothing here runs as root.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use futures_util::StreamExt;
+
+pub use crate::manager::State;
+use crate::manager::profiles_dir;
+use crate::{name, profile};
+
+/// The bus name and the path the helper serves at.
+pub const NAME: &str = "org.autark.Vpn1";
+pub const PATH: &str = "/org/autark/Vpn1";
+
+#[zbus::proxy(
+    interface = "org.autark.Vpn1",
+    default_service = "org.autark.Vpn1",
+    default_path = "/org/autark/Vpn1"
+)]
+pub trait Vpn {
+    /// The caller's profiles: (name, state, whether a login is saved). States: disconnected, connecting,
+    /// needs-input, connected, reconnecting, disconnecting.
+    fn list(&self) -> zbus::Result<Vec<(String, String, bool)>>;
+    /// Starts a profile, after polkit agrees. Returns once openvpn is started; what it asks for comes as `NeedsInput`.
+    /// Called again while the profile waits for an answer, it asks again.
+    fn connect(&self, name: &str) -> zbus::Result<()>;
+    fn disconnect(&self, name: &str) -> zbus::Result<()>;
+    /// The values for the fields `NeedsInput` named, in its order.
+    fn answer(&self, name: &str, values: &[&str]) -> zbus::Result<()>;
+    /// Sent to the caller of `Connect` alone. `kind` is login, challenge or private-key; `fields` are from username,
+    /// password and code; `echo` says whether the code may be shown as it's typed.
+    #[zbus(signal)]
+    fn needs_input(
+        &self,
+        name: String,
+        kind: String,
+        prompt: String,
+        fields: Vec<String>,
+        echo: bool,
+    ) -> zbus::Result<()>;
+    /// A profile's state moved; `detail` is why, when there's something to say. Sent only to the bus names of the
+    /// user whose tunnel it is (those that have called the helper), so call `List` first to hear them.
+    #[zbus(signal)]
+    fn state_changed(&self, name: String, state: String, detail: String) -> zbus::Result<()>;
+}
+
+/// The errors the helper answers with, by name, so a GUI can tell a dismissed password prompt from a refusal.
+#[derive(zbus::DBusError, Debug)]
+#[zbus(prefix = "org.autark.Vpn1.Error")]
+pub enum Error {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    /// The person closed polkit's password prompt: nothing to say, the switch goes back.
+    Dismissed(String),
+    /// polkit said no: a wrong password, or someone who may not connect a VPN.
+    NotAuthorized(String),
+    /// A name or answer that can't be one.
+    InvalidArgs(String),
+    /// Anything else, said as a sentence: a refused profile, openvpn missing, a tunnel that isn't the caller's …
+    Failed(String),
+}
+
+/// What polkit's answer to `CheckAuthorization` means for `action`: allowed, dismissed, or refused. polkit marks a
+/// prompt the person closed with `polkit.dismissed` in its details.
+pub fn polkit_verdict(
+    authorized: bool,
+    details: &HashMap<String, String>,
+    action: &str,
+) -> Result<(), Error> {
+    if authorized {
+        Ok(())
+    } else if details.get("polkit.dismissed").map(String::as_str) == Some("true") {
+        Err(Error::Dismissed(format!(
+            "the password prompt for {action} was closed"
+        )))
+    } else {
+        Err(Error::NotAuthorized(format!("not allowed: {action}")))
+    }
+}
+
+/// Why a call to the helper didn't go through, as a GUI needs to know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The password prompt was closed: say nothing, put the switch back.
+    Dismissed,
+    /// polkit refused.
+    NotAuthorized,
+    /// The helper isn't installed, or the bus couldn't start it.
+    Unavailable,
+    /// The helper's own reason.
+    Refused(String),
+}
+
+impl Failure {
+    /// From the error a call returned.
+    pub fn of(error: &zbus::Error) -> Failure {
+        let (name, message) = match error {
+            zbus::Error::MethodError(name, message, _) => {
+                (name.as_str().to_owned(), message.clone())
+            }
+            zbus::Error::FDO(error) => (
+                zbus::DBusError::name(&**error).as_str().to_owned(),
+                zbus::DBusError::description(&**error).map(str::to_owned),
+            ),
+            other => return Failure::Refused(other.to_string()),
+        };
+        match name.as_str() {
+            "org.autark.Vpn1.Error.Dismissed" => Failure::Dismissed,
+            "org.autark.Vpn1.Error.NotAuthorized" => Failure::NotAuthorized,
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner" => Failure::Unavailable,
+            name if name.starts_with("org.freedesktop.DBus.Error.Spawn.") => Failure::Unavailable,
+            _ => Failure::Refused(message.unwrap_or(name)),
+        }
+    }
+
+    /// What to tell the person, if anything.
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Failure::Dismissed => None,
+            Failure::NotAuthorized => {
+                Some("Connecting a VPN needs an administrator's password.".to_owned())
+            }
+            Failure::Unavailable => {
+                Some("The VPN helper isn't installed: run install.sh --root.".to_owned())
+            }
+            Failure::Refused(why) => Some(sentence(why)),
+        }
+    }
+}
+
+/// `why` with a capital and a full stop, as a GUI shows it.
+fn sentence(why: &str) -> String {
+    let mut chars = why.trim().chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out: String = first.to_uppercase().chain(chars).collect();
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+/// A state as the helper spells it; anything it doesn't know is taken as on its way.
+pub fn parse_state(text: &str) -> State {
+    match text {
+        "disconnected" => State::Disconnected,
+        "needs-input" => State::NeedsInput,
+        "connected" => State::Connected,
+        "reconnecting" => State::Reconnecting,
+        "disconnecting" => State::Disconnecting,
+        _ => State::Connecting,
+    }
+}
+
+/// The words a GUI puts under a profile's name.
+pub fn label(state: State) -> &'static str {
+    match state {
+        State::Disconnected => "Not connected",
+        State::Connecting => "Connecting…",
+        State::NeedsInput => "Waiting for you",
+        State::Connected => "Connected",
+        State::Reconnecting => "Reconnecting…",
+        State::Disconnecting => "Disconnecting…",
+    }
+}
+
+/// Whether a switch for it is on: it's up, or on its way up.
+pub fn is_on(state: State) -> bool {
+    matches!(
+        state,
+        State::Connecting | State::NeedsInput | State::Connected | State::Reconnecting
+    )
+}
+
+/// A field to fill in, as a dialog shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    pub label: &'static str,
+    pub hidden: bool,
+}
+
+/// What `NeedsInput` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub name: String,
+    pub kind: String,
+    pub prompt: String,
+    pub fields: Vec<String>,
+    pub echo: bool,
+}
+
+impl Prompt {
+    pub fn title(&self) -> String {
+        match self.kind.as_str() {
+            "challenge" => format!("Code for {}", self.name),
+            "private-key" => format!("Unlock {}'s key", self.name),
+            _ => format!("Log in to {}", self.name),
+        }
+    }
+
+    /// The fields, in the order `Answer` takes them.
+    pub fn inputs(&self) -> Vec<Input> {
+        self.fields
+            .iter()
+            .map(|field| match field.as_str() {
+                "username" => Input {
+                    label: "Username",
+                    hidden: false,
+                },
+                "code" => Input {
+                    label: "Code",
+                    hidden: !self.echo,
+                },
+                _ => Input {
+                    label: "Password",
+                    hidden: true,
+                },
+            })
+            .collect()
+    }
+
+    /// Says what's wrong with `values` before they're sent, if anything.
+    pub fn check(&self, values: &[String]) -> Result<(), String> {
+        if values.len() != self.fields.len() {
+            return Err("Something is missing.".to_owned());
+        }
+        if values.iter().any(|value| value.is_empty()) {
+            return Err("Fill in every field.".to_owned());
+        }
+        if values
+            .iter()
+            .any(|value| value.contains(['\n', '\r', '\0']))
+        {
+            return Err("A line break can't be part of it.".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// The bus the helper is on: the system bus, or the session bus when `AUTARK_VPN_BUS=session`, which is how the look
+/// harness and the tests reach a fake (examples/fake_vpn.rs). Only the GUI reads it; the helper is always on the system bus.
+pub async fn bus() -> zbus::Result<zbus::Connection> {
+    if std::env::var("AUTARK_VPN_BUS").as_deref() == Ok("session") {
+        zbus::Connection::session().await
+    } else {
+        zbus::Connection::system().await
+    }
+}
+
+/// What the helper has to say to a GUI that follows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// Every tunnel of this user that isn't disconnected, as List gave them; empty when the helper is gone (and with
+    /// it every tunnel).
+    All(Vec<(String, State)>),
+    /// One tunnel moved.
+    One {
+        name: String,
+        state: State,
+        detail: String,
+    },
+    /// A tunnel this connection started asks for something.
+    Asks(Prompt),
+}
+
+/// The tunnels, by List, without starting the helper: a GUI that only looks never runs root code.
+async fn listed(proxy: &VpnProxy<'_>) -> Vec<(String, State)> {
+    let reply: zbus::Result<Option<Vec<(String, String, bool)>>> = proxy
+        .inner()
+        .call_with_flags("List", zbus::proxy::MethodFlags::NO_AUTO_START, &())
+        .await;
+    reply
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, state, _)| (name, parse_state(&state)))
+        .filter(|(_, state)| *state != State::Disconnected)
+        .collect()
+}
+
+/// A proxy that caches nothing, so making it starts nothing.
+pub async fn proxy(connection: &zbus::Connection) -> zbus::Result<VpnProxy<'static>> {
+    VpnProxy::builder(connection)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+}
+
+/// Follows the helper: calls `each` with the tunnels as they are now (when the helper is running), then as they
+/// change, as the helper comes and goes, and with what a tunnel this connection started asks for. It never starts the
+/// helper, and has no timer: it waits on the bus. Calling List is also what has the helper send this connection its
+/// StateChanged.
+pub async fn follow(
+    connection: &zbus::Connection,
+    mut each: impl FnMut(Update),
+) -> zbus::Result<()> {
+    enum Event {
+        Owner(bool),
+        State(String, String, String),
+        Asks(Prompt),
+    }
+    let vpn = proxy(connection).await?;
+    let bus = zbus::fdo::DBusProxy::new(connection).await?;
+    let owners = bus
+        .receive_name_owner_changed_with_args(&[(0, NAME)])
+        .await?
+        .filter_map(|signal| {
+            let owner = signal
+                .args()
+                .ok()
+                .map(|args| Event::Owner(args.new_owner().is_some()));
+            std::future::ready(owner)
+        });
+    let states = vpn.receive_state_changed().await?.filter_map(|signal| {
+        let state = signal.args().ok().map(|args| {
+            Event::State(
+                args.name().clone(),
+                args.state().clone(),
+                args.detail().clone(),
+            )
+        });
+        std::future::ready(state)
+    });
+    let asks = vpn.receive_needs_input().await?.filter_map(|signal| {
+        let prompt = signal.args().ok().map(|args| {
+            Event::Asks(Prompt {
+                name: args.name().clone(),
+                kind: args.kind().clone(),
+                prompt: args.prompt().clone(),
+                fields: args.fields().clone(),
+                echo: *args.echo(),
+            })
+        });
+        std::future::ready(prompt)
+    });
+    let name = zbus::names::BusName::try_from(NAME)?;
+    if bus.name_has_owner(name).await.unwrap_or(false) {
+        each(Update::All(listed(&vpn).await));
+    }
+    let mut events =
+        futures_util::stream::select(owners, futures_util::stream::select(states, asks));
+    while let Some(event) = events.next().await {
+        match event {
+            Event::Owner(true) => each(Update::All(listed(&vpn).await)),
+            Event::Owner(false) => each(Update::All(Vec::new())),
+            Event::State(name, state, detail) => each(Update::One {
+                name,
+                state: parse_state(&state),
+                detail,
+            }),
+            Event::Asks(prompt) => each(Update::Asks(prompt)),
+        }
+    }
+    Ok(())
+}
+
+/// A profile on disk, as a GUI lists it without asking the helper: its name, and whether a login is saved for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub login_saved: bool,
+}
+
+/// The user's profiles, read as the user: each `~/.config/openvpn/<name>/<name>.ovpn` with a name the helper takes,
+/// in a folder that isn't a link (the helper refuses one anyway).
+pub fn profiles(home: &Path) -> Vec<Profile> {
+    let Ok(entries) = std::fs::read_dir(profiles_dir(home)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Profile> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let profile_name = entry.file_name().into_string().ok()?;
+            name::check(&profile_name).ok()?;
+            let folder = entry.path();
+            if !std::fs::symlink_metadata(&folder).ok()?.is_dir() {
+                return None;
+            }
+            if !folder.join(format!("{profile_name}.ovpn")).is_file() {
+                return None;
+            }
+            Some(Profile {
+                login_saved: folder.join("auth").is_file(),
+                name: profile_name,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Saves `username` and `password` for `profile_name` as autark-vpn.sh's `login` does: `auth` in the profile's folder,
+/// the username on its first line and the password on its second, written through a temporary name, readable by the
+/// user alone. It's the one secret the GUI writes, and only when asked to.
+pub fn save_login(
+    home: &Path,
+    profile_name: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    name::check(profile_name)?;
+    if username.is_empty() || password.is_empty() {
+        return Err("The username and the password can't be empty.".to_owned());
+    }
+    if format!("{username}{password}").contains(['\n', '\r', '\0']) {
+        return Err("A line break can't be part of a login.".to_owned());
+    }
+    let folder = profiles_dir(home).join(profile_name);
+    if !folder.join(format!("{profile_name}.ovpn")).is_file() {
+        return Err(format!("There's no profile called {profile_name}."));
+    }
+    let file = folder.join("auth");
+    let temporary = folder.join("auth.new");
+    let failed = |error: std::io::Error| format!("{}: {error}", file.display());
+    let _ = std::fs::remove_file(&temporary);
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(failed)?;
+    out.write_all(format!("{username}\n{password}\n").as_bytes())
+        .and_then(|()| out.sync_all())
+        .map_err(failed)?;
+    drop(out);
+    std::fs::rename(&temporary, &file).map_err(failed)
+}
+
+/// Deletes the saved login of `profile_name`, if there is one.
+pub fn forget_login(home: &Path, profile_name: &str) -> Result<(), String> {
+    name::check(profile_name)?;
+    let file = profiles_dir(home).join(profile_name).join("auth");
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", file.display())),
+    }
+}
+
+/// The profile name a file called `stem` gets: lower case, anything else a dash, at most 10 characters.
+pub fn name_for(stem: &str) -> String {
+    let mapped: String = stem
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed: String = mapped.trim_matches('-').chars().take(10).collect();
+    let trimmed = trimmed.trim_end_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "vpn".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Copies the `.ovpn` at `source` into `~/.config/openvpn/<name>/<name>.ovpn`, with the files it names from beside it,
+/// and gives back the name. A file named by absolute path is taken only from directly beside it, and the copy names it
+/// by its name alone. A profile the helper wouldn't run is refused here, with the helper's reason, so nothing is copied
+/// that can't be used; if a copy fails, the profile's folder goes with it.
+pub fn import(home: &Path, source: &Path) -> Result<String, String> {
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("vpn");
+    let profile_name = name_for(stem);
+    let text = std::fs::read_to_string(source)
+        .map_err(|error| format!("{}: {error}", source.display()))?;
+    let sanitised = profile::sanitise(&text)
+        .map_err(|refusal| format!("This profile can't be used: {refusal}."))?;
+    let beside = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // A file named by absolute path is taken only if it's directly beside the profile, by the folder's path as given or
+    // its real one, as the helper places it (files::Dir::name_in), and the copy names it by its name alone.
+    let real_beside = std::fs::canonicalize(beside).ok();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut renamed = std::collections::HashMap::new();
+    for (_, original) in &sanitised.files {
+        let lost = || format!("It names {original}, which isn't beside it.");
+        let name = if original.starts_with('/') {
+            let (parent, name) = crate::files::plain_absolute(original)
+                .ok()
+                .and_then(|path| path.rsplit_once('/'))
+                .ok_or_else(lost)?;
+            let parent = Path::new(parent);
+            if parent != beside && Some(parent) != real_beside.as_deref() {
+                return Err(lost());
+            }
+            renamed.insert(original.clone(), name.to_owned());
+            name.to_owned()
+        } else {
+            original.clone()
+        };
+        if files.iter().any(|(taken, _)| *taken == name) {
+            continue;
+        }
+        let bytes = std::fs::read(beside.join(&name)).map_err(|_| lost())?;
+        files.push((name, bytes));
+    }
+    let text = if renamed.is_empty() {
+        text
+    } else {
+        profile::rename_files(&text, |word| renamed.get(word).cloned())
+            .map_err(|refusal| format!("This profile can't be used: {refusal}."))?
+    };
+    let folder = profiles_dir(home).join(&profile_name);
+    if folder.exists() {
+        return Err(format!("There's already a profile called {profile_name}."));
+    }
+    let failed = |error: std::io::Error| format!("{}: {error}", folder.display());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(profiles_dir(home))
+        .map_err(failed)?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&folder)
+        .map_err(failed)?;
+    let write = |path: PathBuf, bytes: &[u8]| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(bytes)
+    };
+    let written =
+        write(folder.join(format!("{profile_name}.ovpn")), text.as_bytes()).and_then(|()| {
+            files
+                .iter()
+                .try_for_each(|(name, bytes)| write(folder.join(name), bytes))
+        });
+    if let Err(error) = written {
+        // Made here a moment ago, so it holds nothing but this import's half.
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err(failed(error));
+    }
+    Ok(profile_name)
+}
+
+/// The file that remembers the profile connected last, for the Control Center's tile:
+/// `$XDG_STATE_HOME/autark/vpn-last` (`~/.local/state/autark/vpn-last`).
+pub fn last_used_file() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(state.join("autark/vpn-last"))
+}
+
+/// The profile connected last, if it's a name.
+pub fn last_used(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let profile_name = text.trim();
+    name::check(profile_name).ok()?;
+    Some(profile_name.to_owned())
+}
+
+/// Remembers `profile_name` as the one connected last.
+pub fn remember(file: &Path, profile_name: &str) {
+    if name::check(profile_name).is_err() {
+        return;
+    }
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            let temporary = file.with_extension("new");
+            std::fs::write(&temporary, format!("{profile_name}\n"))?;
+            std::fs::rename(&temporary, file)
+        });
+    if let Err(error) = written {
+        eprintln!("vpn: {}: {error}", file.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use zbus::DBusError;
+
+    #[test]
+    fn errors_go_by_name() {
+        let names: Vec<String> = [
+            Error::Dismissed(String::new()),
+            Error::NotAuthorized(String::new()),
+            Error::InvalidArgs(String::new()),
+            Error::Failed(String::new()),
+        ]
+        .iter()
+        .map(|error| error.name().to_string())
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "org.autark.Vpn1.Error.Dismissed",
+                "org.autark.Vpn1.Error.NotAuthorized",
+                "org.autark.Vpn1.Error.InvalidArgs",
+                "org.autark.Vpn1.Error.Failed",
+            ]
+        );
+    }
+
+    #[test]
+    fn polkit_tells_a_closed_prompt_from_a_refusal() {
+        let action = "org.autark.vpn.connect";
+        assert!(polkit_verdict(true, &HashMap::new(), action).is_ok());
+        let dismissed = HashMap::from([("polkit.dismissed".to_owned(), "true".to_owned())]);
+        assert!(matches!(
+            polkit_verdict(false, &dismissed, action),
+            Err(Error::Dismissed(_))
+        ));
+        assert!(matches!(
+            polkit_verdict(false, &HashMap::new(), action),
+            Err(Error::NotAuthorized(why)) if why.contains(action)
+        ));
+        // Allowed is allowed, whatever the details say.
+        assert!(polkit_verdict(true, &dismissed, action).is_ok());
+    }
+
+    #[test]
+    fn a_failed_call_says_what_a_gui_does_about_it() {
+        let unknown = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown("x".into())));
+        assert_eq!(Failure::of(&unknown), Failure::Unavailable);
+        let spawn = zbus::Error::FDO(Box::new(zbus::fdo::Error::SpawnExecFailed("x".into())));
+        assert_eq!(Failure::of(&spawn), Failure::Unavailable);
+        assert_eq!(
+            Failure::of(&zbus::Error::InvalidReply),
+            Failure::Refused(zbus::Error::InvalidReply.to_string())
+        );
+        assert_eq!(Failure::Dismissed.message(), None);
+        assert!(
+            Failure::NotAuthorized
+                .message()
+                .unwrap()
+                .contains("administrator")
+        );
+        assert_eq!(
+            Failure::Refused("work isn't connected".into())
+                .message()
+                .unwrap(),
+            "Work isn't connected."
+        );
+    }
+
+    #[test]
+    fn states_read_and_say_as_the_helper_spells_them() {
+        for state in [
+            State::Disconnected,
+            State::Connecting,
+            State::NeedsInput,
+            State::Connected,
+            State::Reconnecting,
+            State::Disconnecting,
+        ] {
+            assert_eq!(parse_state(state.as_str()), state);
+        }
+        assert_eq!(parse_state("something new"), State::Connecting);
+        assert_eq!(label(State::Connected), "Connected");
+        assert_eq!(label(State::NeedsInput), "Waiting for you");
+        assert!(is_on(State::NeedsInput) && is_on(State::Reconnecting));
+        assert!(!is_on(State::Disconnected) && !is_on(State::Disconnecting));
+    }
+
+    fn prompt(kind: &str, fields: &[&str], echo: bool) -> Prompt {
+        Prompt {
+            name: "work".into(),
+            kind: kind.into(),
+            prompt: "Enter code".into(),
+            fields: fields.iter().map(|f| f.to_string()).collect(),
+            echo,
+        }
+    }
+
+    #[test]
+    fn a_prompt_asks_for_its_fields_and_hides_the_secret_ones() {
+        let code = prompt("challenge", &["code"], true);
+        assert_eq!(code.title(), "Code for work");
+        assert_eq!(
+            code.inputs(),
+            [Input {
+                label: "Code",
+                hidden: false
+            }]
+        );
+        let login = prompt("login", &["username", "password", "code"], false);
+        assert_eq!(login.title(), "Log in to work");
+        assert_eq!(
+            login.inputs(),
+            [
+                Input {
+                    label: "Username",
+                    hidden: false
+                },
+                Input {
+                    label: "Password",
+                    hidden: true
+                },
+                Input {
+                    label: "Code",
+                    hidden: true
+                },
+            ]
+        );
+        assert_eq!(
+            prompt("private-key", &["password"], false).title(),
+            "Unlock work's key"
+        );
+        let values = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert!(code.check(&values(&["123"])).is_ok());
+        assert!(code.check(&values(&[""])).is_err());
+        assert!(code.check(&values(&["1", "2"])).is_err());
+        assert!(code.check(&values(&["1\n2"])).is_err());
+    }
+
+    #[test]
+    fn a_file_name_becomes_a_profile_name() {
+        assert_eq!(name_for("Work"), "work");
+        assert_eq!(name_for("My Office VPN"), "my-office");
+        assert_eq!(name_for("--x--"), "x");
+        assert_eq!(name_for("Ünïcode"), "n-code");
+        assert_eq!(name_for("!!!"), "vpn");
+        for stem in ["Work", "My Office VPN", "a.b.c", "0123456789abc", "é"] {
+            assert_eq!(name::check(&name_for(stem)), Ok(()), "{stem}");
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn import_copies_a_profile_and_its_files_and_refuses_one_the_helper_wouldnt_run() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let downloads = root.path().join("downloads");
+        std::fs::create_dir_all(downloads.join("keys")).unwrap();
+        std::fs::write(
+            downloads.join("Office.ovpn"),
+            "client\nremote a 1\nca keys/ca.crt\nauth-user-pass\n",
+        )
+        .unwrap();
+        std::fs::write(downloads.join("keys/ca.crt"), "CA").unwrap();
+        assert_eq!(
+            import(&home, &downloads.join("Office.ovpn")).unwrap(),
+            "office"
+        );
+        let folder = home.join(".config/openvpn/office");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("keys/ca.crt")).unwrap(),
+            "CA"
+        );
+        assert_eq!(mode(&folder), 0o700);
+        assert_eq!(mode(&folder.join("office.ovpn")), 0o600);
+        assert_eq!(
+            profiles(&home),
+            [Profile {
+                name: "office".into(),
+                login_saved: false
+            }]
+        );
+        // Again: there's one already.
+        assert!(
+            import(&home, &downloads.join("Office.ovpn"))
+                .unwrap_err()
+                .contains("already")
+        );
+
+        std::fs::write(downloads.join("evil.ovpn"), "client\nup /tmp/x.sh\n").unwrap();
+        let refused = import(&home, &downloads.join("evil.ovpn")).unwrap_err();
+        assert!(refused.contains("“up” runs a program"), "{refused}");
+        std::fs::write(downloads.join("lost.ovpn"), "client\nca missing.crt\n").unwrap();
+        assert!(
+            import(&home, &downloads.join("lost.ovpn"))
+                .unwrap_err()
+                .contains("missing.crt")
+        );
+        assert!(!home.join(".config/openvpn/evil").exists());
+        assert!(!home.join(".config/openvpn/lost").exists());
+    }
+
+    #[test]
+    fn import_takes_files_named_by_absolute_path_beside_the_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let downloads = root.path().join("downloads");
+        std::fs::create_dir_all(downloads.join("keys")).unwrap();
+        std::fs::write(downloads.join("ca.pem"), "CA").unwrap();
+        std::fs::write(downloads.join("ta.key"), "TA").unwrap();
+        std::fs::write(
+            downloads.join("Work.ovpn"),
+            format!(
+                "client\nremote a 1\nca {}\n<connection>\nremote b 1\n</connection>\ntls-auth '{}' 1\ncert ca.pem\n",
+                downloads.join("ca.pem").display(),
+                downloads.join("ta.key").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(import(&home, &downloads.join("Work.ovpn")).unwrap(), "work");
+        let folder = home.join(".config/openvpn/work");
+        assert_eq!(
+            std::fs::read_to_string(folder.join("ca.pem")).unwrap(),
+            "CA"
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("ta.key")).unwrap(),
+            "TA"
+        );
+        // The copy names them by the name they have in its own folder.
+        assert_eq!(
+            std::fs::read_to_string(folder.join("work.ovpn")).unwrap(),
+            "client\nremote a 1\nca ca.pem\n<connection>\nremote b 1\n</connection>\ntls-auth ta.key 1\ncert ca.pem\n"
+        );
+
+        // Anywhere but directly beside it is refused, and nothing is made.
+        std::fs::write(downloads.join("keys/key.pem"), "KEY").unwrap();
+        std::fs::write(root.path().join("elsewhere.pem"), "ELSEWHERE").unwrap();
+        for (name, path) in [
+            ("sub", downloads.join("keys/key.pem").display().to_string()),
+            (
+                "out",
+                root.path().join("elsewhere.pem").display().to_string(),
+            ),
+            ("up", format!("{}/../downloads/ca.pem", downloads.display())),
+            ("etc", "/etc/passwd".to_owned()),
+        ] {
+            std::fs::write(
+                downloads.join(format!("{name}.ovpn")),
+                format!("client\nremote a 1\nca {path}\n"),
+            )
+            .unwrap();
+            let refused = import(&home, &downloads.join(format!("{name}.ovpn"))).unwrap_err();
+            // A path with `..` in it is turned down sooner, by the check the helper makes.
+            assert!(
+                refused.contains("isn't beside it")
+                    || refused.contains("isn't a file in the profile's folder"),
+                "{path}: {refused}"
+            );
+            assert!(!home.join(".config/openvpn").join(name).exists(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_folder_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let downloads = root.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        // A file named after the profile itself can't be written beside it.
+        std::fs::write(downloads.join("x.ovpn"), "client\nremote a 1\nca x.ovpn\n").unwrap();
+        assert!(import(&home, &downloads.join("x.ovpn")).is_err());
+        assert!(!home.join(".config/openvpn/x").exists());
+    }
+
+    #[test]
+    fn a_login_is_saved_as_the_script_saves_it_and_forgotten() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let folder = home.join(".config/openvpn/work");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("work.ovpn"), "client\n").unwrap();
+        save_login(home, "work", "me", "pw").unwrap();
+        let auth = folder.join("auth");
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), "me\npw\n");
+        assert_eq!(mode(&auth), 0o600);
+        assert!(!folder.join("auth.new").exists());
+        // The helper reads it back as a login.
+        assert_eq!(
+            crate::mgmt::Login::from_file(&std::fs::read(&auth).unwrap()).map(|l| l.username),
+            Some("me".to_owned())
+        );
+        assert!(profiles(home)[0].login_saved);
+        save_login(home, "work", "me2", "pw2").unwrap();
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), "me2\npw2\n");
+        assert!(save_login(home, "work", "", "pw").is_err());
+        assert!(save_login(home, "work", "me", "a\nb").is_err());
+        assert!(save_login(home, "nothere", "me", "pw").is_err());
+        assert!(save_login(home, "../x", "me", "pw").is_err());
+        forget_login(home, "work").unwrap();
+        assert!(!auth.exists());
+        forget_login(home, "work").unwrap();
+    }
+
+    #[test]
+    fn profiles_on_disk_leave_out_what_the_helper_wouldnt_take() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let base = home.join(".config/openvpn");
+        for name in ["work", "Bad Name", "empty"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        std::fs::write(base.join("work/work.ovpn"), "client\n").unwrap();
+        std::fs::write(base.join("Bad Name/Bad Name.ovpn"), "client\n").unwrap();
+        std::os::unix::fs::symlink(base.join("work"), base.join("link")).unwrap();
+        assert_eq!(
+            profiles(home),
+            [Profile {
+                name: "work".into(),
+                login_saved: false
+            }]
+        );
+        assert!(profiles(&home.join("none")).is_empty());
+    }
+
+    #[test]
+    fn the_last_profile_used_is_remembered() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("state/autark/vpn-last");
+        assert_eq!(last_used(&file), None);
+        remember(&file, "work");
+        assert_eq!(last_used(&file).as_deref(), Some("work"));
+        remember(&file, "../evil");
+        assert_eq!(last_used(&file).as_deref(), Some("work"));
+        std::fs::write(&file, "Not A Name\n").unwrap();
+        assert_eq!(last_used(&file), None);
+    }
+}

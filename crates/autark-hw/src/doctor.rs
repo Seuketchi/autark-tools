@@ -34,7 +34,9 @@ pub struct Finding {
 impl Finding {
     /// Whether it's something to look at.
     pub fn is_problem(&self) -> bool {
-        !matches!(self.status, Status::Working | Status::Quiet) || !self.missing_firmware.is_empty() || !self.unsupported.is_empty()
+        !matches!(self.status, Status::Working | Status::Quiet)
+            || !self.missing_firmware.is_empty()
+            || !self.unsupported.is_empty()
     }
 }
 
@@ -65,12 +67,23 @@ pub fn diagnose(machine: &Machine) -> Vec<Finding> {
                 }
             }
             // A "usb" or "usbhid"-style generic driver doesn't count as the answer for the device itself.
-            let driver_names: Vec<&String> = device.drivers.iter().filter(|driver| driver.as_str() != "usb").collect();
+            let driver_names: Vec<&String> = device
+                .drivers
+                .iter()
+                .filter(|driver| driver.as_str() != "usb")
+                .collect();
             let status = if !driver_names.is_empty() {
                 Status::Working
             } else if candidates.is_empty() {
-                if device.class.needs_driver() { Status::NoDriver } else { Status::Quiet }
-            } else if candidates.iter().any(|module| machine.loaded.iter().any(|loaded| same(loaded, module))) {
+                if device.class.needs_driver() {
+                    Status::NoDriver
+                } else {
+                    Status::Quiet
+                }
+            } else if candidates
+                .iter()
+                .any(|module| machine.loaded.iter().any(|loaded| same(loaded, module)))
+            {
                 Status::Declined(candidates.clone())
             } else if device.class.needs_driver() {
                 Status::Loadable(candidates.clone())
@@ -78,19 +91,33 @@ pub fn diagnose(machine: &Machine) -> Vec<Finding> {
                 Status::Quiet
             };
             // The notes a device's drivers, bound or merely candidates, made.
-            let mut speakers: Vec<&str> = driver_names.iter().map(|driver| driver.as_str()).collect();
+            let mut speakers: Vec<&str> =
+                driver_names.iter().map(|driver| driver.as_str()).collect();
             speakers.extend(candidates.iter().map(String::as_str));
-            let heard: Vec<&Note> = machine.notes.iter().filter(|note| speakers.iter().any(|speaker| same(speaker, &note.driver))).collect();
+            let heard: Vec<&Note> = machine
+                .notes
+                .iter()
+                .filter(|note| speakers.iter().any(|speaker| same(speaker, &note.driver)))
+                .collect();
             let mut missing_firmware = Vec::new();
             let mut unsupported = Vec::new();
             for note in heard {
                 match &note.kind {
-                    Kind::MissingFirmware(name) if !kernel_log::installed(name, machine.firmware_root) => missing_firmware.push(name.clone()),
+                    Kind::MissingFirmware(name)
+                        if !kernel_log::installed(name, machine.firmware_root) =>
+                    {
+                        missing_firmware.push(name.clone())
+                    }
                     Kind::Unsupported => unsupported.push(note.text.clone()),
                     Kind::MissingFirmware(_) => {}
                 }
             }
-            Finding { device: device.clone(), status, missing_firmware, unsupported }
+            Finding {
+                device: device.clone(),
+                status,
+                missing_firmware,
+                unsupported,
+            }
         })
         .collect()
 }
@@ -100,10 +127,24 @@ pub fn diagnose(machine: &Machine) -> Vec<Finding> {
 ///
 /// A driver that is loaded now isn't complaining any more: one that refuses a machine fails to start and is unloaded again, so a module in
 /// `loaded` (a newer one installed since, say) means the boot log's complaint is out of date.
-pub fn loose_notes<'a>(findings: &[Finding], notes: &'a [Note], loaded: &[String]) -> Vec<&'a Note> {
+pub fn loose_notes<'a>(
+    findings: &[Finding],
+    notes: &'a [Note],
+    loaded: &[String],
+) -> Vec<&'a Note> {
     notes
         .iter()
-        .filter(|note| note.kind == Kind::Unsupported && !findings.iter().any(|finding| finding.device.drivers.iter().any(|driver| same(driver, &note.driver))) && !loaded.iter().any(|module| same(module, &note.driver)))
+        .filter(|note| {
+            note.kind == Kind::Unsupported
+                && !findings.iter().any(|finding| {
+                    finding
+                        .device
+                        .drivers
+                        .iter()
+                        .any(|driver| same(driver, &note.driver))
+                })
+                && !loaded.iter().any(|module| same(module, &note.driver))
+        })
         .collect()
 }
 
@@ -114,21 +155,32 @@ pub fn lighting_devices(findings: &[Finding]) -> Vec<&Device> {
         .map(|finding| &finding.device)
         .filter(|device| {
             let name = format!("{} {}", device.vendor, device.model).to_lowercase();
-            ["mystic", "rgb", "lighting", "steelseries", "per-key"].iter().any(|word| name.contains(word))
+            ["mystic", "rgb", "lighting", "steelseries", "per-key"]
+                .iter()
+                .any(|word| name.contains(word))
         })
         .collect()
 }
 
 /// The module names in `/proc/modules`.
 pub fn loaded_modules() -> Vec<String> {
-    std::fs::read_to_string("/proc/modules").map(|text| text.lines().filter_map(|line| line.split_whitespace().next().map(str::to_owned)).collect()).unwrap_or_default()
+    std::fs::read_to_string("/proc/modules")
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// What to do about a finding, in a sentence; `None` when nothing needs doing.
 pub fn advice(finding: &Finding) -> Option<String> {
     let device = &finding.device;
     if !finding.missing_firmware.is_empty() {
-        return Some(format!("Its driver wants {} and it isn't installed: add it to the firmware package.", finding.missing_firmware.join(", ")));
+        return Some(format!(
+            "Its driver wants {} and it isn't installed: add it to the firmware package.",
+            finding.missing_firmware.join(", ")
+        ));
     }
     match &finding.status {
         Status::Loadable(modules) => Some(format!("This kernel has a driver for it ({}) that isn't loaded: load it, or let the hardware service do it.", modules.join(", "))),
@@ -162,16 +214,29 @@ mod tests {
     }
 
     fn machine_findings(devices: &[Device], loaded: &[&str], log: &str) -> Vec<Finding> {
-        let aliases = aliases::parse("alias pci:v10DEd25A2* nouveau\nalias pci:v1002d* amdgpu\nalias pci:v8086d51F1* iwlwifi\nalias pci:v8086d7777* gizmo\n");
+        let aliases = aliases::parse(
+            "alias pci:v10DEd25A2* nouveau\nalias pci:v1002d* amdgpu\nalias pci:v8086d51F1* iwlwifi\nalias pci:v8086d7777* gizmo\n",
+        );
         let loaded: Vec<String> = loaded.iter().map(|name| (*name).to_owned()).collect();
         let notes = kernel_log::parse(log);
-        diagnose(&Machine { devices, aliases: &aliases, loaded: &loaded, notes: &notes, firmware_root: Path::new("/nonexistent-firmware-root") })
+        diagnose(&Machine {
+            devices,
+            aliases: &aliases,
+            loaded: &loaded,
+            notes: &notes,
+            firmware_root: Path::new("/nonexistent-firmware-root"),
+        })
     }
 
     #[test]
     fn each_kind_of_situation_is_told_apart() {
         let devices = [
-            device("8086:51f1", Class::Wireless, &["iwlwifi"], &["pci:v8086d51F1"]),
+            device(
+                "8086:51f1",
+                Class::Wireless,
+                &["iwlwifi"],
+                &["pci:v8086d51F1"],
+            ),
             device("10de:25a2", Class::Graphics, &[], &["pci:v10DEd25A2"]),
             device("1002:73ff", Class::Graphics, &[], &["pci:v1002d73FF"]),
             device("8086:7777", Class::Network, &[], &["pci:v8086d7777"]),
@@ -186,20 +251,35 @@ mod tests {
         assert_eq!(statuses[3], &Status::Loadable(vec!["gizmo".into()]));
         assert_eq!(statuses[4], &Status::NoDriver);
         assert_eq!(statuses[5], &Status::Quiet);
-        assert!(findings[0].is_problem() == false && findings[4].is_problem() && !findings[5].is_problem());
+        assert!(!findings[0].is_problem() && findings[4].is_problem() && !findings[5].is_problem());
     }
 
     #[test]
     fn what_the_kernel_said_attaches_to_the_device_whose_driver_said_it() {
-        let devices = [device("8086:51f1", Class::Wireless, &["iwlwifi"], &["pci:v8086d51F1"]), device("1462:1601", Class::Input, &["usbhid"], &[])];
+        let devices = [
+            device(
+                "8086:51f1",
+                Class::Wireless,
+                &["iwlwifi"],
+                &["pci:v8086d51F1"],
+            ),
+            device("1462:1601", Class::Input, &["usbhid"], &[]),
+        ];
         let log = "\
 Oct 19 10:19:13 autark kernel: iwlwifi 0000:00:14.3: Direct firmware load for iwlwifi-so-a0-gf-a0-99.ucode failed with error -2
 Oct 19 10:19:12 autark kernel: msi_ec: Firmware version is not supported: '15K1IMS1.113'
 ";
         let findings = machine_findings(&devices, &[], log);
-        assert_eq!(findings[0].missing_firmware, ["iwlwifi-so-a0-gf-a0-99.ucode"]);
+        assert_eq!(
+            findings[0].missing_firmware,
+            ["iwlwifi-so-a0-gf-a0-99.ucode"]
+        );
         assert!(findings[0].is_problem());
-        assert!(advice(&findings[0]).unwrap().contains("iwlwifi-so-a0-gf-a0-99.ucode"));
+        assert!(
+            advice(&findings[0])
+                .unwrap()
+                .contains("iwlwifi-so-a0-gf-a0-99.ucode")
+        );
         // The laptop driver's complaint belongs to no PCI or USB device; it's reported on its own.
         assert!(findings[1].unsupported.is_empty());
     }
@@ -234,11 +314,18 @@ Oct 19 10:19:12 autark kernel: iwlwifi 0000:00:14.3: something is not supported 
 
     #[test]
     fn advice_fits_the_case() {
-        let nvidia = machine_findings(&[device("10de:2204", Class::Graphics, &[], &[])], &[], "").remove(0);
+        let nvidia =
+            machine_findings(&[device("10de:2204", Class::Graphics, &[], &[])], &[], "").remove(0);
         assert!(advice(&nvidia).unwrap().contains("nouveau"));
-        let other = machine_findings(&[device("9999:0001", Class::Audio, &[], &[])], &[], "").remove(0);
+        let other =
+            machine_findings(&[device("9999:0001", Class::Audio, &[], &[])], &[], "").remove(0);
         assert!(advice(&other).unwrap().contains("no driver for audio"));
-        let fine = machine_findings(&[device("8086:51f1", Class::Wireless, &["iwlwifi"], &[])], &[], "").remove(0);
+        let fine = machine_findings(
+            &[device("8086:51f1", Class::Wireless, &["iwlwifi"], &[])],
+            &[],
+            "",
+        )
+        .remove(0);
         assert_eq!(advice(&fine), None);
     }
 }
