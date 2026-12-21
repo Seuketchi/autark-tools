@@ -45,7 +45,7 @@ jobs:
               # Gate test needs a systemd cgroup of its own. GitHub runners have none of these, so those
               # tests run on an Autark machine: cargo test -p autark-sandbox, and the one skipped below.
               cargo test --workspace --locked --no-fail-fast --exclude autark-sandbox -- --skip escape::e4_an_approval_from_the_cage_is_refused
-              cargo test -p autark-sandbox --locked --no-fail-fast --lib --bins
+              cargo test -p autark-sandbox --locked --no-fail-fast --bins
             '
 
   secrets:
