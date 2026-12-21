@@ -422,9 +422,22 @@ impl<S: Io> Imap<S> {
         self.finish(&tag).map(drop)
     }
 
+    /// Asks the server to do nothing: it answers if the connection is still there.
+    pub fn noop(&mut self) -> Result<(), String> {
+        self.run("NOOP").map(drop)
+    }
+
     pub fn logout(&mut self) {
         let _ = self.run("LOGOUT");
     }
+}
+
+/// Whether `why` (an error from this module) says the connection itself is gone, as opposed to the server
+/// refusing a command: a session that failed this way must not be used again.
+pub fn is_lost(why: &str) -> bool {
+    why.starts_with("reading from the server")
+        || why.starts_with("writing to the server")
+        || why.starts_with("the server closed the connection")
 }
 
 /// `{123}` at the end of a line: the literal's size.
@@ -802,6 +815,18 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid credentials")
         );
+    }
+
+    #[test]
+    fn a_lost_connection_is_told_from_a_refusal() {
+        let mut imap = session(OPEN);
+        // The script has run out: the next command finds the connection gone.
+        let gone = imap.select("INBOX").unwrap_err();
+        assert!(is_lost(&gone), "{gone}");
+        assert!(!is_lost(
+            "the server refused: NO [AUTHENTICATIONFAILED] bad"
+        ));
+        assert!(!is_lost("sign-in refused: NO"));
     }
 
     #[test]

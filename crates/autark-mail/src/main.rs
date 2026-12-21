@@ -39,7 +39,10 @@ fn main() -> glib::ExitCode {
         }
         window::Mail::new(app).window.present();
     });
-    app.run()
+    let code = app.run();
+    // Say goodbye to the servers the window's sessions were kept open on.
+    backend::sign_out_all();
+    code
 }
 
 /// Serves `org.autark.Mail1` and nothing else, for as long as the session lasts.
