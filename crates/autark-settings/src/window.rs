@@ -46,7 +46,7 @@ impl Shell {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .default_width(1104)
+            .default_width(960)
             .default_height(700)
             .title("Settings")
             .build();

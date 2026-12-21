@@ -159,6 +159,7 @@ fn scale() -> gtk::Scale {
     scale.set_width_request(220);
     scale.set_draw_value(false);
     scale.set_valign(gtk::Align::Center);
+    ui::wheel_needs_focus(&scale);
     scale
 }
 

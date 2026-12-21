@@ -153,10 +153,22 @@ pub fn build() -> gtk::Widget {
         }
     });
 
+    // Cards wrap onto another line when the window is narrow, instead of making it wider.
     let row = |cards: &[(&str, gtk::Button)], spacing: i32| {
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, spacing);
+        let line = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .max_children_per_line(16)
+            .column_spacing(spacing as u32)
+            .row_spacing(10)
+            .halign(gtk::Align::Start)
+            .build();
         for (_, button) in cards {
             line.append(button);
+            // The button is what takes focus, not its wrapper.
+            if let Some(wrapper) = button.parent() {
+                wrapper.set_focusable(false);
+            }
         }
         line
     };
