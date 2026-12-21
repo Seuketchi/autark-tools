@@ -287,8 +287,7 @@ async fn daemon() -> Result<(), String> {
                     power = loaded;
                     warned = warn(&power, supply, warned).await;
                     let step = critical.observe(&power, supply, was);
-                    let charge = supply.battery.map(|(percentage, _)| percentage);
-                    settle(step, &mut critical, &mut critical_at, charge).await;
+                    settle(step, &mut critical_at).await;
                 }
                 Woken::Supply(Some(update)) => {
                     let _ = qos_in.try_send(QosEvent::Supply(update.on_battery));
@@ -296,8 +295,7 @@ async fn daemon() -> Result<(), String> {
                     supply = update;
                     warned = warn(&power, supply, warned).await;
                     let step = critical.observe(&power, supply, power.critical_action);
-                    let charge = supply.battery.map(|(percentage, _)| percentage);
-                    settle(step, &mut critical, &mut critical_at, charge).await;
+                    settle(step, &mut critical_at).await;
                 }
                 Woken::Supply(None) => {}
                 // A timer that fired before sleep does not fire again until someone touches the laptop, so a
@@ -305,8 +303,7 @@ async fn daemon() -> Result<(), String> {
                 Woken::Resumed => {
                     reset = true;
                     let step = critical.resumed(&power, supply);
-                    let charge = supply.battery.map(|(percentage, _)| percentage);
-                    settle(step, &mut critical, &mut critical_at, charge).await;
+                    settle(step, &mut critical_at).await;
                 }
                 Woken::Critical => run_down(&mut critical, supply, &mut critical_at).await,
                 Woken::Stop => return Ok(()),
@@ -694,8 +691,8 @@ enum Critical {
     Counting(CriticalAction),
     /// Done, or not to be done: it takes the charge above [`REARM`] or plugging in to arm it again.
     Spent,
-    /// The action failed at this charge; the next change of charge tries again.
-    Failed(f64),
+    /// This action failed at this charge; the next change of charge announces it again, if the setting still says so.
+    Failed(f64, CriticalAction),
 }
 
 /// What a reading of the battery asks the daemon to do about the critical level.
@@ -708,8 +705,6 @@ enum Step {
     Start(f64, CriticalAction),
     /// The announced action is off.
     Cancel,
-    /// Try the action again, as the last try failed.
-    Retry(CriticalAction),
 }
 
 impl Critical {
@@ -769,19 +764,21 @@ impl Critical {
                 Step::Notice(percentage)
             }
             Critical::Spent => Step::Nothing,
-            Critical::Failed(_) if !low => {
+            Critical::Failed(..) if !low => {
                 *self = Critical::Armed;
                 Step::Nothing
             }
-            Critical::Failed(_) if action == CriticalAction::Nothing => {
+            // Not the action that failed any more: it was changed, and the change is not a fall.
+            Critical::Failed(_, failed) if action != failed => {
                 *self = Critical::Spent;
                 Step::Nothing
             }
-            Critical::Failed(last) if percentage != last => {
-                *self = Critical::Spent;
-                Step::Retry(action)
+            // Again with the notice and the grace, as the first time.
+            Critical::Failed(last, _) if percentage != last => {
+                *self = Critical::Counting(action);
+                Step::Start(percentage, action)
             }
-            Critical::Failed(_) => Step::Nothing,
+            Critical::Failed(..) => Step::Nothing,
         }
     }
 
@@ -851,14 +848,8 @@ impl CriticalAction {
     }
 }
 
-/// Carries out what a reading asked for. `due_at` is when the grace ends, set by a start and cleared by a cancel; a
-/// failed action leaves the state at [`Critical::Failed`].
-async fn settle(
-    step: Step,
-    state: &mut Critical,
-    due_at: &mut Option<std::time::Instant>,
-    percentage: Option<f64>,
-) {
+/// Carries out what a reading asked for. `due_at` is when the grace ends, set by a start and cleared by a cancel.
+async fn settle(step: Step, due_at: &mut Option<std::time::Instant>) {
     match step {
         Step::Nothing => {}
         Step::Notice(charge) => {
@@ -881,16 +872,6 @@ async fn settle(
             .await;
         }
         Step::Cancel => *due_at = None,
-        Step::Retry(action) => {
-            if let Err(error) = perform(action).await {
-                *state = Critical::Failed(percentage.unwrap_or(0.0));
-                notify(
-                    "Battery almost empty",
-                    &format!("Could not {}: {error}. Plug in now.", action.to_do()),
-                )
-                .await;
-            }
-        }
     }
 }
 
@@ -904,7 +885,7 @@ async fn run_down(state: &mut Critical, supply: Supply, due_at: &mut Option<std:
     };
     if let Err(error) = perform(action).await {
         let percentage = fresh.battery.map_or(0.0, |(percentage, _)| percentage);
-        *state = Critical::Failed(percentage);
+        *state = Critical::Failed(percentage, action);
         notify(
             "Battery almost empty",
             &format!("Could not {}: {error}. Plug in now.", action.to_do()),
@@ -922,6 +903,11 @@ async fn perform(action: CriticalAction) -> Result<(), String> {
             // Without swap set up for it, sleeping beats staying on until the battery is empty.
             Err(error) => {
                 eprintln!("power: hibernating: {error}; sleeping instead");
+                notify(
+                    "Battery almost empty",
+                    &format!("Could not hibernate: {error}. Sleeping instead."),
+                )
+                .await;
                 suspend_result().await
             }
             done => done,
@@ -1150,19 +1136,40 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_action_is_tried_again_when_the_charge_changes() {
-        let power = with(CriticalAction::PowerOff);
+    fn a_failed_action_is_announced_again_when_the_charge_changes() {
         let off = CriticalAction::PowerOff;
+        let power = with(off);
         let mut state = Critical::Armed;
         state.observe(&power, at(5.0, true), off);
         assert_eq!(state.due(&power, at(5.0, true)), Some(off));
-        state = Critical::Failed(5.0);
+        state = Critical::Failed(5.0, off);
         assert_eq!(state.observe(&power, at(5.0, true), off), Step::Nothing);
-        assert_eq!(state.observe(&power, at(4.0, true), off), Step::Retry(off));
-        assert_eq!(state, Critical::Spent);
-        state = Critical::Failed(4.0);
+        assert_eq!(
+            state.observe(&power, at(4.0, true), off),
+            Step::Start(4.0, off),
+            "with the notice and the grace, not at once"
+        );
+        assert_eq!(state, Critical::Counting(off));
+        let mut state = Critical::Failed(4.0, off);
         assert_eq!(state.observe(&power, at(4.0, false), off), Step::Nothing);
         assert_eq!(state, Critical::Unseen);
+    }
+
+    #[test]
+    fn a_failed_action_is_not_swapped_for_another_one_without_a_fall() {
+        let mut state = Critical::Failed(5.0, SLEEP);
+        // Switched to Shut down at 4%: not retried, and no countdown for it either.
+        assert_eq!(
+            state.observe(&with(CriticalAction::PowerOff), at(4.0, true), SLEEP),
+            Step::Nothing
+        );
+        assert_eq!(state, Critical::Spent);
+        let mut state = Critical::Failed(5.0, SLEEP);
+        assert_eq!(
+            state.observe(&with(CriticalAction::Nothing), at(4.0, true), SLEEP),
+            Step::Nothing
+        );
+        assert_eq!(state, Critical::Spent);
     }
 
     #[test]
