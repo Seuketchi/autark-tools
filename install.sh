@@ -1,37 +1,36 @@
 #!/bin/bash
-# install.sh: put autark-tools on the owner's Autark laptop in one command, and take it back out again.
+# install.sh: put autark-tools on the owner's Autark laptop, and take it back out again. Every program lives in ONE place,
+# /usr/bin, root-owned: that is where a fresh Autark install has them, where the session's systemd (whose PATH has no ~/.local/bin)
+# finds them, and where the Gate wants the shell UI. So installing is two steps: --root, then a plain run.
 #
-#   ./install.sh                  as yourself: build the release binaries (everything but autark-init), keep the old ones, and
-#                                 install the new ones in ~/.local/bin by atomic rename (not the four shell UI programs, which
-#                                 --root puts in /usr/bin: a copy of one in ~/.local/bin is moved into the backup, once the
-#                                 /usr/bin one is root's plain 0755 file, so PATH finds the root-owned one); install the user units, the session
-#                                 D-Bus activation files, the .desktop files and the icons that are not there yet; then
-#                                 `systemctl --user daemon-reload`. It enables nothing.
+#   ./install.sh --root           print ONE `su - -c '…'` command that builds every program (but autark-init) from HEAD and installs
+#                                 them in /usr/bin (and the root helpers in /usr/libexec), and exit. It runs nothing as root itself.
+#                                 What the command does is under "The root pieces" below.
+#   ./install.sh                  as yourself, after that: move the copies of those programs in ~/.local/bin into the backup (a copy
+#                                 stays while /usr/bin has no root-owned plain file of that name, so nothing is left without one); install
+#                                 the user units, the session D-Bus activation files, the .desktop files and the icons that are not there
+#                                 yet, and point the units and D-Bus files an earlier run installed at /usr/bin; then
+#                                 `systemctl --user daemon-reload`. It builds nothing and enables nothing.
 #   ./install.sh --enable         also `systemctl --user enable` the shipped user units that have an [Install] section
 #                                 (not --now: they start at the next login). Rolled back with the rest.
 #   ./install.sh --dry-run        say what would happen; build nothing, change nothing, write nothing.
-#   ./install.sh --root           print ONE `su - -c '…'` command for the pieces that belong to root, and exit. It runs nothing
-#                                 as root itself. What the command does is under "The root pieces" below.
-#   ./install.sh --rollback [TS]  undo the run TS (default: the newest one not yet rolled back): the old binaries come back, the
-#                                 files that run created go, what it enabled is disabled. Anything you changed since is left alone.
-#   ./install.sh --list           what the last run installed (the commit, each binary and whether it is still the one installed),
-#                                 the backups there are to roll back to, and the root pieces when they are installed.
+#   ./install.sh --rollback [TS]  undo the run TS (default: the newest one not yet rolled back): the moved copies come back, the
+#                                 files that run created go, the ones it pointed at /usr/bin point back, what it enabled is disabled.
+#                                 Anything you changed since is left alone. (The root side has its own undo, below.)
+#   ./install.sh --list           what the last run installed, the backups there are to roll back to, and the root pieces.
 #
 # Where things go (everything is under $HOME; XDG_* variables are ignored on purpose):
-#   ~/.local/bin                                      the binaries
-#   ~/.local/share/autark-tools/backup/<TS>/          what a run replaced (bin/), a copy of installed.toml from before, and the
-#                                                     manifest rollback reads. TS is UTC, 20261102T101500Z. Old backups are kept
-#                                                     until you delete them; a binary that did not change is not backed up again.
-#   ~/.local/share/autark-tools/installed.toml        the commit sha and the binaries and files of the last run (--list reads it)
-#   ~/.config/systemd/user                            user units (Exec lines pointing at /usr/bin are pointed at ~/.local/bin)
-#   ~/.local/share/dbus-1/services                    session D-Bus activation files (same Exec rewrite)
+#   ~/.local/share/autark-tools/backup/<TS>/          what a run moved or changed (bin/, data/), a copy of installed.toml from before,
+#                                                     and the manifest rollback reads. TS is UTC, 20261102T101500Z. Old backups are
+#                                                     kept until you delete them.
+#   ~/.local/share/autark-tools/installed.toml        the commit sha and the files of the last run (--list reads it)
+#   ~/.config/systemd/user                            user units (their Exec lines name /usr/bin, as shipped)
+#   ~/.local/share/dbus-1/services                    session D-Bus activation files (same)
 #   ~/.local/share/applications, ~/.local/share/icons/hicolor/scalable/apps   .desktop files and icons
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
-# Never touched: ~/.config/autark*, ai.toml, wayfire.ini, or anything else of yours. Not installed to ~/.local/bin: autark-init, the
-# build tool autark-splash-font, autark-netpolicy (a root daemon), the helpers that only root runs (autark-hw-helper,
-# autark-vpn-helper, autark-stats-power, autark-settings-helper, autark-fingerprint-sudo), and the shell UI (autark-launcher, autark-dock,
-# autark-notifyd, autark-bar): the Gate approves a card only from a root-owned copy of those in /usr/bin that no one else can write,
-# so --root installs them there (see below). Exec=/usr/bin/<those four> in a unit is left as it is.
+# The one exception is a unit or D-Bus file whose first line says this script installed it: its Exec lines that name ~/.local/bin are
+# pointed at /usr/bin, once every program they name is root's there. Never touched: ~/.config/autark*, ai.toml, wayfire.ini, or
+# anything else of yours.
 #
 # If something fails after the first file has been changed, the run rolls itself back. ^C does the same.
 #
@@ -40,12 +39,11 @@
 #      repository with fsck and refuses unless the commit is the sha printed in the command (you read it there);
 #   2. unpacks `git archive` of that commit into a root-owned folder under /var/lib/autark-tools, refusing a tree with .cargo/,
 #      rust-toolchain*, or any link;
-#   3. runs THAT copy of this script with --root-apply, which builds autark-hw-helper, autark-vpn-helper, autark-stats-power, autark-settings-helper and
-#      the four shell UI programs (autark-launcher, autark-dock, autark-notifyd, autark-bar) from that tree in a systemd-run sandbox
+#   3. runs THAT copy of this script with --root-apply, which builds every program but autark-init from that tree in a systemd-run sandbox
 #      (a throwaway user, no capabilities, only /tmp writable; the network stays on for crates.io, and Cargo.lock with --locked pins
 #      every crate by checksum), checks that the sandbox's output is ELF, and installs:
 #        /usr/libexec/autark-hw-helper, /usr/libexec/autark-vpn-helper, /usr/libexec/autark-stats-power, /usr/libexec/autark/autark-settings-helper
-#        /usr/bin/autark-{launcher,dock,notifyd,bar}   (root:root 0755; a copy with the same bytes but another owner, group or mode,
+#        /usr/bin/autark-*, every other program         (root:root 0755; a copy with the same bytes but another owner, group or mode,
 #                                                       or a link, is replaced; a path that is not a file or a link stops the run)
 #        /usr/lib/systemd/system/autark-{hw-helper,vpn-helper,stats-power}.service
 #        /usr/share/dbus-1/system-services/org.autark.{Hardware1,Vpn1,StatsPower1}.service   (system D-Bus activation)
@@ -210,7 +208,6 @@ data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/act
 "
 
 UI_NAMES="autark-launcher, autark-dock, autark-notifyd and autark-bar"
-UI_ALT=${SHELL_UI// /\\|}   # for sed: autark-launcher\|autark-dock\|...
 
 reload_system() {
   systemctl daemon-reload || warn "systemctl daemon-reload failed"
@@ -219,7 +216,13 @@ reload_system() {
     warn "could not reload the D-Bus configuration; the new policy applies after a reboot"
 }
 
-root_files() { local line; while IFS= read -r line; do if [ -n "$line" ]; then printf '%s\n' "$line"; fi; done <<< "$ROOT_FILES"; }
+# Every other program goes to /usr/bin too: one install place, the one the session's systemd PATH and a fresh Autark install use.
+root_files() {
+  local line n
+  while IFS= read -r line; do if [ -n "$line" ]; then printf '%s\n' "$line"; fi; done <<< "$ROOT_FILES"
+  while IFS= read -r n; do printf 'bin:%s:/usr/bin/%s\n' "$n" "$n"; done < <(user_bins)
+}
+root_bins() { root_files | awk -F: '$1 == "bin" { print $2 }' | tr '\n' ' '; }
 
 # --root: print the one command.
 do_root() {
@@ -240,10 +243,9 @@ do_root() {
   say
   say "As root, the command below will:"
   say "  - bundle HEAD as $owner, fetch it with fsck into its own repository, and stop unless it is $sha;"
-  say "  - unpack git archive of it under /var/lib/autark-tools, and build autark-hw-helper, autark-vpn-helper, autark-stats-power,"
-  say "    autark-settings-helper and the shell UI (autark-launcher, autark-dock, autark-notifyd, autark-bar) there in a systemd-run"
+  say "  - unpack git archive of it under /var/lib/autark-tools, and build every program but autark-init there in a systemd-run"
   say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked);"
-  say "  - install these (the four UI programs root:root 0755 in /usr/bin, which is where the Gate wants them), copying any that differ"
+  say "  - install these (the programs root:root 0755 in /usr/bin, the one place they live; the Gate wants the UI there), copying any that differ"
   say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing enabled or restarted):"
   while IFS= read -r line; do
     kind=${line%%:*} src=${line#*:} dest=${src#*:}
@@ -326,7 +328,7 @@ EOS
 }
 
 do_root_apply() {
-  local sha=$APPLY_SHA line kind src dest f p ts dir n idx tmp new old built path mode ui_swapped=0
+  local sha=$APPLY_SHA line kind src dest f p ts dir n idx tmp new old built path mode ui_swapped=0 bin_swapped=0
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "--root-apply needs the commit sha"
   if [ "$TEST" != 1 ]; then
     PATH=/usr/sbin:/usr/bin; export PATH
@@ -344,7 +346,8 @@ do_root_apply() {
 
   # Build in a sandbox. Its output folder (the unit's StateDirectory) is the only thing root reads back.
   rm -rf "$BUILD_OUT"
-  say "building autark-hw-helper, autark-vpn-helper, autark-stats-power, autark-settings-helper and $UI_NAMES from $sha in a sandbox (this takes a while)"
+  local bins; bins=$(root_bins)
+  say "building every program but autark-init from $sha in a sandbox (this takes a while)"
   chmod -R go+rX "$HERE" 2> /dev/null || true
   systemd-run --wait --pipe --quiet \
     --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
@@ -352,9 +355,10 @@ do_root_apply() {
     --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
     --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
-    /bin/sh -c 'set -eu; cargo build --release --locked -p autark-hw-helper -p autark-vpn-helper -p autark-stats -p autark-settings -p autark-launcher -p autark-dock -p autark-notifyd -p autark-bar --bin autark-hw-helper --bin autark-vpn-helper --bin autark-stats-power --bin autark-settings-helper --bin autark-launcher --bin autark-dock --bin autark-notifyd --bin autark-bar; for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-launcher autark-dock autark-notifyd autark-bar; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done' ||
+    --setenv=AUTARK_BINS="$bins" \
+    /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done' ||
     die "the sandboxed build failed; nothing was installed"
-  for n in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper $SHELL_UI; do
+  for n in $bins; do
     f=$BUILD_OUT/$n
     [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && head -c 4 "$f" | cmp -s - <(printf '\177ELF') || die "the build left no ELF file for $n; nothing was installed"
   done
@@ -392,6 +396,7 @@ do_root_apply() {
     install -m "0$mode" "$f" "$tmp"
     mv -f "$tmp" "$path"
     if in_list "${dest##*/}" "$SHELL_UI" && [ "${dest%/*}" = /usr/bin ]; then ui_swapped=1; fi
+    if [ "${dest%/*}" = /usr/bin ]; then bin_swapped=1; fi
     if [ "$old" = - ]; then say "new      $dest"; else say "replaced $dest"; fi
     built+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
   done < <(root_files)
@@ -410,6 +415,10 @@ do_root_apply() {
   say
   say "root pieces installed (run $ts). Nothing was enabled or restarted: a helper that is running keeps its old binary until it exits"
   say "(\`systemctl restart autark-hw-helper\` if one is). Undo: su - -c 'sh /var/lib/autark-tools/rollback.sh'"
+  if [ "$bin_swapped" = 1 ]; then
+    say
+    say "Then, as yourself: ./install.sh. It moves the older copies in ~/.local/bin aside, so /usr/bin is the only place left."
+  fi
   if [ "$ui_swapped" = 1 ]; then
     say
     say "NOW: log out and back in (or restart $UI_NAMES). A running one still has the old file, which the Gate does not accept,"
@@ -429,8 +438,6 @@ UNIT_DIR=${HOME:-/nonexistent}/.config/systemd/user
 DBUS_DIR=${HOME:-/nonexistent}/.local/share/dbus-1/services
 APP_DIR=${HOME:-/nonexistent}/.local/share/applications
 ICON_DIR=${HOME:-/nonexistent}/.local/share/icons/hicolor/scalable/apps
-TARGET=${CARGO_TARGET_DIR:-$HERE/target}
-BUILD_CMD=(cargo build --release --locked --workspace --exclude autark-init)
 
 enable_units() { # user units shipped here that have an [Install] section
   local kind src dest
@@ -444,40 +451,35 @@ do_dry_run() {
   git_info
   say "install.sh --dry-run: nothing is built, written or changed."
   say
-  say "commit   $COMMIT ($BRANCH, $([ "$DIRTY" = true ] && echo 'uncommitted changes; the binaries are built from the working tree' || echo clean))"
-  say "build    ${BUILD_CMD[*]}   (in $(tilde "$HERE"); output $(tilde "$TARGET")/release)"
-  command -v cargo > /dev/null || say "         WARNING: cargo is not on PATH"
-  say "backup   old binaries that would be replaced go to $(tilde "$BACKUPS")/<ts>/bin, with a manifest"
+  say "commit   $COMMIT ($BRANCH, $([ "$DIRTY" = true ] && echo 'uncommitted changes' || echo clean))"
+  say "backup   what would be moved or changed goes to $(tilde "$BACKUPS")/<ts>/, with a manifest"
   say
-  say "binaries to $(tilde "$BIN_DIR") (atomic rename):"
-  while IFS= read -r n; do
-    if [ -e "$BIN_DIR/$n" ] || [ -L "$BIN_DIR/$n" ]; then state=replace; else state=new; fi
-    printf '  %-8s %s\n' "$state" "$n"
-  done < <(user_bins)
-  say "  not installed here: autark-init (skipped), $SKIP_BINS"
-  say "the shell UI comes from /usr/bin (root-owned: the Gate approves nothing else); a copy here is moved into the backup:"
+  say "the programs come from /usr/bin only (./install.sh --root builds them and installs them there, root-owned);"
+  say "a copy in $(tilde "$BIN_DIR") is moved into the backup once root's is there:"
   while IFS= read -r n; do
     printf '  %-9s %s   (./install.sh --root installs it)\n' "/usr/bin" "$n"
     if [ -e "$BIN_DIR/$n" ] || [ -L "$BIN_DIR/$n" ]; then
       state=$(sysbin_state "$n")
       if [ "$state" = ok ]; then say "  would move aside  $n"
-      else say "  would keep        $n in $(tilde "$BIN_DIR") ($(sysbin_why "$n" "$state")): approvals are refused until ./install.sh --root is run, then ./install.sh again"; fi
+      else say "  would keep        $n in $(tilde "$BIN_DIR") ($(sysbin_why "$n" "$state")) until ./install.sh --root is run, then ./install.sh again"; fi
     fi
-  done < <(tr ' ' '\n' <<< "$SHELL_UI")
+  done < <(all_user_side_bins)
+  say "  not installed: autark-init, autark-splash-font, autark-netpolicy; the root helpers go to /usr/libexec"
   say
-  say "files, only if absent (an existing file is never touched):"
+  say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin):"
   while IFS=$'\t' read -r kind src dest; do
-    if [ -e "$dest" ] || [ -L "$dest" ]; then state=keep; else state=install; fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point; else state=keep; fi
+    else state=install; fi
     printf '  %-8s %-8s %s\n' "$state" "$kind" "$(tilde "$dest")"
   done < <(data_plan)
-  say "  (Exec=/usr/bin/... in units and D-Bus files would be pointed at $(tilde "$BIN_DIR"))"
   say
   say "then    systemctl --user daemon-reload"
   units=$(enable_units | tr '\n' ' ')
   if [ "$ENABLE" = 1 ]; then say "enable   systemctl --user enable ${units:-nothing} (those not already enabled)"
   else say "enable   nothing (--enable would enable: ${units:-nothing})"; fi
   say
-  say "The root pieces are separate: ./install.sh --root prints the one command."
+  say "The programs are separate: ./install.sh --root prints the one command."
 }
 
 # Is $ROOT_FS/usr/bin/<name> the root-owned plain file the Gate wants? (not a link, root's, writable by no one else)
@@ -494,27 +496,36 @@ sysbin_why() { # <name> <state>
   if [ "$2" = missing ]; then printf 'no /usr/bin/%s yet' "$1"; else printf '/usr/bin/%s is %s' "$1" "$2"; fi
 }
 
+# A file this script installed earlier and that still says so on its first line.
+ours() { local first; [ -f "$1" ] && [ ! -L "$1" ] && IFS= read -r first < "$1" && [[ $first == "# Installed by autark-tools install.sh"* ]]; }
+# The programs an Exec line in <file> runs from ~/.local/bin, one per line.
+local_execs() { sed -n "s|^Exec[A-Za-z]*=$BIN_DIR/\([^[:space:]]*\).*|\1|p" "$1" | sort -u; }
+# Can <file> be pointed at /usr/bin? Only when it is ours and every program it runs from ~/.local/bin is root's in /usr/bin.
+repointable() {
+  local n any=0
+  ours "$1" || return 1
+  while IFS= read -r n; do any=1; [ "$(sysbin_state "$n")" = ok ] || return 1; done < <(local_execs "$1")
+  [ "$any" = 1 ]
+}
+# Writes <file> with its Exec lines pointed from ~/.local/bin to /usr/bin, to stdout.
+repointed() {
+  sed -e "1s|Exec points at .*|Exec points at /usr/bin.|" -e "s|^\(Exec[A-Za-z]*=\)$BIN_DIR/|\1/usr/bin/|" "$1"
+}
+# Every program, the four shell UI ones included: each lives in /usr/bin only, so a copy here is moved aside once root's is there.
+all_user_side_bins() { user_bins; tr ' ' '\n' <<< "$SHELL_UI"; }
+
 # journal lines go to the manifest before the thing they describe happens, so a rollback copes with a half-done run
 do_install() {
-  local ts dir kind src dest n new old cur tmp u rc st
-  command -v cargo > /dev/null || die "cargo is not on PATH"
+  local ts dir kind src dest n new cur tmp u rc st k
   git_info
   mkdir -p "$STATE"
   exec 9> "$STATE/.lock"
   if command -v flock > /dev/null; then flock -n 9 || die "another install.sh is running"; fi
 
-  say "building: ${BUILD_CMD[*]}"
-  (cd "$HERE" && "${BUILD_CMD[@]}") || die "the build failed; nothing was installed"
-  local missing=
-  while IFS= read -r n; do
-    [ -f "$TARGET/release/$n" ] && [ -x "$TARGET/release/$n" ] || missing+=" $n"
-  done < <(user_bins)
-  [ -z "$missing" ] || die "the build did not make:$missing (looked in $TARGET/release; set CARGO_TARGET_DIR if cargo builds elsewhere). Nothing was installed"
-
   ts=$(date -u +%Y%m%dT%H%M%SZ); dir=$BACKUPS/$ts
-  mkdir -p "$BACKUPS" "$BIN_DIR"
+  mkdir -p "$BACKUPS"
   n=0; while ! mkdir "$dir" 2> /dev/null; do n=$((n + 1)); dir=$BACKUPS/$ts-$n; done
-  ts=$(basename "$dir"); mkdir "$dir/bin"
+  ts=$(basename "$dir"); mkdir "$dir/bin" "$dir/data"
   if [ -f "$INSTALLED" ]; then cp -a "$INSTALLED" "$dir/installed.toml.before"; fi
   printf '# install.sh manifest\ncommit\t%s\n' "$COMMIT" > "$dir/manifest"
 
@@ -522,51 +533,49 @@ do_install() {
   trap ':' INT TERM   # the parent outlives a ^C (a handled signal is reset to default in the subshell, which dies and is rolled back)
   (
     set -e
-    trap 'rm -f "$BIN_DIR"/.*.new.$$ 2> /dev/null || true' EXIT
-    BINLINES= FILELINES= ENABLED=
+    FILELINES='' waiting=0
+    # The programs are root's, in /usr/bin (./install.sh --root). A copy here comes first on PATH and would hide it: move it aside,
+    # but only once root's is there, or the shell would be left with an older build, or none.
     while IFS= read -r n; do
-      src=$TARGET/release/$n; dest=$BIN_DIR/$n
-      new=$(sha_of "$src")
-      if [ -e "$dest" ] || [ -L "$dest" ]; then
-        cur=$(sha_of "$dest" 2> /dev/null || echo -)
-        if [ "$cur" = "$new" ]; then BINLINES+="  { name = \"$n\", sha256 = \"$new\" },"$'\n'; say "same      $n"; continue; fi
-        printf 'bin\t%s\t%s\tbackup\n' "$n" "$new" >> "$dir/manifest"
-        cp -al "$dest" "$dir/bin/$n" 2> /dev/null || cp -a "$dest" "$dir/bin/$n"
-        old=replaced
-      else
-        printf 'bin\t%s\t%s\tnone\n' "$n" "$new" >> "$dir/manifest"
-        old=new
-      fi
-      tmp=$BIN_DIR/.$n.new.$$
-      install -m 0755 "$src" "$tmp"
-      mv -f "$tmp" "$dest"
-      BINLINES+="  { name = \"$n\", sha256 = \"$new\" },"$'\n'
-      printf '%-9s %s\n' "$old" "$n"
-    done < <(user_bins)
-
-    # The shell UI is root's, in /usr/bin. A copy here comes first on PATH and would hide it: move it into the backup.
-    for n in $SHELL_UI; do
       dest=$BIN_DIR/$n
+      [ -e "$dest" ] || [ -L "$dest" ] || continue
       st=$(sysbin_state "$n")
       if [ "$st" != ok ]; then
-        # Moving the copy aside now would leave the shell with the old /usr/bin build, or none, so it stays until root's is there.
-        warn "$(sysbin_why "$n" "$st"): approvals are refused until ./install.sh --root is run, then ./install.sh again$([ -e "$dest" ] || [ -L "$dest" ] && echo "; the copy in ~/.local/bin stays until then")"
-      elif [ -e "$dest" ] || [ -L "$dest" ]; then
-        cur=$(sha_of "$dest" 2> /dev/null || echo -)
-        printf 'shadow\t%s\t%s\n' "$n" "$cur" >> "$dir/manifest"
-        mv -f "$dest" "$dir/bin/$n"
-        printf 'moved     %s (to the backup: PATH finds /usr/bin/%s, which only ./install.sh --root installs)\n' "$n" "$n"
+        waiting=1
+        say "kept      $n in ~/.local/bin ($(sysbin_why "$n" "$st"))"
+        continue
       fi
-    done
+      cur=$(sha_of "$dest" 2> /dev/null || echo -)
+      printf 'shadow\t%s\t%s\n' "$n" "$cur" >> "$dir/manifest"
+      mv -f "$dest" "$dir/bin/$n"
+      printf 'moved     %s (to the backup: PATH finds /usr/bin/%s, which ./install.sh --root installs)\n' "$n" "$n"
+    done < <(all_user_side_bins)
+    if [ "$waiting" = 1 ]; then
+      warn "some programs are not root's in /usr/bin yet, so their copies in ~/.local/bin stay (and the shell UI approves nothing): run ./install.sh --root, then ./install.sh again"
+    fi
 
+    k=0
     while IFS=$'\t' read -r kind src dest; do
-      if [ -e "$dest" ] || [ -L "$dest" ]; then say "kept      $(tilde "$dest") (already there)"; continue; fi
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then
+          k=$((k + 1))
+          tmp=$(dirname "$dest")/.$(basename "$dest").new.$$
+          repointed "$dest" > "$tmp"; chmod 0644 "$tmp"
+          new=$(sha_of "$tmp")
+          cp -a "$dest" "$dir/data/$k"
+          printf 'repoint\t%s\t%s\t%s\n' "$dest" "$new" "$k" >> "$dir/manifest"
+          mv -f "$tmp" "$dest"
+          FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
+          say "pointed   $(tilde "$dest") at /usr/bin"
+        else
+          say "kept      $(tilde "$dest") (already there)"
+        fi
+        continue
+      fi
       mkdir -p "$(dirname "$dest")"
       tmp=$(dirname "$dest")/.$(basename "$dest").new.$$
       if [ "$kind" = unit ] || [ "$kind" = dbus ]; then
-        { printf '# Installed by autark-tools install.sh (commit %s); Exec points at %s.\n' "$COMMIT" "$BIN_DIR"
-          sed -e "s#^\(Exec\(Start\)\{0,1\}=\)/usr/bin/\($UI_ALT\)\([[:space:]]\|\$\)#\1@SYSBIN@/\3\4#" \
-              -e "s|^\(Exec\(Start\)\{0,1\}=\)/usr/bin/|\1$BIN_DIR/|" -e "s|@SYSBIN@|/usr/bin|" "$src"; } > "$tmp"
+        { printf '# Installed by autark-tools install.sh (commit %s); Exec points at /usr/bin.\n' "$COMMIT"; cat "$src"; } > "$tmp"
       else
         cp "$src" "$tmp"
       fi
@@ -581,7 +590,7 @@ do_install() {
     {
       printf '# Written by install.sh; --list reads it. Do not edit.\ncommit = "%s"\nbranch = "%s"\ndirty = %s\ninstalled_at = "%s"\nbackup = "%s"\n' \
         "$COMMIT" "$BRANCH" "$DIRTY" "$ts" "$ts"
-      printf 'binaries = [\n%s]\nfiles = [\n%s]\n' "$BINLINES" "$FILELINES"
+      printf 'binaries = [\n]\nfiles = [\n%s]\n' "$FILELINES"
     } > "$STATE/installed.toml.new"
     mv -f "$STATE/installed.toml.new" "$INSTALLED"
 
@@ -604,10 +613,9 @@ do_install() {
     exit 1
   fi
   say
-  say "done: $ts, commit $COMMIT. Running programs keep their old binary: restart a program (or log out and in) to use the new one."
+  say "done: $ts, commit $COMMIT. Programs that are running keep the file they started with: log out and in to use /usr/bin's."
   if [ "$ENABLE" != 1 ]; then say "Nothing was enabled (./install.sh --enable does that). Undo: ./install.sh --rollback"; else say "Undo: ./install.sh --rollback"; fi
-  say "The root pieces: ./install.sh --root. They include the shell UI ($UI_NAMES) in /usr/bin; after an upgrade of those,"
-  say "log out and back in (or restart the four) so they approve again."
+  say "The programs themselves come from ./install.sh --root, which builds them and installs them in /usr/bin."
 }
 
 latest_run() { # newest backup dir with a manifest and no rolled-back marker
@@ -651,6 +659,11 @@ do_rollback() {
           tmp=$BIN_DIR/.$a.rb.$$
           act cp -a "$dir/bin/$a" "$tmp"; act mv -f "$tmp" "$path"; say "restored   $a (the copy this run moved aside)"
         fi ;;
+      repoint)  # path newsha k: a file of ours pointed at /usr/bin; data/k is how it was
+        if [ "$(sha_of "$a" 2> /dev/null || echo -)" = "$b" ]; then
+          tmp=$(dirname "$a")/.$(basename "$a").rb.$$
+          act cp -a "$dir/data/$c" "$tmp"; act mv -f "$tmp" "$a"; say "restored   $(tilde "$a") (pointed at ~/.local/bin again)"
+        else say "left alone (changed since): $(tilde "$a")"; fi ;;
       data)  # path newsha
         if [ ! -e "$a" ] && [ ! -L "$a" ]; then say "gone       $(tilde "$a")"
         elif [ "$(sha_of "$a" 2> /dev/null || echo -)" = "$b" ]; then act rm -f "$a"; say "removed    $(tilde "$a")"
@@ -675,13 +688,13 @@ do_rollback() {
 toml_value() { sed -n "s/^$2 = \"\\{0,1\\}\\([^\"]*\\)\"\\{0,1\\}\$/\\1/p" "$1" | head -n 1; }
 
 do_list() {
-  local name sha cur ok=0 changed=0 gone=0 total=0 d runs=0 mark kind a b c nb nn
+  local name sha cur ok=0 changed=0 gone=0 total=0 d runs=0 mark kind a b c nb nn nm np
   if [ ! -f "$INSTALLED" ]; then
     say "install.sh has not installed anything for $USER (no $(tilde "$INSTALLED"))."
   else
     say "installed by install.sh: commit $(toml_value "$INSTALLED" commit)"
     say "  branch $(toml_value "$INSTALLED" branch), uncommitted changes: $(toml_value "$INSTALLED" dirty), run $(toml_value "$INSTALLED" installed_at)"
-    say "binaries in $(tilde "$BIN_DIR"):"
+    if grep -q '^  { name = ' "$INSTALLED"; then say "binaries in $(tilde "$BIN_DIR") (from before the programs moved to /usr/bin):"; fi
     while IFS=' ' read -r name sha; do
       total=$((total + 1))
       if [ ! -e "$BIN_DIR/$name" ]; then cur=missing; gone=$((gone + 1))
@@ -689,7 +702,7 @@ do_list() {
       else cur=changed; changed=$((changed + 1)); fi
       printf '  %-8s %s  %s\n' "$cur" "$name" "${sha:0:12}"
     done < <(sed -n 's/^  { name = "\([^"]*\)", sha256 = "\([^"]*\)" },$/\1 \2/p' "$INSTALLED")
-    say "  $total in all: $ok still the installed build, $changed changed since, $gone missing"
+    if [ "$total" != 0 ]; then say "  $total in all: $ok still the installed build, $changed changed since, $gone missing"; fi
     say "files this run created:"
     sed -n 's/^  { path = "\([^"]*\)", sha256 = "\([^"]*\)" },$/\1/p' "$INSTALLED" | while IFS= read -r a; do
       if [ -e "$a" ]; then cur=present; else cur=missing; fi
@@ -703,8 +716,11 @@ do_list() {
       runs=$((runs + 1))
       nb=$(awk -F'\t' '$1 == "bin" && $4 == "backup"' "$BACKUPS/$d/manifest" | wc -l)
       nn=$(awk -F'\t' '$1 == "bin" && $4 == "none"' "$BACKUPS/$d/manifest" | wc -l)
+      nm=$(awk -F'\t' '$1 == "shadow"' "$BACKUPS/$d/manifest" | wc -l)
+      np=$(awk -F'\t' '$1 == "repoint"' "$BACKUPS/$d/manifest" | wc -l)
       if [ -f "$BACKUPS/$d/rolled-back" ]; then mark="rolled back"; else mark="can be rolled back"; fi
-      printf '  %s  %s replaced, %s new; %s\n' "$d" "$nb" "$nn" "$mark"
+      if [ "$nb" != 0 ] || [ "$nn" != 0 ]; then printf '  %s  %s replaced, %s new; %s\n' "$d" "$nb" "$nn" "$mark"
+      else printf '  %s  %s moved aside, %s pointed at /usr/bin; %s\n' "$d" "$nm" "$np" "$mark"; fi
     done
     [ "$runs" != 0 ] || say "  none"
   fi
