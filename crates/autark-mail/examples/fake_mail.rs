@@ -157,6 +157,38 @@ mod backend {
         ),
     ];
 
+    /// A message that arrives in the Inbox a few seconds after the first list was asked for, so Refresh (and the
+    /// minute timer) have something to bring without a click.
+    const ARRIVING: Mail = (
+        "Marguerite Dubois",
+        "marguerite@example.com",
+        "Just in: the key is under the mat",
+        0,
+        false,
+        "Ada,\n\nThe key is under the mat, as promised.\n\nMarguerite",
+    );
+    const ARRIVES_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// When the first list was asked for: the stand-in's one "sign-in", kept for every call after it.
+    static SIGNED_IN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+    fn arrived() -> bool {
+        SIGNED_IN.get_or_init(std::time::Instant::now).elapsed() >= ARRIVES_AFTER
+    }
+
+    /// The Inbox as it is now: newest first, so the arrival (uid 12) leads once it has come.
+    fn inbox() -> Vec<(u32, &'static Mail)> {
+        let mut all: Vec<(u32, &Mail)> = INBOX
+            .iter()
+            .enumerate()
+            .map(|(index, mail)| (index as u32 + 1, mail))
+            .collect();
+        if arrived() {
+            all.insert(0, (INBOX.len() as u32 + 1, &ARRIVING));
+        }
+        all
+    }
+
     fn stamp(hours: i64) -> String {
         (Local::now() - Duration::hours(hours)).to_rfc2822()
     }
@@ -165,31 +197,30 @@ mod backend {
         if !folder.eq_ignore_ascii_case("inbox") {
             return Ok(Vec::new());
         }
-        Ok(INBOX
-            .iter()
-            .enumerate()
+        Ok(inbox()
+            .into_iter()
             .take(count)
-            .map(
-                |(index, (name, address, subject, hours, read, _))| Summary {
-                    uid: index as u32 + 1,
-                    flags: if *read {
-                        vec!["\\Seen".to_owned()]
-                    } else {
-                        Vec::new()
-                    },
-                    size: 2048,
-                    from: format!("{name} <{address}>"),
-                    subject: (*subject).to_owned(),
-                    date: stamp(*hours),
-                    message_id: format!("<{index}@fixture>"),
+            .map(|(uid, (name, address, subject, hours, read, _))| Summary {
+                uid,
+                flags: if *read {
+                    vec!["\\Seen".to_owned()]
+                } else {
+                    Vec::new()
                 },
-            )
+                size: 2048,
+                from: format!("{name} <{address}>"),
+                subject: (*subject).to_owned(),
+                date: stamp(*hours),
+                message_id: format!("<{uid}@fixture>"),
+            })
             .collect())
     }
 
     pub fn read(_: &Account, _: &str, uid: u32) -> Result<Message, String> {
-        let (name, address, subject, hours, _, text) =
-            INBOX.get(uid as usize - 1).ok_or("that message is gone")?;
+        let (_, (name, address, subject, hours, _, text)) = inbox()
+            .into_iter()
+            .find(|(has, _)| *has == uid)
+            .ok_or("that message is gone")?;
         Ok(Message {
             from: vec![Address {
                 name: (*name).to_owned(),

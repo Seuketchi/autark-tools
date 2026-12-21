@@ -19,6 +19,9 @@ use crate::{backend, logic};
 /// The newest messages loaded for a folder.
 const LOADED: usize = 100;
 
+/// How often the open folder is asked for new mail, in seconds.
+const REFRESH_SECONDS: u32 = 60;
+
 /// What a sidebar row stands for: an account's heading, or one of its folders.
 #[derive(Clone)]
 enum Entry {
@@ -57,6 +60,12 @@ pub struct Mail {
     frost_header: HeaderRow,
     /// Whether the window wears Frost's header now (`None` before the first `dress`).
     dressed: Cell<Option<bool>>,
+    /// Whether a check for new mail is on its way, so the timer and the button never pile up.
+    refreshing: Cell<bool>,
+    /// Counts folder loads; a check for new mail that started before one is dropped when it ends.
+    loads: Cell<u32>,
+    /// Set while the list is redrawn by a refresh, so reselecting the open message does not open it again.
+    quiet: Cell<bool>,
 }
 
 /// Whether the window is drawn in Frost: its header and empty states.
@@ -102,7 +111,13 @@ impl Mail {
         linen_header.pack_start(&new);
         let frost_new = gtk::Button::with_label("New message");
         frost_new.add_css_class("primary");
-        let frost_header = Header::new("Mail").end(&frost_new).build();
+        let refresh = gtk::Button::with_label("Refresh");
+        let frost_refresh = gtk::Button::with_label("Refresh");
+        linen_header.pack_end(&refresh);
+        let frost_header = Header::new("Mail")
+            .end(&frost_refresh)
+            .end(&frost_new)
+            .build();
 
         let sidebar = gtk::ListBox::new();
         sidebar.add_css_class("app-list");
@@ -168,6 +183,9 @@ impl Mail {
             linen_header,
             frost_header,
             dressed: Cell::new(None),
+            refreshing: Cell::new(false),
+            loads: Cell::new(0),
+            quiet: Cell::new(false),
         });
         let weak = Rc::downgrade(&me);
         me.sidebar.connect_row_selected({
@@ -190,6 +208,9 @@ impl Mail {
                 let (Some(me), Some(row)) = (weak.upgrade(), row) else {
                     return;
                 };
+                if me.quiet.get() {
+                    return;
+                }
                 if me.showing_drafts.get() {
                     let draft = me.saved_drafts.borrow().get(row.index() as usize).cloned();
                     if let Some(draft) = draft {
@@ -211,6 +232,25 @@ impl Mail {
                 }
             });
         }
+        for button in [&refresh, &frost_refresh] {
+            let weak = weak.clone();
+            button.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.refresh(true);
+                }
+            });
+        }
+        // New mail comes by itself: the open folder is asked again every minute, quietly.
+        glib::timeout_add_seconds_local(REFRESH_SECONDS, {
+            let weak = weak.clone();
+            move || match weak.upgrade() {
+                Some(me) => {
+                    me.refresh(false);
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            }
+        });
         // The window keeps this until it closes. Every button, search and sync holds it weakly, so without this it
         // went as soon as `new` returned: nothing ever loaded and the buttons did nothing. It lets go on
         // close-request, once GTK has the close in hand (this holds the window, so the window's own destroy would
@@ -460,6 +500,7 @@ impl Mail {
         // The old lines go now: they belong to the old folder, and a click on one must not act in the new one.
         self.showing_drafts.set(false);
         let ticket = self.listing.borrow_mut().open_folder(account, &folder);
+        self.loads.set(self.loads.get() + 1);
         self.list.remove_all();
         *self.open_message.borrow_mut() = None;
         self.say("Loading…", false);
@@ -488,6 +529,105 @@ impl Mail {
                 }
                 Err(why) => me.say(&why, true),
             }
+        });
+    }
+
+    /// Asks the open folder for its messages again and shows what changed, leaving the open message, the
+    /// selection and the scroll alone. `by_hand` (the Refresh button) says how it went; the timer says nothing
+    /// unless there is something new, so a server that is briefly out of reach does not nag.
+    fn refresh(self: &Rc<Self>, by_hand: bool) {
+        if self.refreshing.get() || self.showing_drafts.get() {
+            return;
+        }
+        let picked = self
+            .sidebar
+            .selected_row()
+            .and_then(|row| self.entries.borrow().get(row.index() as usize).cloned());
+        let Some(Entry::Folder { account, folder }) = picked else {
+            return;
+        };
+        let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
+            return;
+        };
+        let name = folder.name;
+        if !self.listing.borrow().is_open(account, &name) {
+            return;
+        }
+        self.refreshing.set(true);
+        if by_hand {
+            self.say("Checking for mail…", false);
+        }
+        let started = self.loads.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let asked = name.clone();
+            let loaded =
+                blocking::unblock(move || backend::summaries(&chosen, &asked, LOADED)).await;
+            let Some(me) = weak.upgrade() else { return };
+            me.refreshing.set(false);
+            // Something else loaded the list, or the folder or view changed, while this was away.
+            if me.loads.get() != started
+                || me.showing_drafts.get()
+                || !me.listing.borrow().is_open(account, &name)
+            {
+                return;
+            }
+            let list = match loaded {
+                Ok(list) => list,
+                Err(why) => {
+                    if by_hand {
+                        me.say(&why, true);
+                    }
+                    return;
+                }
+            };
+            let fresh = {
+                let listing = me.listing.borrow();
+                if !differs(listing.rows(), &list) {
+                    if by_hand {
+                        me.say("No new mail.", false);
+                    }
+                    return;
+                }
+                list.iter()
+                    .filter(|new| listing.rows().iter().all(|old| old.summary.uid != new.uid))
+                    .count()
+            };
+            let scrolled = me.list.adjustment().map(|adjustment| {
+                let at = adjustment.value();
+                (adjustment, at)
+            });
+            let shown = me
+                .open_message
+                .borrow()
+                .as_ref()
+                .filter(|(open, folder, _, _)| *open == account && *folder == name)
+                .map(|(_, _, uid, _)| *uid);
+            let ticket = me.listing.borrow_mut().open_folder(account, &name);
+            me.listing.borrow_mut().fill(ticket, list);
+            me.quiet.set(true);
+            me.draw_list();
+            let at = shown.and_then(|uid| {
+                me.listing
+                    .borrow()
+                    .rows()
+                    .iter()
+                    .position(|row| row.summary.uid == uid)
+            });
+            if let Some(row) = at.and_then(|at| me.list.row_at_index(at as i32)) {
+                me.list.select_row(Some(&row));
+            }
+            me.quiet.set(false);
+            if let Some((adjustment, at)) = scrolled {
+                glib::idle_add_local_once(move || adjustment.set_value(at));
+            }
+            let total = me.listing.borrow().rows().len();
+            let text = if fresh > 0 {
+                format!("{fresh} new message{}", if fresh == 1 { "" } else { "s" })
+            } else {
+                format!("{total} message{}", if total == 1 { "" } else { "s" })
+            };
+            me.say(&text, false);
         });
     }
 
@@ -810,6 +950,15 @@ impl Mail {
     }
 }
 
+/// Whether a folder's fresh list differs from what is shown: a message came or went, or was read elsewhere.
+fn differs(shown: &[logic::Row], fresh: &[autark_pim::imap::Summary]) -> bool {
+    shown.len() != fresh.len()
+        || shown
+            .iter()
+            .zip(fresh)
+            .any(|(old, new)| old.summary.uid != new.uid || old.summary.is_seen() != new.is_seen())
+}
+
 /// Saves an attachment in Downloads under its own name (only the file name part), never over another file.
 fn save(name: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
     let base = std::path::Path::new(name)
@@ -846,4 +995,50 @@ fn save(name: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
         }
     }
     Err("too many files with that name".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use autark_pim::imap::Summary;
+
+    use super::*;
+
+    fn summary(uid: u32, seen: bool) -> Summary {
+        Summary {
+            uid,
+            flags: if seen {
+                vec!["\\Seen".to_owned()]
+            } else {
+                Vec::new()
+            },
+            ..Summary::default()
+        }
+    }
+
+    fn shown(list: &[Summary]) -> Vec<logic::Row> {
+        list.iter()
+            .map(|summary| logic::Row {
+                account: 0,
+                folder: "INBOX".to_owned(),
+                summary: summary.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_same_list_is_not_redrawn() {
+        let list = [summary(3, true), summary(2, false)];
+        assert!(!differs(&shown(&list), &list));
+    }
+
+    #[test]
+    fn new_mail_and_changed_flags_are_noticed() {
+        let old = [summary(3, true), summary(2, false)];
+        let arrived = [summary(4, false), summary(3, true), summary(2, false)];
+        assert!(differs(&shown(&old), &arrived));
+        let read_elsewhere = [summary(3, true), summary(2, true)];
+        assert!(differs(&shown(&old), &read_elsewhere));
+        let gone = [summary(3, true)];
+        assert!(differs(&shown(&old), &gone));
+    }
 }
