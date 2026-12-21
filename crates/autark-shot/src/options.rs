@@ -33,7 +33,7 @@ pub struct Options {
     pub thumbnail: bool,
     /// The last area chosen, as output name and logical x, y, width, height; the options bar starts there.
     pub area: Option<(String, i32, i32, i32, i32)>,
-    /// Whether recordings carry what's playing on the output: the options menu's "Record sound".
+    /// Whether recordings carry what's playing on the output: the options menu's "Sound" under RECORD.
     pub record_audio: bool,
     /// Set by the options bar's text button: read the QR code or text in the chosen area instead of saving a picture.
     /// For this run only, so it is never stored.

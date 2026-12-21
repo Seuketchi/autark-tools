@@ -1,7 +1,7 @@
 //! Screen recording: the screen, or an area of it, captured through wlr-screencopy about 30 times a second,
 //! encoded as VP8 and written as WebM to `~/Videos/Screen Recordings`. It runs until `autark-shot record` is
 //! run again, which asks it to stop through a file in the runtime folder. What's playing on the output is recorded
-//! with it as Opus, unless `record_audio` is off in shot.toml.
+//! with it as Opus, unless Sound is off in the options menu's RECORD section (`record_audio` in shot.toml).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -376,9 +376,13 @@ pub(crate) fn display(path: &Path) -> String {
 
 /// A notification through `org.freedesktop.Notifications`; a recording shouldn't fail for want of one.
 pub(crate) fn notify(summary: &str, body: &str) {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
-        return;
-    };
+    if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        notify_on(&bus, summary, body);
+    }
+}
+
+/// [`notify`] on a given connection, which the tests point at a stand-in for the notification daemon.
+pub(crate) fn notify_on(bus: &gio::DBusConnection, summary: &str, body: &str) {
     let args = (
         "autark-shot",
         0u32,
