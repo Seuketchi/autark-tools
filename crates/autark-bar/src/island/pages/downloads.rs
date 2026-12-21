@@ -107,6 +107,16 @@ pub enum Ended {
     Failed { name: String },
 }
 
+impl Ended {
+    /// What the strip says when it ends: the file is there, or the download was cut off.
+    pub fn notice(&self) -> String {
+        match self {
+            Ended::Finished { name, .. } => format!("Downloaded {name}"),
+            Ended::Failed { name } => format!("Download interrupted: {name}"),
+        }
+    }
+}
+
 /// The partial files being followed.
 #[derive(Default)]
 pub struct Tracker {
@@ -575,15 +585,13 @@ impl Page {
 
     fn ended(&self, ended: Option<Ended>) {
         let Some(ended) = ended else { return };
-        match ended {
-            Ended::Finished { name, .. } => {
-                self.tell(PageEvent::Notice(format!("Downloaded {name}")));
-            }
-            Ended::Failed { name } => {
-                let mut failed = self.failed.borrow_mut();
-                failed.insert(0, name);
-                failed.truncate(3);
-            }
+        // Both are told in the strip, whether or not the page is open; a failure also stays in the page's list, which only
+        // goes when the page closes (see `set_active`).
+        self.tell(PageEvent::Notice(ended.notice()));
+        if let Ended::Failed { name } = ended {
+            let mut failed = self.failed.borrow_mut();
+            failed.insert(0, name);
+            failed.truncate(3);
         }
         self.arm_stale();
         self.changed_list();
@@ -957,6 +965,22 @@ mod tests {
         );
         assert_eq!(t.gone(&part, false), None);
         assert!(t.all().is_empty());
+    }
+
+    #[test]
+    fn a_download_that_is_cut_off_is_told_in_the_strip_as_one_that_finished_is() {
+        let base = Instant::now();
+        let mut t = Tracker::default();
+        t.seen(&dir().join("ubuntu.iso.part"), 5_000_000, base);
+        let failed = t
+            .gone(&dir().join("ubuntu.iso.part"), false)
+            .expect("it was followed");
+        assert_eq!(failed.notice(), "Download interrupted: ubuntu.iso");
+        t.seen(&dir().join("b.zip.part"), 1, base);
+        let done = t
+            .gone(&dir().join("b.zip.part"), true)
+            .expect("it was followed");
+        assert_eq!(done.notice(), "Downloaded b.zip");
     }
 
     #[test]

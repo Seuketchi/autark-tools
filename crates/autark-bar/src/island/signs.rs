@@ -57,6 +57,20 @@ pub fn icon_names(desktop: &str, identity: &str) -> Vec<String> {
     names
 }
 
+/// What a page's sign shows in the notch, and what hovering it says. A line made as "what · number" ("ubuntu-26.04.iso ·
+/// 12.4 MB", "Standup · 14:30") shows the number only: the notch is too narrow for the name, and the name is what gets cut.
+/// The whole line is the hover text whenever the notch shows less than it.
+pub fn page_words(text: &str) -> (&str, Option<&str>) {
+    let shown = text
+        .rsplit_once(" · ")
+        .map_or(text, |(_, number)| number.trim());
+    let shown = if shown.is_empty() { text } else { shown };
+    (shown, (shown != text).then_some(text))
+}
+
+/// How many characters of a page's sign fit in the notch.
+const PAGE_TEXT_CHARS: i32 = 10;
+
 const WAVE_W: i32 = 18;
 const WAVE_H: i32 = 14;
 
@@ -137,7 +151,7 @@ impl Signs {
         let page_text = gtk::Label::new(None);
         page_text.add_css_class("island-page-text");
         page_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        page_text.set_max_width_chars(10);
+        page_text.set_max_width_chars(PAGE_TEXT_CHARS);
         page.append(&page_icon);
         page.append(&page_text);
         let agent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -181,8 +195,15 @@ impl Signs {
         if self.page_icon.icon_name().as_deref() != Some(sign.icon) {
             self.page_icon.set_icon_name(Some(sign.icon));
         }
-        if self.page_text.label() != sign.text {
-            self.page_text.set_label(&sign.text);
+        let (shown, full) = page_words(&sign.text);
+        if self.page_text.label() != shown {
+            self.page_text.set_label(shown);
+        }
+        // Whatever the notch cuts or leaves out is on hover, on the whole sign.
+        let hover =
+            full.or_else(|| (shown.chars().count() > PAGE_TEXT_CHARS as usize).then_some(shown));
+        if self.page.tooltip_text().as_deref() != hover {
+            self.page.set_tooltip_text(hover);
         }
     }
 
@@ -277,6 +298,29 @@ mod tests {
                 (0..FRAMES as u32).map(|p| wave(p)[bar]).collect();
             assert!(heights.len() >= 3, "bar {bar} hardly moves: {heights:?}");
         }
+    }
+
+    #[test]
+    fn a_sign_with_a_name_shows_the_number_and_hovers_the_whole_line() {
+        assert_eq!(
+            page_words("ubuntu-26.04-desktop-amd64.iso · 12.4 MB"),
+            ("12.4 MB", Some("ubuntu-26.04-desktop-amd64.iso · 12.4 MB"))
+        );
+        assert_eq!(
+            page_words("2 downloads · 13.0 MB"),
+            ("13.0 MB", Some("2 downloads · 13.0 MB"))
+        );
+        // Only the last " · " splits.
+        assert_eq!(page_words("a · b · 5 s"), ("5 s", Some("a · b · 5 s")));
+    }
+
+    #[test]
+    fn a_sign_that_is_only_a_number_is_shown_as_it_is() {
+        assert_eq!(page_words("12m"), ("12m", None));
+        assert_eq!(page_words("1h 05m"), ("1h 05m", None));
+        assert_eq!(page_words(""), ("", None));
+        // Nothing after the dot: keep the line rather than an empty sign.
+        assert_eq!(page_words("name · "), ("name · ", None));
     }
 
     #[test]
