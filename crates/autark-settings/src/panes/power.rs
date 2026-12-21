@@ -110,6 +110,13 @@ const LID: [(&str, &str); 4] = [
 ];
 /// Where the helper writes the choice; logind reads the folder.
 const LID_DROPIN: &str = "/etc/systemd/logind.conf.d/zz-autark-lid.conf";
+/// `critical_action`: the words `power.toml` takes, with what the pane calls them.
+const CRITICAL: [(&str, &str); 4] = [
+    ("nothing", "Only warn"),
+    ("sleep", "Sleep"),
+    ("hibernate", "Hibernate"),
+    ("power-off", "Shut down"),
+];
 const LOW: [(&str, &str); 3] = [("10", "At 10%"), ("15", "At 15%"), ("20", "At 20%")];
 
 struct Battery {
@@ -300,6 +307,19 @@ pub fn build() -> gtk::Widget {
         "Warn when the battery is low",
     )]);
     more.append(&ui::row("Warn when the battery is low", None, &warn));
+    let critical = words(
+        &document,
+        "critical_action",
+        &CRITICAL,
+        "nothing",
+        "When the battery is critically low",
+        &report,
+    );
+    more.append(&ui::row(
+        "When the battery is almost empty",
+        Some("At 5% or less. Hibernate needs swap set up for it; without it the laptop sleeps"),
+        &critical,
+    ));
     more.append(&ui::row(
         "Closing the lid",
         None,
@@ -827,6 +847,17 @@ mod tests {
         for (value, _) in CORES {
             config::set_in(&mut document, "efficient_cores", value);
             assert_eq!(word(&document, "efficient_cores", &CORES, "battery"), value);
+        }
+        assert_eq!(
+            word(&document, "critical_action", &CRITICAL, "nothing"),
+            "nothing"
+        );
+        for (value, _) in CRITICAL {
+            config::set_in(&mut document, "critical_action", value);
+            assert_eq!(
+                word(&document, "critical_action", &CRITICAL, "nothing"),
+                value
+            );
         }
         for (value, _) in PROFILES {
             config::set_in(&mut document, "battery_profile", value);

@@ -3,7 +3,8 @@
 //! says it's on battery, the plugged-in ones otherwise. An app holding an idle inhibitor (a playing video)
 //! holds both off. Once the screens are off it locks, at once or after `lock_after`, and after `lock_idle` minutes idle it
 //! locks whatever the screens do; every timer starts afresh after a wake-up. When the battery falls
-//! to the warning level, a notification says so, once per discharge. `power.toml` is watched, so Settings'
+//! to the warning level, a notification says so, once per discharge; at 5% it also sleeps, hibernates or shuts down
+//! if `critical_action` says to. `power.toml` is watched, so Settings'
 //! changes apply at once. It also sets the CPU policy (see `qos`): on a hybrid CPU, background work is kept to the
 //! efficiency cores while on battery, power-profiles-daemon's profile follows the power source, and the focused
 //! app's scope gets a higher CPU weight after two seconds. Start it with the session.
@@ -16,7 +17,7 @@ mod qos;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 
-use config::Power;
+use config::{CRITICAL, CriticalAction, Power};
 use idle::{Event, Idle, Timer};
 
 #[zbus::proxy(
@@ -50,6 +51,8 @@ trait Device {
 )]
 trait Manager {
     fn suspend(&self, interactive: bool) -> zbus::Result<()>;
+    fn hibernate(&self, interactive: bool) -> zbus::Result<()>;
+    fn power_off(&self, interactive: bool) -> zbus::Result<()>;
     fn get_session(&self, session_id: &str) -> zbus::Result<zbus::OwnedObjectPath>;
     #[zbus(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
@@ -185,6 +188,7 @@ async fn daemon() -> Result<(), String> {
         let _keep = supplies;
         let mut supply = Supply::default();
         let mut warned = false;
+        let mut acted = false;
         // When to lock, while the screens are off.
         let mut lock_at: Option<std::time::Instant> = None;
         arm(&mut idle, &power, supply.on_battery);
@@ -259,12 +263,14 @@ async fn daemon() -> Result<(), String> {
                         || loaded.lock_idle != power.lock_idle;
                     power = loaded;
                     warned = warn(&power, supply, warned).await;
+                    acted = run_down(&power, supply, acted).await;
                 }
                 Woken::Supply(Some(update)) => {
                     let _ = qos_in.try_send(QosEvent::Supply(update.on_battery));
                     reset = update.on_battery != supply.on_battery;
                     supply = update;
                     warned = warn(&power, supply, warned).await;
+                    acted = run_down(&power, supply, acted).await;
                 }
                 Woken::Supply(None) => {}
                 // A timer that fired before sleep does not fire again until someone touches the laptop, so a
@@ -583,28 +589,81 @@ async fn watch(supplies: async_channel::Sender<Supply>) {
 async fn warn(power: &Power, supply: Supply, warned: bool) -> bool {
     let (now, warned) = low(power, supply, warned);
     if let Some(percentage) = now {
-        let sent = async {
-            let connection = zbus::Connection::session().await?;
-            let notifications = NotificationsProxy::new(&connection).await?;
-            let hints = std::collections::HashMap::from([("urgency", zbus::Variant::U8(2))]);
-            notifications
-                .notify(
-                    "Power",
-                    0,
-                    "autark-power",
-                    "Battery low",
-                    &format!("{percentage:.0}% left. Plug in soon."),
-                    &[],
-                    hints,
-                    -1,
-                )
-                .await
-        };
-        if let Err(error) = sent.await {
-            eprintln!("power: low battery warning: {error}");
-        }
+        notify(
+            "Battery low",
+            &format!("{percentage:.0}% left. Plug in soon."),
+        )
+        .await;
     }
     warned
+}
+
+/// An urgent notification from Power; failing to send one is only logged.
+async fn notify(summary: &str, body: &str) {
+    let sent = async {
+        let connection = zbus::Connection::session().await?;
+        let notifications = NotificationsProxy::new(&connection).await?;
+        let hints = std::collections::HashMap::from([("urgency", zbus::Variant::U8(2))]);
+        notifications
+            .notify("Power", 0, "autark-power", summary, body, &[], hints, -1)
+            .await
+    };
+    if let Err(error) = sent.await {
+        eprintln!("power: {}: {error}", summary.to_lowercase());
+    }
+}
+
+/// Does what `critical_action` says, once, when the battery runs down to [`CRITICAL`]; plugging in starts it again.
+/// Returns whether it has acted this time.
+async fn run_down(power: &Power, supply: Supply, acted: bool) -> bool {
+    let (now, acted) = critical(power, supply, acted);
+    let Some((percentage, action)) = now else {
+        return acted;
+    };
+    let (verb, said) = match action {
+        CriticalAction::Nothing => return acted,
+        CriticalAction::Sleep => ("Sleeping", "Going to sleep."),
+        CriticalAction::Hibernate => ("Hibernating", "Hibernating."),
+        CriticalAction::PowerOff => ("Shutting down", "Shutting down."),
+    };
+    notify(
+        "Battery critical",
+        &format!("{percentage:.0}% left. {said}"),
+    )
+    .await;
+    let done = match action {
+        CriticalAction::Sleep => suspend_result().await,
+        CriticalAction::Hibernate => match hibernate().await {
+            // Without swap set up for it, sleeping beats staying on until the battery is empty.
+            Err(error) => {
+                eprintln!("power: hibernating: {error}; sleeping instead");
+                suspend_result().await
+            }
+            done => done,
+        },
+        CriticalAction::PowerOff => power_off().await,
+        CriticalAction::Nothing => Ok(()),
+    };
+    if let Err(error) = done {
+        eprintln!("power: {}: {error}", verb.to_lowercase());
+    }
+    acted
+}
+
+/// Whether to act now (with the charge and what to do), and whether it counts as acted afterwards.
+fn critical(power: &Power, supply: Supply, acted: bool) -> (Option<(f64, CriticalAction)>, bool) {
+    match supply.battery {
+        Some((percentage, true))
+            if power.critical_action != CriticalAction::Nothing
+                && percentage <= f64::from(CRITICAL) =>
+        {
+            (
+                (!acted).then_some((percentage, power.critical_action)),
+                true,
+            )
+        }
+        _ => (None, false),
+    }
 }
 
 /// Whether to warn now (with the charge), and whether it counts as warned afterwards.
@@ -640,20 +699,64 @@ async fn lock() {
 }
 
 async fn suspend() {
-    let slept = async {
-        ManagerProxy::new(&zbus::Connection::system().await?)
-            .await?
-            .suspend(false)
-            .await
-    };
-    if let Err(error) = slept.await {
+    if let Err(error) = suspend_result().await {
         eprintln!("power: sleeping: {error}");
     }
+}
+
+async fn suspend_result() -> zbus::Result<()> {
+    ManagerProxy::new(&zbus::Connection::system().await?)
+        .await?
+        .suspend(false)
+        .await
+}
+
+async fn hibernate() -> zbus::Result<()> {
+    ManagerProxy::new(&zbus::Connection::system().await?)
+        .await?
+        .hibernate(false)
+        .await
+}
+
+async fn power_off() -> zbus::Result<()> {
+    ManagerProxy::new(&zbus::Connection::system().await?)
+        .await?
+        .power_off(false)
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acts_once_per_discharge_at_the_critical_level() {
+        let sleep = Power {
+            critical_action: CriticalAction::Sleep,
+            ..Power::default()
+        };
+        let at = |percentage, discharging| Supply {
+            on_battery: discharging,
+            battery: Some((percentage, discharging)),
+        };
+        assert_eq!(critical(&sleep, at(6.0, true), false), (None, false));
+        assert_eq!(
+            critical(&sleep, at(5.0, true), false),
+            (Some((5.0, CriticalAction::Sleep)), true)
+        );
+        assert_eq!(critical(&sleep, at(4.0, true), true), (None, true));
+        assert_eq!(
+            critical(&sleep, at(4.0, false), true),
+            (None, false),
+            "plugging in starts it again"
+        );
+        assert_eq!(
+            critical(&Power::default(), at(2.0, true), false),
+            (None, false),
+            "today's default is only the warning"
+        );
+        assert_eq!(critical(&sleep, Supply::default(), false), (None, false));
+    }
 
     #[test]
     fn warns_once_per_discharge() {

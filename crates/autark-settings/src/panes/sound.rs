@@ -22,6 +22,9 @@ struct Sound {
     volume: gtk::Scale,
     volume_value: gtk::Label,
     mute: gtk::Switch,
+    /// Plays a chime on the default output.
+    test: gtk::Button,
+    mic_mute: gtk::Switch,
     outputs: gtk::Box,
     inputs: gtk::Box,
     /// The input rows, which go above the level row in the same group.
@@ -60,6 +63,8 @@ pub fn build() -> gtk::Widget {
         volume,
         volume_value,
         mute: gtk::Switch::new(),
+        test: ui::button("Play", |_| audio::play_anyway(audio::Effect::Alert)),
+        mic_mute: gtk::Switch::new(),
         outputs: ui::group(),
         inputs: ui::group(),
         input_rows: RefCell::default(),
@@ -86,6 +91,14 @@ pub fn build() -> gtk::Widget {
         .mute
         .update_property(&[gtk::accessible::Property::Label("Mute")]);
     group.append(&ui::row("Mute", None, &sound.mute));
+    sound
+        .test
+        .update_property(&[gtk::accessible::Property::Label("Play a test sound")]);
+    group.append(&ui::row(
+        "Test sound",
+        Some("A short chime on the chosen output"),
+        &sound.test,
+    ));
     let effects = config::get_bool(&config::read("sound"), "effects").unwrap_or(true);
     let status = ui::note("");
     status.add_css_class("error");
@@ -118,6 +131,13 @@ pub fn build() -> gtk::Widget {
         .update_property(&[gtk::accessible::Property::Label("Input volume")]);
     line.append(&sound.mic);
     sound.inputs.append(&ui::row("Input level", None, &line));
+    sound.mic_mute.set_valign(gtk::Align::Center);
+    sound
+        .mic_mute
+        .update_property(&[gtk::accessible::Property::Label("Mute microphone")]);
+    sound
+        .inputs
+        .append(&ui::row("Mute microphone", None, &sound.mic_mute));
     column.append(&ui::section("Input", None, &sound.inputs));
     ui::status_at_top(&column, &status);
 
@@ -211,6 +231,16 @@ impl Sound {
             glib::Propagation::Proceed
         });
         let sound = Rc::downgrade(self);
+        self.mic_mute.connect_state_set(move |_, on| {
+            if let Some(sound) = sound.upgrade()
+                && !sound.syncing.get()
+                && let Some(id) = sound.snapshot.borrow().default_input
+            {
+                wpctl(&["set-mute", &id.to_string(), if on { "1" } else { "0" }]);
+            }
+            glib::Propagation::Proceed
+        });
+        let sound = Rc::downgrade(self);
         self.level.set_draw_func(move |_, cr, _, height| {
             let Some(sound) = sound.upgrade() else { return };
             let look = theme::look();
@@ -238,6 +268,7 @@ impl Sound {
         let output = snapshot.output().and_then(|device| device.level);
         self.volume.set_sensitive(output.is_some());
         self.mute.set_sensitive(output.is_some());
+        self.test.set_sensitive(snapshot.default_output.is_some());
         if let Some(level) = output
             && self.pending.get().is_none()
         {
@@ -250,7 +281,9 @@ impl Sound {
             && self.pending.get().is_none()
         {
             self.mic.set_value(f64::from(level.volume) * 100.0);
+            self.mic_mute.set_active(level.muted);
         }
+        self.mic_mute.set_sensitive(input.is_some());
         self.syncing.set(false);
 
         let names = |devices: &[Device]| {
@@ -331,7 +364,9 @@ impl Sound {
         for widget in [
             self.volume.upcast_ref::<gtk::Widget>(),
             self.mute.upcast_ref(),
+            self.test.upcast_ref(),
             self.mic.upcast_ref(),
+            self.mic_mute.upcast_ref(),
         ] {
             widget.set_sensitive(false);
         }
