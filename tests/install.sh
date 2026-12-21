@@ -84,7 +84,7 @@ EOS
 chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE
 export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy"
 
 # ---- the repository ------------------------------------------------------------------------------------------------------------
@@ -132,14 +132,20 @@ mkrepo() { # dir
   git -C "$R" -c user.name=t -c user.email=t@t commit -q -m "fixture"
 }
 newhome() { H=$TMP/home.$1; rm -rf "$H"; mkdir -p "$H"; export HOME=$H; }
-# inst runs install.sh against a made-up root (FAKEROOT) whose /usr/bin holds the four shell UI files as the Gate wants them, so the
+# inst runs install.sh against a made-up root (FAKEROOT) whose /usr/bin holds every program as ./install.sh --root leaves it, so the
 # result does not depend on this machine's /usr/bin. rawinst runs it with no override at all.
 FAKEROOT=$TMP/fakeroot
 inst() { (cd "$R" && env AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT="$FAKEROOT" ./install.sh "$@" 2>&1); }
 rawinst() { (cd "$R" && ./install.sh "$@" 2>&1); }
-mkfakeroot() { # dir: /usr/bin with the four, root's (this user's, in a test) and 0755
+mkfakeroot() { # dir: /usr/bin with every program, root's (this user's, in a test) and 0755
   local b; mkdir -p "$1/usr/bin"
-  for b in autark-launcher autark-dock autark-notifyd autark-bar; do printf 'system %s\n' "$b" > "$1/usr/bin/$b"; chmod 755 "$1/usr/bin/$b"; done
+  mkdir -p "$1/var/lib/autark-tools"
+  { echo 'files = ['
+    for b in autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-settings autark-stats; do
+      printf 'system %s\n' "$b" > "$1/usr/bin/$b"; chmod 755 "$1/usr/bin/$b"
+      printf '  { path = "/usr/bin/%s", sha256 = "%s" },\n' "$b" "$(sha256sum < "$1/usr/bin/$b" | cut -d' ' -f1)"
+    done
+    echo ']'; } > "$1/var/lib/autark-tools/installed-root.toml"
 }
 mkfakeroot "$FAKEROOT"
 tree_of() { (cd "$1" && find . -mindepth 1 | sort); }
@@ -152,16 +158,19 @@ NOTBIN="$SHELLUI autark-init autark-init-test-payload autark-hw-helper autark-vp
 
 # ---- --dry-run changes nothing ---------------------------------------------------------------------------------------------------
 newhome dry
+mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"
+before=$(tree_of "$HOME")
 : > "$STUB_LOG/cargo.log"
 out=$(inst --dry-run); rc=$?
 check "dry-run: exits 0" 0 "$rc"
-check "dry-run: HOME stays empty" "" "$(tree_of "$HOME")"
+check "dry-run: HOME is unchanged" "$before" "$(tree_of "$HOME")"
 check "dry-run: no cargo ran" "" "$(cat "$STUB_LOG/cargo.log")"
 absent "dry-run: no target folder" "$R/target"
 has "dry-run: names the commit" "$out" "$SHA"
-has "dry-run: says it builds without autark-init" "$out" "cargo build --release --locked --workspace --exclude autark-init"
-for b in $UBIN; do has "dry-run: lists $b" "$out" "new      $b"; done
-for b in $NOTBIN; do lacks "dry-run: does not list $b as installed" "$(grep -E '^  (new|replace) ' <<< "$out")" " $b"; done
+for b in $UBIN $SHELLUI; do has "dry-run: $b comes from /usr/bin" "$out" "/usr/bin  $b"; done
+listed=$(grep -F '/usr/bin  ' <<< "$out" | awk '{ print "<" $2 ">" }')
+for b in $NOTBIN; do in_list_t=" $SHELLUI "; [[ $in_list_t == *" $b "* ]] && continue; lacks "dry-run: $b is not a program it lists" "$listed" "<$b>"; done
+has "dry-run: says it would move the old copy aside" "$out" "would move aside  autark-alpha"
 has "dry-run: a unit would be installed" "$out" "install  unit     ~/.config/systemd/user/autark-alpha.service"
 has "dry-run: a session D-Bus file would be installed" "$out" "install  dbus     ~/.local/share/dbus-1/services/org.autark.Alpha1.service"
 lacks "dry-run: root units are not planned for the user" "$out" "autark-hw-helper.service"
@@ -170,14 +179,12 @@ lacks "dry-run: the vpn helper's unit is not planned for the user" "$out" "autar
 lacks "dry-run: Vpn1 activation is not planned for the user" "$out" "org.autark.Vpn1"
 lacks "dry-run: netpolicy unit is not planned for the user" "$out" "autark-netpolicy.service"
 lacks "dry-run: configs are not planned" "$out" "00-example.toml"
-for b in $SHELLUI; do has "dry-run: $b comes from /usr/bin, not ~/.local/bin" "$out" "/usr/bin  $b"; done
-has "dry-run: says --root installs them" "$out" "install.sh --root"
 has "dry-run: says nothing is enabled" "$out" "enable   nothing (--enable would enable: autark-alpha.service autark-alpha.timer"
 has "dry-run: points at --root" "$out" "./install.sh --root"
 
 # ---- the first install -----------------------------------------------------------------------------------------------------------
 newhome one
-mkdir -p "$HOME/.config/autark" "$HOME/.config/wayfire" "$HOME/.config/systemd/user" "$HOME/.local/bin"
+mkdir -p "$HOME/.config/autark" "$HOME/.config/wayfire" "$HOME/.config/systemd/user" "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services"
 echo 'mine = 1' > "$HOME/.config/autark/bar.toml"; echo 'ai = true' > "$HOME/.config/autark/ai.toml"; echo 'plugins = x' > "$HOME/.config/wayfire.ini"
 echo 'old beta' > "$HOME/.local/bin/autark-beta"; chmod +x "$HOME/.local/bin/autark-beta"
 echo 'my backup' > "$HOME/.local/bin/autark-beta.bak-before-thing"
@@ -185,24 +192,26 @@ printf '[Service]\nExecStart=/my/own/beta\n' > "$HOME/.config/systemd/user/autar
 echo 'someone else' > "$HOME/.local/bin/autark-kith"
 echo 'dev launcher' > "$HOME/.local/bin/autark-launcher"; chmod +x "$HOME/.local/bin/autark-launcher"
 echo 'dev bar' > "$HOME/.local/bin/autark-bar"; chmod +x "$HOME/.local/bin/autark-bar"
+# a D-Bus file an earlier run installed, from when the programs lived in ~/.local/bin
+D=$HOME/.local/share/dbus-1/services/org.autark.Alpha1.service
+printf '# Installed by autark-tools install.sh (commit old); Exec points at %s.\n[D-BUS Service]\nName=org.autark.Alpha1\nExec=%s/autark-alpha daemon\n' "$HOME/.local/bin" "$HOME/.local/bin" > "$D"
+dbus_before=$(cat "$D")
 cfg_before=$(cd "$HOME" && find .config -type f | sort | xargs sha256sum)
 beta_unit_before=$(sha256sum < "$HOME/.config/systemd/user/autark-beta.service")
 : > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"
-export STUB_VER=1
 out=$(inst); rc=$?
 check "install: exits 0" 0 "$rc"
-has "install: cargo built the workspace without autark-init, locked, in the checkout" "$(cat "$STUB_LOG/cargo.log")" "cargo build --release --locked --workspace --exclude autark-init (in $R, target"
-for b in $UBIN; do
-  [ -x "$HOME/.local/bin/$b" ] && ok "install: $b is installed and executable" || bad "install: $b missing"
-done
-check "install: the new binary replaced the old one" "$(printf '\177ELF autark-beta v1')" "$(cat "$HOME/.local/bin/autark-beta")"
-for b in $NOTBIN; do absent "install: $b is not installed" "$HOME/.local/bin/$b"; done
-for b in $SHELLUI; do absent "install: $b is not in ~/.local/bin (PATH finds /usr/bin)" "$HOME/.local/bin/$b"; done
+check "install: builds nothing (the programs come from --root)" "" "$(cat "$STUB_LOG/cargo.log")"
+for b in $UBIN $SHELLUI; do absent "install: $b is not in ~/.local/bin (PATH finds /usr/bin)" "$HOME/.local/bin/$b"; done
+has "install: says it moved the old beta aside" "$out" "moved     autark-beta"
 has "install: says it moved the launcher copy aside" "$out" "moved     autark-launcher"
 has "install: the note says why" "$out" "/usr/bin/autark-launcher"
 lacks "install: nothing is said about a dock copy that was never there" "$out" "moved     autark-dock"
-check "install: the moved launcher is in the backup" "dev launcher" "$(cat "$HOME/.local/share/autark-tools/backup"/*/bin/autark-launcher)"
-has "install: the unit's ExecStart for a shell UI stays at /usr/bin" "$(cat "$HOME/.config/systemd/user/autark-shellui.service")" "ExecStart=/usr/bin/autark-bar --daemon"
+T=$HOME/.local/share/autark-tools
+RUN1=$(ls "$T/backup")
+check "install: one backup folder" 1 "$(wc -l <<< "$RUN1")"
+check "install: the old beta is in the backup" "old beta" "$(cat "$T/backup/$RUN1/bin/autark-beta")"
+check "install: the moved launcher is in the backup" "dev launcher" "$(cat "$T/backup/$RUN1/bin/autark-launcher")"
 check "install: someone else's binary is untouched" "someone else" "$(cat "$HOME/.local/bin/autark-kith")"
 check "install: a .bak file of the owner's is untouched" "my backup" "$(cat "$HOME/.local/bin/autark-beta.bak-before-thing")"
 cfg_after=$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' | sort | xargs sha256sum)
@@ -211,10 +220,14 @@ check "install: the owner's own unit is not overwritten" "$beta_unit_before" "$(
 has "install: says the existing unit was kept" "$out" "kept      ~/.config/systemd/user/autark-beta.service"
 u=$HOME/.config/systemd/user/autark-alpha.service
 exists "install: the user unit is installed" "$u"
-has "install: the unit's ExecStart points at ~/.local/bin" "$(cat "$u")" "ExecStart=$HOME/.local/bin/autark-alpha"
-lacks "install: the unit no longer names /usr/bin" "$(cat "$u")" "/usr/bin/"
-d=$HOME/.local/share/dbus-1/services/org.autark.Alpha1.service
-has "install: the session D-Bus file's Exec points at ~/.local/bin" "$(cat "$d")" "Exec=$HOME/.local/bin/autark-alpha daemon"
+has "install: the unit's ExecStart names /usr/bin, as shipped" "$(cat "$u")" "ExecStart=/usr/bin/autark-alpha"
+lacks "install: the unit names no ~/.local/bin" "$(cat "$u")" ".local/bin"
+has "install: the shell UI unit's ExecStart stays at /usr/bin" "$(cat "$HOME/.config/systemd/user/autark-shellui.service")" "ExecStart=/usr/bin/autark-bar --daemon"
+has "install: the earlier run's D-Bus file is pointed at /usr/bin" "$out" "pointed   ~/.local/share/dbus-1/services/org.autark.Alpha1.service at /usr/bin"
+has "install: its Exec names /usr/bin now" "$(cat "$D")" "Exec=/usr/bin/autark-alpha daemon"
+lacks "install: and no ~/.local/bin" "$(cat "$D")" ".local/bin"
+has "install: its first line says so" "$(head -n 1 "$D")" "Exec points at /usr/bin."
+check "install: how it was is in the backup" "$dbus_before" "$(cat "$T/backup/$RUN1/data/1")"
 exists "install: the timer is installed" "$HOME/.config/systemd/user/autark-alpha.timer"
 exists "install: the .desktop file is installed" "$HOME/.local/share/applications/autark-alpha.desktop"
 has "install: the .desktop file is verbatim" "$(cat "$HOME/.local/share/applications/autark-alpha.desktop")" "Exec=autark-alpha"
@@ -222,70 +235,52 @@ exists "install: the icon is installed" "$HOME/.local/share/icons/hicolor/scalab
 for f in autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service autark-netpolicy.service; do absent "install: $f is not a user unit" "$HOME/.config/systemd/user/$f"; done
 for f in org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service; do absent "install: $f is not a session D-Bus file" "$HOME/.local/share/dbus-1/services/$f"; done
 absent "install: the example config is not installed" "$HOME/.config/autark/reclaim.d"
-check "install: daemon-reload ran" "systemctl --user daemon-reload" "$(grep -c . "$STUB_LOG/systemctl.log" > /dev/null; cat "$STUB_LOG/systemctl.log")"
-lacks "install: nothing was enabled" "$(cat "$STUB_LOG/systemctl.log")" " enable"
-T=$HOME/.local/share/autark-tools
+check "install: daemon-reload ran" "systemctl --user daemon-reload" "$(cat "$STUB_LOG/systemctl.log")"
 has "installed.toml holds the commit sha" "$(cat "$T/installed.toml")" "commit = \"$SHA\""
-has "installed.toml lists a binary with its sha256" "$(cat "$T/installed.toml")" "{ name = \"autark-alpha\", sha256 = \"$(sha256sum < "$HOME/.local/bin/autark-alpha" | cut -d' ' -f1)\" }"
-RUN1=$(ls "$T/backup")
-check "install: one backup folder" 1 "$(wc -l <<< "$RUN1")"
-check "install: the old binary is in the backup" "old beta" "$(cat "$T/backup/$RUN1/bin/autark-beta")"
-has "install: the manifest says what was backed up and what is new" "$(cat "$T/backup/$RUN1/manifest")" "bin	autark-beta	"
+has "install: the manifest has the move" "$(cat "$T/backup/$RUN1/manifest")" "shadow	autark-beta	"
+has "install: the manifest has the repoint" "$(cat "$T/backup/$RUN1/manifest")" "repoint	$D	"
 has "install: the manifest has the commit" "$(cat "$T/backup/$RUN1/manifest")" "commit	$SHA"
-check "install: no temp files are left in ~/.local/bin" "" "$(ls -A "$HOME/.local/bin" | grep -E '\.(new|rb)\.' || true)"
+check "install: no temp files are left" "" "$(find "$HOME" -name '.*.new.*' -o -name '.*.rb.*')"
 
 # ---- --list --------------------------------------------------------------------------------------------------------------------
 out=$(inst --list)
 has "list: the commit" "$out" "commit $SHA"
-has "list: a binary is still the installed build" "$out" "ok       autark-alpha"
-has "list: counts" "$out" "5 in all: 5 still the installed build, 0 changed since, 0 missing"
-has "list: the backup is offered" "$out" "$RUN1  1 replaced, 4 new; can be rolled back"
-has "list: root pieces are not installed yet" "$out" "root pieces: not installed"
+lacks "list: no binaries of its own any more" "$out" "in all:"
+has "list: the backup is offered" "$out" "$RUN1  3 moved aside, 1 pointed at /usr/bin; can be rolled back"
+has "list: the root pieces are listed" "$out" "ok       /usr/bin/autark-alpha"
 
-# ---- a second install, a newer build ---------------------------------------------------------------------------------------------
+# ---- a second install changes nothing ----------------------------------------------------------------------------------------------
 sleep 1
-export STUB_VER=2
 out=$(inst); rc=$?
 check "second install: exits 0" 0 "$rc"
-check "second install: binaries are the new build" "$(printf '\177ELF autark-alpha v2')" "$(cat "$HOME/.local/bin/autark-alpha")"
+lacks "second install: moves nothing" "$out" "moved"
+lacks "second install: points nothing" "$out" "pointed"
+has "second install: units that are there are kept" "$out" "kept      ~/.config/systemd/user/autark-alpha.service"
+has "second install: and the D-Bus file it pointed" "$out" "kept      ~/.local/share/dbus-1/services/org.autark.Alpha1.service"
 RUN2=$(ls "$T/backup" | sort | tail -n 1)
 check "second install: a second backup folder" 2 "$(ls "$T/backup" | wc -l)"
-check "second install: the v1 binary is in the backup" "$(printf '\177ELF autark-alpha v1')" "$(cat "$T/backup/$RUN2/bin/autark-alpha")"
-has "second install: units that are there are kept" "$out" "kept      ~/.config/systemd/user/autark-alpha.service"
-# a run that changes nothing leaves no replaced binaries to back up
-sleep 1
-out=$(inst)
-has "third install (same build): says same" "$out" "same      autark-alpha"
-RUN3=$(ls "$T/backup" | sort | tail -n 1)
-check "third install: nothing in its backup" "" "$(ls -A "$T/backup/$RUN3/bin")"
 
 # ---- --rollback ----------------------------------------------------------------------------------------------------------------
 out=$(inst --rollback --dry-run)
-has "rollback --dry-run: says it would do nothing yet" "$out" "nothing is changed"
-check "rollback --dry-run: the binary is untouched" "$(printf '\177ELF autark-alpha v2')" "$(cat "$HOME/.local/bin/autark-alpha")"
+has "rollback --dry-run: says it changes nothing" "$out" "nothing is changed"
 out=$(inst --rollback); rc=$?
 check "rollback of the no-change run: exits 0" 0 "$rc"
-has "rollback of the no-change run: names the run" "$out" "rolled back $RUN3"
-check "rollback of the no-change run: v2 is still there" "$(printf '\177ELF autark-alpha v2')" "$(cat "$HOME/.local/bin/autark-alpha")"
-out=$(inst --rollback); rc=$?
-check "rollback (default: newest not rolled back): exits 0" 0 "$rc"
-has "rollback: it picks the second run" "$out" "rolled back $RUN2"
-check "rollback: the v1 binaries are back" "$(printf '\177ELF autark-alpha v1')" "$(cat "$HOME/.local/bin/autark-alpha")"
+has "rollback of the no-change run: names the run" "$out" "rolled back $RUN2"
+has "rollback of the no-change run: the D-Bus file still names /usr/bin" "$(cat "$D")" "Exec=/usr/bin/autark-alpha daemon"
 out=$(inst --rollback "$RUN2"); rc=$?
 check "rollback: a run cannot be rolled back twice" 1 "$rc"
 has "rollback: and says so" "$out" "already rolled back"
-# the owner edits a binary after the first install: rolling the first install back leaves it alone
-echo 'edited by the owner' > "$HOME/.local/bin/autark-stats"
+# the owner edits a unit after the first install: rolling the first install back leaves it alone
+echo '# mine now' >> "$u"
 out=$(inst --rollback "$RUN1"); rc=$?
 check "rollback of the first run: exits 0" 0 "$rc"
-check "rollback: the replaced binary is the owner's old one" "old beta" "$(cat "$HOME/.local/bin/autark-beta")"
+check "rollback: the old beta is back" "old beta" "$(cat "$HOME/.local/bin/autark-beta")"
 check "rollback: the moved launcher is back in ~/.local/bin" "dev launcher" "$(cat "$HOME/.local/bin/autark-launcher")"
 check "rollback: and the moved bar" "dev bar" "$(cat "$HOME/.local/bin/autark-bar")"
-absent "rollback: a binary that was new is removed" "$HOME/.local/bin/autark-alpha"
-check "rollback: a binary the owner changed since is left alone" "edited by the owner" "$(cat "$HOME/.local/bin/autark-stats")"
-has "rollback: and says so" "$out" "left alone (changed since): autark-stats"
-absent "rollback: the unit it created is removed" "$HOME/.config/systemd/user/autark-alpha.service"
-absent "rollback: the D-Bus file it created is removed" "$HOME/.local/share/dbus-1/services/org.autark.Alpha1.service"
+check "rollback: the D-Bus file points at ~/.local/bin again" "$dbus_before" "$(cat "$D")"
+has "rollback: and says so" "$out" "pointed at ~/.local/bin again"
+exists "rollback: a unit the owner changed since is left" "$u"
+has "rollback: and it says so" "$out" "left alone (changed since): ~/.config/systemd/user/autark-alpha.service"
 absent "rollback: the .desktop file it created is removed" "$HOME/.local/share/applications/autark-alpha.desktop"
 check "rollback: the owner's unit is still the owner's" "$beta_unit_before" "$(sha256sum < "$HOME/.config/systemd/user/autark-beta.service")"
 check "rollback: the owner's config is still byte-identical" "$(grep -v systemd <<< "$cfg_before")" "$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' | sort | xargs sha256sum)"
@@ -295,17 +290,34 @@ out=$(inst --rollback); rc=$?
 check "rollback with nothing left: refuses" 1 "$rc"
 has "rollback with nothing left: says so" "$out" "nothing to roll back"
 
-# a shell UI copy stays where it is until /usr/bin has the root-owned plain file the Gate wants (else the shell would find the old build)
+# a copy stays where it is until /usr/bin has the root-owned plain file (else the shell would find an older build, or none)
 newhome shadow
-mkdir -p "$HOME/.local/bin"; echo 'dev dock' > "$HOME/.local/bin/autark-dock"; chmod +x "$HOME/.local/bin/autark-dock"
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services"
+echo 'dev dock' > "$HOME/.local/bin/autark-dock"; chmod +x "$HOME/.local/bin/autark-dock"
+echo 'dev alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
+D=$HOME/.local/share/dbus-1/services/org.autark.Alpha1.service
+printf '# Installed by autark-tools install.sh (commit old); Exec points at %s.\n[D-BUS Service]\nName=org.autark.Alpha1\nExec=%s/autark-alpha daemon\n' "$HOME/.local/bin" "$HOME/.local/bin" > "$D"
+dbus_before=$(cat "$D")
 out=$(FAKEROOT=$TMP/emptyroot inst); rc=$?
 check "shadow, nothing in /usr/bin: exits 0" 0 "$rc"
-has "shadow, nothing in /usr/bin: warns that /usr/bin has no dock yet" "$out" "no /usr/bin/autark-dock"
-has "shadow, nothing in /usr/bin: and says what to run" "$out" "approvals are refused until ./install.sh --root is run, then ./install.sh again"
+has "shadow, nothing in /usr/bin: says /usr/bin has no dock yet" "$out" "no /usr/bin/autark-dock yet"
+has "shadow, nothing in /usr/bin: and says what to run" "$out" "run ./install.sh --root, then ./install.sh again"
 check "shadow, nothing in /usr/bin: the dock copy stays" "dev dock" "$(cat "$HOME/.local/bin/autark-dock")"
-lacks "shadow, nothing in /usr/bin: nothing is moved" "$out" "moved     autark-dock"
+check "shadow, nothing in /usr/bin: the alpha copy stays" "dev alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
+lacks "shadow, nothing in /usr/bin: nothing is moved" "$out" "moved"
+check "shadow, nothing in /usr/bin: the D-Bus file still runs the copy" "$dbus_before" "$(cat "$D")"
 out=$(FAKEROOT=$TMP/emptyroot inst --dry-run)
 has "shadow: dry-run says it would keep the dock copy" "$out" "would keep        autark-dock"
+# an older root-owned copy in /usr/bin (from the OS image, say) is not the build --root installed: the copy here stays
+OLDROOT=$TMP/oldroot; rm -rf "$OLDROOT"; mkfakeroot "$OLDROOT"; echo 'october dock' > "$OLDROOT/usr/bin/autark-dock"; chmod 755 "$OLDROOT/usr/bin/autark-dock"
+out=$(FAKEROOT=$OLDROOT inst --dry-run)
+has "shadow, an older /usr/bin copy: says why it keeps the copy" "$out" "would keep        autark-dock in ~/.local/bin (/usr/bin/autark-dock is not the build ./install.sh --root installed)"
+check "shadow, an older /usr/bin copy: the dock copy stays" "dev dock" "$(cat "$HOME/.local/bin/autark-dock")"
+# with a good /usr/bin a dry run says what it would do, and does nothing
+out=$(inst --dry-run)
+has "shadow: dry-run says it would move the dock copy" "$out" "would move aside  autark-dock"
+has "shadow: dry-run says it would point the D-Bus file" "$out" "point    dbus     ~/.local/share/dbus-1/services/org.autark.Alpha1.service"
+check "shadow: dry-run left it" "dev dock" "$(cat "$HOME/.local/bin/autark-dock")"
 for kind in writable link; do
   BADROOT=$TMP/badroot.$kind; rm -rf "$BADROOT"; mkfakeroot "$BADROOT"
   case $kind in
@@ -313,16 +325,37 @@ for kind in writable link; do
     link) rm "$BADROOT/usr/bin/autark-dock"; ln -s autark-bar "$BADROOT/usr/bin/autark-dock"; want="a link" ;;
   esac
   out=$(FAKEROOT=$BADROOT inst)
-  has "shadow, /usr/bin copy $kind: warns, with the reason" "$out" "/usr/bin/autark-dock is $want"
+  has "shadow, /usr/bin copy $kind: says so, with the reason" "$out" "/usr/bin/autark-dock is $want"
   check "shadow, /usr/bin copy $kind: the dock copy stays" "dev dock" "$(cat "$HOME/.local/bin/autark-dock")"
 done
-# with a good /usr/bin the copy is moved aside, and a dry run only says so
-out=$(inst --dry-run)
-has "shadow: dry-run says it would move the dock copy" "$out" "would move aside  autark-dock"
-check "shadow: dry-run left it" "dev dock" "$(cat "$HOME/.local/bin/autark-dock")"
+# with a good /usr/bin the copies are moved aside, and a dry run only says so
 out=$(inst)
 has "shadow: with root's file in /usr/bin the copy is moved aside" "$out" "moved     autark-dock"
 absent "shadow: and is gone from ~/.local/bin" "$HOME/.local/bin/autark-dock"
+has "shadow: the D-Bus file now names /usr/bin" "$(cat "$D")" "Exec=/usr/bin/autark-alpha daemon"
+
+# a copy that a file of the owner's still runs by its ~/.local/bin path stays, and the run says which file
+newhome inuse
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services" "$HOME/.config"
+echo 'dev alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
+echo 'dev beta' > "$HOME/.local/bin/autark-beta"; chmod +x "$HOME/.local/bin/autark-beta"
+printf '[D-BUS Service]\nName=org.autark.Mine1\nExec=%s/autark-alpha daemon\n' "$HOME/.local/bin" > "$HOME/.local/share/dbus-1/services/org.autark.Mine1.service"
+printf '[command]\ncommand_beta = %s/autark-beta\n' "$HOME/.local/bin" > "$HOME/.config/wayfire.ini"
+wf_before=$(cat "$HOME/.config/wayfire.ini")
+out=$(inst --dry-run)
+has "in use: dry-run says the alpha copy would stay" "$out" "would keep        autark-alpha in ~/.local/bin (~/.local/share/dbus-1/services/org.autark.Mine1.service still runs it from there)"
+out=$(inst); rc=$?
+check "in use: exits 0" 0 "$rc"
+check "in use: the copy a D-Bus file of the owner's runs stays" "dev alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
+has "in use: and the run names that file" "$out" "kept      autark-alpha in ~/.local/bin (~/.local/share/dbus-1/services/org.autark.Mine1.service still runs it from there)"
+check "in use: the copy wayfire.ini runs stays" "dev beta" "$(cat "$HOME/.local/bin/autark-beta")"
+has "in use: and the run names wayfire.ini" "$out" "(~/.config/wayfire.ini still runs it from there)"
+check "in use: wayfire.ini is untouched" "$wf_before" "$(cat "$HOME/.config/wayfire.ini")"
+has "in use: says what to do" "$out" "point those at /usr/bin/<name>, then run ./install.sh again"
+sed -i "s#$HOME/.local/bin/#/usr/bin/#" "$HOME/.config/wayfire.ini" "$HOME/.local/share/dbus-1/services/org.autark.Mine1.service"
+out=$(inst)
+has "in use, once pointed at /usr/bin: alpha is moved aside" "$out" "moved     autark-alpha"
+has "in use, once pointed at /usr/bin: beta too" "$out" "moved     autark-beta"
 
 # ---- --enable, and a rollback that disables ------------------------------------------------------------------------------------
 newhome en
@@ -340,24 +373,12 @@ absent "enable: rollback leaves it disabled" "$STUB_LOG/enabled/autark-alpha.ser
 # ---- failures leave things as they were ------------------------------------------------------------------------------------------
 newhome fail
 mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
-out=$(export STUB_CARGO_FAIL=1; inst); rc=$?
-check "failed build: install.sh fails" 1 "$rc"
-has "failed build: says nothing was installed" "$out" "the build failed; nothing was installed"
-check "failed build: the old binary is untouched" "old alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
-absent "failed build: no backup folder" "$HOME/.local/share/autark-tools/backup"
-rm -rf "$R/target"
-out=$(export STUB_SKIP=autark-stats; inst); rc=$?
-check "a binary the build did not make: install.sh fails" 1 "$rc"
-has "a missing binary: names it" "$out" "the build did not make: autark-stats"
-check "a missing binary: nothing was installed" "old alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
-absent "a missing binary: no new binary" "$HOME/.local/bin/autark-beta"
 # --enable fails after the files are in place: the run puts everything back by itself
 rm -rf "$STUB_LOG/enabled"
 out=$(export STUB_ENABLE_FAIL=1; inst --enable); rc=$?
 check "failure after the install: install.sh fails" 1 "$rc"
 has "failure after the install: rolls back by itself" "$out" "rolling back"
-check "failure after the install: the owner's binary is back" "old alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
-absent "failure after the install: the new binaries are gone" "$HOME/.local/bin/autark-beta"
+check "failure after the install: the moved copy is back" "old alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
 absent "failure after the install: the unit is gone" "$HOME/.config/systemd/user/autark-alpha.service"
 
 # ---- guards --------------------------------------------------------------------------------------------------------------------
@@ -437,7 +458,15 @@ check "root run: the unit is the commit's" "$(git -C "$R" show HEAD:crates/autar
 absent "root run: netpolicy is not installed" "$RFS/usr/lib/systemd/system/autark-netpolicy.service"
 absent "root run: fingerprint-sudo is not installed" "$RFS/usr/libexec/autark/autark-fingerprint-sudo"
 cl=$(cat "$STUB_LOG/cargo.log")
-has "root run: cargo ran --locked" "$cl" "cargo build --release --locked -p autark-hw-helper -p autark-vpn-helper -p autark-stats -p autark-settings -p autark-launcher -p autark-dock -p autark-notifyd -p autark-bar --bin autark-hw-helper --bin autark-vpn-helper --bin autark-stats-power --bin autark-settings-helper --bin autark-launcher --bin autark-dock --bin autark-notifyd --bin autark-bar"
+has "root run: cargo ran --locked, every program but autark-init" "$cl" "cargo build --release --locked --workspace --exclude autark-init"
+for b in $UBIN; do
+  check "root run: /usr/bin/$b is the sandbox's build" "$(printf '\177ELF %s v7' "$b")" "$(cat "$RFS/usr/bin/$b")"
+  check "root run: /usr/bin/$b is mode 755" 755 "$(stat -c %a "$RFS/usr/bin/$b")"
+done
+has "root run: says to run ./install.sh next" "$out" "Then, as yourself: ./install.sh"
+for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-fingerprint-sudo autark-netpolicy autark-splash-font autark-init autark-init-test-payload; do
+  absent "root run: $b is not put in /usr/bin" "$RFS/usr/bin/$b"
+done
 has "root run: in the unpacked archive, under the temp state folder" "$cl" "(in $RFS/var/lib/autark-tools/src."
 sr=$(cat "$STUB_LOG/systemd-run.log")
 for prop in DynamicUser=yes NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes CapabilityBoundingSet= StateDirectory=autark-tools-build; do

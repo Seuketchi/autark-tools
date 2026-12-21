@@ -48,6 +48,14 @@ jobs:
               cargo test -p autark-sandbox --locked --no-fail-fast --bins
             '
 
+  install-script:
+    name: install-script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh against a throwaway repository and a temp HOME
+        run: bash tests/install.sh
+
   secrets:
     name: secrets
     runs-on: ubuntu-latest
