@@ -134,6 +134,11 @@ pub fn sound_icon(volume: f32, muted: bool) -> &'static str {
 }
 
 /// A screen is never put below 5 % (it looks off): the percentage for a slider position from 0 to 1.
+/// Whether moving the sound level to `position` (0 to 1) unmutes it: a muted output dragged above zero is unmuted.
+pub fn unmute_on_drag(muted: bool, position: f64) -> bool {
+    muted && position > 0.0
+}
+
 pub fn display_percent(position: f64) -> f64 {
     (position * 100.0).clamp(5.0, 100.0)
 }
@@ -154,6 +159,13 @@ pub fn play_icon(playing: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dragging_a_muted_level_up_unmutes_it_and_dragging_to_zero_does_not() {
+        assert!(super::unmute_on_drag(true, 0.4));
+        assert!(!super::unmute_on_drag(true, 0.0));
+        assert!(!super::unmute_on_drag(false, 0.4));
+    }
+
     use super::*;
 
     #[test]

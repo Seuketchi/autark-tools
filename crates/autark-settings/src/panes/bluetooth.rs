@@ -34,6 +34,8 @@ struct Bluetooth {
     busy: RefCell<Vec<String>>,
     later: ui::Debounce,
     shown: Cell<bool>,
+    /// Drawn from a reading at least once, so a reading the same as the last can be skipped.
+    drawn: Cell<bool>,
 }
 
 pub fn build() -> gtk::Widget {
@@ -54,6 +56,7 @@ pub fn build() -> gtk::Widget {
         busy: RefCell::default(),
         later: ui::Debounce::default(),
         shown: Cell::new(false),
+        drawn: Cell::new(false),
     });
     column.append(&bluetooth.top);
     column.append(&bluetooth.lists);
@@ -91,9 +94,12 @@ impl Bluetooth {
         let watched = bluez::watch(&connection, move || {
             if let Some(bluetooth) = weak.upgrade() {
                 let again = bluetooth.clone();
-                bluetooth.later.run(Duration::from_millis(150), move || {
-                    glib::spawn_future_local(async move { again.update().await });
-                });
+                // At most twice a second, even where devices nearby never stop changing.
+                bluetooth
+                    .later
+                    .at_most(Duration::from_millis(500), move || {
+                        glib::spawn_future_local(async move { again.update().await });
+                    });
             }
         })
         .await;
@@ -119,8 +125,13 @@ impl Bluetooth {
                     .adapter
                     .as_ref()
                     .is_some_and(|adapter| adapter.powered);
+                // The same reading again is not drawn again, so a button is not rebuilt under a press.
+                let same = self.drawn.get() && *self.snapshot.borrow() == snapshot;
                 *self.snapshot.borrow_mut() = snapshot;
-                self.render();
+                if !same {
+                    self.render();
+                    self.drawn.set(true);
+                }
                 if !self.agent.get() {
                     self.listen(&connection).await;
                 }
@@ -131,6 +142,7 @@ impl Bluetooth {
             }
             Err(error) => {
                 self.agent.set(false);
+                self.drawn.set(false);
                 *self.snapshot.borrow_mut() = Snapshot::default();
                 self.unavailable(&bus::message(error, bluez::DAEMON));
             }

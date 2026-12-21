@@ -7,7 +7,7 @@ use async_channel::{Receiver, Sender};
 use futures_util::StreamExt;
 use zbus::{ObjectPath, OwnedObjectPath};
 
-use super::{Command, Network, Update, Wifi, bars_from_dbm, changes, never, sorted};
+use super::{Command, Ended, Failed, Network, Update, Wifi, bars_from_dbm, changes, never, sorted};
 
 const SERVICE: &str = "net.connman.iwd";
 const SIGNAL_AGENT: &str = "/org/autark/Bar/SignalLevel";
@@ -64,6 +64,14 @@ trait Network {
 }
 
 #[zbus::proxy(
+    interface = "net.connman.iwd.KnownNetwork",
+    default_service = "net.connman.iwd"
+)]
+trait KnownNetwork {
+    fn forget(&self) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
     interface = "net.connman.iwd.AgentManager",
     default_service = "net.connman.iwd",
     default_path = "/net/connman/iwd"
@@ -105,12 +113,12 @@ impl PassphraseAgent {
     fn release(&self) {}
 }
 
-/// Returns `Ok(false)` when iwd isn't running, so the caller can try NetworkManager.
-pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::Result<bool> {
+/// Ends with [`Ended::NotRunning`] when iwd isn't running, so the caller can try NetworkManager.
+pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::Result<Ended> {
     let connection = zbus::Connection::system().await?;
     let bus = zbus::fdo::DBusProxy::new(&connection).await?;
     if !bus.name_has_owner(SERVICE.try_into()?).await? {
-        return Ok(false);
+        return Ok(Ended::NotRunning);
     }
     let objects = zbus::fdo::ObjectManagerProxy::builder(&connection)
         .destination(SERVICE)
@@ -129,8 +137,7 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
         })
         .map(|(path, _)| path);
     let Some(path) = device else {
-        let _ = updates.send(Update::Status(Wifi::Unavailable)).await;
-        return Ok(true);
+        return Ok(Ended::NoDevice);
     };
     let device = DeviceProxy::builder(&connection)
         .path(path.clone())
@@ -202,7 +209,7 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
             },
         };
         if updates.send(Update::Status(status)).await.is_err() {
-            return Ok(true);
+            return Ok(Ended::Closed);
         }
         futures_util::select! {
             _ = powered.next() => {}
@@ -223,7 +230,7 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
             new = received_levels.next() => level = new.unwrap_or(level),
             command = commands.next() => {
                 let Some(command) = command else {
-                    return Ok(true);
+                    return Ok(Ended::Closed);
                 };
                 match command {
                     Command::SetPowered(on) => {
@@ -239,14 +246,29 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
                         }
                     }
                     Command::Connect { id, passphrase: given } => {
-                        *passphrase.lock().unwrap() = given;
                         let proxy = network(&connection, OwnedObjectPath::try_from(id.as_str())?).await?;
+                        let name = proxy.name().await.unwrap_or_else(|_| id.clone());
+                        let _ = updates.send(Update::Joining(name.clone())).await;
+                        // A new password for a network joined before replaces the saved one: iwd asks the agent
+                        // only for a network it doesn't know.
+                        if given.is_some() {
+                            let _ = forget(&connection, &proxy).await;
+                        }
+                        *passphrase.lock().unwrap() = given;
                         if let Err(err) = proxy.connect().await {
-                            let name = proxy.name().await.unwrap_or(id);
                             eprintln!("wifi: joining {name}: {err}");
-                            let _ = updates.send(Update::Failed(name)).await;
+                            let _ = updates.send(Update::Failed(Failed { id, name })).await;
                         }
                         passphrase.lock().unwrap().take();
+                    }
+                    Command::Forget { id } => {
+                        let proxy = network(&connection, OwnedObjectPath::try_from(id.as_str())?).await?;
+                        if let Err(err) = forget(&connection, &proxy).await {
+                            eprintln!("wifi: forgetting {id}: {err}");
+                        }
+                        if let Some(station) = &station {
+                            let _ = updates.send(Update::Networks(networks(&connection, station).await?)).await;
+                        }
                     }
                 }
             }
@@ -261,21 +283,40 @@ async fn network(
     NetworkProxy::builder(connection).path(path).build().await
 }
 
+/// Forgets a network joined before, with its saved password; a network not known is left as it is.
+async fn forget(connection: &zbus::Connection, network: &NetworkProxy<'_>) -> zbus::Result<()> {
+    let Ok(known) = network.known_network().await else {
+        return Ok(());
+    };
+    KnownNetworkProxy::builder(connection)
+        .path(known)
+        .build()
+        .await?
+        .forget()
+        .await
+}
+
 async fn networks(
     connection: &zbus::Connection,
     station: &StationProxy<'_>,
 ) -> zbus::Result<Vec<Network>> {
     let mut found = Vec::new();
     for (path, signal) in station.get_ordered_networks().await? {
-        let proxy = network(connection, path.clone()).await?;
-        found.push(Network {
-            id: path.to_string(),
-            name: proxy.name().await?,
-            bars: bars_from_dbm(signal),
-            secured: proxy.kind().await? != "open",
-            known: proxy.known_network().await.is_ok(),
-            connected: proxy.connected().await?,
-        });
+        // A network that goes away while the list is read is left out, not the end of the list.
+        let read = async {
+            let proxy = network(connection, path.clone()).await?;
+            zbus::Result::Ok(Network {
+                id: path.to_string(),
+                name: proxy.name().await?,
+                bars: bars_from_dbm(signal),
+                secured: proxy.kind().await? != "open",
+                known: proxy.known_network().await.is_ok(),
+                connected: proxy.connected().await?,
+            })
+        };
+        if let Ok(network) = read.await {
+            found.push(network);
+        }
     }
     Ok(sorted(found))
 }

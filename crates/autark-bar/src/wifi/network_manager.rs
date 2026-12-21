@@ -7,7 +7,9 @@ use async_channel::{Receiver, Sender};
 use futures_util::StreamExt;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
-use super::{Command, Network, Update, Wifi, bars_from_strength, changes, never, sorted};
+use super::{
+    Command, Ended, Failed, Network, Update, Wifi, bars_from_strength, changes, never, sorted,
+};
 
 const SERVICE: &str = "org.freedesktop.NetworkManager";
 const WIFI_DEVICE: u32 = 2;
@@ -52,6 +54,7 @@ trait Settings {
 )]
 trait Connection {
     fn get_settings(&self) -> zbus::Result<HashMap<String, HashMap<String, OwnedVariant>>>;
+    fn delete(&self) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -100,13 +103,12 @@ struct Backend {
     wireless: WirelessProxy<'static>,
 }
 
-/// Returns `Ok(false)` when NetworkManager isn't running.
-pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::Result<bool> {
+/// Ends with [`Ended::NotRunning`] when NetworkManager isn't running.
+pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::Result<Ended> {
     let connection = zbus::Connection::system().await?;
     let bus = zbus::fdo::DBusProxy::new(&connection).await?;
     if !bus.name_has_owner(SERVICE.try_into()?).await? {
-        let _ = updates.send(Update::Status(Wifi::Unavailable)).await;
-        return Ok(false);
+        return Ok(Ended::NotRunning);
     }
     let manager = NetworkManagerProxy::new(&connection).await?;
     let mut device = None;
@@ -121,8 +123,7 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
         }
     }
     let Some(device) = device else {
-        let _ = updates.send(Update::Status(Wifi::Unavailable)).await;
-        return Ok(true);
+        return Ok(Ended::NoDevice);
     };
     let wireless = WirelessProxy::builder(&connection)
         .path(device.clone())
@@ -164,7 +165,7 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
             watched = None;
         }
         if updates.send(Update::Status(status)).await.is_err() {
-            return Ok(true);
+            return Ok(Ended::Closed);
         }
         futures_util::select! {
             _ = access_points.next() => {
@@ -177,7 +178,7 @@ pub async fn run(updates: Sender<Update>, commands: Receiver<Command>) -> zbus::
             _ = strengths.next() => {}
             command = commands.next() => match command {
                 Some(command) => backend.handle(command, &updates).await?,
-                None => return Ok(true),
+                None => return Ok(Ended::Closed),
             },
         }
     }
@@ -207,10 +208,18 @@ impl Backend {
                 }
             }
             Command::Connect { id, passphrase } => {
+                let _ = updates.send(Update::Joining(id.clone())).await;
                 if let Err(err) = self.connect(&id, passphrase).await {
                     eprintln!("wifi: joining {id}: {err}");
-                    let _ = updates.send(Update::Failed(id)).await;
+                    let name = id.clone();
+                    let _ = updates.send(Update::Failed(Failed { id, name })).await;
                 }
+            }
+            Command::Forget { id } => {
+                if let Err(err) = self.forget(&id).await {
+                    eprintln!("wifi: forgetting {id}: {err}");
+                }
+                let _ = updates.send(Update::Networks(self.networks().await?)).await;
             }
         }
         Ok(())
@@ -226,6 +235,10 @@ impl Backend {
                 .activate_connection(&saved, &self.device, &none)
                 .await?;
             return Ok(());
+        }
+        // A new password for a network joined before replaces the saved one.
+        if passphrase.is_some() {
+            self.forget(ssid).await?;
         }
         let mut strongest = None;
         for path in self.wireless.get_all_access_points().await? {
@@ -254,6 +267,19 @@ impl Backend {
             .add_and_activate_connection(settings, &self.device, &access_point)
             .await?;
         Ok(())
+    }
+
+    /// Deletes the saved connection for `ssid`, if there is one.
+    async fn forget(&self, ssid: &str) -> zbus::Result<()> {
+        let Some(saved) = self.saved_connections().await?.remove(ssid.as_bytes()) else {
+            return Ok(());
+        };
+        ConnectionProxy::builder(&self.connection)
+            .path(saved)
+            .build()
+            .await?
+            .delete()
+            .await
     }
 
     /// Saved Wi-Fi connections by SSID.
@@ -287,8 +313,18 @@ impl Backend {
         let active = self.wireless.active_access_point().await?;
         let mut networks = Vec::new();
         for path in self.wireless.get_all_access_points().await? {
-            let access_point = self.access_point(path.clone()).await?;
-            let ssid = access_point.ssid().await?;
+            // An access point that goes away while the list is read is left out, not the end of the list.
+            let read = async {
+                let access_point = self.access_point(path.clone()).await?;
+                let ssid = access_point.ssid().await?;
+                let secured = access_point.flags().await? & 1 != 0
+                    || access_point.wpa_flags().await? != 0
+                    || access_point.rsn_flags().await? != 0;
+                zbus::Result::Ok((ssid, access_point.strength().await?, secured))
+            };
+            let Ok((ssid, strength, secured)) = read.await else {
+                continue;
+            };
             if ssid.is_empty() {
                 continue;
             }
@@ -296,10 +332,8 @@ impl Backend {
             networks.push(Network {
                 id: name.clone(),
                 name,
-                bars: bars_from_strength(access_point.strength().await?),
-                secured: access_point.flags().await? & 1 != 0
-                    || access_point.wpa_flags().await? != 0
-                    || access_point.rsn_flags().await? != 0,
+                bars: bars_from_strength(strength),
+                secured,
                 known: saved.contains(&ssid),
                 connected: path == active,
             });
