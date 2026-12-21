@@ -24,6 +24,7 @@ use autark_common::motion::{self as shared, Drive};
 
 use super::motion::{self, Fade, Motion, Size};
 use super::state::Mode;
+use gtk4_layer_shell::KeyboardMode;
 
 /// The diameter of a satellite.
 pub const SATELLITE: i32 = 44;
@@ -44,9 +45,21 @@ pub type InputRect = (i32, i32, i32, i32);
 /// Told the window's width and the rectangles that take the pointer.
 type TakingFn = Box<dyn Fn(i32, &[InputRect])>;
 
-/// The surface that catches a click outside the Island is wanted exactly while a card is open.
-pub fn outside_wanted(mode: Mode) -> bool {
-    mode == Mode::Expanded
+/// The surface that catches a click outside the Island is wanted exactly while a card is open, and not while a page's
+/// file dialog is: that is a window of its own, under the surface, and its clicks would close the card.
+pub fn outside_wanted(mode: Mode, dialog: bool) -> bool {
+    mode == Mode::Expanded && !dialog
+}
+
+/// The keyboard is the open card's, however it was opened, and nobody else's: the keys typed go into it whatever the
+/// pointer does. Closed, the Island takes no key, so the next one goes to the window behind. A page's file dialog takes
+/// the keys while it is open.
+pub fn keyboard_wanted(mode: Mode, dialog: bool) -> KeyboardMode {
+    if mode == Mode::Expanded && !dialog {
+        KeyboardMode::Exclusive
+    } else {
+        KeyboardMode::None
+    }
 }
 
 /// Where the satellites float: stacked pairs on the left and the right of the card (the first of each pair on top), and one
@@ -641,9 +654,29 @@ mod tests {
 
     #[test]
     fn the_catcher_is_wanted_exactly_while_a_card_is_open() {
-        assert!(outside_wanted(Mode::Expanded));
-        assert!(!outside_wanted(Mode::Strip));
-        assert!(!outside_wanted(Mode::Rest));
+        assert!(outside_wanted(Mode::Expanded, false));
+        assert!(!outside_wanted(Mode::Strip, false));
+        assert!(!outside_wanted(Mode::Rest, false));
+        assert!(
+            !outside_wanted(Mode::Expanded, true),
+            "a file dialog is under it: its clicks are not clicks outside"
+        );
+    }
+
+    #[test]
+    fn the_open_card_holds_the_keyboard_and_a_closed_one_gives_it_back() {
+        assert_eq!(
+            keyboard_wanted(Mode::Expanded, false),
+            KeyboardMode::Exclusive
+        );
+        for mode in [Mode::Strip, Mode::Rest] {
+            assert_eq!(keyboard_wanted(mode, false), KeyboardMode::None, "{mode:?}");
+        }
+        assert_eq!(
+            keyboard_wanted(Mode::Expanded, true),
+            KeyboardMode::None,
+            "the dialog has the keys"
+        );
     }
 
     #[test]
