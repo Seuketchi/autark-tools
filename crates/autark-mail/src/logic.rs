@@ -5,6 +5,31 @@ use autark_pim::imap::{Folder, Summary};
 use autark_pim::mime::{Address, Message};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 
+/// How a send went, once the message has gone: a copy that could not be filed in Sent is a note, not a failure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent {
+    Done,
+    NoCopy(String),
+}
+
+impl Sent {
+    /// From filing the copy in Sent, after the message went.
+    pub fn filed(filed: Result<(), String>) -> Self {
+        match filed {
+            Ok(()) => Self::Done,
+            Err(why) => Self::NoCopy(why),
+        }
+    }
+
+    /// What the status line says.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Done => "Sent.".to_owned(),
+            Self::NoCopy(why) => format!("Sent. No copy was put in Sent ({why})."),
+        }
+    }
+}
+
 /// One line of the message list: the message and the folder it was listed from, so acting on it never looks
 /// its number up in another folder.
 #[derive(Clone, Debug)]
@@ -587,6 +612,15 @@ mod tests {
         assert!(!listing.is_open(1, "Archive"));
         listing.close();
         assert!(!listing.is_open(0, "Archive"));
+    }
+
+    #[test]
+    fn a_sent_message_without_a_filed_copy_is_still_sent() {
+        // Before, this came back as an error: the compose window stayed open with Send on, so you could send twice.
+        let sent = Sent::filed(Err("no Sent folder".to_owned()));
+        assert_eq!(sent, Sent::NoCopy("no Sent folder".to_owned()));
+        assert!(sent.line().starts_with("Sent."));
+        assert_eq!(Sent::filed(Ok(())).line(), "Sent.");
     }
 
     #[test]

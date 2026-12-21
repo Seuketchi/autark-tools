@@ -138,8 +138,9 @@ pub fn trash(account: &Account, folder: &str, uid: u32) -> Result<(), String> {
     result
 }
 
-/// Sends `message` from `account`, then files a copy in Sent (Gmail does that itself).
-pub fn send(account: &Account, mut message: Outgoing) -> Result<(), String> {
+/// Sends `message` from `account`, then files a copy in Sent (Gmail does that itself). Once the message has gone the
+/// answer is `Ok`, even when the copy could not be filed: an `Err` would let you send it twice.
+pub fn send(account: &Account, mut message: Outgoing) -> Result<logic::Sent, String> {
     if message.to.is_empty() && message.cc.is_empty() {
         return Err("add someone to send it to".to_owned());
     }
@@ -180,9 +181,7 @@ pub fn send(account: &Account, mut message: Outgoing) -> Result<(), String> {
             session.logout();
             result
         })();
-        if let Err(why) = filed {
-            return Err(format!("sent, but no copy was saved: {why}"));
-        }
+        return Ok(logic::Sent::filed(filed));
     }
-    Ok(())
+    Ok(logic::Sent::Done)
 }

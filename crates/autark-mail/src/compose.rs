@@ -134,9 +134,9 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
         let (window, error, button) = (window_for_send.clone(), error.clone(), button.clone());
         glib::spawn_future_local(async move {
             match blocking::unblock(move || backend::send(&account, message)).await {
-                Ok(()) => {
+                Ok(sent) => {
                     window.close();
-                    me.say("Sent.", false);
+                    me.say(&sent.line(), false);
                 }
                 Err(why) => {
                     error.set_text(&why);

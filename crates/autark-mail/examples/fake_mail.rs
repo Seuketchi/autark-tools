@@ -209,8 +209,8 @@ mod backend {
         Ok(())
     }
 
-    pub fn send(_: &Account, _: Outgoing) -> Result<(), String> {
-        Ok(())
+    pub fn send(_: &Account, _: Outgoing) -> Result<super::logic::Sent, String> {
+        Ok(super::logic::Sent::Done)
     }
 }
 
