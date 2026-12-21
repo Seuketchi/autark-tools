@@ -660,6 +660,7 @@ version = "0.0.0"
 dependencies = [
  "autark-common",
  "gtk4",
+ "libc",
  "serde",
  "vte4",
 ]
