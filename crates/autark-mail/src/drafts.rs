@@ -101,6 +101,56 @@ impl Draft {
     }
 }
 
+/// The most the attached files of one message may hold in all, before they are encoded (Base64 adds a third):
+/// mail servers turn a message down above about 25 MB, so a bigger one is refused here, where it can be said.
+pub const MAX_ATTACHED: usize = 18 * 1024 * 1024;
+
+/// A file read to attach to a draft that already holds `attached` bytes of files. A folder, a file that cannot be
+/// read, or one that would take the message past `MAX_ATTACHED` is refused in words for the compose window.
+pub fn read_attachment(path: &Path, attached: usize) -> Result<Attachment, String> {
+    let name: String = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "attachment".to_owned())
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let meta = std::fs::metadata(path).map_err(|err| format!("Couldn't read {name}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{name} isn't a file, so it can't be attached."));
+    }
+    let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let too_big = |total: usize| {
+        format!(
+            "{name} is too big to attach: a message can hold {} MB of files, and this would make {} MB.",
+            MAX_ATTACHED >> 20,
+            total.div_ceil(1 << 20)
+        )
+    };
+    if attached.saturating_add(size) > MAX_ATTACHED {
+        return Err(too_big(attached.saturating_add(size)));
+    }
+    let data = std::fs::read(path).map_err(|err| format!("Couldn't read {name}: {err}"))?;
+    // The file may have grown since it was measured.
+    if attached.saturating_add(data.len()) > MAX_ATTACHED {
+        return Err(too_big(attached.saturating_add(data.len())));
+    }
+    Ok(Attachment {
+        content_type: autark_pim::mime::content_type_for(&name).to_owned(),
+        name,
+        data,
+    })
+}
+
+/// The bytes of the files already attached.
+pub fn attached_size(attachments: &[Attachment]) -> usize {
+    attachments
+        .iter()
+        .map(|attachment| attachment.data.len())
+        .sum()
+}
+
 /// What closing a compose window does with its draft.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OnClose {
@@ -255,6 +305,59 @@ mod tests {
             content_type: "application/pdf".into(),
             data: vec![0, 159, 255, 10],
         }
+    }
+
+    #[test]
+    fn a_file_is_read_to_attach_under_its_own_name_and_type() {
+        let dir = folder("attach");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Plan 2027.PDF"), [0u8, 159, 255, 10]).unwrap();
+        let read = read_attachment(&dir.join("Plan 2027.PDF"), 0).unwrap();
+        assert_eq!(
+            (
+                read.name.as_str(),
+                read.content_type.as_str(),
+                read.data.as_slice()
+            ),
+            ("Plan 2027.PDF", "application/pdf", &[0u8, 159, 255, 10][..])
+        );
+        // The draft keeps it and sends it: it survives the file on disk and the message.
+        let mut draft = Draft {
+            id: "att.1".into(),
+            to: "sam@x.org".into(),
+            attachments: vec![read.clone()],
+            ..Draft::default()
+        };
+        assert!(!draft.is_blank());
+        save(&dir, &draft).unwrap();
+        assert_eq!(load(&dir)[0].attachments, vec![read.clone()]);
+        draft.from = "ada@x.org".into();
+        let sending = draft.outgoing("ada@x.org", "<1@x>".into());
+        assert_eq!(sending.attachments, vec![read]);
+        assert_eq!(attached_size(&sending.attachments), 4);
+        // A name with a line break in it is made into one line.
+        std::fs::write(dir.join("a\nb.txt"), "x").unwrap();
+        assert_eq!(
+            read_attachment(&dir.join("a\nb.txt"), 0).unwrap().name,
+            "a_b.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_a_missing_file_and_too_much_are_refused_in_words() {
+        let dir = folder("refuse");
+        std::fs::create_dir_all(&dir).unwrap();
+        let why = read_attachment(&dir, 0).unwrap_err();
+        assert!(why.contains("isn't a file"), "{why}");
+        let why = read_attachment(&dir.join("gone.txt"), 0).unwrap_err();
+        assert!(why.starts_with("Couldn't read gone.txt"), "{why}");
+        // The files already attached count against the same limit.
+        std::fs::write(dir.join("two.bin"), vec![0u8; 2 << 20]).unwrap();
+        assert!(read_attachment(&dir.join("two.bin"), MAX_ATTACHED - (2 << 20)).is_ok());
+        let why = read_attachment(&dir.join("two.bin"), MAX_ATTACHED - (2 << 20) + 1).unwrap_err();
+        assert!(why.contains("too big") && why.contains("18 MB"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

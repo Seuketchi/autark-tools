@@ -77,6 +77,41 @@ pub struct Attachment {
     pub data: Vec<u8>,
 }
 
+/// The type to send a file under, from its name's ending; anything not known goes as `application/octet-stream`,
+/// which a mail app saves instead of trying to show.
+pub fn content_type_for(name: &str) -> &'static str {
+    let ending = name
+        .rsplit_once('.')
+        .map_or("", |(_, ending)| ending)
+        .to_ascii_lowercase();
+    match ending.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "ics" => "text/calendar",
+        "vcf" => "text/vcard",
+        _ => "application/octet-stream",
+    }
+}
+
 /// A message as read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Message {
@@ -486,6 +521,55 @@ pub fn build(message: &Outgoing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_goes_under_the_type_its_name_says() {
+        assert_eq!(content_type_for("plan.PDF"), "application/pdf");
+        assert_eq!(content_type_for("photo.final.jpeg"), "image/jpeg");
+        assert_eq!(content_type_for("Makefile"), "application/octet-stream");
+        assert_eq!(content_type_for("a.weird"), "application/octet-stream");
+        assert_eq!(content_type_for(".png"), "image/png");
+    }
+
+    #[test]
+    fn an_attached_file_reads_back_the_same_whatever_its_name() {
+        let attachment = Attachment {
+            name: "Señor \"Ñ\".pdf".into(),
+            content_type: "application/pdf".into(),
+            data: (0..=255u8).cycle().take(5000).collect(),
+        };
+        let text = build(&Outgoing {
+            from: Address {
+                name: String::new(),
+                email: "ada@example.com".into(),
+            },
+            to: vec![Address {
+                name: String::new(),
+                email: "sam@example.com".into(),
+            }],
+            subject: "Files".into(),
+            text: "See attached.".into(),
+            message_id: "<1.2@example.com>".into(),
+            attachments: vec![attachment.clone()],
+            ..Outgoing::default()
+        });
+        let back = parse(text.as_bytes());
+        assert_eq!(back.text.trim(), "See attached.");
+        assert_eq!(back.attachments.len(), 1);
+        assert_eq!(back.attachments[0].data, attachment.data);
+        assert_eq!(back.attachments[0].content_type, "application/pdf");
+        // The name is in an encoded word, so its quotes cannot end the header's own quotes early.
+        assert_eq!(back.attachments[0].name, attachment.name);
+        let plain = build(&Outgoing {
+            attachments: vec![Attachment {
+                name: "a\"b.txt".into(),
+                ..attachment
+            }],
+            message_id: "<3@x>".into(),
+            ..Outgoing::default()
+        });
+        assert!(plain.contains("filename=\"a'b.txt\""), "{plain}");
+    }
 
     #[test]
     fn addresses_with_names_commas_and_encoded_words() {

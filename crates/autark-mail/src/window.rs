@@ -16,8 +16,8 @@ use crate::compose::{self, Compose};
 use crate::drafts::{self, Draft};
 use crate::{backend, logic};
 
-/// The newest messages loaded for a folder.
-const LOADED: usize = 100;
+/// How many messages a folder (or a search) lists at a time; "Load older messages" brings the next page.
+const PAGE: usize = 100;
 
 /// How often the open folder is asked for new mail, in seconds.
 const REFRESH_SECONDS: u32 = 60;
@@ -42,6 +42,19 @@ pub struct Mail {
     list: gtk::ListBox,
     reader: gtk::Box,
     status: gtk::Label,
+    /// Next to the status: "Try again" after the accounts could not be loaded, and "Unlock" when the keyring is locked.
+    retry: gtk::Button,
+    unlock: gtk::Button,
+    /// Searches the open folder: Enter looks, and emptying the box lists the folder again.
+    search: gtk::SearchEntry,
+    /// "New message" in both headers: nothing to write from until there is an account.
+    new_buttons: Vec<gtk::Button>,
+    /// The list's last line while older messages can be loaded.
+    more_row: RefCell<Option<gtk::ListBoxRow>>,
+    /// Whether older messages are on their way, so a second click does not ask twice.
+    loading_older: Cell<bool>,
+    /// Set while the box is emptied by the window (a new folder), so that does not list the folder a second time.
+    clearing: Cell<bool>,
     /// The open folder and its list; each line keeps its own folder, and a slow answer for something no longer
     /// shown is dropped.
     listing: RefCell<logic::Listing>,
@@ -89,6 +102,19 @@ fn empty_state(icon: &str, caption: &str) -> gtk::Box {
     empty
 }
 
+/// A button for a file name: a long name is cut in the middle instead of widening the window, and the whole of it
+/// is the tooltip.
+pub fn chip(text: &str) -> gtk::Button {
+    let label = gtk::Label::builder()
+        .label(text)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .max_width_chars(28)
+        .build();
+    let button = gtk::Button::builder().child(&label).build();
+    button.set_tooltip_text(Some(text));
+    button
+}
+
 fn clear(container: &impl IsA<gtk::Widget>) {
     while let Some(child) = container.first_child() {
         child.unparent();
@@ -126,14 +152,34 @@ impl Mail {
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
-        let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        // A message of any length keeps to the sidebar: it wraps by character, stops at three lines, and never
+        // asks for more width (a raw error once pushed the sidebar from 220 to 650 px). The whole text is the tooltip.
+        let status = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .lines(3)
+            .max_width_chars(26)
+            .width_chars(1)
+            .build();
         status.add_css_class("status");
+        let retry = gtk::Button::with_label("Try again");
+        let unlock = gtk::Button::with_label("Unlock");
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.add_css_class("status-actions");
+        actions.append(&retry);
+        actions.append(&unlock);
+        retry.set_visible(false);
+        unlock.set_visible(false);
+        unlock.add_css_class("primary");
         let left = gtk::Box::new(gtk::Orientation::Vertical, 0);
         left.add_css_class("sidebar");
         left.add_css_class("app-sidebar");
-        left.set_size_request(220, -1);
+        left.set_size_request(200, -1);
         left.append(&sidebar_scroll);
         left.append(&status);
+        left.append(&actions);
 
         let list = gtk::ListBox::new();
         list.add_css_class("app-list");
@@ -142,10 +188,15 @@ impl Mail {
             .vexpand(true)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search this folder")
+            .build();
+        search.add_css_class("app-search");
         let middle = gtk::Box::new(gtk::Orientation::Vertical, 0);
         middle.add_css_class("messages");
         middle.add_css_class("app-content");
-        middle.set_size_request(380, -1);
+        middle.set_size_request(320, -1);
+        middle.append(&search);
         middle.append(&list_scroll);
 
         let reader = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -173,6 +224,13 @@ impl Mail {
             list,
             reader,
             status,
+            retry,
+            unlock,
+            search,
+            new_buttons: vec![new.clone(), frost_new.clone()],
+            more_row: RefCell::new(None),
+            loading_older: Cell::new(false),
+            clearing: Cell::new(false),
             listing: RefCell::default(),
             open_message: RefCell::default(),
             drafts_row,
@@ -196,8 +254,14 @@ impl Mail {
                 };
                 let entry = me.entries.borrow().get(row.index() as usize).cloned();
                 match entry {
-                    Some(Entry::Folder { account, folder }) => me.load_folder(account, folder.name),
-                    Some(Entry::Drafts) => me.show_drafts(),
+                    Some(Entry::Folder { account, folder }) => {
+                        me.clear_search();
+                        me.load_folder(account, folder.name, String::new());
+                    }
+                    Some(Entry::Drafts) => {
+                        me.clear_search();
+                        me.show_drafts();
+                    }
                     _ => {}
                 }
             }
@@ -224,6 +288,68 @@ impl Mail {
                 }
             }
         });
+        me.list.connect_row_activated({
+            let weak = weak.clone();
+            move |_, row| {
+                let Some(me) = weak.upgrade() else { return };
+                if me.more_row.borrow().as_ref() == Some(row) {
+                    me.load_older();
+                }
+            }
+        });
+        me.search.connect_activate({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.run_search();
+                }
+            }
+        });
+        me.search.connect_search_changed({
+            let weak = weak.clone();
+            move |entry| {
+                let Some(me) = weak.upgrade() else { return };
+                // Typing waits for Enter (a server's search can take a while); emptying the box lists the folder.
+                if entry.text().trim().is_empty()
+                    && !me.clearing.get()
+                    && !me.listing.borrow().query().is_empty()
+                {
+                    me.run_search();
+                }
+            }
+        });
+        me.retry.connect_clicked({
+            let weak = weak.clone();
+            move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.load_accounts();
+                }
+            }
+        });
+        me.unlock.connect_clicked({
+            let weak = weak.clone();
+            move |button| {
+                let Some(me) = weak.upgrade() else { return };
+                button.set_sensitive(false);
+                me.say("Waiting for you to unlock the keyring…", false);
+                glib::spawn_future_local({
+                    let button = button.clone();
+                    async move {
+                        let unlocked = blocking::unblock(backend::unlock).await;
+                        button.set_sensitive(true);
+                        match unlocked {
+                            Ok(()) => me.load_accounts(),
+                            Err(why) => me.say(&why, true),
+                        }
+                    }
+                });
+            }
+        });
+        for button in &me.new_buttons {
+            button.set_sensitive(false);
+        }
+        // Nothing to search until a folder is open.
+        me.search.set_sensitive(false);
         for button in [&new, &frost_new] {
             let weak = weak.clone();
             button.connect_clicked(move |_| {
@@ -305,19 +431,9 @@ impl Mail {
         }
     }
 
-    /// A line in the message list's place, for Frost: nothing to show here, and why.
+    /// A line in the message list's place: nothing to show here, and why.
     fn list_says(&self, icon: &str, caption: &str) {
-        if !is_frost(&theme::look()) {
-            return;
-        }
-        self.list.append(
-            &gtk::ListBoxRow::builder()
-                .child(&empty_state(icon, caption))
-                .selectable(false)
-                .activatable(false)
-                .css_classes(["heading"])
-                .build(),
-        );
+        self.list_state(icon, caption, None);
     }
 
     pub fn accounts(&self) -> Vec<Account> {
@@ -356,6 +472,8 @@ impl Mail {
     fn show_drafts(self: &Rc<Self>) {
         self.listing.borrow_mut().close();
         self.showing_drafts.set(true);
+        self.search.set_sensitive(false);
+        *self.more_row.borrow_mut() = None;
         *self.open_message.borrow_mut() = None;
         self.say("", false);
         self.draw_reader();
@@ -399,16 +517,88 @@ impl Mail {
 
     pub fn say(&self, text: &str, error: bool) {
         if error {
-            self.status.add_css_class("error");
+            self.say_errors(&[text.to_owned()]);
         } else {
             self.status.remove_css_class("error");
+            self.status.set_text(text);
+            self.status.set_tooltip_text(None);
+            self.unlock.set_visible(false);
         }
-        self.status.set_text(text);
+    }
+
+    /// Errors as the backend worded them, said in plain words (see `logic::plain_error`) with the originals as the
+    /// tooltip; an Unlock button comes with a locked keyring.
+    fn say_errors(&self, raw: &[String]) {
+        let mut plain: Vec<String> = raw.iter().map(|why| logic::plain_error(why)).collect();
+        plain.dedup();
+        self.status.add_css_class("error");
+        self.status.set_text(&plain.join("  ·  "));
+        self.status.set_tooltip_text(Some(&raw.join("\n")));
+        self.unlock.set_visible(
+            raw.iter()
+                .any(|why| autark_accounts::secrets::is_locked(why)),
+        );
+    }
+
+    /// Empties the search box without listing the folder again for it.
+    fn clear_search(&self) {
+        self.clearing.set(true);
+        self.search.set_text("");
+        self.clearing.set(false);
+    }
+
+    /// The message list's place, for what there is no list of: a caption and, if given, a button under it.
+    fn list_state(&self, icon: &str, caption: &str, button: Option<&gtk::Button>) {
+        let empty = empty_state(icon, caption);
+        if let Some(button) = button {
+            button.set_halign(gtk::Align::Center);
+            empty.append(button);
+        }
+        self.list.append(
+            &gtk::ListBoxRow::builder()
+                .child(&empty)
+                .selectable(false)
+                .activatable(false)
+                .css_classes(["heading"])
+                .build(),
+        );
+    }
+
+    /// With no account there is nothing to read or write: the list says so, with the button that adds one.
+    fn no_accounts(self: &Rc<Self>) {
+        self.list.remove_all();
+        let add = gtk::Button::with_label("Add account");
+        add.add_css_class("primary");
+        let weak = Rc::downgrade(self);
+        add.connect_clicked(move |button| {
+            let Some(me) = weak.upgrade() else { return };
+            button.set_sensitive(false);
+            me.say("Waiting for you to sign in in the browser…", false);
+            glib::spawn_future_local(async move {
+                match blocking::unblock(backend::add_account).await {
+                    Ok(()) => me.load_accounts(),
+                    Err(why) => {
+                        me.say(&why, true);
+                        me.no_accounts();
+                    }
+                }
+            });
+        });
+        self.list_state(
+            "mail-unread-symbolic",
+            "No mail accounts yet. Add an account to read and send mail here.",
+            Some(&add),
+        );
+        for button in &self.new_buttons {
+            button.set_sensitive(false);
+        }
+        self.search.set_sensitive(false);
     }
 
     /// Signs in to every account for its folders.
     fn load_accounts(self: &Rc<Self>) {
         self.say("Signing in…", false);
+        self.retry.set_visible(false);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let loaded = blocking::unblock(|| {
@@ -421,17 +611,20 @@ impl Mail {
             let Some(me) = weak.upgrade() else { return };
             let (accounts, folders) = match loaded {
                 Ok(loaded) => loaded,
-                Err(why) => return me.say(&why, true),
+                Err(why) => {
+                    me.retry.set_visible(true);
+                    return me.say(&why, true);
+                }
             };
             if accounts.is_empty() {
-                me.list_says(
-                    "mail-unread-symbolic",
-                    "No mail accounts yet. Add one with autark-accounts add-google.",
-                );
-                return me.say(
-                    "No mail accounts yet. Add one: autark-accounts add-google",
-                    false,
-                );
+                // The list says it, once, with the button; the status line has nothing to add.
+                me.sidebar.remove_all();
+                me.entries.borrow_mut().clear();
+                me.no_accounts();
+                return me.say("", false);
+            }
+            for button in &me.new_buttons {
+                button.set_sensitive(true);
             }
             let mut problems = Vec::new();
             let mut entries = Vec::new();
@@ -485,7 +678,12 @@ impl Mail {
             if problems.is_empty() {
                 me.say("", false);
             } else {
-                me.say(&problems.join("  ·  "), true);
+                me.retry.set_visible(true);
+                me.say_errors(&problems);
+            }
+            // What the list showed before (the no-accounts line, say) is not a folder's list.
+            if me.listing.borrow().open().is_none() && !me.showing_drafts.get() {
+                me.list.remove_all();
             }
             if let Some(row) = first_inbox {
                 me.sidebar.select_row(Some(&row));
@@ -493,48 +691,138 @@ impl Mail {
         });
     }
 
-    fn load_folder(self: &Rc<Self>, account: usize, folder: String) {
+    /// Opens `folder` of account `account`, listing its newest page, or the newest page of the messages that hold
+    /// `query` (the whole folder when it is empty).
+    fn load_folder(self: &Rc<Self>, account: usize, folder: String, query: String) {
         let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
             return;
         };
         // The old lines go now: they belong to the old folder, and a click on one must not act in the new one.
         self.showing_drafts.set(false);
+        self.search.set_sensitive(true);
         let ticket = self.listing.borrow_mut().open_folder(account, &folder);
+        self.listing.borrow_mut().set_query(&query);
         self.loads.set(self.loads.get() + 1);
         self.list.remove_all();
+        *self.more_row.borrow_mut() = None;
         *self.open_message.borrow_mut() = None;
-        self.say("Loading…", false);
+        self.say(
+            if query.is_empty() {
+                "Loading…"
+            } else {
+                "Searching…"
+            },
+            false,
+        );
         self.draw_reader();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let name = folder.clone();
+            let (name, words) = (folder.clone(), query.clone());
             let loaded =
-                blocking::unblock(move || backend::summaries(&chosen, &name, LOADED)).await;
+                blocking::unblock(move || backend::page(&chosen, &name, &words, None, PAGE)).await;
             let Some(me) = weak.upgrade() else { return };
             if !me.listing.borrow().folder_wanted(ticket) {
                 return;
             }
             match loaded {
-                Ok(list) => {
-                    me.say(
-                        &format!(
-                            "{} message{}",
-                            list.len(),
-                            if list.len() == 1 { "" } else { "s" }
-                        ),
-                        false,
-                    );
-                    me.listing.borrow_mut().fill(ticket, list);
+                Ok(page) => {
+                    me.listing.borrow_mut().fill_page(ticket, page);
+                    me.say(&me.count_line(), false);
                     me.draw_list();
+                }
+                Err(why) => {
+                    // Nothing is listed: say why in the list's place too, so a search that failed is not an empty folder.
+                    me.say(&why, true);
+                }
+            }
+        });
+    }
+
+    /// What the status line says of the list as it stands.
+    fn count_line(&self) -> String {
+        let listing = self.listing.borrow();
+        logic::count_line(listing.rows().len(), listing.more(), listing.query())
+    }
+
+    /// Looks in the open folder for what the search box holds; an empty box lists the folder.
+    fn run_search(self: &Rc<Self>) {
+        if self.showing_drafts.get() {
+            return;
+        }
+        let (account, folder) = {
+            let listing = self.listing.borrow();
+            match listing.open() {
+                Some((account, folder)) => (account, folder.to_owned()),
+                None => return,
+            }
+        };
+        let query = self.search.text().trim().to_owned();
+        if query == self.listing.borrow().query() {
+            return;
+        }
+        self.load_folder(account, folder, query);
+    }
+
+    /// Brings the next page of older messages and puts it under the ones listed.
+    fn load_older(self: &Rc<Self>) {
+        if self.loading_older.replace(true) {
+            return;
+        }
+        let (account, folder, ticket, below, query) = {
+            let listing = self.listing.borrow();
+            let (Some((account, folder)), Some(below)) = (listing.open(), listing.oldest()) else {
+                self.loading_older.set(false);
+                return;
+            };
+            (
+                account,
+                folder.to_owned(),
+                listing.ticket(),
+                below,
+                listing.query().to_owned(),
+            )
+        };
+        let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
+            self.loading_older.set(false);
+            return;
+        };
+        self.say("Loading older messages…", false);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let (name, words) = (folder.clone(), query.clone());
+            let loaded =
+                blocking::unblock(move || backend::page(&chosen, &name, &words, Some(below), PAGE))
+                    .await;
+            let Some(me) = weak.upgrade() else { return };
+            me.loading_older.set(false);
+            if !me.listing.borrow().folder_wanted(ticket) {
+                return;
+            }
+            match loaded {
+                Ok(page) => {
+                    let from = me.listing.borrow().rows().len();
+                    // The new lines go under the ones read, which must stay where they are on the screen.
+                    let scrolled = me.list.adjustment().map(|adjustment| {
+                        let at = adjustment.value();
+                        (adjustment, at)
+                    });
+                    if me.listing.borrow_mut().extend(ticket, below, page) {
+                        me.append_rows(from);
+                        me.say(&me.count_line(), false);
+                        if let Some((adjustment, at)) = scrolled {
+                            glib::idle_add_local_once(move || adjustment.set_value(at));
+                        }
+                    }
                 }
                 Err(why) => me.say(&why, true),
             }
         });
     }
 
-    /// Asks the open folder for its messages again and shows what changed, leaving the open message, the
-    /// selection and the scroll alone. `by_hand` (the Refresh button) says how it went; the timer says nothing
-    /// unless there is something new, so a server that is briefly out of reach does not nag.
+    /// Asks the open folder for its newest page again and shows what changed, leaving the open message, the
+    /// selection, the scroll and the older pages already loaded alone. `by_hand` (the Refresh button) says how it
+    /// went; the timer says nothing unless there is something new, so a server that is briefly out of reach does
+    /// not nag.
     fn refresh(self: &Rc<Self>, by_hand: bool) {
         if self.refreshing.get() || self.showing_drafts.get() {
             return;
@@ -553,6 +841,7 @@ impl Mail {
         if !self.listing.borrow().is_open(account, &name) {
             return;
         }
+        let query = self.listing.borrow().query().to_owned();
         self.refreshing.set(true);
         if by_hand {
             self.say("Checking for mail…", false);
@@ -560,38 +849,27 @@ impl Mail {
         let started = self.loads.get();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let asked = name.clone();
+            let (asked, words) = (name.clone(), query.clone());
             let loaded =
-                blocking::unblock(move || backend::summaries(&chosen, &asked, LOADED)).await;
+                blocking::unblock(move || backend::page(&chosen, &asked, &words, None, PAGE)).await;
             let Some(me) = weak.upgrade() else { return };
             me.refreshing.set(false);
-            // Something else loaded the list, or the folder or view changed, while this was away.
+            // Something else loaded the list, or the folder, the search or the view changed, while this was away.
             if me.loads.get() != started
                 || me.showing_drafts.get()
                 || !me.listing.borrow().is_open(account, &name)
+                || me.listing.borrow().query() != query
             {
                 return;
             }
-            let list = match loaded {
-                Ok(list) => list,
+            let page = match loaded {
+                Ok(page) => page,
                 Err(why) => {
                     if by_hand {
                         me.say(&why, true);
                     }
                     return;
                 }
-            };
-            let fresh = {
-                let listing = me.listing.borrow();
-                if !differs(listing.rows(), &list) {
-                    if by_hand {
-                        me.say("No new mail.", false);
-                    }
-                    return;
-                }
-                list.iter()
-                    .filter(|new| listing.rows().iter().all(|old| old.summary.uid != new.uid))
-                    .count()
             };
             let scrolled = me.list.adjustment().map(|adjustment| {
                 let at = adjustment.value();
@@ -603,8 +881,12 @@ impl Mail {
                 .as_ref()
                 .filter(|(open, folder, _, _)| *open == account && *folder == name)
                 .map(|(_, _, uid, _)| *uid);
-            let ticket = me.listing.borrow_mut().open_folder(account, &name);
-            me.listing.borrow_mut().fill(ticket, list);
+            let Some(fresh) = me.listing.borrow_mut().refresh(page) else {
+                if by_hand {
+                    me.say("No new mail.", false);
+                }
+                return;
+            };
             me.quiet.set(true);
             me.draw_list();
             let at = shown.and_then(|uid| {
@@ -621,24 +903,38 @@ impl Mail {
             if let Some((adjustment, at)) = scrolled {
                 glib::idle_add_local_once(move || adjustment.set_value(at));
             }
-            let total = me.listing.borrow().rows().len();
             let text = if fresh > 0 {
                 format!("{fresh} new message{}", if fresh == 1 { "" } else { "s" })
             } else {
-                format!("{total} message{}", if total == 1 { "" } else { "s" })
+                me.count_line()
             };
             me.say(&text, false);
         });
     }
 
+    /// Draws the whole list: its lines, then "Load older messages" if there are any.
     fn draw_list(self: &Rc<Self>) {
         self.list.remove_all();
-        let listing = self.listing.borrow();
-        if listing.rows().is_empty() {
-            self.list_says("mail-unread-symbolic", "No messages here.");
+        *self.more_row.borrow_mut() = None;
+        if self.listing.borrow().rows().is_empty() {
+            let caption = match self.listing.borrow().query() {
+                "" => "No messages here.".to_owned(),
+                query => format!("No messages match “{query}”."),
+            };
+            self.list_says("mail-unread-symbolic", &caption);
         }
+        self.append_rows(0);
+    }
+
+    /// Adds the lines from `from` on (the list's lines are in `listing`), and the "Load older messages" line
+    /// last, moved down when more lines come.
+    fn append_rows(self: &Rc<Self>, from: usize) {
+        if let Some(row) = self.more_row.borrow_mut().take() {
+            self.list.remove(&row);
+        }
+        let listing = self.listing.borrow();
         let today = Local::now().date_naive();
-        for summary in listing.rows().iter().map(|row| &row.summary) {
+        for summary in listing.rows()[from..].iter().map(|row| &row.summary) {
             let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let from = gtk::Label::builder()
@@ -679,6 +975,19 @@ impl Mail {
                 row.add_css_class("unread");
             }
             self.list.append(&row);
+        }
+        if listing.more() {
+            let label = gtk::Label::builder()
+                .label("Load older messages")
+                .xalign(0.5)
+                .build();
+            label.add_css_class("load-older");
+            let row = gtk::ListBoxRow::builder()
+                .child(&label)
+                .selectable(false)
+                .build();
+            self.list.append(&row);
+            *self.more_row.borrow_mut() = Some(row);
         }
     }
 
@@ -824,7 +1133,8 @@ impl Mail {
                         me.say("Moved to the Trash.", false);
                         // Only a folder still open is reloaded: you may have gone on to another meanwhile.
                         if me.listing.borrow().is_open(account, &from_folder) {
-                            me.load_folder(account, from_folder);
+                            let query = me.listing.borrow().query().to_owned();
+                            me.load_folder(account, from_folder, query);
                         }
                     }
                     Err(why) => me.say(&why, true),
@@ -834,13 +1144,20 @@ impl Mail {
         self.reader.append(&buttons);
 
         if !message.attachments.is_empty() {
-            let files = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            // Wraps onto more lines, so many or long names never widen the reader (and so the window).
+            let files = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .max_children_per_line(4)
+                .column_spacing(8)
+                .row_spacing(8)
+                .homogeneous(false)
+                .build();
             files.set_margin_top(6);
             for attachment in &message.attachments {
-                let button = gtk::Button::with_label(&format!(
-                    "{}  ({} KB)",
+                let button = chip(&format!(
+                    "{}  ({})",
                     attachment.name,
-                    attachment.data.len().div_ceil(1024)
+                    logic::size_text(attachment.data.len())
                 ));
                 let (weak, attachment) = (Rc::downgrade(self), attachment.clone());
                 button.connect_clicked(move |_| {
@@ -887,18 +1204,32 @@ impl Mail {
             .underline(gtk::pango::Underline::Single)
             .build();
         buffer.tag_table().add(&tag);
+        // A link whose words look like another site than the one it goes to (a phishing sign) is underlined in
+        // red, in a wave, and its hover text says so.
+        let odd = gtk::TextTag::builder()
+            .name("link-odd")
+            .underline(gtk::pango::Underline::Error)
+            .underline_rgba(&gtk::gdk::RGBA::new(0.80, 0.10, 0.10, 1.0))
+            .build();
+        buffer.tag_table().add(&odd);
+        let mut warnings = Vec::with_capacity(links.len());
         for link in &links {
             let (start, end) = (
                 buffer.iter_at_offset(i32::try_from(link.start).unwrap_or(i32::MAX)),
                 buffer.iter_at_offset(i32::try_from(link.end).unwrap_or(i32::MAX)),
             );
             buffer.apply_tag(&tag, &start, &end);
+            let warning = logic::link_warning(&buffer.text(&start, &end, false), &link.url);
+            if warning.is_some() {
+                buffer.apply_tag(&odd, &start, &end);
+            }
+            warnings.push(warning);
         }
-        let links = Rc::new(links);
-        // The address under a point of the view.
+        let links = Rc::new(links.into_iter().zip(warnings).collect::<Vec<_>>());
+        // The address under a point of the view, and what to warn of about it.
         let under = {
             let (body, links) = (body.clone(), links.clone());
-            move |x: f64, y: f64| -> Option<String> {
+            move |x: f64, y: f64| -> Option<(String, Option<String>)> {
                 let (x, y) =
                     body.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
                 let iter = body.iter_at_location(x, y)?;
@@ -914,18 +1245,22 @@ impl Mail {
                 }
                 let at = usize::try_from(iter.offset()).ok()?;
                 // The links are in order: the first that does not end before the point.
-                let link = links.get(links.partition_point(|link| link.end <= at))?;
-                (link.start <= at).then(|| link.url.clone())
+                let (link, warning) =
+                    links.get(links.partition_point(|(link, _)| link.end <= at))?;
+                (link.start <= at).then(|| (link.url.clone(), warning.clone()))
             }
         };
         let motion = gtk::EventControllerMotion::new();
         {
             let (body, under) = (body.clone(), under.clone());
             motion.connect_motion(move |_, x, y| {
-                let url = under(x, y);
-                body.set_cursor_from_name(Some(if url.is_some() { "pointer" } else { "text" }));
-                if body.tooltip_text().as_deref() != url.as_deref() {
-                    body.set_tooltip_text(url.as_deref());
+                let hint = under(x, y).map(|(url, warning)| match warning {
+                    Some(warning) => format!("{warning}\n{url}"),
+                    None => url,
+                });
+                body.set_cursor_from_name(Some(if hint.is_some() { "pointer" } else { "text" }));
+                if body.tooltip_text().as_deref() != hint.as_deref() {
+                    body.set_tooltip_text(hint.as_deref());
                 }
             });
         }
@@ -937,7 +1272,7 @@ impl Mail {
             if view.buffer().has_selection() {
                 return;
             }
-            let (Some(me), Some(url)) = (weak.upgrade(), under(x, y)) else {
+            let (Some(me), Some((url, _))) = (weak.upgrade(), under(x, y)) else {
                 return;
             };
             if let Err(why) =
@@ -948,15 +1283,6 @@ impl Mail {
         });
         body.add_controller(click);
     }
-}
-
-/// Whether a folder's fresh list differs from what is shown: a message came or went, or was read elsewhere.
-fn differs(shown: &[logic::Row], fresh: &[autark_pim::imap::Summary]) -> bool {
-    shown.len() != fresh.len()
-        || shown
-            .iter()
-            .zip(fresh)
-            .any(|(old, new)| old.summary.uid != new.uid || old.summary.is_seen() != new.is_seen())
 }
 
 /// Saves an attachment in Downloads under its own name (only the file name part), never over another file.
@@ -995,50 +1321,4 @@ fn save(name: &str, data: &[u8]) -> Result<std::path::PathBuf, String> {
         }
     }
     Err("too many files with that name".to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use autark_pim::imap::Summary;
-
-    use super::*;
-
-    fn summary(uid: u32, seen: bool) -> Summary {
-        Summary {
-            uid,
-            flags: if seen {
-                vec!["\\Seen".to_owned()]
-            } else {
-                Vec::new()
-            },
-            ..Summary::default()
-        }
-    }
-
-    fn shown(list: &[Summary]) -> Vec<logic::Row> {
-        list.iter()
-            .map(|summary| logic::Row {
-                account: 0,
-                folder: "INBOX".to_owned(),
-                summary: summary.clone(),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn the_same_list_is_not_redrawn() {
-        let list = [summary(3, true), summary(2, false)];
-        assert!(!differs(&shown(&list), &list));
-    }
-
-    #[test]
-    fn new_mail_and_changed_flags_are_noticed() {
-        let old = [summary(3, true), summary(2, false)];
-        let arrived = [summary(4, false), summary(3, true), summary(2, false)];
-        assert!(differs(&shown(&old), &arrived));
-        let read_elsewhere = [summary(3, true), summary(2, true)];
-        assert!(differs(&shown(&old), &read_elsewhere));
-        let gone = [summary(3, true)];
-        assert!(differs(&shown(&old), &gone));
-    }
 }

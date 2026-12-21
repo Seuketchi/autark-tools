@@ -13,7 +13,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 use crate::drafts::{self, Draft, OnClose};
-use crate::window::Mail;
+use crate::window::{Mail, chip};
 use crate::{backend, logic};
 
 /// How long typing pauses before the draft is written to disk.
@@ -41,7 +41,7 @@ pub struct Compose {
     subject: gtk::Entry,
     body: gtk::TextView,
     attachments: RefCell<Vec<Attachment>>,
-    files: gtk::Box,
+    files: gtk::FlowBox,
     error: gtk::Label,
     dir: PathBuf,
     /// Edited since the window opened.
@@ -130,20 +130,35 @@ impl Compose {
         );
     }
 
+    /// Reads `paths` and attaches them one by one, the files already attached counting against the limit.
+    async fn attach_files(self: &Rc<Self>, paths: Vec<PathBuf>) {
+        let mut said = Vec::new();
+        for path in paths {
+            let held = drafts::attached_size(&self.attachments.borrow());
+            match blocking::unblock(move || drafts::read_attachment(&path, held)).await {
+                Ok(attachment) => {
+                    self.attachments.borrow_mut().push(attachment);
+                    self.draw_files();
+                    self.edited();
+                }
+                Err(why) => said.push(why),
+            }
+        }
+        self.error.set_text(&said.join("\n"));
+    }
+
     /// The attached files, each with a button to take it off.
     fn draw_files(self: &Rc<Self>) {
-        while let Some(child) = self.files.first_child() {
-            child.unparent();
-        }
+        self.files.remove_all();
         let list = self.attachments.borrow().clone();
         self.files.set_visible(!list.is_empty());
         for (index, attachment) in list.iter().enumerate() {
-            let button = gtk::Button::with_label(&format!(
-                "{}  ({} KB)  ✕",
+            let button = chip(&format!(
+                "{}  ({})  ✕",
                 attachment.name,
-                attachment.data.len().div_ceil(1024)
+                logic::size_text(attachment.data.len())
             ));
-            button.set_tooltip_text(Some("Take this file off"));
+            button.set_tooltip_text(Some(&format!("Take {} off", attachment.name)));
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 let Some(me) = weak.upgrade() else { return };
@@ -217,8 +232,16 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
     // Frost draws the box as a field; Linen has no rule for it.
     scroller.add_css_class("body");
     scroller.add_css_class("app-field");
-    let files = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let files = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .max_children_per_line(3)
+        .column_spacing(8)
+        .row_spacing(8)
+        .homogeneous(false)
+        .build();
     files.add_css_class("attachments");
+    let attach = gtk::Button::with_label("Attach a file…");
+    attach.set_halign(gtk::Align::Start);
     let error = gtk::Label::builder().xalign(0.0).wrap(true).build();
     error.add_css_class("status");
     error.add_css_class("error");
@@ -229,6 +252,11 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
     buttons.set_halign(gtk::Align::End);
     buttons.append(&cancel);
     buttons.append(&send);
+    // The attach button is at the left of the same row as Send and Discard.
+    let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_hexpand(true);
+    bottom.append(&attach);
+    bottom.append(&buttons);
 
     let form = gtk::Box::new(gtk::Orientation::Vertical, 10);
     form.set_margin_top(16);
@@ -242,7 +270,7 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
     form.append(&scroller);
     form.append(&files);
     form.append(&error);
-    form.append(&buttons);
+    form.append(&bottom);
     window.set_child(Some(&form));
 
     let me = Rc::new(Compose {
@@ -338,6 +366,27 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
                 me.forget();
                 me.window.close();
             }
+        });
+    });
+
+    // Attach a file: the picker lists any number; each is read off the main thread, and what is refused (a folder,
+    // too much for one message) says why.
+    let weak = Rc::downgrade(&me);
+    attach.connect_clicked(move |_| {
+        let Some(me) = weak.upgrade() else { return };
+        let dialog = gtk::FileDialog::builder()
+            .title("Attach files")
+            .modal(true)
+            .build();
+        let window = me.window.clone();
+        dialog.open_multiple(Some(&window), gio::Cancellable::NONE, move |picked| {
+            // Cancelling the picker is an error to GTK, and not one to say anything of.
+            let Ok(picked) = picked else { return };
+            let paths: Vec<PathBuf> = (0..picked.n_items())
+                .filter_map(|at| picked.item(at).and_downcast::<gio::File>())
+                .filter_map(|file| file.path())
+                .collect();
+            glib::spawn_future_local(async move { me.attach_files(paths).await });
         });
     });
 

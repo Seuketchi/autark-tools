@@ -291,6 +291,71 @@ fn newest<S: Io>(
     Ok(list)
 }
 
+/// One page of `folder`, newest first: the newest `count` messages below message `below` (the first page when
+/// `None`) of the folder, or of the ones holding `query` (all of them when it is empty). `more` says older ones remain.
+pub fn page(
+    account: &Account,
+    folder: &str,
+    query: &str,
+    below: Option<u32>,
+    count: usize,
+) -> Result<logic::Page, String> {
+    with_session(account, Kind::Read, |session| {
+        page_in(session, folder, query, below, count)
+    })
+}
+
+fn page_in<S: Io>(
+    session: &mut Imap<S>,
+    folder: &str,
+    query: &str,
+    below: Option<u32>,
+    count: usize,
+) -> Result<logic::Page, String> {
+    session.select(folder)?;
+    let uids = if query.trim().is_empty() {
+        session.search("ALL")?
+    } else {
+        session.search_text(query)?
+    };
+    let (chosen, more) = logic::page_of(&uids, below, count);
+    let mut summaries = session.summaries(&chosen)?;
+    summaries.sort_by_key(|summary| std::cmp::Reverse(summary.uid));
+    Ok(logic::Page { summaries, more })
+}
+
+/// Signs in to Google in the browser (the one OAuth provider with mail here) and adds the account; returns when
+/// that is done, which waits for the person, so callers run it off the main thread.
+pub fn add_account() -> Result<(), String> {
+    async_io::block_on(async {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?
+            .add_oauth("google")
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("the accounts service: {err}"))
+    })
+}
+
+/// Asks the accounts service to unlock the keyring (its own prompt asks for the password); waits for the person.
+pub fn unlock() -> Result<(), String> {
+    async_io::block_on(async {
+        let connection = zbus::Connection::session()
+            .await
+            .map_err(|err| format!("the session bus: {err}"))?;
+        AccountsProxy::new(&connection)
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))?
+            .unlock()
+            .await
+            .map_err(|err| format!("the accounts service: {err}"))
+    })
+}
+
 /// Reads a message and marks it read.
 pub fn read(account: &Account, folder: &str, uid: u32) -> Result<Message, String> {
     with_session(account, Kind::Read, |session| {
@@ -382,6 +447,8 @@ mod tests {
     struct Line {
         alive: bool,
         out: VecDeque<u8>,
+        /// How many messages the folder holds, numbered 1 to this.
+        messages: u32,
     }
 
     #[derive(Clone)]
@@ -391,12 +458,13 @@ mod tests {
     }
 
     impl Fake {
-        fn connect(logins: &Arc<AtomicUsize>) -> Self {
+        fn connect(logins: &Arc<AtomicUsize>, messages: u32) -> Self {
             let greeting = "* OK ready\r\n";
             Fake {
                 line: Arc::new(Mutex::new(Line {
                     alive: true,
                     out: greeting.bytes().collect(),
+                    messages,
                 })),
                 logins: logins.clone(),
             }
@@ -442,7 +510,29 @@ mod tests {
                 }
                 "SELECT" if command.contains("Nope") => format!("{tag} NO no such folder\r\n"),
                 "SELECT" => format!("* 0 EXISTS\r\n{tag} OK [READ-WRITE] selected\r\n"),
-                "UID" => format!("* SEARCH\r\n{tag} OK searched\r\n"),
+                "UID" if command.starts_with("UID SEARCH") => {
+                    // A search for words finds every tenth message; the rest of the folder is all of them.
+                    let step = if command.contains("TEXT") { 10 } else { 1 };
+                    let found: String = (1..=line.messages)
+                        .filter(|uid| uid % step == 0)
+                        .map(|uid| format!(" {uid}"))
+                        .collect();
+                    format!("* SEARCH{found}\r\n{tag} OK searched\r\n")
+                }
+                "UID" if command.starts_with("UID FETCH") => {
+                    let set = command.split(' ').nth(2).unwrap_or_default();
+                    let mut reply = String::new();
+                    for (n, uid) in set.split(',').enumerate() {
+                        let head = format!("From: Ada\r\nSubject: Message {uid}\r\n\r\n");
+                        reply.push_str(&format!(
+                            "* {} FETCH (UID {uid} FLAGS () RFC822.SIZE 9 BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] {{{}}}\r\n{head})\r\n",
+                            n + 1,
+                            head.len()
+                        ));
+                    }
+                    format!("{reply}{tag} OK fetched\r\n")
+                }
+                "UID" => format!("{tag} OK\r\n"),
                 _ => format!("{tag} OK\r\n"),
             };
             line.out.extend(reply.bytes());
@@ -456,6 +546,7 @@ mod tests {
     /// A pool over the stand-in server, counting how often a new connection was made and signed in.
     struct Rig {
         pool: Pool<Fake>,
+        messages: u32,
         opened: AtomicUsize,
         logins: Arc<AtomicUsize>,
         connections: Mutex<Vec<Fake>>,
@@ -463,8 +554,14 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
+            Rig::with_messages(0)
+        }
+
+        /// A folder holding `messages` messages, numbered from 1.
+        fn with_messages(messages: u32) -> Self {
             Rig {
                 pool: Pool::new(),
+                messages,
                 opened: AtomicUsize::new(0),
                 logins: Arc::new(AtomicUsize::new(0)),
                 connections: Mutex::new(Vec::new()),
@@ -484,7 +581,7 @@ mod tests {
                 "ada",
                 || {
                     self.opened.fetch_add(1, Ordering::SeqCst);
-                    let fake = Fake::connect(&self.logins);
+                    let fake = Fake::connect(&self.logins, self.messages);
                     self.connections.lock().unwrap().push(fake.clone());
                     let mut session = Imap::new(fake)?;
                     session.login("ada@example.com", "pw")?;
@@ -498,6 +595,62 @@ mod tests {
         fn logins(&self) -> usize {
             self.logins.load(Ordering::SeqCst)
         }
+    }
+
+    fn uids(page: &logic::Page) -> Vec<u32> {
+        page.summaries.iter().map(|summary| summary.uid).collect()
+    }
+
+    #[test]
+    fn a_folder_of_250_is_read_100_at_a_time_newest_first() {
+        let rig = Rig::with_messages(250);
+        let first = rig
+            .run(|session| page_in(session, "INBOX", "", None, 100))
+            .unwrap();
+        assert_eq!((first.summaries.len(), first.more), (100, true));
+        assert_eq!(uids(&first).first(), Some(&250));
+        assert_eq!(uids(&first).last(), Some(&151));
+        let second = rig
+            .run(|session| page_in(session, "INBOX", "", Some(151), 100))
+            .unwrap();
+        assert_eq!(
+            (uids(&second).first(), uids(&second).last()),
+            (Some(&150), Some(&51))
+        );
+        assert!(second.more);
+        let third = rig
+            .run(|session| page_in(session, "INBOX", "", Some(51), 100))
+            .unwrap();
+        assert_eq!((third.summaries.len(), third.more), (50, false));
+        assert_eq!(uids(&third).last(), Some(&1));
+        // Three pages, one sign-in.
+        assert_eq!(rig.logins(), 1);
+    }
+
+    #[test]
+    fn a_search_pages_through_what_it_found() {
+        let rig = Rig::with_messages(250);
+        // 25 of the 250 hold the words: all fit one page.
+        let found = rig
+            .run(|session| page_in(session, "INBOX", "invoice", None, 100))
+            .unwrap();
+        assert_eq!((found.summaries.len(), found.more), (25, false));
+        assert_eq!(uids(&found).first(), Some(&250));
+        // With a page of ten, the rest wait below the oldest shown.
+        let small = rig
+            .run(|session| page_in(session, "INBOX", "invoice", None, 10))
+            .unwrap();
+        assert_eq!((small.summaries.len(), small.more), (10, true));
+        let oldest = *uids(&small).last().unwrap();
+        let next = rig
+            .run(|session| page_in(session, "INBOX", "invoice", Some(oldest), 10))
+            .unwrap();
+        assert_eq!(uids(&next).first(), Some(&(oldest - 10)));
+        // Nothing found is an empty page, not an error.
+        let none = Rig::with_messages(5)
+            .run(|session| page_in(session, "INBOX", "invoice", None, 10))
+            .unwrap();
+        assert_eq!((none.summaries.len(), none.more), (0, false));
     }
 
     #[test]
