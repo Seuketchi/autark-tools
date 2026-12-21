@@ -2,15 +2,18 @@
 //! first and Extract Selected asks where they go. Drop another archive on the window to look in that.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 
-use crate::archive::{self, Entry};
+use crate::archive::{self, Entry, Listing};
 
-/// A row's text: path, size, whether a folder, and date, as the list model holds them.
+/// A row's text: path, size, whether a folder, date and its place in the entries, as the list model holds them.
 const SEPARATOR: char = '\u{1}';
 
 pub struct Window {
@@ -25,6 +28,10 @@ pub struct Window {
     show: gtk::Button,
     selected: gtk::Button,
     all: gtk::Button,
+    /// Which encoding the names are read in: shown only when some names aren't UTF-8.
+    names: gtk::DropDown,
+    /// The encoding chosen there, as libarchive calls it; none for the names as stored.
+    encoding: Cell<Option<&'static str>>,
     archive: RefCell<Option<PathBuf>>,
     entries: RefCell<Vec<Entry>>,
     busy: Cell<bool>,
@@ -119,7 +126,7 @@ impl Window {
                 return;
             };
             let parts: Vec<String> = text.string().split(SEPARATOR).map(str::to_owned).collect();
-            let [path, size, dir, date] = parts.as_slice() else {
+            let [path, size, dir, date, _] = parts.as_slice() else {
                 return;
             };
             let mut children =
@@ -193,10 +200,15 @@ impl Window {
         let all = gtk::Button::with_label("Extract All");
         all.add_css_class("primary");
         all.set_sensitive(false);
+        let labels: Vec<&str> = archive::ENCODINGS.iter().map(|(label, _)| *label).collect();
+        let names = gtk::DropDown::from_strings(&labels);
+        names.set_tooltip_text(Some("How the names are written"));
+        names.set_visible(false);
         let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         bottom.add_css_class("bottom");
         for widget in [
             status.upcast_ref::<gtk::Widget>(),
+            names.upcast_ref(),
             show.upcast_ref(),
             selected.upcast_ref(),
             all.upcast_ref(),
@@ -223,6 +235,8 @@ impl Window {
             show,
             selected,
             all,
+            names,
+            encoding: Cell::new(None),
             archive: RefCell::default(),
             entries: RefCell::default(),
             busy: Cell::new(false),
@@ -245,6 +259,25 @@ impl Window {
         on(&self.all, |me| me.extract_all());
         on(&self.selected, |me| me.extract_selected());
         on(&self.show, |me| me.show_result());
+
+        // Another encoding reads the names again.
+        self.names.connect_selected_notify({
+            let weak = weak.clone();
+            move |names| {
+                let Some(me) = weak.upgrade() else { return };
+                let chosen = archive::ENCODINGS
+                    .get(names.selected() as usize)
+                    .and_then(|(_, encoding)| *encoding);
+                if chosen == me.encoding.get() {
+                    return;
+                }
+                me.encoding.set(chosen);
+                let path = me.archive.borrow().clone();
+                if let Some(path) = path {
+                    me.read(&path);
+                }
+            }
+        });
 
         self.selection.connect_selection_changed({
             let weak = weak.clone();
@@ -314,8 +347,16 @@ impl Window {
         self.status.remove_css_class("error");
     }
 
-    /// Looks inside `path`.
+    /// Looks inside `path`, its names as stored.
     pub fn open(self: &Rc<Self>, path: &Path) {
+        self.encoding.set(None);
+        self.names.set_selected(0);
+        self.names.set_visible(false);
+        self.read(path);
+    }
+
+    /// Lists `path`, its names read in the encoding chosen.
+    fn read(self: &Rc<Self>, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let name = path
             .file_name()
@@ -327,16 +368,16 @@ impl Window {
         self.say("Reading…");
         self.busy.set(true);
         self.sync();
-        let (me, target) = (self.clone(), path.clone());
+        let (me, target, encoding) = (self.clone(), path.clone(), self.encoding.get());
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking({
                 let target = target.clone();
-                move || archive::list(&target)
+                move || archive::list(&target, encoding)
             })
             .await;
             me.busy.set(false);
             match result {
-                Ok(Ok(entries)) => me.show_entries(target, entries),
+                Ok(Ok(listing)) => me.show_entries(target, listing),
                 Ok(Err(error)) => {
                     me.fail(&format!("Couldn’t read {name}: {error}"));
                     me.sync();
@@ -346,15 +387,19 @@ impl Window {
         });
     }
 
-    fn show_entries(&self, path: PathBuf, entries: Vec<Entry>) {
+    fn show_entries(&self, path: PathBuf, listing: Listing) {
+        let odd = listing.odd_names();
+        let Listing { entries, problems } = listing;
         let rows: Vec<String> = entries
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(place, entry)| {
                 [
                     entry.path.as_str(),
                     &entry.size.to_string(),
                     if entry.dir { "1" } else { "0" },
                     &entry.modified,
+                    &place.to_string(),
                 ]
                 .join(&SEPARATOR.to_string())
             })
@@ -371,10 +416,17 @@ impl Window {
         self.empty.set_visible(false);
         self.list.set_visible(true);
         self.show.set_visible(false);
-        self.say(&format!(
-            "In {}",
-            display(path.parent().unwrap_or_else(|| Path::new(".")))
-        ));
+        // Names that aren't UTF-8 are likely from an older Windows: the encoding can be chosen.
+        self.names.set_visible(odd || self.encoding.get().is_some());
+        match problems.first() {
+            Some(_) if odd => self.fail("Some names couldn’t be read: pick their encoding."),
+            Some(first) => self.fail(&format!("Part of it couldn’t be read: {first}")),
+            None if odd => self.say("Some names look odd: pick their encoding."),
+            None => self.say(&format!(
+                "In {}",
+                display(path.parent().unwrap_or_else(|| Path::new(".")))
+            )),
+        }
         *self.archive.borrow_mut() = Some(path);
         *self.entries.borrow_mut() = entries;
         self.sync();
@@ -445,33 +497,89 @@ impl Window {
         );
     }
 
-    /// The paths of what's selected.
-    fn picked(&self) -> Vec<String> {
+    /// The names of what's selected, byte for byte as the archive has them.
+    fn picked(&self) -> Vec<OsString> {
         let selected = self.selection.selection();
+        let entries = self.entries.borrow();
         (0..selected.size() as u32)
             .filter_map(|n| self.model.string(selected.nth(n)))
-            .filter_map(|text| text.split(SEPARATOR).next().map(str::to_owned))
+            .filter_map(|text| {
+                text.split(SEPARATOR)
+                    .nth(4)
+                    .and_then(|place| place.parse().ok())
+            })
+            .filter_map(|place: usize| entries.get(place).map(|entry| entry.exact.clone()))
             .collect()
     }
 
-    /// Takes `picked` (everything, when empty) out into `dest`, off the main thread.
-    fn extract(self: &Rc<Self>, dest: PathBuf, picked: Vec<String>) {
+    /// Takes `picked` (everything, when empty) out into `dest`, off the main thread, saying how far it got.
+    fn extract(self: &Rc<Self>, dest: PathBuf, picked: Vec<OsString>) {
         let Some(path) = self.archive.borrow().clone() else {
             return;
         };
         let entries = self.entries.borrow().clone();
+        let encoding = self.encoding.get();
         self.busy.set(true);
         self.say("Extracting…");
         self.show.set_visible(false);
         self.sync();
+        let (done, total) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let tick = glib::timeout_add_local(std::time::Duration::from_millis(250), {
+            let (me, done, total) = (Rc::downgrade(self), done.clone(), total.clone());
+            move || {
+                let Some(me) = me.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let total = total.load(Ordering::Relaxed);
+                if total > 0 {
+                    me.say(&format!(
+                        "Extracting… {} of {}",
+                        size_text(done.load(Ordering::Relaxed)),
+                        size_text(total)
+                    ));
+                }
+                glib::ControlFlow::Continue
+            }
+        });
         let me = self.clone();
         glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(move || archive::extract(&path, &dest, &picked, &entries))
-                    .await;
+            let result = gio::spawn_blocking(move || {
+                archive::extract(
+                    &path,
+                    &dest,
+                    &picked,
+                    &entries,
+                    encoding,
+                    &mut |bytes, all| {
+                        done.store(bytes, Ordering::Relaxed);
+                        total.store(all, Ordering::Relaxed);
+                        true
+                    },
+                )
+            })
+            .await;
+            tick.remove();
             me.busy.set(false);
             match result {
-                Ok(Ok(made)) => {
+                Ok(Ok(archive::Extracted { made, failed })) if !failed.is_empty() => {
+                    me.fail(&format!(
+                        "Extracted {}, but not all of it: {}{}",
+                        if made.len() == 1 {
+                            "1 item".to_owned()
+                        } else {
+                            format!("{} items", made.len())
+                        },
+                        failed[0],
+                        if failed.len() > 1 {
+                            format!(" (and {} more)", failed.len() - 1)
+                        } else {
+                            String::new()
+                        }
+                    ));
+                    *me.last.borrow_mut() = made.first().cloned();
+                    me.show.set_visible(!made.is_empty());
+                }
+                Ok(Ok(archive::Extracted { made, .. })) => {
                     let first = made.first().cloned();
                     me.say(&match (made.len(), first.as_deref()) {
                         (1, Some(one)) => format!("Extracted to {}", display(one)),
