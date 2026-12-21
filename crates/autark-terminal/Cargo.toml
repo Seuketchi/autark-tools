@@ -1,6 +1,6 @@
 [package]
 name = "autark-terminal"
-description = "Terminal: tabs, Linen colours, Geist Mono, and Kith's safety check on risky pastes."
+description = "Terminal: tabs, Linen colours, Geist Mono, and a safety check on risky pastes."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

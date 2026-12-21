@@ -314,7 +314,7 @@ impl Window {
     }
 
     /// Ctrl+Shift+V (the clipboard) and Shift+Insert (the selection): what's there goes to the shell, unless it would run by
-    /// itself and Kith rates it risky. Middle-click paste isn't covered: VTE hands that click to a program that asked for the
+    /// itself and the paste check's rules find it risky. Middle-click paste isn't covered: VTE hands that click to a program that asked for the
     /// mouse, and there is no way to tell whether one did.
     fn paste(self: &Rc<Self>, selection: bool) {
         let Some(terminal) = self.current() else {
@@ -333,18 +333,16 @@ impl Window {
                 terminal.paste_text(&text);
                 return;
             }
-            let held = text.clone();
-            check::rate(&text, move |rating| match rating {
-                Some(rating) if rating.risk >= check::ASK_AT => {
+            match check::rules(&text) {
+                Some(reason) => {
                     this.warning_text.set_label(&format!(
-                        "This paste could do damage: {}. Paste it anyway?",
-                        rating.reason
+                        "This paste could do damage: {reason}. Paste it anyway?"
                     ));
-                    *this.held.borrow_mut() = Some((terminal, held));
+                    *this.held.borrow_mut() = Some((terminal, text));
                     this.warning.set_reveal_child(true);
                 }
-                _ => terminal.paste_text(&held),
-            });
+                None => terminal.paste_text(&text),
+            }
         });
     }
 
