@@ -157,6 +157,7 @@ data_plan() {
       case $base in
         *.desktop) printf 'desktop\t%s\t%s\n' "$f" "$APP_DIR/$base" ;;
         *.svg) printf 'icon\t%s\t%s\n' "$f" "$ICON_DIR/$base" ;;
+        *.thumbnailer) printf 'thumb\t%s\t%s\n' "$f" "$THUMBNAILER_DIR/$base" ;;
         *.service | *.timer)
           if grep -q '^\[D-BUS Service\]' "$f"; then printf 'dbus\t%s\t%s\n' "$f" "$DBUS_DIR/$base"
           else printf 'unit\t%s\t%s\n' "$f" "$UNIT_DIR/$base"; fi ;;
@@ -447,6 +448,7 @@ UNIT_DIR=${HOME:-/nonexistent}/.config/systemd/user
 DBUS_DIR=${HOME:-/nonexistent}/.local/share/dbus-1/services
 APP_DIR=${HOME:-/nonexistent}/.local/share/applications
 ICON_DIR=${HOME:-/nonexistent}/.local/share/icons/hicolor/scalable/apps
+THUMBNAILER_DIR=${HOME:-/nonexistent}/.local/share/thumbnailers
 
 enable_units() { # user units shipped here that have an [Install] section
   local kind src dest

@@ -3,6 +3,7 @@
 //! double click goes full screen, Ctrl+O opens a file, and a file dropped on the window plays.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,15 @@ pub struct Player {
     app: gtk::Application,
     pub window: gtk::ApplicationWindow,
     picture: gtk::Picture,
+    /// What shows for sound alone: the cover (or a note), the title and the artist.
+    music: gtk::Box,
+    cover: gtk::Picture,
+    song: gtk::Label,
+    artist: gtk::Label,
+    /// Files opened together wait here and play in turn, in this one window.
+    queue: RefCell<VecDeque<String>>,
+    /// A single click waits this long for a second, so a double click goes full screen without pausing.
+    click_wait: RefCell<Option<glib::SourceId>>,
     empty: gtk::Box,
     problem: gtk::Label,
     top: gtk::WindowHandle,
@@ -68,6 +78,23 @@ fn progress_due(shown: Option<Instant>, now: Instant) -> bool {
     shown.is_none_or(|shown| now.duration_since(shown) >= PROGRESS_EVERY)
 }
 
+/// The two lines of the music view: the song's title (the file's name when it has none) and who it is by, with the
+/// album when there is one.
+fn song_lines(
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    file_name: &str,
+) -> (String, String) {
+    let title = title.unwrap_or_else(|| file_name.to_owned());
+    let by = match (artist, album) {
+        (Some(artist), Some(album)) => format!("{artist} — {album}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => String::new(),
+    };
+    (title, by)
+}
+
 /// `83000` as `1:23`, and an hour or more as `1:02:03`.
 fn clock(ms: i64) -> String {
     let seconds = ms.max(0) / 1000;
@@ -107,6 +134,35 @@ impl Player {
             .vexpand(true)
             .build();
         picture.set_visible(false);
+
+        // Sound alone: the cover, or a note when there is none, with the title and the artist under it.
+        let cover = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Cover)
+            .width_request(220)
+            .height_request(220)
+            .halign(gtk::Align::Center)
+            .overflow(gtk::Overflow::Hidden)
+            .build();
+        cover.add_css_class("cover");
+        let song = gtk::Label::builder()
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(40)
+            .build();
+        song.add_css_class("song");
+        let artist = gtk::Label::builder()
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(48)
+            .build();
+        artist.add_css_class("artist");
+        let music = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        music.add_css_class("music");
+        music.set_halign(gtk::Align::Center);
+        music.set_valign(gtk::Align::Center);
+        music.append(&cover);
+        music.append(&song);
+        music.append(&artist);
+        music.set_visible(false);
+        music.set_can_target(false);
 
         let open = gtk::Button::with_label("Open a file");
         open.add_css_class("open");
@@ -175,6 +231,7 @@ impl Player {
 
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&picture));
+        overlay.add_overlay(&music);
         overlay.add_overlay(&empty);
         overlay.add_overlay(&problem);
         overlay.add_overlay(&top);
@@ -185,6 +242,12 @@ impl Player {
             app: app.clone(),
             window,
             picture,
+            music,
+            cover,
+            song,
+            artist,
+            queue: RefCell::default(),
+            click_wait: RefCell::default(),
             empty,
             problem,
             top,
@@ -297,16 +360,34 @@ impl Player {
         });
         self.window.add_controller(keys);
 
-        // A click on the picture plays or pauses; a double click goes full screen.
+        // A click on the picture plays or pauses; a double click goes full screen and leaves playing alone, so the
+        // single click waits to see whether a second comes.
         let click = gtk::GestureClick::new();
         click.connect_released({
             let me = me.clone();
             move |gesture, presses, _, _| {
                 let Some(me) = me.upgrade() else { return };
+                if let Some(waiting) = me.click_wait.borrow_mut().take() {
+                    waiting.remove();
+                }
                 if presses == 2 {
                     me.toggle_fullscreen();
                 } else if presses == 1 {
-                    me.toggle();
+                    let wait = gtk::Settings::default()
+                        .map_or(400, |settings| settings.gtk_double_click_time())
+                        .clamp(100, 1000);
+                    let later = Rc::downgrade(&me);
+                    let source = glib::timeout_add_local_once(
+                        Duration::from_millis(wait as u64),
+                        move || {
+                            if let Some(me) = later.upgrade() {
+                                // It has run: there is nothing to remove any more.
+                                me.click_wait.borrow_mut().take();
+                                me.toggle();
+                            }
+                        },
+                    );
+                    me.click_wait.replace(Some(source));
                 }
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
@@ -356,6 +437,15 @@ impl Player {
         }
     }
 
+    /// Plays `uris` one after another in this window: the first now, the rest as each ends.
+    pub fn open_all(self: &Rc<Self>, uris: &[String]) {
+        let Some((first, rest)) = uris.split_first() else {
+            return;
+        };
+        self.queue.replace(rest.iter().cloned().collect());
+        self.open(first);
+    }
+
     /// Plays `uri` from the start.
     pub fn open(self: &Rc<Self>, uri: &str) {
         self.close();
@@ -378,6 +468,7 @@ impl Player {
                 self.title.set_text(&name);
                 self.window.set_title(Some(&name));
                 self.uri.replace(uri.to_owned());
+                self.music.set_visible(false);
                 self.seek.set_value(0.0);
                 self.position.set_text("0:00");
                 self.length.set_text("0:00");
@@ -401,7 +492,56 @@ impl Player {
         self.set_playing(false);
         self.picture.set_visible(false);
         self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.music.set_visible(false);
         self.ended.set(false);
+    }
+
+    /// The music view's title, artist and cover, from what the file says about itself.
+    fn show_song(&self) {
+        let (title, artist, album, cover) = {
+            let media = self.media.borrow();
+            let Some(media) = media.as_ref() else { return };
+            if media.has_video() {
+                self.music.set_visible(false);
+                return;
+            }
+            (
+                media.tag("title"),
+                media.tag("artist"),
+                media.tag("album"),
+                media.cover(),
+            )
+        };
+        let name = gio::File::for_uri(&self.uri.borrow())
+            .basename()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (song, by) = song_lines(title, artist, album, &name);
+        self.song.set_text(&song);
+        self.artist.set_text(&by);
+        self.artist.set_visible(!by.is_empty());
+        let texture =
+            cover.and_then(|bytes| gdk::Texture::from_bytes(&glib::Bytes::from(&bytes)).ok());
+        match texture {
+            Some(texture) => {
+                self.cover.set_paintable(Some(&texture));
+                self.cover.remove_css_class("none");
+            }
+            None => {
+                let note = gtk::IconTheme::for_display(&WidgetExt::display(&self.window))
+                    .lookup_icon(
+                        "audio-x-generic-symbolic",
+                        &[],
+                        96,
+                        1,
+                        gtk::TextDirection::None,
+                        gtk::IconLookupFlags::empty(),
+                    );
+                self.cover.set_paintable(Some(&note));
+                self.cover.add_css_class("none");
+            }
+        }
+        self.music.set_visible(true);
     }
 
     fn choose_file(self: &Rc<Self>) {
@@ -444,6 +584,16 @@ impl Player {
 
     fn set_playing(&self, playing: bool) {
         self.playing.set(playing);
+        // Paused, the picture fits below the header, which stays; playing, the header fades and it has the window.
+        let header = if playing {
+            0
+        } else {
+            self.top
+                .first_child()
+                .and_then(|bar| bar.compute_bounds(&self.top))
+                .map_or(0, |bounds| (bounds.y() + bounds.height()).ceil() as i32)
+        };
+        self.picture.set_margin_top(header);
         if playing {
             self.start_progress();
         }
@@ -658,6 +808,11 @@ impl Player {
         for event in events {
             match event {
                 Event::Ended => {
+                    let next = self.queue.borrow_mut().pop_front();
+                    if let Some(next) = next {
+                        self.open(&next);
+                        return;
+                    }
                     self.ended.set(true);
                     self.set_playing(false);
                     self.seek.set_value(1.0);
@@ -666,8 +821,16 @@ impl Player {
                     self.close();
                     self.fail(&error);
                 }
-                // The length is known now.
-                Event::Ready => self.notify(Change::State),
+                // The length is known now, and whether there is a picture.
+                Event::Ready => {
+                    self.show_song();
+                    self.notify(Change::State);
+                }
+                Event::Tags => {
+                    if self.music.is_visible() {
+                        self.show_song();
+                    }
+                }
             }
         }
     }
@@ -730,7 +893,7 @@ impl Deck for Player {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROGRESS_EVERY, clock, progress_due};
+    use super::{PROGRESS_EVERY, clock, progress_due, song_lines};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -747,6 +910,23 @@ mod tests {
             start + PROGRESS_EVERY - Duration::from_millis(1)
         ));
         assert!(progress_due(Some(start), start + PROGRESS_EVERY));
+    }
+
+    #[test]
+    fn a_song_shows_its_title_and_who_it_is_by() {
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            song_lines(some("Blue"), some("Joni"), some("Blue (1971)"), "01.flac"),
+            ("Blue".to_owned(), "Joni — Blue (1971)".to_owned())
+        );
+        assert_eq!(
+            song_lines(None, some("Joni"), None, "01.flac"),
+            ("01.flac".to_owned(), "Joni".to_owned())
+        );
+        assert_eq!(
+            song_lines(None, None, None, "memo.wav"),
+            ("memo.wav".to_owned(), String::new())
+        );
     }
 
     #[test]

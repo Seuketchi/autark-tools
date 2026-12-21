@@ -1,0 +1,4 @@
+[Thumbnailer Entry]
+TryExec=gst-launch-1.0
+Exec=gst-launch-1.0 -q uridecodebin uri=%u expose-all-streams=false caps=video/x-raw ! videoconvert ! videoscale ! video/x-raw,width=%s,pixel-aspect-ratio=1/1 ! pngenc snapshot=true ! filesink location=%o
+MimeType=video/mp4;video/x-m4v;video/webm;video/x-matroska;video/quicktime;video/x-msvideo;video/ogg;video/mpeg;video/x-flv;video/3gpp;

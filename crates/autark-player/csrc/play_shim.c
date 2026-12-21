@@ -58,6 +58,7 @@ static GstBusSyncReply on_message(GstBus *bus, GstMessage *msg, gpointer data) {
     case GST_MESSAGE_EOS:
     case GST_MESSAGE_ERROR:
     case GST_MESSAGE_ASYNC_DONE:
+    case GST_MESSAGE_TAG:
         waker_wake(data);
         return GST_BUS_PASS;
     default:
@@ -102,6 +103,8 @@ struct player {
     GstSample *pending;
     /* The frame shown after a seek or the first one arrives as a preroll sample, which isn't queued like the rest. */
     int want_preroll;
+    /* What the streams said about themselves (title, artist, cover...), merged; NULL until a TAG message. */
+    GstTagList *tags;
 };
 
 struct player *player_new(const char *uri, char *err, size_t errlen) {
@@ -165,9 +168,11 @@ void player_play(struct player *p, int playing) {
     gst_element_set_state(p->pipe, playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
 }
 
-/* 0 nothing, 1 end of stream, 2 error (text in err), 3 ready: prerolled, so the duration is known. */
+/* 0 nothing, 1 end of stream, 2 error (text in err), 3 ready: prerolled, so the duration is known, 4 tags: the streams
+ * said more about themselves (player_tag, player_cover). */
 int player_poll(struct player *p, char *err, size_t errlen) {
-    GstMessage *msg = gst_bus_pop_filtered(p->bus, GST_MESSAGE_EOS | GST_MESSAGE_ERROR | GST_MESSAGE_ASYNC_DONE);
+    GstMessage *msg = gst_bus_pop_filtered(
+        p->bus, GST_MESSAGE_EOS | GST_MESSAGE_ERROR | GST_MESSAGE_ASYNC_DONE | GST_MESSAGE_TAG);
     if (!msg) return 0;
     int result = 0;
     switch (GST_MESSAGE_TYPE(msg)) {
@@ -185,6 +190,22 @@ int player_poll(struct player *p, char *err, size_t errlen) {
     case GST_MESSAGE_ASYNC_DONE:
         result = 3;
         break;
+    case GST_MESSAGE_TAG: {
+        GstTagList *tags = NULL;
+        gst_message_parse_tag(msg, &tags);
+        if (tags) {
+            if (p->tags) {
+                GstTagList *merged = gst_tag_list_merge(p->tags, tags, GST_TAG_MERGE_KEEP);
+                gst_tag_list_unref(p->tags);
+                p->tags = merged;
+            } else {
+                p->tags = gst_tag_list_ref(tags);
+            }
+            gst_tag_list_unref(tags);
+        }
+        result = 4;
+        break;
+    }
     default:
         break;
     }
@@ -200,6 +221,37 @@ long long player_position_ms(struct player *p) {
 long long player_duration_ms(struct player *p) {
     gint64 value;
     return gst_element_query_duration(p->pipe, GST_FORMAT_TIME, &value) ? value / GST_MSECOND : -1;
+}
+
+/* A text tag such as "title" or "artist" into buf; 1 when there is one. */
+int player_tag(struct player *p, const char *name, char *buf, size_t len) {
+    gchar *value = NULL;
+    if (!p->tags || !gst_tag_list_get_string(p->tags, name, &value) || !value) return 0;
+    snprintf(buf, len, "%s", value);
+    g_free(value);
+    return 1;
+}
+
+/* The cover picture's bytes (as stored: JPEG, PNG...) copied into dst. Its size, which is more than cap when dst is too
+ * small (nothing is copied then), or 0 when there is none. */
+size_t player_cover(struct player *p, unsigned char *dst, size_t cap) {
+    if (!p->tags) return 0;
+    GstSample *sample = NULL;
+    if (!gst_tag_list_get_sample(p->tags, GST_TAG_IMAGE, &sample) &&
+        !gst_tag_list_get_sample(p->tags, GST_TAG_PREVIEW_IMAGE, &sample))
+        return 0;
+    GstBuffer *buffer = gst_sample_get_buffer(sample);
+    size_t size = buffer ? gst_buffer_get_size(buffer) : 0;
+    if (size && size <= cap) gst_buffer_extract(buffer, 0, dst, size);
+    gst_sample_unref(sample);
+    return size;
+}
+
+/* How many video streams it has; 0 for sound alone. Known once ready. */
+int player_video_streams(struct player *p) {
+    gint count = 0;
+    g_object_get(p->pipe, "n-video", &count, NULL);
+    return count;
 }
 
 void player_seek_ms(struct player *p, long long ms) {
@@ -265,6 +317,7 @@ void player_free(struct player *p) {
     gst_app_sink_set_callbacks(GST_APP_SINK(p->sink), &none, NULL, NULL);
     gst_bus_set_sync_handler(p->bus, NULL, NULL, NULL);
     if (p->pending) gst_sample_unref(p->pending);
+    if (p->tags) gst_tag_list_unref(p->tags);
     gst_object_unref(p->sink);
     gst_object_unref(p->bus);
     gst_object_unref(p->pipe);
