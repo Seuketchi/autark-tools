@@ -317,7 +317,7 @@ pub fn build() -> gtk::Widget {
     );
     more.append(&ui::row(
         "When the battery is almost empty",
-        Some("At 5% or less. Hibernate needs swap set up for it; without it the laptop sleeps"),
+        Some("At 5%, after a notice and a minute; plugging in cancels it. Hibernate needs swap set up for it; without it the laptop sleeps"),
         &critical,
     ));
     more.append(&ui::row(

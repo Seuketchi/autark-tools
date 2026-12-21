@@ -13,6 +13,10 @@ use gtk::prelude::*;
 
 use crate::{config, ui};
 
+/// What the test sound row says, and what it says instead when the chime would not be heard.
+const TEST_NOTE: &str = "A short chime on the chosen output";
+const TEST_MUTED: &str = "The output is muted, so you won’t hear it";
+
 /// The input level's segments, and how many are lit before the warning colour.
 const SEGMENTS: usize = 12;
 const SAFE: usize = 9;
@@ -24,6 +28,8 @@ struct Sound {
     mute: gtk::Switch,
     /// Plays a chime on the default output.
     test: gtk::Button,
+    /// The note under "Test sound".
+    test_note: RefCell<Option<gtk::Label>>,
     mic_mute: gtk::Switch,
     outputs: gtk::Box,
     inputs: gtk::Box,
@@ -64,6 +70,7 @@ pub fn build() -> gtk::Widget {
         volume_value,
         mute: gtk::Switch::new(),
         test: ui::button("Play", |_| audio::play_anyway(audio::Effect::Alert)),
+        test_note: RefCell::default(),
         mic_mute: gtk::Switch::new(),
         outputs: ui::group(),
         inputs: ui::group(),
@@ -94,11 +101,12 @@ pub fn build() -> gtk::Widget {
     sound
         .test
         .update_property(&[gtk::accessible::Property::Label("Play a test sound")]);
-    group.append(&ui::row(
-        "Test sound",
-        Some("A short chime on the chosen output"),
-        &sound.test,
-    ));
+    let test_row = ui::row("Test sound", Some(TEST_NOTE), &sound.test);
+    *sound.test_note.borrow_mut() = test_row
+        .first_child()
+        .and_then(|text| text.last_child())
+        .and_downcast::<gtk::Label>();
+    group.append(&test_row);
     let effects = config::get_bool(&config::read("sound"), "effects").unwrap_or(true);
     let status = ui::note("");
     status.add_css_class("error");
@@ -269,6 +277,15 @@ impl Sound {
         self.volume.set_sensitive(output.is_some());
         self.mute.set_sensitive(output.is_some());
         self.test.set_sensitive(snapshot.default_output.is_some());
+        if let Some(note) = self.test_note.borrow().as_ref() {
+            note.set_label(
+                if output.is_some_and(|level| level.muted || level.volume <= 0.0) {
+                    TEST_MUTED
+                } else {
+                    TEST_NOTE
+                },
+            );
+        }
         if let Some(level) = output
             && self.pending.get().is_none()
         {

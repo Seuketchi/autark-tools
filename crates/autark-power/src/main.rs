@@ -3,8 +3,9 @@
 //! says it's on battery, the plugged-in ones otherwise. An app holding an idle inhibitor (a playing video)
 //! holds both off. Once the screens are off it locks, at once or after `lock_after`, and after `lock_idle` minutes idle it
 //! locks whatever the screens do; every timer starts afresh after a wake-up. When the battery falls
-//! to the warning level, a notification says so, once per discharge; at 5% it also sleeps, hibernates or shuts down
-//! if `critical_action` says to. `power.toml` is watched, so Settings'
+//! to the warning level, a notification says so, once per discharge; a fall to 5% also sleeps, hibernates or shuts
+//! down if `critical_action` says to, a minute after a notice and not if it's plugged in by then. Starting, unplugging
+//! or switching it on with the battery already that low only says so. `power.toml` is watched, so Settings'
 //! changes apply at once. It also sets the CPU policy (see `qos`): on a hybrid CPU, background work is kept to the
 //! efficiency cores while on battery, power-profiles-daemon's profile follows the power source, and the focused
 //! app's scope gets a higher CPU weight after two seconds. Start it with the session.
@@ -16,6 +17,7 @@ mod qos;
 
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
+use std::time::Duration;
 
 use config::{CRITICAL, CriticalAction, Power};
 use idle::{Event, Idle, Timer};
@@ -139,6 +141,8 @@ enum Woken {
     Lock,
     Config,
     Supply(Option<Supply>),
+    /// The grace before the critical-battery action has ended.
+    Critical,
     /// The laptop woke from sleep.
     Resumed,
     /// Asked to stop (SIGTERM, SIGINT, SIGHUP).
@@ -188,7 +192,9 @@ async fn daemon() -> Result<(), String> {
         let _keep = supplies;
         let mut supply = Supply::default();
         let mut warned = false;
-        let mut acted = false;
+        let mut critical = Critical::Unseen;
+        // When the announced critical action happens.
+        let mut critical_at: Option<std::time::Instant> = None;
         // When to lock, while the screens are off.
         let mut lock_at: Option<std::time::Instant> = None;
         arm(&mut idle, &power, supply.on_battery);
@@ -198,11 +204,21 @@ async fn daemon() -> Result<(), String> {
                 let wayland = std::pin::pin!(idle.dispatch());
                 let changed = std::pin::pin!(changes.next());
                 let supplied = std::pin::pin!(supplied.recv());
+                // Whichever of the lock and the critical action is due first; true for the action.
                 let locking = std::pin::pin!(async {
-                    match lock_at {
-                        Some(at) => async_io::Timer::at(at).await,
-                        None => futures_util::future::pending().await,
+                    let next = match (lock_at, critical_at) {
+                        (Some(lock), Some(action)) => Some((lock.min(action), action <= lock)),
+                        (Some(lock), None) => Some((lock, false)),
+                        (None, Some(action)) => Some((action, true)),
+                        (None, None) => None,
                     };
+                    match next {
+                        Some((at, action)) => {
+                            async_io::Timer::at(at).await;
+                            action
+                        }
+                        None => futures_util::future::pending().await,
+                    }
                 });
                 let stop = std::pin::pin!(signals.next());
                 let resumed = std::pin::pin!(woke.recv());
@@ -215,7 +231,13 @@ async fn daemon() -> Result<(), String> {
                     Either::Left((Either::Left((Either::Left((events, _)), _)), _)) => {
                         Woken::Idle(events?)
                     }
-                    Either::Left((Either::Left((Either::Right(_), _)), _)) => Woken::Lock,
+                    Either::Left((Either::Left((Either::Right((action, _)), _)), _)) => {
+                        if action {
+                            Woken::Critical
+                        } else {
+                            Woken::Lock
+                        }
+                    }
                     Either::Left((Either::Right((Either::Left((changed, _)), _)), _)) => {
                         changed.map_err(|error| format!("watching power.toml: {error}"))?;
                         Woken::Config
@@ -261,21 +283,32 @@ async fn daemon() -> Result<(), String> {
                     let _ = qos_in.try_send(QosEvent::Config(loaded));
                     reset = loaded.timeouts(supply.on_battery) != power.timeouts(supply.on_battery)
                         || loaded.lock_idle != power.lock_idle;
+                    let was = power.critical_action;
                     power = loaded;
                     warned = warn(&power, supply, warned).await;
-                    acted = run_down(&power, supply, acted).await;
+                    let step = critical.observe(&power, supply, was);
+                    let charge = supply.battery.map(|(percentage, _)| percentage);
+                    settle(step, &mut critical, &mut critical_at, charge).await;
                 }
                 Woken::Supply(Some(update)) => {
                     let _ = qos_in.try_send(QosEvent::Supply(update.on_battery));
                     reset = update.on_battery != supply.on_battery;
                     supply = update;
                     warned = warn(&power, supply, warned).await;
-                    acted = run_down(&power, supply, acted).await;
+                    let step = critical.observe(&power, supply, power.critical_action);
+                    let charge = supply.battery.map(|(percentage, _)| percentage);
+                    settle(step, &mut critical, &mut critical_at, charge).await;
                 }
                 Woken::Supply(None) => {}
                 // A timer that fired before sleep does not fire again until someone touches the laptop, so a
                 // laptop woken with no one at it would stay awake: every timer starts afresh.
-                Woken::Resumed => reset = true,
+                Woken::Resumed => {
+                    reset = true;
+                    let step = critical.resumed(&power, supply);
+                    let charge = supply.battery.map(|(percentage, _)| percentage);
+                    settle(step, &mut critical, &mut critical_at, charge).await;
+                }
+                Woken::Critical => run_down(&mut critical, supply, &mut critical_at).await,
                 Woken::Stop => return Ok(()),
             }
             if reset {
@@ -563,17 +596,7 @@ async fn watch(supplies: async_channel::Sender<Supply>) {
     let mut percentage = device.receive_percentage_changed().await;
     let mut state = device.receive_state_changed().await;
     loop {
-        let battery = match device.is_present().await {
-            Ok(true) => Some((
-                device.percentage().await.unwrap_or(100.0),
-                device.state().await.unwrap_or(0) == DISCHARGING,
-            )),
-            _ => None,
-        };
-        let supply = Supply {
-            on_battery: upower.on_battery().await.unwrap_or(false),
-            battery,
-        };
+        let supply = read_supply(&upower, &device).await;
         if supplies.send(supply).await.is_err() {
             return;
         }
@@ -582,6 +605,29 @@ async fn watch(supplies: async_channel::Sender<Supply>) {
             return;
         }
     }
+}
+
+/// What UPower says now.
+async fn read_supply(upower: &UPowerProxy<'_>, device: &DeviceProxy<'_>) -> Supply {
+    let battery = match device.is_present().await {
+        Ok(true) => Some((
+            device.percentage().await.unwrap_or(100.0),
+            device.state().await.unwrap_or(0) == DISCHARGING,
+        )),
+        _ => None,
+    };
+    Supply {
+        on_battery: upower.on_battery().await.unwrap_or(false),
+        battery,
+    }
+}
+
+/// [`read_supply`] on a connection of its own, for a look that doesn't wait for a change.
+async fn read_now() -> Option<Supply> {
+    let connection = zbus::Connection::system().await.ok()?;
+    let upower = UPowerProxy::new(&connection).await.ok()?;
+    let device = DeviceProxy::new(&connection).await.ok()?;
+    Some(read_supply(&upower, &device).await)
 }
 
 /// Warns once when the battery reaches `low_battery` while running down; plugging in starts it again.
@@ -608,61 +654,11 @@ async fn notify(summary: &str, body: &str) {
             .notify("Power", 0, "autark-power", summary, body, &[], hints, -1)
             .await
     };
-    if let Err(error) = sent.await {
-        eprintln!("power: {}: {error}", summary.to_lowercase());
-    }
-}
-
-/// Does what `critical_action` says, once, when the battery runs down to [`CRITICAL`]; plugging in starts it again.
-/// Returns whether it has acted this time.
-async fn run_down(power: &Power, supply: Supply, acted: bool) -> bool {
-    let (now, acted) = critical(power, supply, acted);
-    let Some((percentage, action)) = now else {
-        return acted;
-    };
-    let (verb, said) = match action {
-        CriticalAction::Nothing => return acted,
-        CriticalAction::Sleep => ("Sleeping", "Going to sleep."),
-        CriticalAction::Hibernate => ("Hibernating", "Hibernating."),
-        CriticalAction::PowerOff => ("Shutting down", "Shutting down."),
-    };
-    notify(
-        "Battery critical",
-        &format!("{percentage:.0}% left. {said}"),
-    )
-    .await;
-    let done = match action {
-        CriticalAction::Sleep => suspend_result().await,
-        CriticalAction::Hibernate => match hibernate().await {
-            // Without swap set up for it, sleeping beats staying on until the battery is empty.
-            Err(error) => {
-                eprintln!("power: hibernating: {error}; sleeping instead");
-                suspend_result().await
-            }
-            done => done,
-        },
-        CriticalAction::PowerOff => power_off().await,
-        CriticalAction::Nothing => Ok(()),
-    };
-    if let Err(error) = done {
-        eprintln!("power: {}: {error}", verb.to_lowercase());
-    }
-    acted
-}
-
-/// Whether to act now (with the charge and what to do), and whether it counts as acted afterwards.
-fn critical(power: &Power, supply: Supply, acted: bool) -> (Option<(f64, CriticalAction)>, bool) {
-    match supply.battery {
-        Some((percentage, true))
-            if power.critical_action != CriticalAction::Nothing
-                && percentage <= f64::from(CRITICAL) =>
-        {
-            (
-                (!acted).then_some((percentage, power.critical_action)),
-                true,
-            )
-        }
-        _ => (None, false),
+    // A notification daemon that doesn't answer must not hold back what follows.
+    match within(SLOW, sent).await {
+        Some(Err(error)) => eprintln!("power: {}: {error}", summary.to_lowercase()),
+        None => eprintln!("power: {}: no answer", summary.to_lowercase()),
+        Some(Ok(_)) => {}
     }
 }
 
@@ -675,6 +671,282 @@ fn low(power: &Power, supply: Supply, warned: bool) -> (Option<f64>, bool) {
             ((!warned).then_some(percentage), true)
         }
         _ => (None, false),
+    }
+}
+
+/// How long between saying the battery is almost empty and doing something about it.
+const GRACE: Duration = Duration::from_secs(60);
+/// After the action was spent, the charge must be seen above this to arm it again.
+const REARM: f64 = 7.0;
+/// The most a notification or reading UPower may take: nothing waits on it longer.
+const SLOW: Duration = Duration::from_secs(3);
+
+/// Where the critical-battery action is. It only ever starts from a fall to [`CRITICAL`] that this run of the daemon
+/// saw while discharging: starting, unplugging or switching the setting on with the battery already that low only
+/// says so, so a laptop that boots at 3% cannot shut itself down again and again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Critical {
+    /// Not seen yet since starting or plugging in.
+    Unseen,
+    /// Seen above the critical level, discharging: falling to it starts the countdown.
+    Armed,
+    /// Announced, and done when the grace ends unless plugging in or the setting says otherwise.
+    Counting(CriticalAction),
+    /// Done, or not to be done: it takes the charge above [`REARM`] or plugging in to arm it again.
+    Spent,
+    /// The action failed at this charge; the next change of charge tries again.
+    Failed(f64),
+}
+
+/// What a reading of the battery asks the daemon to do about the critical level.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Nothing,
+    /// Only say so: the battery is that low already, and the action is not for this.
+    Notice(f64),
+    /// Announce the action and start the grace.
+    Start(f64, CriticalAction),
+    /// The announced action is off.
+    Cancel,
+    /// Try the action again, as the last try failed.
+    Retry(CriticalAction),
+}
+
+impl Critical {
+    /// A new reading of the supply or the settings; `was` is the action before this reading.
+    fn observe(&mut self, power: &Power, supply: Supply, was: CriticalAction) -> Step {
+        let action = power.critical_action;
+        let Some((percentage, true)) = supply.battery else {
+            // Plugged in, or no battery: whatever was announced is off, and the next fall is a new one.
+            let was_counting = matches!(self, Critical::Counting(_));
+            *self = Critical::Unseen;
+            return if was_counting {
+                Step::Cancel
+            } else {
+                Step::Nothing
+            };
+        };
+        let low = percentage <= f64::from(CRITICAL);
+        match *self {
+            Critical::Unseen if low => {
+                *self = Critical::Spent;
+                if action == CriticalAction::Nothing {
+                    Step::Nothing
+                } else {
+                    Step::Notice(percentage)
+                }
+            }
+            Critical::Unseen => {
+                *self = Critical::Armed;
+                Step::Nothing
+            }
+            Critical::Armed if !low => Step::Nothing,
+            Critical::Armed if action == CriticalAction::Nothing => {
+                *self = Critical::Spent;
+                Step::Nothing
+            }
+            Critical::Armed => {
+                *self = Critical::Counting(action);
+                Step::Start(percentage, action)
+            }
+            Critical::Counting(announced) if action != announced => {
+                *self = Critical::Spent;
+                Step::Cancel
+            }
+            Critical::Counting(_) if !low => {
+                *self = Critical::Armed;
+                Step::Cancel
+            }
+            Critical::Counting(_) => Step::Nothing,
+            Critical::Spent if percentage > REARM => {
+                *self = Critical::Armed;
+                Step::Nothing
+            }
+            // Switched on with the battery already low.
+            Critical::Spent
+                if low && was == CriticalAction::Nothing && action != CriticalAction::Nothing =>
+            {
+                Step::Notice(percentage)
+            }
+            Critical::Spent => Step::Nothing,
+            Critical::Failed(_) if !low => {
+                *self = Critical::Armed;
+                Step::Nothing
+            }
+            Critical::Failed(_) if action == CriticalAction::Nothing => {
+                *self = Critical::Spent;
+                Step::Nothing
+            }
+            Critical::Failed(last) if percentage != last => {
+                *self = Critical::Spent;
+                Step::Retry(action)
+            }
+            Critical::Failed(_) => Step::Nothing,
+        }
+    }
+
+    /// The laptop woke: with the battery still at the critical level, it counts down again.
+    fn resumed(&mut self, power: &Power, supply: Supply) -> Step {
+        let action = power.critical_action;
+        match supply.battery {
+            Some((percentage, true))
+                if percentage <= f64::from(CRITICAL) && action != CriticalAction::Nothing =>
+            {
+                *self = Critical::Counting(action);
+                Step::Start(percentage, action)
+            }
+            Some((percentage, true)) => {
+                *self = if percentage > f64::from(CRITICAL) {
+                    Critical::Armed
+                } else {
+                    Critical::Spent
+                };
+                Step::Nothing
+            }
+            _ => {
+                *self = Critical::Unseen;
+                Step::Nothing
+            }
+        }
+    }
+
+    /// The grace has ended, and `supply` and `power` were just read again: what to do now, if anything still stands.
+    fn due(&mut self, power: &Power, supply: Supply) -> Option<CriticalAction> {
+        let Critical::Counting(announced) = *self else {
+            return None;
+        };
+        match supply.battery {
+            Some((percentage, true))
+                if percentage <= f64::from(CRITICAL) && power.critical_action == announced =>
+            {
+                *self = Critical::Spent;
+                Some(announced)
+            }
+            _ => {
+                self.observe(power, supply, power.critical_action);
+                None
+            }
+        }
+    }
+}
+
+impl CriticalAction {
+    /// "Sleeping in 60 s", "Could not shut down".
+    fn doing(self) -> &'static str {
+        match self {
+            CriticalAction::Nothing => "Doing nothing",
+            CriticalAction::Sleep => "Sleeping",
+            CriticalAction::Hibernate => "Hibernating",
+            CriticalAction::PowerOff => "Shutting down",
+        }
+    }
+
+    fn to_do(self) -> &'static str {
+        match self {
+            CriticalAction::Nothing => "do nothing",
+            CriticalAction::Sleep => "sleep",
+            CriticalAction::Hibernate => "hibernate",
+            CriticalAction::PowerOff => "shut down",
+        }
+    }
+}
+
+/// Carries out what a reading asked for. `due_at` is when the grace ends, set by a start and cleared by a cancel; a
+/// failed action leaves the state at [`Critical::Failed`].
+async fn settle(
+    step: Step,
+    state: &mut Critical,
+    due_at: &mut Option<std::time::Instant>,
+    percentage: Option<f64>,
+) {
+    match step {
+        Step::Nothing => {}
+        Step::Notice(charge) => {
+            notify(
+                "Battery almost empty",
+                &format!("{charge:.0}% left. Plug in now."),
+            )
+            .await;
+        }
+        Step::Start(charge, action) => {
+            *due_at = Some(std::time::Instant::now() + GRACE);
+            notify(
+                "Battery almost empty",
+                &format!(
+                    "{charge:.0}% left. {} in {} s. Plug in to cancel.",
+                    action.doing(),
+                    GRACE.as_secs()
+                ),
+            )
+            .await;
+        }
+        Step::Cancel => *due_at = None,
+        Step::Retry(action) => {
+            if let Err(error) = perform(action).await {
+                *state = Critical::Failed(percentage.unwrap_or(0.0));
+                notify(
+                    "Battery almost empty",
+                    &format!("Could not {}: {error}. Plug in now.", action.to_do()),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// The grace has ended: the supply and the settings are read again, and the action is done if it still stands.
+async fn run_down(state: &mut Critical, supply: Supply, due_at: &mut Option<std::time::Instant>) {
+    *due_at = None;
+    let fresh = within(SLOW, read_now()).await.flatten().unwrap_or(supply);
+    let power = Power::load();
+    let Some(action) = state.due(&power, fresh) else {
+        return;
+    };
+    if let Err(error) = perform(action).await {
+        let percentage = fresh.battery.map_or(0.0, |(percentage, _)| percentage);
+        *state = Critical::Failed(percentage);
+        notify(
+            "Battery almost empty",
+            &format!("Could not {}: {error}. Plug in now.", action.to_do()),
+        )
+        .await;
+    }
+}
+
+/// Does `action` through logind.
+async fn perform(action: CriticalAction) -> Result<(), String> {
+    let done = match action {
+        CriticalAction::Nothing => Ok(()),
+        CriticalAction::Sleep => suspend_result().await,
+        CriticalAction::Hibernate => match hibernate().await {
+            // Without swap set up for it, sleeping beats staying on until the battery is empty.
+            Err(error) => {
+                eprintln!("power: hibernating: {error}; sleeping instead");
+                suspend_result().await
+            }
+            done => done,
+        },
+        CriticalAction::PowerOff => power_off().await,
+    };
+    done.map_err(|error| {
+        eprintln!("power: {}: {error}", action.to_do());
+        match error {
+            zbus::Error::MethodError(_, Some(message), _) => message,
+            error => error.to_string(),
+        }
+    })
+}
+
+/// `work`, or nothing if it takes longer than `limit`.
+async fn within<T>(limit: Duration, work: impl std::future::Future<Output = T>) -> Option<T> {
+    match select(
+        std::pin::pin!(work),
+        std::pin::pin!(async_io::Timer::after(limit)),
+    )
+    .await
+    {
+        Either::Left((done, _)) => Some(done),
+        Either::Right(_) => None,
     }
 }
 
@@ -729,33 +1001,177 @@ async fn power_off() -> zbus::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn acts_once_per_discharge_at_the_critical_level() {
-        let sleep = Power {
-            critical_action: CriticalAction::Sleep,
-            ..Power::default()
-        };
-        let at = |percentage, discharging| Supply {
+    fn at(percentage: f64, discharging: bool) -> Supply {
+        Supply {
             on_battery: discharging,
             battery: Some((percentage, discharging)),
-        };
-        assert_eq!(critical(&sleep, at(6.0, true), false), (None, false));
+        }
+    }
+
+    fn with(action: CriticalAction) -> Power {
+        Power {
+            critical_action: action,
+            ..Power::default()
+        }
+    }
+
+    const SLEEP: CriticalAction = CriticalAction::Sleep;
+
+    #[test]
+    fn a_fall_to_the_critical_level_announces_and_acts_only_after_the_grace() {
+        let power = with(SLEEP);
+        let mut state = Critical::Unseen;
+        assert_eq!(state.observe(&power, at(30.0, true), SLEEP), Step::Nothing);
+        assert_eq!(state.observe(&power, at(6.0, true), SLEEP), Step::Nothing);
         assert_eq!(
-            critical(&sleep, at(5.0, true), false),
-            (Some((5.0, CriticalAction::Sleep)), true)
+            state.observe(&power, at(5.0, true), SLEEP),
+            Step::Start(5.0, SLEEP)
         );
-        assert_eq!(critical(&sleep, at(4.0, true), true), (None, true));
+        assert_eq!(state.observe(&power, at(4.0, true), SLEEP), Step::Nothing);
+        assert_eq!(state.due(&power, at(4.0, true)), Some(SLEEP));
+        assert_eq!(state.due(&power, at(4.0, true)), None, "once");
+        assert_eq!(state.observe(&power, at(3.0, true), SLEEP), Step::Nothing);
+    }
+
+    #[test]
+    fn starting_at_three_percent_does_not_act() {
+        let power = with(CriticalAction::PowerOff);
+        let mut state = Critical::Unseen;
         assert_eq!(
-            critical(&sleep, at(4.0, false), true),
-            (None, false),
-            "plugging in starts it again"
+            state.observe(&power, at(3.0, true), CriticalAction::PowerOff),
+            Step::Notice(3.0)
         );
         assert_eq!(
-            critical(&Power::default(), at(2.0, true), false),
-            (None, false),
-            "today's default is only the warning"
+            state.observe(&power, at(2.0, true), CriticalAction::PowerOff),
+            Step::Nothing
         );
-        assert_eq!(critical(&sleep, Supply::default(), false), (None, false));
+        assert_eq!(state.due(&power, at(2.0, true)), None);
+    }
+
+    #[test]
+    fn unplugging_at_the_critical_level_only_says_so() {
+        let power = with(SLEEP);
+        let mut state = Critical::Unseen;
+        assert_eq!(state.observe(&power, at(4.0, false), SLEEP), Step::Nothing);
+        assert_eq!(
+            state.observe(&power, at(4.0, true), SLEEP),
+            Step::Notice(4.0)
+        );
+        assert_eq!(state.observe(&power, at(3.0, true), SLEEP), Step::Nothing);
+    }
+
+    #[test]
+    fn switching_it_on_at_four_percent_does_not_act() {
+        let off = with(CriticalAction::Nothing);
+        let on = with(SLEEP);
+        let mut state = Critical::Unseen;
+        state.observe(&off, at(8.0, true), CriticalAction::Nothing);
+        assert_eq!(
+            state.observe(&off, at(4.0, true), CriticalAction::Nothing),
+            Step::Nothing
+        );
+        assert_eq!(
+            state.observe(&on, at(4.0, true), CriticalAction::Nothing),
+            Step::Notice(4.0)
+        );
+        assert_eq!(state.due(&on, at(4.0, true)), None);
+        assert_eq!(state.observe(&on, at(3.0, true), SLEEP), Step::Nothing);
+    }
+
+    #[test]
+    fn plugging_in_during_the_grace_cancels_it() {
+        let power = with(SLEEP);
+        let mut state = Critical::Armed;
+        assert_eq!(
+            state.observe(&power, at(5.0, true), SLEEP),
+            Step::Start(5.0, SLEEP)
+        );
+        assert_eq!(state.observe(&power, at(5.0, false), SLEEP), Step::Cancel);
+        assert_eq!(state.due(&power, at(5.0, false)), None);
+        // And if the timer fires with the plug in before the event is heard, the fresh reading stops it.
+        let mut state = Critical::Armed;
+        state.observe(&power, at(5.0, true), SLEEP);
+        assert_eq!(state.due(&power, at(5.0, false)), None);
+        assert_eq!(state, Critical::Unseen);
+    }
+
+    #[test]
+    fn changing_the_setting_during_the_grace_drops_it() {
+        let mut state = Critical::Armed;
+        state.observe(&with(SLEEP), at(5.0, true), SLEEP);
+        assert_eq!(
+            state.due(&with(CriticalAction::PowerOff), at(5.0, true)),
+            None
+        );
+        let mut state = Critical::Armed;
+        state.observe(&with(SLEEP), at(5.0, true), SLEEP);
+        assert_eq!(
+            state.observe(&with(CriticalAction::Nothing), at(5.0, true), SLEEP),
+            Step::Cancel
+        );
+    }
+
+    #[test]
+    fn waking_at_the_critical_level_counts_down_again() {
+        let power = with(SLEEP);
+        let mut state = Critical::Spent;
+        assert_eq!(
+            state.resumed(&power, at(4.0, true)),
+            Step::Start(4.0, SLEEP)
+        );
+        assert_eq!(state.due(&power, at(4.0, true)), Some(SLEEP));
+        let mut state = Critical::Spent;
+        assert_eq!(
+            state.resumed(&with(CriticalAction::Nothing), at(4.0, true)),
+            Step::Nothing
+        );
+        assert_eq!(state.resumed(&power, at(4.0, false)), Step::Nothing);
+        assert_eq!(state, Critical::Unseen);
+    }
+
+    #[test]
+    fn it_arms_again_only_above_seven_percent() {
+        let power = with(SLEEP);
+        let mut state = Critical::Armed;
+        state.observe(&power, at(5.0, true), SLEEP);
+        state.due(&power, at(5.0, true));
+        // The charge wobbling around the level does not start it again.
+        for percentage in [6.0, 5.0, 7.0, 5.0] {
+            assert_eq!(
+                state.observe(&power, at(percentage, true), SLEEP),
+                Step::Nothing
+            );
+        }
+        assert_eq!(state.observe(&power, at(8.0, true), SLEEP), Step::Nothing);
+        assert_eq!(
+            state.observe(&power, at(5.0, true), SLEEP),
+            Step::Start(5.0, SLEEP)
+        );
+    }
+
+    #[test]
+    fn a_failed_action_is_tried_again_when_the_charge_changes() {
+        let power = with(CriticalAction::PowerOff);
+        let off = CriticalAction::PowerOff;
+        let mut state = Critical::Armed;
+        state.observe(&power, at(5.0, true), off);
+        assert_eq!(state.due(&power, at(5.0, true)), Some(off));
+        state = Critical::Failed(5.0);
+        assert_eq!(state.observe(&power, at(5.0, true), off), Step::Nothing);
+        assert_eq!(state.observe(&power, at(4.0, true), off), Step::Retry(off));
+        assert_eq!(state, Critical::Spent);
+        state = Critical::Failed(4.0);
+        assert_eq!(state.observe(&power, at(4.0, false), off), Step::Nothing);
+        assert_eq!(state, Critical::Unseen);
+    }
+
+    #[test]
+    fn a_notification_that_never_answers_does_not_hold_things_up() {
+        let waited = async_io::block_on(within(
+            Duration::from_millis(50),
+            futures_util::future::pending::<()>(),
+        ));
+        assert_eq!(waited, None);
     }
 
     #[test]

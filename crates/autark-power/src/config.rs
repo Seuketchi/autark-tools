@@ -3,7 +3,7 @@
 //!
 //! ```toml
 //! low_battery = 10    # percent; 0 never warns
-//! critical_action = "nothing"  # at 5% or less while discharging: "nothing", "sleep", "hibernate" or "power-off"
+//! critical_action = "nothing"  # when the charge falls to 5%, after a notice and 60 s: "nothing", "sleep", "hibernate" or "power-off"
 //! lock_after = 0      # seconds after the screens go off until it locks; -1 never
 //! lock_idle = 10      # minutes idle until it locks, whatever the screens do; 0 never
 //!
@@ -48,8 +48,8 @@ pub enum EfficientCores {
 /// The charge, in percent, at or below which `critical_action` happens.
 pub const CRITICAL: u32 = 5;
 
-/// What to do once when the battery runs down to [`CRITICAL`]. The warning at `low_battery` comes first and stays
-/// the only thing that happens unless this says more.
+/// What to do when the battery runs down to [`CRITICAL`], a minute after saying so. The warning at `low_battery`
+/// comes first and stays the only thing that happens unless this says more.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CriticalAction {
