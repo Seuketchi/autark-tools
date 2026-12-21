@@ -341,10 +341,19 @@ impl Body {
     }
 }
 
+/// The longest address that is made a link: a longer one is no address a person would follow, and is not worth the
+/// time to read in a window that draws on the main thread.
+const LONGEST_URL: usize = 4096;
+
 /// The address of a link if it is one to open: `http`, `https` or `mailto` and nothing else (not `javascript:`,
 /// `file:`, `data:`, or a bare `#top` in the mail itself), with the control characters a browser ignores taken out.
+/// A `mailto:` that asks for a file to be attached (`?attach=/home/me/key`) is not opened: some mail apps would do it.
 pub fn safe_url(raw: &str) -> Option<String> {
-    let url: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let url: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != OPEN && *c != CLOSE)
+        .collect();
     if url.chars().any(char::is_whitespace) {
         return None;
     }
@@ -357,9 +366,41 @@ pub fn safe_url(raw: &str) -> Option<String> {
                 .is_some_and(|c| !matches!(c, '/' | '?' | '#'))
                 .then_some(url)
         }
-        "mailto" => (!rest.is_empty()).then_some(url),
+        "mailto" => {
+            let asks_for_a_file = rest.split_once('?').is_some_and(|(_, query)| {
+                query.split(['&', ';']).any(|field| {
+                    let name = percent_decoded(field.split('=').next().unwrap_or_default());
+                    name.trim().to_ascii_lowercase().starts_with("attach")
+                })
+            });
+            (!rest.is_empty() && !asks_for_a_file).then_some(url)
+        }
         _ => None,
     }
+}
+
+/// `%61ttach` as `attach` (what is not valid is left as it is).
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes.get(at + 1..at + 3).and_then(|pair| {
+            let pair = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(pair, 16).ok()
+        });
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The message to read: the plain part, else the HTML part with its markup taken out. When the plain part has no
@@ -395,37 +436,64 @@ fn plain_body(text: &str) -> Body {
 const OPEN: char = '\u{E000}';
 const CLOSE: char = '\u{E001}';
 
-/// The value of an attribute in a tag as written (`<a href="x">`), without its quotes, entities decoded.
-fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find(name) {
-        let at = from + at;
-        from = at + name.len();
-        let before = lower[..at].chars().next_back();
-        if !before.is_some_and(|c| c.is_ascii_whitespace() || c == '"' || c == '\'') {
-            continue;
+/// The value of an attribute in a tag as written (`<a href="x">`), without its quotes, entities decoded. The tag is
+/// read name by name, so `href` inside the quoted value of another attribute (`title="href=x"`) is not one.
+fn attribute(tag: &str, wanted: &str) -> Option<String> {
+    let inner = tag.trim_start_matches('<');
+    let inner = inner.strip_suffix('>').unwrap_or(inner);
+    let skip = |c: char| c.is_ascii_whitespace() || c == '/';
+    // Past the tag's own name.
+    let mut rest = inner.trim_start_matches('/');
+    rest = &rest[rest.find(skip).unwrap_or(rest.len())..];
+    loop {
+        rest = rest.trim_start_matches(skip);
+        let first = rest.chars().next()?;
+        // A name starts at its first character, even a `=` (so `=href` is not `href`).
+        let first_len = first.len_utf8();
+        let end = first_len
+            + rest[first_len..]
+                .find(|c: char| skip(c) || c == '=')
+                .unwrap_or(rest.len() - first_len);
+        let name = &rest[..end];
+        rest = rest[end..].trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start();
+            (value, rest) = match after.chars().next() {
+                Some(quote @ ('"' | '\'')) => {
+                    let inner = &after[1..];
+                    let close = inner.find(quote).unwrap_or(inner.len());
+                    (&inner[..close], inner.get(close + 1..).unwrap_or_default())
+                }
+                _ => after.split_at(
+                    after
+                        .find(|c: char| c.is_ascii_whitespace())
+                        .unwrap_or(after.len()),
+                ),
+            };
         }
-        let rest = tag[from..].trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let value = match rest.chars().next() {
-            Some(quote @ ('"' | '\'')) => {
-                let inner = &rest[1..];
-                &inner[..inner.find(quote).unwrap_or(inner.len())]
-            }
-            _ => {
-                let end = rest
-                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
-                    .unwrap_or(rest.len());
-                rest[..end].trim_end_matches('/')
-            }
-        };
-        return Some(decode_entities(value));
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(decode_entities(value));
+        }
     }
-    None
+}
+
+/// Where `needle` (lower case, ASCII) first is in `haystack`, whatever the case there: no copy of the text is made,
+/// so many tags in a long mail cost no more than one.
+fn find_ignoring_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// A run of text from the HTML as it reads: a line break in the source is a space (the tags make the breaks), entities
+/// are decoded, and the marks are kept out, so the text of a mail cannot write one (`&#xE001;`).
+fn text_run(run: &str) -> String {
+    decode_entities(&run.replace(['\r', '\n'], " "))
+        .chars()
+        .filter(|c| *c != OPEN && *c != CLOSE)
+        .collect()
 }
 
 /// HTML as plain text and the links in it: scripts, styles and tags dropped, block ends as new lines, entities decoded.
@@ -442,14 +510,13 @@ pub fn html_body(html: &str) -> Body {
             let has_words = words.chars().any(|c| !c.is_whitespace() && c != CLOSE);
             // A link with no words (a picture, an empty button) shows its address instead.
             if !has_words {
-                out.push_str(&url.replace('&', "&amp;"));
+                out.push_str(&url);
             }
             out.push(CLOSE);
         }
     };
     while let Some(start) = rest.find('<') {
-        // A line break in the source is a space (the tags make the breaks).
-        out.push_str(&rest[..start].replace(['\r', '\n'], " "));
+        out.push_str(&text_run(&rest[..start]));
         let end = rest[start..]
             .find('>')
             .map_or(rest.len(), |at| start + at + 1);
@@ -464,10 +531,7 @@ pub fn html_body(html: &str) -> Body {
         let closing = tag.starts_with("</");
         if (name == "script" || name == "style" || name == "head") && !closing {
             let close = format!("</{name}");
-            rest = rest
-                .to_ascii_lowercase()
-                .find(&close)
-                .map_or("", |at| &rest[at..]);
+            rest = find_ignoring_case(rest, &close).map_or("", |at| &rest[at..]);
             continue;
         }
         if name == "a" {
@@ -510,10 +574,9 @@ pub fn html_body(html: &str) -> Body {
             out.push(' ');
         }
     }
-    out.push_str(&rest.replace(['\r', '\n'], " "));
+    out.push_str(&text_run(rest));
     close_link(&mut out, &mut open);
-    let decoded = decode_entities(&out);
-    let mut body = settle(&decoded, &urls);
+    let mut body = settle(&out, &urls);
     link_bare_urls(&mut body);
     body
 }
@@ -616,53 +679,61 @@ fn settle(text: &str, urls: &[String]) -> Body {
 }
 
 /// Makes a link of each `http://` or `https://` address written out in the text outside the links already there.
+/// One pass over the text: an address is read to its end once and trimmed with running counts, however long it is.
 fn link_bare_urls(body: &mut Body) {
     let chars: Vec<char> = body.text.chars().collect();
     let mut found = Vec::new();
+    // The links already there are in order, so the one that could overlap an address is found by moving along them.
+    let mut near = 0;
     let mut at = 0;
     while at < chars.len() {
         let starts = |scheme: &str| {
-            chars[at..]
-                .iter()
-                .zip(scheme.chars())
-                .filter(|(c, s)| c.to_ascii_lowercase() == *s)
-                .count()
-                == scheme.len()
+            chars[at..].len() >= scheme.len()
+                && chars[at..]
+                    .iter()
+                    .zip(scheme.chars())
+                    .all(|(c, s)| c.to_ascii_lowercase() == s)
         };
         let on_word_start =
             at == 0 || chars[at - 1].is_whitespace() || "([<\"'".contains(chars[at - 1]);
-        if on_word_start && (starts("https://") || starts("http://")) {
-            let mut end = at;
-            while end < chars.len() && !chars[end].is_whitespace() && !"<>\"".contains(chars[end]) {
-                end += 1;
-            }
-            while end > at {
-                let last = chars[end - 1];
-                let opens = chars[at..end].iter().filter(|c| **c == '(').count();
-                let closes = chars[at..end].iter().filter(|c| **c == ')').count();
-                if ".,;:!?'\"]}".contains(last) || (last == ')' && closes > opens) {
-                    end -= 1;
-                } else {
-                    break;
-                }
-            }
-            let url: String = chars[at..end].iter().collect();
-            if let Some(url) = safe_url(&url)
-                && !body
-                    .links
-                    .iter()
-                    .any(|link| at < link.end && end > link.start)
-            {
-                found.push(Link {
-                    start: at,
-                    end,
-                    url,
-                });
-            }
-            at = end.max(at + 1);
-        } else {
+        if !(on_word_start && (starts("https://") || starts("http://"))) {
             at += 1;
+            continue;
         }
+        let (mut end, mut opens, mut closes) = (at, 0usize, 0usize);
+        while let Some(c) = chars
+            .get(end)
+            .filter(|c| !c.is_whitespace() && !"<>\"".contains(**c))
+        {
+            opens += usize::from(*c == '(');
+            closes += usize::from(*c == ')');
+            end += 1;
+        }
+        let word_end = end;
+        // Punctuation that ends a sentence, and a ")" with no "(" before it, is not the address's.
+        while end > at {
+            match chars[end - 1] {
+                ')' if closes > opens => closes -= 1,
+                '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | ']' | '}' => {}
+                _ => break,
+            }
+            end -= 1;
+        }
+        while near < body.links.len() && body.links[near].end <= at {
+            near += 1;
+        }
+        let overlaps = body.links.get(near).is_some_and(|link| link.start < end);
+        if end - at <= LONGEST_URL
+            && !overlaps
+            && let Some(url) = safe_url(&chars[at..end].iter().collect::<String>())
+        {
+            found.push(Link {
+                start: at,
+                end,
+                url,
+            });
+        }
+        at = word_end.max(at + 1);
     }
     body.links.extend(found);
     body.links.sort_by_key(|link| link.start);
@@ -1111,5 +1182,94 @@ mod tests {
         assert_eq!(linked(&body), vec![pair("never closed", "https://x.org")]);
         assert_eq!(html_body("<a href=\"https://x.org\"></a>").links.len(), 1);
         assert_eq!(html_body("").links.len(), 0);
+    }
+
+    fn quickly<T>(what: &str, work: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let result = work();
+        // Mail draws a message on the main thread: these ran for many seconds when each step looked at the whole text.
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "{what} took {:?}",
+            started.elapsed()
+        );
+        result
+    }
+
+    #[test]
+    fn a_very_long_run_of_punctuation_does_not_freeze_the_reader() {
+        for tail in [".", ")", ".)"] {
+            let text = format!("see http://a{} end", tail.repeat(40_000));
+            let body = quickly("trimming the end of an address", || plain_body(&text));
+            assert_eq!(linked(&body), vec![pair("http://a", "http://a")], "{tail}");
+        }
+        // A "(" in the address keeps its ")" and nothing else is lost.
+        assert_eq!(
+            linked(&plain_body("http://a/(b)). ")),
+            vec![pair("http://a/(b)", "http://a/(b)")]
+        );
+        // An address too long to be one is left as text.
+        let long = format!("http://a/{}", "x".repeat(LONGEST_URL + 1));
+        assert!(plain_body(&long).links.is_empty());
+        // Very many addresses, among very many links.
+        let html = "<a href=\"https://x.org/1\">one</a> http://y.org/2 ".repeat(20_000);
+        let body = quickly("many addresses", || html_body(&html));
+        assert_eq!(body.links.len(), 40_000);
+    }
+
+    #[test]
+    fn the_text_of_a_mail_cannot_write_the_marks() {
+        // Decoded after the marks were put in, "&#xE001;" was a real end of link and moved every link after it.
+        let html = "a&#xE001;b&#xE000;c <a href=\"https://x.org/&#xE001;\">link&#57344;</a> d <a href=\"https://y.org\">two</a>";
+        let body = html_body(html);
+        assert_eq!(body.text, "abc link d two");
+        assert_eq!(
+            linked(&body),
+            vec![pair("link", "https://x.org/"), pair("two", "https://y.org")]
+        );
+    }
+
+    #[test]
+    fn many_scripts_and_styles_do_not_each_read_the_whole_rest() {
+        let html = format!(
+            "{}<p>tail</p>",
+            "<SCRIPT>x</SCRIPT><Style>y</Style><head>z</HEAD>".repeat(20_000)
+        );
+        let body = quickly("skipping scripts", || html_body(&html));
+        assert_eq!(body.text, "tail");
+    }
+
+    #[test]
+    fn a_mail_link_that_attaches_a_file_does_not_open() {
+        for bad in [
+            "mailto:a@x.org?attach=/home/me/.ssh/id_ed25519",
+            "mailto:a@x.org?subject=Hi&Attachment=/etc/passwd",
+            "mailto:a@x.org?%61ttach=/etc/passwd",
+            "MAILTO:a@x.org?body=x;attach=/etc/passwd",
+        ] {
+            assert_eq!(safe_url(bad), None, "{bad}");
+        }
+        assert!(safe_url("mailto:a@x.org?subject=Hi&body=attached%20is%20the%20file").is_some());
+    }
+
+    #[test]
+    fn an_address_inside_another_attribute_is_not_the_link() {
+        let body =
+            html_body("<a title=\"x href=https://evil.org\" HREF = 'https://good.org'>go</a>");
+        assert_eq!(linked(&body), vec![pair("go", "https://good.org")]);
+        assert!(
+            html_body("<a title='href=\"https://evil.org\"'>go</a>")
+                .links
+                .is_empty()
+        );
+        assert_eq!(
+            linked(&html_body("<a href=https://x.org/a?b=1>go</a>")),
+            vec![pair("go", "https://x.org/a?b=1")]
+        );
+        assert!(
+            html_body("<a =href=\"https://x.org\" data-href=\"https://y.org\">go</a>")
+                .links
+                .is_empty()
+        );
     }
 }

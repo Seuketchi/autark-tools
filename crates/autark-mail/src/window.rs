@@ -761,11 +761,21 @@ impl Mail {
             move |x: f64, y: f64| -> Option<String> {
                 let (x, y) =
                     body.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
-                let at = usize::try_from(body.iter_at_location(x, y)?.offset()).ok()?;
-                links
-                    .iter()
-                    .find(|link| (link.start..link.end).contains(&at))
-                    .map(|link| link.url.clone())
+                let iter = body.iter_at_location(x, y)?;
+                // Right of the end of a line (or below the last) GTK answers with the line's last place: that is
+                // no click on the character there, so it must be on the character's own box.
+                let own = body.iter_location(&iter);
+                if iter.char() == '\n'
+                    || iter.is_end()
+                    || !(own.x()..own.x() + own.width()).contains(&x)
+                    || !(own.y()..own.y() + own.height()).contains(&y)
+                {
+                    return None;
+                }
+                let at = usize::try_from(iter.offset()).ok()?;
+                // The links are in order: the first that does not end before the point.
+                let link = links.get(links.partition_point(|link| link.end <= at))?;
+                (link.start <= at).then(|| link.url.clone())
             }
         };
         let motion = gtk::EventControllerMotion::new();
