@@ -360,6 +360,27 @@ impl Debounce {
         ));
     }
 
+    /// Runs `run` `delay` after the first of a burst of calls, and again after the next `delay` while calls keep
+    /// coming: a list that changes all the time is still shown, at most once a `delay`. A call while one waits only
+    /// changes what is run.
+    pub fn at_most<T>(&self, delay: std::time::Duration, run: impl FnOnce() -> T + 'static) {
+        let run: Box<dyn FnOnce()> = Box::new(move || {
+            let _ = run();
+        });
+        if let Some((_, waiting)) = self.0.borrow_mut().as_mut() {
+            *waiting = run;
+            return;
+        }
+        let slot = self.0.clone();
+        let id = gtk::glib::timeout_add_local_once(delay, move || {
+            let waiting = slot.borrow_mut().take();
+            if let Some((_, run)) = waiting {
+                run();
+            }
+        });
+        *self.0.borrow_mut() = Some((id, run));
+    }
+
     /// Makes the waiting call now, if there is one.
     pub fn flush(&self) {
         let waiting = self.0.borrow_mut().take();
@@ -445,8 +466,45 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
+    /// The tests that run the default main context, one at a time: it has one owner.
+    static MAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Calls every 50 ms for 1.2 s: the debounce never runs, the throttle runs at least twice.
+    #[test]
+    fn a_throttle_keeps_running_while_calls_keep_coming_where_a_debounce_would_wait_forever() {
+        use std::time::{Duration, Instant};
+        let _one = MAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let context = gtk::glib::MainContext::default();
+        let _owned = context.acquire().expect("the default main context");
+        {
+            let count = |throttle: bool| {
+                let runs = Rc::new(Cell::new(0));
+                let later = super::Debounce::default();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(1200) {
+                    let runs = runs.clone();
+                    let bump = move || runs.set(runs.get() + 1);
+                    if throttle {
+                        later.at_most(Duration::from_millis(500), bump);
+                    } else {
+                        later.run(Duration::from_millis(150), bump);
+                    }
+                    let step = Instant::now();
+                    while step.elapsed() < Duration::from_millis(50) {
+                        context.iteration(false);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                runs.get()
+            };
+            assert_eq!(count(false), 0);
+            assert!(count(true) >= 2);
+        }
+    }
+
     #[test]
     fn closing_puts_a_waiting_save_through_once() {
+        let _one = MAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let context = gtk::glib::MainContext::default();
         let _owner = context.acquire().expect("the main context");
         let saves = Rc::new(Cell::new(0));

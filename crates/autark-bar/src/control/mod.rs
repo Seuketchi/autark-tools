@@ -201,6 +201,7 @@ struct Panel {
     volume: Rc<Level>,
     mute: gtk::Button,
     output: Rc<Cell<Option<u32>>>,
+    muted: Rc<Cell<bool>>,
     strip: Rc<strip::Strip>,
     radio: RefCell<Reading>,
     focused: Cell<bool>,
@@ -236,10 +237,16 @@ impl Panel {
         let mute = gtk::Button::from_icon_name("lucide-volume-2-symbolic");
         mute.add_css_class("control-level-button");
         let output = Rc::new(Cell::new(None::<u32>));
+        let muted = Rc::new(Cell::new(false));
         let volume = Level::new({
-            let output = output.clone();
+            let (output, muted) = (output.clone(), muted.clone());
             move |position| {
                 if let Some(id) = output.get() {
+                    // Dragging the level up means to be heard.
+                    if state::unmute_on_drag(muted.get(), position) {
+                        audio::toggle_mute(id);
+                        muted.set(false);
+                    }
                     audio::set_volume(id, position as f32);
                 }
             }
@@ -362,6 +369,7 @@ impl Panel {
             volume,
             mute,
             output,
+            muted,
             strip,
             radio: RefCell::default(),
             focused: Cell::new(false),
@@ -502,6 +510,7 @@ impl Panel {
         self.sound.set_visible(level.is_some());
         let Some(level) = level else { return };
         self.volume.show(f64::from(level.volume));
+        self.muted.set(level.muted);
         self.mute
             .set_icon_name(state::sound_icon(level.volume, level.muted));
         self.mute
@@ -601,26 +610,24 @@ impl Panel {
 async fn watch_bluetooth(weak: Weak<Panel>) -> zbus::Result<()> {
     let connection = display::system().await?;
     let (changed, changes) = async_channel::bounded::<()>(1);
-    let watching = {
-        let connection = connection.clone();
-        glib::spawn_future_local(async move {
-            let _ = bluetooth::watch(&connection, move || {
-                let _ = changed.try_send(());
-            })
-            .await;
-        })
+    // The watch runs inside this task, not as one of its own: dropping this task (the panel closing) drops it too,
+    // where a task of its own would stay behind until logout.
+    let watching = bluetooth::watch(&connection, move || {
+        let _ = changed.try_send(());
+    });
+    let showing = async {
+        loop {
+            let reading = bluetooth::read(&connection).await.unwrap_or_default();
+            match weak.upgrade() {
+                Some(panel) => panel.show_bluetooth(reading),
+                None => break,
+            }
+            if changes.recv().await.is_err() {
+                break;
+            }
+        }
     };
-    loop {
-        let reading = bluetooth::read(&connection).await.unwrap_or_default();
-        match weak.upgrade() {
-            Some(panel) => panel.show_bluetooth(reading),
-            None => break,
-        }
-        if changes.recv().await.is_err() {
-            break;
-        }
-    }
-    watching.abort();
+    futures_util::future::select(std::pin::pin!(watching), std::pin::pin!(showing)).await;
     Ok(())
 }
 

@@ -24,6 +24,8 @@ const NETWORKD: &str = "org.freedesktop.network1";
 const STEP: Duration = Duration::from_secs(4);
 /// Without any signal, the links are looked at this often (a link that appears is not announced by networkd).
 const TICK: Duration = Duration::from_secs(60);
+/// After networkd could not list the links, it is asked again this soon.
+const RETRY_LIST: Duration = Duration::from_secs(5);
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -76,6 +78,7 @@ async fn links(system: &zbus::Connection) -> zbus::Result<Vec<link::Link>> {
     let listed: Vec<(i32, String, OwnedObjectPath)> = listed.body().deserialize()?;
     let mut links = Vec::new();
     for (_, name, path) in listed {
+        // A link that goes away between the list and its description (a USB adapter pulled) is skipped.
         let described = system
             .call_method(
                 Some(NETWORKD),
@@ -84,13 +87,15 @@ async fn links(system: &zbus::Connection) -> zbus::Result<Vec<link::Link>> {
                 "Describe",
                 &(),
             )
-            .await?;
-        match described
-            .body()
-            .deserialize::<String>()
+            .await
             .map_err(|err| err.to_string())
-            .and_then(|json| link::parse_describe(&json))
-        {
+            .and_then(|described| {
+                described
+                    .body()
+                    .deserialize::<String>()
+                    .map_err(|err| err.to_string())
+            });
+        match described.and_then(|json| link::parse_describe(&json)) {
             Ok(link) => links.push(link),
             Err(err) => eprintln!("autark-portal: {name}: {err}"),
         }
@@ -147,7 +152,15 @@ async fn run(once: bool) -> zbus::Result<()> {
     let mut watch = Watch::default();
     let mut due: Vec<(Instant, String)> = Vec::new();
     loop {
-        let now = links(&system).await?;
+        // networkd restarting is waited out, not the end: what is being waited on is kept.
+        let now = match links(&system).await {
+            Ok(now) => now,
+            Err(err) => {
+                eprintln!("autark-portal: listing the links: {err}");
+                async_io::Timer::after(RETRY_LIST).await;
+                continue;
+            }
+        };
         let mut jobs = watch.observe(&now, Instant::now());
         // The probes that are due, on the links as they are now.
         let mut ripe = Vec::new();

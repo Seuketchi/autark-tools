@@ -8,11 +8,12 @@
 //!   comes up it is probed again.
 //! - A network waiting for its sign-in that disappears is kept for [`GRACE`]; if it comes back unchanged the wait goes on,
 //!   and if not its window is closed (only that link's).
-//! - The probe finding the right answer is the end of it, quietly.
+//! - The probe finding the right answer is quiet, and the network is looked at again every [`IDLE_RECHECK`], so a login
+//!   that runs out later (a hotel's, overnight) still brings its page.
 //! - The probe finding a portal opens the login page once, then asks again every [`RECHECK`] until the right answer
 //!   comes (the window is closed and one quiet notice says so) or [`MAX_RECHECKS`] have passed.
 //! - The probe getting no answer is tried again [`MAX_RETRIES`] times and then dropped: that is a network that is down,
-//!   not one that wants a sign-in. The exception is a link whose DHCP gave an RFC 8910 URL: that network says it is
+//!   not one that wants a sign-in, and it is only looked at every [`IDLE_RECHECK`]. The exception is a link whose DHCP gave an RFC 8910 URL: that network says it is
 //!   captive, so it is treated as a portal that the probe could not reach.
 
 use std::collections::HashMap;
@@ -33,6 +34,8 @@ pub const MAX_RECHECKS: u32 = 90;
 /// A network waiting for its sign-in that drops off the link is kept this long, so that a flap of the radio does not close
 /// the login window under the owner's hands.
 pub const GRACE: Duration = Duration::from_secs(15);
+/// Between looks at a network that was open (or never answered), so a login that runs out later is noticed.
+pub const IDLE_RECHECK: Duration = Duration::from_secs(5 * 60);
 
 /// What the caller is to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +56,9 @@ enum Phase {
     Probing { tries: u32 },
     /// A portal was found and the page opened (or tried to be).
     Waiting { rechecks: u32 },
-    /// Nothing more to do on this network.
+    /// Open, or never answering: looked at every [`IDLE_RECHECK`], since a login can run out later.
+    Idle,
+    /// The login page was left unused for [`MAX_RECHECKS`]: not opened again on this network.
     Done,
 }
 
@@ -145,18 +150,28 @@ impl Watch {
         let name = link.name.clone();
         match (&mut net.phase, verdict) {
             (Phase::Done, _) => Vec::new(),
-            (Phase::Probing { .. }, Verdict::Open) => {
-                net.phase = Phase::Done;
-                Vec::new()
-            }
-            (Phase::Waiting { .. }, Verdict::Open) => {
-                net.phase = Phase::Done;
-                vec![Job::SignedIn {
+            (Phase::Probing { .. } | Phase::Idle, Verdict::Open)
+            | (Phase::Idle, Verdict::Unreachable(_)) => {
+                net.phase = Phase::Idle;
+                vec![Job::Probe {
                     link: name,
-                    ssid: link.ssid.clone(),
+                    after: IDLE_RECHECK,
                 }]
             }
-            (Phase::Probing { .. }, Verdict::Portal { redirect }) => {
+            (Phase::Waiting { .. }, Verdict::Open) => {
+                net.phase = Phase::Idle;
+                vec![
+                    Job::SignedIn {
+                        link: name.clone(),
+                        ssid: link.ssid.clone(),
+                    },
+                    Job::Probe {
+                        link: name,
+                        after: IDLE_RECHECK,
+                    },
+                ]
+            }
+            (Phase::Probing { .. } | Phase::Idle, Verdict::Portal { redirect }) => {
                 net.phase = Phase::Waiting { rechecks: 0 };
                 let url = redirect
                     .clone()
@@ -195,8 +210,11 @@ impl Watch {
                         },
                     ];
                 }
-                net.phase = Phase::Done;
-                Vec::new()
+                net.phase = Phase::Idle;
+                vec![Job::Probe {
+                    link: name,
+                    after: IDLE_RECHECK,
+                }]
             }
             (Phase::Waiting { rechecks }, _) => {
                 *rechecks += 1;
@@ -258,10 +276,49 @@ mod tests {
             watch.observe(std::slice::from_ref(&wlan), t(0)),
             [probe("wlan0", SETTLE)]
         );
-        assert_eq!(watch.probed(&wlan, &Verdict::Open), []);
+        assert_eq!(
+            watch.probed(&wlan, &Verdict::Open),
+            [probe("wlan0", IDLE_RECHECK)]
+        );
         // The same network seen again (a renewal, a property change) is left alone.
         assert_eq!(watch.observe(std::slice::from_ref(&wlan), t(0)), []);
-        assert_eq!(watch.probed(&wlan, &Verdict::Open), []);
+        assert_eq!(
+            watch.probed(&wlan, &Verdict::Open),
+            [probe("wlan0", IDLE_RECHECK)]
+        );
+    }
+
+    #[test]
+    fn an_open_network_is_looked_at_again_now_and_then_so_an_expired_login_shows_its_page() {
+        let mut watch = Watch::default();
+        let wlan = link("wlan0", "Hotel", 5);
+        watch.observe(std::slice::from_ref(&wlan), t(0));
+        assert_eq!(
+            watch.probed(&wlan, &Verdict::Open),
+            [probe("wlan0", IDLE_RECHECK)]
+        );
+        // Overnight the login runs out: the next look finds the portal and opens its page.
+        assert_eq!(
+            watch.probed(&wlan, &portal()),
+            [
+                Job::Open {
+                    link: "wlan0".into(),
+                    url: "http://login.example/".into()
+                },
+                probe("wlan0", RECHECK),
+            ]
+        );
+        // Signed in again: and still looked at now and then.
+        assert_eq!(
+            watch.probed(&wlan, &Verdict::Open),
+            [
+                Job::SignedIn {
+                    link: "wlan0".into(),
+                    ssid: Some("Hotel".into())
+                },
+                probe("wlan0", IDLE_RECHECK),
+            ]
+        );
     }
 
     #[test]
@@ -284,12 +341,18 @@ mod tests {
         // Signed in.
         assert_eq!(
             watch.probed(&wlan, &Verdict::Open),
-            [Job::SignedIn {
-                link: "wlan0".into(),
-                ssid: Some("Hotel".into())
-            }]
+            [
+                Job::SignedIn {
+                    link: "wlan0".into(),
+                    ssid: Some("Hotel".into())
+                },
+                probe("wlan0", IDLE_RECHECK),
+            ]
         );
-        assert_eq!(watch.probed(&wlan, &Verdict::Open), []);
+        assert_eq!(
+            watch.probed(&wlan, &Verdict::Open),
+            [probe("wlan0", IDLE_RECHECK)]
+        );
     }
 
     #[test]
@@ -325,18 +388,24 @@ mod tests {
             assert_eq!(watch.probed(&wlan, &portal()), [probe("wlan0", RECHECK)]);
         }
         assert_eq!(watch.probed(&wlan, &portal()), []);
+        // The page was left: it is not opened again on this network.
+        assert_eq!(watch.probed(&wlan, &portal()), []);
     }
 
     #[test]
-    fn a_network_with_no_answer_is_tried_three_times_and_then_left_alone() {
+    fn a_network_with_no_answer_is_tried_three_times_and_then_only_now_and_then() {
         let mut watch = Watch::default();
         let wlan = link("wlan0", "Down", 5);
         watch.observe(std::slice::from_ref(&wlan), t(0));
         let none = Verdict::Unreachable("timed out".into());
         assert_eq!(watch.probed(&wlan, &none), [probe("wlan0", RETRY)]);
         assert_eq!(watch.probed(&wlan, &none), [probe("wlan0", RETRY)]);
-        assert_eq!(watch.probed(&wlan, &none), []);
-        assert_eq!(watch.probed(&wlan, &Verdict::Open), []);
+        assert_eq!(watch.probed(&wlan, &none), [probe("wlan0", IDLE_RECHECK)]);
+        assert_eq!(watch.probed(&wlan, &none), [probe("wlan0", IDLE_RECHECK)]);
+        assert_eq!(
+            watch.probed(&wlan, &Verdict::Open),
+            [probe("wlan0", IDLE_RECHECK)]
+        );
     }
 
     #[test]
@@ -404,7 +473,10 @@ mod tests {
             ),
             []
         );
-        assert_eq!(watch.probed(&wlan, &Verdict::Open).len(), 1);
+        assert!(matches!(
+            watch.probed(&wlan, &Verdict::Open)[0],
+            Job::SignedIn { .. }
+        ));
     }
 
     #[test]
@@ -437,7 +509,10 @@ mod tests {
         );
         // The probe that was running for the hotel says nothing about the cafe.
         assert_eq!(watch.probed(&hotel, &portal()), []);
-        assert_eq!(watch.probed(&cafe, &Verdict::Open), []);
+        assert_eq!(
+            watch.probed(&cafe, &Verdict::Open),
+            [probe("wlan0", IDLE_RECHECK)]
+        );
     }
 
     #[test]
