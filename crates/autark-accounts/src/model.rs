@@ -143,6 +143,14 @@ pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
             "smtp.fastmail.com:465",
             "https://carddav.fastmail.com/",
         ),
+        // Outlook.com, Hotmail and Microsoft 365: IMAP over TLS and SMTP with STARTTLS, both signed in with an
+        // OAuth token (XOAUTH2). There is no CardDAV for contacts.
+        "outlook" => (
+            Auth::OAuth,
+            "outlook.office365.com:993",
+            "smtp.office365.com:587",
+            "",
+        ),
         "generic" => (Auth::Password, "", "", ""),
         other => return Err(format!("no provider called “{other}”")),
     };
@@ -183,6 +191,23 @@ mod tests {
             (Auth::OAuth, "imap.gmail.com:993")
         );
         assert!(google.carddav.contains("carddav"));
+        let outlook = preset("outlook", "ada@outlook.com").unwrap();
+        assert_eq!(
+            (
+                outlook.auth,
+                outlook.imap.as_str(),
+                outlook.smtp.as_str(),
+                outlook.carddav.as_str()
+            ),
+            (
+                Auth::OAuth,
+                "outlook.office365.com:993",
+                "smtp.office365.com:587",
+                ""
+            )
+        );
+        assert!(outlook.has_mail());
+        assert_eq!(host_port(&outlook.smtp, 587).unwrap().1, 587);
         let icloud = preset("icloud", "ada@icloud.com").unwrap();
         assert_eq!(icloud.auth, Auth::Password);
         assert!(preset("generic", "ada@x.org").unwrap().imap.is_empty());

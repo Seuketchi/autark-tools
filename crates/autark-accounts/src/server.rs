@@ -68,7 +68,7 @@ impl Accounts {
 fn oauth_client(file: &model::File, provider: &str) -> Result<model::Client, String> {
     let (client, name) = match provider {
         "google" => (&file.google, "Google"),
-        "outlook" | "microsoft" => (&file.microsoft, "Microsoft"),
+        "outlook" => (&file.microsoft, "Microsoft"),
         other => return Err(format!("OAuth sign-in isn't set up for “{other}”")),
     };
     if client.client_id.trim().is_empty() {
@@ -148,10 +148,16 @@ impl Accounts {
             blocking::unblock(move || oauth::sign_in(spec, &client, open_in_browser))
                 .await
                 .map_err(failed)?;
-        let token = access.token.clone();
-        let email = blocking::unblock(move || oauth::email_of(spec, &token))
-            .await
-            .map_err(failed)?;
+        // Some providers name the address in the sign-in reply itself; the rest are asked.
+        let email = match access.email.clone() {
+            Some(email) => email,
+            None => {
+                let token = access.token.clone();
+                blocking::unblock(move || oauth::email_of(spec, &token))
+                    .await
+                    .map_err(failed)?
+            }
+        };
         // Read the file again: it may have changed while the browser was open.
         let mut file = model::load();
         if let Some(existing) = file.account.iter().find(|account| {
@@ -341,9 +347,7 @@ mod tests {
             "{err}"
         );
         file.microsoft.client_id = "m".into();
-        for name in ["outlook", "microsoft"] {
-            assert_eq!(oauth_client(&file, name).unwrap().client_id, "m", "{name}");
-        }
+        assert_eq!(oauth_client(&file, "outlook").unwrap().client_id, "m");
         assert!(oauth_client(&file, "icloud").is_err());
         assert!(oauth_client(&file, "").is_err());
     }

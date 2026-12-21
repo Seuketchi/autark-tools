@@ -1,5 +1,5 @@
 //! `autark-accounts`: the accounts service (`org.autark.Accounts1`), and a small command line for it:
-//! `autark-accounts list`, `add-google`, `add <provider> <email> [json]` (the password from
+//! `autark-accounts list`, `add-google`, `add-outlook`, `unlock` (asks the keyring to unlock, with its own prompt), `add <provider> <email> [json]` (the password from
 //! `AUTARK_ACCOUNT_PASSWORD`, else the first line on standard input; `json` overrides servers: `{"carddav":"https://…"}`), `remove <id>`.
 
 use std::io::BufRead;
@@ -52,6 +52,8 @@ async fn command(args: &[String]) -> Result<(), String> {
             }
         }
         ["add-google"] => println!("{}", accounts.add_oauth("google").await.map_err(said)?),
+        ["add-outlook"] => println!("{}", accounts.add_oauth("outlook").await.map_err(said)?),
+        ["unlock"] => accounts.unlock().await.map_err(said)?,
         ["add", provider, email, rest @ ..] => {
             let password = match std::env::var("AUTARK_ACCOUNT_PASSWORD") {
                 Ok(password) if !password.is_empty() => password,
@@ -60,7 +62,7 @@ async fn command(args: &[String]) -> Result<(), String> {
             println!("{}", accounts.add_password(provider, email, password.trim_end(), rest.first().copied().unwrap_or_default()).await.map_err(said)?);
         }
         ["remove", id] => accounts.remove(id).await.map_err(said)?,
-        _ => return Err("usage: autark-accounts [daemon | list | add-google | add <provider> <email> [json] | remove <id>]".to_owned()),
+        _ => return Err("usage: autark-accounts [daemon | list | add-google | add-outlook | unlock | add <provider> <email> [json] | remove <id>]".to_owned()),
     }
     Ok(())
 }

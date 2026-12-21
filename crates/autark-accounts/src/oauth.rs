@@ -21,6 +21,8 @@ pub struct Provider {
     pub token_url: &'static str,
     pub userinfo_url: &'static str,
     pub scopes: &'static [&'static str],
+    /// Extra sign-in page parameters this provider wants.
+    pub extra: &'static [(&'static str, &'static str)],
 }
 
 pub const GOOGLE: Provider = Provider {
@@ -34,11 +36,32 @@ pub const GOOGLE: Provider = Provider {
         "openid",
         "email",
     ],
+    // Without these Google sends a refresh token only the first time an app is approved.
+    extra: &[("access_type", "offline"), ("prompt", "consent")],
+};
+
+/// Outlook.com, Hotmail and Microsoft 365 mail, through the Microsoft identity platform v2.0 (`common`: work,
+/// school and personal accounts). The access token is for Outlook's own resource, so the address that signed
+/// in is read from the `id_token` (`openid`, `email`), not from a userinfo page.
+pub const OUTLOOK: Provider = Provider {
+    auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    userinfo_url: "",
+    scopes: &[
+        "https://outlook.office.com/IMAP.AccessAsUser.All",
+        "https://outlook.office.com/SMTP.Send",
+        "offline_access",
+        "openid",
+        "email",
+    ],
+    // `offline_access` is what gets the refresh token; nothing else is needed.
+    extra: &[],
 };
 
 pub fn provider(name: &str) -> Result<&'static Provider, String> {
     match name {
         "google" => Ok(&GOOGLE),
+        "outlook" => Ok(&OUTLOOK),
         other => Err(format!("OAuth sign-in isn't set up for “{other}”")),
     }
 }
@@ -48,6 +71,8 @@ pub fn provider(name: &str) -> Result<&'static Provider, String> {
 pub struct Access {
     pub token: String,
     pub expires_in: u64,
+    /// The address the provider's `id_token` names, when it sent one.
+    pub email: Option<String>,
 }
 
 /// Everything but the unreserved characters (RFC 3986).
@@ -97,18 +122,17 @@ pub fn authorize_url(
     challenge: &str,
 ) -> String {
     let scope = provider.scopes.join(" ");
-    let query = form(&[
-        ("client_id", &client.client_id),
+    let mut fields = vec![
+        ("client_id", client.client_id.as_str()),
         ("redirect_uri", redirect),
         ("response_type", "code"),
         ("scope", &scope),
         ("state", state),
         ("code_challenge", challenge),
         ("code_challenge_method", "S256"),
-        // Without these Google sends a refresh token only the first time an app is approved.
-        ("access_type", "offline"),
-        ("prompt", "consent"),
-    ]);
+    ];
+    fields.extend_from_slice(provider.extra);
+    let query = form(&fields);
     format!("{}?{query}", provider.auth_url)
 }
 
@@ -210,6 +234,17 @@ fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String, String>> 
     Some(result)
 }
 
+/// The client's fields for the token page. A client with no secret (Microsoft's desktop apps have none; PKCE
+/// stands in for it) sends none: an empty one is refused.
+fn client_fields<'a>(client: &'a Client, fields: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut all = fields.to_vec();
+    all.push(("client_id", &client.client_id));
+    if !client.client_secret.is_empty() {
+        all.push(("client_secret", &client.client_secret));
+    }
+    all
+}
+
 fn token_request(url: &str, fields: &[(&str, &str)]) -> Result<Value, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
@@ -249,14 +284,15 @@ pub fn exchange(
 ) -> Result<(Access, String), String> {
     let reply = token_request(
         provider.token_url,
-        &[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect),
-            ("client_id", &client.client_id),
-            ("client_secret", &client.client_secret),
-            ("code_verifier", verifier),
-        ],
+        &client_fields(
+            client,
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", redirect),
+                ("code_verifier", verifier),
+            ],
+        ),
     )?;
     let (access, refresh) = read_tokens(&reply)?;
     let refresh = refresh.ok_or("the provider sent no refresh token; remove the app's access in your account settings and try again")?;
@@ -271,12 +307,13 @@ pub fn refresh(
 ) -> Result<Access, String> {
     let reply = token_request(
         provider.token_url,
-        &[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", &client.client_id),
-            ("client_secret", &client.client_secret),
-        ],
+        &client_fields(
+            client,
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+            ],
+        ),
     )?;
     read_tokens(&reply).map(|(access, _)| access)
 }
@@ -287,14 +324,35 @@ fn read_tokens(reply: &Value) -> Result<(Access, Option<String>), String> {
         .ok_or("the provider sent no access token")?
         .to_owned();
     let expires_in = reply["expires_in"].as_u64().unwrap_or(3600);
+    let email = reply["id_token"].as_str().and_then(email_in_id_token);
     Ok((
-        Access { token, expires_in },
+        Access {
+            token,
+            expires_in,
+            email,
+        },
         reply["refresh_token"].as_str().map(str::to_owned),
     ))
 }
 
+/// The address an `id_token` names (`email`, else `preferred_username`). The token came straight from the
+/// provider's token page over TLS, so its signature is not checked (OpenID Connect Core 3.1.3.7).
+fn email_in_id_token(id_token: &str) -> Option<String> {
+    let payload = id_token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    ["email", "preferred_username"]
+        .iter()
+        .filter_map(|key| claims[key].as_str())
+        .find(|address| address.contains('@'))
+        .map(str::to_owned)
+}
+
 /// The address that signed in.
 pub fn email_of(provider: &Provider, access: &str) -> Result<String, String> {
+    if provider.userinfo_url.is_empty() {
+        return Err("the provider didn't say which address signed in".to_owned());
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
@@ -379,6 +437,86 @@ mod tests {
     }
 
     #[test]
+    fn outlook_signs_in_at_microsofts_v2_pages_with_its_mail_scopes() {
+        let provider = provider("outlook").unwrap();
+        assert_eq!(
+            provider.auth_url,
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+        );
+        assert_eq!(
+            provider.token_url,
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+        );
+        let client = Client {
+            client_id: "app-1".into(),
+            client_secret: String::new(),
+        };
+        let url = authorize_url(provider, &client, "http://127.0.0.1:5000", "st", "ch");
+        assert!(url.starts_with(&format!("{}?client_id=app-1&", provider.auth_url)));
+        for needle in [
+            "code_challenge_method=S256",
+            "https%3A%2F%2Foutlook.office.com%2FIMAP.AccessAsUser.All",
+            "https%3A%2F%2Foutlook.office.com%2FSMTP.Send",
+            "offline_access",
+            "openid",
+        ] {
+            assert!(url.contains(needle), "{needle} missing from {url}");
+        }
+        // Google's parameters are not Microsoft's.
+        assert!(
+            !url.contains("access_type") && !url.contains("prompt="),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn a_client_without_a_secret_sends_none() {
+        let public = Client {
+            client_id: "app".into(),
+            client_secret: String::new(),
+        };
+        let with = client_fields(&public, &[("grant_type", "refresh_token")]);
+        assert!(with.contains(&("client_id", "app")));
+        assert!(with.iter().all(|(key, _)| *key != "client_secret"));
+        let private = Client {
+            client_id: "app".into(),
+            client_secret: "s".into(),
+        };
+        assert!(client_fields(&private, &[]).contains(&("client_secret", "s")));
+    }
+
+    #[test]
+    fn the_address_comes_from_the_id_token() {
+        let token = |claims: &str| format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims));
+        let with_email = serde_json::json!({
+            "access_token": "at",
+            "id_token": token(r#"{"email":"ada@outlook.com","preferred_username":"x@y.z"}"#),
+        });
+        assert_eq!(
+            read_tokens(&with_email).unwrap().0.email.as_deref(),
+            Some("ada@outlook.com")
+        );
+        assert_eq!(
+            email_in_id_token(&token(r#"{"preferred_username":"ada@contoso.com"}"#)).as_deref(),
+            Some("ada@contoso.com")
+        );
+        // A user id that is not an address is no address.
+        assert_eq!(
+            email_in_id_token(&token(r#"{"preferred_username":"ada"}"#)),
+            None
+        );
+        assert_eq!(email_in_id_token("not a token"), None);
+        assert_eq!(
+            read_tokens(&serde_json::json!({"access_token": "at"}))
+                .unwrap()
+                .0
+                .email,
+            None
+        );
+        assert!(email_of(&OUTLOOK, "t").is_err());
+    }
+
+    #[test]
     fn redirects_are_read() {
         assert_eq!(
             parse_redirect("GET /?code=4%2Fabc&state=xyz&scope=a+b HTTP/1.1").unwrap(),
@@ -432,7 +570,8 @@ mod tests {
             (
                 Access {
                     token: "at".into(),
-                    expires_in: 3599
+                    expires_in: 3599,
+                    email: None
                 },
                 Some("rt".to_owned())
             )
