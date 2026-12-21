@@ -147,26 +147,42 @@ impl Index {
     pub fn search(&self, query: &str, found: &[finder::Found]) -> Vec<Hit> {
         let typed = query.trim();
         let query = typed.to_lowercase();
-        let mut hits = Vec::new();
-        if let Some(conversion) = convert::convert(typed) {
-            hits.push(Hit {
-                group: Group::Convert,
-                title: conversion.answer.clone(),
-                detail: conversion.detail,
-                icon: Icon::Glyph("accessories-calculator-symbolic"),
-                target: Target::Copy(conversion.answer),
-            });
-        }
-        hits.extend(self.apps(&query));
-        hits.extend(window_hits(&self.apps, &self.windows, &query));
-        hits.extend(snippet_hits(&self.snippets, &query));
         // One letter matches too much outside app names.
-        if query.chars().count() >= 2 {
-            hits.extend(emoji_hits(&query));
-            hits.extend(files(&query, found));
-            hits.extend(actions(&query));
+        let long = query.chars().count() >= 2;
+        let mut hits = Vec::new();
+        for group in order(&query) {
+            match group {
+                Group::Convert => {
+                    if let Some(answer) =
+                        convert::convert(typed).or_else(|| convert::calculate(typed))
+                    {
+                        hits.push(Hit {
+                            group: Group::Convert,
+                            title: answer.answer.clone(),
+                            detail: answer.detail,
+                            icon: Icon::Glyph("accessories-calculator-symbolic"),
+                            target: Target::Copy(answer.answer),
+                        });
+                    }
+                }
+                Group::Applications => hits.extend(self.apps(&query)),
+                Group::Windows => hits.extend(window_hits(&self.apps, &self.windows, &query)),
+                Group::Snippets => hits.extend(snippet_hits(&self.snippets, &query)),
+                Group::Files if long => hits.extend(files(&query, found)),
+                Group::Actions if long => hits.extend(actions(&query)),
+                Group::Emoji if long => hits.extend(emoji_hits(&query)),
+                _ => {}
+            }
         }
         hits
+    }
+
+    /// The app of the window used last, the one a paste goes to; empty without Wayfire's IPC.
+    pub fn front_app(&self) -> String {
+        self.windows
+            .first()
+            .map(|window| window.app_id.clone())
+            .unwrap_or_default()
     }
 
     /// Apps whose name starts with, has a word starting with, or contains the query; with no
@@ -227,6 +243,40 @@ impl Index {
     }
 }
 
+/// The order the kinds of result come in for a lower-cased `query`. A system word ("lock", "sleep", "reboot") puts its
+/// action first, so Enter does what it says; emoji always come last, below the actions.
+pub fn order(query: &str) -> Vec<Group> {
+    let leads = query.chars().count() >= 2
+        && actions::ALL.into_iter().any(|action| {
+            action.title().to_lowercase().starts_with(query)
+                || action.keywords().iter().any(|word| word.starts_with(query))
+        });
+    let mut order = vec![Group::Convert];
+    if leads {
+        order.push(Group::Actions);
+    }
+    order.extend([
+        Group::Applications,
+        Group::Windows,
+        Group::Snippets,
+        Group::Files,
+    ]);
+    if !leads {
+        order.push(Group::Actions);
+    }
+    order.push(Group::Emoji);
+    order
+}
+
+/// Where the hit that was selected is among `new` (the same kind, title and detail), so a selection stays on its item when
+/// rows turn up above it.
+pub fn follow(selected: Option<&Hit>, new: &[Hit]) -> Option<usize> {
+    let selected = selected?;
+    new.iter().position(|hit| {
+        hit.group == selected.group && hit.title == selected.title && hit.detail == selected.detail
+    })
+}
+
 /// Files whose name matches the query: the recently used ones first, then what a search of the home folder found.
 fn files(query: &str, found: &[finder::Found]) -> Vec<Hit> {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -237,7 +287,8 @@ fn files(query: &str, found: &[finder::Found]) -> Vec<Hit> {
     let mut hits: Vec<Hit> = gtk::RecentManager::default()
         .items()
         .into_iter()
-        .filter(|item| item.exists() && item.display_name().to_lowercase().contains(query))
+        // The name first: checking that a file is still there can wait on a slow disk or a dead network folder.
+        .filter(|item| item.display_name().to_lowercase().contains(query) && item.exists())
         .take(MAX_FILES)
         .map(|item| {
             let uri = item.uri().to_string();
@@ -518,6 +569,61 @@ mod tests {
         assert_eq!(ids("mail"), [2]);
         assert!(ids("zzz").is_empty());
         assert!(ids("").is_empty());
+    }
+
+    fn action_hit(action: Action) -> Hit {
+        Hit {
+            group: Group::Actions,
+            title: action.title().to_owned(),
+            detail: action.detail().to_owned(),
+            icon: Icon::Glyph(action.icon()),
+            target: Target::Action(action),
+        }
+    }
+
+    #[test]
+    fn a_system_word_puts_its_action_before_everything_and_emoji_go_last() {
+        // "lock" and Enter locks; it used to copy a padlock emoji.
+        for word in ["lock", "sleep", "reboot", "log out", "shut"] {
+            let order = order(word);
+            assert_eq!(order[..2], [Group::Convert, Group::Actions], "{word}");
+            assert_eq!(order.last(), Some(&Group::Emoji), "{word}");
+        }
+        // A word no action starts with keeps the actions after the files, and the emoji below them.
+        let order = order("fire");
+        let at = |group| order.iter().position(|g| *g == group).unwrap();
+        assert!(at(Group::Applications) < at(Group::Files));
+        assert!(at(Group::Files) < at(Group::Actions));
+        assert!(at(Group::Actions) < at(Group::Emoji));
+    }
+
+    #[test]
+    fn actions_match_by_a_word_inside_too() {
+        let titles = |query: &str| {
+            actions(query)
+                .into_iter()
+                .map(|hit| hit.title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles("lock"), ["Lock screen"]);
+        assert_eq!(titles("off"), ["Shut down"]);
+    }
+
+    #[test]
+    fn the_selection_follows_its_item_when_rows_arrive_above_it() {
+        let before = [action_hit(Action::Lock), action_hit(Action::Sleep)];
+        let file = Hit {
+            group: Group::Files,
+            title: "sleep.txt".into(),
+            detail: "~".into(),
+            icon: Icon::Glyph("text-x-generic-symbolic"),
+            target: Target::File("file:///home/x/sleep.txt".into()),
+        };
+        let after = [file, action_hit(Action::Lock), action_hit(Action::Sleep)];
+        // Sleep was row 1; files came in above it, so it is row 2 now.
+        assert_eq!(follow(Some(&before[1]), &after), Some(2));
+        assert_eq!(follow(None, &after), None);
+        assert_eq!(follow(Some(&before[0]), &after[..1]), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ trait Login {
     fn power_off(&self, interactive: bool) -> zbus::Result<()>;
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Lock,
     Sleep,
@@ -72,6 +72,21 @@ impl Action {
         }
     }
 
+    /// Whether picking it asks first: the ones that end the session or turn the computer off.
+    pub fn asks(self) -> bool {
+        matches!(self, Action::Restart | Action::ShutDown | Action::LogOut)
+    }
+
+    /// What the row says once picked, until it is picked again.
+    pub fn question(self) -> &'static str {
+        match self {
+            Action::Restart => "Press Enter again to restart",
+            Action::ShutDown => "Press Enter again to shut down",
+            Action::LogOut => "Press Enter again to log out",
+            Action::Lock | Action::Sleep => self.detail(),
+        }
+    }
+
     pub async fn run(self) -> zbus::Result<()> {
         let login = LoginProxy::new(&zbus::Connection::system().await?).await?;
         // logind takes "auto" to mean the caller's own session.
@@ -82,5 +97,17 @@ impl Action {
             Action::ShutDown => login.power_off(true).await,
             Action::LogOut => login.terminate_session("auto").await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_shut_down_and_log_out_ask_first_and_lock_and_sleep_do_not() {
+        let asking: Vec<_> = ALL.into_iter().filter(|action| action.asks()).collect();
+        assert_eq!(asking, [Action::Restart, Action::ShutDown, Action::LogOut]);
+        assert!(Action::ShutDown.question().contains("again"));
     }
 }

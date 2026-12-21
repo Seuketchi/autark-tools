@@ -138,13 +138,8 @@ impl Grid {
                 tile.add_css_class("untrusted");
                 tile.append(&mark);
             }
-            let description = app.description();
-            let tooltip = match (untrusted, description.as_deref()) {
-                (true, Some(text)) => Some(format!("{}\n{text}", app_title(app))),
-                (true, None) => Some(app_title(app)),
-                (false, text) => text.map(str::to_string),
-            };
-            tile.set_tooltip_text(tooltip.as_deref());
+            // Only the untrusted mark gets a tooltip, its name alone: descriptions popped up over the names around them.
+            tile.set_tooltip_text(untrusted.then(|| app_title(app)).as_deref());
             self.flow.append(&tile);
         }
         *self.apps.borrow_mut() = apps;
