@@ -161,6 +161,11 @@ window:not(.frost) switch slider {
 
 /* Frost: what the sheet doesn't know about. */
 
+/* The title starts 16 px in, as Files' and Notes' do (Linen's 14px 16px above is the same inset). */
+window.hw.frost .app-header.app-header {
+  padding-left: var(--space-4);
+}
+
 window.hw.frost .page {
   padding: var(--space-2) var(--space-6) var(--space-6);
 }
@@ -169,8 +174,10 @@ window.hw.frost .heading {
   margin: var(--space-4) var(--space-1) 0;
 }
 
+/* A row is as tall as the sheet's (44 px), whatever it holds; two lines of text make it taller. */
 window.hw.frost .line {
-  padding: 10px var(--space-4);
+  min-height: 44px;
+  padding: var(--space-2) var(--space-4);
 }
 
 window.hw.frost .group {

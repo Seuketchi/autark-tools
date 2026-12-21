@@ -641,4 +641,16 @@ mod tests {
         );
         assert_eq!(display(Path::new("/tmp/a.zip")), "/tmp/a.zip");
     }
+
+    /// The header's left inset in Frost is 16 px, as Files' and Notes' are: the shared header's 8 px put the title
+    /// further left than theirs.
+    #[test]
+    fn the_title_starts_16_px_in_under_frost() {
+        let css = include_str!("archive.css");
+        let at = css
+            .find("window.archive.frost .app-header.app-header {")
+            .expect("a Frost header rule");
+        let body = &css[at..css[at..].find('}').map(|end| at + end).unwrap()];
+        assert!(body.contains("padding-left: var(--space-4);"), "{body}");
+    }
 }
