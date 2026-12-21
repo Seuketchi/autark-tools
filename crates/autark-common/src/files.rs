@@ -439,9 +439,13 @@ const CHUNK: usize = 256 * 1024;
 
 /// Writes the contents of `source`, `length` bytes long, into the empty `target`. Only the parts that hold data are
 /// copied, so a sparse file (a disk image, a database with room kept) stays as small as it was and is copied at the
-/// speed of what it holds; the holes are left in the copy, which is made the same length. The kernel moves the bytes
-/// itself (`copy_file_range`, a reflink on a disk that has them); where it can't (another kind of disk, a file it
-/// won't take, or `kernel` unset), a plain read and write does it, from the same place.
+/// speed of what it holds; the holes are left in the copy, which is made the same length, and count as done in the
+/// progress at once (the totals are the sizes the files say). The kernel moves the bytes itself (`copy_file_range`,
+/// a reflink on a disk that has them); where it can't (another kind of disk, a file it won't take, or `kernel`
+/// unset), a plain read and write does it, from the same place.
+///
+/// A file that says it is empty and isn't (`/proc` and `/sys` files) is read to its end. One that got shorter while
+/// it was copied makes a copy of the length it has now, not one padded with zeros.
 fn copy_data(
     source: &std::fs::File,
     target: &std::fs::File,
@@ -451,19 +455,34 @@ fn copy_data(
 ) -> io::Result<()> {
     use rustix::fs::{SeekFrom, seek};
 
+    if length == 0 {
+        let mut at = 0;
+        loop {
+            tracker.check()?;
+            let copied = copy_by_hand(source, target, at, CHUNK)?;
+            if copied == 0 {
+                return Ok(());
+            }
+            at += copied as u64;
+            tracker.advance(copied as u64);
+        }
+    }
     let mut at = 0;
-    while at < length {
+    'pieces: while at < length {
         tracker.check()?;
-        // The next piece with data in it, and where its hole starts. A disk that can't tell (EINVAL) or has no
-        // more data (ENXIO: the rest is one hole) is treated as one piece with everything in it.
+        // The next piece with data in it, and where its hole starts. A disk that can't tell (EINVAL) is treated as
+        // one piece with everything in it; no more data (ENXIO) means the rest is one hole.
         let (start, end) = match seek(source, SeekFrom::Data(at)) {
             Ok(start) => match seek(source, SeekFrom::Hole(start)) {
-                Ok(end) => (start, end.min(length)),
-                Err(_) => (start, length),
+                Ok(end) => (start.min(length), end.min(length)),
+                Err(_) => (start.min(length), length),
             },
             Err(rustix::io::Errno::NXIO) => break,
             Err(_) => (at, length),
         };
+        if start > at {
+            tracker.advance(start - at);
+        }
         let mut done = start;
         while done < end {
             tracker.check()?;
@@ -486,18 +505,21 @@ fn copy_data(
             };
             if copied == 0 {
                 // The source got shorter while it was copied.
-                break;
+                break 'pieces;
             }
             done += copied as u64;
             tracker.advance(copied as u64);
         }
-        if done < end {
-            break;
-        }
         at = end;
     }
-    // The last piece may be a hole: the copy has to be as long as the original.
-    target.set_len(length)
+    // What is left after the last piece is a hole, as long as the file still reaches that far.
+    let now = source
+        .metadata()
+        .map_or(length, |metadata| metadata.len().min(length));
+    if length > at {
+        tracker.advance(length - at);
+    }
+    target.set_len(now)
 }
 
 /// One `copy_file_range` of up to `want` bytes at `at` in both files; how many it moved.
@@ -1652,6 +1674,52 @@ mod tests {
         drop(tracker);
         assert_eq!((last.bytes, last.items), (bytes, items));
         assert_eq!((last.total_bytes, last.total_items), (bytes, items));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sparse_file_counts_its_holes_as_done() {
+        let dir = scratch("sparse-progress");
+        sparse_file(&dir.join("disk.img"), 128);
+        let (bytes, items) = measure(&[dir.join("disk.img")]);
+        assert_eq!((bytes, items), (128 << 20, 1));
+        let mut last = Progress::default();
+        let mut watch = |progress: &Progress| last = progress.clone();
+        let mut tracker = Tracker::new(None, Some(&mut watch));
+        tracker.set_totals(bytes, items);
+        copy_item(&dir.join("disk.img"), &dir.join("copy.img"), &mut tracker).unwrap();
+        tracker.finish();
+        drop(tracker);
+        assert_eq!(
+            (last.bytes, last.total_bytes),
+            (128 << 20, 128 << 20),
+            "the strip ends full, not at the {} MB of data",
+            last.bytes >> 20
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_got_shorter_is_not_padded() {
+        let dir = scratch("shrunk");
+        std::fs::write(dir.join("a"), vec![5u8; 1000]).unwrap();
+        let source = std::fs::File::open(dir.join("a")).unwrap();
+        let target = std::fs::File::create(dir.join("b")).unwrap();
+        // Told it is 5000 long, as it was when the copy began.
+        copy_data(&source, &target, 5000, true, &mut Tracker::quiet()).unwrap();
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), vec![5u8; 1000]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_says_it_is_empty_is_read_to_its_end() {
+        let dir = scratch("pseudo");
+        let Ok(text) = std::fs::read("/proc/version") else {
+            return;
+        };
+        assert_eq!(Path::new("/proc/version").metadata().unwrap().len(), 0);
+        copy_tree(Path::new("/proc/version"), &dir.join("version")).unwrap();
+        assert_eq!(std::fs::read(dir.join("version")).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -53,19 +53,26 @@ fn can_merge(from: &Path, to: &Path) -> bool {
     folder(from) && folder(to)
 }
 
-/// Writes the answer down. With "apply to all" the rest get it too, and there is nothing left to ask.
+/// Writes the answer down, and says which names are still to be asked about. With "apply to all" the rest get the
+/// same answer, except that Merge is only given to a folder meeting a folder: a folder and a file of one name would
+/// have the old one go to the Trash, which is for the user to say.
 fn record(
     chosen: &mut Vec<(PathBuf, Clash)>,
     asked: PathBuf,
-    rest: &[PathBuf],
+    rest: Vec<PathBuf>,
     clash: Clash,
     all: bool,
-) -> bool {
+    mergeable: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
     chosen.push((asked, clash));
-    if all {
-        chosen.extend(rest.iter().map(|path| (path.clone(), clash)));
+    if !all {
+        return rest;
     }
-    all || rest.is_empty()
+    let (covered, left): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|path| clash != Clash::Merge || mergeable(path));
+    chosen.extend(covered.into_iter().map(|path| (path, clash)));
+    left
 }
 
 type GoOn = Box<dyn FnOnce(&Window, Vec<(PathBuf, Clash)>)>;
@@ -113,11 +120,11 @@ fn next(
         move |clash, all| {
             let Some(this) = me.upgrade() else { return };
             let mut chosen = chosen;
-            if record(&mut chosen, source, &queue, clash, all) {
-                go_on(&this, chosen);
-            } else {
-                next(&this, into, queue, chosen, moving, go_on);
-            }
+            let mergeable =
+                |path: &Path| can_merge(path, &into.join(path.file_name().unwrap_or_default()));
+            let queue = record(&mut chosen, source, queue, clash, all, mergeable);
+            // With nothing left to ask, `next` goes on with the answers.
+            next(&this, into, queue, chosen, moving, go_on);
         },
     );
 }
@@ -195,6 +202,9 @@ fn show(
     } else {
         format!("Do this for the {later} others as well")
     });
+    all.set_tooltip_text(Some(
+        "A folder and a file with the same name are still asked about when you choose Merge.",
+    ));
     all.set_visible(later > 0);
     content.append(&all);
 
@@ -317,17 +327,27 @@ mod tests {
 
     #[test]
     fn an_answer_for_all_covers_the_rest_and_ends_the_questions() {
-        let rest = [PathBuf::from("/b"), PathBuf::from("/c")];
+        let rest = vec![PathBuf::from("/b"), PathBuf::from("/c")];
         let mut chosen = Vec::new();
-        assert!(!record(&mut chosen, "/a".into(), &rest, Clash::Skip, false));
+        let left = record(
+            &mut chosen,
+            "/a".into(),
+            rest.clone(),
+            Clash::Skip,
+            false,
+            |_| false,
+        );
+        assert_eq!(left, rest);
         assert_eq!(chosen, [("/a".into(), Clash::Skip)]);
-        assert!(record(
+        let left = record(
             &mut chosen,
             "/b".into(),
-            &rest[1..],
+            rest[1..].to_vec(),
             Clash::Replace,
-            true
-        ));
+            true,
+            |_| false,
+        );
+        assert!(left.is_empty());
         assert_eq!(
             chosen,
             [
@@ -338,12 +358,47 @@ mod tests {
         );
         // The last one asked ends it, whatever the box says.
         let mut chosen = Vec::new();
-        assert!(record(
+        assert!(
+            record(
+                &mut chosen,
+                "/z".into(),
+                Vec::new(),
+                Clash::KeepBoth,
+                false,
+                |_| false
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn merge_for_all_leaves_a_folder_meeting_a_file_to_be_asked() {
+        let rest = vec![
+            PathBuf::from("/folder"),
+            PathBuf::from("/file"),
+            PathBuf::from("/other"),
+        ];
+        let mut chosen = Vec::new();
+        let left = record(
             &mut chosen,
-            "/z".into(),
-            &[],
-            Clash::KeepBoth,
-            false
-        ));
+            "/first".into(),
+            rest,
+            Clash::Merge,
+            true,
+            |path| path != Path::new("/file"),
+        );
+        assert_eq!(
+            left,
+            [PathBuf::from("/file")],
+            "only that one is still asked"
+        );
+        assert_eq!(
+            chosen,
+            [
+                ("/first".into(), Clash::Merge),
+                ("/folder".into(), Clash::Merge),
+                ("/other".into(), Clash::Merge)
+            ]
+        );
     }
 }
