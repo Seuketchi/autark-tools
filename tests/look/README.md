@@ -49,6 +49,8 @@ identical except for the bar's clock text.
 - `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
   second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs
   `cargo build -p autark-dock --bins --examples`; `SHOT=file.png` also saves the icon's menu.
+- `title-bars.sh <name> [light|dark] [decoration.ini]` shoots the title bar Wayfire draws for a window that asks for one
+  (two foot windows), with Wayfire's defaults or with a `[decoration]` file such as `data/wayfire/decoration.ini`.
 - `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
 - `out/` is ignored.
 
