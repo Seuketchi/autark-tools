@@ -108,9 +108,14 @@ impl Service {
             message_id: logic::message_id(&crate::compose::new_id(), &account.email),
             ..Default::default()
         };
-        blocking::unblock(move || backend::send(&account, message))
+        // Once it has gone it is a success, even with no copy filed in Sent: a failure would invite a second send.
+        let sent = blocking::unblock(move || backend::send(&account, message))
             .await
-            .map_err(failed)
+            .map_err(failed)?;
+        if let logic::Sent::NoCopy(why) = sent {
+            eprintln!("mail: sent, but no copy was put in Sent: {why}");
+        }
+        Ok(())
     }
 }
 

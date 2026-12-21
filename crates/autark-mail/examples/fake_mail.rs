@@ -12,6 +12,8 @@ use gtk::prelude::*;
 
 #[path = "../src/compose.rs"]
 mod compose;
+#[path = "../src/drafts.rs"]
+mod drafts;
 #[path = "../src/logic.rs"]
 mod logic;
 #[path = "../src/window.rs"]
@@ -209,8 +211,8 @@ mod backend {
         Ok(())
     }
 
-    pub fn send(_: &Account, _: Outgoing) -> Result<(), String> {
-        Ok(())
+    pub fn send(_: &Account, _: Outgoing) -> Result<super::logic::Sent, String> {
+        Ok(super::logic::Sent::Done)
     }
 }
 

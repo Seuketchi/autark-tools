@@ -1,27 +1,23 @@
-//! The compose window: who it's from, who it's to, a subject and the text.
+//! The compose window: who it's from, who it's to, a subject, the text and any attached files. What you write is
+//! kept on disk as you go (see `drafts`): closing the window keeps it under Unsent drafts, and Discard asks first.
 
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
 
+use autark_accounts::model::Account;
 use autark_common::app::{self, Header};
 use autark_common::theme::{self, Design};
-use autark_pim::mime::{Address, Outgoing};
-use gtk::glib;
+use autark_pim::mime::Attachment;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 
+use crate::drafts::{self, Draft, OnClose};
 use crate::window::Mail;
 use crate::{backend, logic};
 
-/// What a compose window starts with.
-#[derive(Default, Clone)]
-pub struct Draft {
-    /// Which account to send from, as an index into the account list.
-    pub account: usize,
-    pub to: String,
-    pub cc: String,
-    pub subject: String,
-    pub body: String,
-    pub in_reply_to: String,
-}
+/// How long typing pauses before the draft is written to disk.
+const KEEP_AFTER_MS: u32 = 1000;
 
 fn field(label: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -32,14 +28,154 @@ fn field(label: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
     row
 }
 
-pub fn open(mail: &Rc<Mail>, draft: Draft) {
+/// One open compose window and its draft.
+pub struct Compose {
+    pub id: String,
+    pub window: gtk::Window,
+    mail: Weak<Mail>,
+    accounts: Vec<Account>,
+    in_reply_to: String,
+    from: gtk::DropDown,
+    to: gtk::Entry,
+    cc: gtk::Entry,
+    subject: gtk::Entry,
+    body: gtk::TextView,
+    attachments: RefCell<Vec<Attachment>>,
+    files: gtk::Box,
+    error: gtk::Label,
+    dir: PathBuf,
+    /// Edited since the window opened.
+    changed: Cell<bool>,
+    /// Its file is on disk now.
+    kept: Cell<bool>,
+    /// Sent or discarded: nothing more to keep.
+    done: Cell<bool>,
+    /// A write to disk is waiting for typing to pause.
+    pending: Cell<bool>,
+}
+
+impl Compose {
+    /// What the window holds now.
+    fn draft(&self) -> Draft {
+        let buffer = self.body.buffer();
+        let account = (self.from.selected() as usize).min(self.accounts.len() - 1);
+        Draft {
+            id: self.id.clone(),
+            account,
+            from: self.accounts[account].email.clone(),
+            to: self.to.text().to_string(),
+            cc: self.cc.text().to_string(),
+            subject: self.subject.text().to_string(),
+            body: buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .to_string(),
+            in_reply_to: self.in_reply_to.clone(),
+            attachments: self.attachments.borrow().clone(),
+            saved: 0,
+        }
+    }
+
+    /// Writes the draft to disk, or forgets it, as closing would; what it did, or `None` when it could not be written.
+    pub fn keep(&self) -> Option<OnClose> {
+        if self.done.get() {
+            return Some(OnClose::Nothing);
+        }
+        let draft = self.draft();
+        let what = drafts::on_close(&draft, self.changed.get(), self.kept.get());
+        match what {
+            OnClose::Keep => {
+                if let Err(why) = drafts::save(&self.dir, &draft) {
+                    self.error
+                        .set_text(&format!("Couldn't keep the draft: {why}"));
+                    return None;
+                }
+                if !self.kept.replace(true)
+                    && let Some(mail) = self.mail.upgrade()
+                {
+                    mail.drafts_changed();
+                }
+            }
+            OnClose::Forget => self.forget(),
+            OnClose::Nothing => {}
+        }
+        Some(what)
+    }
+
+    /// Sent or discarded: its file goes and nothing more is kept.
+    fn forget(&self) {
+        self.done.set(true);
+        drafts::remove(&self.dir, &self.id);
+        if self.kept.replace(false)
+            && let Some(mail) = self.mail.upgrade()
+        {
+            mail.drafts_changed();
+        }
+    }
+
+    /// An edit: the draft is written once typing pauses.
+    fn edited(self: &Rc<Self>) {
+        self.changed.set(true);
+        if self.pending.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(
+            std::time::Duration::from_millis(KEEP_AFTER_MS.into()),
+            move || {
+                if let Some(me) = weak.upgrade() {
+                    me.pending.set(false);
+                    me.keep();
+                }
+            },
+        );
+    }
+
+    /// The attached files, each with a button to take it off.
+    fn draw_files(self: &Rc<Self>) {
+        while let Some(child) = self.files.first_child() {
+            child.unparent();
+        }
+        let list = self.attachments.borrow().clone();
+        self.files.set_visible(!list.is_empty());
+        for (index, attachment) in list.iter().enumerate() {
+            let button = gtk::Button::with_label(&format!(
+                "{}  ({} KB)  ✕",
+                attachment.name,
+                attachment.data.len().div_ceil(1024)
+            ));
+            button.set_tooltip_text(Some("Take this file off"));
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                let Some(me) = weak.upgrade() else { return };
+                if index < me.attachments.borrow().len() {
+                    me.attachments.borrow_mut().remove(index);
+                }
+                me.draw_files();
+                me.edited();
+            });
+            self.files.append(&button);
+        }
+    }
+}
+
+pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
     let accounts = mail.accounts();
     if accounts.is_empty() {
         return;
     }
+    // A draft already open is brought forward, not opened twice.
+    if let Some(open) = mail.composing(&draft.id) {
+        open.window.present();
+        return;
+    }
+    let reopened = !draft.id.is_empty();
+    if !reopened {
+        draft.id = new_id();
+    }
     let window = gtk::Window::builder()
         .title("New message")
         .transient_for(&mail.window)
+        .destroy_with_parent(true)
         .default_width(620)
         .default_height(520)
         .build();
@@ -58,7 +194,11 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let from = gtk::DropDown::from_strings(&refs);
-    from.set_selected(draft.account.min(accounts.len() - 1) as u32);
+    let account = accounts
+        .iter()
+        .position(|account| account.email.eq_ignore_ascii_case(&draft.from))
+        .unwrap_or(draft.account.min(accounts.len() - 1));
+    from.set_selected(account as u32);
     let to = gtk::Entry::builder().text(&draft.to).build();
     let cc = gtk::Entry::builder().text(&draft.cc).build();
     let subject = gtk::Entry::builder().text(&draft.subject).build();
@@ -77,6 +217,8 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
     // Frost draws the box as a field; Linen has no rule for it.
     scroller.add_css_class("body");
     scroller.add_css_class("app-field");
+    let files = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    files.add_css_class("attachments");
     let error = gtk::Label::builder().xalign(0.0).wrap(true).build();
     error.add_css_class("status");
     error.add_css_class("error");
@@ -87,8 +229,6 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
     buttons.set_halign(gtk::Align::End);
     buttons.append(&cancel);
     buttons.append(&send);
-    let closing = window.clone();
-    cancel.connect_clicked(move |_| closing.close());
 
     let form = gtk::Box::new(gtk::Orientation::Vertical, 10);
     form.set_margin_top(16);
@@ -100,46 +240,132 @@ pub fn open(mail: &Rc<Mail>, draft: Draft) {
     form.append(&field("Cc", &cc));
     form.append(&field("Subject", &subject));
     form.append(&scroller);
+    form.append(&files);
     form.append(&error);
     form.append(&buttons);
     window.set_child(Some(&form));
 
-    let (weak, window_for_send) = (Rc::downgrade(mail), window.clone());
-    send.connect_clicked(move |button| {
+    let me = Rc::new(Compose {
+        id: draft.id.clone(),
+        window: window.clone(),
+        mail: Rc::downgrade(mail),
+        accounts,
+        in_reply_to: draft.in_reply_to.clone(),
+        from,
+        to,
+        cc,
+        subject,
+        body,
+        attachments: RefCell::new(draft.attachments.clone()),
+        files,
+        error,
+        dir: drafts::dir(),
+        changed: Cell::new(false),
+        kept: Cell::new(reopened),
+        done: Cell::new(false),
+        pending: Cell::new(false),
+    });
+    me.draw_files();
+    mail.add_composing(&me);
+
+    // Every edit is kept on disk once typing pauses.
+    for entry in [&me.to, &me.cc, &me.subject] {
+        let weak = Rc::downgrade(&me);
+        entry.connect_changed(move |_| {
+            if let Some(me) = weak.upgrade() {
+                me.edited();
+            }
+        });
+    }
+    let weak = Rc::downgrade(&me);
+    me.body.buffer().connect_changed(move |_| {
+        if let Some(me) = weak.upgrade() {
+            me.edited();
+        }
+    });
+    let weak = Rc::downgrade(&me);
+    me.from.connect_selected_notify(move |_| {
+        if let Some(me) = weak.upgrade() {
+            me.edited();
+        }
+    });
+
+    // Closing the window keeps what you wrote; the window holds `me` until then. If it can't be written, the window
+    // stays open with the reason.
+    let holder = RefCell::new(Some(me.clone()));
+    window.connect_close_request(move |_| {
+        let Some(me) = holder.borrow_mut().take() else {
+            return glib::Propagation::Proceed;
+        };
+        match me.keep() {
+            None => {
+                *holder.borrow_mut() = Some(me);
+                return glib::Propagation::Stop;
+            }
+            Some(OnClose::Keep) => {
+                if let Some(mail) = me.mail.upgrade() {
+                    mail.say("Draft kept under Unsent drafts.", false);
+                }
+            }
+            Some(_) => {}
+        }
+        glib::idle_add_local_once(move || drop(me));
+        glib::Propagation::Proceed
+    });
+
+    // Discard asks first when there is something to lose.
+    let weak = Rc::downgrade(&me);
+    cancel.connect_clicked(move |_| {
         let Some(me) = weak.upgrade() else { return };
-        let account = accounts[from.selected() as usize].clone();
-        let (to_list, cc_list) = (logic::addresses(&to.text()), logic::addresses(&cc.text()));
-        if to_list.is_empty() {
-            error.set_text("Add someone to send it to.");
+        if drafts::on_close(&me.draft(), me.changed.get(), me.kept.get()) != OnClose::Keep {
+            me.forget();
+            me.window.close();
             return;
         }
-        let buffer = body.buffer();
-        let message = Outgoing {
-            from: Address {
-                name: String::new(),
-                email: account.email.clone(),
-            },
-            to: to_list,
-            cc: cc_list,
-            subject: subject.text().trim().to_owned(),
-            text: buffer
-                .text(&buffer.start_iter(), &buffer.end_iter(), false)
-                .to_string(),
-            in_reply_to: draft.in_reply_to.clone(),
-            message_id: logic::message_id(&new_id(), &account.email),
-            ..Default::default()
+        let dialog = gtk::AlertDialog::builder()
+            .message("Discard this draft?")
+            .detail("What you wrote here will be gone.")
+            .buttons(["Keep writing", "Discard"])
+            .cancel_button(0)
+            .default_button(0)
+            .modal(true)
+            .build();
+        let weak = Rc::downgrade(&me);
+        dialog.choose(Some(&me.window), gio::Cancellable::NONE, move |answer| {
+            if answer == Ok(1)
+                && let Some(me) = weak.upgrade()
+            {
+                me.forget();
+                me.window.close();
+            }
+        });
+    });
+
+    let weak = Rc::downgrade(&me);
+    send.connect_clicked(move |button| {
+        let Some(me) = weak.upgrade() else { return };
+        let Some(mail) = me.mail.upgrade() else {
+            return;
         };
+        let draft = me.draft();
+        let account = me.accounts[draft.account].clone();
+        let message = draft.outgoing(&account.email, logic::message_id(&new_id(), &account.email));
+        if message.to.is_empty() {
+            me.error.set_text("Add someone to send it to.");
+            return;
+        }
         button.set_sensitive(false);
-        error.set_text("Sending…");
-        let (window, error, button) = (window_for_send.clone(), error.clone(), button.clone());
+        me.error.set_text("Sending…");
+        let button = button.clone();
         glib::spawn_future_local(async move {
             match blocking::unblock(move || backend::send(&account, message)).await {
-                Ok(()) => {
-                    window.close();
-                    me.say("Sent.", false);
+                Ok(sent) => {
+                    me.forget();
+                    me.window.close();
+                    mail.say(&sent.line(), false);
                 }
                 Err(why) => {
-                    error.set_text(&why);
+                    me.error.set_text(&why);
                     button.set_sensitive(true);
                 }
             }

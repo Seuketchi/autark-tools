@@ -376,6 +376,7 @@ dependencies = [
  "autark-accounts",
  "autark-common",
  "autark-pim",
+ "base64 0.22.1",
  "blocking",
  "chrono",
  "gtk4",

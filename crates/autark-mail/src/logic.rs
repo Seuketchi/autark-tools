@@ -1,9 +1,130 @@
 //! What the mail app shows and writes, worked out from messages: folder order, dates, replies and quoted text,
 //! and plain text from HTML mail. Nothing here touches the network or a window.
 
-use autark_pim::imap::Folder;
+use autark_pim::imap::{Folder, Summary};
 use autark_pim::mime::{Address, Message};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
+
+/// How a send went, once the message has gone: a copy that could not be filed in Sent is a note, not a failure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent {
+    Done,
+    NoCopy(String),
+}
+
+impl Sent {
+    /// From filing the copy in Sent, after the message went.
+    pub fn filed(filed: Result<(), String>) -> Self {
+        match filed {
+            Ok(()) => Self::Done,
+            Err(why) => Self::NoCopy(why),
+        }
+    }
+
+    /// What the status line says.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Done => "Sent.".to_owned(),
+            Self::NoCopy(why) => format!("Sent. No copy was put in Sent ({why})."),
+        }
+    }
+}
+
+/// One line of the message list: the message and the folder it was listed from, so acting on it never looks
+/// its number up in another folder.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub account: usize,
+    pub folder: String,
+    pub summary: Summary,
+}
+
+/// The open folder and its list, and which answers from the servers are still wanted. A folder's list and an
+/// open message are counted apart: opening a message while the list loads no longer throws the list away, and
+/// opening another folder drops a message still on its way from the last one.
+#[derive(Default)]
+pub struct Listing {
+    open: Option<(usize, String)>,
+    rows: Vec<Row>,
+    folder_loads: u32,
+    message_loads: u32,
+}
+
+impl Listing {
+    /// Opens a folder: the old list goes at once (it belongs to the old folder), and the ticket its list must bring.
+    pub fn open_folder(&mut self, account: usize, folder: &str) -> u32 {
+        self.open = Some((account, folder.to_owned()));
+        self.rows.clear();
+        self.folder_loads += 1;
+        self.message_loads += 1;
+        self.folder_loads
+    }
+
+    /// Shows nothing (no folder open), and drops anything still on its way.
+    pub fn close(&mut self) {
+        self.open = None;
+        self.rows.clear();
+        self.folder_loads += 1;
+        self.message_loads += 1;
+    }
+
+    /// Takes a folder's list if its ticket is still the latest; false if the answer is stale and was dropped.
+    pub fn fill(&mut self, ticket: u32, list: Vec<Summary>) -> bool {
+        let Some((account, folder)) = self.open.clone().filter(|_| ticket == self.folder_loads)
+        else {
+            return false;
+        };
+        self.rows = list
+            .into_iter()
+            .map(|summary| Row {
+                account,
+                folder: folder.clone(),
+                summary,
+            })
+            .collect();
+        true
+    }
+
+    /// The row at `index` to open, with the ticket its message must bring; none while the folder loads.
+    pub fn pick(&mut self, index: usize) -> Option<(Row, u32)> {
+        let row = self.rows.get(index)?.clone();
+        self.message_loads += 1;
+        Some((row, self.message_loads))
+    }
+
+    /// Whether a folder's ticket is still the latest.
+    pub fn folder_wanted(&self, ticket: u32) -> bool {
+        ticket == self.folder_loads
+    }
+
+    /// Whether a message's ticket is still the latest.
+    pub fn wanted(&self, ticket: u32) -> bool {
+        ticket == self.message_loads
+    }
+
+    /// Whether `folder` of `account` is the one open now.
+    pub fn is_open(&self, account: usize, folder: &str) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|(open_account, open)| *open_account == account && open == folder)
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// Marks a message read in the list, if it is listed; its line, to draw it read.
+    pub fn mark_seen(&mut self, account: usize, folder: &str, uid: u32) -> Option<usize> {
+        let index = self.rows.iter().position(|row| {
+            row.account == account && row.folder == folder && row.summary.uid == uid
+        })?;
+        let summary = &mut self.rows[index].summary;
+        if !summary.is_seen() {
+            summary.flags.push("\\Seen".to_owned());
+        }
+        Some(index)
+    }
+}
 
 /// How soon a folder comes in the list: Inbox, Drafts, Sent, Archive, Spam, Trash, then the rest by name.
 fn rank(folder: &Folder) -> u8 {
@@ -101,7 +222,11 @@ pub fn long_date(header: &str) -> String {
 /// `Re: ` once, whatever the subject already has.
 pub fn reply_subject(subject: &str) -> String {
     let trimmed = subject.trim();
-    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+    // `get`, not a slice: the third byte can fall inside a letter ("Señor", an emoji), and a slice there panics.
+    if trimmed
+        .get(..3)
+        .is_some_and(|start| start.eq_ignore_ascii_case("re:"))
+    {
         trimmed.to_owned()
     } else {
         format!("Re: {trimmed}")
@@ -110,7 +235,10 @@ pub fn reply_subject(subject: &str) -> String {
 
 pub fn forward_subject(subject: &str) -> String {
     let trimmed = subject.trim();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("fwd:") {
+    if trimmed
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("fwd:"))
+    {
         trimmed.to_owned()
     } else {
         format!("Fwd: {trimmed}")
@@ -414,6 +542,97 @@ mod tests {
             reply_to(&message, "ada@x.org", false).0[0].email,
             "ada@x.org"
         );
+    }
+
+    fn summary(uid: u32) -> Summary {
+        Summary {
+            uid,
+            flags: Vec::new(),
+            size: 0,
+            from: String::new(),
+            subject: String::new(),
+            date: String::new(),
+            message_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_click_while_another_folder_loads_opens_nothing() {
+        let mut listing = Listing::default();
+        let inbox = listing.open_folder(0, "INBOX");
+        assert!(listing.fill(inbox, vec![summary(7), summary(5)]));
+        // Another folder is clicked; its list has not come yet, so the Inbox lines are gone and a click does nothing.
+        let archive = listing.open_folder(0, "Archive");
+        assert!(listing.rows().is_empty());
+        assert!(listing.pick(0).is_none());
+        // Its list comes; every line knows its own folder.
+        assert!(listing.fill(archive, vec![summary(7)]));
+        let (row, _) = listing.pick(0).unwrap();
+        assert_eq!(
+            (row.account, row.folder.as_str(), row.summary.uid),
+            (0, "Archive", 7)
+        );
+    }
+
+    #[test]
+    fn opening_a_message_keeps_the_list_coming() {
+        let mut listing = Listing::default();
+        let inbox = listing.open_folder(0, "INBOX");
+        assert!(listing.fill(inbox, vec![summary(1)]));
+        let spam = listing.open_folder(1, "Spam");
+        // A click while it loads picks nothing and does not cancel the folder's list.
+        assert!(listing.pick(0).is_none());
+        assert!(listing.fill(spam, vec![summary(2)]));
+        assert_eq!(listing.rows()[0].folder, "Spam");
+        // A stale list is dropped.
+        assert!(!listing.fill(inbox, vec![summary(9)]));
+        assert_eq!(listing.rows()[0].summary.uid, 2);
+    }
+
+    #[test]
+    fn a_message_from_the_last_folder_is_dropped() {
+        let mut listing = Listing::default();
+        let inbox = listing.open_folder(0, "INBOX");
+        listing.fill(inbox, vec![summary(3)]);
+        let (_, ticket) = listing.pick(0).unwrap();
+        assert!(listing.wanted(ticket));
+        listing.open_folder(0, "Sent");
+        assert!(!listing.wanted(ticket));
+        // Reading marks read only in its own folder's list.
+        assert_eq!(listing.mark_seen(0, "INBOX", 3), None);
+    }
+
+    #[test]
+    fn after_a_delete_only_the_open_folder_reloads() {
+        let mut listing = Listing::default();
+        listing.open_folder(0, "INBOX");
+        assert!(listing.is_open(0, "INBOX"));
+        listing.open_folder(0, "Archive");
+        assert!(!listing.is_open(0, "INBOX"));
+        assert!(!listing.is_open(1, "Archive"));
+        listing.close();
+        assert!(!listing.is_open(0, "Archive"));
+    }
+
+    #[test]
+    fn a_sent_message_without_a_filed_copy_is_still_sent() {
+        // Before, this came back as an error: the compose window stayed open with Send on, so you could send twice.
+        let sent = Sent::filed(Err("no Sent folder".to_owned()));
+        assert_eq!(sent, Sent::NoCopy("no Sent folder".to_owned()));
+        assert!(sent.line().starts_with("Sent."));
+        assert_eq!(Sent::filed(Ok(())).line(), "Sent.");
+    }
+
+    #[test]
+    fn subjects_that_start_with_any_letter_get_re_and_fwd() {
+        // Before, the subject was cut at byte 3 or 4, inside "ñ" or the emoji, and Mail panicked.
+        assert_eq!(reply_subject("Señor Ruiz"), "Re: Señor Ruiz");
+        assert_eq!(forward_subject("Señor Ruiz"), "Fwd: Señor Ruiz");
+        assert_eq!(reply_subject("🎉 Party"), "Re: 🎉 Party");
+        assert_eq!(forward_subject("🎉 Party"), "Fwd: 🎉 Party");
+        assert_eq!(forward_subject("Año"), "Fwd: Año");
+        assert_eq!(reply_subject("re: ok"), "re: ok");
+        assert_eq!(reply_subject(""), "Re: ");
     }
 
     #[test]

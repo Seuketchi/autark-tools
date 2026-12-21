@@ -1,18 +1,19 @@
 //! The mail window: folders on the left, the messages in the open folder, and the open message.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use autark_accounts::model::Account;
 use autark_common::app::{self, Header, HeaderRow};
 use autark_common::theme::{self, Design};
-use autark_pim::imap::{Folder, Summary};
+use autark_pim::imap::Folder;
 use autark_pim::mime::Message;
 use chrono::Local;
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::compose::{self, Draft};
+use crate::compose::{self, Compose};
+use crate::drafts::{self, Draft};
 use crate::{backend, logic};
 
 /// The newest messages loaded for a folder.
@@ -22,7 +23,12 @@ const LOADED: usize = 100;
 #[derive(Clone)]
 enum Entry {
     Heading,
-    Folder { account: usize, folder: Folder },
+    /// The drafts kept on this computer.
+    Drafts,
+    Folder {
+        account: usize,
+        folder: Folder,
+    },
 }
 
 pub struct Mail {
@@ -33,13 +39,19 @@ pub struct Mail {
     list: gtk::ListBox,
     reader: gtk::Box,
     status: gtk::Label,
-    /// The open folder: the account's index and the folder's name.
-    open_folder: RefCell<Option<(usize, String)>>,
-    summaries: RefCell<Vec<Summary>>,
+    /// The open folder and its list; each line keeps its own folder, and a slow answer for something no longer
+    /// shown is dropped.
+    listing: RefCell<logic::Listing>,
     /// The open message, with where it came from.
     open_message: RefCell<Option<(usize, String, u32, Message)>>,
-    /// Bumped on each load, so a slow answer for something no longer shown is dropped.
-    generation: Cell<u32>,
+    /// The sidebar's "Unsent drafts" line, shown while there are any, and the drafts it lists.
+    drafts_row: gtk::ListBoxRow,
+    drafts_label: gtk::Label,
+    saved_drafts: RefCell<Vec<Draft>>,
+    /// Whether the message list shows the unsent drafts instead of a folder.
+    showing_drafts: Cell<bool>,
+    /// The compose windows open now, to keep their drafts when Mail closes.
+    composing: RefCell<Vec<Weak<Compose>>>,
     /// Linen's title bar, or Frost's header with its own "New message": whichever the look asks for is the window's.
     linen_header: gtk::HeaderBar,
     frost_header: HeaderRow,
@@ -126,6 +138,12 @@ impl Mail {
         reader.add_css_class("app-content");
         reader.set_hexpand(true);
 
+        let drafts_label = gtk::Label::builder().xalign(0.0).build();
+        let drafts_row = gtk::ListBoxRow::builder()
+            .child(&drafts_label)
+            .visible(false)
+            .build();
+
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.append(&left);
         root.append(&middle);
@@ -140,10 +158,13 @@ impl Mail {
             list,
             reader,
             status,
-            open_folder: RefCell::default(),
-            summaries: RefCell::default(),
+            listing: RefCell::default(),
             open_message: RefCell::default(),
-            generation: Cell::new(0),
+            drafts_row,
+            drafts_label,
+            saved_drafts: RefCell::default(),
+            showing_drafts: Cell::new(false),
+            composing: RefCell::default(),
             linen_header,
             frost_header,
             dressed: Cell::new(None),
@@ -155,10 +176,11 @@ impl Mail {
                 let (Some(me), Some(row)) = (weak.upgrade(), row) else {
                     return;
                 };
-                if let Some(Entry::Folder { account, folder }) =
-                    me.entries.borrow().get(row.index() as usize).cloned()
-                {
-                    me.load_folder(account, folder.name);
+                let entry = me.entries.borrow().get(row.index() as usize).cloned();
+                match entry {
+                    Some(Entry::Folder { account, folder }) => me.load_folder(account, folder.name),
+                    Some(Entry::Drafts) => me.show_drafts(),
+                    _ => {}
                 }
             }
         });
@@ -168,9 +190,16 @@ impl Mail {
                 let (Some(me), Some(row)) = (weak.upgrade(), row) else {
                     return;
                 };
-                let summary = me.summaries.borrow().get(row.index() as usize).cloned();
-                if let Some(summary) = summary {
-                    me.load_message(summary);
+                if me.showing_drafts.get() {
+                    let draft = me.saved_drafts.borrow().get(row.index() as usize).cloned();
+                    if let Some(draft) = draft {
+                        compose::open(&me, draft);
+                    }
+                    return;
+                }
+                let picked = me.listing.borrow_mut().pick(row.index() as usize);
+                if let Some((row, ticket)) = picked {
+                    me.load_message(row, ticket);
                 }
             }
         });
@@ -189,6 +218,16 @@ impl Mail {
         let keep = RefCell::new(Some(me.clone()));
         me.window.connect_close_request(move |_| {
             if let Some(me) = keep.borrow_mut().take() {
+                // Open compose windows close with this one: what they hold is written to disk first.
+                let open: Vec<Rc<Compose>> = me
+                    .composing
+                    .borrow()
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect();
+                for compose in open {
+                    compose.keep();
+                }
                 glib::idle_add_local_once(move || drop(me));
             }
             glib::Propagation::Proceed
@@ -202,7 +241,9 @@ impl Mail {
                 if me.open_message.borrow().is_none() {
                     me.draw_reader();
                 }
-                if me.summaries.borrow().is_empty() && !me.entries.borrow().is_empty() {
+                if me.showing_drafts.get() {
+                    me.draw_drafts();
+                } else if me.listing.borrow().rows().is_empty() && !me.entries.borrow().is_empty() {
                     me.draw_list();
                 }
             }
@@ -241,6 +282,79 @@ impl Mail {
 
     pub fn accounts(&self) -> Vec<Account> {
         self.accounts.borrow().clone()
+    }
+
+    /// The compose window open on draft `id`, if any.
+    pub fn composing(&self, id: &str) -> Option<Rc<Compose>> {
+        self.composing
+            .borrow_mut()
+            .retain(|open| open.strong_count() > 0);
+        self.composing
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|open| !id.is_empty() && open.id == id)
+    }
+
+    pub fn add_composing(&self, compose: &Rc<Compose>) {
+        self.composing.borrow_mut().push(Rc::downgrade(compose));
+    }
+
+    /// Reads the kept drafts again: the sidebar's count, and the list when it shows them.
+    pub fn drafts_changed(self: &Rc<Self>) {
+        let saved = drafts::load(&drafts::dir());
+        self.drafts_label
+            .set_text(&format!("Unsent drafts ({})", saved.len()));
+        self.drafts_row.set_visible(!saved.is_empty());
+        *self.saved_drafts.borrow_mut() = saved;
+        if self.showing_drafts.get() {
+            self.draw_drafts();
+        }
+    }
+
+    /// The unsent drafts in the message list; a click opens one to finish.
+    fn show_drafts(self: &Rc<Self>) {
+        self.listing.borrow_mut().close();
+        self.showing_drafts.set(true);
+        *self.open_message.borrow_mut() = None;
+        self.say("", false);
+        self.draw_reader();
+        self.drafts_changed();
+    }
+
+    fn draw_drafts(self: &Rc<Self>) {
+        self.list.remove_all();
+        let saved = self.saved_drafts.borrow();
+        if saved.is_empty() {
+            self.list_says("mail-unread-symbolic", "No unsent drafts.");
+        }
+        for draft in saved.iter() {
+            let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let to = gtk::Label::builder()
+                .label(if draft.to.trim().is_empty() {
+                    "(no one yet)".to_owned()
+                } else {
+                    format!("To {}", draft.to.trim())
+                })
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            to.add_css_class("from");
+            let subject = gtk::Label::builder()
+                .label(if draft.subject.trim().is_empty() {
+                    "(no subject)"
+                } else {
+                    draft.subject.trim()
+                })
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            subject.add_css_class("subject");
+            line.append(&to);
+            line.append(&subject);
+            self.list
+                .append(&gtk::ListBoxRow::builder().child(&line).build());
+        }
     }
 
     pub fn say(&self, text: &str, error: bool) {
@@ -282,6 +396,8 @@ impl Mail {
             let mut problems = Vec::new();
             let mut entries = Vec::new();
             me.sidebar.remove_all();
+            me.sidebar.append(&me.drafts_row);
+            entries.push(Entry::Drafts);
             let mut first_inbox = None;
             for (index, (account, folders)) in accounts.iter().zip(folders).enumerate() {
                 let heading = gtk::Label::builder()
@@ -325,6 +441,7 @@ impl Mail {
             }
             *me.accounts.borrow_mut() = accounts;
             *me.entries.borrow_mut() = entries;
+            me.drafts_changed();
             if problems.is_empty() {
                 me.say("", false);
             } else {
@@ -340,9 +457,10 @@ impl Mail {
         let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
             return;
         };
-        let generation = self.generation.get() + 1;
-        self.generation.set(generation);
-        *self.open_folder.borrow_mut() = Some((account, folder.clone()));
+        // The old lines go now: they belong to the old folder, and a click on one must not act in the new one.
+        self.showing_drafts.set(false);
+        let ticket = self.listing.borrow_mut().open_folder(account, &folder);
+        self.list.remove_all();
         *self.open_message.borrow_mut() = None;
         self.say("Loading…", false);
         self.draw_reader();
@@ -352,7 +470,7 @@ impl Mail {
             let loaded =
                 blocking::unblock(move || backend::summaries(&chosen, &name, LOADED)).await;
             let Some(me) = weak.upgrade() else { return };
-            if me.generation.get() != generation {
+            if !me.listing.borrow().folder_wanted(ticket) {
                 return;
             }
             match loaded {
@@ -365,7 +483,7 @@ impl Mail {
                         ),
                         false,
                     );
-                    *me.summaries.borrow_mut() = list;
+                    me.listing.borrow_mut().fill(ticket, list);
                     me.draw_list();
                 }
                 Err(why) => me.say(&why, true),
@@ -375,11 +493,12 @@ impl Mail {
 
     fn draw_list(self: &Rc<Self>) {
         self.list.remove_all();
-        if self.summaries.borrow().is_empty() {
+        let listing = self.listing.borrow();
+        if listing.rows().is_empty() {
             self.list_says("mail-unread-symbolic", "No messages here.");
         }
         let today = Local::now().date_naive();
-        for summary in self.summaries.borrow().iter() {
+        for summary in listing.rows().iter().map(|row| &row.summary) {
             let line = gtk::Box::new(gtk::Orientation::Vertical, 2);
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let from = gtk::Label::builder()
@@ -419,46 +538,35 @@ impl Mail {
         }
     }
 
-    fn load_message(self: &Rc<Self>, summary: Summary) {
-        let Some((account, folder)) = self.open_folder.borrow().clone() else {
-            return;
-        };
+    /// Opens a line's message, from the folder the line was listed from.
+    fn load_message(self: &Rc<Self>, row: logic::Row, ticket: u32) {
+        let logic::Row {
+            account,
+            folder,
+            summary,
+        } = row;
         let Some(chosen) = self.accounts.borrow().get(account).cloned() else {
             return;
         };
-        let generation = self.generation.get() + 1;
-        self.generation.set(generation);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let name = folder.clone();
             let uid = summary.uid;
             let loaded = blocking::unblock(move || backend::read(&chosen, &name, uid)).await;
             let Some(me) = weak.upgrade() else { return };
-            if me.generation.get() != generation {
+            if !me.listing.borrow().wanted(ticket) {
                 return;
             }
             match loaded {
                 Ok(message) => {
-                    *me.open_message.borrow_mut() = Some((account, folder, uid, message));
                     // Opening marks it read, in the list too.
-                    if let Some(row) = me
-                        .summaries
-                        .borrow_mut()
-                        .iter_mut()
-                        .find(|other| other.uid == uid)
-                        && !row.is_seen()
+                    let index = me.listing.borrow_mut().mark_seen(account, &folder, uid);
+                    if let Some(index) = index
+                        && let Some(line) = me.list.row_at_index(index as i32)
                     {
-                        row.flags.push("\\Seen".to_owned());
+                        line.remove_css_class("unread");
                     }
-                    if let Some(index) = me
-                        .summaries
-                        .borrow()
-                        .iter()
-                        .position(|other| other.uid == uid)
-                        && let Some(row) = me.list.row_at_index(index as i32)
-                    {
-                        row.remove_css_class("unread");
-                    }
+                    *me.open_message.borrow_mut() = Some((account, folder, uid, message));
                     me.draw_reader();
                 }
                 Err(why) => me.say(&why, true),
@@ -541,13 +649,10 @@ impl Mail {
             let (weak, message, mine) = (Rc::downgrade(self), message.clone(), mine.clone());
             button.connect_clicked(move |_| {
                 let Some(me) = weak.upgrade() else { return };
+                // A forward takes the message's attachments along.
                 let draft = match mode {
-                    2 => Draft { account, subject: logic::forward_subject(&message.subject), body: format!("\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\n\n{}", message.from.first().map(|a| a.email.clone()).unwrap_or_default(), logic::long_date(&message.date), message.subject, logic::body_text(&message)), ..Default::default() },
-                    all => {
-                        let (to, cc) = logic::reply_to(&message, &mine, all == 1);
-                        let join = |list: &[autark_pim::mime::Address]| list.iter().map(|a| a.email.clone()).collect::<Vec<_>>().join(", ");
-                        Draft { account, to: join(&to), cc: join(&cc), subject: logic::reply_subject(&message.subject), body: logic::quote(&message), in_reply_to: message.message_id.clone() }
-                    }
+                    2 => Draft::forward(account, &message),
+                    all => Draft::reply(account, &message, &mine, all == 1),
                 };
                 compose::open(&me, draft);
             });
@@ -570,7 +675,10 @@ impl Mail {
                 match blocking::unblock(move || backend::trash(&chosen, &name, uid)).await {
                     Ok(()) => {
                         me.say("Moved to the Trash.", false);
-                        me.load_folder(account, from_folder);
+                        // Only a folder still open is reloaded: you may have gone on to another meanwhile.
+                        if me.listing.borrow().is_open(account, &from_folder) {
+                            me.load_folder(account, from_folder);
+                        }
                     }
                     Err(why) => me.say(&why, true),
                 }
