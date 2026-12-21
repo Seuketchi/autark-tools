@@ -20,6 +20,10 @@ use crate::{bus, ui};
 trait Displays {
     fn list(&self) -> zbus::Result<String>;
     fn apply(&self, outputs: &str) -> zbus::Result<()>;
+    #[zbus(name = "Try")]
+    fn try_outputs(&self, outputs: &str) -> zbus::Result<()>;
+    fn keep(&self) -> zbus::Result<()>;
+    fn revert(&self) -> zbus::Result<()>;
     #[zbus(signal)]
     fn changed(&self, heads: &str) -> zbus::Result<()>;
 }
@@ -158,6 +162,11 @@ impl Head {
         )
     }
 
+    /// Room it takes on the desktop: none when off.
+    fn extent(&self) -> (i32, i32) {
+        if self.enabled { self.logical() } else { (0, 0) }
+    }
+
     fn output(&self) -> Output {
         Output {
             id: self.name.clone(),
@@ -209,7 +218,14 @@ struct Display {
     monitor: gtk::Box,
     status: gtk::Label,
     backlight: Option<Backlight>,
+    /// "Keep these settings?" after a change, with the seconds left before the daemon goes back by itself.
+    keep: gtk::Box,
+    keep_label: gtk::Label,
+    countdown: RefCell<Option<glib::SourceId>>,
 }
+
+/// Seconds the daemon waits for Keep before it goes back (its `trial::KEEP_FOR`).
+const KEEP_SECONDS: u32 = 15;
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
@@ -239,6 +255,15 @@ pub fn build() -> gtk::Widget {
     status.set_wrap(true);
     status.set_visible(false);
     ui::status_at_top(&column, &status);
+    let keep = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    keep.add_css_class("keep-display");
+    let keep_label = gtk::Label::new(None);
+    keep_label.set_hexpand(true);
+    keep_label.set_xalign(0.0);
+    keep_label.set_wrap(true);
+    keep.append(&keep_label);
+    keep.set_visible(false);
+    column.insert_child_after(&keep, Some(&status));
 
     let display = Rc::new(Display {
         heads: RefCell::default(),
@@ -251,7 +276,28 @@ pub fn build() -> gtk::Widget {
         monitor,
         status,
         backlight: Backlight::find(),
+        keep: keep.clone(),
+        keep_label,
+        countdown: RefCell::default(),
     });
+    keep.append(&ui::button("Go back", {
+        let display = Rc::downgrade(&display);
+        move |_| {
+            if let Some(display) = display.upgrade() {
+                display.decide(false);
+            }
+        }
+    }));
+    let kept = ui::button("Keep", {
+        let display = Rc::downgrade(&display);
+        move |_| {
+            if let Some(display) = display.upgrade() {
+                display.decide(true);
+            }
+        }
+    });
+    kept.add_css_class("suggested-action");
+    keep.append(&kept);
     area.connect_resize({
         let display = Rc::downgrade(&display);
         move |_, _, _| {
@@ -579,20 +625,102 @@ impl Display {
         });
     }
 
-    /// Changes the chosen monitor and applies it.
+    /// Changes the chosen monitor, moving the ones beside it to keep the row packed, and tries it: it goes back
+    /// by itself unless kept.
     fn change(self: &Rc<Self>, change: impl FnOnce(&mut Head)) {
         let selected = self.selected.borrow().clone();
-        let Some(mut head) = self
-            .heads
-            .borrow()
-            .iter()
-            .find(|head| head.name == selected)
-            .cloned()
-        else {
+        let mut heads = self.heads.borrow().clone();
+        let Some(index) = heads.iter().position(|head| head.name == selected) else {
             return;
         };
-        change(&mut head);
-        self.apply(vec![head.output()]);
+        let before = heads[index].extent();
+        change(&mut heads[index]);
+        let moved = repack(&mut heads, index, before);
+        let outputs = std::iter::once(index)
+            .chain(moved)
+            .map(|index| heads[index].output())
+            .collect();
+        self.try_outputs(outputs);
+    }
+
+    /// Like `apply`, then asks for 15 seconds whether to keep it.
+    fn try_outputs(self: &Rc<Self>, outputs: Vec<Output>) {
+        let Some(proxy) = self.proxy.borrow().clone() else {
+            return;
+        };
+        let display = self.clone();
+        glib::spawn_future_local(async move {
+            let json = serde_json::to_string(&outputs).unwrap_or_default();
+            match proxy.try_outputs(&json).await {
+                Ok(()) => {
+                    display.status.set_visible(false);
+                    display.ask_to_keep();
+                }
+                Err(error) => {
+                    display.fail(&bus::message(
+                        error,
+                        "The displays daemon (autark-displays)",
+                    ));
+                    display.place();
+                    display.rows();
+                }
+            }
+        });
+    }
+
+    /// Shows "Keep these settings?" counting down; at zero the daemon has gone back by itself.
+    fn ask_to_keep(self: &Rc<Self>) {
+        if let Some(source) = self.countdown.take() {
+            source.remove();
+        }
+        let left = Rc::new(Cell::new(KEEP_SECONDS));
+        let say = |label: &gtk::Label, left: u32| {
+            label.set_label(&format!(
+                "Keep these display settings? Going back in {left} s."
+            ));
+        };
+        say(&self.keep_label, left.get());
+        self.keep.set_visible(true);
+        let display = Rc::downgrade(self);
+        let source = glib::timeout_add_seconds_local(1, move || {
+            let Some(display) = display.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            left.set(left.get().saturating_sub(1));
+            if left.get() == 0 {
+                display.countdown.replace(None);
+                display.keep.set_visible(false);
+                return glib::ControlFlow::Break;
+            }
+            say(&display.keep_label, left.get());
+            glib::ControlFlow::Continue
+        });
+        self.countdown.replace(Some(source));
+    }
+
+    /// Keep or Go back pressed.
+    fn decide(self: &Rc<Self>, keep: bool) {
+        if let Some(source) = self.countdown.take() {
+            source.remove();
+        }
+        self.keep.set_visible(false);
+        let Some(proxy) = self.proxy.borrow().clone() else {
+            return;
+        };
+        let display = self.clone();
+        glib::spawn_future_local(async move {
+            let result = if keep {
+                proxy.keep().await
+            } else {
+                proxy.revert().await
+            };
+            if let Err(error) = result {
+                display.fail(&bus::message(
+                    error,
+                    "The displays daemon (autark-displays)",
+                ));
+            }
+        });
     }
 
     /// The rows for the chosen monitor.
@@ -790,6 +918,33 @@ impl Display {
     }
 }
 
+/// Moves the monitors right of or below `index` by as much as it grew or shrank from `before` (its old
+/// `extent`), so no gap or overlap opens beside it. Says which moved.
+fn repack(heads: &mut [Head], index: usize, before: (i32, i32)) -> Vec<usize> {
+    let after = heads[index].extent();
+    let (dx, dy) = (after.0 - before.0, after.1 - before.1);
+    let (x, y) = (heads[index].x, heads[index].y);
+    let mut moved = Vec::new();
+    for (other, head) in heads.iter_mut().enumerate() {
+        if other == index || !head.enabled {
+            continue;
+        }
+        let mut shifted = false;
+        if dx != 0 && head.x >= x + before.0 {
+            head.x += dx;
+            shifted = true;
+        }
+        if dy != 0 && head.y >= y + before.1 {
+            head.y += dy;
+            shifted = true;
+        }
+        if shifted {
+            moved.push(other);
+        }
+    }
+    moved
+}
+
 /// Where a monitor of `size` dropped at `wanted` goes: against the nearest edge of another, sharing some of
 /// it, without covering any; lined up with that monitor's top, bottom or middle when close.
 fn snap(size: (i32, i32), wanted: (i32, i32), others: &[(i32, i32, i32, i32)]) -> (i32, i32) {
@@ -863,6 +1018,48 @@ impl Backlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn side_by_side() -> Vec<Head> {
+        let monitor = |name: &str, x: i32| Head {
+            name: name.into(),
+            enabled: true,
+            mode: Some(Mode {
+                width: 1920,
+                height: 1080,
+                refresh: 60_000,
+                preferred: true,
+            }),
+            x,
+            scale: 1.0,
+            transform: "normal".into(),
+            ..Head::default()
+        };
+        vec![monitor("DP-1", 0), monitor("DP-2", 1920)]
+    }
+
+    #[test]
+    fn a_monitor_that_changes_size_keeps_the_row_packed() {
+        // Scaled up, the left one shrinks to 1280 wide: the right one follows it.
+        let mut heads = side_by_side();
+        let before = heads[0].extent();
+        heads[0].scale = 1.5;
+        assert_eq!(repack(&mut heads, 0, before), vec![1]);
+        assert_eq!((heads[1].x, heads[1].y), (1280, 0));
+
+        // Turned to portrait, the left one narrows to 1080: the right one follows it.
+        let mut heads = side_by_side();
+        let before = heads[0].extent();
+        heads[0].transform = "90".into();
+        repack(&mut heads, 0, before);
+        assert_eq!(heads[1].x, 1080);
+
+        // The right one changing moves nothing.
+        let mut heads = side_by_side();
+        let before = heads[1].extent();
+        heads[1].scale = 2.0;
+        assert!(repack(&mut heads, 1, before).is_empty());
+        assert_eq!(heads[0].x, 0);
+    }
 
     #[test]
     fn dropped_monitors_snap_to_an_edge() {

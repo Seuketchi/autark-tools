@@ -88,11 +88,33 @@ async fn watch(night: Rc<Night>) {
             return;
         }
     };
-    let mut changes = proxy.receive_active_changed().await;
+    // An uncached proxy never sends property change streams, so the daemon's PropertiesChanged is followed
+    // directly: the Island's toggle, a sunset and a reload all show here while the pane is open.
+    let changes = async {
+        zbus::fdo::PropertiesProxy::builder(proxy.inner().connection())
+            .destination("org.autark.NightLight1")
+            .path("/org/autark/NightLight1")
+            .build()
+            .await?
+            .receive_properties_changed()
+            .await
+    };
+    let changes = changes.await;
     *night.proxy.borrow_mut() = Some(proxy);
     night.refresh().await;
-    while changes.next().await.is_some() {
-        night.refresh().await;
+    let Ok(mut changes) = changes else {
+        return;
+    };
+    while let Some(signal) = changes.next().await {
+        // The temperature moves every few seconds while fading; nothing here shows it.
+        let shown = signal.args().is_ok_and(|args| {
+            args.changed_properties()
+                .keys()
+                .any(|name| *name != "Temperature")
+        });
+        if shown {
+            night.refresh().await;
+        }
     }
 }
 

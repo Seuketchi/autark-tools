@@ -547,14 +547,80 @@ fn processor(
     )]);
     on_battery.set_sensitive(profiles.is_active());
     plugged_in.set_sensitive(profiles.is_active());
+    let rows = [
+        ui::row(
+            "Change power mode with the power source",
+            Some("Uses power-profiles-daemon"),
+            &profiles,
+        ),
+        ui::row("Power mode on battery", None, &on_battery),
+        ui::row("Power mode when plugged in", None, &plugged_in),
+    ];
+    for row in &rows {
+        group.append(row);
+    }
+    // Without power-profiles-daemon these rows would save and change nothing, so they make way for a note.
+    let missing = ui::row(
+        "Power modes",
+        Some(
+            "Needs power-profiles-daemon, which isn't installed. This laptop's own modes are in Hardware.",
+        ),
+        &{
+            let value = ui::value("Not available");
+            value.set_wrap(false);
+            value
+        },
+    );
+    missing.set_visible(false);
+    group.append(&missing);
+    glib::spawn_future_local(async move {
+        if !profiles_daemon().await {
+            for row in &rows {
+                row.set_visible(false);
+            }
+            missing.set_visible(true);
+        }
+    });
     group.append(&ui::row(
-        "Change power mode with the power source",
-        Some("Uses power-profiles-daemon"),
-        &profiles,
+        "Charge limit, fans, performance mode and keyboard light",
+        Some("In the Hardware app"),
+        &ui::button("Open Hardware", |_| open_hardware()),
     ));
-    group.append(&ui::row("Power mode on battery", None, &on_battery));
-    group.append(&ui::row("Power mode when plugged in", None, &plugged_in));
     group
+}
+
+/// Whether power-profiles-daemon runs or can be started on the system bus.
+async fn profiles_daemon() -> bool {
+    const NAME: &str = "net.hadess.PowerProfiles";
+    let Ok(connection) = zbus::Connection::system().await else {
+        return false;
+    };
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(&connection).await else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(NAME) else {
+        return false;
+    };
+    if dbus.name_has_owner(name).await.unwrap_or(false) {
+        return true;
+    }
+    dbus.list_activatable_names()
+        .await
+        .is_ok_and(|names| names.iter().any(|name| name.as_str() == NAME))
+}
+
+/// Opens the Hardware app (`autark-hw`) in its own scope, as the launcher would.
+fn open_hardware() {
+    match std::process::Command::new("autark-launch")
+        .arg("autark-hw.desktop")
+        .spawn()
+    {
+        // Waited for on a thread so it leaves no zombie; it returns once the app runs.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(error) => eprintln!("settings: autark-launch: {error}"),
+    }
 }
 
 /// A drop-down of minutes, with the file's own value added when it isn't one of the choices.

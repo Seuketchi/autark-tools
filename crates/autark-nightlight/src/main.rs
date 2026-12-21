@@ -131,13 +131,21 @@ async fn daemon() -> Result<(), String> {
         }
         let (kelvin, sleep, changed) = {
             let mut shared = shared.lock().unwrap();
-            if let Some((_, Some(until))) = shared.manual
-                && now >= until
-            {
+            if shared.manual_over(now) {
                 shared.manual = None;
             }
             let (depth, next) = match shared.manual {
-                Some((on, until)) => (if on { 1.0 } else { 0.0 }, until),
+                // Past its time only while the fade-in catches up (see `manual_over`).
+                Some((on, until)) => (
+                    if on { 1.0 } else { 0.0 },
+                    until.map(|until| {
+                        if until <= now {
+                            until + shared.config.fade()
+                        } else {
+                            until
+                        }
+                    }),
+                ),
                 None => (shared.config.depth(now), shared.config.next_change(now)),
             };
             let kelvin = schedule::temperature(depth, shared.config.night());

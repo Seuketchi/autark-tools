@@ -52,7 +52,15 @@ pub struct Idle {
     handle: QueueHandle<State>,
     state: State,
     fd: Async<OwnedFd>,
-    notifications: Vec<ext_idle_notification_v1::ExtIdleNotificationV1>,
+    notifications: Vec<(Timer, ext_idle_notification_v1::ExtIdleNotificationV1)>,
+    /// Screen-off timers from before a rebuild, kept while the screens are off: only they say when the person is
+    /// back (a new timer never went idle, so it never resumes).
+    held: Vec<ext_idle_notification_v1::ExtIdleNotificationV1>,
+}
+
+/// Whether an old timer lives on through a rebuild of the timers (see `Idle::held`).
+fn kept_through_rebuild(timer: Timer, screens_off: bool) -> bool {
+    screens_off && timer == Timer::ScreenOff
 }
 
 impl Idle {
@@ -89,6 +97,7 @@ impl Idle {
             state,
             fd,
             notifications: Vec::new(),
+            held: Vec::new(),
         })
     }
 
@@ -99,8 +108,12 @@ impl Idle {
         sleep: Option<Duration>,
         lock: Option<Duration>,
     ) {
-        for notification in self.notifications.drain(..) {
-            notification.destroy();
+        for (timer, notification) in self.notifications.drain(..) {
+            if kept_through_rebuild(timer, self.state.off) {
+                self.held.push(notification);
+            } else {
+                notification.destroy();
+            }
         }
         let (Some(notifier), Some(seat)) = (&self.state.notifier, &self.state.seat) else {
             return;
@@ -112,11 +125,9 @@ impl Idle {
         ] {
             if let Some(timeout) = timeout {
                 let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-                self.notifications.push(notifier.get_idle_notification(
-                    milliseconds,
-                    seat,
-                    &self.handle,
+                self.notifications.push((
                     timer,
+                    notifier.get_idle_notification(milliseconds, seat, &self.handle, timer),
                 ));
             }
         }
@@ -151,6 +162,11 @@ impl Idle {
         self.queue
             .dispatch_pending(&mut self.state)
             .map_err(|error| failed(&error))?;
+        if self.state.events.contains(&Event::Back(Timer::ScreenOff)) {
+            for notification in self.held.drain(..) {
+                notification.destroy();
+            }
+        }
         self.state.apply(&self.handle);
         let _ = self.connection.flush();
         Ok(std::mem::take(&mut self.state.events))
@@ -290,6 +306,14 @@ wayland_client::delegate_noop!(State: zwlr_output_power_manager_v1::ZwlrOutputPo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_screen_off_timer_outlives_a_rebuild_and_only_with_the_screens_off() {
+        assert!(kept_through_rebuild(Timer::ScreenOff, true));
+        assert!(!kept_through_rebuild(Timer::ScreenOff, false));
+        assert!(!kept_through_rebuild(Timer::Sleep, true));
+        assert!(!kept_through_rebuild(Timer::Lock, true));
+    }
 
     #[test]
     fn timers_are_told_apart() {

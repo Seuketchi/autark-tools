@@ -72,7 +72,7 @@ impl Config {
         self.temperature.clamp(1000, DAY)
     }
 
-    fn fade(&self) -> Duration {
+    pub fn fade(&self) -> Duration {
         Duration::minutes(self.fade_minutes.min(180).into())
     }
 

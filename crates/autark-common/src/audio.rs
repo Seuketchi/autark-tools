@@ -120,15 +120,36 @@ pub fn toggle_mute(id: u32) {
 }
 
 /// Watches PipeWire on a thread of its own; a snapshot comes each time something changes. The channel
-/// closes if PipeWire can't be reached.
+/// closes if PipeWire can't be reached at first; once it was, a lost connection (PipeWire restarting after a
+/// crash or an update) is tried again every `RECONNECT` until it comes back, for as long as anyone listens.
 pub fn spawn() -> async_channel::Receiver<Snapshot> {
     let (updates, received) = async_channel::unbounded();
     std::thread::spawn(move || {
-        if let Err(error) = watch(updates) {
-            eprintln!("audio: {error}");
+        let mut reached = false;
+        loop {
+            match watch(updates.clone(), &mut reached) {
+                Err(error) if !reached => {
+                    eprintln!("audio: {error}");
+                    return;
+                }
+                Err(_) | Ok(()) => {}
+            }
+            if updates.is_closed() {
+                return;
+            }
+            std::thread::sleep(RECONNECT);
         }
     });
     received
+}
+
+/// How long to wait before connecting to PipeWire again.
+const RECONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a core error means the connection to PipeWire is gone (`-EPIPE` on the core itself), as pw-cli reads it.
+fn lost_connection(id: u32, res: i32) -> bool {
+    const EPIPE: i32 = 32;
+    id == pw::core::PW_ID_CORE && res == -EPIPE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,11 +221,26 @@ impl State {
     }
 }
 
-fn watch(updates: Sender<Snapshot>) -> Result<(), pw::Error> {
+/// Follows PipeWire until the connection is lost; `reached` is set once it connects.
+fn watch(updates: Sender<Snapshot>, reached: &mut bool) -> Result<(), pw::Error> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
     let core = context.connect_rc(None)?;
+    *reached = true;
+    // Without this the loop runs on with a dead connection, and every id and level stays as it was.
+    let _core_listener = core
+        .add_listener_local()
+        .error({
+            let main_loop = main_loop.clone();
+            move |id, _, res, message| {
+                if lost_connection(id, res) {
+                    eprintln!("audio: lost PipeWire ({message}); connecting again");
+                    main_loop.quit();
+                }
+            }
+        })
+        .register();
     let registry = core.get_registry_rc()?;
     let registry_weak = registry.downgrade();
 
@@ -944,6 +980,13 @@ pub fn samples(effect: Effect, rate: u32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_broken_core_connection_ends_the_watch() {
+        assert!(lost_connection(0, -32));
+        assert!(!lost_connection(0, -2));
+        assert!(!lost_connection(41, -32));
+    }
 
     #[test]
     fn effects_are_short_and_quiet() {
