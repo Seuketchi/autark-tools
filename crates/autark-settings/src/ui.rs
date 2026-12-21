@@ -351,9 +351,9 @@ fn slider_end(text: &str, xalign: f32) -> gtk::Label {
 /// Makes the mouse wheel over `scale` scroll the page behind it, unless the slider has the keyboard focus (a click or
 /// a Tab put it there): GTK sliders take the wheel, so scrolling a pane with the pointer over one would change it (S49).
 pub fn wheel_needs_focus(scale: &gtk::Scale) {
-    let wheel = gtk::EventControllerScroll::new(
-        gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
-    );
+    // Not `DISCRETE`: a touchpad's smooth scrolling comes with fractions of a step, and moves the page the same way
+    // (a scrolled window scales the delta alike for both).
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
     wheel.connect_scroll({
         let scale = scale.downgrade();
@@ -361,7 +361,7 @@ pub fn wheel_needs_focus(scale: &gtk::Scale) {
             let Some(scale) = scale.upgrade() else {
                 return gtk::glib::Propagation::Proceed;
             };
-            if scale.has_focus() {
+            if scale.is_focus() {
                 return gtk::glib::Propagation::Proceed;
             }
             scroll_page_by(&scale, dy);
@@ -393,15 +393,6 @@ pub fn button(label: &str, clicked: impl Fn(&gtk::Button) + 'static) -> gtk::But
     let button = gtk::Button::with_label(label);
     button.add_css_class("small");
     button.set_valign(gtk::Align::Center);
-    // Straight under a group, as "Add an account…" is, it gets the page's gap, not the card's edge (V30).
-    button.connect_map(|button| {
-        let under_group = button
-            .prev_sibling()
-            .is_some_and(|above| above.has_css_class("group") || above.has_css_class("app-group"));
-        if under_group {
-            button.set_margin_top(18);
-        }
-    });
     button.connect_clicked(clicked);
     button
 }
@@ -841,31 +832,110 @@ mod tests {
         holder.close();
     }
 
-    /// V30: a placeholder is shown whole, and a button straight under a group has a gap above it.
+    /// V30: a placeholder is shown whole, whatever width the caller asked for.
     #[test]
     #[ignore = "needs a display"]
-    fn a_placeholder_is_not_cut_and_a_button_under_a_group_has_a_gap() {
+    fn a_placeholder_is_not_cut() {
         gtk::init().expect("a display");
         let entry = field("", 7, |_| true);
-        entry.set_placeholder_text(Some("Longitude"));
-        let holder = gtk::Window::new();
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let group = group();
-        group.append(&row("A row", None, &entry));
-        column.append(&group);
-        let add = button("Add an account…", |_| {});
-        column.append(&add);
-        holder.set_child(Some(&column));
-        holder.present();
-        let context = gtk::glib::MainContext::default();
-        while context.iteration(false) {}
-        let cut = entry.placeholder_text().unwrap().len() as i32;
-        assert!(entry.width_chars() >= cut, "room for all {cut} letters");
-        assert!(add.margin_top() > 0, "the button is not touching the card");
-        holder.close();
+        entry.set_placeholder_text(Some("Längdgrad"));
+        let wanted = entry.placeholder_text().unwrap().chars().count() as i32;
+        assert!(
+            entry.width_chars() >= wanted,
+            "room for all {wanted} letters"
+        );
     }
 
-    /// S49: the wheel over a slider that has no focus scrolls the page and leaves the value; with focus it moves the value.
+    /// The widgets under `root`, depth first.
+    fn all_under(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(all_under(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    /// V30: in the real Users pane, "Add an account…" is not touching the card above it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_add_account_button_in_users_is_clear_of_the_card_above() {
+        gtk::init().expect("a display");
+        let users = crate::panes::build("users");
+        let add = all_under(&users)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| {
+                button
+                    .label()
+                    .is_some_and(|label| label.starts_with("Add an account"))
+            })
+            .expect("the Add an account button");
+        assert!(add.margin_top() >= 14, "a gap of {} px", add.margin_top());
+        assert!(
+            add.prev_sibling().is_some(),
+            "and it is under something, the card"
+        );
+    }
+
+    /// V2 / V16: every pane, built, asks for no more than the window leaves it, at text 1.0 and 1.3.
+    /// It builds the real panes, so it needs a throwaway HOME, a private session bus and no system bus, for example
+    /// `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config XDG_RUNTIME_DIR=... DBUS_SESSION_BUS_ADDRESS=<a private
+    /// dbus-daemon> DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 cargo test
+    /// -p autark-settings every_pane_fits -- --ignored --nocapture`. Services are not there, so what is measured is each
+    /// pane's own layout and its "unavailable" state, not a populated list.
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn every_pane_fits_the_window_at_both_text_sizes() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        crate::load_css();
+        // The window opens at 960 (window.rs) and the sidebar is 252 of it.
+        let budget = 960 - 252;
+        let settings = gtk::Settings::default().expect("settings");
+        let context = gtk::glib::MainContext::default();
+        let mut too_wide = Vec::new();
+        let mut over_half = Vec::new();
+        for scale in [1.0, 1.3] {
+            settings.set_gtk_xft_dpi((96.0 * scale * 1024.0) as i32);
+            for pane in crate::panes::PANES {
+                let page = crate::panes::build(pane.id);
+                let holder = gtk::Window::new();
+                holder.set_default_size(budget, 700);
+                holder.set_child(Some(&page));
+                holder.present();
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < until {
+                    context.iteration(false);
+                }
+                // What the content asks for, under the scrolled window that holds it.
+                let content = page
+                    .downcast_ref::<gtk::ScrolledWindow>()
+                    .and_then(|scrolled| scrolled.child())
+                    .and_then(|viewport| viewport.downcast::<gtk::Viewport>().ok())
+                    .and_then(|viewport| viewport.child())
+                    .unwrap_or_else(|| page.clone());
+                let width = content.measure(gtk::Orientation::Horizontal, -1).0;
+                println!("{scale:.1}  {width:4}  {}", pane.id);
+                if width > budget {
+                    too_wide.push(format!("{} at {scale} wants {width}", pane.id));
+                }
+                if width > PANE_MIN_WIDTH {
+                    over_half.push(format!("{}@{scale}={width}", pane.id));
+                }
+                holder.close();
+            }
+        }
+        println!("scrolls sideways in a half-screen window (over {PANE_MIN_WIDTH}): {over_half:?}");
+        assert!(too_wide.is_empty(), "wider than the window: {too_wide:?}");
+    }
+
+    /// S49: the wheel over a slider without focus scrolls the page and leaves the value; with focus the slider takes it.
     #[test]
     #[ignore = "needs a display"]
     fn the_wheel_over_a_slider_without_focus_scrolls_the_page_and_keeps_the_value() {
@@ -889,36 +959,35 @@ mod tests {
             .and_then(|first| first.next_sibling())
             .and_downcast::<gtk::Scale>()
             .expect("the scale");
-        first.grab_focus();
-        assert!(!scale.has_focus());
-        let wheel = |scale: &gtk::Scale| {
+        // Sends the wheel (a click is 1.0) or a touchpad's fraction to the slider's own controller; whether it took it.
+        let wheel = |amount: f64| {
             let controllers = scale.observe_controllers();
-            for index in 0..controllers.n_items() {
-                let controller = controllers
-                    .item(index)
-                    .and_downcast::<gtk::EventControllerScroll>();
-                if let Some(controller) =
-                    controller.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
-                {
-                    controller.emit_by_name::<bool>("scroll", &[&0.0f64, &1.0f64]);
-                }
-            }
+            (0..controllers.n_items())
+                .filter_map(|index| {
+                    controllers
+                        .item(index)
+                        .and_downcast::<gtk::EventControllerScroll>()
+                })
+                .find(|controller| controller.propagation_phase() == gtk::PropagationPhase::Capture)
+                .expect("the wheel guard")
+                .emit_by_name::<bool>("scroll", &[&0.0f64, &amount])
         };
-        let before = scrolled.vadjustment().value();
-        wheel(&scale);
+        first.grab_focus();
+        assert!(!scale.is_focus());
+        let page = scrolled.vadjustment();
+        let before = page.value();
+        assert!(wheel(1.0), "the click is taken by the guard");
         assert_eq!(scale.value(), 50.0, "the slider kept its value");
-        assert!(scrolled.vadjustment().value() > before, "the page moved");
+        assert!(page.value() > before, "the page moved");
+        let before = page.value();
+        assert!(wheel(0.25), "a touchpad's fraction too");
+        assert!(page.value() > before, "the page moved by a fraction");
+
         scale.grab_focus();
-        let focused = scale.has_focus();
-        let after = scrolled.vadjustment().value();
-        wheel(&scale);
-        if focused {
-            assert_eq!(
-                scrolled.vadjustment().value(),
-                after,
-                "a focused slider takes the wheel"
-            );
-        }
+        assert!(scale.is_focus(), "the slider has the focus");
+        let before = page.value();
+        assert!(!wheel(1.0), "a focused slider is left to take the wheel");
+        assert_eq!(page.value(), before, "and the page stays");
         holder.close();
     }
 
