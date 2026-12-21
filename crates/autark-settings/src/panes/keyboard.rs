@@ -1,6 +1,7 @@
 //! Keyboard: key repeat, what Caps Lock does, the layouts (Alt+Shift switches between them), and the
 //! desktop's shortcuts. All of it is Wayfire's, set live over its IPC and kept in `wayfire.ini`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -642,8 +643,51 @@ impl Keyboard {
         column.append(&hint);
         let problem = ui::note("");
         problem.add_css_class("error");
+        problem.set_wrap(true);
         problem.set_visible(false);
         column.append(&problem);
+        // The keys pressed that something else already has, while the pane offers to take them over.
+        let pending: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let name = command_name(&read(), command, fallback);
+        let save = {
+            let keyboard = self.clone();
+            let weak = window.downgrade();
+            let name = name.clone();
+            move |binding: String, from: Option<wayfire::Clash>| {
+                // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
+                let mut options = Vec::new();
+                if let Some(clash) = &from {
+                    options.push((clash.option.clone(), clash.without(&binding)));
+                }
+                options.push((format!("command/binding_{name}"), binding));
+                options.push((format!("command/command_{name}"), command.to_owned()));
+                let options: Vec<(&str, String)> = options
+                    .iter()
+                    .map(|(option, value)| (option.as_str(), value.clone()))
+                    .collect();
+                keyboard.report(wayfire::write(&options));
+                keyboard.show_shortcuts();
+                if let Some(window) = weak.upgrade() {
+                    window.close();
+                }
+            }
+        };
+        let replace = ui::button("Replace it", {
+            let pending = pending.clone();
+            let save = save.clone();
+            let name = name.clone();
+            move |_| {
+                if let Some(binding) = pending.borrow_mut().take() {
+                    // The file may have changed since the keys were pressed: whatever has them now is what goes.
+                    let clash = wayfire::find_clash(&read(), &binding, Some(&name));
+                    save(binding, clash);
+                }
+            }
+        });
+        replace.add_css_class("danger");
+        replace.set_halign(gtk::Align::Start);
+        replace.set_visible(false);
+        column.append(&replace);
         let cancel = ui::button("Cancel", {
             let window = window.downgrade();
             move |_| {
@@ -658,7 +702,6 @@ impl Keyboard {
 
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let keyboard = self.clone();
         let weak = window.downgrade();
         keys.connect_key_pressed(move |_, _, keycode, state| {
             let code = keycode.saturating_sub(8);
@@ -672,34 +715,19 @@ impl Keyboard {
             let Some(binding) = binding_of(code, state) else {
                 return glib::Propagation::Stop;
             };
-            let ini = read();
-            let name = command_name(&ini, command, fallback);
-            let taken = SHORTCUTS.iter().find(|(_, other, other_fallback)| {
-                *other != command
-                    && ini
-                        .get(
-                            "command",
-                            &format!("binding_{}", command_name(&ini, other, other_fallback)),
-                        )
-                        .as_deref()
-                        == Some(binding.as_str())
-            });
-            if let Some((other, ..)) = taken {
-                problem.set_label(&format!(
-                    "{} is already “{other}”",
-                    keycaps(&binding).join("+")
-                ));
-                problem.set_visible(true);
-                return glib::Propagation::Stop;
-            }
-            // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
-            keyboard.report(wayfire::write(&[
-                (&format!("command/binding_{name}"), binding),
-                (&format!("command/command_{name}"), command.to_owned()),
-            ]));
-            keyboard.show_shortcuts();
-            if let Some(window) = weak.upgrade() {
-                window.close();
+            // Every binding in wayfire.ini counts, in whatever order its modifiers are written.
+            match wayfire::find_clash(&read(), &binding, Some(&name)) {
+                Some(clash) => {
+                    let keys = keycaps(&binding).join("+");
+                    let (label, message) = clash_texts(&keys, &clash);
+                    problem.set_label(&message);
+                    problem.set_visible(true);
+                    replace.set_label(&label);
+                    replace.update_property(&[gtk::accessible::Property::Label(&label)]);
+                    replace.set_visible(true);
+                    *pending.borrow_mut() = Some(binding);
+                }
+                None => save(binding, None),
             }
             glib::Propagation::Stop
         });
@@ -716,6 +744,31 @@ impl Keyboard {
         });
         window.present();
     }
+}
+
+/// Whether this pane can set the shortcut that `clash` holds again: only its own few.
+fn editable_here(clash: &wayfire::Clash) -> bool {
+    clash
+        .command
+        .as_deref()
+        .is_some_and(|command| SHORTCUTS.iter().any(|(_, own, _)| *own == command))
+}
+
+/// The Replace button's words and the warning over it, for keys `clash` already has.
+fn clash_texts(keys: &str, clash: &wayfire::Clash) -> (String, String) {
+    let label = format!("Turn off {keys} for {}", clash.owner);
+    let mut message = format!(
+        "{keys} already {}. Press other keys, or turn it off there and use it here.",
+        clash.does
+    );
+    if !editable_here(clash) {
+        message.push_str(if clash.command.is_some() {
+            " It can't be turned back on from this pane."
+        } else {
+            " It's one of Wayfire's own, and can't be turned back on from this pane."
+        });
+    }
+    (label, message)
 }
 
 /// A modal window over Settings, counted as Settings by the bar and dock.
@@ -803,6 +856,57 @@ mod tests {
             binding_of(88, gdk::ModifierType::empty()).as_deref(),
             Some("KEY_F12")
         );
+    }
+
+    #[test]
+    fn a_shortcut_taken_by_another_app_is_a_clash_in_any_modifier_order() {
+        let ini = Ini::parse(
+            "[command]\nbinding_files = <super> KEY_E\ncommand_files = autark-launch --app autark-files -- autark-files\n\
+             binding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n",
+        );
+        // Launcher (name `l`) set to Super+E: Files has it.
+        let clash = wayfire::find_clash(&ini, "<super> KEY_E", Some("l")).unwrap();
+        assert_eq!(clash.does, "opens Files");
+        let (label, message) = clash_texts("Super+E", &clash);
+        assert_eq!(label, "Turn off Super+E for Files");
+        assert_eq!(
+            format!(
+                "{} already {}",
+                keycaps("<super> KEY_E").join("+"),
+                clash.does
+            ),
+            "Super+E already opens Files"
+        );
+        assert!(
+            message.starts_with("Super+E already opens Files."),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("can't be turned back on from this pane."),
+            "{message}"
+        );
+        // The launcher's own binding can be set again here, so no warning of that.
+        let taken =
+            Ini::parse("[command]\nbinding_x = <super> KEY_L\ncommand_x = autark-launcher\n");
+        let clash = wayfire::find_clash(&taken, "<super> KEY_L", None).unwrap();
+        assert!(!clash_texts("Super+L", &clash).1.contains("turned back on"));
+        // A Wayfire built-in can't.
+        let builtin = Ini::parse("[wm-actions]\ntoggle_fullscreen = <super> KEY_F\n");
+        let clash = wayfire::find_clash(&builtin, "<super> KEY_F", None).unwrap();
+        let (label, message) = clash_texts("Super+F", &clash);
+        assert_eq!(label, "Turn off Super+F for Wayfire's “toggle fullscreen”");
+        assert!(message.contains("Wayfire's own"), "{message}");
+        // The keys captured come out in the pane's own order (ctrl, alt, shift, super); the file may have another.
+        let ini = Ini::parse(
+            "[command]\nbinding_a = <super> <shift> KEY_3\ncommand_a = autark-shot screen\n",
+        );
+        let captured = binding_of(
+            4,
+            gdk::ModifierType::SUPER_MASK | gdk::ModifierType::SHIFT_MASK,
+        )
+        .unwrap();
+        assert_eq!(captured, "<shift> <super> KEY_3");
+        assert!(wayfire::find_clash(&ini, &captured, Some("b")).is_some());
     }
 
     #[test]
