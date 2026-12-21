@@ -39,15 +39,7 @@
      window.dialog.alert an alert, as a panel
      window.dialog.message the same, as GTK 4.22 names it
      .app-empty          an empty state: icon, caption and a primary button
-     .app-hud            media controls over pictures and video: the Island's black, white glyphs
-     .app-day            a calendar day pill, as the Island's calendar draws one
-     .today              on .app-day: ringed
-     .selected           on .app-day: filled
-     .other              on .app-day: a day of the next or last month, dimmed
-     .event              on .app-day: a day with something on, a dot under the number
-     .app-event          an event chip in a calendar
-     .now                on an .app-tag: what is happening now
-     .app-tag            a small capsule label in a chip */
+     .app-hud            media controls over pictures and video: the Island's black, white glyphs */
 
 /* Window */
 
@@ -664,77 +656,4 @@ window.autark-app .app-hud scale slider {
   border-radius: 7px;
   background-color: #ffffff;
   box-shadow: none;
-}
-
-/* Calendar days: the Island calendar's pills, in the window's colours */
-
-window.autark-app button.app-day,
-.app-day {
-  min-width: 28px;
-  min-height: 24px;
-  padding: 1px 0 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-capsule);
-  background-color: transparent;
-  background-image: none;
-  box-shadow: none;
-  color: @text;
-  font-size: 12px;
-  font-feature-settings: "tnum";
-}
-
-window.autark-app button.app-day:hover {
-  background-color: @control;
-}
-
-window.autark-app button.app-day.other,
-.app-day.other {
-  color: @faint;
-}
-
-window.autark-app button.app-day.today,
-.app-day.today {
-  border-color: alpha(@text, 0.7);
-}
-
-window.autark-app button.app-day.selected,
-.app-day.selected {
-  background-color: @text;
-  color: @surface;
-}
-
-window.autark-app button.app-day.event,
-.app-day.event {
-  background-image: radial-gradient(circle closest-side, @accent 70%, transparent 100%);
-  background-size: 4px 4px;
-  background-repeat: no-repeat;
-  background-position: 50% 92%;
-}
-
-window.autark-app button.app-event,
-.app-event {
-  min-height: 0;
-  padding: 5px 7px;
-  border: none;
-  border-radius: var(--radius-card);
-  background-color: @control;
-  color: @text;
-}
-
-window.autark-app button.app-event:hover {
-  background-color: @control_hover;
-}
-
-.app-tag {
-  padding: 0 6px;
-  border-radius: var(--radius-capsule);
-  background-color: @control_hover;
-  color: @text;
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.app-tag.now {
-  background-color: @sys_orange;
-  color: black;
 }

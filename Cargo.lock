@@ -201,22 +201,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "autark-calendar"
-version = "0.0.0"
-dependencies = [
- "async-io",
- "autark-accounts",
- "autark-common",
- "autark-pim",
- "blocking",
- "chrono",
- "gtk4",
- "serde",
- "serde_json",
- "zbus",
-]
-
-[[package]]
 name = "autark-camera"
 version = "0.0.0"
 dependencies = [
@@ -484,7 +468,6 @@ name = "autark-pim"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "quick-xml",
  "rustls",
  "webpki-roots",

@@ -254,11 +254,11 @@ mod tests {
     }
 
     #[test]
-    fn fifteen_tiles_at_540_px_are_five_columns_by_three_rows_that_all_show() {
+    fn fourteen_tiles_at_540_px_are_five_columns_by_three_rows_that_all_show() {
         assert_eq!(columns_for(540), 5);
         let nav = Nav::of_all(columns_for(540));
         assert_eq!((nav.columns(), nav.rows(), nav.positions()), (5, 3, 1));
-        assert_eq!(nav.visible(), 0..15);
+        assert_eq!(nav.visible(), 0..14);
         // Narrower, fewer fit and more rows step in; one column is the least.
         assert_eq!(columns_for(360), 3);
         assert_eq!(columns_for(10), 1);
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn a_query_is_words_that_must_all_be_found_whatever_the_case_or_accents() {
         let mut nav = Nav::of_all(5);
-        assert_eq!(nav.shown().len(), 15);
+        assert_eq!(nav.shown().len(), 14);
         nav.set_query("mus");
         assert_eq!(ids(&nav), ["music"]);
         // The extra words answer too, and so does the name.
@@ -277,8 +277,8 @@ mod tests {
         assert_eq!(ids(&nav), ["music"]);
         nav.set_query("player");
         assert_eq!(ids(&nav), ["music"]);
-        nav.set_query("cál");
-        assert_eq!(ids(&nav), ["calendar"]);
+        nav.set_query("cámerá");
+        assert_eq!(ids(&nav), ["camera"]);
         nav.set_query("Ünïcödé");
         assert!(ids(&nav).is_empty());
         // Every word has to be found, each in the same module.
@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(nav.highlighted(), None);
         assert!(!nav.go(Move::Next));
         nav.set_query("");
-        assert_eq!(nav.shown().len(), 15);
+        assert_eq!(nav.shown().len(), 14);
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
         assert!(!nav.go(Move::Left));
         // Tab goes round, both ways.
         assert!(nav.go(Move::Previous));
-        assert_eq!(nav.highlight(), Some(14));
+        assert_eq!(nav.highlight(), Some(13));
         assert!(nav.go(Move::Next));
         assert_eq!(nav.highlight(), Some(0));
         // Down on a short last row goes to its last tile when there is none right below.
@@ -366,7 +366,7 @@ mod tests {
         }
         nav.rest_at(9);
         assert_eq!(nav.top(), 2);
-        assert_eq!(nav.visible(), 6..15);
+        assert_eq!(nav.visible(), 6..14);
         nav.rest_at(1);
         assert_eq!(nav.visible(), 3..12);
         // A grid of fewer rows than fit has one place to rest and does not move.
@@ -420,7 +420,7 @@ mod tests {
         }
         assert_eq!(nav.highlight(), Some(12));
         nav.set_columns(2);
-        assert_eq!(nav.rows(), 8);
+        assert_eq!(nav.rows(), 7);
         let view = nav.visible();
         assert!(view.contains(&12), "{view:?}");
         nav.set_columns(5);

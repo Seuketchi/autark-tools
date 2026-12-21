@@ -8,7 +8,6 @@ members = [
     "crates/autark-bench",
     "crates/autark-brightness",
     "crates/autark-calc",
-    "crates/autark-calendar",
     "crates/autark-camera",
     "crates/autark-clock",
     "crates/autark-common",

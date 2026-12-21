@@ -31,8 +31,7 @@ pub struct Account {
     /// `host:port` for IMAP (TLS) and SMTP (465 is TLS, 587 is STARTTLS); empty if the account has no mail.
     pub imap: String,
     pub smtp: String,
-    /// Server addresses to find calendars and address books from; empty if the account has none.
-    pub caldav: String,
+    /// The server address to find address books from; empty if the account has none.
     pub carddav: String,
 }
 
@@ -124,30 +123,27 @@ pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
     if !email.contains('@') || email.contains(char::is_whitespace) {
         return Err(format!("“{email}” isn't an email address"));
     }
-    let (auth, imap, smtp, caldav, carddav) = match provider {
-        // Google's CalDAV and CardDAV take an OAuth token; the calendar home is under the account's address.
+    let (auth, imap, smtp, carddav) = match provider {
+        // Google's CardDAV takes an OAuth token.
         "google" => (
             Auth::OAuth,
             "imap.gmail.com:993",
             "smtp.gmail.com:465",
-            format!("https://apidata.googleusercontent.com/caldav/v2/{email}/events/"),
-            "https://www.googleapis.com/.well-known/carddav".to_owned(),
+            "https://www.googleapis.com/.well-known/carddav",
         ),
         "icloud" => (
             Auth::Password,
             "imap.mail.me.com:993",
             "smtp.mail.me.com:587",
-            "https://caldav.icloud.com/".to_owned(),
-            "https://contacts.icloud.com/".to_owned(),
+            "https://contacts.icloud.com/",
         ),
         "fastmail" => (
             Auth::Password,
             "imap.fastmail.com:993",
             "smtp.fastmail.com:465",
-            "https://caldav.fastmail.com/".to_owned(),
-            "https://carddav.fastmail.com/".to_owned(),
+            "https://carddav.fastmail.com/",
         ),
-        "generic" => (Auth::Password, "", "", String::new(), String::new()),
+        "generic" => (Auth::Password, "", "", ""),
         other => return Err(format!("no provider called “{other}”")),
     };
     Ok(Account {
@@ -156,8 +152,7 @@ pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
         auth,
         imap: imap.to_owned(),
         smtp: smtp.to_owned(),
-        caldav,
-        carddav,
+        carddav: carddav.to_owned(),
         name: email.to_owned(),
         ..Default::default()
     })
@@ -187,7 +182,7 @@ mod tests {
             (google.auth, google.imap.as_str()),
             (Auth::OAuth, "imap.gmail.com:993")
         );
-        assert!(google.caldav.contains("ada@gmail.com"));
+        assert!(google.carddav.contains("carddav"));
         let icloud = preset("icloud", "ada@icloud.com").unwrap();
         assert_eq!(icloud.auth, Auth::Password);
         assert!(preset("generic", "ada@x.org").unwrap().imap.is_empty());

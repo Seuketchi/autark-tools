@@ -27,10 +27,9 @@ pub const GOOGLE: Provider = Provider {
     auth_url: "https://accounts.google.com/o/oauth2/v2/auth",
     token_url: "https://oauth2.googleapis.com/token",
     userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo",
-    // Mail over IMAP and SMTP, calendars, contacts, and the address that signed in.
+    // Mail over IMAP and SMTP, contacts, and the address that signed in.
     scopes: &[
         "https://mail.google.com/",
-        "https://www.googleapis.com/auth/calendar",
         "https://www.googleapis.com/auth/carddav",
         "openid",
         "email",

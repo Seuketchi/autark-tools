@@ -1,4 +1,4 @@
-//! WebDAV, CalDAV and CardDAV (RFC 4918, 4791, 6352): finding an account's calendars and address books,
+//! WebDAV and CardDAV (RFC 4918, 6352): finding an account's address books,
 //! listing what is in them, and creating, replacing and deleting single items by their ETag. Google, iCloud,
 //! Fastmail and Nextcloud all speak this; the first sends an OAuth bearer token, the others a password.
 
@@ -28,23 +28,12 @@ impl Auth {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CollectionKind {
-    Calendar,
-    AddressBook,
-}
-
-/// A calendar or an address book on the server.
+/// An address book on the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Collection {
     /// Its address, absolute.
     pub url: String,
     pub name: String,
-    pub kind: CollectionKind,
-    /// For a calendar: whether it holds events, to-dos or both (`VEVENT`, `VTODO`).
-    pub components: Vec<String>,
-    /// A colour such as `#0088ffff`, if the server has one.
-    pub color: String,
 }
 
 /// An item as the server has it.
@@ -121,8 +110,8 @@ impl Dav {
         parse_multistatus(&text, url)
     }
 
-    /// The account's calendars and address books, found from `base`: the server's address, which is where the
-    /// current user's principal is asked for.
+    /// The account's address books, found from `base`: the server's address, which is where the current
+    /// user's principal is asked for.
     pub fn discover(&self, base: &str) -> Result<Vec<Collection>, String> {
         let principal = self.multistatus("PROPFIND", base, "0", PRINCIPAL)?;
         let principal_url = principal
@@ -131,93 +120,51 @@ impl Dav {
             .map(|href| absolute(base, href))
             .unwrap_or_else(|| base.to_owned());
         let homes = self.multistatus("PROPFIND", &principal_url, "0", HOMES)?;
+        let Some(home) = homes
+            .iter()
+            .find_map(|entry| entry.props.get("addressbook-home-set"))
+        else {
+            return Ok(Vec::new());
+        };
+        let home = absolute(&principal_url, home);
         let mut found = Vec::new();
-        for (key, kind) in [
-            ("calendar-home-set", CollectionKind::Calendar),
-            ("addressbook-home-set", CollectionKind::AddressBook),
-        ] {
-            let Some(home) = homes.iter().find_map(|entry| entry.props.get(key)) else {
+        for entry in self.multistatus("PROPFIND", &home, "1", LISTING)? {
+            let types = entry
+                .props
+                .get("resourcetype")
+                .map(String::as_str)
+                .unwrap_or_default();
+            if !types.split(',').any(|name| name == "addressbook") {
                 continue;
-            };
-            let home = absolute(&principal_url, home);
-            for entry in self.multistatus("PROPFIND", &home, "1", LISTING)? {
-                let types = entry
-                    .props
-                    .get("resourcetype")
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                let is = match kind {
-                    CollectionKind::Calendar => types.split(',').any(|name| name == "calendar"),
-                    CollectionKind::AddressBook => {
-                        types.split(',').any(|name| name == "addressbook")
-                    }
-                };
-                if !is {
-                    continue;
-                }
-                let url = absolute(&home, &entry.href);
-                let name = entry
-                    .props
-                    .get("displayname")
-                    .cloned()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| {
-                        url.trim_end_matches('/')
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned()
-                    });
-                let components = entry
-                    .props
-                    .get("supported-calendar-component-set")
-                    .map(|set| set.split(',').map(str::to_owned).collect())
-                    .unwrap_or_default();
-                found.push(Collection {
-                    url,
-                    name,
-                    kind,
-                    components,
-                    color: entry
-                        .props
-                        .get("calendar-color")
-                        .cloned()
-                        .unwrap_or_default(),
-                });
             }
+            let url = absolute(&home, &entry.href);
+            let name = entry
+                .props
+                .get("displayname")
+                .cloned()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    url.trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+            found.push(Collection { url, name });
         }
         Ok(found)
-    }
-
-    /// The events of a calendar that overlap `[from, to)`, given as UTC `YYYYMMDDTHHMMSSZ`, with repeating
-    /// events returned once as the series.
-    pub fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Resource>, String> {
-        let body = format!(
-            r#"<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{from}" end="{to}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#
-        );
-        self.report(calendar, &body, "calendar-data")
-    }
-
-    /// Every to-do of a calendar.
-    pub fn todos(&self, calendar: &str) -> Result<Vec<Resource>, String> {
-        let body = r#"<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>"#;
-        self.report(calendar, body, "calendar-data")
     }
 
     /// Every contact of an address book.
     pub fn contacts(&self, book: &str) -> Result<Vec<Resource>, String> {
         let body = r#"<?xml version="1.0"?><c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop></c:addressbook-query>"#;
-        self.report(book, body, "address-data")
-    }
-
-    fn report(&self, collection: &str, body: &str, data: &str) -> Result<Vec<Resource>, String> {
         Ok(self
-            .multistatus("REPORT", collection, "1", body)?
+            .multistatus("REPORT", book, "1", body)?
             .into_iter()
             .filter_map(|entry| {
-                let text = entry.props.get(data)?.clone();
+                let text = entry.props.get("address-data")?.clone();
                 Some(Resource {
-                    url: absolute(collection, &entry.href),
+                    url: absolute(book, &entry.href),
                     etag: entry
                         .props
                         .get("getetag")
@@ -275,8 +222,8 @@ impl Dav {
 }
 
 const PRINCIPAL: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
-const HOMES: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="urn:ietf:params:xml:ns:carddav"><d:prop><c:calendar-home-set/><a:addressbook-home-set/></d:prop></d:propfind>"#;
-const LISTING: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:i="http://apple.com/ns/ical/"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/><i:calendar-color/></d:prop></d:propfind>"#;
+const HOMES: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:a="urn:ietf:params:xml:ns:carddav"><d:prop><a:addressbook-home-set/></d:prop></d:propfind>"#;
+const LISTING: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/></d:prop></d:propfind>"#;
 
 /// Why a server said no, from its body, short.
 fn detail(body: &str) -> String {
@@ -315,9 +262,8 @@ pub fn absolute(base: &str, href: &str) -> String {
 }
 
 /// The `response` elements of a multistatus body. Properties are keyed by local name; an `href` inside a
-/// property (a principal, a home set) is keyed by that property; `resourcetype` and
-/// `supported-calendar-component-set` list their children, comma-separated. Properties with a non-2xx status
-/// (not found) are left out.
+/// property (a principal, a home set) is keyed by that property; `resourcetype` lists its children,
+/// comma-separated. Properties with a non-2xx status (not found) are left out.
 pub fn parse_multistatus(xml: &str, _base: &str) -> Result<Vec<Entry>, String> {
     let mut reader = Reader::from_str(xml);
     let mut entries = Vec::new();
@@ -345,23 +291,11 @@ pub fn parse_multistatus(xml: &str, _base: &str) -> Result<Vec<Entry>, String> {
                         pending.clear();
                         ok = true;
                     }
-                    _ => match stack.last().map(String::as_str) {
-                        Some("resourcetype") => append(&mut pending, "resourcetype", &name),
-                        Some("supported-calendar-component-set") if name == "comp" => {
-                            if let Some(component) = start
-                                .attributes()
-                                .flatten()
-                                .find(|attr| attr.key.as_ref() == b"name")
-                            {
-                                append(
-                                    &mut pending,
-                                    "supported-calendar-component-set",
-                                    &String::from_utf8_lossy(&component.value),
-                                );
-                            }
+                    _ => {
+                        if stack.last().map(String::as_str) == Some("resourcetype") {
+                            append(&mut pending, "resourcetype", &name);
                         }
-                        _ => {}
-                    },
+                    }
                 }
                 if matches!(event, Event::Start(_)) {
                     stack.push(name);
@@ -470,39 +404,38 @@ mod tests {
 
     #[test]
     fn collections_with_types_and_missing_properties() {
-        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:i="http://apple.com/ns/ical/">
-          <d:response><d:href>/cal/work/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Work &amp; home</d:displayname>
-            <c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
-            <d:propstat><d:prop><i:calendar-color/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:a="urn:ietf:params:xml:ns:carddav">
+          <d:response><d:href>/card/work/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><a:addressbook/></d:resourcetype><d:displayname>Work &amp; home</d:displayname>
+            </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+            <d:propstat><d:prop><d:getctag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
         let entries = parse_multistatus(xml, "https://x.example/").unwrap();
         let props = &entries[0].props;
-        assert_eq!(props["resourcetype"], "collection,calendar");
+        assert_eq!(props["resourcetype"], "collection,addressbook");
         assert_eq!(props["displayname"], "Work & home");
-        assert_eq!(props["supported-calendar-component-set"], "VEVENT,VTODO");
-        assert!(!props.contains_key("calendar-color"));
+        assert!(!props.contains_key("getctag"));
     }
 
     #[test]
     fn report_data_keeps_its_lines() {
-        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/cal/a.ics</d:href><d:propstat><d:prop><d:getetag>\"abc\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR\nEND:VCALENDAR\n</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:a=\"urn:ietf:params:xml:ns:carddav\"><d:response><d:href>/card/a.vcf</d:href><d:propstat><d:prop><d:getetag>\"abc\"</d:getetag><a:address-data>BEGIN:VCARD\nEND:VCARD\n</a:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
         let entries = parse_multistatus(xml, "https://x.example/").unwrap();
         assert_eq!(entries[0].props["getetag"], "\"abc\"");
-        assert!(entries[0].props["calendar-data"].starts_with("BEGIN:VCALENDAR"));
+        assert!(entries[0].props["address-data"].starts_with("BEGIN:VCARD"));
     }
 
     #[test]
     fn addresses_are_made_absolute() {
         assert_eq!(
-            absolute("https://x.example/a/b/", "/cal/"),
-            "https://x.example/cal/"
+            absolute("https://x.example/a/b/", "/card/"),
+            "https://x.example/card/"
         );
         assert_eq!(
             absolute("https://x.example/a/b/", "c/"),
             "https://x.example/a/b/c/"
         );
         assert_eq!(
-            absolute("https://x.example", "/cal/"),
-            "https://x.example/cal/"
+            absolute("https://x.example", "/card/"),
+            "https://x.example/card/"
         );
         assert_eq!(
             absolute("https://x.example/a", "https://y.example/z"),
@@ -574,7 +507,7 @@ mod tests {
 
     fn multistatus(body: &str) -> String {
         format!(
-            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{body}</d:multistatus>"
+            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\">{body}</d:multistatus>"
         )
     }
 
@@ -584,28 +517,28 @@ mod tests {
             "<d:response><d:href>/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/p/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
         );
         let homes = multistatus(
-            "<d:response><d:href>/p/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/cal/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            "<d:response><d:href>/p/</d:href><d:propstat><d:prop><c:addressbook-home-set><d:href>/card/</d:href></c:addressbook-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
         );
         let listing = multistatus(
-            "<d:response><d:href>/cal/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/cal/work/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Work</d:displayname><c:supported-calendar-component-set><c:comp name=\"VEVENT\"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+            "<d:response><d:href>/card/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/card/work/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:addressbook/></d:resourcetype><d:displayname>Work</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
         );
-        let events = multistatus(
-            "<d:response><d:href>/cal/work/a.ics</d:href><d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR\nEND:VCALENDAR\n</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+        let contacts = multistatus(
+            "<d:response><d:href>/card/work/a.vcf</d:href><d:propstat><d:prop><d:getetag>\"e1\"</d:getetag><c:address-data>BEGIN:VCARD\nEND:VCARD\n</c:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
         );
         let (port, seen) = serve(vec![
-            ("PROPFIND", "/cal/", 207, "", listing),
+            ("PROPFIND", "/card/", 207, "", listing),
             ("PROPFIND", "/p/", 207, "", homes),
             ("PROPFIND", "/", 207, "", principal),
-            ("REPORT", "/cal/work/", 207, "", events),
+            ("REPORT", "/card/work/", 207, "", contacts),
             (
                 "PUT",
-                "/cal/work/new.ics",
+                "/card/work/new.vcf",
                 201,
                 "ETag: \"e2\"\r\n",
                 String::new(),
             ),
-            ("PUT", "/cal/work/old.ics", 412, "", String::new()),
-            ("DELETE", "/cal/work/a.ics", 204, "", String::new()),
+            ("PUT", "/card/work/old.vcf", 412, "", String::new()),
+            ("DELETE", "/card/work/a.vcf", 204, "", String::new()),
         ]);
         let base = format!("http://127.0.0.1:{port}/");
         let dav = Dav::new(Auth::Basic {
@@ -616,28 +549,23 @@ mod tests {
         assert_eq!(
             found,
             vec![Collection {
-                url: format!("http://127.0.0.1:{port}/cal/work/"),
+                url: format!("http://127.0.0.1:{port}/card/work/"),
                 name: "Work".into(),
-                kind: CollectionKind::Calendar,
-                components: vec!["VEVENT".into()],
-                color: String::new()
             }]
         );
-        let resources = dav
-            .events(&found[0].url, "20261001T000000Z", "20261101T000000Z")
-            .unwrap();
+        let resources = dav.contacts(&found[0].url).unwrap();
         assert_eq!(
             (resources[0].etag.as_str(), resources[0].url.as_str()),
             (
                 "e1",
-                format!("http://127.0.0.1:{port}/cal/work/a.ics").as_str()
+                format!("http://127.0.0.1:{port}/card/work/a.vcf").as_str()
             )
         );
         assert_eq!(
             dav.put(
-                &format!("{base}cal/work/new.ics"),
-                "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
-                "text/calendar",
+                &format!("{base}card/work/new.vcf"),
+                "BEGIN:VCARD\r\nEND:VCARD\r\n",
+                "text/vcard",
                 None
             )
             .unwrap(),
@@ -645,15 +573,15 @@ mod tests {
         );
         assert!(
             dav.put(
-                &format!("{base}cal/work/old.ics"),
+                &format!("{base}card/work/old.vcf"),
                 "x",
-                "text/calendar",
+                "text/vcard",
                 Some("stale")
             )
             .unwrap_err()
             .contains("changed on the server")
         );
-        dav.delete(&format!("{base}cal/work/a.ics"), "e1").unwrap();
+        dav.delete(&format!("{base}card/work/a.vcf"), "e1").unwrap();
         let seen = seen.lock().unwrap().join("\n---\n").to_ascii_lowercase();
         assert!(seen.contains("authorization: basic ywrhonb3"));
         assert!(
@@ -661,7 +589,7 @@ mod tests {
                 && seen.contains("if-match: \"stale\"")
                 && seen.contains("if-match: \"e1\"")
         );
-        assert!(seen.contains("time-range start=\"20261001t000000z\""));
+        assert!(seen.contains("addressbook-query"));
         assert!(
             Dav::new(Auth::Bearer("t".into()))
                 .discover("http://example.com/")

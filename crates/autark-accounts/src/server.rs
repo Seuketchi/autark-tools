@@ -14,9 +14,7 @@ pub const PATH: &str = "/org/autark/Accounts1";
 
 /// The programs that may ask for credentials. Anything else running as you could read the keyring directly,
 /// so this is a fence against mistakes, not against malware.
-const ASKERS: [&str; 6] = [
-    "autark-calendar",
-    "autark-tasks",
+const ASKERS: [&str; 4] = [
     "autark-contacts",
     "autark-mail",
     "autark-settings",
@@ -192,7 +190,6 @@ impl Accounts {
                 ("login", &mut account.login),
                 ("imap", &mut account.imap),
                 ("smtp", &mut account.smtp),
-                ("caldav", &mut account.caldav),
                 ("carddav", &mut account.carddav),
             ] {
                 if let Some(value) = extra[key].as_str() {
@@ -200,9 +197,9 @@ impl Accounts {
                 }
             }
         }
-        if !account.has_mail() && account.caldav.is_empty() && account.carddav.is_empty() {
+        if !account.has_mail() && account.carddav.is_empty() {
             return Err(failed(
-                "an account needs a mail server or a calendar or contacts address".to_owned(),
+                "an account needs a mail server or a contacts address".to_owned(),
             ));
         }
         let mut file = model::load();
@@ -296,16 +293,10 @@ mod tests {
 
     #[test]
     fn only_autarks_own_apps_may_ask() {
-        for program in [
-            "autark-mail",
-            "autark-calendar",
-            "autark-contacts",
-            "autark-tasks",
-            "autark-settings",
-        ] {
+        for program in ["autark-mail", "autark-contacts", "autark-settings"] {
             assert!(may_ask(program), "{program}");
         }
-        for program in ["autark-ai", "python3", "curl", ""] {
+        for program in ["autark-ai", "autark-calendar", "python3", "curl", ""] {
             assert!(!may_ask(program), "{program}");
         }
     }

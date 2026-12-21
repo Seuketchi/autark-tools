@@ -1,5 +1,5 @@
-//! Island: the options the bar's Island reads from `island.toml`, `island-calendar.toml`, `calendar.toml`,
-//! `island-camera.toml`, `island-clipboard.toml` and `island-downloads.toml`. The bar follows those files, so a change
+//! Island: the options the bar's Island reads from `island.toml`, `island-camera.toml`, `island-clipboard.toml`
+//! and `island-downloads.toml`. The bar follows those files, so a change
 //! shows in the Island at once. The order of the tiles and which are hidden are edited inside the Island itself.
 
 use std::path::Path;
@@ -11,16 +11,8 @@ use gtk::{gio, glib};
 
 use crate::{config, ui};
 
-const WEEK_STARTS: [(&str, &str); 3] = [
-    ("monday", "Monday"),
-    ("sunday", "Sunday"),
-    ("saturday", "Saturday"),
-];
-
 /// How tall the AI Agents page may be before it scrolls, in px: the range the Island keeps it in, and its default.
 const AGENTS_HEIGHT: (i64, i64, i64) = (160, 700, 300);
-/// The most minutes before an event that the countdown can be set to.
-const COUNTDOWN_MAX: i64 = 120;
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
@@ -87,56 +79,6 @@ pub fn build() -> gtk::Widget {
         &line,
     ));
     column.append(&ui::section("Island", None, &group));
-
-    // ---- Calendar ----------------------------------------------------------------------------------------------
-    let group = ui::group();
-    let countdown = countdown_minutes(config::get_int(
-        &config::read("island-calendar"),
-        "countdown_minutes",
-    ));
-    let value = ui::value(&countdown_label(countdown));
-    value.set_width_chars(8);
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let debounce = ui::Debounce::default();
-    line.append(&ui::slider(
-        0.0,
-        COUNTDOWN_MAX as f64,
-        5.0,
-        countdown as f64,
-        "",
-        "",
-        {
-            let (value, set) = (value.clone(), set.clone());
-            move |minutes| {
-                let minutes = countdown_minutes(Some(minutes.round() as i64));
-                value.set_label(&countdown_label(minutes));
-                let set = set.clone();
-                debounce.run(Duration::from_millis(250), move || {
-                    set("island-calendar", "countdown_minutes", Some(minutes.into()))
-                });
-            }
-        },
-    ));
-    line.append(&value);
-    group.append(&ui::row(
-        "Count down to the next event",
-        Some("The closed Island says how long is left once an event is this close"),
-        &line,
-    ));
-    let week = config::get_str(&config::read("calendar"), "week_start")
-        .map(|name| name.to_ascii_lowercase())
-        .filter(|name| WEEK_STARTS.iter().any(|(value, _)| value == name))
-        .unwrap_or_else(|| "monday".into());
-    let days = ui::segmented(&WEEK_STARTS, &week, {
-        let set = set.clone();
-        move |day| set("calendar", "week_start", Some(day.into()))
-    });
-    group.append(&ui::row(
-        "Week starts on",
-        Some("For the month grid; the Calendar app uses it too"),
-        &days,
-    ));
-    column.append(&ui::section("Calendar", None, &group));
 
     // ---- Camera ------------------------------------------------------------------------------------------------
     let group = ui::group();
@@ -247,18 +189,6 @@ fn agents_height(value: Option<i64>) -> i64 {
         .clamp(AGENTS_HEIGHT.0, AGENTS_HEIGHT.1)
 }
 
-/// The countdown's lead time in minutes: 0 (off) up to [`COUNTDOWN_MAX`].
-fn countdown_minutes(value: Option<i64>) -> i64 {
-    value.unwrap_or(0).clamp(0, COUNTDOWN_MAX)
-}
-
-fn countdown_label(minutes: i64) -> String {
-    match minutes {
-        0 => "Off".to_owned(),
-        minutes => format!("{minutes} min"),
-    }
-}
-
 fn folder_label(folder: &str) -> String {
     if folder.is_empty() {
         "Downloads".to_owned()
@@ -345,7 +275,7 @@ mod tests {
         assert_eq!(config::get_bool(&document, "enabled"), Some(false));
         assert_eq!(config::get_int(&document, "agents_height"), Some(420));
 
-        // The countdown and the folder, in files of their own; "use default" takes the key out.
+        // The folder, in a file of its own; "use default" takes the key out.
         let downloads = dir.join("island-downloads.toml");
         let mut document = config::read_path(&downloads);
         config::set_in(&mut document, "folder", "/home/me/Pictures \"x\"");
@@ -366,11 +296,6 @@ mod tests {
         assert_eq!(agents_height(Some(1)), 160);
         assert_eq!(agents_height(Some(5000)), 700);
         assert_eq!(agents_height(Some(420)), 420);
-        assert_eq!(countdown_minutes(None), 0);
-        assert_eq!(countdown_minutes(Some(-5)), 0);
-        assert_eq!(countdown_minutes(Some(900)), 120);
-        assert_eq!(countdown_label(0), "Off");
-        assert_eq!(countdown_label(15), "15 min");
     }
 
     #[test]
