@@ -69,7 +69,7 @@ pub fn title(text: &str, note: Option<&str>) -> gtk::Box {
         let label = gtk::Label::new(Some(note));
         label.add_css_class("pane-note");
         label.set_xalign(0.0);
-        label.set_wrap(true);
+        wrapping(&label);
         column.append(&label);
     }
     column
@@ -134,17 +134,27 @@ pub fn row_label(label: &str, note: Option<&str>) -> gtk::Box {
         let label = gtk::Label::new(Some(note));
         label.add_css_class("note");
         label.set_xalign(0.0);
-        label.set_wrap(true);
+        wrapping(&label);
         text.append(&label);
     }
     text
 }
 
+/// A small grey line. It wraps, so a long one is a taller row and never a wider window (V2).
 pub fn note(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("note");
     label.set_xalign(0.0);
+    wrapping(&label);
     label
+}
+
+/// Lets `label` wrap, and keeps it on one line while there is room: its natural width is the whole text, and only a
+/// squeeze (by the window, not by a neighbour's long note) breaks it, at a word or, for a path, anywhere (V10).
+fn wrapping(label: &gtk::Label) {
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
 }
 
 /// A value shown at a row's end, right-aligned and selectable.
@@ -153,7 +163,7 @@ pub fn value(text: &str) -> gtk::Label {
     label.add_css_class("value");
     label.set_xalign(1.0);
     label.set_selectable(true);
-    label.set_wrap(true);
+    wrapping(&label);
     label.set_justify(gtk::Justification::Right);
     label
 }
@@ -309,24 +319,89 @@ pub fn slider(
 ) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     if !left.is_empty() {
-        line.append(&note(left));
+        line.append(&slider_end(left, 1.0));
     }
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
     scale.set_value(value);
     scale.set_width_request(220);
     scale.set_draw_value(false);
+    wheel_needs_focus(&scale);
     scale.connect_value_changed(move |scale| changed(scale.value()));
     line.append(&scale);
     if !right.is_empty() {
-        line.append(&note(right));
+        line.append(&slider_end(right, 0.0));
     }
     line
+}
+
+/// How many characters wide the words at a slider's ends are, so every slider's track starts and ends at the same
+/// place whatever its words (V30).
+const SLIDER_END_CHARS: i32 = 7;
+
+/// A word at one end of a slider: one width for all, set against the track.
+fn slider_end(text: &str, xalign: f32) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("note");
+    label.set_xalign(xalign);
+    label.set_width_chars(SLIDER_END_CHARS);
+    label.set_valign(gtk::Align::Center);
+    label
+}
+
+/// Makes the mouse wheel over `scale` scroll the page behind it, unless the slider has the keyboard focus (a click or
+/// a Tab put it there): GTK sliders take the wheel, so scrolling a pane with the pointer over one would change it (S49).
+pub fn wheel_needs_focus(scale: &gtk::Scale) {
+    let wheel = gtk::EventControllerScroll::new(
+        gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+    );
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    wheel.connect_scroll({
+        let scale = scale.downgrade();
+        move |_, _, dy| {
+            let Some(scale) = scale.upgrade() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            if scale.has_focus() {
+                return gtk::glib::Propagation::Proceed;
+            }
+            scroll_page_by(&scale, dy);
+            gtk::glib::Propagation::Stop
+        }
+    });
+    scale.add_controller(wheel);
+}
+
+/// Moves the scrolled window around `widget` by `steps` wheel clicks, as much as it would for a wheel over plain text.
+fn scroll_page_by(widget: &impl IsA<gtk::Widget>, steps: f64) {
+    let Some(scrolled) = widget
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+    else {
+        return;
+    };
+    let page = scrolled.vadjustment();
+    // GTK's own step for one click: the page size to the two thirds.
+    let distance = steps * page.page_size().powf(2.0 / 3.0);
+    let top = (page.value() + distance).clamp(
+        page.lower(),
+        (page.upper() - page.page_size()).max(page.lower()),
+    );
+    page.set_value(top);
 }
 
 pub fn button(label: &str, clicked: impl Fn(&gtk::Button) + 'static) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("small");
     button.set_valign(gtk::Align::Center);
+    // Straight under a group, as "Add an account…" is, it gets the page's gap, not the card's edge (V30).
+    button.connect_map(|button| {
+        let under_group = button
+            .prev_sibling()
+            .is_some_and(|above| above.has_css_class("group") || above.has_css_class("app-group"));
+        if under_group {
+            button.set_margin_top(18);
+        }
+    });
     button.connect_clicked(clicked);
     button
 }
@@ -338,12 +413,20 @@ pub fn clear(container: &gtk::Box) {
     }
 }
 
+/// The least width a pane asks of the window, in px: with the sidebar's 252, a window of 640 (half a 1.5-scaled screen).
+const PANE_MIN_WIDTH: i32 = 380;
+
 /// The pane's content in a scrolled column, as every pane is laid out.
 pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
     column.add_css_class("page");
+    // The pane's width is the window's, never its own: with `Never` the stack asks for the widest pane built so far,
+    // and the window grows to it and stays (V2). Wrapped text gives way; whatever can't (a wide control) scrolls
+    // sideways, over the content, instead of pushing the window out. Small enough for half a screen (V16).
     let scrolled = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_width(PANE_MIN_WIDTH)
+        .propagate_natural_width(false)
         .child(&column)
         .vexpand(true)
         .build();
@@ -368,6 +451,14 @@ pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) ->
         .valign(gtk::Align::Center)
         .build();
     entry.add_css_class("field");
+    // A placeholder is shown whole ("Longitude" in a box of 7), whatever width the caller asked for.
+    entry.connect_placeholder_text_notify(move |entry| {
+        let wanted = entry
+            .placeholder_text()
+            .map_or(0, |text| text.chars().count() as i32 + 2);
+        entry.set_width_chars(width.max(wanted));
+        entry.set_max_width_chars(width.max(wanted));
+    });
     let edited = Rc::new(Cell::new(false));
     entry.connect_changed({
         let edited = edited.clone();
@@ -685,6 +776,150 @@ mod tests {
         slot.put_back(|entry: &gtk::Entry| entry.set_text("9.9.9.9"));
         entry.emit_activate();
         assert_eq!(commits.get(), 1);
+    }
+
+    /// V2: a pane asks the window for the same width whatever it holds, and a long note wraps instead of widening it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_pane_asks_for_the_same_width_whatever_it_holds() {
+        gtk::init().expect("a display");
+        let width = |build: &dyn Fn(&gtk::Box)| {
+            let (scrolled, column) = page();
+            build(&column);
+            scrolled.measure(gtk::Orientation::Horizontal, -1).0
+        };
+        let empty = width(&|_| {});
+        let long =
+            "A long sentence that says a great deal about what this does and why. ".repeat(6);
+        let wide = width(&|column| {
+            let group = group();
+            group.append(&row(
+                "A label",
+                Some(&long),
+                &value("/home/someone/a/very/long/path/to/a/file"),
+            ));
+            column.append(&group);
+            column.append(&note(&long));
+            // A control that cannot shrink, like a wide row of cards, scrolls; it does not widen the window.
+            let wide = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            wide.set_size_request(1500, 10);
+            column.append(&wide);
+        });
+        assert_eq!(
+            empty, wide,
+            "the pane's minimum width is its own, not its content's"
+        );
+        assert!(
+            wide + 252 <= 640,
+            "{wide} + the sidebar fits half of a 1.5-scaled screen"
+        );
+    }
+
+    /// V10: a short value stays on one line beside a long note.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_short_value_is_not_broken_over_two_lines_beside_a_long_note() {
+        gtk::init().expect("a display");
+        let long =
+            "A long sentence that says a great deal about what this does and why. ".repeat(6);
+        let end = value("Autark 0.1");
+        let row = row("Version", Some(&long), &end);
+        let holder = gtk::Window::new();
+        holder.set_default_size(708, 300);
+        holder.set_child(Some(&row));
+        holder.present();
+        let context = gtk::glib::MainContext::default();
+        while context.iteration(false) {}
+        let one_line = end.layout().line_count() == 1;
+        let whole = end.measure(gtk::Orientation::Horizontal, -1).1;
+        assert!(one_line, "'Autark 0.1' is on one line");
+        assert!(
+            end.width() >= whole,
+            "it got its whole width ({} of {whole})",
+            end.width()
+        );
+        holder.close();
+    }
+
+    /// V30: a placeholder is shown whole, and a button straight under a group has a gap above it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_placeholder_is_not_cut_and_a_button_under_a_group_has_a_gap() {
+        gtk::init().expect("a display");
+        let entry = field("", 7, |_| true);
+        entry.set_placeholder_text(Some("Longitude"));
+        let holder = gtk::Window::new();
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let group = group();
+        group.append(&row("A row", None, &entry));
+        column.append(&group);
+        let add = button("Add an account…", |_| {});
+        column.append(&add);
+        holder.set_child(Some(&column));
+        holder.present();
+        let context = gtk::glib::MainContext::default();
+        while context.iteration(false) {}
+        let cut = entry.placeholder_text().unwrap().len() as i32;
+        assert!(entry.width_chars() >= cut, "room for all {cut} letters");
+        assert!(add.margin_top() > 0, "the button is not touching the card");
+        holder.close();
+    }
+
+    /// S49: the wheel over a slider that has no focus scrolls the page and leaves the value; with focus it moves the value.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_wheel_over_a_slider_without_focus_scrolls_the_page_and_keeps_the_value() {
+        gtk::init().expect("a display");
+        let (scrolled, column) = page();
+        let slider = slider(0.0, 100.0, 1.0, 50.0, "Slow", "Fast", |_| {});
+        let first = gtk::Button::with_label("first");
+        column.append(&first);
+        column.append(&slider);
+        let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        filler.set_size_request(10, 3000);
+        column.append(&filler);
+        let holder = gtk::Window::new();
+        holder.set_default_size(700, 400);
+        holder.set_child(Some(&scrolled));
+        holder.present();
+        let context = gtk::glib::MainContext::default();
+        while context.iteration(false) {}
+        let scale = slider
+            .first_child()
+            .and_then(|first| first.next_sibling())
+            .and_downcast::<gtk::Scale>()
+            .expect("the scale");
+        first.grab_focus();
+        assert!(!scale.has_focus());
+        let wheel = |scale: &gtk::Scale| {
+            let controllers = scale.observe_controllers();
+            for index in 0..controllers.n_items() {
+                let controller = controllers
+                    .item(index)
+                    .and_downcast::<gtk::EventControllerScroll>();
+                if let Some(controller) =
+                    controller.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+                {
+                    controller.emit_by_name::<bool>("scroll", &[&0.0f64, &1.0f64]);
+                }
+            }
+        };
+        let before = scrolled.vadjustment().value();
+        wheel(&scale);
+        assert_eq!(scale.value(), 50.0, "the slider kept its value");
+        assert!(scrolled.vadjustment().value() > before, "the page moved");
+        scale.grab_focus();
+        let focused = scale.has_focus();
+        let after = scrolled.vadjustment().value();
+        wheel(&scale);
+        if focused {
+            assert_eq!(
+                scrolled.vadjustment().value(),
+                after,
+                "a focused slider takes the wheel"
+            );
+        }
+        holder.close();
     }
 
     #[test]
