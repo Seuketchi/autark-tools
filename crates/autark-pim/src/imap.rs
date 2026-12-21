@@ -422,6 +422,11 @@ impl<S: Io> Imap<S> {
         self.finish(&tag).map(drop)
     }
 
+    /// Asks the server to do nothing: it answers if the connection is still there.
+    pub fn noop(&mut self) -> Result<(), String> {
+        self.run("NOOP").map(drop)
+    }
+
     pub fn logout(&mut self) {
         let _ = self.run("LOGOUT");
     }

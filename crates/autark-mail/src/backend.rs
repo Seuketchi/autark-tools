@@ -58,7 +58,10 @@ pub fn accounts() -> Result<Vec<Account>, String> {
             .map_err(|err| format!("the accounts service: {err}"))?;
         let all: Vec<Account> =
             serde_json::from_str(&text).map_err(|err| format!("the accounts list: {err}"))?;
-        Ok(all.into_iter().filter(Account::has_mail).collect())
+        let mail: Vec<Account> = all.into_iter().filter(Account::has_mail).collect();
+        // An account that was removed (or moved to another server) keeps no signed-in session.
+        pool().keep_only(&mail.iter().map(key_of).collect::<Vec<_>>());
+        Ok(mail)
     })
 }
 
@@ -80,63 +83,163 @@ fn open(account: &Account) -> Result<Imap<tls::Stream>, String> {
 /// connections (often after a few minutes), and a dead one would cost a read timeout to find out.
 const IDLE_LIMIT: Duration = Duration::from_secs(4 * 60);
 
-/// Signed-in sessions kept for the next call, one per account (and server): every click and every refresh
-/// uses the same sign-in instead of making a new one. A call takes the session out while it works, so two
-/// calls at once each have their own; the one that finishes last is signed out.
-struct Pool<S: Io> {
-    idle: Mutex<HashMap<String, (Imap<S>, Instant)>>,
+/// How many signed-in sessions are kept per account: a refresh beside a click (or the Island's own ask) each
+/// have one, and neither signs in again for the other.
+const SPARES: usize = 2;
+
+/// What a call does, which decides what a dropped connection means for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Only looks, or does what asking twice does no harm to: tried again on a new connection if the old one died.
+    Read,
+    /// Moves or files something: never tried again on its own, since the first try may have got through.
+    Change,
 }
 
-impl<S: Io> Pool<S> {
+/// Signed-in sessions kept for the next call, up to `SPARES` per account (and server): every click and every
+/// refresh uses a sign-in that is already there instead of making a new one. A call takes a session out while it
+/// works, so two calls at once each have their own; of those handed back, the oldest beyond the spares is signed out.
+struct Pool<S: Io + Send + 'static> {
+    idle: Mutex<Slots<S>>,
+}
+
+/// An account's kept sessions, oldest first, each with when it was last used.
+type Slots<S> = HashMap<String, Vec<(Imap<S>, Instant)>>;
+
+/// Signs a session out without making the caller wait on a connection that may be dead.
+fn sign_out<S: Io + Send + 'static>(mut session: Imap<S>) {
+    std::thread::spawn(move || session.logout());
+}
+
+impl<S: Io + Send + 'static> Pool<S> {
     fn new() -> Self {
         Pool {
             idle: Mutex::new(HashMap::new()),
         }
     }
 
-    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Imap<S>, Instant)>> {
+    fn slots(&self) -> std::sync::MutexGuard<'_, Slots<S>> {
         self.idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The most recently used session of `key` that has not sat too long; those that have are signed out.
     fn take(&self, key: &str) -> Option<Imap<S>> {
-        let (session, since) = self.slots().remove(key)?;
-        (since.elapsed() < IDLE_LIMIT).then_some(session)
+        let mut found = None;
+        let mut expired = Vec::new();
+        {
+            let mut slots = self.slots();
+            let list = slots.get_mut(key)?;
+            while let Some((session, since)) = list.pop() {
+                if since.elapsed() < IDLE_LIMIT {
+                    found = Some(session);
+                    break;
+                }
+                expired.push(session);
+            }
+        }
+        expired.into_iter().for_each(sign_out);
+        found
     }
 
     fn give_back(&self, key: &str, session: Imap<S>) {
-        let spare = self
+        let surplus = {
+            let mut slots = self.slots();
+            let list = slots.entry(key.to_owned()).or_default();
+            list.push((session, Instant::now()));
+            (list.len() > SPARES).then(|| list.remove(0).0)
+        };
+        surplus.into_iter().for_each(sign_out);
+    }
+
+    /// Signs out the sessions of every account not in `keep`: an account that was removed, or moved server.
+    fn keep_only(&self, keep: &[String]) {
+        let gone: Vec<Imap<S>> = {
+            let mut slots = self.slots();
+            let drop: Vec<String> = slots
+                .keys()
+                .filter(|key| !keep.contains(key))
+                .cloned()
+                .collect();
+            drop.iter()
+                .filter_map(|key| slots.remove(key))
+                .flatten()
+                .map(|(session, _)| session)
+                .collect()
+        };
+        gone.into_iter().for_each(sign_out);
+    }
+
+    /// Signs out everything, waiting a moment (not on a dead server) for the goodbyes to be said.
+    fn close(&self, wait: Duration) {
+        let all: Vec<Imap<S>> = self
             .slots()
-            .insert(key.to_owned(), (session, Instant::now()));
-        if let Some((mut spare, _)) = spare {
-            spare.logout();
+            .drain()
+            .flat_map(|(_, list)| list)
+            .map(|(session, _)| session)
+            .collect();
+        let (done, finished) = std::sync::mpsc::channel();
+        let count = all.len();
+        for mut session in all {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                session.logout();
+                let _ = done.send(());
+            });
+        }
+        let until = Instant::now() + wait;
+        for _ in 0..count {
+            if finished
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                break;
+            }
         }
     }
 
-    /// Runs `op` on the account's kept session, or on a new one made by `open`. A session that turns out to
-    /// be dead (the server closed it while it sat) is replaced and the call is tried once more; a refusal
-    /// from the server is the answer, and the session stays.
+    /// Runs `op` on a kept session of the account, or on a new one made by `open`.
+    ///
+    /// A `Read` that finds its session dead (the server closed it while it sat) runs again on a new one. A
+    /// `Change` first asks a kept session whether it is still there (`NOOP`), and gets a new one if not; if the
+    /// connection then drops partway, that is reported and the call is not repeated, since the server may have
+    /// done it. A refusal from the server is the answer for either, and the session stays.
     fn with<R>(
         &self,
         key: &str,
         open: impl Fn() -> Result<Imap<S>, String>,
+        kind: Kind,
         op: impl Fn(&mut Imap<S>) -> Result<R, String>,
     ) -> Result<R, String> {
-        let (mut session, reused) = match self.take(key) {
+        let mut kept = self.take(key);
+        if kind == Kind::Change
+            && let Some(session) = kept.as_mut()
+            && session.noop().is_err()
+        {
+            kept = None;
+        }
+        let (mut session, reused) = match kept {
             Some(session) => (session, true),
             None => (open()?, false),
         };
         let mut outcome = op(&mut session);
-        if reused && outcome.as_ref().is_err_and(|why| imap::is_lost(why)) {
+        if kind == Kind::Read && reused && outcome.as_ref().is_err_and(|why| imap::is_lost(why)) {
             session = open()?;
             outcome = op(&mut session);
         }
-        match &outcome {
-            Err(why) if imap::is_lost(why) => {}
-            _ => self.give_back(key, session),
+        match outcome {
+            Err(why) if imap::is_lost(&why) => Err(match kind {
+                Kind::Read => why,
+                Kind::Change => format!(
+                    "{why}. The connection dropped partway, so it may or may not have gone through: look before you try again"
+                ),
+            }),
+            outcome => {
+                self.give_back(key, session);
+                outcome
+            }
         }
-        outcome
     }
 }
 
@@ -145,23 +248,34 @@ fn pool() -> &'static Pool<tls::Stream> {
     POOL.get_or_init(Pool::new)
 }
 
+fn key_of(account: &Account) -> String {
+    format!("{}|{}", account.id, account.imap)
+}
+
+/// Signs out of every account's server, for when the app quits.
+pub fn sign_out_all() {
+    pool().close(Duration::from_secs(2));
+}
+
 /// Runs `op` on `account`'s signed-in session.
 fn with_session<R>(
     account: &Account,
+    kind: Kind,
     op: impl Fn(&mut Imap<tls::Stream>) -> Result<R, String>,
 ) -> Result<R, String> {
-    let key = format!("{}|{}", account.id, account.imap);
-    pool().with(&key, || open(account), op)
+    pool().with(&key_of(account), || open(account), kind, op)
 }
 
 /// The account's folders, in the order to list them.
 pub fn folders(account: &Account) -> Result<Vec<Folder>, String> {
-    with_session(account, |session| session.folders()).map(logic::ordered)
+    with_session(account, Kind::Read, |session| session.folders()).map(logic::ordered)
 }
 
 /// The newest `count` messages in `folder`, newest first.
 pub fn summaries(account: &Account, folder: &str, count: usize) -> Result<Vec<Summary>, String> {
-    with_session(account, |session| newest(session, folder, count))
+    with_session(account, Kind::Read, |session| {
+        newest(session, folder, count)
+    })
 }
 
 fn newest<S: Io>(
@@ -179,7 +293,7 @@ fn newest<S: Io>(
 
 /// Reads a message and marks it read.
 pub fn read(account: &Account, folder: &str, uid: u32) -> Result<Message, String> {
-    with_session(account, |session| {
+    with_session(account, Kind::Read, |session| {
         session.select(folder)?;
         let raw = session.fetch(uid)?;
         session.flag(uid, &["\\Seen"], true)?;
@@ -189,7 +303,7 @@ pub fn read(account: &Account, folder: &str, uid: u32) -> Result<Message, String
 
 /// Reads a message and leaves it as it was: unread stays unread.
 pub fn peek(account: &Account, folder: &str, uid: u32) -> Result<Message, String> {
-    with_session(account, |session| {
+    with_session(account, Kind::Read, |session| {
         session.select(folder)?;
         session.fetch(uid).map(|raw| mime::parse(&raw))
     })
@@ -197,7 +311,7 @@ pub fn peek(account: &Account, folder: &str, uid: u32) -> Result<Message, String
 
 /// Moves a message to the account's trash folder.
 pub fn trash(account: &Account, folder: &str, uid: u32) -> Result<(), String> {
-    with_session(account, |session| {
+    with_session(account, Kind::Change, |session| {
         let folders = session.folders()?;
         let target = logic::trash_of(&folders)
             .ok_or("this account has no Trash folder")?
@@ -242,7 +356,7 @@ pub fn send(account: &Account, mut message: Outgoing) -> Result<logic::Sent, Str
         .map_err(|why| format!("{}: {why}", account.name))?;
     if account.provider != "google" {
         // The message has gone; a failure to file the copy is worth saying, not failing over.
-        let filed = with_session(account, |session| {
+        let filed = with_session(account, Kind::Change, |session| {
             let folders = session.folders()?;
             let sent = logic::sent_of(&folders)
                 .ok_or("no Sent folder")?
@@ -358,6 +472,14 @@ mod tests {
         }
 
         fn run<R>(&self, op: impl Fn(&mut Imap<Fake>) -> Result<R, String>) -> Result<R, String> {
+            self.run_as(Kind::Read, op)
+        }
+
+        fn run_as<R>(
+            &self,
+            kind: Kind,
+            op: impl Fn(&mut Imap<Fake>) -> Result<R, String>,
+        ) -> Result<R, String> {
             self.pool.with(
                 "ada",
                 || {
@@ -368,6 +490,7 @@ mod tests {
                     session.login("ada@example.com", "pw")?;
                     Ok(session)
                 },
+                kind,
                 op,
             )
         }
@@ -417,13 +540,15 @@ mod tests {
         let long_ago = Instant::now()
             .checked_sub(IDLE_LIMIT + Duration::from_secs(1))
             .expect("the clock has run for a few minutes");
-        rig.pool.slots().get_mut("ada").unwrap().1 = long_ago;
+        for kept in rig.pool.slots().get_mut("ada").unwrap() {
+            kept.1 = long_ago;
+        }
         rig.run(|session| session.folders()).unwrap();
         assert_eq!(rig.logins(), 2);
     }
 
     #[test]
-    fn calls_at_the_same_time_each_get_a_session_and_one_is_kept() {
+    fn calls_at_the_same_time_each_get_a_session_and_few_are_kept() {
         let rig = Rig::new();
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -434,10 +559,102 @@ mod tests {
                 });
             }
         });
-        assert!(rig.logins() <= 4);
-        assert_eq!(rig.pool.slots().len(), 1);
+        // Each of the 20 calls signed in at most once; and the kept sessions are the spares, no more.
+        assert!((1..=20).contains(&rig.logins()), "{}", rig.logins());
+        let kept = rig.pool.slots().get("ada").map_or(0, Vec::len);
+        assert!((1..=SPARES).contains(&kept), "{kept}");
+        // A call after them finds a session waiting.
         let before = rig.logins();
         rig.run(|session| session.folders()).unwrap();
         assert_eq!(rig.logins(), before);
+    }
+
+    #[test]
+    fn a_refresh_beside_a_click_signs_in_once_more_and_then_neither_does() {
+        let rig = Rig::new();
+        rig.run(|session| session.folders()).unwrap();
+        // One call holds the session while another comes: it signs in on its own, and both are kept after.
+        rig.run(|_| {
+            rig.run(|session| session.folders()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rig.logins(), 2);
+        for _ in 0..4 {
+            rig.run(|session| session.folders()).unwrap();
+            rig.run(|_| {
+                rig.run(|session| session.folders()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(rig.logins(), 2);
+    }
+
+    #[test]
+    fn a_change_finds_a_dead_session_before_it_acts_and_acts_once() {
+        let rig = Rig::new();
+        rig.run(|session| session.folders()).unwrap();
+        rig.connections.lock().unwrap()[0].hang_up();
+        let tries = AtomicUsize::new(0);
+        rig.run_as(Kind::Change, |session| {
+            tries.fetch_add(1, Ordering::SeqCst);
+            session.select("INBOX").map(drop)
+        })
+        .unwrap();
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.logins(), 2);
+    }
+
+    #[test]
+    fn a_change_cut_off_partway_is_reported_and_not_repeated() {
+        let rig = Rig::new();
+        rig.run(|session| session.folders()).unwrap();
+        let tries = AtomicUsize::new(0);
+        let failed = rig
+            .run_as(Kind::Change, |session| {
+                tries.fetch_add(1, Ordering::SeqCst);
+                rig.connections.lock().unwrap()[0].hang_up();
+                session.select("INBOX").map(drop)
+            })
+            .unwrap_err();
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "{failed}");
+        assert!(failed.contains("may or may not"), "{failed}");
+        // The dead session is not kept: the next call signs in anew.
+        rig.run(|session| session.folders()).unwrap();
+        assert_eq!(rig.logins(), 2);
+    }
+
+    #[test]
+    fn a_read_cut_off_on_a_kept_session_is_tried_again_on_a_new_one() {
+        let rig = Rig::new();
+        rig.run(|session| session.folders()).unwrap();
+        let tries = AtomicUsize::new(0);
+        rig.run(|session| {
+            if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+                rig.connections.lock().unwrap()[0].hang_up();
+            }
+            session.folders()
+        })
+        .unwrap();
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn accounts_that_went_lose_their_sessions() {
+        let rig = Rig::new();
+        rig.run(|session| session.folders()).unwrap();
+        rig.pool.keep_only(&["ada".to_owned()]);
+        assert_eq!(rig.pool.slots().len(), 1);
+        rig.pool.keep_only(&["grace".to_owned()]);
+        assert!(rig.pool.slots().is_empty());
+    }
+
+    #[test]
+    fn closing_signs_every_session_out() {
+        let rig = Rig::new();
+        rig.run(|session| session.folders()).unwrap();
+        rig.pool.close(Duration::from_secs(2));
+        assert!(rig.pool.slots().is_empty());
     }
 }
