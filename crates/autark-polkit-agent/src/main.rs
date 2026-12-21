@@ -77,6 +77,7 @@ async fn show(dialog: &Rc<Dialog>, request: Request) {
             icon: &request.icon_name,
             message: &request.message,
             action_id: &request.action_id,
+            asker: request.asker.as_deref(),
             user: &request.user,
         },
         move |reply| match reply {
@@ -166,6 +167,7 @@ fn preview(args: &[String]) -> Result<(), String> {
             icon: "",
             message: "Authentication is required to connect a VPN",
             action_id: "org.autark.vpn.connect",
+            asker: Some("autark-settings (process 4242)"),
             user: &user,
         },
         move |reply| {
