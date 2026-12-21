@@ -937,3 +937,35 @@ fn a_user_dirs_file_that_cannot_be_read_holds_a_real_run_back() {
     assert_eq!(env.problems.len(), 1, "{:?}", env.problems);
     assert!(!run::may_apply(true, &env.problems).0);
 }
+
+#[test]
+fn no_rules_at_all_is_an_error_not_nothing_to_free() {
+    // F7: with no reclaim.d file installed the timer said "would free 0 B in 0 items" every day.
+    let home = home("no-rules");
+    let folders = vec![
+        home.temp.0.join("usr-share"),
+        home.temp.0.join(".config/autark/reclaim.d"),
+    ];
+    let (entries, problems) = contract::load(&folders);
+    assert!(entries.is_empty() && problems.is_empty());
+    let err = contract::require_rules(&entries, &folders).unwrap_err();
+    assert!(err.contains("no rules"), "{err}");
+    assert!(err.contains("usr-share"), "{err}");
+    // A folder that holds a rule is enough.
+    std::fs::create_dir_all(&folders[0]).unwrap();
+    std::fs::write(
+        folders[0].join("00-autark.toml"),
+        "[[entry]]\nid = \"x\"\npath = \"~/.cache/x\"\n",
+    )
+    .unwrap();
+    let (entries, _) = contract::load(&folders);
+    assert!(contract::require_rules(&entries, &folders).is_ok());
+}
+
+#[test]
+fn the_shipped_rules_parse_and_hold_the_thirty_day_trash_rule() {
+    let text = include_str!("../data/reclaim.d/00-autark.toml");
+    let entries = contract::parse(text).unwrap();
+    let trash = entries.iter().find(|entry| entry.id == "trash").unwrap();
+    assert!(trash.auto);
+}

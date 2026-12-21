@@ -50,6 +50,7 @@
 #        /usr/share/dbus-1/system-services/org.autark.{Hardware1,Vpn1,StatsPower1}.service   (system D-Bus activation)
 #        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
 #        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
+#        /usr/share/autark/reclaim.d/00-autark.toml        (the rules of "Free up space"; without them the cleaner says so)
 #        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
 #                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
@@ -58,7 +59,7 @@
 #   4. leaves /var/lib/autark-tools/installed-root.toml and /var/lib/autark-tools/rollback.sh; the latter undoes the run:
 #        su - -c 'sh /var/lib/autark-tools/rollback.sh [TS]'
 # Not installed by either side: autark-netpolicy (a root firewall daemon that fails closed; install it by hand on purpose),
-# autark-fingerprint-sudo, reclaim.d/00-autark.toml and the other configs and examples under crates/*/data.
+# autark-fingerprint-sudo, and the other configs and examples under crates/*/data.
 #
 # Test settings (tests/install.sh; AUTARK_INSTALL_TEST=1, refused as root): AUTARK_INSTALL_ROOT=<dir> is put in front of every
 # system path that --root-apply writes, and the build output folder is under it. Nothing else is configurable.
@@ -210,6 +211,7 @@ data:crates/autark-vpn-helper/data/org.autark.Vpn1.conf:/usr/share/dbus-1/system
 data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/system.d/org.autark.StatsPower1.conf
 data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
+data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
 "
 
 UI_NAMES="autark-launcher, autark-dock, autark-notifyd and autark-bar"
