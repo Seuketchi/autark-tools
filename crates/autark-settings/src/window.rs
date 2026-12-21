@@ -664,6 +664,19 @@ mod tests {
         }
     }
 
+    /// Runs the main loop until `done` holds, for `ms` at most; whether it did.
+    fn until(ms: u64, done: impl Fn() -> bool) -> bool {
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while !done() {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            context.iteration(false);
+        }
+        true
+    }
+
     /// A page of rows, `names` in order, each followed by room to scroll.
     fn rows_page(names: &[&str]) -> (gtk::ScrolledWindow, gtk::Box) {
         let (page, column) = ui::page();
@@ -704,7 +717,9 @@ mod tests {
         assert!(row.has_css_class("row"), "the row, not its label");
         assert!(row.is_ancestor(&column));
         bring_up_row(page.upcast_ref(), "Dark mode");
-        spin(200);
+        until(3000, || {
+            adjustment.value() > 0.0 && row.has_css_class("search-flash")
+        });
         assert!(
             adjustment.value() > 0.0,
             "scrolled to {}",
@@ -775,8 +790,9 @@ mod tests {
         shell.window.set_default_size(960, 420);
         shell.window.present();
         shell.show("about");
-        spin(500);
         let adjustment = shell.side.vadjustment();
+        // The list is laid out and scrolled within a few frames; wait for that, not for a fixed time.
+        until(3000, || adjustment.value() > 0.0);
         assert!(
             adjustment.value() > 0.0,
             "the list is at its top: {}",
@@ -804,7 +820,6 @@ mod tests {
 
         // Opened from another pane, a pane is a new page; opened where it is, it is kept.
         shell.show("keyboard");
-        spin(100);
         let first = shell.pages.child_by_name("keyboard").expect("keyboard");
         shell.show("keyboard");
         assert_eq!(
@@ -813,9 +828,7 @@ mod tests {
             "kept where it is"
         );
         shell.show("users");
-        spin(100);
         shell.show("keyboard");
-        spin(100);
         assert_ne!(
             shell.pages.child_by_name("keyboard"),
             Some(first),
@@ -823,11 +836,19 @@ mod tests {
         );
         // The ones that follow their service are kept.
         shell.show("sound");
-        spin(100);
         let sound = shell.pages.child_by_name("sound").expect("sound");
         shell.show("users");
         shell.show("sound");
         assert_eq!(shell.pages.child_by_name("sound"), Some(sound));
+        for (id, _) in panes::KEPT {
+            let id: &str = id;
+            shell.show("users");
+            shell.show(id);
+            let kept = shell.pages.child_by_name(id);
+            shell.show("users");
+            shell.show(id);
+            assert_eq!(shell.pages.child_by_name(id), kept, "{id} is kept");
+        }
 
         // A result opens Users at its row.
         shell.show_hit(&Hit {
@@ -835,8 +856,41 @@ mod tests {
             pane: "users",
             row: Some("Administrator"),
         });
-        spin(500);
         assert_eq!(shell.pages.visible_child_name().as_deref(), Some("users"));
         shell.window.close();
+    }
+    /// Every label in the search index finds a row (or a heading) in its pane, so a result never just opens the top.
+    /// Same harness as `every_pane_fits_the_window_at_both_text_sizes` (a throwaway HOME, a private session bus, no
+    /// system bus, a display of its own). Services are not there, so a row that only a service fills in shows up as not
+    /// found: those go in `NEEDS_A_SERVICE`, anything else is a label to fix in `INDEX` or a row to name.
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn every_index_label_finds_a_row_in_its_pane() {
+        const NEEDS_A_SERVICE: &[&str] = &[];
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        crate::load_css();
+        let mut missing = Vec::new();
+        for pane in PANES {
+            let page = panes::build(pane.id);
+            let holder = gtk::Window::new();
+            holder.set_default_size(960 - 252, 700);
+            holder.set_child(Some(&page));
+            holder.present();
+            until(1000, || page.is_mapped() && page.height() > 0);
+            spin(200);
+            for (label, id) in panes::INDEX.iter().filter(|(_, id)| *id == pane.id) {
+                if find_row(&page, label).is_none() && !NEEDS_A_SERVICE.contains(label) {
+                    missing.push(format!("{id}: {label}"));
+                }
+            }
+            holder.close();
+        }
+        println!("no row found for: {missing:#?}");
+        assert!(missing.is_empty(), "no row found for: {missing:?}");
     }
 }

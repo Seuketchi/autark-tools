@@ -417,6 +417,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("Speakers", "sound"),
     ("Headphones", "sound"),
     ("Clock", "datetime"),
+    ("Timezone", "datetime"),
     ("Date", "datetime"),
     ("Default programs", "defaults"),
     ("Security", "privacy"),
@@ -488,8 +489,10 @@ pub fn search(query: &str) -> Vec<Hit> {
     }
     for (alias, id) in ALIASES {
         if let (true, Some(pane)) = (has_all(&asked, alias), find(id)) {
+            // An alias that merely contains the word ("Clock" for "lock") comes after the settings named by it.
+            let starts = plain_words(alias).join(" ").starts_with(first.as_str());
             found.push((
-                2,
+                if starts { 2 } else { 5 },
                 Hit {
                     label: pane.label,
                     pane: pane.id,
@@ -539,12 +542,46 @@ pub fn group_of(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
-/// Whether a pane is built afresh each time it is opened (S22), so that it shows what the files and services say
-/// now and not what they said when it was first opened. These four are kept: each follows its service or file
-/// live from a task that holds the pane for good (a rebuild would leave the old one listening, and Sound a second
-/// PipeWire thread running), and they already refresh themselves.
+/// The panes that are built once and kept (S22), each with why. Every other pane is built afresh when it is opened
+/// from another, so it shows what the files and services say now. These hold something for good that a rebuild would
+/// double: a task that listens to a service and never ends (it holds the page), a D-Bus agent that answers for it, or
+/// a thread, and a hidden second copy would keep listening, or answer for the service, beside the new one. They follow
+/// their service live and refresh themselves. A pane built afresh also loses what was half typed in the one before.
+pub const KEPT: &[(&str, &str)] = &[
+    (
+        "appearance",
+        "watches theme.toml and the Night light file, and listens for theme changes, for good",
+    ),
+    (
+        "display",
+        "follows the displays daemon's Changed signal from a task that holds the page for good",
+    ),
+    (
+        "power",
+        "follows UPower from a task that holds the page for good",
+    ),
+    ("sound", "runs a PipeWire thread and a task on it for good"),
+    (
+        "wifi",
+        "iwd::watch never ends, and the passphrase agent it registered answers for this copy only",
+    ),
+    (
+        "bluetooth",
+        "bluez::watch never ends, and the pairing agent it registered answers for this copy only",
+    ),
+    (
+        "vpn",
+        "client::follow never ends and the page is built from what it hears",
+    ),
+    (
+        "lock",
+        "a fingerprint being enrolled is a task on this copy that holds the sensor until it is done",
+    ),
+];
+
+/// Whether a pane is built afresh each time it is opened from another (see `KEPT`).
 pub fn rebuilds_on_show(id: &str) -> bool {
-    !matches!(id, "appearance" | "display" | "power" | "sound")
+    !KEPT.iter().any(|(kept, _)| *kept == id)
 }
 
 pub fn find(id: &str) -> Option<&'static Pane> {
@@ -717,11 +754,35 @@ mod tests {
         );
     }
 
+    /// Every kept pane is a pane, has its reason, and is the only kind not rebuilt.
     #[test]
-    fn only_the_panes_that_follow_themselves_are_kept() {
+    fn only_the_panes_that_hold_something_for_good_are_kept() {
+        for (id, why) in KEPT {
+            assert!(find(id).is_some(), "{id}");
+            assert!(why.len() > 20, "{id} needs its reason");
+        }
         for pane in PANES {
-            let kept = matches!(pane.id, "appearance" | "display" | "power" | "sound");
+            let kept = KEPT.iter().any(|(id, _)| *id == pane.id);
             assert_eq!(rebuilds_on_show(pane.id), !kept, "{}", pane.id);
         }
+        // The panes that listen to a service or register an agent are the kept ones.
+        for id in ["wifi", "bluetooth", "vpn"] {
+            assert!(!rebuilds_on_show(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_word_inside_another_comes_after_the_settings_named_by_it() {
+        assert_eq!(first("timezone"), Some("datetime"));
+        let hits = search("lock");
+        let lock = hits
+            .iter()
+            .rposition(|hit| hit.pane == "lock")
+            .expect("lock");
+        let clock = hits
+            .iter()
+            .position(|hit| hit.pane == "datetime")
+            .expect("Clock");
+        assert!(lock < clock, "{hits:?}");
     }
 }
