@@ -297,7 +297,7 @@ impl Accounts {
             .ok_or_else(|| failed(format!("no account called “{id}”")))?;
         match account.auth {
             Auth::Password => {
-                let password = secrets::read(connection, &id, "password")
+                let password = secrets::read_or_unlock(connection, &id, "password")
                     .await
                     .map_err(failed)?;
                 Ok(("password".to_owned(), account.user().to_owned(), password))
@@ -306,14 +306,25 @@ impl Accounts {
                 if let Some(token) = self.cached(&id) {
                     return Ok(("oauth".to_owned(), account.user().to_owned(), token));
                 }
-                let refresh = secrets::read(connection, &id, "refresh_token")
+                let refresh = secrets::read_or_unlock(connection, &id, "refresh_token")
                     .await
                     .map_err(failed)?;
                 let spec = oauth::provider(&account.provider).map_err(failed)?;
                 let client = oauth_client(&file, &account.provider).map_err(failed)?;
-                let access = blocking::unblock(move || oauth::refresh(spec, &client, &refresh))
-                    .await
-                    .map_err(failed)?;
+                let (access, rotated) =
+                    blocking::unblock(move || oauth::refresh(spec, &client, &refresh))
+                        .await
+                        .map_err(failed)?;
+                // Microsoft hands out a new refresh token and drops the old one: keep it, or the account
+                // stops working. The access token is good either way, so a failure here is only reported.
+                if let Some(rotated) = rotated {
+                    let label = format!("{} (Autark)", account.email);
+                    if let Err(err) =
+                        secrets::store(connection, &id, "refresh_token", &label, &rotated).await
+                    {
+                        eprintln!("accounts: could not keep the new refresh token for {id}: {err}");
+                    }
+                }
                 self.keep(&id, &access);
                 Ok(("oauth".to_owned(), account.user().to_owned(), access.token))
             }

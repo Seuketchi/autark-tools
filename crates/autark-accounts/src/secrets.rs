@@ -87,6 +87,21 @@ async fn read_inner(
         .map_err(|_| zbus::Error::Failure("the saved secret isn't text".to_owned()))
 }
 
+/// Like [`read`], but a locked keyring is asked to unlock (its own prompt) and the read tried once more.
+pub async fn read_or_unlock(
+    connection: &zbus::Connection,
+    account: &str,
+    kind: &str,
+) -> Result<String, String> {
+    match read(connection, account, kind).await {
+        Err(err) if is_locked(&err) => {
+            unlock(connection).await?;
+            read(connection, account, kind).await
+        }
+        other => other,
+    }
+}
+
 /// Files `secret` for `account`, replacing the one there. The keyring may ask for its own password first;
 /// dismissing that is an error.
 pub async fn store(
@@ -242,7 +257,7 @@ async fn prompted(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -252,6 +267,26 @@ mod tests {
     /// `Unlock` has been called.
     struct FakeService {
         unlocked: Arc<AtomicBool>,
+        /// How many times `Unlock` was called.
+        unlocks: Arc<AtomicUsize>,
+    }
+
+    /// The one item it holds: the password `hunter2`.
+    struct FakeItem;
+
+    #[zbus::interface(name = "org.freedesktop.Secret.Item")]
+    impl FakeItem {
+        fn get_secret(
+            &self,
+            session: OwnedObjectPath,
+        ) -> (OwnedObjectPath, Vec<u8>, Vec<u8>, String) {
+            (
+                session,
+                vec![],
+                b"hunter2".to_vec(),
+                "text/plain".to_owned(),
+            )
+        }
     }
 
     #[zbus::interface(name = "org.freedesktop.Secret.Service")]
@@ -268,12 +303,24 @@ mod tests {
             }
         }
 
+        fn open_session(
+            &self,
+            _algorithm: String,
+            _input: OwnedValue,
+        ) -> (OwnedValue, OwnedObjectPath) {
+            (
+                OwnedValue::try_from(Value::from("")).unwrap(),
+                OwnedObjectPath::try_from("/org/freedesktop/secrets/session/1").unwrap(),
+            )
+        }
+
         fn read_alias(&self, _name: String) -> OwnedObjectPath {
             OwnedObjectPath::try_from(COLLECTION).unwrap()
         }
 
         fn unlock(&self, objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
             self.unlocked.store(true, Ordering::SeqCst);
+            self.unlocks.fetch_add(1, Ordering::SeqCst);
             (objects, OwnedObjectPath::try_from("/").unwrap())
         }
     }
@@ -315,10 +362,15 @@ mod tests {
     async fn fake_keyring(
         bus: &PrivateBus,
         unlocked: Arc<AtomicBool>,
+        unlocks: Arc<AtomicUsize>,
     ) -> (zbus::Connection, zbus::Connection) {
         let server = zbus::connection::Builder::address(bus.address.as_str())
             .name(SERVICE)
-            .serve_at("/org/freedesktop/secrets", FakeService { unlocked })
+            .serve_at(
+                "/org/freedesktop/secrets",
+                FakeService { unlocked, unlocks },
+            )
+            .serve_at(format!("{COLLECTION}/1"), FakeItem)
             .build()
             .await
             .unwrap();
@@ -337,28 +389,40 @@ mod tests {
         };
         async_io::block_on(async {
             let unlocked = Arc::new(AtomicBool::new(false));
-            let (client, _server) = fake_keyring(&bus, unlocked.clone()).await;
+            let unlocks = Arc::new(AtomicUsize::new(0));
+            let (client, _server) = fake_keyring(&bus, unlocked.clone(), unlocks.clone()).await;
             // Locked: the error is the one apps recognise, so they can offer to unlock.
-            let err = SearchOnly::read(&client).await.unwrap_err();
+            let err = read(&client, "ada", "password").await.unwrap_err();
             assert!(is_locked(&err), "{err}");
             assert!(!unlocked.load(Ordering::SeqCst));
             // The Unlock call opens it.
             unlock(&client).await.unwrap();
             assert!(unlocked.load(Ordering::SeqCst));
-            // Unlocking again is harmless, and a read now gets past the "locked" check.
+            // Unlocking again is harmless, and a read now finds the secret.
             unlock(&client).await.unwrap();
-            let err = SearchOnly::read(&client).await.unwrap_err();
-            assert!(!is_locked(&err), "{err}");
+            assert_eq!(read(&client, "ada", "password").await.unwrap(), "hunter2");
         });
     }
 
-    /// `read` against the fake: it stops once the item is found, since the fake has no items to open.
-    struct SearchOnly;
-
-    impl SearchOnly {
-        async fn read(connection: &zbus::Connection) -> Result<String, String> {
-            read(connection, "ada", "password").await
-        }
+    #[test]
+    fn credentials_unlock_a_locked_keyring_once_and_read_again() {
+        let Some(bus) = PrivateBus::start() else {
+            eprintln!("skipped: no dbus-daemon to run a private bus");
+            return;
+        };
+        async_io::block_on(async {
+            let unlocked = Arc::new(AtomicBool::new(false));
+            let unlocks = Arc::new(AtomicUsize::new(0));
+            let (client, _server) = fake_keyring(&bus, unlocked.clone(), unlocks.clone()).await;
+            // Locked: one Unlock (the keyring's own prompt), then the read that works.
+            let secret = read_or_unlock(&client, "ada", "password").await;
+            assert_eq!(secret.as_deref(), Ok("hunter2"));
+            assert_eq!(unlocks.load(Ordering::SeqCst), 1);
+            // Open already: no Unlock at all.
+            let secret = read_or_unlock(&client, "ada", "password").await;
+            assert_eq!(secret.as_deref(), Ok("hunter2"));
+            assert_eq!(unlocks.load(Ordering::SeqCst), 1);
+        });
     }
 
     #[test]

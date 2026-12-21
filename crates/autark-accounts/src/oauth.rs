@@ -1,5 +1,5 @@
 //! OAuth 2 for an app on your own computer (RFC 8252, 7636): the sign-in page opens in your browser, the
-//! provider sends the browser back to a port on 127.0.0.1 with a code, and the code is traded for a refresh
+//! provider sends the browser back to a port on this computer with a code, and the code is traded for a refresh
 //! token. PKCE keeps a stolen code useless. The client's secret, which Google issues to desktop apps, isn't
 //! treated as secret by the provider either, but is kept in `accounts.toml` readable only by you.
 
@@ -23,6 +23,12 @@ pub struct Provider {
     pub scopes: &'static [&'static str],
     /// Extra sign-in page parameters this provider wants.
     pub extra: &'static [(&'static str, &'static str)],
+    /// The host the browser is sent back to (the port is picked at sign-in). Google takes the address;
+    /// Microsoft's desktop-app guidance is `localhost`.
+    pub redirect_host: &'static str,
+    /// Where this provider's `id_token`s come from: its `iss` must start with this (a `/`-ended prefix) or
+    /// be exactly it.
+    pub issuer: &'static str,
 }
 
 pub const GOOGLE: Provider = Provider {
@@ -38,6 +44,8 @@ pub const GOOGLE: Provider = Provider {
     ],
     // Without these Google sends a refresh token only the first time an app is approved.
     extra: &[("access_type", "offline"), ("prompt", "consent")],
+    redirect_host: "127.0.0.1",
+    issuer: "https://accounts.google.com",
 };
 
 /// Outlook.com, Hotmail and Microsoft 365 mail, through the Microsoft identity platform v2.0 (`common`: work,
@@ -56,6 +64,8 @@ pub const OUTLOOK: Provider = Provider {
     ],
     // `offline_access` is what gets the refresh token; nothing else is needed.
     extra: &[],
+    redirect_host: "localhost",
+    issuer: "https://login.microsoftonline.com/",
 };
 
 pub fn provider(name: &str) -> Result<&'static Provider, String> {
@@ -294,17 +304,18 @@ pub fn exchange(
             ],
         ),
     )?;
-    let (access, refresh) = read_tokens(&reply)?;
+    let (access, refresh) = read_tokens(&reply, provider, client)?;
     let refresh = refresh.ok_or("the provider sent no refresh token; remove the app's access in your account settings and try again")?;
     Ok((access, refresh))
 }
 
-/// A new access token from the refresh token.
+/// A new access token from the refresh token, and the new refresh token when the provider rotated it (Microsoft
+/// does, and the old one then stops working: it has to be kept).
 pub fn refresh(
     provider: &Provider,
     client: &Client,
     refresh_token: &str,
-) -> Result<Access, String> {
+) -> Result<(Access, Option<String>), String> {
     let reply = token_request(
         provider.token_url,
         &client_fields(
@@ -315,16 +326,33 @@ pub fn refresh(
             ],
         ),
     )?;
-    read_tokens(&reply).map(|(access, _)| access)
+    read_refreshed(&reply, provider, client, refresh_token)
 }
 
-fn read_tokens(reply: &Value) -> Result<(Access, Option<String>), String> {
+/// What a refresh reply holds: the access token, and a refresh token only if it is a different one.
+fn read_refreshed(
+    reply: &Value,
+    provider: &Provider,
+    client: &Client,
+    old: &str,
+) -> Result<(Access, Option<String>), String> {
+    let (access, new) = read_tokens(reply, provider, client)?;
+    Ok((access, new.filter(|new| !new.is_empty() && new != old)))
+}
+
+fn read_tokens(
+    reply: &Value,
+    provider: &Provider,
+    client: &Client,
+) -> Result<(Access, Option<String>), String> {
     let token = reply["access_token"]
         .as_str()
         .ok_or("the provider sent no access token")?
         .to_owned();
     let expires_in = reply["expires_in"].as_u64().unwrap_or(3600);
-    let email = reply["id_token"].as_str().and_then(email_in_id_token);
+    let email = reply["id_token"]
+        .as_str()
+        .and_then(|id_token| email_in_id_token(id_token, &client.client_id, provider.issuer));
     Ok((
         Access {
             token,
@@ -335,16 +363,31 @@ fn read_tokens(reply: &Value) -> Result<(Access, Option<String>), String> {
     ))
 }
 
-/// The address an `id_token` names (`email`, else `preferred_username`). The token came straight from the
-/// provider's token page over TLS, so its signature is not checked (OpenID Connect Core 3.1.3.7).
-fn email_in_id_token(id_token: &str) -> Option<String> {
+/// The address an `id_token` names (`email`, else `preferred_username`), if the token is for this app
+/// (`aud` is `audience`, the client id) and from this provider (`iss` is `issuer`: see
+/// [`Provider::issuer`]) and the address is a plausible one. The token came straight from the provider's token
+/// page over TLS, so its signature is not checked (OpenID Connect Core 3.1.3.7); anything else about it that
+/// does not fit gives `None`, and the caller asks the provider another way or refuses.
+fn email_in_id_token(id_token: &str, audience: &str, issuer: &str) -> Option<String> {
     let payload = id_token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    let from_issuer = claims["iss"].as_str().is_some_and(|iss| {
+        iss.starts_with(issuer) && (issuer.ends_with('/') || iss.len() == issuer.len())
+    });
+    let for_us = !audience.is_empty()
+        && match &claims["aud"] {
+            Value::String(aud) => aud == audience,
+            Value::Array(list) => list.iter().any(|aud| aud.as_str() == Some(audience)),
+            _ => false,
+        };
+    if !from_issuer || !for_us {
+        return None;
+    }
     ["email", "preferred_username"]
         .iter()
         .filter_map(|key| claims[key].as_str())
-        .find(|address| address.contains('@'))
+        .find(|address| crate::model::valid_email(address))
         .map(str::to_owned)
 }
 
@@ -376,6 +419,12 @@ pub fn email_of(provider: &Provider, access: &str) -> Result<String, String> {
         .ok_or_else(|| "the provider didn't say which address signed in".to_owned())
 }
 
+/// Where the provider sends the browser back to: the local port the sign-in listens on, under the host the
+/// provider wants. The listener is on 127.0.0.1; a browser that tries `localhost` as `::1` first falls back to it.
+pub fn redirect_uri(provider: &Provider, port: u16) -> String {
+    format!("http://{}:{port}", provider.redirect_host)
+}
+
 /// The whole sign-in: opens the browser, waits, and returns the first access token and the refresh token.
 /// `open` shows the URL to the user (the caller decides how).
 pub fn sign_in(
@@ -385,15 +434,16 @@ pub fn sign_in(
 ) -> Result<(Access, String), String> {
     if client.client_id.is_empty() {
         return Err(
-            "no OAuth client is set up: add client_id and client_secret to accounts.toml"
+            "no OAuth client is set up: add client_id to this provider's section of accounts.toml \
+             (client_secret too, where the provider issues one; Microsoft's desktop apps have none)"
                 .to_owned(),
         );
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|err| format!("no port to listen on: {err}"))?;
-    let redirect = format!(
-        "http://127.0.0.1:{}",
-        listener.local_addr().map_err(|err| err.to_string())?.port()
+    let redirect = redirect_uri(
+        provider,
+        listener.local_addr().map_err(|err| err.to_string())?.port(),
     );
     let (verifier, challenge) = pkce()?;
     let state = URL_SAFE_NO_PAD.encode(random_bytes(18)?);
@@ -425,15 +475,15 @@ mod tests {
             client_secret: "s".into(),
         };
         let url = authorize_url(&GOOGLE, &client, "http://127.0.0.1:5000", "st", "ch");
-        assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?client_id=id%201&"));
-        for needle in [
-            "redirect_uri=http%3A%2F%2F127.0.0.1%3A5000",
-            "code_challenge_method=S256",
-            "access_type=offline",
-            "https%3A%2F%2Fmail.google.com%2F",
-        ] {
-            assert!(url.contains(needle), "{needle} missing from {url}");
-        }
+        // The whole page address, so a change to it is a decision and not an accident.
+        assert_eq!(
+            url,
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=id%201\
+             &redirect_uri=http%3A%2F%2F127.0.0.1%3A5000&response_type=code\
+             &scope=https%3A%2F%2Fmail.google.com%2F%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcarddav%20openid%20email\
+             &state=st&code_challenge=ch&code_challenge_method=S256&access_type=offline&prompt=consent"
+        );
+        assert_eq!(redirect_uri(&GOOGLE, 5000), "http://127.0.0.1:5000");
     }
 
     #[test]
@@ -467,6 +517,13 @@ mod tests {
             !url.contains("access_type") && !url.contains("prompt="),
             "{url}"
         );
+        // Microsoft's desktop-app guidance: `localhost`.
+        assert_eq!(redirect_uri(provider, 5000), "http://localhost:5000");
+        let sent = authorize_url(provider, &client, &redirect_uri(provider, 5000), "st", "ch");
+        assert!(
+            sent.contains("redirect_uri=http%3A%2F%2Flocalhost%3A5000"),
+            "{sent}"
+        );
     }
 
     #[test]
@@ -485,35 +542,151 @@ mod tests {
         assert!(client_fields(&private, &[]).contains(&("client_secret", "s")));
     }
 
+    /// An unsigned `id_token` with these claims.
+    fn id_token(claims: &str) -> String {
+        format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims))
+    }
+
+    const MS_ISSUER: &str = "https://login.microsoftonline.com/";
+
+    fn ms_claims(extra: &str) -> String {
+        format!(
+            r#"{{"iss":"https://login.microsoftonline.com/9188040d/v2.0","aud":"app-1",{extra}}}"#
+        )
+    }
+
     #[test]
     fn the_address_comes_from_the_id_token() {
-        let token = |claims: &str| format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims));
+        let client = Client {
+            client_id: "app-1".into(),
+            client_secret: String::new(),
+        };
         let with_email = serde_json::json!({
             "access_token": "at",
-            "id_token": token(r#"{"email":"ada@outlook.com","preferred_username":"x@y.z"}"#),
+            "id_token": id_token(&ms_claims(r#""email":"ada@outlook.com","preferred_username":"x@y.z""#)),
         });
         assert_eq!(
-            read_tokens(&with_email).unwrap().0.email.as_deref(),
+            read_tokens(&with_email, &OUTLOOK, &client)
+                .unwrap()
+                .0
+                .email
+                .as_deref(),
             Some("ada@outlook.com")
         );
+        let from = |claims: String| email_in_id_token(&id_token(&claims), "app-1", MS_ISSUER);
         assert_eq!(
-            email_in_id_token(&token(r#"{"preferred_username":"ada@contoso.com"}"#)).as_deref(),
+            from(ms_claims(r#""preferred_username":"ada@contoso.com""#)).as_deref(),
             Some("ada@contoso.com")
         );
         // A user id that is not an address is no address.
+        assert_eq!(from(ms_claims(r#""preferred_username":"ada""#)), None);
+        assert_eq!(email_in_id_token("not a token", "app-1", MS_ISSUER), None);
+        let no_id_token = serde_json::json!({"access_token": "at"});
         assert_eq!(
-            email_in_id_token(&token(r#"{"preferred_username":"ada"}"#)),
-            None
-        );
-        assert_eq!(email_in_id_token("not a token"), None);
-        assert_eq!(
-            read_tokens(&serde_json::json!({"access_token": "at"}))
+            read_tokens(&no_id_token, &OUTLOOK, &client)
                 .unwrap()
                 .0
                 .email,
             None
         );
         assert!(email_of(&OUTLOOK, "t").is_err());
+    }
+
+    #[test]
+    fn an_id_token_for_another_app_or_from_another_issuer_names_no_one() {
+        let ok = ms_claims(r#""email":"ada@outlook.com""#);
+        assert!(email_in_id_token(&id_token(&ok), "app-1", MS_ISSUER).is_some());
+        // Another app's token.
+        assert_eq!(email_in_id_token(&id_token(&ok), "app-2", MS_ISSUER), None);
+        assert_eq!(email_in_id_token(&id_token(&ok), "", MS_ISSUER), None);
+        let no_aud =
+            r#"{"iss":"https://login.microsoftonline.com/t/v2.0","email":"ada@outlook.com"}"#;
+        assert_eq!(
+            email_in_id_token(&id_token(no_aud), "app-1", MS_ISSUER),
+            None
+        );
+        // aud may be a list.
+        let list = r#"{"iss":"https://login.microsoftonline.com/t/v2.0","aud":["x","app-1"],"email":"ada@outlook.com"}"#;
+        assert!(email_in_id_token(&id_token(list), "app-1", MS_ISSUER).is_some());
+        // Another issuer, including one that only starts like Microsoft's.
+        for iss in [
+            "https://accounts.google.com",
+            "https://login.microsoftonline.com.evil.example/t/v2.0",
+            "http://login.microsoftonline.com/t/v2.0",
+        ] {
+            let claims = format!(r#"{{"iss":"{iss}","aud":"app-1","email":"ada@outlook.com"}}"#);
+            assert_eq!(
+                email_in_id_token(&id_token(&claims), "app-1", MS_ISSUER),
+                None,
+                "{iss}"
+            );
+        }
+        // Google's issuer is the exact address, not a prefix.
+        let google = |iss: &str| {
+            let claims = format!(r#"{{"iss":"{iss}","aud":"app-1","email":"ada@gmail.com"}}"#);
+            email_in_id_token(&id_token(&claims), "app-1", GOOGLE.issuer)
+        };
+        assert!(google("https://accounts.google.com").is_some());
+        assert_eq!(google("https://accounts.google.com.evil.example"), None);
+    }
+
+    #[test]
+    fn an_address_with_control_characters_or_too_long_is_refused() {
+        let named = |address: &str| {
+            let claims = serde_json::json!({
+                "iss": "https://login.microsoftonline.com/t/v2.0",
+                "aud": "app-1",
+                "email": address,
+            })
+            .to_string();
+            email_in_id_token(&id_token(&claims), "app-1", MS_ISSUER)
+        };
+        for address in [
+            "ada\x00@outlook.com",
+            "ada\n@outlook.com",
+            "ada\x1b[2J@outlook.com",
+        ] {
+            assert_eq!(named(address), None, "{address:?}");
+        }
+        let long = format!("{}@outlook.com", "a".repeat(250));
+        assert!(long.len() > 254);
+        assert_eq!(named(&long), None);
+        // 254 is the most an address can be.
+        let longest = format!("{}@x.org", "a".repeat(254 - 6));
+        assert_eq!(longest.len(), 254);
+        assert_eq!(named(&longest), Some(longest));
+    }
+
+    #[test]
+    fn a_rotated_refresh_token_is_handed_back_and_the_same_one_is_not() {
+        let client = Client {
+            client_id: "app-1".into(),
+            client_secret: String::new(),
+        };
+        let rotated =
+            serde_json::json!({"access_token": "at2", "expires_in": 3600, "refresh_token": "new"});
+        let (access, kept) = read_refreshed(&rotated, &OUTLOOK, &client, "old").unwrap();
+        assert_eq!(
+            (access.token.as_str(), kept.as_deref()),
+            ("at2", Some("new"))
+        );
+        // Google keeps the refresh token; a reply that repeats it, or has none, changes nothing.
+        let same = serde_json::json!({"access_token": "at2", "refresh_token": "old"});
+        assert_eq!(
+            read_refreshed(&same, &OUTLOOK, &client, "old").unwrap().1,
+            None
+        );
+        let none = serde_json::json!({"access_token": "at2"});
+        assert_eq!(
+            read_refreshed(&none, &OUTLOOK, &client, "old").unwrap().1,
+            None
+        );
+        let empty = serde_json::json!({"access_token": "at2", "refresh_token": ""});
+        assert_eq!(
+            read_refreshed(&empty, &OUTLOOK, &client, "old").unwrap().1,
+            None
+        );
+        assert!(read_refreshed(&serde_json::json!({}), &OUTLOOK, &client, "old").is_err());
     }
 
     #[test]
@@ -565,8 +738,9 @@ mod tests {
     fn tokens_are_read_from_replies() {
         let reply =
             serde_json::json!({ "access_token": "at", "expires_in": 3599, "refresh_token": "rt" });
+        let client = Client::default();
         assert_eq!(
-            read_tokens(&reply).unwrap(),
+            read_tokens(&reply, &GOOGLE, &client).unwrap(),
             (
                 Access {
                     token: "at".into(),
@@ -576,11 +750,11 @@ mod tests {
                 Some("rt".to_owned())
             )
         );
-        assert!(read_tokens(&serde_json::json!({})).is_err());
+        assert!(read_tokens(&serde_json::json!({}), &GOOGLE, &client).is_err());
+        let refused = sign_in(&OUTLOOK, &Client::default(), |_| {}).unwrap_err();
         assert!(
-            sign_in(&GOOGLE, &Client::default(), |_| {})
-                .unwrap_err()
-                .contains("client_id")
+            refused.contains("client_id") && refused.contains("Microsoft"),
+            "{refused}"
         );
     }
 }
