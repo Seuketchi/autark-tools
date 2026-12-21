@@ -9,14 +9,17 @@
 //! `history.json` at mode 0600 inside a 0700 folder, images are `images/<sha256>` at mode 0600. Every size is capped
 //! (see the constants), and an image file is deleted as soon as no entry in the history refers to it.
 //!
-//! A copy that a password manager flags is never read, let alone stored; see [`flagged`] and [`hint_says_secret`].
+//! A copy that a password manager flags is never read, let alone stored; see [`flagged`] and [`hint_says_secret`]. Nor
+//! is text that looks like a password ([`looks_like_password`]), or anything while the history is paused. What is kept
+//! goes after [`MAX_AGE`] unless it is pinned, and a copy the clipboard is cleared of within [`CLEARED_WITHIN`] goes
+//! at once: that is what a password manager that marks nothing (Bitwarden on Linux) does with what it copied.
 
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +37,10 @@ use wayland_protocols_wlr::data_control::v1::client::{
 /// How many unpinned copies are kept, and the most one text may hold; a longer text is left out rather than cut short.
 pub const KEEP: usize = 50;
 pub const MAX_BYTES: usize = 100_000;
+/// How long an unpinned copy is kept, in seconds; after that it is deleted, from disk too.
+pub const MAX_AGE: u64 = 60 * 60;
+/// A copy the clipboard is cleared of within this many seconds is taken out of the history.
+pub const CLEARED_WITHIN: u64 = 60;
 /// How many copies may be pinned; a pin is never pushed out by newer copies.
 pub const MAX_PINS: usize = 20;
 /// The biggest image kept, and the most all images together may take, pins included.
@@ -116,6 +123,47 @@ pub fn hint_says_secret(data: &Result<Vec<u8>, String>) -> bool {
     }
 }
 
+/// Whether a copied text looks like a password or a key, so it is not kept: one word of 8 to 256 characters with at
+/// least three of lower case, upper case, digits and other signs (`-`, `_` and `.` don't count, so ids and names
+/// don't look like one). Links, paths, e-mail addresses and file names are not. It is a guess: a passphrase with
+/// spaces gets through, and is left to [`MAX_AGE`] and [`CLEARED_WITHIN`].
+pub fn looks_like_password(text: &str) -> bool {
+    let word = text.trim_end_matches(['\n', '\r']);
+    let length = word.chars().count();
+    if !(8..=256).contains(&length) || word.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if word.contains("://") || word.starts_with(['/', '~', '.', '$']) {
+        return false;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.+%".contains(c);
+    let email = word.split_once('@').is_some_and(|(name, domain)| {
+        !name.is_empty()
+            && domain.contains('.')
+            && name.chars().all(plain)
+            && domain.chars().all(plain)
+    });
+    let file_name = word.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=4).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphabetic())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    });
+    if email || file_name {
+        return false;
+    }
+    let kinds = [
+        word.chars().any(|c| c.is_lowercase()),
+        word.chars().any(|c| c.is_uppercase()),
+        word.chars().any(|c| c.is_ascii_digit()),
+        word.chars()
+            .any(|c| !c.is_alphanumeric() && !"-_.".contains(c)),
+    ];
+    kinds.into_iter().filter(|&kind| kind).count() >= 3
+}
+
 /// What to try to read from an offer, best first; the first that yields something wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -144,6 +192,7 @@ pub fn wants(types: &[String]) -> Vec<Want> {
 }
 
 /// One copy, as it was read.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Incoming {
     Text(String),
     Image {
@@ -328,6 +377,8 @@ pub struct History {
     protected: HashSet<String>,
     /// Set when that index could not even be moved aside: nothing is written over it.
     frozen: bool,
+    /// Copies are not kept while this is set. It is the file `paused` in the folder, so it lasts past a restart.
+    paused: bool,
 }
 
 /// `Ok(true)` for a folder that is ours alone: a real folder (not a link), owned by the effective user, mode 0700
@@ -446,9 +497,10 @@ impl History {
             clips: Vec::new(),
             protected: HashSet::new(),
             frozen: false,
+            paused: false,
         };
         match check_dir(&history.dir) {
-            Ok(true) => {}
+            Ok(true) => history.paused = plain_file(&history.dir.join("paused")),
             Ok(false) => return history,
             Err(error) => {
                 eprintln!("launcher: clipboard history is not kept: {error}");
@@ -536,8 +588,12 @@ impl History {
     }
 
     /// Keeps a copy at the front, once however often it is copied (it stays pinned if it was). Returns its id, or
-    /// `None` when it is left out: empty, too big, an image that is not the type it says, or no `file://` address.
+    /// `None` when it is left out: the history is paused, or the copy is empty, too big, an image that is not the type
+    /// it says, or no `file://` address.
     pub fn add(&mut self, incoming: Incoming, at: u64) -> io::Result<Option<String>> {
+        if self.paused {
+            return Ok(None);
+        }
         let (id, content, image) = match incoming {
             Incoming::Text(text) => {
                 if text.trim().is_empty() || text.len() > MAX_BYTES {
@@ -614,6 +670,64 @@ impl History {
             self.clips.insert(0, clip);
         }
         self.settle().map_err(|error| error.to_string())
+    }
+
+    /// Deletes the unpinned copies made [`MAX_AGE`] or more before `now`. Returns whether there was any.
+    pub fn expire(&mut self, now: u64) -> io::Result<bool> {
+        let before = self.clips.len();
+        self.clips
+            .retain(|clip| clip.pinned || now.saturating_sub(clip.at) < MAX_AGE);
+        if self.clips.len() == before {
+            return Ok(false);
+        }
+        self.settle().map(|()| true)
+    }
+
+    /// When the oldest unpinned copy is due to go (see [`History::expire`]), in seconds since the epoch.
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.clips
+            .iter()
+            .filter(|clip| !clip.pinned)
+            .map(|clip| clip.at.saturating_add(MAX_AGE))
+            .min()
+    }
+
+    /// The clipboard was cleared of `id` at `now`: it is taken out when it is unpinned and was copied within
+    /// [`CLEARED_WITHIN`]. Returns whether it went.
+    pub fn forget_cleared(&mut self, id: &str, now: u64) -> io::Result<bool> {
+        let fresh = self
+            .get(id)
+            .is_some_and(|clip| !clip.pinned && now.saturating_sub(clip.at) <= CLEARED_WITHIN);
+        if !fresh {
+            return Ok(false);
+        }
+        self.remove(id).map(|()| true)
+    }
+
+    /// Whether copies are left out for now.
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pauses the history or takes it up again. It holds at once; the error is only that it could not be saved for
+    /// the next start.
+    pub fn set_paused(&mut self, paused: bool) -> io::Result<()> {
+        self.paused = paused;
+        let marker = self.dir.join("paused");
+        if !paused {
+            return match std::fs::remove_file(&marker) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        if self.frozen {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the clipboard history is not kept",
+            ));
+        }
+        secure_dir(&self.dir)?;
+        write_private(&marker, b"")
     }
 
     /// Takes one entry out, pinned or not.
@@ -880,7 +994,74 @@ struct State {
     served: Arc<Vec<(String, Vec<u8>)>>,
     /// Counts the selections seen; a read for an earlier one is dropped (see `ingest`).
     generation: Arc<AtomicU64>,
+    /// Set while the history is paused: a copy is not read at all.
+    paused: Arc<AtomicBool>,
     cancelled: bool,
+}
+
+/// What the clipboard thread tells the main loop, in order. Each carries the number of the selection it is about
+/// (see [`Held`]).
+pub enum Change {
+    /// A new selection: what was on the clipboard before is no longer.
+    Started(u64),
+    /// What the selection holds, to keep.
+    Copied(u64, Incoming),
+    /// The selection is empty text: the clipboard was cleared that way (Bitwarden does).
+    Emptied(u64),
+    /// There is no selection: an app cleared the clipboard, or the app that held it closed.
+    Gone(u64),
+}
+
+/// What the main loop is to do about a [`Change`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Keep this copy, then tell [`Held::kept`] its id.
+    Keep(Incoming),
+    /// The clipboard was cleared of this entry: forget it if it is fresh (see [`History::forget_cleared`]).
+    Cleared(String),
+    /// The clipboard was emptied while it held this entry: forget it if it is fresh, or else offer it again, since
+    /// most likely the app it came from has closed.
+    Gone(String),
+    Nothing,
+}
+
+/// Which history entry is on the clipboard now, and which was before, so that a clearing knows what it cleared. A
+/// secret, or anything not kept, is no entry: what was copied before it is never offered again in its place.
+#[derive(Default)]
+pub struct Held {
+    /// The latest selection's number; what comes for an older one is dropped.
+    selection: u64,
+    current: Option<String>,
+    before: Option<String>,
+}
+
+impl Held {
+    pub fn step(&mut self, change: Change) -> Step {
+        match change {
+            Change::Started(selection) => {
+                self.selection = selection;
+                self.before = self.current.take();
+                Step::Nothing
+            }
+            Change::Copied(selection, incoming) if selection == self.selection => {
+                Step::Keep(incoming)
+            }
+            Change::Emptied(selection) if selection == self.selection => {
+                self.before.take().map_or(Step::Nothing, Step::Cleared)
+            }
+            Change::Gone(selection) => {
+                self.selection = selection;
+                self.before = None;
+                self.current.take().map_or(Step::Nothing, Step::Gone)
+            }
+            _ => Step::Nothing,
+        }
+    }
+
+    /// The latest selection was kept as `id`.
+    pub fn kept(&mut self, id: String) {
+        self.current = Some(id);
+    }
 }
 
 /// What a thread has to hand over to the main loop, with a wake-up that is sent only when the main loop is not
@@ -918,39 +1099,43 @@ impl<T> Inbox<T> {
     }
 }
 
-/// Where the clipboard thread puts a copy, and how it tells the main loop.
+/// Where the clipboard thread puts a change, and how it tells the main loop.
 #[derive(Clone)]
 struct Handoff {
-    inbox: Arc<Inbox<Incoming>>,
+    inbox: Arc<Inbox<Change>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Handoff {
-    fn send(&self, incoming: Incoming) {
-        if self.inbox.push(incoming) {
+    fn send(&self, change: Change) {
+        if self.inbox.push(change) {
             (self.wake)();
         }
     }
 }
 
-/// Watches the clipboard until the process ends; each copy is put in the returned inbox, except those a password
-/// manager flags, which are not even read. `wake` is called (from the thread that saw the copy) when the inbox has
-/// something to take after being empty: the main loop takes it then, and has no timer looking meanwhile.
-pub fn watch_clips(wake: impl Fn() + Send + Sync + 'static) -> Arc<Inbox<Incoming>> {
+/// Watches the clipboard until the process ends; each change is put in the returned inbox. A copy a password manager
+/// flags is not even read, nor is any while `paused` is set. `wake` is called (from the thread that saw the change)
+/// when the inbox has something to take after being empty: the main loop takes it then, and has no timer looking
+/// meanwhile.
+pub fn watch_clips(
+    paused: Arc<AtomicBool>,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> Arc<Inbox<Change>> {
     let inbox = Arc::new(Inbox::default());
     let handoff = Handoff {
         inbox: inbox.clone(),
         wake: Arc::new(wake),
     };
     std::thread::spawn(move || {
-        if let Err(error) = run(handoff) {
+        if let Err(error) = run(handoff, paused) {
             eprintln!("launcher: clipboard history is off: {error}");
         }
     });
     inbox
 }
 
-fn run(sender: Handoff) -> Result<(), String> {
+fn run(sender: Handoff, paused: Arc<AtomicBool>) -> Result<(), String> {
     let connection =
         Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
     let mut queue = connection.new_event_queue();
@@ -958,6 +1143,7 @@ fn run(sender: Handoff) -> Result<(), String> {
     connection.display().get_registry(&handle, ());
     let mut state = State {
         sender: Some(sender),
+        paused,
         ..State::default()
     };
     queue
@@ -1100,22 +1286,33 @@ fn fetch(
 /// Fetches one type of an offer, up to a limit of bytes.
 pub type Fetcher<'a> = dyn FnMut(&str, usize) -> Result<Vec<u8>, String> + 'a;
 
+/// What an offer comes to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Keep(Incoming),
+    /// Its text is empty and nothing else is there: the clipboard was cleared.
+    Empty,
+    /// A secret, nothing readable, or replaced meanwhile.
+    Skip,
+}
+
 /// What to keep of an offer with these `types`, given a way to `fetch` a type (up to a limit of bytes). Nothing but the
 /// password-manager hint is fetched until the offer has passed the marks, and nothing at all once `live` says the
-/// selection has been replaced.
-pub fn decide(types: &[String], live: &dyn Fn() -> bool, fetch: &mut Fetcher) -> Option<Incoming> {
+/// selection has been replaced. Text that looks like a password is not kept, and nothing after it is tried.
+pub fn decide(types: &[String], live: &dyn Fn() -> bool, fetch: &mut Fetcher) -> Outcome {
     if flagged(types) {
-        return None;
+        return Outcome::Skip;
     }
     if let Some(hint) = hint_type(types) {
         let data = fetch(hint, HINT_BYTES);
         if hint_says_secret(&data) {
-            return None;
+            return Outcome::Skip;
         }
     }
+    let mut empty = false;
     for want in wants(types) {
         if !live() {
-            return None;
+            return Outcome::Skip;
         }
         let incoming = match want {
             Want::Files(mime) => fetch(mime, MAX_BYTES)
@@ -1124,11 +1321,17 @@ pub fn decide(types: &[String], live: &dyn Fn() -> bool, fetch: &mut Fetcher) ->
                 .map(|data| parse_files(&data))
                 .filter(|uris| !uris.is_empty())
                 .map(Incoming::Files),
-            Want::Text(mime) => fetch(mime, MAX_BYTES)
+            Want::Text(mime) => match fetch(mime, MAX_BYTES)
                 .ok()
                 .and_then(|data| String::from_utf8(data).ok())
-                .filter(|text| !text.trim().is_empty())
-                .map(Incoming::Text),
+            {
+                Some(text) if looks_like_password(&text) => return Outcome::Skip,
+                Some(text) if text.trim().is_empty() => {
+                    empty = true;
+                    None
+                }
+                text => text.map(Incoming::Text),
+            },
             Want::Image(mime) => fetch(mime, MAX_IMAGE_BYTES)
                 .ok()
                 .map(|data| Incoming::Image {
@@ -1136,11 +1339,11 @@ pub fn decide(types: &[String], live: &dyn Fn() -> bool, fetch: &mut Fetcher) ->
                     data,
                 }),
         };
-        if incoming.is_some() {
-            return incoming;
+        if let Some(incoming) = incoming {
+            return Outcome::Keep(incoming);
         }
     }
-    None
+    if empty { Outcome::Empty } else { Outcome::Skip }
 }
 
 /// Reads what an offer holds, on a thread of its own: the owner may be slow, or be this very process. `mine` is the
@@ -1155,13 +1358,15 @@ fn ingest(
     mine: u64,
 ) {
     let live = || generation.load(Ordering::SeqCst) == mine;
-    let incoming = decide(&types, &live, &mut |mime, limit| {
+    let read = decide(&types, &live, &mut |mime, limit| {
         fetch(&offer, &connection, mime, limit)
     });
-    if let Some(incoming) = incoming
-        && live()
-    {
-        sender.send(incoming);
+    if live() {
+        match read {
+            Outcome::Keep(incoming) => sender.send(Change::Copied(mine, incoming)),
+            Outcome::Empty => sender.send(Change::Emptied(mine)),
+            Outcome::Skip => {}
+        }
     }
     offer.destroy();
     let _ = connection.flush();
@@ -1231,7 +1436,12 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
                 let generation = state.generation.clone();
                 let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
                 match state.sender.clone() {
+                    Some(sender) if state.paused.load(Ordering::SeqCst) => {
+                        sender.send(Change::Started(mine));
+                        offer.destroy();
+                    }
                     Some(sender) => {
+                        sender.send(Change::Started(mine));
                         let connection = connection.clone();
                         std::thread::spawn(move || {
                             ingest(offer, connection, types, sender, generation, mine)
@@ -1242,7 +1452,10 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
             }
             // The clipboard was emptied: reads of the copy before it are out of date.
             zwlr_data_control_device_v1::Event::Selection { id: None } => {
-                state.generation.fetch_add(1, Ordering::SeqCst);
+                let selection = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(sender) = &state.sender {
+                    sender.send(Change::Gone(selection));
+                }
             }
             // A primary-selection offer (what's selected, not copied) isn't history.
             zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
@@ -2106,14 +2319,21 @@ mod tests {
     /// Runs `decide` over a fake owner holding `held`, and says which types were asked for.
     fn ask(offered: &[&str], held: &[(&str, &[u8])]) -> (Option<Incoming>, Vec<String>) {
         let asked = std::cell::RefCell::new(Vec::new());
-        let incoming = decide(&types(offered), &live, &mut |mime, _limit| {
+        let read = decide(&types(offered), &live, &mut |mime, _limit| {
             asked.borrow_mut().push(mime.to_owned());
             held.iter()
                 .find(|(held, _)| *held == mime)
                 .map(|(_, data)| data.to_vec())
                 .ok_or_else(|| "gone".to_owned())
         });
-        (incoming, asked.into_inner())
+        (kept(read), asked.into_inner())
+    }
+
+    fn kept(read: Outcome) -> Option<Incoming> {
+        match read {
+            Outcome::Keep(incoming) => Some(incoming),
+            _ => None,
+        }
     }
 
     fn text_of(incoming: Option<Incoming>) -> Option<String> {
@@ -2185,6 +2405,205 @@ mod tests {
         assert!(ask(&["application/x-thing"], &[]).0.is_none());
     }
 
+    fn on_disk(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("history.json")).unwrap_or_default()
+    }
+
+    #[test]
+    fn unpinned_copies_older_than_the_age_limit_are_deleted_from_disk() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let old = text(&mut history, "old note", 100);
+        let picture = image(&mut history, png(3, 40), 100).unwrap();
+        let pin = text(&mut history, "kept for good", 100);
+        history.set_pinned(&pin, true, 100).unwrap();
+        let fresh = text(&mut history, "fresh note", 3000);
+        assert_eq!(history.next_expiry(), Some(100 + MAX_AGE));
+        assert!(!history.expire(100 + MAX_AGE - 1).unwrap(), "not yet");
+        assert!(history.expire(100 + MAX_AGE).unwrap());
+        assert!(history.get(&old).is_none());
+        assert!(history.get(&picture).is_none());
+        assert!(history.get(&pin).is_some(), "a pin has no age limit");
+        assert!(history.get(&fresh).is_some());
+        assert!(!on_disk(&dir.0).contains("old note"));
+        assert_eq!(image_files(&dir.0), 0, "the picture's file went too");
+        assert_eq!(History::open(&dir.0).view("").len(), 2);
+        assert_eq!(history.next_expiry(), Some(3000 + MAX_AGE));
+    }
+
+    /// Feeds `changes` to a `Held` as the launcher does, keeping copies at `at`; returns the steps left to act on.
+    fn follow(held: &mut Held, history: &mut History, changes: Vec<Change>, at: u64) -> Vec<Step> {
+        let mut steps = Vec::new();
+        for change in changes {
+            match held.step(change) {
+                Step::Keep(copy) => {
+                    if let Some(id) = history.add(copy, at).unwrap() {
+                        held.kept(id);
+                    }
+                }
+                Step::Nothing => {}
+                step => steps.push(step),
+            }
+        }
+        steps
+    }
+
+    #[test]
+    fn a_password_manager_copy_is_gone_from_disk_soon_after_it_clears_the_clipboard() {
+        // Bitwarden on Linux marks nothing and clears by copying empty text; a passphrase passes the password rule.
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let mut held = Held::default();
+        let secret = "correct horse battery staple";
+        let changes = vec![
+            Change::Started(1),
+            Change::Copied(1, Incoming::Text(secret.to_owned())),
+        ];
+        assert!(follow(&mut held, &mut history, changes, 1000).is_empty());
+        assert!(on_disk(&dir.0).contains(secret));
+        let steps = follow(
+            &mut held,
+            &mut history,
+            vec![Change::Started(2), Change::Emptied(2)],
+            1030,
+        );
+        let [Step::Cleared(id)] = &steps[..] else {
+            panic!("{steps:?}")
+        };
+        assert!(history.forget_cleared(id, 1030).unwrap());
+        assert!(!on_disk(&dir.0).contains(secret));
+
+        // KeePassXC on Wayland leaves no selection at all: the copy held then goes the same way.
+        let note = text(&mut history, "a note", 2000);
+        held.kept(note.clone());
+        assert_eq!(
+            follow(&mut held, &mut history, vec![Change::Gone(3)], 2000),
+            [Step::Gone(note.clone())]
+        );
+        assert!(
+            history
+                .forget_cleared(&note, 2000 + CLEARED_WITHIN)
+                .unwrap()
+        );
+
+        // Cleared later, or pinned, it stays.
+        let late = text(&mut history, "late", 3000);
+        assert!(
+            !history
+                .forget_cleared(&late, 3000 + CLEARED_WITHIN + 1)
+                .unwrap()
+        );
+        let pinned = text(&mut history, "pinned", 3000);
+        history.set_pinned(&pinned, true, 3000).unwrap();
+        assert!(!history.forget_cleared(&pinned, 3000).unwrap());
+        // Never cleared: the age limit takes it.
+        history.expire(3000 + MAX_AGE).unwrap();
+        assert!(!on_disk(&dir.0).contains("late"));
+    }
+
+    #[test]
+    fn when_the_clipboard_empties_only_the_copy_it_held_is_offered_again() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let mut held = Held::default();
+        let changes = vec![
+            Change::Started(1),
+            Change::Copied(1, Incoming::Text("from an app".to_owned())),
+            Change::Gone(2),
+        ];
+        let steps = follow(&mut held, &mut history, changes, 10);
+        let id = history.view("")[0].id.clone();
+        assert_eq!(steps, [Step::Gone(id)]);
+        // A secret was copied after it (so nothing was kept): the app closing offers nothing, least of all the copy
+        // before the secret.
+        let changes = vec![
+            Change::Started(3),
+            Change::Copied(3, Incoming::Text("kept".to_owned())),
+            Change::Started(4),
+            Change::Gone(5),
+        ];
+        assert!(follow(&mut held, &mut history, changes, 20).is_empty());
+        // A read that comes after its selection was replaced is dropped.
+        let changes = vec![
+            Change::Started(6),
+            Change::Started(7),
+            Change::Copied(6, Incoming::Text("stale".to_owned())),
+            Change::Emptied(6),
+            Change::Gone(8),
+        ];
+        assert!(follow(&mut held, &mut history, changes, 30).is_empty());
+        assert!(history.view("stale").is_empty());
+    }
+
+    #[test]
+    fn text_that_looks_like_a_password_is_not_kept() {
+        for secret in [
+            "Xk9#mP2qLw",
+            "hunter2Hunter",
+            "p@ssw0rd!",
+            "ghp_A1b2C3d4E5f6G7h8I9j0",
+            "sk-proj-Ab12Cd34Ef56Gh78\n",
+        ] {
+            assert!(looks_like_password(secret), "{secret}");
+        }
+        for plain in [
+            "hello world",
+            "https://example.org/a?b=C1",
+            "/home/ada/Notes2024/A.txt",
+            "Ada.Lovelace1@example.org",
+            "Report_2024.pdf",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "e3b0c44298fc1c149afbf4c8",
+            "Hello, World 2",
+            "snake_case_name",
+        ] {
+            assert!(!looks_like_password(plain), "{plain}");
+        }
+        // Read, found to be one, and nothing else of the offer is fetched.
+        let (incoming, asked) = ask(
+            &["text/plain", "image/png"],
+            &[("text/plain", b"Xk9#mP2qLw"), ("image/png", &png(1, 30))],
+        );
+        assert!(incoming.is_none());
+        assert_eq!(asked, ["text/plain"]);
+    }
+
+    #[test]
+    fn empty_text_is_the_clipboard_cleared() {
+        let read = decide(&types(&["text/plain"]), &live, &mut |_, _| Ok(Vec::new()));
+        assert_eq!(read, Outcome::Empty);
+        let read = decide(&types(&["text/plain"]), &live, &mut |_, _| {
+            Err("gone".to_owned())
+        });
+        assert_eq!(read, Outcome::Skip);
+    }
+
+    #[test]
+    fn nothing_is_kept_while_paused_and_the_pause_lasts() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        history.set_paused(true).unwrap();
+        assert_eq!(
+            history
+                .add(Incoming::Text("private".to_owned()), 1)
+                .unwrap(),
+            None
+        );
+        assert!(!on_disk(&dir.0).contains("private"));
+        assert_eq!(mode(&dir.0.join("paused")), 0o600);
+        let mut reopened = History::open(&dir.0);
+        assert!(reopened.paused());
+        reopened.set_paused(false).unwrap();
+        assert!(!dir.0.join("paused").exists());
+        assert!(!History::open(&dir.0).paused());
+        assert!(
+            reopened
+                .add(Incoming::Text("public".to_owned()), 2)
+                .unwrap()
+                .is_some()
+        );
+    }
+
     #[test]
     fn a_superseded_selection_is_not_read_or_kept() {
         let calls = std::cell::Cell::new(0);
@@ -2193,13 +2612,13 @@ mod tests {
             calls.set(calls.get() + 1);
             Ok(b"x".to_vec())
         });
-        assert!(incoming.is_some());
+        assert!(kept(incoming).is_some());
         replaced.set(true);
         let incoming = decide(&types(&["text/plain"]), &|| !replaced.get(), &mut |_, _| {
             calls.set(calls.get() + 1);
             Ok(b"x".to_vec())
         });
-        assert!(incoming.is_none());
+        assert_eq!(incoming, Outcome::Skip);
         assert_eq!(calls.get(), 1);
     }
 

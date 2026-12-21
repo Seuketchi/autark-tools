@@ -1,0 +1,137 @@
+#!/bin/sh
+# Checks the Island with Reduce motion on, on the look harness's private desktop (session.sh); it never touches the live
+# session. Run: sh tests/look/test_island.sh [light|dark]  (after cargo build --release -p autark-bar --example fake_mpris
+# --example fake_fullscreen; AUTARK_BIN is where autark-bar is, default target/release).
+#
+#   1. A page opened, closed and opened again, by shortcut (org.autark.Island1) and by a click and Escape, leaves the bar
+#      running and its shortcuts working. With motion off the notch settles at once, inside the render that moved it.
+#   2. Downloads and Files, open and left alone, cost (next to) no CPU.
+#   3. Covered by a full-screen window, the notch stops its signs: the wave of a playing song sends no frames.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+: "${AUTARK_BIN:=$ROOT/target/release}"
+FAKES=$AUTARK_BIN/examples
+THEME_EXTRA='reduce_motion = true'
+LK_SOURCE=$HERE/session.sh
+export AUTARK_BIN THEME_EXTRA LK_SOURCE
+for f in "$AUTARK_BIN/autark-bar" "$FAKES/fake_mpris" "$FAKES/fake_fullscreen"; do
+  [ -x "$f" ] || { echo "missing $f (build it first)" >&2; exit 2; }
+done
+# shellcheck source=session.sh
+. "$HERE/session.sh"
+
+fails=0
+fail() {
+  echo "FAIL: $*"
+  fails=$((fails + 1))
+}
+ok() { echo "ok: $*"; }
+finish() {
+  session_stop
+  [ -z "$LK_LEFT" ] || { echo "test_island.sh: left running: $LK_LEFT" >&2; exit 1; }
+  [ "$fails" = 0 ] || { echo "test_island.sh: $fails failed"; exit 1; }
+  echo "test_island.sh: all passed"
+}
+trap 'finish' EXIT
+trap 'exit 130' INT TERM
+session_start "${1:-light}" || exit 1
+
+# A few downloads and a shelf, all still: nothing on disk changes while the pages are open.
+mkdir -p "$HOME/Downloads"
+for name in "Quarterly report.pdf" notes.txt cat.png; do head -c 4096 /dev/zero >"$HOME/Downloads/$name"; done
+mkdir -p "$XDG_STATE_HOME/autark"
+printf '{"next_id":3,"items":[{"id":1,"pinned":true,"added":1,"content":{"kind":"text","text":"A note"}},%s]}\n' \
+  '{"id":2,"pinned":false,"added":2,"content":{"kind":"link","url":"https://example.com/"}}' >"$XDG_STATE_HOME/autark/shelf.json"
+
+log=$LK_TMP/autark-bar.log
+wf() { python3 -I "$HERE/wf.py" "$@"; }
+ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null || echo 0; }
+hz=$(getconf CLK_TCK)
+alive() { kill -0 "$bar" 2>/dev/null; }
+island() {
+  call=$1
+  shift
+  gdbus call --session --dest org.autark.Island1 --object-path /org/autark/Island --method "org.autark.Island1.$call" "$@" 2>&1
+}
+# The bar's CPU in ms per second over 4 s.
+cpu() {
+  b0=$(ticks "$bar")
+  sleep 4
+  echo $((($(ticks "$bar") - b0) * 1000 / hz / 4))
+}
+# The commits of the Island's own layer surface over 4 s.
+island_commits() {
+  isl=$(grep 'get_layer_surface' "$log" | grep '"autark-island"' | head -1 | sed 's/.*\(wl_surface#[0-9]*\), .*"autark-island".*/\1/')
+  n0=$(wc -l <"$log")
+  sleep 4
+  sed -n "$((n0 + 1)),\$p" "$log" | grep -c "$isl\.commit"
+}
+
+# A bar of its own for each part, so that one that ended does not take the next part with it.
+bar=
+start_bar() {
+  [ -z "$bar" ] || { kill "$bar" 2>/dev/null; wait "$bar" 2>/dev/null; }
+  WAYLAND_DEBUG=1
+  export WAYLAND_DEBUG
+  session_run autark-bar
+  unset WAYLAND_DEBUG
+  bar=$!
+  i=0
+  until gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner org.autark.Island1 2>/dev/null | grep -q true; do
+    i=$((i + 1))
+    [ $i -lt 150 ] || { fail "the Island never took org.autark.Island1"; exit 1; }
+    sleep 0.1
+  done
+  wf move 640 600
+  sleep 2
+}
+
+start_bar
+
+# 1. Open, close, open again, by shortcut and then by a click and Escape.
+for round in 1 2 3; do
+  out=$(island Open files) || fail "shortcut open, round $round: $out"
+  sleep 0.7
+  out=$(island Close) || fail "shortcut close, round $round: $out"
+  sleep 0.7
+done
+alive && ok "open, close, open by shortcut: the bar runs" || fail "open, close, open by shortcut: the bar ended ($(tail -3 "$log" | grep -v '^\[' | tail -1))"
+for round in 1 2 3; do
+  wf click 640 12
+  sleep 0.7
+  wf key KEY_ESC
+  sleep 0.7
+done
+alive && ok "click, Escape, click: the bar runs" || fail "click, Escape, click: the bar ended"
+out=$(island Open downloads) && ok "shortcuts still answer" || fail "shortcuts are dead: $out"
+island Close >/dev/null
+sleep 1
+
+# 2. Each page open and left alone.
+start_bar
+for page in downloads files; do
+  island Open $page >/dev/null
+  sleep 2
+  ms=$(cpu)
+  alive && [ "$ms" -le 20 ] && ok "$page open: autark-bar ${ms} ms/s" || fail "$page open: autark-bar ${ms} ms/s (want at most 20)"
+  island Close >/dev/null
+  sleep 1
+done
+
+# 3. A song plays (the wave steps at 4 Hz), then a full-screen window covers the screen.
+start_bar
+"$FAKES/fake_mpris" --private-bus >"$LK_TMP/fake_mpris.log" 2>&1 &
+LK_PIDS="$LK_PIDS $!"
+sleep 3
+n=$(island_commits)
+[ "$n" -ge 4 ] && ok "playing: the wave sends $n frames in 4 s" || fail "playing: the wave sent $n frames in 4 s (the check needs it to move)"
+"$FAKES/fake_fullscreen" --private-bus >"$LK_TMP/fake_fullscreen.log" 2>&1 &
+LK_PIDS="$LK_PIDS $!"
+session_wait_view "Fake full screen" 10 || fail "the full-screen window never came"
+wf move 640 600
+sleep 3
+n=$(island_commits)
+[ "$n" = 0 ] && ok "covered: no frames from the Island" || fail "covered: the Island sent $n frames in 4 s"
+alive || fail "the bar ended"

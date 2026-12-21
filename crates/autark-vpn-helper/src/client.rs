@@ -468,6 +468,80 @@ pub fn name_for(stem: &str) -> String {
     }
 }
 
+/// `wanted`, or, if a profile has that name, the first of `wanted-2`, `wanted-3`, … that's free: names are cut to 10
+/// characters, so mycompany-manila and mycompany-cebu both come out as mycompany. The number fits in the 10.
+fn free_name(home: &Path, wanted: &str) -> Result<String, String> {
+    let taken =
+        |candidate: &str| std::fs::symlink_metadata(profiles_dir(home).join(candidate)).is_ok();
+    if !taken(wanted) {
+        return Ok(wanted.to_owned());
+    }
+    for number in 2..100 {
+        let suffix = format!("-{number}");
+        let stem: String = wanted.chars().take(10 - suffix.len()).collect();
+        let candidate = format!("{}{suffix}", stem.trim_end_matches('-'));
+        if !taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("There are too many profiles called {wanted}."))
+}
+
+/// Renames the profile `from` to `to`: its folder and the `.ovpn` in it, which carry its name. Its other files and
+/// its saved login go with it. Nothing is replaced: a name in use is refused. A profile whose tunnel is up must be
+/// stopped first, which the pane sees to; the helper runs from its own copy and knows it by the old name.
+pub fn rename(home: &Path, from: &str, to: &str) -> Result<(), String> {
+    name::check(from)?;
+    name::check(to)
+        .map_err(|_| "A name is up to 10 lowercase letters, digits, - and _.".to_owned())?;
+    if from == to {
+        return Ok(());
+    }
+    let base = profiles_dir(home);
+    let (old, new) = (base.join(from), base.join(to));
+    if !profiles(home).iter().any(|profile| profile.name == from) {
+        return Err(format!("There's no profile called {from}."));
+    }
+    if std::fs::symlink_metadata(&new).is_ok() {
+        return Err(format!("There's already a profile called {to}."));
+    }
+    let (old_file, new_file) = (
+        old.join(format!("{from}.ovpn")),
+        old.join(format!("{to}.ovpn")),
+    );
+    if std::fs::symlink_metadata(&new_file).is_ok() {
+        return Err(format!("{from} has a file called {to}.ovpn already."));
+    }
+    let failed = |error: std::io::Error| format!("{}: {error}", old.display());
+    std::fs::rename(&old_file, &new_file).map_err(failed)?;
+    if let Err(error) = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &old,
+        rustix::fs::CWD,
+        &new,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        // Put back as it was, so the profile isn't left half renamed.
+        let _ = std::fs::rename(&new_file, &old_file);
+        return Err(failed(error.into()));
+    }
+    Ok(())
+}
+
+/// Deletes the profile `profile_name`: its folder, with its files and saved login. A tunnel that's up must be
+/// stopped first, which the pane sees to.
+pub fn remove(home: &Path, profile_name: &str) -> Result<(), String> {
+    name::check(profile_name)?;
+    if !profiles(home)
+        .iter()
+        .any(|profile| profile.name == profile_name)
+    {
+        return Err(format!("There's no profile called {profile_name}."));
+    }
+    let folder = profiles_dir(home).join(profile_name);
+    std::fs::remove_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))
+}
+
 /// Copies the `.ovpn` at `source` into `~/.config/openvpn/<name>/<name>.ovpn`, with the files it names from beside it,
 /// and gives back the name. A file named by absolute path is taken only from directly beside it, and the copy names it
 /// by its name alone. A profile the helper wouldn't run is refused here, with the helper's reason, so nothing is copied
@@ -477,7 +551,7 @@ pub fn import(home: &Path, source: &Path) -> Result<String, String> {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("vpn");
-    let profile_name = name_for(stem);
+    let wanted = name_for(stem);
     let text = std::fs::read_to_string(source)
         .map_err(|error| format!("{}: {error}", source.display()))?;
     let sanitised = profile::sanitise(&text)
@@ -519,10 +593,8 @@ pub fn import(home: &Path, source: &Path) -> Result<String, String> {
         profile::rename_files(&text, |word| renamed.get(word).cloned())
             .map_err(|refusal| format!("This profile can't be used: {refusal}."))?
     };
+    let profile_name = free_name(home, &wanted)?;
     let folder = profiles_dir(home).join(&profile_name);
-    if folder.exists() {
-        return Err(format!("There's already a profile called {profile_name}."));
-    }
     let failed = |error: std::io::Error| format!("{}: {error}", folder.display());
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -785,11 +857,10 @@ mod tests {
                 login_saved: false
             }]
         );
-        // Again: there's one already.
-        assert!(
-            import(&home, &downloads.join("Office.ovpn"))
-                .unwrap_err()
-                .contains("already")
+        // Again: there's one already, so this one is numbered.
+        assert_eq!(
+            import(&home, &downloads.join("Office.ovpn")).unwrap(),
+            "office-2"
         );
 
         std::fs::write(downloads.join("evil.ovpn"), "client\nup /tmp/x.sh\n").unwrap();
@@ -864,6 +935,84 @@ mod tests {
             );
             assert!(!home.join(".config/openvpn").join(name).exists(), "{path}");
         }
+    }
+
+    #[test]
+    fn two_files_that_cut_to_one_name_are_both_imported() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let downloads = root.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        for stem in ["mycompany-manila", "mycompany-cebu", "mycompany-davao"] {
+            std::fs::write(
+                downloads.join(format!("{stem}.ovpn")),
+                "client\nremote a 1\n",
+            )
+            .unwrap();
+        }
+        let imported: Vec<String> = ["mycompany-manila", "mycompany-cebu", "mycompany-davao"]
+            .iter()
+            .map(|stem| import(&home, &downloads.join(format!("{stem}.ovpn"))).unwrap())
+            .collect();
+        assert_eq!(imported, ["mycompany", "mycompan-2", "mycompan-3"]);
+        let names: Vec<String> = profiles(&home).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["mycompan-2", "mycompan-3", "mycompany"]);
+        for name in &imported {
+            assert_eq!(name::check(name), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_profile_is_renamed_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let base = home.join(".config/openvpn");
+        for name in ["work", "home"] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(
+                base.join(name).join(format!("{name}.ovpn")),
+                "client\nca ca.crt\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(base.join("work/ca.crt"), "CA").unwrap();
+        save_login(home, "work", "me", "pw").unwrap();
+
+        rename(home, "work", "manila").unwrap();
+        assert!(!base.join("work").exists());
+        assert_eq!(
+            std::fs::read_to_string(base.join("manila/ca.crt")).unwrap(),
+            "CA"
+        );
+        assert_eq!(
+            profiles(home),
+            [
+                Profile {
+                    name: "home".into(),
+                    login_saved: false
+                },
+                Profile {
+                    name: "manila".into(),
+                    login_saved: true
+                },
+            ]
+        );
+        // A name in use, one the helper wouldn't take, or a profile that isn't there: nothing moves.
+        assert!(
+            rename(home, "manila", "home")
+                .unwrap_err()
+                .contains("already")
+        );
+        assert!(rename(home, "manila", "Bad Name").is_err());
+        assert!(rename(home, "manila", "../x").is_err());
+        assert!(rename(home, "nothere", "x").is_err());
+        assert!(base.join("manila/manila.ovpn").is_file());
+
+        remove(home, "manila").unwrap();
+        assert!(!base.join("manila").exists());
+        assert!(remove(home, "manila").is_err());
+        assert!(remove(home, "../openvpn").is_err());
+        assert_eq!(profiles(home).len(), 1);
     }
 
     #[test]

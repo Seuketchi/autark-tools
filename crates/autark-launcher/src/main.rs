@@ -138,7 +138,13 @@ struct Launcher {
     frost: Cell<bool>,
     pointer: RefCell<Pointer>,
     /// What the clipboard thread has handed over and the main loop has not taken yet.
-    copies: RefCell<Option<Arc<clipboard::Inbox<clipboard::Incoming>>>>,
+    copies: RefCell<Option<Arc<clipboard::Inbox<clipboard::Change>>>>,
+    /// Which history entry is on the clipboard, for when it is cleared.
+    held: RefCell<clipboard::Held>,
+    /// Shared with the clipboard thread: while set, copies are not read.
+    paused: Arc<AtomicBool>,
+    /// The timer that deletes the next copy to grow too old.
+    expiry: RefCell<Option<glib::SourceId>>,
     veil: Rc<Veil>,
     /// Frost: the surface that catches a click outside the panel, while it is open.
     catcher: RefCell<Option<outside::Catcher>>,
@@ -229,6 +235,8 @@ impl Launcher {
         backdrop.append(&dialog);
         window.set_child(Some(&backdrop));
 
+        let clips = clipboard::History::open(clipboard::default_dir());
+        let paused = Arc::new(AtomicBool::new(clips.paused()));
         let launcher = Rc::new(Self {
             window,
             dialog: dialog.clone(),
@@ -239,7 +247,7 @@ impl Launcher {
             browsing: Cell::new(false),
             footer,
             index: RefCell::new(Index::load()),
-            clips: RefCell::new(clipboard::History::open(clipboard::default_dir())),
+            clips: RefCell::new(clips),
             bus,
             clipping: Cell::new(false),
             hits: RefCell::default(),
@@ -254,6 +262,9 @@ impl Launcher {
             frost: Cell::new(false),
             pointer: RefCell::default(),
             copies: RefCell::default(),
+            held: RefCell::default(),
+            paused: paused.clone(),
+            expiry: RefCell::default(),
             veil,
             catcher: RefCell::default(),
             top: Cell::new(0),
@@ -301,7 +312,7 @@ impl Launcher {
         });
         // What's copied arrives from a thread of its own, which wakes the main loop when there is something: no
         // timer looks for it meanwhile.
-        let copies = clipboard::watch_clips(|| {
+        let copies = clipboard::watch_clips(paused, || {
             glib::MainContext::default().invoke(|| {
                 if let Some(launcher) = CLIPPED.with(|clipped| clipped.borrow().upgrade()) {
                     launcher.take_copies();
@@ -309,6 +320,8 @@ impl Launcher {
             });
         });
         *launcher.copies.borrow_mut() = Some(copies);
+        // Copies that grew too old while the launcher was not running go now.
+        launcher.expire();
         CLIPPED.with(|clipped| *clipped.borrow_mut() = Rc::downgrade(&launcher));
         *opener.borrow_mut() = Rc::downgrade(&launcher);
         browse.connect_clicked({
@@ -423,7 +436,8 @@ impl Launcher {
     }
 
     /// Takes what the clipboard thread handed over: a batch, of which only the latest copy is cleaned (an older one
-    /// is no longer on the clipboard).
+    /// is no longer on the clipboard). A copy the clipboard is cleared of soon after is forgotten; one held when the
+    /// clipboard empties later, most likely because its app closed, is put back on it from the history.
     fn take_copies(self: &Rc<Self>) {
         let batch = self
             .copies
@@ -431,14 +445,93 @@ impl Launcher {
             .as_ref()
             .map(|inbox| inbox.take())
             .unwrap_or_default();
-        let newest = batch.len().saturating_sub(1);
+        let newest = batch
+            .iter()
+            .rposition(|change| matches!(change, clipboard::Change::Copied(..)));
         let any = !batch.is_empty();
-        for (index, copy) in batch.into_iter().enumerate() {
-            self.arrived(copy, index == newest);
+        for (index, change) in batch.into_iter().enumerate() {
+            let step = self.held.borrow_mut().step(change);
+            match step {
+                clipboard::Step::Keep(copy) => {
+                    if let Some(id) = self.arrived(copy, Some(index) == newest) {
+                        self.held.borrow_mut().kept(id);
+                    }
+                }
+                clipboard::Step::Cleared(id) => {
+                    self.forget_cleared(&id);
+                }
+                clipboard::Step::Gone(id) => {
+                    if !self.forget_cleared(&id)
+                        && let Err(err) = clipboard::copy_clip(&self.clips.borrow(), &id, false)
+                    {
+                        eprintln!("launcher: offering the last copy again: {err}");
+                    }
+                }
+                clipboard::Step::Nothing => {}
+            }
+        }
+        if any {
+            self.expire();
         }
         if any && self.clipping.get() && self.is_open() {
             self.search();
         }
+    }
+
+    /// Forgets `id` if it was copied just now: the clipboard was cleared of it. Returns whether it went.
+    fn forget_cleared(&self, id: &str) -> bool {
+        match self.clips.borrow_mut().forget_cleared(id, clipboard::now()) {
+            Ok(gone) => {
+                if gone {
+                    self.bus.changed();
+                }
+                gone
+            }
+            Err(err) => {
+                eprintln!("launcher: saving the clipboard history: {err}");
+                false
+            }
+        }
+    }
+
+    /// Deletes the copies that have grown too old, and sets a timer for the next one. The timer is at most ten minutes
+    /// away: a sleeping laptop's timers stand still while its clock goes on.
+    fn expire(self: &Rc<Self>) {
+        let now = clipboard::now();
+        match self.clips.borrow_mut().expire(now) {
+            Ok(true) => {
+                self.bus.changed();
+                if self.clipping.get() && self.is_open() {
+                    self.search();
+                }
+            }
+            Ok(false) => {}
+            Err(err) => eprintln!("launcher: saving the clipboard history: {err}"),
+        }
+        if let Some(timer) = self.expiry.take() {
+            timer.remove();
+        }
+        let Some(due) = self.clips.borrow().next_expiry() else {
+            return;
+        };
+        let wait = due.saturating_sub(now).clamp(1, 600);
+        let launcher = Rc::downgrade(self);
+        let timer = glib::timeout_add_seconds_local_once(wait as u32, move || {
+            if let Some(launcher) = launcher.upgrade() {
+                // This timer has run, so it is not to be removed again.
+                launcher.expiry.take();
+                launcher.expire();
+            }
+        });
+        *self.expiry.borrow_mut() = Some(timer);
+    }
+
+    /// Pauses the history, or takes it up again.
+    fn set_paused(&self, paused: bool) -> Result<(), String> {
+        self.paused.store(paused, Ordering::SeqCst);
+        let saved = self.clips.borrow_mut().set_paused(paused);
+        self.clipboard_placeholder();
+        saved.map_err(|err| format!("the pause holds until the launcher restarts: {err}"))
     }
 
     fn toggle(self: &Rc<Self>) {
@@ -626,11 +719,23 @@ impl Launcher {
         }
         self.leave_apps();
         self.clipping.set(true);
-        self.entry
-            .set_placeholder_text(Some("Search the clipboard · ⇧↵ plain · ^P pin · ^D forget"));
+        self.clipboard_placeholder();
         self.entry.set_text("");
         self.search();
         self.entry.grab_focus();
+    }
+
+    /// What the field says on the clipboard history: how to use it, or that copies are not being kept.
+    fn clipboard_placeholder(&self) {
+        if !self.clipping.get() {
+            return;
+        }
+        self.entry
+            .set_placeholder_text(Some(if self.clips.borrow().paused() {
+                "History paused: new copies are not kept · ^P pin · ^D forget"
+            } else {
+                "Search the clipboard · ⇧↵ plain · ^P pin · ^D forget"
+            }));
     }
 
     /// Back to searching apps, files and actions.
@@ -644,7 +749,7 @@ impl Launcher {
     /// A copy has arrived. A link with tracking parameters is cleaned (Clean URL, see `url_clean`) when it is the latest copy:
     /// on its own, so that what the history keeps and what is on the clipboard is the clean link, or after a question in a
     /// notification; `off` leaves it.
-    fn arrived(self: &Rc<Self>, copy: clipboard::Incoming, latest: bool) {
+    fn arrived(self: &Rc<Self>, copy: clipboard::Incoming, latest: bool) -> Option<String> {
         if latest
             && let clipboard::Incoming::Text(text) = &copy
             && let mode = url_clean::Settings::load().clean_url
@@ -661,7 +766,7 @@ impl Launcher {
                 url_clean::Mode::Off => {}
             }
         }
-        self.remember(copy);
+        self.remember(copy)
     }
 
     /// Asks in a notification whether to clean the link `original`; if so, and the clipboard still holds it, puts the clean
@@ -688,15 +793,21 @@ impl Launcher {
         });
     }
 
-    /// Keeps a copy at the front of the history, once however many times it's copied.
-    fn remember(&self, copy: clipboard::Incoming) {
+    /// Keeps a copy at the front of the history, once however many times it's copied. Returns its id when it is kept.
+    fn remember(&self, copy: clipboard::Incoming) -> Option<String> {
         if let clipboard::Incoming::Text(text) = &copy {
             self.last_copy.replace(text.clone());
         }
         match self.clips.borrow_mut().add(copy, clipboard::now()) {
-            Ok(Some(_)) => self.bus.changed(),
-            Ok(None) => {}
-            Err(err) => eprintln!("launcher: saving the clipboard history: {err}"),
+            Ok(Some(id)) => {
+                self.bus.changed();
+                Some(id)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                eprintln!("launcher: saving the clipboard history: {err}");
+                None
+            }
         }
     }
 
@@ -707,6 +818,8 @@ impl Launcher {
         let nothing = |done: Result<(), String>| done.map(|()| String::new());
         let (reply, answer, changes) = match request {
             Request::List(reply) => (reply, Ok(self.clips.borrow().listing()), false),
+            Request::Paused(reply) => (reply, Ok(self.clips.borrow().paused().to_string()), false),
+            Request::SetPaused(paused, reply) => (reply, nothing(self.set_paused(paused)), true),
             Request::Copy(id, reply) => (
                 reply,
                 nothing(clipboard::copy_clip(&self.clips.borrow(), &id, false)),
@@ -745,6 +858,7 @@ impl Launcher {
         };
         if changes {
             self.bus.changed();
+            self.expire();
             if self.clipping.get() && self.is_open() {
                 self.search();
             }
@@ -808,6 +922,7 @@ impl Launcher {
             eprintln!("launcher: pinning: {err}");
         }
         self.bus.changed();
+        self.expire();
         self.search();
         let moved = self
             .hits

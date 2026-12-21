@@ -271,6 +271,42 @@ fn openvpns_own_failure_is_the_reason_it_stopped() {
 }
 
 #[test]
+fn text_from_the_server_that_isnt_utf8_doesnt_stop_the_reading() {
+    // fake_openvpn sends a line that isn't UTF-8 first if the profile's server is `garbled.invalid`. Read strictly, it
+    // ended the reading: no question reached the person, and the tunnel couldn't be stopped.
+    let s = setup(
+        "client\nremote garbled.invalid 1194\nca ca.crt\nauth-user-pass\nstatic-challenge \"Enter code\" 1\n",
+        Path::new("/bin/sh"),
+    );
+    s.manager.connect(s.uid, &s.home, "work", ":1.42").unwrap();
+    wait_for(&s.events, "NeedsInput", |e| {
+        matches!(e, Event::NeedsInput { .. })
+    });
+    s.manager.answer(s.uid, "work", &["123".into()]).unwrap();
+    wait_for(&s.events, "connected", state_is(State::Connected));
+    s.manager.disconnect(s.uid, "work").unwrap();
+    assert_eq!(ended(&s.events), "");
+    assert!(s.manager.idle());
+}
+
+#[test]
+fn an_openvpn_that_stops_talking_is_stopped() {
+    // fake_openvpn closes its socket and runs on for a minute if the profile's server is `mute.invalid`. Nothing
+    // could stop it then, so the helper does, at once, and says why.
+    let s = setup(
+        "client\nremote mute.invalid 1194\nauth-user-pass\n",
+        Path::new("/bin/sh"),
+    );
+    s.manager.connect(s.uid, &s.home, "work", ":1.42").unwrap();
+    assert_eq!(
+        ended(&s.events),
+        "openvpn stopped answering, so it was stopped"
+    );
+    assert!(s.manager.idle());
+    assert!(!s.run.join("work").exists());
+}
+
+#[test]
 fn files_named_by_absolute_path_in_the_profiles_folder_are_read() {
     let s = setup(PROFILE, Path::new("/bin/sh"));
     let folder = s.home.join(".config/openvpn/work");

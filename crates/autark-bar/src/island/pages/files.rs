@@ -660,6 +660,8 @@ struct Page {
     selection: RefCell<Selection>,
     /// The pile that is open, if one is.
     open_pile: Cell<Option<u64>>,
+    /// Whether the page is shown. The card asks on every render, and only a change reads the shelf and builds the tiles.
+    active: Cell<bool>,
     thumbs: RefCell<HashMap<String, gdk::Texture>>,
     on_event: RefCell<Option<Tell>>,
     me: std::rc::Weak<Page>,
@@ -748,6 +750,7 @@ impl Page {
             store: RefCell::new(store),
             selection: RefCell::default(),
             open_pile: Cell::new(None),
+            active: Cell::new(false),
             thumbs: RefCell::default(),
             on_event: RefCell::default(),
         });
@@ -1472,6 +1475,9 @@ impl ModulePage for Page {
     }
 
     fn set_active(&self, active: bool) {
+        if self.active.replace(active) == active {
+            return;
+        }
         if active {
             // Another page (Downloads) may have put something on the shelf since.
             *self.store.borrow_mut() = Store::load(&self.path);

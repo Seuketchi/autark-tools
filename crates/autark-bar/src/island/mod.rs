@@ -531,8 +531,9 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     window.add_controller(keys);
     wire_hooks(&ui);
 
-    // The program that holds the machine awake does not outlive the bar when it quits. (A SIGTERM that kills the process
-    // outright does not run this; handling it needs glib-unix, which is not a dependency of this crate.)
+    // The program that holds the machine awake does not outlive the bar when it quits. A bar that is killed or crashes
+    // does not run this; then the kernel ends the program, which asked to be told of its parent's death (see
+    // autark-keep-awake).
     let shutdown = app.connect_shutdown({
         let ui = Rc::downgrade(&ui);
         move |_| {
@@ -962,9 +963,10 @@ fn render(ui: &Rc<Ui>) {
     if live.media {
         ui.signs.set_app(&core.media.desktop, &core.media.identity);
     }
-    // Only an agent at work pulses; the wave steps on the beat; a hold (or anything else) is still.
-    set_pulse(ui, live.agents);
-    set_beat(ui, live.needs_beat());
+    // Only an agent at work pulses; the wave steps on the beat; a hold (or anything else) is still. Under a full-screen
+    // window nothing moves: the notch is all but clear there, and each step would still be a frame.
+    set_pulse(ui, live.agents && !covered);
+    set_beat(ui, live.needs_beat() && !covered);
     if view.mode == Mode::Expanded {
         // The body comes in a third of the way into the move, from nothing when the card was closed.
         if !ui.body.is_visible() {
@@ -986,14 +988,16 @@ fn render(ui: &Rc<Ui>) {
             page.set_active(false);
         }
     }
+    let holding = core.keep.active();
+    // Let go of the core before the notch moves: with motion off it settles at once, inside `place`, and what runs at the
+    // settle may render again (see `connect_settled`).
+    drop(core);
     // Covered, the notch stays small and unseen, so that the strip at the top is all that listens.
     if covered {
         place(ui, Mode::Rest, false);
     } else {
         place(ui, view.mode, banner.is_some());
     }
-    let holding = core.keep.active();
-    drop(core);
     if ui.hold_told.replace(Some(holding)) != Some(holding) {
         for (_, page) in &ui.card.pages {
             page.keep_awake_changed(holding);
