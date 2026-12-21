@@ -93,7 +93,6 @@ pub fn note(text: &str) -> gtk::Label {
     label
 }
 
-/// A switch that calls `changed` when flipped by hand.
 /// A value shown at a row's end, right-aligned and selectable.
 pub fn value(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
@@ -105,22 +104,84 @@ pub fn value(text: &str) -> gtk::Label {
     label
 }
 
-pub fn switch(on: bool, changed: impl Fn(bool) + 'static) -> gtk::Switch {
+/// What a switch's `changed` gives back: nothing, or whether the change went through.
+pub trait Taken {
+    fn taken(&self) -> bool;
+}
+
+impl Taken for () {
+    fn taken(&self) -> bool {
+        true
+    }
+}
+
+impl Taken for bool {
+    fn taken(&self) -> bool {
+        *self
+    }
+}
+
+/// Reports `result` and says whether it went through: what a switch that saves gives back.
+pub fn kept(result: Result<(), String>, report: impl Fn(Result<(), String>)) -> bool {
+    let ok = result.is_ok();
+    report(result);
+    ok
+}
+
+/// A switch that calls `changed` when flipped by hand. When `changed` says the change didn't go through (a file that
+/// couldn't be saved), the switch goes back, so it never shows a setting that isn't so.
+pub fn switch<T: Taken>(on: bool, changed: impl Fn(bool) -> T + 'static) -> gtk::Switch {
     let switch = gtk::Switch::new();
     switch.set_active(on);
     switch.set_valign(gtk::Align::Center);
-    switch.connect_state_set(move |_, on| {
-        changed(on);
+    let undoing = Rc::new(std::cell::Cell::new(false));
+    switch.connect_state_set(move |switch, on| {
+        if undoing.get() {
+            return gtk::glib::Propagation::Proceed;
+        }
+        if !changed(on).taken() {
+            // Once this flip is over; flipping back changes nothing.
+            let (switch, undoing) = (switch.downgrade(), undoing.clone());
+            gtk::glib::idle_add_local_once(move || {
+                if let Some(switch) = switch.upgrade() {
+                    undoing.set(true);
+                    switch.set_active(!on);
+                    undoing.set(false);
+                }
+            });
+        }
         gtk::glib::Propagation::Proceed
     });
     switch
 }
 
-/// A drop-down of `(value, label)` choices with `current` selected.
-pub fn choice(
+/// Puts a pane's error line right under its title, and scrolls up to it whenever it shows, so a failed change is
+/// seen even from the bottom of a long pane.
+pub fn status_at_top(column: &gtk::Box, status: &gtk::Label) {
+    if status.parent().is_some() {
+        status.unparent();
+    }
+    column.insert_child_after(status, column.first_child().as_ref());
+    let show = |status: &gtk::Label| {
+        if !status.is_visible() {
+            return;
+        }
+        if let Some(scrolled) = status
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        {
+            scrolled.vadjustment().set_value(0.0);
+        }
+    };
+    status.connect_visible_notify(show);
+    status.connect_label_notify(show);
+}
+
+/// A drop-down of `(value, label)` choices with `current` selected. What `changed` gives back is not used.
+pub fn choice<T>(
     options: &[(&str, &str)],
     current: &str,
-    changed: impl Fn(&str) + 'static,
+    changed: impl Fn(&str) -> T + 'static,
 ) -> gtk::DropDown {
     let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
     let dropdown = gtk::DropDown::from_strings(&labels);
@@ -131,17 +192,17 @@ pub fn choice(
     let values: Vec<String> = options.iter().map(|(value, _)| value.to_string()).collect();
     dropdown.connect_selected_notify(move |dropdown| {
         if let Some(value) = values.get(dropdown.selected() as usize) {
-            changed(value);
+            let _ = changed(value);
         }
     });
     dropdown
 }
 
 /// Buttons in a pill, one pressed at a time.
-pub fn segmented(
+pub fn segmented<T>(
     options: &[(&str, &str)],
     current: &str,
-    changed: impl Fn(&str) + 'static,
+    changed: impl Fn(&str) -> T + 'static,
 ) -> gtk::Box {
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.add_css_class("segmented");
@@ -155,7 +216,7 @@ pub fn segmented(
         let (value, changed) = (value.to_string(), changed.clone());
         button.connect_toggled(move |button| {
             if button.is_active() {
-                changed(&value);
+                let _ = changed(&value);
             }
         });
         first.get_or_insert(button.clone());
@@ -258,22 +319,80 @@ pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) ->
     entry
 }
 
+/// A call waiting to run, and its timer.
+type Waiting = Option<(gtk::glib::SourceId, Box<dyn FnOnce()>)>;
+
 /// Runs only the last of a burst of calls, `delay` after it: a slider's moves become one write.
 #[derive(Clone, Default)]
-pub struct Debounce(Rc<std::cell::RefCell<Option<gtk::glib::SourceId>>>);
+pub struct Debounce(Rc<std::cell::RefCell<Waiting>>);
 
 impl Debounce {
-    pub fn run(&self, delay: std::time::Duration, run: impl FnOnce() + 'static) {
-        if let Some(pending) = self.0.borrow_mut().take() {
+    /// One whose waiting call is made at once when the window closes (see [`flush_pending`]): for saves, so a
+    /// change made just before closing isn't lost.
+    pub fn saving() -> Self {
+        let debounce = Self::default();
+        let slot = Rc::downgrade(&debounce.0);
+        on_close(move || {
+            if let Some(slot) = slot.upgrade() {
+                Debounce(slot).flush();
+            }
+        });
+        debounce
+    }
+
+    pub fn run<T>(&self, delay: std::time::Duration, run: impl FnOnce() -> T + 'static) {
+        if let Some((pending, _)) = self.0.borrow_mut().take() {
             pending.remove();
         }
         let slot = self.0.clone();
         let id = gtk::glib::timeout_add_local_once(delay, move || {
-            slot.borrow_mut().take();
-            run();
+            // It has fired, so its timer is not there to remove.
+            let waiting = slot.borrow_mut().take();
+            if let Some((_, run)) = waiting {
+                run();
+            }
         });
-        *self.0.borrow_mut() = Some(id);
+        *self.0.borrow_mut() = Some((
+            id,
+            Box::new(move || {
+                let _ = run();
+            }),
+        ));
     }
+
+    /// Makes the waiting call now, if there is one.
+    pub fn flush(&self) {
+        let waiting = self.0.borrow_mut().take();
+        if let Some((id, run)) = waiting {
+            id.remove();
+            run();
+        }
+    }
+}
+
+thread_local! {
+    /// What to put through before the window goes: the pending saves.
+    static ON_CLOSE: std::cell::RefCell<Vec<Box<dyn Fn()>>> = std::cell::RefCell::default();
+}
+
+/// Has `flush` run when the window closes.
+pub fn on_close(flush: impl Fn() + 'static) {
+    ON_CLOSE.with(|all| all.borrow_mut().push(Box::new(flush)));
+}
+
+/// Puts every pending save through at once: the window is closing, and a timer would never fire.
+pub fn flush_pending() {
+    let all = ON_CLOSE.with(|all| std::mem::take(&mut *all.borrow_mut()));
+    for flush in &all {
+        flush();
+    }
+    // Kept for the next window, if the app stays.
+    ON_CLOSE.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let added = std::mem::take(&mut *kept);
+        *kept = all;
+        kept.extend(added);
+    });
 }
 
 /// Rebuilds a page's `containers` with `build`, giving keyboard focus back to the control of the same widget
@@ -319,4 +438,75 @@ fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     }
     std::iter::successors(root.first_child(), |child| child.next_sibling())
         .find_map(|child| named(&child, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn closing_puts_a_waiting_save_through_once() {
+        let context = gtk::glib::MainContext::default();
+        let _owner = context.acquire().expect("the main context");
+        let saves = Rc::new(Cell::new(0));
+        let debounce = Debounce::saving();
+        debounce.run(std::time::Duration::from_secs(60), {
+            let saves = saves.clone();
+            move || saves.set(saves.get() + 1)
+        });
+        flush_pending();
+        assert_eq!(saves.get(), 1);
+        // The timer is gone with it, and a second close has nothing left to do.
+        flush_pending();
+        while context.iteration(false) {}
+        assert_eq!(saves.get(), 1);
+        // A plain one (a refresh, say) waits for its timer.
+        let plain = Debounce::default();
+        plain.run(std::time::Duration::from_millis(1), {
+            let saves = saves.clone();
+            move || saves.set(saves.get() + 10)
+        });
+        flush_pending();
+        assert_eq!(saves.get(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        while context.iteration(false) {}
+        assert_eq!(saves.get(), 11);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_switch_whose_change_failed_goes_back_and_the_error_shows_at_the_top() {
+        gtk::init().expect("a display");
+        let context = gtk::glib::MainContext::default();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let switch = switch(false, {
+            let calls = calls.clone();
+            move |on| {
+                calls.borrow_mut().push(on);
+                kept(Err("power.toml isn't valid TOML".into()), |_| {})
+            }
+        });
+        switch.set_active(true);
+        while context.iteration(false) {}
+        assert!(!switch.is_active(), "it went back");
+        assert!(!switch.state());
+        // Going back saved nothing.
+        assert_eq!(*calls.borrow(), [true]);
+
+        // One that saves stays.
+        let fine = super::switch(false, |_| kept(Ok(()), |_| {}));
+        fine.set_active(true);
+        while context.iteration(false) {}
+        assert!(fine.is_active());
+
+        let (_page, column) = page();
+        column.append(&title("Power", None));
+        column.append(&note("a row"));
+        let status = note("");
+        column.append(&status);
+        status_at_top(&column, &status);
+        let second = column.first_child().and_then(|first| first.next_sibling());
+        assert_eq!(second.as_ref(), Some(status.upcast_ref::<gtk::Widget>()));
+    }
 }

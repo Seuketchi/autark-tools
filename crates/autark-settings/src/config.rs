@@ -160,6 +160,61 @@ fn load(user: &Path, system: &Path) -> Result<DocumentMut, String> {
     })
 }
 
+/// The config files with a mistake in them, as lines to show: Settings reads such a file as empty and won't save
+/// over it, and the tools use their defaults, so the owner has to be told. Looks at the user's `autark` folder
+/// and at `wayfire.ini`.
+pub fn problems() -> Vec<String> {
+    let folder = path("theme")
+        .parent()
+        .map(Path::to_owned)
+        .unwrap_or_default();
+    problems_in(&folder, &crate::wayfire::ini_path())
+}
+
+/// "power.toml has a mistake on line 2: …", or `None` when it parses (or is gone).
+fn mistake(file: &Path) -> Option<String> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("{} can't be read: {error}.", file.display())),
+    };
+    let error = text.parse::<DocumentMut>().err()?;
+    let line = error
+        .span()
+        .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+    let at = line
+        .map(|line| format!(" on line {line}"))
+        .unwrap_or_default();
+    Some(format!(
+        "{} has a mistake{at}: {}. Until it is fixed, what is shown here are the defaults and changes to it aren't saved.",
+        file.display(),
+        error.message().trim_end().trim_end_matches('.')
+    ))
+}
+
+fn problems_in(folder: &Path, ini: &Path) -> Vec<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "toml")
+        })
+        .collect();
+    files.sort();
+    let mut problems: Vec<String> = files.iter().filter_map(|file| mistake(file)).collect();
+    match std::fs::read_to_string(ini) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => problems.push(format!(
+            "{} can't be read ({error}), so keyboard, mouse and shortcut changes can't be saved.",
+            ini.display()
+        )),
+        _ => {}
+    }
+    problems
+}
+
 /// Reads, changes and writes one file. A file that doesn't parse stays as it is and the error comes back.
 pub fn edit(name: &str, change: impl FnOnce(&mut DocumentMut)) -> Result<(), String> {
     let mut document = load(&path(name), Path::new(&format!("/etc/autark/{name}.toml")))?;
@@ -205,6 +260,26 @@ mod tests {
             document.to_string(),
             "battery = { screen_off = 3, dim = true } # short\n"
         );
+    }
+
+    #[test]
+    fn broken_files_are_listed_with_their_line() {
+        let dir = folder("problems");
+        std::fs::write(dir.join("dock.toml"), "size = 48\n").unwrap();
+        std::fs::write(dir.join("power.toml"), "[battery]\nsleep = \"5\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not = = toml").unwrap();
+        let ini = dir.join("wayfire.ini");
+        assert_eq!(problems_in(&dir, &ini).len(), 1);
+        let problem = &problems_in(&dir, &ini)[0];
+        assert!(
+            problem.contains("power.toml") && problem.contains("line 2"),
+            "{problem}"
+        );
+
+        std::fs::write(&ini, b"[core]\nplugins = caf\xe9\n").unwrap();
+        let problems = problems_in(&dir, &ini);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[1].contains("wayfire.ini"), "{problems:?}");
     }
 
     /// A fresh folder for one test.

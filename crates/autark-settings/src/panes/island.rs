@@ -33,9 +33,11 @@ pub fn build() -> gtk::Widget {
                     None => config::remove_in(document, key),
                 });
                 status.set_visible(result.is_err());
+                let kept = result.is_ok();
                 if let Err(error) = result {
                     status.set_label(&error);
                 }
+                kept
             },
         )
     };
@@ -52,7 +54,7 @@ pub fn build() -> gtk::Widget {
     let value = ui::value(&format!("{height} px"));
     value.set_width_chars(6);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let debounce = ui::Debounce::default();
+    let debounce = ui::Debounce::saving();
     line.append(&ui::slider(
         AGENTS_HEIGHT.0 as f64,
         AGENTS_HEIGHT.1 as f64,
@@ -178,7 +180,7 @@ pub fn build() -> gtk::Widget {
     );
     tiles.set_wrap(true);
     column.append(&tiles);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

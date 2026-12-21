@@ -30,7 +30,7 @@ pub fn build() -> gtk::Widget {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&body, &status);
     column.append(&body);
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

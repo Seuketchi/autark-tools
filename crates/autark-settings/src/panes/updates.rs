@@ -150,7 +150,7 @@ pub fn build() -> gtk::Widget {
     column.append(&ui::note(
         "Many of the advisories listed are for versions older than the one installed, so a count isn't a sign something is wrong. Installing needs the package recipes in /usr/src/autark/scripts/pkg.",
     ));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

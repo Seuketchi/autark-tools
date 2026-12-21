@@ -79,9 +79,10 @@ pub fn build() -> gtk::Widget {
     ] {
         let report = report.clone();
         let switch = ui::switch(config::get_bool(&theme, key).unwrap_or(false), move |on| {
-            report(config::edit("theme", |document| {
-                config::set_in(document, key, on)
-            }))
+            ui::kept(
+                config::edit("theme", |document| config::set_in(document, key, on)),
+                &*report,
+            )
         });
         seeing.append(&ui::row(label, Some(note), &switch));
     }
@@ -91,7 +92,7 @@ pub fn build() -> gtk::Widget {
         .or_else(|| wayfire::get("input/cursor_size"))
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(24.0);
-    let debounce = ui::Debounce::default();
+    let debounce = ui::Debounce::saving();
     let shown = ui::value(&format!("{} px", cursor.round()));
     shown.set_width_chars(6);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -138,7 +139,7 @@ pub fn build() -> gtk::Widget {
         None,
         &window_keys(&option),
     ));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 
@@ -168,9 +169,12 @@ fn magnifier(
     let switch = ui::switch(on, {
         let (keys, speeds) = (keys.clone(), speeds.clone());
         move |on| {
-            keys.set_sensitive(on);
-            speeds.set_sensitive(on);
-            report(wayfire::set_plugin("zoom", on))
+            let kept = ui::kept(wayfire::set_plugin("zoom", on), &*report);
+            if kept {
+                keys.set_sensitive(on);
+                speeds.set_sensitive(on);
+            }
+            kept
         }
     });
     switch.update_property(&[gtk::accessible::Property::Label("Zoom the screen")]);

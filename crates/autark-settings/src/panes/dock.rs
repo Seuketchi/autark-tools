@@ -40,9 +40,10 @@ pub fn build() -> gtk::Widget {
     let set = {
         let report = report.clone();
         move |key: &'static str, value: toml_edit::Value| {
-            report(config::edit("dock", |document| {
-                config::set_in(document, key, value)
-            }))
+            ui::kept(
+                config::edit("dock", |document| config::set_in(document, key, value)),
+                &report,
+            )
         }
     };
 
@@ -55,7 +56,7 @@ pub fn build() -> gtk::Widget {
     value.add_css_class("value");
     value.set_width_chars(6);
     value.set_xalign(1.0);
-    let debounce = ui::Debounce::default();
+    let debounce = ui::Debounce::saving();
     line.append(&ui::slider(32.0, 80.0, 1.0, size as f64, "", "", {
         let (value, set) = (value.clone(), set.clone());
         move |size| {
@@ -104,7 +105,7 @@ pub fn build() -> gtk::Widget {
         move |on| {
             let mut document = config::read_path(&widgets);
             config::set_in(&mut document, "desktop", on);
-            report(config::write_path(&widgets, &document));
+            ui::kept(config::write_path(&widgets, &document), &report)
         }
     });
     desktop.append(&ui::row(
@@ -133,6 +134,6 @@ pub fn build() -> gtk::Widget {
         &edit,
     ));
     column.append(&ui::section("Desktop", None, &desktop));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }

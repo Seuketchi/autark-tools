@@ -130,7 +130,7 @@ pub fn build() -> gtk::Widget {
         }),
     ));
     column.append(&ui::section("More", None, &more));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

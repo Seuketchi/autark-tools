@@ -107,7 +107,7 @@ pub fn build() -> gtk::Widget {
         ));
     }
     column.append(&ui::section("Shortcuts", None, &terminal));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

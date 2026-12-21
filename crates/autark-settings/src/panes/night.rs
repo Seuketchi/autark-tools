@@ -61,7 +61,7 @@ pub fn build() -> gtk::Box {
         sun_note: RefCell::default(),
         now: RefCell::default(),
         syncing: Cell::new(false),
-        debounce: ui::Debounce::default(),
+        debounce: ui::Debounce::saving(),
     });
     night.rows();
     glib::spawn_future_local(watch(night));

@@ -59,7 +59,7 @@ pub fn build() -> gtk::Widget {
     ));
     column.append(&ui::section("Language", None, &group));
     column.append(&ui::note("Only languages the system has generated are listed. Adding one means generating its locale as root."));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 

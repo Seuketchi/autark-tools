@@ -57,9 +57,10 @@ pub fn build() -> gtk::Widget {
     let set = {
         let report = report.clone();
         move |key: &'static str, value: toml_edit::Value| {
-            report(config::edit("terminal", |document| {
-                config::set_in(document, key, value)
-            }))
+            ui::kept(
+                config::edit("terminal", |document| config::set_in(document, key, value)),
+                &report,
+            )
         }
     };
 
@@ -181,7 +182,7 @@ pub fn build() -> gtk::Widget {
     });
     colours.append(&ui::row("Reset", Some("Leave a field empty to use the theme's colour; the sixteen colours can be set with `palette` in terminal.toml"), &reset));
     column.append(&ui::section("Colours", None, &colours));
-    column.append(&status);
+    ui::status_at_top(&column, &status);
     page.upcast()
 }
 
@@ -191,14 +192,14 @@ fn slider_row(
     value: f64,
     (min, max, step): (f64, f64, f64),
     show: impl Fn(f64) -> String + 'static,
-    write: impl Fn(f64) + Clone + 'static,
+    write: impl Fn(f64) -> bool + Clone + 'static,
 ) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let shown = gtk::Label::new(Some(&show(value)));
     shown.add_css_class("value");
     shown.set_width_chars(6);
     shown.set_xalign(1.0);
-    let debounce = ui::Debounce::default();
+    let debounce = ui::Debounce::saving();
     line.append(&ui::slider(min, max, step, value, "", "", {
         let shown = shown.clone();
         move |value| {

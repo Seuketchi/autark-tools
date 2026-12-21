@@ -69,7 +69,7 @@ pub fn build() -> gtk::Widget {
     let rate: f64 = value("kb_repeat_rate", "40").parse().unwrap_or(40.0);
     let repeat = ui::slider(10.0, 60.0, 1.0, rate, "Slow", "Fast", {
         let keyboard = keyboard.clone();
-        let later = ui::Debounce::default();
+        let later = ui::Debounce::saving();
         move |rate| {
             let keyboard = keyboard.clone();
             later.run(std::time::Duration::from_millis(250), move || {
@@ -89,7 +89,7 @@ pub fn build() -> gtk::Widget {
         "Short",
         {
             let keyboard = keyboard.clone();
-            let later = ui::Debounce::default();
+            let later = ui::Debounce::saving();
             move |position| {
                 let keyboard = keyboard.clone();
                 // In the slider's steps of 50 ms, which a click between them doesn't keep to.
@@ -122,7 +122,7 @@ pub fn build() -> gtk::Widget {
         &keyboard.shortcuts,
     ));
     keyboard.show_shortcuts();
-    column.append(&keyboard.status);
+    ui::status_at_top(&column, &keyboard.status);
     page.upcast()
 }
 
