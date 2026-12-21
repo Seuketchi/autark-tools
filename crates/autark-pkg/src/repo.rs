@@ -5,7 +5,6 @@
 //! every download against its keys exactly as it checks an archive it built.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::archive::{self, PkgInfo};
@@ -71,15 +70,14 @@ pub fn prebuilt(config: &Config, name: &str, version: &str) -> Result<Option<Pat
 
 /// Downloads `url` to `path`; false when the server says there is no such file.
 fn download(url: &str, path: &Path) -> Result<bool> {
-    let response = match ureq::get(url).call() {
+    let response = match fetch::agent().get(url).call() {
         Ok(response) => response,
         Err(ureq::Error::StatusCode(404)) => return Ok(false),
         Err(error) => return fail(format!("{url}: {error}")),
     };
-    let mut reader = response.into_body().into_reader();
-    let mut file = std::fs::File::create(path).ctx(path)?;
-    std::io::copy(&mut reader, &mut file).ctx(url)?;
-    file.flush().ctx(path)?;
+    let reader = response.into_body().into_reader();
+    let file = std::fs::File::create(path).ctx(path)?;
+    fetch::copy_watched(reader, file, fetch::STALL).ctx(url)?;
     Ok(true)
 }
 
@@ -179,7 +177,7 @@ pub fn password(prompt: &str, file: Option<&Path>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     fn scratch(name: &str) -> PathBuf {
