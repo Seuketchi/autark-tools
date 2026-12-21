@@ -101,6 +101,7 @@ impl Default for Part {
     fn default() -> Self {
         let rename_entry = gtk::Entry::new();
         rename_entry.set_width_chars(24);
+        crate::speak::name(&rename_entry, "New name");
         let rename = gtk::Popover::builder().child(&rename_entry).build();
         Self {
             history: Default::default(),
