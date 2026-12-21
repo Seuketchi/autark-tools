@@ -48,6 +48,10 @@ pub struct Monitor {
     selected: RefCell<Option<String>>,
     expanded: RefCell<HashSet<String>>,
     widgets: RefCell<Option<Widgets>>,
+    /// The Ports tab's list, read off the main thread: reading it walks every open file of every process.
+    ports: RefCell<Vec<crate::ports::Entry>>,
+    ports_busy: Cell<bool>,
+    ports_at: Cell<Option<std::time::Instant>>,
 }
 
 struct Widgets {
@@ -75,6 +79,9 @@ impl Monitor {
             selected: RefCell::default(),
             expanded: RefCell::default(),
             widgets: RefCell::default(),
+            ports: RefCell::default(),
+            ports_busy: Cell::new(false),
+            ports_at: Cell::new(None),
         });
         let weak = Rc::downgrade(&monitor);
         crate::stats::follow(move |event| {
@@ -325,18 +332,25 @@ impl Monitor {
         window
     }
 
+    /// Shows the latest. What is built goes into fresh boxes first, then onto the window's own rows, where a row that is
+    /// still there is kept and only its text changes: a click or the keyboard focus on it outlives the update.
     fn refresh(self: &Rc<Self>) {
         let widgets = self.widgets.borrow();
         let Some(w) = widgets.as_ref() else { return };
+        let out = Fresh::default();
+        self.fill(w, &out);
+        patch(&w.rows, &out.rows);
+        patch(&w.columns, &out.columns);
+        patch(&w.cards, &out.cards);
+    }
+
+    fn fill(self: &Rc<Self>, w: &Widgets, out: &Fresh) {
         let snapshot = self.snapshot.borrow();
         let tab = self.tab.get();
 
-        clear(&w.rows);
-        clear(&w.columns);
-        clear(&w.cards);
         w.footer.set_visible(tab != Tab::Ports);
         if tab == Tab::Ports {
-            self.ports_rows(w, snapshot.as_ref());
+            self.ports_rows(w, out, snapshot.as_ref());
             return;
         }
         let Some(snapshot) = snapshot.as_ref() else {
@@ -347,7 +361,7 @@ impl Monitor {
                 .unwrap_or_else(|| "Waiting for autark-stats…".to_owned());
             let label = gtk::Label::new(Some(&text));
             label.add_css_class("empty");
-            w.rows.append(&label);
+            out.rows.append(&label);
             return;
         };
         let processes: usize = snapshot.apps.iter().map(|app| app.processes.len()).sum();
@@ -374,7 +388,7 @@ impl Monitor {
                 .xalign(1.0)
                 .width_request(*width)
                 .build();
-            w.columns.append(&header);
+            out.columns.append(&header);
         }
 
         if tab == Tab::Network {
@@ -390,14 +404,14 @@ impl Monitor {
                     bar: None,
                 },
             ];
-            w.rows
+            out.rows
                 .append(&self.row(None, "All network interfaces", None, cells, false));
             let note = gtk::Label::builder()
                 .label("Per-app network needs a kernel probe; it comes after the first release.")
                 .xalign(0.0)
                 .build();
             note.add_css_class("note");
-            w.rows.append(&note);
+            out.rows.append(&note);
         } else {
             let query = w.search.text().to_lowercase();
             let total_cpu: f64 = snapshot.apps.iter().map(|app| app.cpu).sum();
@@ -465,7 +479,7 @@ impl Monitor {
                 };
                 let open = self.expanded.borrow().contains(&app.id);
                 let flag = self.history.borrow().flag(&app.id);
-                w.rows
+                out.rows
                     .append(&self.row(Some(app), &app.name, flag.as_deref(), cells, open));
                 if open {
                     for process in &app.processes {
@@ -511,7 +525,7 @@ impl Monitor {
                                 cell(String::new(), 100),
                             ],
                         };
-                        w.rows
+                        out.rows
                             .append(&process_row(&process.name, process.pid, cells));
                     }
                 }
@@ -523,12 +537,12 @@ impl Monitor {
         w.chart_caption.set_label(&caption);
         w.chart.queue_draw();
         for (title, big, lines, meter) in self.cards(snapshot) {
-            w.cards.append(&card(&title, &big, &lines, meter));
+            out.cards.append(&card(&title, &big, &lines, meter));
         }
     }
 
     /// The Ports tab: what listens, and the app behind each port with a Stop.
-    fn ports_rows(self: &Rc<Self>, w: &Widgets, snapshot: Option<&Snapshot>) {
+    fn ports_rows(self: &Rc<Self>, w: &Widgets, out: &Fresh, snapshot: Option<&Snapshot>) {
         w.first_column.set_label("APP");
         for (label, width) in [("Port", 90), ("Protocol", 90), ("Address", 160), ("", 90)] {
             let header = gtk::Label::builder()
@@ -536,7 +550,7 @@ impl Monitor {
                 .xalign(1.0)
                 .width_request(width)
                 .build();
-            w.columns.append(&header);
+            out.columns.append(&header);
         }
         let root = crate::ports::proc_root();
         let query = w.search.text().to_lowercase();
@@ -556,8 +570,12 @@ impl Monitor {
                 })
                 .unwrap_or_else(|| "—".to_owned())
         };
-        let entries: Vec<(crate::ports::Entry, String)> = crate::ports::list(&root)
-            .into_iter()
+        self.load_ports(root.clone());
+        let entries: Vec<(crate::ports::Entry, String)> = self
+            .ports
+            .borrow()
+            .iter()
+            .cloned()
             .map(|entry| {
                 let name = entry.pid.map_or_else(|| "—".to_owned(), &named);
                 (entry, name)
@@ -572,15 +590,24 @@ impl Monitor {
             .set_label(&format!("{} listening ports", entries.len()));
         if entries.is_empty() {
             let note = gtk::Label::builder()
-                .label("Nothing is listening")
+                .label(if self.ports_busy.get() && self.ports.borrow().is_empty() {
+                    "Looking…"
+                } else {
+                    "Nothing is listening"
+                })
                 .xalign(0.0)
                 .build();
             note.add_css_class("note");
-            w.rows.append(&note);
+            out.rows.append(&note);
         }
         for (entry, name) in entries {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.add_css_class("row");
+            // Its Stop is for this pid: a row with another is another row.
+            row.set_widget_name(&format!(
+                "port:{:?}:{}:{:?}",
+                entry.pid, entry.port, entry.proto
+            ));
             let label = gtk::Label::builder()
                 .label(&name)
                 .xalign(0.0)
@@ -622,8 +649,34 @@ impl Monitor {
             }
             holder.append(&stop);
             row.append(&holder);
-            w.rows.append(&row);
+            out.rows.append(&row);
         }
+    }
+
+    /// Reads the listening ports in a thread, at most once a second, and shows them when it's done.
+    fn load_ports(self: &Rc<Self>, root: std::path::PathBuf) {
+        let recent = self
+            .ports_at
+            .get()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(900));
+        if self.ports_busy.get() || recent {
+            return;
+        }
+        self.ports_busy.set(true);
+        self.ports_at.set(Some(std::time::Instant::now()));
+        let weak = Rc::downgrade(self);
+        gtk::glib::spawn_future_local(async move {
+            let list = gio::spawn_blocking(move || crate::ports::list(&root))
+                .await
+                .unwrap_or_default();
+            if let Some(monitor) = weak.upgrade() {
+                monitor.ports.replace(list);
+                monitor.ports_busy.set(false);
+                if monitor.tab.get() == Tab::Ports {
+                    monitor.refresh();
+                }
+            }
+        });
     }
 
     fn row(
@@ -637,6 +690,9 @@ impl Monitor {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.add_css_class("row");
         let id = app.map(|app| app.id.clone());
+        if let Some(id) = &id {
+            row.set_widget_name(&format!("app:{id}"));
+        }
         if id.is_some() && *self.selected.borrow() == id {
             row.add_css_class("selected");
         }
@@ -999,6 +1055,7 @@ fn process_row(name: &str, pid: u32, cells: Vec<Measure>) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     row.add_css_class("row");
     row.add_css_class("process");
+    row.set_widget_name(&format!("pid:{pid}"));
     let label = gtk::Label::builder()
         .label(name)
         .xalign(0.0)
@@ -1049,6 +1106,8 @@ fn card(title: &str, big: &str, lines: &[String], meter: Option<f64>) -> gtk::Bo
 /// A rounded bar filled `value` percent, sage or, when `warm`, amber.
 fn meter(value: f64, warm: bool) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
+    // What it draws is in its draw function, which can't be read back; the name lets a refresh see it is the same.
+    area.set_widget_name(&format!("meter:{value:.1}:{warm}"));
     area.set_draw_func(move |_, cr, width, height| {
         let (width, height) = (width as f64, height as f64);
         let rounded = |w: f64| {
@@ -1133,9 +1192,110 @@ fn desktop_icon(desktop_id: &str) -> Option<gio::Icon> {
     })
 }
 
-fn clear(container: &gtk::Box) {
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
+/// Three new boxes a refresh builds into, before `patch` moves what changed onto the window.
+struct Fresh {
+    rows: gtk::Box,
+    columns: gtk::Box,
+    cards: gtk::Box,
+}
+
+impl Default for Fresh {
+    fn default() -> Self {
+        let new = || gtk::Box::new(gtk::Orientation::Vertical, 0);
+        Self {
+            rows: new(),
+            columns: new(),
+            cards: new(),
+        }
+    }
+}
+
+/// Makes `target`'s children look like `fresh`'s, keeping each one that is the same kind of widget with the same name and
+/// changing only its text, icon, classes and the like; the rest are swapped for the new ones. `fresh` ends up empty. A
+/// widget's name is its key: one whose handlers hold something (an app's id, a pid) is named after it.
+pub fn patch(target: &gtk::Box, fresh: &gtk::Box) {
+    let mut old = target.first_child();
+    let mut before: Option<gtk::Widget> = None;
+    while let Some(new) = fresh.first_child() {
+        fresh.remove(&new);
+        match old.take() {
+            Some(kept) if same(&kept, &new) => {
+                sync(&kept, &new);
+                old = kept.next_sibling();
+                before = Some(kept);
+            }
+            Some(gone) => {
+                old = gone.next_sibling();
+                target.insert_child_after(&new, before.as_ref());
+                target.remove(&gone);
+                before = Some(new);
+            }
+            None => {
+                target.append(&new);
+                before = Some(new);
+            }
+        }
+    }
+    while let Some(gone) = old {
+        old = gone.next_sibling();
+        target.remove(&gone);
+    }
+}
+
+fn same(old: &gtk::Widget, new: &gtk::Widget) -> bool {
+    old.type_() == new.type_() && old.widget_name() == new.widget_name()
+}
+
+fn sync(old: &gtk::Widget, new: &gtk::Widget) {
+    let classes = new.css_classes();
+    if old.css_classes() != classes {
+        old.set_css_classes(
+            &classes
+                .iter()
+                .map(|class| class.as_str())
+                .collect::<Vec<_>>(),
+        );
+    }
+    if old.is_sensitive() != new.is_sensitive() {
+        old.set_sensitive(new.is_sensitive());
+    }
+    if old.tooltip_text() != new.tooltip_text() {
+        old.set_tooltip_text(new.tooltip_text().as_deref());
+    }
+    // A column's width is its own on each tab.
+    let size = (new.width_request(), new.height_request());
+    if (old.width_request(), old.height_request()) != size {
+        old.set_size_request(size.0, size.1);
+    }
+    if let (Some(old), Some(new)) = (
+        old.downcast_ref::<gtk::Label>(),
+        new.downcast_ref::<gtk::Label>(),
+    ) {
+        if old.label() != new.label() {
+            old.set_label(&new.label());
+        }
+    } else if let (Some(old), Some(new)) = (
+        old.downcast_ref::<gtk::Image>(),
+        new.downcast_ref::<gtk::Image>(),
+    ) {
+        if let Some(icon) = new.icon_name()
+            && old.icon_name().as_ref() != Some(&icon)
+        {
+            old.set_icon_name(Some(&icon));
+        }
+    } else if let (Some(old), Some(new)) = (
+        old.downcast_ref::<gtk::Button>(),
+        new.downcast_ref::<gtk::Button>(),
+    ) {
+        match (old.child(), new.child()) {
+            (Some(kept), Some(child)) if same(&kept, &child) => sync(&kept, &child),
+            (_, child) => old.set_child(child.as_ref()),
+        }
+    } else if let (Some(old), Some(new)) = (
+        old.downcast_ref::<gtk::Box>(),
+        new.downcast_ref::<gtk::Box>(),
+    ) {
+        patch(old, new);
     }
 }
 
@@ -1153,5 +1313,78 @@ fn rate(n: f64) -> String {
         format!("{:.1} MB/s", n / 1e6)
     } else {
         format!("{:.0} KB/s", n / 1e3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_row_still_there_after_an_update_is_the_same_row_with_new_numbers() {
+        gtk::init().expect("a display");
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        let monitor = Monitor::new(&app);
+        monitor.tab.set(Tab::Cpu);
+        let snapshot = |cpu: f64| Snapshot {
+            apps: vec![App {
+                id: "/app.slice/a.scope".into(),
+                name: "A".into(),
+                cpu,
+                ..App::default()
+            }],
+            ..Snapshot::default()
+        };
+        monitor.snapshot.replace(Some(snapshot(5.0)));
+        let _window = monitor.build();
+        monitor.refresh();
+        let rows = monitor
+            .widgets
+            .borrow()
+            .as_ref()
+            .expect("widgets")
+            .rows
+            .clone();
+        let row = rows.first_child().expect("a row");
+        monitor.snapshot.replace(Some(snapshot(42.0)));
+        monitor.refresh();
+        assert_eq!(
+            rows.first_child().as_ref(),
+            Some(&row),
+            "the row was rebuilt"
+        );
+        assert!(
+            texts(&row).contains(&"42.0".to_owned()),
+            "{:?}",
+            texts(&row)
+        );
+        // A tab with other columns gives the headers their own widths.
+        monitor.tab.set(Tab::Memory);
+        monitor.refresh();
+        let columns = monitor
+            .widgets
+            .borrow()
+            .as_ref()
+            .expect("widgets")
+            .columns
+            .clone();
+        let first = columns.first_child().expect("a header");
+        assert_eq!(first.width_request(), 120);
+    }
+
+    fn texts(widget: &gtk::Widget) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            out.push(label.label().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            out.extend(texts(&next));
+            child = next.next_sibling();
+        }
+        out
     }
 }

@@ -49,7 +49,22 @@ fn tokens(text: &str) -> Result<Vec<Token>, Error> {
                 {
                     i += 1;
                 }
-                let number: String = chars[start..i].iter().filter(|c| **c != ',').collect();
+                let mut number: String = chars[start..i].iter().filter(|c| **c != ',').collect();
+                // 1e-9 and 2.5E12, as a result is shown: an exponent, not times e. Only when digits follow, so 2e is 2 × e.
+                if matches!(chars.get(i), Some('e' | 'E')) {
+                    let sign = usize::from(matches!(chars.get(i + 1), Some('+' | '-' | '−')));
+                    if chars.get(i + 1 + sign).is_some_and(char::is_ascii_digit) {
+                        number.push('e');
+                        if sign == 1 && chars[i + 1] != '+' {
+                            number.push('-');
+                        }
+                        i += 1 + sign;
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            number.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                }
                 out.push(Token::Number(number.parse().map_err(|_| Error::Syntax)?));
             }
             '+' => {
@@ -142,16 +157,16 @@ impl Parser {
     }
 
     fn product(&mut self) -> Result<Value, Error> {
-        let mut value = self.power()?;
+        let mut value = self.unary()?;
         loop {
             match self.peek() {
                 Some(Token::Times) => {
                     self.at += 1;
-                    value = (value.0 * self.power()?.0, false);
+                    value = (value.0 * self.unary()?.0, false);
                 }
                 Some(Token::Divide) => {
                     self.at += 1;
-                    let divisor = self.power()?.0;
+                    let divisor = self.unary()?.0;
                     if divisor == 0.0 {
                         return Err(Error::DivideByZero);
                     }
@@ -165,11 +180,11 @@ impl Parser {
     }
 
     fn power(&mut self) -> Result<Value, Error> {
-        let base = self.unary()?;
+        let base = self.postfix()?;
         if self.peek() == Some(&Token::Power) {
             self.at += 1;
-            // Right to left: 2^3^2 is 2^(3^2).
-            let exponent = self.power()?.0;
+            // Right to left: 2^3^2 is 2^(3^2), and 2^-1 is a half.
+            let exponent = self.unary()?.0;
             let value = base.0.powf(exponent);
             return if value.is_finite() {
                 Ok((value, false))
@@ -180,6 +195,7 @@ impl Parser {
         Ok(base)
     }
 
+    /// A sign binds looser than a power, so -2^2 is -(2^2), as most calculators have it.
     fn unary(&mut self) -> Result<Value, Error> {
         match self.peek() {
             Some(Token::Minus) => {
@@ -191,7 +207,7 @@ impl Parser {
                 self.at += 1;
                 self.unary()
             }
-            _ => self.postfix(),
+            _ => self.power(),
         }
     }
 
@@ -324,7 +340,10 @@ mod tests {
         is("10 − 4 − 3", 3.0);
         is("100 ÷ 5 ÷ 2", 10.0);
         is("2^3^2", 512.0);
-        is("-2^2", 4.0);
+        is("-2^2", -4.0);
+        is("(-2)^2", 4.0);
+        is("2^-1", 0.5);
+        is("-3 + 5", 2.0);
         is("2 * -3", -6.0);
     }
 
@@ -336,6 +355,22 @@ mod tests {
         is("3π", 3.0 * std::f64::consts::PI);
         is("sqrt(16) + √9", 7.0);
         is("(2 + 3", 5.0);
+        is("2e", 2.0 * std::f64::consts::E);
+        is("e - 9", std::f64::consts::E - 9.0);
+    }
+
+    #[test]
+    fn a_shown_result_reads_back_as_the_same_number() {
+        for value in [1e-9, 2.5e-9, -3.25e-12, 1e20, 1.5e300, -7e17] {
+            let typed = show(value).replace(',', "");
+            let back = eval(&typed).unwrap_or_else(|error| panic!("{typed}: {error:?}"));
+            assert!(
+                ((back - value) / value).abs() < 1e-11,
+                "{value} shows as {typed}, read back as {back}"
+            );
+        }
+        is("1E3", 1000.0);
+        is("2e+2", 200.0);
     }
 
     #[test]
