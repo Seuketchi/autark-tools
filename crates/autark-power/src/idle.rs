@@ -20,6 +20,7 @@ use wayland_protocols_wlr::output_power_management::v1::client::{
 pub enum Timer {
     ScreenOff,
     Sleep,
+    Lock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,14 +93,23 @@ impl Idle {
     }
 
     /// Starts the timers afresh; none means never.
-    pub fn set(&mut self, screen_off: Option<Duration>, sleep: Option<Duration>) {
+    pub fn set(
+        &mut self,
+        screen_off: Option<Duration>,
+        sleep: Option<Duration>,
+        lock: Option<Duration>,
+    ) {
         for notification in self.notifications.drain(..) {
             notification.destroy();
         }
         let (Some(notifier), Some(seat)) = (&self.state.notifier, &self.state.seat) else {
             return;
         };
-        for (timer, timeout) in [(Timer::ScreenOff, screen_off), (Timer::Sleep, sleep)] {
+        for (timer, timeout) in [
+            (Timer::ScreenOff, screen_off),
+            (Timer::Sleep, sleep),
+            (Timer::Lock, lock),
+        ] {
             if let Some(timeout) = timeout {
                 let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
                 self.notifications.push(notifier.get_idle_notification(

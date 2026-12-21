@@ -1,11 +1,17 @@
 //! `autark-lock --daemon`: locks at the start of the session unless the login was authenticated, when logind asks
 //! (`loginctl lock-session`, idle tools) and, holding a sleep delay, before the laptop sleeps.
 
-use std::io::BufRead;
-use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use zbus::OwnedFd;
+
+use crate::screen::{Locking, Screen};
+
+/// How long the lock screen has to say "locked": before sleep logind waits only a few seconds; at the start of the
+/// session a cold start may be slow.
+const SLEEP_WAIT: Duration = Duration::from_secs(4);
+const START_WAIT: Duration = Duration::from_secs(20);
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -34,6 +40,7 @@ trait Session {
     fn remote(&self) -> zbus::Result<bool>;
     #[zbus(property, name = "TTY")]
     fn tty(&self) -> zbus::Result<String>;
+    fn terminate(&self) -> zbus::Result<()>;
     #[zbus(signal)]
     fn lock(&self) -> zbus::Result<()>;
 }
@@ -165,9 +172,16 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     } else {
         None
     };
-    let mut child: Option<Child> = None;
+    let mut screen = Screen::new(lock_screen());
+    let mut said = screen.said().boxed_local().fuse();
     if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
-        lock(&mut child);
+        let locking = screen.lock(START_WAIT).await;
+        if locking != Locking::Locked {
+            // A session that needed the lock and cannot have it is ended, never left open.
+            eprintln!("lock: the lock screen did not come up ({locking:?}); ending the session");
+            session.terminate().await?;
+            return Ok(());
+        }
     }
 
     loop {
@@ -185,12 +199,20 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                     Hold::Keep => {}
                 }
             }
+            heard = said.next() => {
+                let Some((run, word)) = heard else { break };
+                if screen.heard(run, word) && screen.lock(SLEEP_WAIT).await != Locking::Locked {
+                    warn("The lock screen could not start again").await;
+                }
+            }
             signal = locks.next() => {
                 if signal.is_none() {
                     break;
                 }
-                if wants_lock(Reason::LockRequest, &facts, lock_on_sleep) {
-                    lock(&mut child);
+                if wants_lock(Reason::LockRequest, &facts, lock_on_sleep)
+                    && screen.lock(SLEEP_WAIT).await != Locking::Locked
+                {
+                    warn("The screen could not be locked").await;
                 }
             }
             signal = sleeps.next() => {
@@ -202,8 +224,11 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                     continue;
                 }
                 if signal.args()?.start {
-                    lock(&mut child);
-                    // Sleep may go ahead once the screen is locked.
+                    if screen.lock(SLEEP_WAIT).await != Locking::Locked {
+                        warn("The screen could not be locked before sleep").await;
+                    }
+                    // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not
+                    // wait longer anyway.
                     delay = None;
                 } else {
                     delay = hold_delay(&manager).await;
@@ -229,26 +254,74 @@ async fn facts(session: &SessionProxy<'_>) -> SessionFacts {
     }
 }
 
-/// Starts the lock screen unless it's already up, and waits until it reports the screen locked.
-fn lock(child: &mut Option<Child>) {
-    if child
-        .as_mut()
-        .is_some_and(|child| child.try_wait().ok().flatten().is_none())
-    {
-        return;
-    }
-    let Ok(program) = std::env::current_exe() else {
-        return;
+/// This binary without `--daemon`, which is the lock screen.
+fn lock_screen() -> Vec<std::ffi::OsString> {
+    vec![
+        std::env::current_exe()
+            .map(Into::into)
+            .unwrap_or_else(|_| "autark-lock".into()),
+    ]
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.Notifications",
+    default_service = "org.freedesktop.Notifications",
+    default_path = "/org/freedesktop/Notifications"
+)]
+trait Notifications {
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[&str],
+        hints: std::collections::HashMap<&str, zbus::Variant<'_>>,
+        expire_timeout: i32,
+    ) -> zbus::Result<u32>;
+}
+
+/// Logs it and says it in a critical notification, which stays until dismissed.
+async fn warn(summary: &str) {
+    eprintln!("lock: {summary}");
+    let sent = async {
+        let connection = zbus::Connection::session().await?;
+        let notifications = NotificationsProxy::new(&connection).await?;
+        let hints = std::collections::HashMap::from([("urgency", zbus::Variant::from(2u8))]);
+        notifications
+            .notify(
+                "Lock screen",
+                0,
+                "system-lock-screen-symbolic",
+                summary,
+                "Lock the screen yourself before leaving the laptop.",
+                &[],
+                hints,
+                0,
+            )
+            .await
     };
-    match Command::new(program).stdout(Stdio::piped()).spawn() {
-        Ok(mut spawned) => {
-            if let Some(stdout) = spawned.stdout.take() {
-                let mut line = String::new();
-                let _ = std::io::BufReader::new(stdout).read_line(&mut line);
-            }
-            *child = Some(spawned);
-        }
-        Err(err) => eprintln!("lock: starting the lock screen: {err}"),
+    if let Err(err) = sent.await {
+        eprintln!("lock: notifying: {err}");
+    }
+}
+
+/// Holds a lock on a file in the runtime folder for as long as the daemon runs, so a second daemon (a user unit and an
+/// autostart line both) steps aside instead of fighting over the lock screen. None when another daemon holds it.
+pub fn only_daemon() -> Option<std::fs::File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let path = std::path::Path::new(&dir).join("autark-lock-daemon.lock");
+    let file = match std::fs::File::create(&path) {
+        Ok(file) => file,
+        // No runtime folder to share: run, as before.
+        Err(_) => return std::fs::File::open("/dev/null").ok(),
+    };
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(_)) => Some(file),
     }
 }
 

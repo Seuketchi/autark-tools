@@ -4,6 +4,7 @@
 //! ```toml
 //! low_battery = 10    # percent; 0 never warns
 //! lock_after = 0      # seconds after the screens go off until it locks; -1 never
+//! lock_idle = 10      # minutes idle until it locks, whatever the screens do; 0 never
 //!
 //! [battery]
 //! screen_off = 2      # minutes idle; 0 is never
@@ -68,6 +69,7 @@ impl Profile {
 pub struct Power {
     pub low_battery: u32,
     pub lock_after: i64,
+    pub lock_idle: u32,
     pub battery: Timers,
     pub plugged_in: Timers,
     pub efficient_cores: EfficientCores,
@@ -82,6 +84,7 @@ impl Default for Power {
         Self {
             low_battery: 10,
             lock_after: 0,
+            lock_idle: 10,
             battery: Timers::default(),
             plugged_in: Timers::default(),
             efficient_cores: EfficientCores::default(),
@@ -101,6 +104,11 @@ impl Power {
     /// How long after the screens go off it locks, if it does.
     pub fn lock_delay(&self) -> Option<Duration> {
         u64::try_from(self.lock_after).ok().map(Duration::from_secs)
+    }
+
+    /// How long idle until it locks, on its own timer (the screens may be set never to go off).
+    pub fn lock_idle(&self) -> Option<Duration> {
+        (self.lock_idle > 0).then(|| Duration::from_secs(u64::from(self.lock_idle) * 60))
     }
 
     /// The screen-off and sleep timeouts for now, none where it's never.
@@ -137,6 +145,18 @@ mod tests {
         assert_eq!(power.efficient_cores, EfficientCores::Always);
         assert_eq!(power.plugged_in_profile, Profile::Performance);
         assert!(!power.focus_boost);
+    }
+
+    #[test]
+    fn it_locks_after_idle_minutes_even_when_the_screens_never_go_off() {
+        let power: Power =
+            toml::from_str("[battery]\nscreen_off = 0\n[plugged_in]\nscreen_off = 0").unwrap();
+        assert_eq!(power.timeouts(false).0, None);
+        assert_eq!(power.lock_idle(), Some(Duration::from_secs(600)));
+        let power: Power = toml::from_str("lock_idle = 3").unwrap();
+        assert_eq!(power.lock_idle(), Some(Duration::from_secs(180)));
+        let power: Power = toml::from_str("lock_idle = 0").unwrap();
+        assert_eq!(power.lock_idle(), None);
     }
 
     #[test]
