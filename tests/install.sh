@@ -138,6 +138,8 @@ mkrepo() { # dir
   printf '#!/bin/sh\necho helper\n' > "$R/crates/autark-settings/data/install-helper.sh"
   printf '[Unit]\nDescription=netpolicy\n[Service]\nExecStart=/usr/bin/autark-netpolicy daemon\n[Install]\nWantedBy=multi-user.target\n' > "$R/crates/autark-netpolicy/data/autark-netpolicy.service"
   echo '<busconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.NetPolicy1.conf"
+  mkdir -p "$R/crates/autark-reclaim/data/reclaim.d"
+  printf '[[entry]]\nid = "trash"\nkind = "trash"\nauto = true\n' > "$R/crates/autark-reclaim/data/reclaim.d/00-autark.toml"
   mkdir -p "$R/plugins/autark-decor"
   echo "project('autark-decor', 'cpp')" > "$R/plugins/autark-decor/meson.build"
   echo '<wayfire/>' > "$R/plugins/autark-decor/autark-decor.xml"
@@ -470,6 +472,8 @@ check "root run: a helper is the sandbox's build" "$(printf '\177ELF autark-sett
 check "root run: helpers are mode 755" 755 "$(stat -c %a "$RFS/usr/libexec/autark/autark-settings-helper")"
 check "root run: data files are mode 644" 644 "$(stat -c %a "$RFS/usr/share/polkit-1/actions/org.autark.hardware.policy")"
 check "root run: the unit is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw-helper/data/autark-hw-helper.service)" "$(cat "$RFS/usr/lib/systemd/system/autark-hw-helper.service")"
+check "root run: the cleaner's rules are the commit's" "$(git -C "$R" show HEAD:crates/autark-reclaim/data/reclaim.d/00-autark.toml)" "$(cat "$RFS/usr/share/autark/reclaim.d/00-autark.toml" 2> /dev/null)"
+check "root run: the cleaner's rules are mode 644" 644 "$(stat -c %a "$RFS/usr/share/autark/reclaim.d/00-autark.toml" 2> /dev/null)"
 absent "root run: netpolicy is not installed" "$RFS/usr/lib/systemd/system/autark-netpolicy.service"
 absent "root run: fingerprint-sudo is not installed" "$RFS/usr/libexec/autark/autark-fingerprint-sudo"
 cl=$(cat "$STUB_LOG/cargo.log")

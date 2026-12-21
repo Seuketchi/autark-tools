@@ -33,7 +33,15 @@ pub fn human(bytes: u64) -> String {
 /// Reads the contract and finds what it offers. Slow: it measures folders.
 pub fn scan(mount: Option<&str>) -> Result<(Env, Vec<Item>, Vec<String>), String> {
     let env = Env::system().map_err(|err| err.to_string())?;
-    let (entries, mut problems) = contract::load(&contract::folders(&env.home));
+    let folders = contract::folders(&env.home);
+    let (entries, mut problems) = contract::load(&folders);
+    if let Err(err) = contract::require_rules(&entries, &folders) {
+        // A file that could not be read may be why there are none: say that too.
+        return Err(std::iter::once(err)
+            .chain(problems)
+            .collect::<Vec<_>>()
+            .join("; "));
+    }
     problems.extend(env.problems.iter().cloned());
     let found = plan::plan(&env, &entries, &System);
     // On one mount only, when asked for one; tools' own storage (no device) is shown on any.
