@@ -101,7 +101,8 @@ pub fn long_date(header: &str) -> String {
 /// `Re: ` once, whatever the subject already has.
 pub fn reply_subject(subject: &str) -> String {
     let trimmed = subject.trim();
-    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("re:") {
+    // `get`, not a slice: the third byte can fall inside a letter ("Señor", an emoji), and a slice there panics.
+    if trimmed.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("re:")) {
         trimmed.to_owned()
     } else {
         format!("Re: {trimmed}")
@@ -110,7 +111,7 @@ pub fn reply_subject(subject: &str) -> String {
 
 pub fn forward_subject(subject: &str) -> String {
     let trimmed = subject.trim();
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("fwd:") {
+    if trimmed.get(..4).is_some_and(|start| start.eq_ignore_ascii_case("fwd:")) {
         trimmed.to_owned()
     } else {
         format!("Fwd: {trimmed}")
@@ -414,6 +415,18 @@ mod tests {
             reply_to(&message, "ada@x.org", false).0[0].email,
             "ada@x.org"
         );
+    }
+
+    #[test]
+    fn subjects_that_start_with_any_letter_get_re_and_fwd() {
+        // Before, the subject was cut at byte 3 or 4, inside "ñ" or the emoji, and Mail panicked.
+        assert_eq!(reply_subject("Señor Ruiz"), "Re: Señor Ruiz");
+        assert_eq!(forward_subject("Señor Ruiz"), "Fwd: Señor Ruiz");
+        assert_eq!(reply_subject("🎉 Party"), "Re: 🎉 Party");
+        assert_eq!(forward_subject("🎉 Party"), "Fwd: 🎉 Party");
+        assert_eq!(forward_subject("Año"), "Fwd: Año");
+        assert_eq!(reply_subject("re: ok"), "re: ok");
+        assert_eq!(reply_subject(""), "Re: ");
     }
 
     #[test]
