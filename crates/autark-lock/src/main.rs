@@ -498,7 +498,10 @@ fn tick(date: glib::WeakRef<gtk::Label>, time: glib::WeakRef<gtk::Label>) {
     };
     let now = Local::now();
     date_label.set_label(&now.format("%A, %-d %B").to_string());
-    time_label.set_label(&now.format("%H:%M").to_string());
+    time_label.set_label(
+        &now.format(autark_common::hours::pattern(autark_common::hours::twelve()))
+            .to_string(),
+    );
     let wait = Duration::from_secs((60 - now.timestamp() % 60) as u64)
         .saturating_sub(Duration::from_nanos(now.timestamp_subsec_nanos().into()));
     glib::timeout_add_local_once(wait, move || tick(date, time));

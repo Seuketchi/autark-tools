@@ -1,4 +1,5 @@
-//! Date & Time: the time now, the time zone, automatic time from the network, and whether the bar's clock is 24-hour.
+//! Date & Time: the time now, the time zone, automatic time from the network, and whether the clock is 24-hour
+//! everywhere (see `autark_common::hours`).
 //! The zone and automatic time are root's, so they go through the helper with your password (see `privileged.rs`). The bar's clock format is `bar.toml`, which the bar watches.
 
 use std::process::Command;
@@ -40,7 +41,11 @@ pub fn build() -> gtk::Widget {
             if let Ok(time) = glib::DateTime::now_local() {
                 now.set_label(
                     &time
-                        .format("%A %-d %B %Y, %H:%M:%S")
+                        .format(if autark_common::hours::twelve() {
+                            "%A %-d %B %Y, %-I:%M:%S %p"
+                        } else {
+                            "%A %-d %B %Y, %H:%M:%S"
+                        })
                         .map(|text| text.to_string())
                         .unwrap_or_default(),
                 );
@@ -141,11 +146,11 @@ pub fn build() -> gtk::Widget {
         },
     );
     bar.append(&ui::row(
-        "12-hour clock in the top bar",
-        Some("Otherwise 24-hour"),
+        "12-hour clock",
+        Some("Everywhere: the top bar, the lock screen and the apps. Otherwise 24-hour"),
         &twelve,
     ));
-    column.append(&ui::section("Top bar", None, &bar));
+    column.append(&ui::section("Time format", None, &bar));
     ui::status_at_top(&column, &status);
     page.upcast()
 }

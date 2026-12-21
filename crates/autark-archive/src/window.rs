@@ -390,6 +390,7 @@ impl Window {
     fn show_entries(&self, path: PathBuf, listing: Listing) {
         let odd = listing.odd_names();
         let Listing { entries, problems } = listing;
+        let twelve = autark_common::hours::twelve();
         let rows: Vec<String> = entries
             .iter()
             .enumerate()
@@ -398,7 +399,7 @@ impl Window {
                     entry.path.as_str(),
                     &entry.size.to_string(),
                     if entry.dir { "1" } else { "0" },
-                    &entry.modified,
+                    &archive::modified_as(&entry.modified, twelve),
                     &place.to_string(),
                 ]
                 .join(&SEPARATOR.to_string())

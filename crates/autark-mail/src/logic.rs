@@ -189,7 +189,7 @@ pub fn sent_of(folders: &[Folder]) -> Option<&Folder> {
 }
 
 /// A message's date for a list: the time today, the day and month this year, else the full date.
-pub fn short_date(header: &str, today: NaiveDate) -> String {
+pub fn short_date(header: &str, today: NaiveDate, twelve: bool) -> String {
     let Ok(moment) = DateTime::parse_from_rfc2822(header.trim()).or_else(|_| {
         DateTime::parse_from_rfc2822(&header.replace(" (UTC)", "").replace(" (GMT)", ""))
     }) else {
@@ -198,7 +198,9 @@ pub fn short_date(header: &str, today: NaiveDate) -> String {
     let local = moment.with_timezone(&Local);
     let day = local.date_naive();
     if day == today {
-        local.format("%H:%M").to_string()
+        local
+            .format(autark_common::hours::pattern(twelve))
+            .to_string()
     } else if day.year() == today.year() {
         local.format("%-d %b").to_string()
     } else {
@@ -207,13 +209,16 @@ pub fn short_date(header: &str, today: NaiveDate) -> String {
 }
 
 /// The date written out for the message view.
-pub fn long_date(header: &str) -> String {
+pub fn long_date(header: &str, twelve: bool) -> String {
     DateTime::parse_from_rfc2822(header.trim()).map_or_else(
         |_| header.to_owned(),
         |moment| {
             moment
                 .with_timezone(&Local)
-                .format("%A %-d %B %Y, %H:%M")
+                .format(&format!(
+                    "%A %-d %B %Y, {}",
+                    autark_common::hours::pattern(twelve)
+                ))
                 .to_string()
         },
     )
@@ -263,7 +268,7 @@ pub fn quote(message: &Message) -> String {
         .collect();
     format!(
         "\n\nOn {}, {who} wrote:\n{}\n",
-        long_date(&message.date),
+        long_date(&message.date, autark_common::hours::twelve()),
         quoted.join("\n")
     )
 }
@@ -481,7 +486,7 @@ mod tests {
     #[test]
     fn dates_read_short_and_long() {
         let today = NaiveDate::from_ymd_opt(2026, 10, 19).unwrap();
-        let on = |header: &str| short_date(header, today);
+        let on = |header: &str| short_date(header, today, false);
         assert_eq!(on("Mon, 19 Oct 2026 12:00:00 +0000").len(), 5);
         assert!(
             on("Sat, 3 Oct 2026 12:00:00 +0000").ends_with("Oct")
@@ -489,7 +494,15 @@ mod tests {
         );
         assert!(on("Fri, 3 Oct 2025 12:00:00 +0000").ends_with("2025"));
         assert_eq!(on("not a date"), "not a date");
-        assert!(long_date("Mon, 19 Oct 2026 12:00:00 +0000").contains("October 2026"));
+        assert!(long_date("Mon, 19 Oct 2026 12:00:00 +0000", false).contains("October 2026"));
+        // 12-hour, with the local zone at UTC so the hour is known.
+        let twelve = short_date("Mon, 19 Oct 2026 12:00:00 +0000", today, true);
+        assert!(
+            twelve.ends_with(" AM") || twelve.ends_with(" PM"),
+            "{twelve}"
+        );
+        let long = long_date("Mon, 19 Oct 2026 12:00:00 +0000", true);
+        assert!(long.ends_with(" AM") || long.ends_with(" PM"), "{long}");
     }
 
     #[test]
