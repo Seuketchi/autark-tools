@@ -266,24 +266,6 @@ window.notifications {
   font-feature-settings: "tnum";
 }
 
-.widget .when {
-  font-size: 12px;
-  font-weight: 600;
-  color: @accent;
-  font-feature-settings: "tnum";
-}
-
-.suggestion {
-  padding: 10px 12px;
-  border-radius: 12px;
-  background-color: @accent_soft;
-}
-
-.suggestion-text {
-  font-size: 12px;
-}
-
-.suggestion button,
 .footer .edit > button {
   min-height: 26px;
   padding: 0 10px;
@@ -295,23 +277,9 @@ window.notifications {
   font-weight: normal;
 }
 
-.suggestion button.primary {
-  background-color: @accent;
-  color: @surface;
-  font-weight: 500;
-}
-
-.suggestion button.secondary,
 .footer .edit > button {
   background-color: alpha(@surface, 0.7);
   color: @text;
-}
-
-.suggestion button.quiet {
-  padding: 0 8px;
-  background: none;
-  color: @text2;
-  font-size: 11px;
 }
 
 .widget .temperature {
@@ -573,10 +541,6 @@ popover.edit-widgets switch slider {
   padding: 16px;
   background-color: @glass;
   border-radius: var(--radius-panel);
-}
-
-.frost .suggestion {
-  border-radius: var(--radius-card);
 }
 
 /* Control Center: round buttons, lit with the accent when on, and a label under each. */

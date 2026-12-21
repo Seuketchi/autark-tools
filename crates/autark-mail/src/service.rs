@@ -1,5 +1,5 @@
-//! `org.autark.Mail1`: mail for Kith, served by the app or by `autark-mail daemon`. Reading is open to the session; sending asks nothing
-//! here because Kith asks you first, on a card showing the whole message, before it calls.
+//! `org.autark.Mail1`: mail for the Island and scripts, served by the app or by `autark-mail daemon`. Reading and sending are open
+//! to the session: the session is yours.
 
 use autark_pim::mime::{Address, Outgoing};
 use serde_json::json;
@@ -68,7 +68,7 @@ impl Service {
         Ok(message_json(&message))
     }
 
-    /// The same as `Read`, but the message stays unread: for Kith, which looks without changing anything.
+    /// The same as `Read`, but the message stays unread: for a caller that looks without changing anything.
     async fn peek(&self, account: String, folder: String, uid: u32) -> zbus::fdo::Result<String> {
         let account = account_by(&account).await?;
         let folder = if folder.trim().is_empty() {

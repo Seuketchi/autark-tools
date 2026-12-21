@@ -51,7 +51,7 @@ fn usage(now: u64) -> Vec<Usage> {
             ("claude", "claude-sonnet-5-5", "autark", 4),
             ("claude", "claude-opus-5-5", "acme", 1),
             ("codex", "gpt-5-codex", "autark", 2),
-            ("opencode", "claude-haiku-4-5", "kith", 1),
+            ("opencode", "claude-haiku-4-5", "notes", 1),
         ] {
             if agent == "opencode" && back % 4 != 0 {
                 continue;
@@ -183,7 +183,7 @@ impl Agents {
         vec![
             ("claude".into(), "fake".into(), "autark".into()),
             ("codex".into(), "fake-codex".into(), "acme".into()),
-            ("copilot".into(), "fake-copilot".into(), "kith".into()),
+            ("copilot".into(), "fake-copilot".into(), "notes".into()),
         ]
     }
 

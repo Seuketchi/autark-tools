@@ -1,6 +1,6 @@
 //! Mail: every account's mail in one place, over IMAP and SMTP. Accounts are signed in once, by
-//! `autark-accounts`. While it runs it also serves `org.autark.Mail1` for Kith. `autark-mail daemon` serves it
-//! without a window, which is how the session bus starts it when Kith asks and the app isn't open.
+//! `autark-accounts`. While it runs it also serves `org.autark.Mail1` for the Island and scripts. `autark-mail daemon` serves it
+//! without a window, which is how the session bus starts it when something asks and the app isn't open.
 
 mod backend;
 mod compose;

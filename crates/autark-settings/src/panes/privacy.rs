@@ -1,7 +1,7 @@
 //! Privacy & Security: what protects this laptop, and the switches that are yours to turn. The firewall, encrypted DNS
 //! and name broadcasts are root's, so they go through the helper with your password (see `privileged.rs`); the
-//! assistant's switches are `ai.toml`; the microphone is PipeWire's. Disk encryption and Secure Boot are chosen when the
-//! system is installed, so they're shown and explained, not offered as switches.
+//! microphone is PipeWire's. Disk encryption and Secure Boot are chosen when the system is installed, so they're
+//! shown and explained, not offered as switches.
 
 use std::cell::Cell;
 use std::process::Command;
@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use serde_json::Value;
 
 use super::network::{dns_mode, resolved_config};
-use crate::{config, privileged, ui};
+use crate::{privileged, ui};
 
 const TLS: [(&str, &str); 3] = [
     ("yes", "Required"),
@@ -93,38 +93,6 @@ pub fn build() -> gtk::Widget {
     );
     network.append(&ui::row("Announce this laptop's name", Some("LLMNR and mDNS tell everyone on the Wi-Fi what it's called, and can be spoofed. Off is safer."), &names));
     column.append(&ui::section("Network", None, &network));
-
-    let ai = config::read("ai");
-    let assistant = ui::group();
-    let set = {
-        let status = status.clone();
-        Rc::new(move |key: &'static str, on: bool| {
-            match config::edit("ai", |document| config::set_in(document, key, on)) {
-                Ok(()) => status.set_visible(false),
-                Err(error) => {
-                    status.set_label(&error);
-                    status.set_visible(true);
-                }
-            }
-        })
-    };
-    assistant.append(&ui::row(
-        "Kith",
-        Some("The assistant. Off, nothing it does runs."),
-        &ui::switch(config::get_bool(&ai, "enabled").unwrap_or(false), {
-            let set = set.clone();
-            move |on| set("enabled", on)
-        }),
-    ));
-    assistant.append(&ui::row(
-        "Keep everything on this laptop",
-        Some("Nothing is ever sent to a server; features that need one stay off"),
-        &ui::switch(config::get_bool(&ai, "local_only").unwrap_or(false), {
-            let set = set.clone();
-            move |on| set("local_only", on)
-        }),
-    ));
-    column.append(&ui::section("Assistant", None, &assistant));
 
     let devices = ui::group();
     let muted = microphone_muted();

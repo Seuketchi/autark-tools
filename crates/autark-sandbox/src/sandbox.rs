@@ -7,7 +7,7 @@
 //!    sandbox, and on kernels with Landlock ABI 9 (Linux 7.1) Unix-socket connects too.
 //! 3. No new privileges, so a setuid binary can't lift any of it.
 //!
-//! A profile's `sockets` (Kith's `$XDG_RUNTIME_DIR/autark-gate`) come back into the empty runtime folder as
+//! A profile's `sockets` (a broker's socket folder) come back into the empty runtime folder as
 //! read-only mounts, looked up beneath the runtime folder through no link, and only when each is a folder or a
 //! socket. Landlock lets the app connect to the sockets in them; the runtime folder's own rule (it is the app's
 //! private one) also lets it list and read them, and the read-only mount is what stops it from removing, renaming
@@ -1239,8 +1239,8 @@ mod tests {
 
     #[test]
     fn a_minimal_profile_reads_none_of_the_desktop() {
-        let kith = profile(include_str!("../profiles/kith.toml"));
-        let plan = Plan::with(&kith, Path::new("/home/me"), "/run/user/1000".into()).unwrap();
+        let strict = profile(include_str!("../tests/strict.toml"));
+        let plan = Plan::with(&strict, Path::new("/home/me"), "/run/user/1000".into()).unwrap();
         assert!(plan.minimal);
         for gone in ["/etc", "/sys", "/dev", "/opt/share", "/etc/autark"] {
             assert!(
@@ -1259,7 +1259,7 @@ mod tests {
         }
         assert!(
             plan.write
-                .contains(&PathBuf::from("/home/me/.local/state/kith"))
+                .contains(&PathBuf::from("/home/me/.local/state/caged"))
         );
         assert_eq!(plan.shared, [PathBuf::from("autark-gate")]);
         assert!(plan.sockets.is_empty() && !plan.wayland);

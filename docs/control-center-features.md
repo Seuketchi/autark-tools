@@ -41,7 +41,7 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
 - **Our own look**, in the Island's style: a pure-black card, white text and glyphs in light and dark alike, rounded tiles, and
   the accent for a lit badge. No Apple glyphs, fonts or artwork.
 - **No AirDrop**, and no row for it: there is nothing behind it on this desktop.
-- **Do Not Disturb** is the notification daemon's Focus, so it also holds back banners and what Kith weighs.
+- **Do Not Disturb** is the notification daemon's Focus, so it also holds back banners that are not critical.
 - **Dark mode writes the file** that Settings writes (`theme.toml`'s `theme` key, other keys and comments kept), and the
   desktop follows it live. From Auto, a click sets an explicit light or dark.
 - **Left out:** a Focus with kinds or schedules, a screen-time or keyboard-light slider, each app's own level and picking the

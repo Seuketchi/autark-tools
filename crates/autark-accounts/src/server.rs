@@ -13,7 +13,7 @@ use crate::{oauth, secrets};
 pub const PATH: &str = "/org/autark/Accounts1";
 
 /// The programs that may ask for credentials. Anything else running as you could read the keyring directly,
-/// so this is a fence against mistakes, not against malware; Kith is left off it on purpose.
+/// so this is a fence against mistakes, not against malware.
 const ASKERS: [&str; 6] = [
     "autark-calendar",
     "autark-tasks",

@@ -21,8 +21,8 @@
 //! - Flatpak apps (`flatpak run`) make their own `app-flatpak-*` scope; ours would hold only the `flatpak run` process.
 //! - Programs that an app asks a service to start for it (a D-Bus-activated helper, a systemd user unit).
 //! - Everything in a tool that has not been moved onto this module yet: it still opens apps itself with GIO or
-//!   `Command` (Files, Screenshot, Archive, the bar's Kith button, and a few places in the launcher and the notification
-//!   daemon: the Kith results, the assistant's Settings button, the Notes widget). Those apps are in the tool's own
+//!   `Command` (Files, Screenshot, Archive, and a few places in the launcher and the notification daemon, such as the
+//!   Notes widget). Those apps are in the tool's own
 //!   scope or the session's, not their own.
 //!
 //! An app stays in its scope for as long as it has processes: what it starts is in the scope too.

@@ -1,6 +1,6 @@
 [package]
 name = "autark-mail"
-description = "Mail: read and send from every account you have signed in (Gmail, iCloud, Fastmail, any IMAP server), for you and for Kith."
+description = "Mail: read and send from every account you have signed in (Gmail, iCloud, Fastmail, any IMAP server)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -11,11 +11,28 @@ use serde_json::{Value, json};
 use crate::door::{self, Door};
 
 /// The lists `alfred window` will show under Today; it refuses anything else.
-const TODAY: [&str; 12] =
-    ["reminders", "calendar", "tasks", "habits", "goals", "chores", "meals", "groceries", "bills", "balances", "budgets", "debts"];
+const TODAY: [&str; 12] = [
+    "reminders",
+    "calendar",
+    "tasks",
+    "habits",
+    "goals",
+    "chores",
+    "meals",
+    "groceries",
+    "bills",
+    "balances",
+    "budgets",
+    "debts",
+];
 
 /// The dashboard's cards: the routine at a glance, all fetched with every refresh.
-const DASHBOARD: [(&str, &str); 4] = [("habits", "Habits"), ("goals", "Goals"), ("chores", "Chores"), ("meals", "Meals")];
+const DASHBOARD: [(&str, &str); 4] = [
+    ("habits", "Habits"),
+    ("goals", "Goals"),
+    ("chores", "Chores"),
+    ("meals", "Meals"),
+];
 
 pub struct Butler {
     pub window: gtk::ApplicationWindow,
@@ -34,7 +51,10 @@ pub struct Butler {
 }
 
 fn page(stack: &gtk::Stack, name: &str, title: &str, child: &impl IsA<gtk::Widget>) {
-    let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .build();
     scroll.set_child(Some(child));
     stack.add_titled(&scroll, Some(name), title);
 }
@@ -46,7 +66,13 @@ fn column() -> gtk::Box {
 }
 
 fn text(s: &str) -> gtk::Label {
-    gtk::Label::builder().label(s).wrap(true).xalign(0.0).selectable(true).hexpand(true).build()
+    gtk::Label::builder()
+        .label(s)
+        .wrap(true)
+        .xalign(0.0)
+        .selectable(true)
+        .hexpand(true)
+        .build()
 }
 
 fn clear(b: &gtk::Box) {
@@ -68,9 +94,17 @@ fn row(label: &gtk::Label, buttons: &[gtk::Button]) -> gtk::Box {
 
 impl Butler {
     pub fn new(app: &gtk::Application) -> Rc<Butler> {
-        let window = gtk::ApplicationWindow::builder().application(app).title("Butler").default_width(780).default_height(560).build();
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Butler")
+            .default_width(780)
+            .default_height(560)
+            .build();
         window.add_css_class("butler");
-        let (header, refresh) = (gtk::HeaderBar::new(), gtk::Button::from_icon_name("view-refresh-symbolic"));
+        let (header, refresh) = (
+            gtk::HeaderBar::new(),
+            gtk::Button::from_icon_name("view-refresh-symbolic"),
+        );
         refresh.set_tooltip_text(Some("Refresh"));
         // The header's own buttons stretch to its height; centred, the theme's round buttons stay round.
         let controls = gtk::WindowControls::new(gtk::PackType::Start);
@@ -87,9 +121,21 @@ impl Butler {
         today_page.append(&today);
         let me = Rc::new(Butler {
             window,
-            status: gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build(),
-            unlock: gtk::Button::builder().label("Unlock").visible(false).build(),
-            dashboard: gtk::FlowBox::builder().min_children_per_line(1).max_children_per_line(2).homogeneous(true).selection_mode(gtk::SelectionMode::None).valign(gtk::Align::Start).build(),
+            status: gtk::Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build(),
+            unlock: gtk::Button::builder()
+                .label("Unlock")
+                .visible(false)
+                .build(),
+            dashboard: gtk::FlowBox::builder()
+                .min_children_per_line(1)
+                .max_children_per_line(2)
+                .homogeneous(true)
+                .selection_mode(gtk::SelectionMode::None)
+                .valign(gtk::Align::Start)
+                .build(),
             approvals: column(),
             memory: column(),
             today,
@@ -145,12 +191,19 @@ impl Butler {
     }
 
     fn chosen(&self) -> &'static str {
-        TODAY.get(self.pick.selected() as usize).copied().unwrap_or(TODAY[0])
+        TODAY
+            .get(self.pick.selected() as usize)
+            .copied()
+            .unwrap_or(TODAY[0])
     }
 
     /// Sends `requests` off the main thread, then hands each answer to `done`; trouble reaching Alfred shows in the
     /// header and leaves the pages as they were.
-    fn ask(self: &Rc<Self>, requests: Vec<Value>, done: impl FnOnce(&Rc<Self>, Vec<Result<Value, String>>) + 'static) {
+    fn ask(
+        self: &Rc<Self>,
+        requests: Vec<Value>,
+        done: impl FnOnce(&Rc<Self>, Vec<Result<Value, String>>) + 'static,
+    ) {
         self.status.set_label("Asking Alfred…");
         let me = Rc::clone(self);
         glib::spawn_future_local(async move {
@@ -160,7 +213,8 @@ impl Butler {
             })
             .await
             .unwrap_or_else(|_| Err("Asking Alfred stopped unexpectedly.".into()));
-            me.unlock.set_visible(matches!(&asked, Err(e) if door::locked(e)));
+            me.unlock
+                .set_visible(matches!(&asked, Err(e) if door::locked(e)));
             match asked {
                 Ok(answers) => done(&me, answers),
                 Err(e) => {
@@ -179,7 +233,8 @@ impl Butler {
             let unlocked = gio::spawn_blocking(|| {
                 let config: door::Config = autark_common::config::load("butler");
                 let key = config.key.ok_or_else(|| door::NOT_SET.to_owned())?;
-                let me = std::env::current_exe().map_err(|e| format!("Couldn't unlock the key: {e}"))?;
+                let me =
+                    std::env::current_exe().map_err(|e| format!("Couldn't unlock the key: {e}"))?;
                 door::unlock(&key, &me)
             })
             .await
@@ -204,7 +259,11 @@ impl Butler {
             json!({"op": "linked"}),
         ];
         // The cards' lists, in DASHBOARD's order: show_dashboard pairs them back up from the sixth answer on.
-        requests.extend(DASHBOARD.iter().map(|(what, _)| json!({"op": "today", "what": what})));
+        requests.extend(
+            DASHBOARD
+                .iter()
+                .map(|(what, _)| json!({"op": "today", "what": what})),
+        );
         self.ask(requests, move |me, a| {
             if me.asked.get() != this {
                 return;
@@ -226,13 +285,22 @@ impl Butler {
 
     fn show_approvals(self: &Rc<Self>, answer: &Result<Value, String>) {
         clear(&self.approvals);
-        let open = answer.as_ref().ok().and_then(Value::as_array).cloned().unwrap_or_default();
+        let open = answer
+            .as_ref()
+            .ok()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if open.is_empty() {
-            self.approvals.append(&text(&empty(answer, "Nothing is waiting for a yes.")));
+            self.approvals
+                .append(&text(&empty(answer, "Nothing is waiting for a yes.")));
         }
         for a in open {
             let id = a["id"].as_i64().unwrap_or(0);
-            let (yes, no) = (gtk::Button::with_label("Yes"), gtk::Button::with_label("No"));
+            let (yes, no) = (
+                gtk::Button::with_label("Yes"),
+                gtk::Button::with_label("No"),
+            );
             yes.add_css_class("suggested-action");
             for (button, answer) in [(&yes, true), (&no, false)] {
                 let me = Rc::downgrade(self);
@@ -244,7 +312,10 @@ impl Butler {
                     }
                 });
             }
-            self.approvals.append(&row(&text(a["question"].as_str().unwrap_or("")), &[yes, no]));
+            self.approvals.append(&row(
+                &text(a["question"].as_str().unwrap_or("")),
+                &[yes, no],
+            ));
         }
     }
 
@@ -253,7 +324,11 @@ impl Butler {
         let all = said(answer);
         let facts: Vec<&str> = all.lines().filter_map(|l| l.strip_prefix("- ")).collect();
         if facts.is_empty() {
-            self.memory.append(&text(if answer.is_ok() { "Alfred doesn't remember anything yet." } else { &all }));
+            self.memory.append(&text(if answer.is_ok() {
+                "Alfred doesn't remember anything yet."
+            } else {
+                &all
+            }));
         }
         for fact in facts {
             let (forget, label) = (gtk::Button::with_label("Forget"), text(fact));
@@ -304,13 +379,23 @@ impl Butler {
 
     fn show_turns(&self, answer: &Result<Value, String>) {
         clear(&self.turns);
-        let turns = answer.as_ref().ok().and_then(Value::as_array).cloned().unwrap_or_default();
+        let turns = answer
+            .as_ref()
+            .ok()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if turns.is_empty() {
             self.turns.append(&text(&empty(answer, "No turns yet.")));
         }
         for t in turns {
-            let when = t["at"].as_i64().and_then(|at| glib::DateTime::from_unix_local(at).ok());
-            let when = when.and_then(|w| w.format("%a %H:%M").ok()).map(|w| w.to_string()).unwrap_or_default();
+            let when = t["at"]
+                .as_i64()
+                .and_then(|at| glib::DateTime::from_unix_local(at).ok());
+            let when = when
+                .and_then(|w| w.format("%a %H:%M").ok())
+                .map(|w| w.to_string())
+                .unwrap_or_default();
             let label = text(&format!("{when}  {}", door::turn(&t)));
             self.turns.append(&row(&label, &[]));
         }
@@ -319,7 +404,11 @@ impl Butler {
 
 /// What an empty page says: `none`, or why Alfred's answer didn't come.
 fn empty(answer: &Result<Value, String>, none: &str) -> String {
-    if answer.is_ok() { none.to_owned() } else { said(answer) }
+    if answer.is_ok() {
+        none.to_owned()
+    } else {
+        said(answer)
+    }
 }
 
 /// An answer as text: Alfred's words, or why there are none.
@@ -335,6 +424,10 @@ fn said(answer: &Result<Value, String>) -> String {
 mod tests {
     #[test]
     fn the_dashboard_asks_only_for_lists_the_window_door_shows() {
-        assert!(super::DASHBOARD.iter().all(|(what, _)| super::TODAY.contains(what)));
+        assert!(
+            super::DASHBOARD
+                .iter()
+                .all(|(what, _)| super::TODAY.contains(what))
+        );
     }
 }

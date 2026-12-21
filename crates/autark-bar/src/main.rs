@@ -1,4 +1,4 @@
-//! Top bar: app menu, clock, battery, Kith, the Control Center (which holds Wi-Fi and sound), notification centre button,
+//! Top bar: app menu, clock, battery, the Control Center (which holds Wi-Fi and sound), notification centre button,
 //! and a Recording item while the screen is being recorded. The island (a small overlay under the bar) is in `island/`;
 //! `autark-bar --island-only` runs it alone, which is how it is tried out without a second bar.
 
@@ -11,7 +11,6 @@ mod frost;
 mod fullscreen;
 mod icons;
 mod island;
-mod kith;
 mod logo;
 mod menu;
 mod mpris;
@@ -47,12 +46,7 @@ fn main() -> glib::ExitCode {
     if island_only {
         app.connect_activate(|app| {
             std::mem::forget(app.hold());
-            island::start(
-                app,
-                recording::source(),
-                kith::source(),
-                fullscreen::source(),
-            );
+            island::start(app, recording::source(), fullscreen::source());
         });
         return app.run_with_args::<&str>(&[]);
     }
@@ -69,7 +63,6 @@ struct Sources {
     battery: Shared<Option<battery::Level>>,
     clock: Shared<String>,
     notifications: Shared<bool>,
-    kith: Shared<kith::Kith>,
     recording: Shared<bool>,
 }
 
@@ -91,16 +84,10 @@ fn start(app: &gtk::Application) {
         battery: battery::source(),
         clock: clock::source(&config.clock_format),
         notifications: notifications::source(),
-        kith: kith::source(),
         recording: recording::source(),
     });
 
-    island::start(
-        app,
-        sources.recording.clone(),
-        sources.kith.clone(),
-        fullscreen::source(),
-    );
+    island::start(app, sources.recording.clone(), fullscreen::source());
 
     let watched = sources.clone();
     let monitors = gdk::Display::default().expect("no display").monitors();
@@ -165,7 +152,6 @@ fn bar(
     end.append(&mpris::view(&mpris::hub()));
     end.append(&control::vpn_lock());
     end.append(&battery::view(&sources.battery, &sources.battery_percent));
-    end.append(&kith::view(&sources.kith));
     end.append(&control::view(&sources.wifi, &sources.volume));
     end.append(&clock::view(&sources.clock));
     end.append(&notifications::view(&sources.notifications));

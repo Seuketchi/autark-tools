@@ -17,9 +17,6 @@ audio = ["dep:pipewire", "dep:async-channel", "dep:serde_json"]
 changes = ["dep:rustix", "dep:async-io"]
 # Loading a GTK tool's stylesheet with the theme's colours, restyled live (see `theme::install`).
 style = ["dep:gtk", "watch"]
-# Picking a file for Kith: the rules, opening it beneath home with no link followed, and handing it to the Gate
-# (see `pick`).
-pick = ["dep:rustix", "rustix/net", "dep:serde_json"]
 # The transparent surface that catches a click outside an open panel (see `outside`).
 outside = ["style", "dep:gtk4-layer-shell"]
 # Starting an app in its own systemd scope (see `launch`), and the `autark-launch` command.
@@ -47,7 +44,7 @@ futures-lite = { version = "2.6.1", optional = true }
 [dev-dependencies]
 # `cargo test -p autark-common` covers `launch`, `audio`, `style` and `outside` without `--features`, and the examples
 # (autark-gallery needs `style`) build in a workspace build.
-autark-common = { path = ".", features = ["launch", "audio", "pick", "style", "outside"] }
+autark-common = { path = ".", features = ["launch", "audio", "style", "outside"] }
 futures-lite = "2.6.1"
 zbus = { version = "6.0.0", features = ["p2p"] }
 

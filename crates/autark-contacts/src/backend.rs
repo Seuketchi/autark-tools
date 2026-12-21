@@ -1,5 +1,5 @@
 //! The address books and what is in them, kept in step with each account's CardDAV server. Nothing here is a
-//! widget, so the window and the D-Bus service (for Kith and Mail) share it from any thread; its calls wait on
+//! widget, so the window and the D-Bus service (for Mail) share it from any thread; its calls wait on
 //! the network, so callers run them off the main thread.
 
 use std::sync::Mutex;

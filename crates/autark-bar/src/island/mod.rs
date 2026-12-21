@@ -1,5 +1,5 @@
 //! The island: a solid black notch in the bar's row, at the middle of the top edge. It rests as a small tab; with something
-//! live (music playing, an agent at work, Kith thinking, a recording, a keep-awake hold) it is wider and shows a sign at
+//! live (music playing, an agent at work, a recording, a keep-awake hold) it is wider and shows a sign at
 //! each end (see [`live`] and [`signs`]); it widens into a strip for a notice or a glance when the pointer is on it, and a
 //! click opens it into a card with pages and quick buttons.
 //!
@@ -11,7 +11,7 @@
 //! The card is built once. A render only changes what differs (a label, a class, the lines of the agents page), so a
 //! click is never lost to widgets being rebuilt under the pointer. Nothing moves while nothing is happening: no sign
 //! moves unless its thing is live, and then by steps, never an animation: the agent dot every second (see [`pulse`]), the
-//! sound wave and Kith's dots at 4 Hz on one timer that exists only while one of them is shown.
+//! sound wave at 4 Hz on a timer that exists only while it is shown.
 //!
 //! The ideas (rest, strip and expanded states, notices that wait their turn, pages) come from how such overlays behave in
 //! general; no code of Vorssaint (GPL-3.0) is used.
@@ -44,7 +44,6 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use crate::kith::Kith;
 use crate::mpris::Summary;
 use crate::shared::Shared;
 use autark_common::motion as shared;
@@ -68,9 +67,8 @@ struct Core {
     keep_pid: Option<u32>,
     keep_program: Option<std::path::PathBuf>,
     timer: Option<glib::SourceId>,
-    /// A recording is going on, Kith is at work and the player that plays, as the sources last said.
+    /// A recording is going on and the player that plays, as the sources last said.
     recording: bool,
-    kith: bool,
     media: Summary,
 }
 
@@ -82,7 +80,6 @@ impl Core {
             page,
             media: self.media.present && self.media.playing,
             agents: self.agents.working > 0,
-            kith: self.kith,
             keep_awake: self.keep.active(),
         }
     }
@@ -142,7 +139,7 @@ struct Ui {
     /// The timer that steps the dot, present only while an agent works.
     pulse: RefCell<pulse::Pulse>,
     pulse_timer: RefCell<Option<glib::SourceId>>,
-    /// The 4 Hz timer of the wave and Kith's dots, present only while one of them is live.
+    /// The 4 Hz timer of the wave, present only while music plays.
     beat_timer: RefCell<Option<glib::SourceId>>,
     /// The banners notifyd hands over (see [`banner`]), the widget that shows the first, and the timer for the deadline of the
     /// one shown (there only while a banner with a time to go is shown).
@@ -183,22 +180,15 @@ thread_local! {
 struct Launch {
     app: gtk::Application,
     recording: Shared<bool>,
-    kith: Shared<Kith>,
     fullscreen: Shared<bool>,
 }
 
 /// Creates the island window. Nothing is created while `island.toml` turns it off: the file is watched, and the window is
 /// made when it is turned on. Turning it off later takes the window down again (see [`teardown`]).
-pub fn start(
-    app: &gtk::Application,
-    recording: Shared<bool>,
-    kith: Shared<Kith>,
-    fullscreen: Shared<bool>,
-) {
+pub fn start(app: &gtk::Application, recording: Shared<bool>, fullscreen: Shared<bool>) {
     let launch = Launch {
         app: app.clone(),
         recording,
-        kith,
         fullscreen,
     };
     let config: config::Island = autark_common::config::load("island");
@@ -294,7 +284,6 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     let Launch {
         app,
         recording,
-        kith,
         fullscreen,
     } = launch.clone();
     let app = &app;
@@ -431,7 +420,6 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
             keep_program,
             timer: None,
             recording: recording.get(),
-            kith: kith.get().busy(),
             media: Summary::default(),
         }),
         root,
@@ -497,7 +485,7 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
             }
         }
     });
-    watch_flags(&ui, &recording, &kith, &fullscreen);
+    watch_flags(&ui, &recording, &fullscreen);
 
     let motion = gtk::EventControllerMotion::new();
     // The widgets are owned by the Ui, so what they call holds it weakly: a strong hold would be a cycle, and the Island
@@ -868,7 +856,7 @@ fn set_pulse(ui: &Rc<Ui>, working: bool) {
     set_class(&ui.signs.agent, pulse::DIM, ui.pulse.borrow().dim());
 }
 
-/// Starts or stops the 4 Hz beat of the wave and Kith's dots: a timer only while one of them is live.
+/// Starts or stops the 4 Hz beat of the wave: a timer only while music plays.
 fn set_beat(ui: &Rc<Ui>, needed: bool) {
     let mut timer = ui.beat_timer.borrow_mut();
     match pulse::transition(timer.is_some(), needed) {
@@ -974,7 +962,7 @@ fn render(ui: &Rc<Ui>) {
     if live.media {
         ui.signs.set_app(&core.media.desktop, &core.media.identity);
     }
-    // Only an agent at work pulses; the wave and Kith's dots step on the beat; a hold (or anything else) is still.
+    // Only an agent at work pulses; the wave steps on the beat; a hold (or anything else) is still.
     set_pulse(ui, live.agents);
     set_beat(ui, live.needs_beat());
     if view.mode == Mode::Expanded {
@@ -1542,13 +1530,8 @@ fn watch_music(ui: &Rc<Ui>) {
         });
 }
 
-/// Keeps the notch's signs for a recording and for Kith at work in step with the bar's own sources.
-fn watch_flags(
-    ui: &Rc<Ui>,
-    recording: &Shared<bool>,
-    kith: &Shared<Kith>,
-    fullscreen: &Shared<bool>,
-) {
+/// Keeps the notch's sign for a recording, and its cover for a full-screen window, in step with the bar's own sources.
+fn watch_flags(ui: &Rc<Ui>, recording: &Shared<bool>, fullscreen: &Shared<bool>) {
     let weak = Rc::downgrade(ui);
     fullscreen.watch(&ui.root, {
         let weak = weak.clone();
@@ -1561,19 +1544,10 @@ fn watch_flags(
             }
         }
     });
-    recording.watch(&ui.root, {
-        let weak = weak.clone();
-        move |_, on| {
-            let Some(ui) = weak.upgrade() else { return };
-            // The first call is made while the window is still being built; the value is already in the core.
-            if std::mem::replace(&mut ui.core.borrow_mut().recording, *on) != *on {
-                render(&ui);
-            }
-        }
-    });
-    kith.watch(&ui.root, move |_, kith| {
+    recording.watch(&ui.root, move |_, on| {
         let Some(ui) = weak.upgrade() else { return };
-        if std::mem::replace(&mut ui.core.borrow_mut().kith, kith.busy()) != kith.busy() {
+        // The first call is made while the window is still being built; the value is already in the core.
+        if std::mem::replace(&mut ui.core.borrow_mut().recording, *on) != *on {
             render(&ui);
         }
     });
@@ -1848,7 +1822,6 @@ mod tests {
         let launch = Launch {
             app,
             recording: Shared::new(false),
-            kith: Shared::new(Kith::default()),
             fullscreen: Shared::new(false),
         };
         let weak = build(&launch, config::Island::default());

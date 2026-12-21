@@ -1,21 +1,16 @@
-//! Spotlight-style launcher, clipboard history (Super+V) and Kith's entry point: with AI on, results end
-//! with Ask Kith, which turns the launcher into Kith's view (see `kith`).
+//! Spotlight-style launcher and clipboard history (Super+V).
 //!
 //! Runs once and stays resident: each later `autark-launcher` opens or closes it, so the
 //! compositor binds Super+Space to that. `--daemon` starts it hidden, for login. `--clipboard` opens it on the clipboard history (Super+V), `--apps` opens it on the Apps view
 //! (every installed app), or closes it if that is showing.
 
 mod actions;
-mod ai;
 mod apps;
-mod assistant;
 mod bus;
 mod clipboard;
 mod convert;
 mod emoji;
-mod face;
 mod finder;
-mod kith;
 mod search;
 mod snippets;
 mod url_clean;
@@ -27,7 +22,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use autark_common::pick::NotDone;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -38,7 +32,6 @@ use search::{Hit, Icon, Index, Target};
 
 fn main() -> glib::ExitCode {
     let daemon = std::env::args().any(|arg| arg == "--daemon");
-    let assistant = std::env::args().any(|arg| arg == "--assistant");
     let apps = std::env::args().any(|arg| arg == "--apps");
     let clipboard = std::env::args().any(|arg| arg == "--clipboard");
     let app = gtk::Application::builder()
@@ -55,23 +48,7 @@ fn main() -> glib::ExitCode {
                 .clone()
         }
     };
-    // `--assistant` opens or closes the Assistant panel, in the launcher already running if there is one.
-    let toggle_assistant = gio::SimpleAction::new("assistant", None);
-    toggle_assistant.connect_activate({
-        let (app, get) = (app.downgrade(), get.clone());
-        move |_, _| {
-            let Some(app) = app.upgrade() else { return };
-            let launcher = get(&app);
-            // From an open launcher it carries on there, as Follow up does.
-            if launcher.is_open() {
-                launcher.follow_up()
-            } else {
-                launcher.panel.toggle()
-            }
-        }
-    });
-    app.add_action(&toggle_assistant);
-    // `--apps` does the same for the Apps view.
+    // `--apps` opens or closes the Apps view, in the launcher already running if there is one.
     let toggle_apps = gio::SimpleAction::new("apps", None);
     toggle_apps.connect_activate({
         let (app, get) = (app.downgrade(), get.clone());
@@ -92,28 +69,19 @@ fn main() -> glib::ExitCode {
     });
     app.add_action(&toggle_clipboard);
     // Started hidden, the first activation is the daemon's own and shows nothing.
-    let skip = Cell::new(daemon || assistant || apps || clipboard);
+    let skip = Cell::new(daemon || apps || clipboard);
     app.connect_activate(move |app| {
         let launcher = get(app);
         if !skip.replace(false) {
             launcher.toggle();
         }
     });
-    if assistant || apps || clipboard {
+    if apps || clipboard {
         if let Err(err) = app.register(None::<&gio::Cancellable>) {
             eprintln!("launcher: {err}");
             return glib::ExitCode::FAILURE;
         }
-        app.activate_action(
-            if assistant {
-                "assistant"
-            } else if clipboard {
-                "clipboard"
-            } else {
-                "apps"
-            },
-            None,
-        );
+        app.activate_action(if clipboard { "clipboard" } else { "apps" }, None);
         if app.is_remote() {
             // The call goes out before this exits; the app is left as it is rather than torn down unrun.
             if let Some(connection) = app.dbus_connection()
@@ -137,9 +105,6 @@ thread_local! {
 struct Launcher {
     window: gtk::ApplicationWindow,
     dialog: gtk::Box,
-    search_icon: gtk::Image,
-    /// Kith's face, in place of the search icon while Kith answers.
-    kith_face: Rc<face::Face>,
     entry: gtk::Entry,
     results: gtk::Box,
     scroller: gtk::ScrolledWindow,
@@ -147,21 +112,6 @@ struct Launcher {
     grid: Rc<apps::Grid>,
     browsing: Cell<bool>,
     footer: gtk::Box,
-    kith_hint: gtk::Label,
-    /// "^K to give Kith" while a file is selected.
-    give_hint: gtk::Label,
-    /// How giving Kith a file, or taking it back, went; kept until the launcher hides or that file's time is up.
-    gift: gtk::Label,
-    /// The grant `gift` speaks of, if any.
-    gift_for: RefCell<Option<String>>,
-    /// The files given to Kith that it may still take, so they can be taken back.
-    given: RefCell<Given>,
-    kith: Rc<kith::View>,
-    panel: Rc<assistant::Panel>,
-    /// `ai.toml` as of opening.
-    ai: Cell<kith::Settings>,
-    /// Showing Kith's view rather than results.
-    asking: Cell<bool>,
     index: RefCell<Index>,
     /// What was copied (pins first), kept on disk; shown in place of the results while `clipping`.
     clips: RefCell<clipboard::History>,
@@ -215,8 +165,6 @@ impl Launcher {
         let search_icon = gtk::Image::from_icon_name("system-search-symbolic");
         search_icon.set_pixel_size(20);
         search_icon.add_css_class("search-icon");
-        let kith_face = face::Face::new(30);
-        kith_face.visor.widget().set_visible(false);
         let entry = gtk::Entry::builder()
             .placeholder_text("Search apps, files and actions")
             .hexpand(true)
@@ -227,7 +175,6 @@ impl Launcher {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         header.add_css_class("header");
         header.append(&search_icon);
-        header.append(kith_face.visor.widget());
         let browse = gtk::Button::from_icon_name("view-app-grid-symbolic");
         browse.add_css_class("browse");
         browse.set_valign(gtk::Align::Center);
@@ -241,17 +188,9 @@ impl Launcher {
 
         let footer = gtk::Box::new(gtk::Orientation::Horizontal, 16);
         footer.add_css_class("footer");
-        let kith_hint = gtk::Label::new(Some("Tab to ask Kith"));
         for hint in ["↑↓ to move", "↵ to open"] {
             footer.append(&gtk::Label::new(Some(hint)));
         }
-        footer.append(&kith_hint);
-        let give_hint = gtk::Label::new(Some(GIVE_HINT));
-        give_hint.set_visible(false);
-        footer.append(&give_hint);
-        let gift = gtk::Label::new(None);
-        gift.set_visible(false);
-        footer.append(&gift);
         footer.append(&gtk::Label::new(Some("Super + Space to toggle")));
 
         let chips = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -284,30 +223,6 @@ impl Launcher {
         });
         dialog.append(&grid.root);
         dialog.append(&footer);
-        // Built once the launcher is, as its Open button closes the launcher.
-        let hide: Rc<RefCell<std::rc::Weak<Launcher>>> = Rc::default();
-        let kith = kith::View::new(
-            {
-                let hide = hide.clone();
-                move || {
-                    if let Some(launcher) = hide.borrow().upgrade() {
-                        launcher.hide();
-                    }
-                }
-            },
-            {
-                let hide = hide.clone();
-                move || {
-                    if let Some(launcher) = hide.borrow().upgrade() {
-                        launcher.follow_up();
-                    }
-                }
-            },
-        );
-        kith.root.set_visible(false);
-        kith.footer.set_visible(false);
-        dialog.insert_child_after(&kith.root, Some(&header));
-        dialog.append(&kith.footer);
 
         let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
         backdrop.add_css_class("backdrop");
@@ -317,23 +232,12 @@ impl Launcher {
         let launcher = Rc::new(Self {
             window,
             dialog: dialog.clone(),
-            search_icon,
-            kith_face,
             entry,
             results,
             scroller,
             grid,
             browsing: Cell::new(false),
             footer,
-            kith_hint,
-            give_hint,
-            gift,
-            gift_for: RefCell::default(),
-            given: RefCell::default(),
-            kith,
-            panel: assistant::Panel::new(app),
-            ai: Cell::new(kith::Settings::load()),
-            asking: Cell::new(false),
             index: RefCell::new(Index::load()),
             clips: RefCell::new(clipboard::History::open(clipboard::default_dir())),
             bus,
@@ -387,7 +291,6 @@ impl Launcher {
                 }
             }
         });
-        *hide.borrow_mut() = Rc::downgrade(&launcher);
         bus::serve(&launcher.bus, {
             let launcher = Rc::downgrade(&launcher);
             move |request| {
@@ -425,8 +328,6 @@ impl Launcher {
             let launcher = Rc::downgrade(&launcher);
             move |_| {
                 if let Some(launcher) = launcher.upgrade() {
-                    // Changing what's asked goes back to results, where Ask Kith asks again.
-                    launcher.leave_kith();
                     launcher.leave_apps();
                     launcher.search();
                 }
@@ -436,9 +337,7 @@ impl Launcher {
             let launcher = Rc::downgrade(&launcher);
             move |_| {
                 if let Some(launcher) = launcher.upgrade() {
-                    if launcher.asking.get() {
-                        launcher.kith.activate();
-                    } else if launcher.browsing.get() {
+                    if launcher.browsing.get() {
                         launcher.grid.focus();
                     } else {
                         launcher.open(launcher.selected.get());
@@ -471,30 +370,6 @@ impl Launcher {
                     gdk::Key::d | gdk::Key::D if control && launcher.clipping.get() => {
                         launcher.forget_selected()
                     }
-                    gdk::Key::Return | gdk::Key::KP_Enter if control && launcher.asking.get() => {
-                        launcher.follow_up()
-                    }
-                    gdk::Key::k | gdk::Key::K
-                        if control
-                            && modifiers.contains(gdk::ModifierType::SHIFT_MASK)
-                            && !launcher.asking.get()
-                            && !launcher.clipping.get()
-                            && !launcher.browsing.get() =>
-                    {
-                        launcher.take_back()
-                    }
-                    gdk::Key::k | gdk::Key::K
-                        if control
-                            && !launcher.asking.get()
-                            && !launcher.clipping.get()
-                            && !launcher.browsing.get() =>
-                    {
-                        launcher.give_selected()
-                    }
-                    gdk::Key::Tab if !launcher.asking.get() && launcher.kith_row().is_some() => {
-                        launcher.select(launcher.kith_row().unwrap_or(0))
-                    }
-                    _ if launcher.asking.get() => return glib::Propagation::Proceed,
                     gdk::Key::Down if launcher.browsing.get() && launcher.entry.has_focus() => {
                         launcher.grid.focus()
                     }
@@ -572,17 +447,9 @@ impl Launcher {
             return;
         }
         self.index.borrow_mut().refresh();
-        self.ai.set(kith::Settings::load());
-        self.kith_hint.set_visible(self.ai.get().offered());
-        self.leave_kith();
         self.leave_clipboard();
         self.entry.set_text("");
         self.search();
-        if let Some(handed) = self.given.borrow_mut().latest(std::time::Instant::now()) {
-            self.gift
-                .set_label(&format!("^⇧K takes {} back from Kith", handed.name));
-            self.gift.set_visible(self.ai.get().offered());
-        }
         self.reshape();
         self.place();
         self.catch();
@@ -649,9 +516,6 @@ impl Launcher {
     fn hidden(&self) {
         self.leave_clipboard();
         self.leave_apps();
-        self.leave_kith();
-        self.gift.set_visible(false);
-        self.gift_for.replace(None);
         self.catcher.borrow_mut().take();
         self.region.set(None);
     }
@@ -680,9 +544,7 @@ impl Launcher {
 
     /// What the panel shows in place of results.
     fn showing(&self) -> Showing {
-        if self.asking.get() {
-            Showing::Kith
-        } else if self.browsing.get() {
+        if self.browsing.get() {
             Showing::Apps
         } else if self.clipping.get() {
             Showing::Clipboard
@@ -698,8 +560,6 @@ impl Launcher {
             self.frost.get(),
             !self.entry.text().trim().is_empty(),
             showing,
-            // Its own flag: the footer it sits in may be hidden.
-            self.gift.get_visible(),
         );
         // Frost's panel has no empty band where there is nothing to list; Linen keeps its own.
         let listed = !self.frost.get() || self.results.get_visible();
@@ -765,11 +625,7 @@ impl Launcher {
             self.toggle();
         }
         self.leave_apps();
-        self.leave_kith();
         self.clipping.set(true);
-        self.kith_hint.set_visible(false);
-        self.give_hint.set_visible(false);
-        self.gift.set_visible(false);
         self.entry
             .set_placeholder_text(Some("Search the clipboard · ⇧↵ plain · ^P pin · ^D forget"));
         self.entry.set_text("");
@@ -938,91 +794,6 @@ impl Launcher {
         }
     }
 
-    /// Gives Kith the selected file (K4b): opened now, as you pick it, and handed to the Gate for Kith, which may
-    /// take it once within ten minutes. The footer says how it went, and that Ctrl+Shift+K takes it back; the
-    /// launcher stays open.
-    fn give_selected(self: &Rc<Self>) {
-        if !self.ai.get().offered() {
-            return;
-        }
-        let uri = match self
-            .hits
-            .borrow()
-            .get(self.selected.get())
-            .map(|hit| &hit.target)
-        {
-            Some(Target::File(uri)) => uri.clone(),
-            _ => return,
-        };
-        let Some(path) = gio::File::for_uri(&uri).path() else {
-            self.tell(
-                None,
-                &gift_line(&Err("it isn't a file on this laptop".to_owned())),
-            );
-            return;
-        };
-        self.tell(None, "Giving Kith the file…");
-        let launcher = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let given = ai::give_kith(path.display().to_string()).await;
-            let Some(launcher) = launcher.upgrade() else {
-                return;
-            };
-            let grant = given.as_ref().ok().map(|handed| handed.grant.clone());
-            if let Ok(handed) = &given {
-                launcher
-                    .given
-                    .borrow_mut()
-                    .keep(handed.clone(), std::time::Instant::now());
-            }
-            launcher.tell(grant, &gift_line(&given));
-        });
-    }
-
-    /// Takes back from Kith the file given to it last, if Kith hasn't taken it yet (#55). The footer says how it
-    /// went.
-    fn take_back(self: &Rc<Self>) {
-        if !self.ai.get().offered() {
-            return;
-        }
-        let Some(handed) = self.given.borrow_mut().latest(std::time::Instant::now()) else {
-            self.tell(None, NOTHING_TO_TAKE_BACK);
-            return;
-        };
-        self.tell(None, &format!("Taking {} back…", handed.name));
-        let launcher = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let taken = ai::take_back(handed.grant.clone()).await;
-            if let Some(launcher) = launcher.upgrade() {
-                launcher.given.borrow_mut().settle(&handed.grant, &taken);
-                launcher.tell(None, &take_back_line(&handed.name, &taken));
-            }
-        });
-    }
-
-    /// Shows `line` in the footer, about the file given under `grant` if any, until the launcher hides or, for a
-    /// file, until its ten minutes are up.
-    fn tell(self: &Rc<Self>, grant: Option<String>, line: &str) {
-        self.gift.set_label(line);
-        // Not over the clipboard history, which has its own footer.
-        self.gift.set_visible(!self.clipping.get());
-        self.reshape();
-        if let Some(grant) = &grant {
-            let launcher = Rc::downgrade(self);
-            let grant = grant.clone();
-            glib::timeout_add_local_once(GIVEN_FOR, move || {
-                if let Some(launcher) = launcher.upgrade()
-                    && launcher.gift_for.borrow().as_deref() == Some(grant.as_str())
-                {
-                    launcher.gift.set_visible(false);
-                    launcher.gift_for.replace(None);
-                    launcher.reshape();
-                }
-            });
-        }
-        self.gift_for.replace(grant);
-    }
-
     /// Pins the selected copy, or lets go of its pin; the row stays selected where it moves to.
     fn pin_selected(self: &Rc<Self>) {
         let Some(id) = self.selected_clip() else {
@@ -1076,7 +847,6 @@ impl Launcher {
     }
 
     fn show_apps(self: &Rc<Self>) {
-        self.leave_kith();
         self.entry.set_text("");
         self.grid.fill(self.index.borrow().all_apps());
         self.browsing.set(true);
@@ -1104,50 +874,6 @@ impl Launcher {
         *self.found.borrow_mut() = (String::new(), Vec::new());
         // The window fades out; the view goes back to results (see `hidden`) once it has.
         self.veil.close();
-    }
-
-    /// Where the Ask Kith row is.
-    fn kith_row(&self) -> Option<usize> {
-        self.hits
-            .borrow()
-            .iter()
-            .position(|hit| matches!(hit.target, Target::Kith(_)))
-    }
-
-    /// Swaps results for Kith's view and asks it about `text`.
-    fn ask_kith(self: &Rc<Self>, text: &str) {
-        self.asking.set(true);
-        self.dialog.add_css_class("asking");
-        self.search_icon.set_visible(false);
-        self.kith_face.visor.widget().set_visible(true);
-        self.scroller.set_visible(false);
-        self.footer.set_visible(false);
-        self.kith.root.set_visible(true);
-        self.kith.footer.set_visible(true);
-        self.reshape();
-        self.kith.start(text, self.ai.get());
-    }
-
-    /// Carries on from Ask Kith in the Assistant panel, the answer still being written there.
-    fn follow_up(&self) {
-        self.kith.detach();
-        self.hide();
-        self.panel.open();
-    }
-
-    fn leave_kith(&self) {
-        if !self.asking.replace(false) {
-            return;
-        }
-        self.kith.cancel();
-        self.dialog.remove_css_class("asking");
-        self.search_icon.set_visible(true);
-        self.kith_face.visor.widget().set_visible(false);
-        self.scroller.set_visible(true);
-        self.footer.set_visible(true);
-        self.kith.root.set_visible(false);
-        self.kith.footer.set_visible(false);
-        self.reshape();
     }
 
     /// Shows what the typed text finds, and starts looking for files by that name under the home folder.
@@ -1201,7 +927,7 @@ impl Launcher {
     /// Builds the rows for what is typed. `keep` leaves the selection where it is, as when files turn up while one reads.
     fn render(self: &Rc<Self>, keep: bool) {
         let typed = !self.entry.text().trim().is_empty();
-        let hits = if !shape(self.frost.get(), typed, self.showing(), false).results {
+        let hits = if !shape(self.frost.get(), typed, self.showing()).results {
             // Frost's empty field is the field alone, as Spotlight's: nothing to open with Enter either.
             Vec::new()
         } else if self.clipping.get() {
@@ -1213,9 +939,7 @@ impl Launcher {
             } else {
                 &[]
             };
-            self.index
-                .borrow()
-                .search(&self.entry.text(), self.ai.get().offered(), found)
+            self.index.borrow().search(&self.entry.text(), found)
         };
         while let Some(child) = self.results.first_child() {
             self.results.remove(&child);
@@ -1299,14 +1023,6 @@ impl Launcher {
                 image.set_pixel_size(32);
                 image.upcast()
             }
-            Icon::Kith => {
-                let tile = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                tile.add_css_class("glyph");
-                tile.set_valign(gtk::Align::Center);
-                tile.set_homogeneous(true);
-                tile.append(&kith_mark());
-                tile.upcast()
-            }
             Icon::Text(text) => {
                 let label = gtk::Label::new(Some(text));
                 label.add_css_class("emoji");
@@ -1342,7 +1058,6 @@ impl Launcher {
         text.append(&title);
         text.append(&detail);
         let open = gtk::Label::new(Some(match hit.target {
-            Target::Kith(_) => "↵ ask",
             Target::Clip(_) | Target::Copy(_) => "↵ copy",
             Target::Insert { .. } if self.can_paste => "↵ paste",
             Target::Insert { .. } => "↵ copy",
@@ -1388,13 +1103,6 @@ impl Launcher {
 
     fn select(&self, index: usize) {
         self.selected.set(index);
-        let file = matches!(
-            self.hits.borrow().get(index).map(|hit| &hit.target),
-            Some(Target::File(_))
-        );
-        self.give_hint.set_visible(
-            file && self.ai.get().offered() && !self.clipping.get() && !self.asking.get(),
-        );
         for (position, row) in self.rows.borrow().iter().enumerate() {
             if position == index {
                 row.add_css_class("selected");
@@ -1440,12 +1148,6 @@ impl Launcher {
         let Some(hit) = hits.get(index) else {
             return;
         };
-        if let Target::Kith(text) = &hit.target {
-            let text = text.clone();
-            drop(hits);
-            self.ask_kith(&text);
-            return;
-        }
         let context = WidgetExt::display(&self.window).app_launch_context();
         match &hit.target {
             Target::App(app) => {
@@ -1457,7 +1159,6 @@ impl Launcher {
             Target::File(uri) => {
                 autark_common::launch::open_uri_later("launcher", uri, &context);
             }
-            Target::Kith(_) => {}
             Target::Window(id) => {
                 // The launcher has to be gone first, or the compositor gives the focus back to what it took it from.
                 let id = *id;
@@ -1748,34 +1449,6 @@ fn latest_text(history: &clipboard::History) -> String {
         .unwrap_or_default()
 }
 
-/// The footer's hint while a file is selected.
-const GIVE_HINT: &str = "^K to give Kith";
-
-/// How long a file given to Kith waits for it, as the Gate keeps it.
-const GIVEN_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-/// What the footer says when there is nothing to take back.
-const NOTHING_TO_TAKE_BACK: &str = "Nothing you gave Kith is waiting to be taken back";
-
-/// What the footer says once giving Kith a file went, or didn't.
-fn gift_line(given: &Result<autark_common::pick::Handed, String>) -> String {
-    match given {
-        Ok(handed) => format!(
-            "Kith may read {} once, for ten minutes · ^⇧K takes it back",
-            handed.name
-        ),
-        Err(why) => format!("Kith wasn't given it: {why}"),
-    }
-}
-
-/// What the footer says once taking `name` back went, or didn't.
-fn take_back_line(name: &str, taken: &Result<String, NotDone>) -> String {
-    match taken {
-        Ok(_) => format!("Kith can no longer read {name}"),
-        Err(why) => format!("{name} wasn't taken back: {why}"),
-    }
-}
-
 /// Where the pointer was, so that rows appearing under a resting pointer aren't chosen by it: only moving it
 /// chooses one, or Enter would open whatever row happened to land under it.
 #[derive(Default)]
@@ -1806,7 +1479,6 @@ enum Showing {
     Results,
     Clipboard,
     Apps,
-    Kith,
 }
 
 /// Which parts show under the field.
@@ -1816,23 +1488,22 @@ struct Shape {
     results: bool,
     /// Frost's category chips.
     chips: bool,
-    /// The hints and the status line.
+    /// The hints.
     footer: bool,
     /// Nothing but the field: Frost draws it as a capsule.
     field_only: bool,
 }
 
-/// The panel's parts for the look (`frost` or Linen), whether anything is `typed`, what is `showing`, and whether
-/// a `status` line (what Kith was given, or taken back) is up. Linen always shows its results and footer, Kith's
-/// view its own footer. Under Frost, as Spotlight, an empty field is the field alone, unless a status line needs
-/// the footer; typing grows the results and chips below it.
-fn shape(frost: bool, typed: bool, showing: Showing, status: bool) -> Shape {
+/// The panel's parts for the look (`frost` or Linen), whether anything is `typed` and what is `showing`. Linen
+/// always shows its results and footer. Under Frost, as Spotlight, an empty field is the field alone; typing grows
+/// the results and chips below it.
+fn shape(frost: bool, typed: bool, showing: Showing) -> Shape {
     let quiet = frost && !typed && showing == Showing::Results;
     Shape {
         results: !quiet,
         chips: frost && typed && showing == Showing::Results,
-        footer: showing != Showing::Kith && (!quiet || status),
-        field_only: quiet && !status,
+        footer: !quiet,
+        field_only: quiet,
     }
 }
 
@@ -1873,44 +1544,8 @@ fn chip_label(group: search::Group) -> &'static str {
         Group::Emoji => "Emoji",
         Group::Files => "Files",
         Group::Actions => "Actions",
-        Group::Kith => "Kith",
         Group::Clipboard => "Clipboard",
     }
-}
-
-/// The files given to Kith that it may still take, newest last, each with when it was given.
-#[derive(Default)]
-struct Given(Vec<(autark_common::pick::Handed, std::time::Instant)>);
-
-impl Given {
-    fn keep(&mut self, handed: autark_common::pick::Handed, at: std::time::Instant) {
-        self.0.push((handed, at));
-    }
-
-    /// The file given last whose ten minutes aren't up at `now`; those whose time is up are dropped.
-    fn latest(&mut self, now: std::time::Instant) -> Option<autark_common::pick::Handed> {
-        self.0.retain(|(_, at)| now.duration_since(*at) < GIVEN_FOR);
-        self.0.last().map(|(handed, _)| handed.clone())
-    }
-
-    fn forget(&mut self, grant: &str) {
-        self.0.retain(|(handed, _)| handed.grant != grant);
-    }
-
-    /// Forgets the file under `grant` once the Gate has answered a take-back, either way; one the Gate couldn't be
-    /// asked about may still wait, so it is kept.
-    fn settle(&mut self, grant: &str, taken: &Result<String, NotDone>) {
-        if !matches!(taken, Err(NotDone::Unreached(_))) {
-            self.forget(grant);
-        }
-    }
-}
-
-/// Kith's sparkle, as the design draws it beside "Ask Kith".
-fn kith_mark() -> gtk::Label {
-    let mark = gtk::Label::new(Some("✦"));
-    mark.add_css_class("kith-mark");
-    mark
 }
 
 fn load_css() {
@@ -2021,7 +1656,7 @@ mod tests {
 
     #[test]
     fn under_frost_an_empty_field_is_the_field_alone() {
-        let quiet = shape(true, false, Showing::Results, false);
+        let quiet = shape(true, false, Showing::Results);
         assert_eq!(
             quiet,
             Shape {
@@ -2031,129 +1666,44 @@ mod tests {
                 field_only: true
             }
         );
-        // A status line (what Kith was given, or taken back) still shows, under the field.
-        let told = shape(true, false, Showing::Results, true);
-        assert!(told.footer && !told.field_only && !told.results);
         // Typing grows the results and the chips below, in the same panel.
-        let typed = shape(true, true, Showing::Results, false);
+        let typed = shape(true, true, Showing::Results);
         assert!(typed.results && typed.chips && typed.footer && !typed.field_only);
-        // The clipboard, the Apps view and Kith keep their own parts, and no chips.
+        // The clipboard and the Apps view keep their own parts, and no chips.
         for showing in [Showing::Clipboard, Showing::Apps] {
-            let other = shape(true, false, showing, false);
+            let other = shape(true, false, showing);
             assert!(other.results && !other.chips && other.footer && !other.field_only);
         }
-        let kith = shape(true, true, Showing::Kith, false);
-        assert!(!kith.chips && !kith.footer && !kith.field_only);
     }
 
     #[test]
     fn linen_keeps_its_layout() {
         for typed in [false, true] {
-            for status in [false, true] {
-                for showing in [Showing::Results, Showing::Clipboard, Showing::Apps] {
-                    assert_eq!(
-                        shape(false, typed, showing, status),
-                        Shape {
-                            results: true,
-                            chips: false,
-                            footer: true,
-                            field_only: false
-                        }
-                    );
-                }
-                assert!(!shape(false, typed, Showing::Kith, status).footer);
+            for showing in [Showing::Results, Showing::Clipboard, Showing::Apps] {
+                assert_eq!(
+                    shape(false, typed, showing),
+                    Shape {
+                        results: true,
+                        chips: false,
+                        footer: true,
+                        field_only: false
+                    }
+                );
             }
         }
     }
 
     #[test]
     fn the_chips_name_what_was_found_and_offer_the_clipboard() {
-        use search::Group::{Actions, Applications, Clipboard, Files, Kith};
+        use search::Group::{Actions, Applications, Clipboard, Convert, Files};
         assert_eq!(
-            chips([Files, Files, Applications, Kith]),
+            chips([Files, Files, Applications, Convert]),
             vec![Files, Applications, Clipboard]
         );
-        assert_eq!(chips([Kith]), vec![Clipboard]);
+        assert_eq!(chips([Convert]), vec![Clipboard]);
         assert_eq!(
             [Applications, Files, Actions, Clipboard].map(chip_label),
             ["Apps", "Files", "Actions", "Clipboard"]
         );
-    }
-
-    #[test]
-    fn the_footer_says_what_kith_was_given_or_why_not() {
-        let handed = autark_common::pick::Handed {
-            grant: "0123456789abcdef0123456789abcdef".to_owned(),
-            name: "~/notes/plan.md".to_owned(),
-            bytes: 18,
-        };
-        assert_eq!(
-            gift_line(&Ok(handed)),
-            "Kith may read ~/notes/plan.md once, for ten minutes · ^⇧K takes it back"
-        );
-        assert_eq!(
-            gift_line(&Err("Kith doesn't read dotfiles or dot-folders".to_owned())),
-            "Kith wasn't given it: Kith doesn't read dotfiles or dot-folders"
-        );
-    }
-
-    #[test]
-    fn the_footer_says_whether_a_file_was_taken_back() {
-        assert_eq!(
-            take_back_line("~/a.md", &Ok("~/a.md".to_owned())),
-            "Kith can no longer read ~/a.md"
-        );
-        assert_eq!(
-            take_back_line(
-                "~/a.md",
-                &Err(NotDone::Refused("Kith has taken it already".to_owned()))
-            ),
-            "~/a.md wasn't taken back: Kith has taken it already"
-        );
-    }
-
-    #[test]
-    fn a_file_is_forgotten_once_the_gate_answers_and_kept_while_it_cant_be_asked() {
-        let handed = |grant: &str| autark_common::pick::Handed {
-            grant: grant.to_owned(),
-            name: format!("~/{grant}.md"),
-            bytes: 1,
-        };
-        let now = std::time::Instant::now();
-        let mut given = Given::default();
-        given.keep(handed("a"), now);
-        given.settle(
-            "a",
-            &Err(NotDone::Unreached("Kith isn’t running".to_owned())),
-        );
-        assert_eq!(given.latest(now).unwrap().grant, "a", "it may still wait");
-        given.settle(
-            "a",
-            &Err(NotDone::Refused("Kith has taken it already".to_owned())),
-        );
-        assert_eq!(given.latest(now), None);
-        given.keep(handed("b"), now);
-        given.settle("b", &Ok("~/b.md".to_owned()));
-        assert_eq!(given.latest(now), None);
-    }
-
-    #[test]
-    fn the_file_given_last_and_still_waiting_is_the_one_taken_back() {
-        let handed = |grant: &str| autark_common::pick::Handed {
-            grant: grant.to_owned(),
-            name: format!("~/{grant}.md"),
-            bytes: 1,
-        };
-        let start = std::time::Instant::now();
-        let mut given = Given::default();
-        assert_eq!(given.latest(start), None);
-        given.keep(handed("old"), start);
-        given.keep(handed("new"), start + std::time::Duration::from_secs(60));
-        let soon = start + std::time::Duration::from_secs(120);
-        assert_eq!(given.latest(soon).unwrap().grant, "new");
-        given.forget("new");
-        assert_eq!(given.latest(soon).unwrap().grant, "old");
-        // Its ten minutes are up.
-        assert_eq!(given.latest(start + GIVEN_FOR), None);
     }
 }

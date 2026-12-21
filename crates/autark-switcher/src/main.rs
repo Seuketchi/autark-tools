@@ -21,7 +21,10 @@ const DRAW_AFTER: Duration = Duration::from_millis(120);
 const FOCUS_WITHIN: Duration = Duration::from_millis(600);
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id("org.autark.Switcher").flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE).build();
+    let app = gtk::Application::builder()
+        .application_id("org.autark.Switcher")
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
     app.connect_startup(|_| autark_common::theme::install(include_str!("switcher.css")));
     app.connect_command_line(|app, line| {
         let switcher = SWITCHER.with(|slot| slot.borrow().clone()).unwrap_or_else(|| {
@@ -89,7 +92,10 @@ impl Switcher {
         row.set_halign(gtk::Align::Center);
         let name = gtk::Label::new(None);
         name.add_css_class("name");
-        let title = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(48).build();
+        let title = gtk::Label::builder()
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(48)
+            .build();
         title.add_css_class("title");
         panel.append(&row);
         panel.append(&name);
@@ -118,8 +124,10 @@ impl Switcher {
         keys.connect_key_released({
             let switcher = Rc::downgrade(&switcher);
             move |_, key, _, _| {
-                if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Meta_L | gdk::Key::Meta_R)
-                    && let Some(switcher) = switcher.upgrade()
+                if matches!(
+                    key,
+                    gdk::Key::Alt_L | gdk::Key::Alt_R | gdk::Key::Meta_L | gdk::Key::Meta_R
+                ) && let Some(switcher) = switcher.upgrade()
                 {
                     switcher.commit();
                 }
@@ -128,7 +136,9 @@ impl Switcher {
         keys.connect_key_pressed({
             let switcher = Rc::downgrade(&switcher);
             move |_, key, _, _| {
-                let Some(switcher) = switcher.upgrade() else { return glib::Propagation::Proceed };
+                let Some(switcher) = switcher.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
                 match key {
                     gdk::Key::Escape => switcher.close(),
                     gdk::Key::Return | gdk::Key::KP_Enter => switcher.commit(),
@@ -161,7 +171,9 @@ impl Switcher {
             }
         }) {
             Ok(toplevels) => *switcher.toplevels.borrow_mut() = Some(toplevels),
-            Err(err) => eprintln!("autark-switcher: can't reach the compositor (is foreign-toplevel on in Wayfire?): {err}"),
+            Err(err) => eprintln!(
+                "autark-switcher: can't reach the compositor (is foreign-toplevel on in Wayfire?): {err}"
+            ),
         }
         switcher
     }
@@ -186,10 +198,27 @@ impl Switcher {
 
     /// One tile per window of the focused app, the one used last first: Alt+` to reach a second window of the same app.
     fn window_entries(&self) -> Vec<Entry> {
-        let focused = self.windows.borrow().iter().find(|window| window.activated).map(|window| window.id);
+        let focused = self
+            .windows
+            .borrow()
+            .iter()
+            .find(|window| window.activated)
+            .map(|window| window.id);
         let apps = self.entries();
-        let Some(app) = apps.into_iter().find(|app| focused.is_none_or(|id| app.windows.iter().any(|window| window.id == id))) else { return Vec::new() };
-        app.windows.into_iter().map(|window| Entry { name: app.name.clone(), icon: app.icon.clone(), windows: vec![window] }).collect()
+        let Some(app) = apps
+            .into_iter()
+            .find(|app| focused.is_none_or(|id| app.windows.iter().any(|window| window.id == id)))
+        else {
+            return Vec::new();
+        };
+        app.windows
+            .into_iter()
+            .map(|window| Entry {
+                name: app.name.clone(),
+                icon: app.icon.clone(),
+                windows: vec![window],
+            })
+            .collect()
     }
 
     /// One tile per app, ordered by the app's most recently used window.
@@ -198,14 +227,39 @@ impl Switcher {
         let installed = gio::AppInfo::all();
         let mut entries: Vec<(String, Entry)> = Vec::new();
         for id in self.recent.borrow().iter() {
-            let Some(window) = windows.iter().find(|window| window.id == *id).filter(|window| !window.app_id.is_empty()) else { continue };
-            let key = self.desktop_ids.borrow_mut().entry(window.app_id.clone()).or_insert_with(|| autark_common::desktop::desktop_id(&window.app_id)).clone().unwrap_or_else(|| window.app_id.clone());
+            let Some(window) = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .filter(|window| !window.app_id.is_empty())
+            else {
+                continue;
+            };
+            let key = self
+                .desktop_ids
+                .borrow_mut()
+                .entry(window.app_id.clone())
+                .or_insert_with(|| autark_common::desktop::desktop_id(&window.app_id))
+                .clone()
+                .unwrap_or_else(|| window.app_id.clone());
             match entries.iter_mut().find(|(known, _)| *known == key) {
                 Some((_, entry)) => entry.windows.push(window.clone()),
                 None => {
-                    let info = installed.iter().find(|info| info.id().is_some_and(|known| known == key)).cloned();
-                    let name = info.as_ref().map(|info| info.display_name().to_string()).unwrap_or_else(|| window.app_id.clone());
-                    entries.push((key, Entry { name, icon: info.and_then(|info| info.icon()), windows: vec![window.clone()] }));
+                    let info = installed
+                        .iter()
+                        .find(|info| info.id().is_some_and(|known| known == key))
+                        .cloned();
+                    let name = info
+                        .as_ref()
+                        .map(|info| info.display_name().to_string())
+                        .unwrap_or_else(|| window.app_id.clone());
+                    entries.push((
+                        key,
+                        Entry {
+                            name,
+                            icon: info.and_then(|info| info.icon()),
+                            windows: vec![window.clone()],
+                        },
+                    ));
                 }
             }
         }
@@ -216,7 +270,11 @@ impl Switcher {
     /// with `within_app` the windows of the focused app.
     fn step(self: &Rc<Self>, delta: isize, within_app: bool) {
         if !self.open.get() {
-            let entries = if within_app { self.window_entries() } else { self.entries() };
+            let entries = if within_app {
+                self.window_entries()
+            } else {
+                self.entries()
+            };
             if entries.len() < 2 {
                 return;
             }
@@ -227,7 +285,9 @@ impl Switcher {
             self.epoch.set(self.epoch.get().wrapping_add(1));
             self.panel.add_css_class("waiting");
             self.window.present();
-            self.after(DRAW_AFTER, |switcher| switcher.panel.remove_css_class("waiting"));
+            self.after(DRAW_AFTER, |switcher| {
+                switcher.panel.remove_css_class("waiting")
+            });
             self.after(FOCUS_WITHIN, |switcher| {
                 if switcher.open.get() && !switcher.window.is_active() {
                     eprintln!("autark-switcher: the row never got the keyboard, so Alt's release can't be seen; switching now");
@@ -239,7 +299,8 @@ impl Switcher {
             self.panel.remove_css_class("waiting");
         }
         let count = self.entries.borrow().len() as isize;
-        self.selected.set((self.selected.get() as isize + delta).rem_euclid(count) as usize);
+        self.selected
+            .set((self.selected.get() as isize + delta).rem_euclid(count) as usize);
         self.select();
     }
 
@@ -285,7 +346,12 @@ impl Switcher {
         }
         if let Some(entry) = self.entries.borrow().get(selected) {
             self.name.set_text(&entry.name);
-            let title = entry.windows.first().map(|window| window.title.as_str()).filter(|title| *title != entry.name).unwrap_or_default();
+            let title = entry
+                .windows
+                .first()
+                .map(|window| window.title.as_str())
+                .filter(|title| *title != entry.name)
+                .unwrap_or_default();
             self.title.set_text(title);
             self.title.set_visible(!title.is_empty());
         }
@@ -296,7 +362,11 @@ impl Switcher {
         if !self.open.get() {
             return;
         }
-        let target = self.entries.borrow().get(self.selected.get()).and_then(|entry| entry.windows.first().map(|window| window.id));
+        let target = self
+            .entries
+            .borrow()
+            .get(self.selected.get())
+            .and_then(|entry| entry.windows.first().map(|window| window.id));
         self.close();
         if let (Some(id), Some(toplevels)) = (target, &*self.toplevels.borrow()) {
             toplevels.activate(id);
@@ -323,5 +393,12 @@ impl Switcher {
 }
 
 fn alt_held() -> bool {
-    gdk::Display::default().and_then(|display| display.default_seat()).and_then(|seat| seat.keyboard()).is_some_and(|keyboard| keyboard.modifier_state().contains(gdk::ModifierType::ALT_MASK))
+    gdk::Display::default()
+        .and_then(|display| display.default_seat())
+        .and_then(|seat| seat.keyboard())
+        .is_some_and(|keyboard| {
+            keyboard
+                .modifier_state()
+                .contains(gdk::ModifierType::ALT_MASK)
+        })
 }

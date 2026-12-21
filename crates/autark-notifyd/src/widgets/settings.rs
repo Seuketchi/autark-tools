@@ -17,11 +17,10 @@ pub struct Settings {
 }
 
 /// Every widget that can be switched off, with its name in Edit widgets.
-pub const KINDS: [(&str, &str); 5] = [
+pub const KINDS: [(&str, &str); 4] = [
     ("clock", "Clock and calendar"),
     ("battery", "Battery"),
     ("resources", "Resources"),
-    ("kith", "Kith"),
     ("note", "Pinned note"),
 ];
 

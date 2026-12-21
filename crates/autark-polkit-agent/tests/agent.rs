@@ -49,7 +49,13 @@ fn fake_helper() -> PathBuf {
         .ancestors()
         .map(|dir| dir.join("examples/fake_polkit_helper"))
         .find(|path| path.exists())
-        .unwrap_or_else(|| exe.parent().unwrap().parent().unwrap().join("examples/fake_polkit_helper"));
+        .unwrap_or_else(|| {
+            exe.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("examples/fake_polkit_helper")
+        });
     assert!(
         fake.exists(),
         "{} isn't built: run the whole `cargo test -p autark-polkit-agent`, which builds the examples",

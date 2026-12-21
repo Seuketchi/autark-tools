@@ -41,11 +41,11 @@ pub struct Notification {
     pub transient: bool,
     /// The sender plays its own sound, or wants none.
     pub silent: bool,
-    /// Kept in the centre without a banner or a chime: Autark's own `x-autark-quiet` hint, which Kith's tasks
-    /// send for results that aren't urgent.
+    /// Kept in the centre without a banner or a chime: Autark's own `x-autark-quiet` hint, for results that
+    /// aren't urgent.
     pub quiet: bool,
     /// What to open for an action key, as URIs: the `x-autark-open` hint (`a{ss}`), so the buttons work after
-    /// the sender has gone, as a task's runner has once it's sent its result.
+    /// the sender has gone.
     pub opens: Vec<(String, String)>,
     pub received: SystemTime,
 }
@@ -245,7 +245,7 @@ impl Control {
         let _ = self.events.send(Event::Focus(on)).await;
     }
 
-    /// Whether Focus (do not disturb) is on, for Kith's suggestions to weigh.
+    /// Whether Focus (do not disturb) is on, for the bar's Do Not Disturb.
     #[zbus(property(emits_changed_signal = "false"))]
     fn focus(&self) -> bool {
         self.focus.load(Ordering::Relaxed)

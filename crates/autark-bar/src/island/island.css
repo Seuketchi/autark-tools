@@ -71,9 +71,8 @@ window.island {
   opacity: 0.35;
 }
 
-/* The signs. The wave and Kith's dots are drawn in the colour of the widget and stepped by a 4 Hz timer (signs.rs). */
+/* The signs. The wave is drawn in the colour of the widget and stepped by a 4 Hz timer (signs.rs). */
 .island-wave,
-.island-kith,
 .island-cup {
   color: #ffffff;
 }

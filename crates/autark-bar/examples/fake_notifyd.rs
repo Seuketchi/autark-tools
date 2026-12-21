@@ -114,10 +114,10 @@ fn main() {
             ),
             item(
                 3,
-                "Kith",
+                "Backups",
                 "",
-                "Your task is done",
-                "I read the three papers and wrote the summary you asked for, with the quotes that matter and where each one comes from in the text.",
+                "Backup finished",
+                "The nightly backup copied 1,284 files to the external drive and checked each one against its copy, with nothing missing or changed.",
                 5_400,
             ),
             item(

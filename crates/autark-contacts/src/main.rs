@@ -1,5 +1,5 @@
 //! Contacts: every account's address books in one place, over CardDAV. Accounts are signed in once, by
-//! `autark-accounts`. While it runs it also serves `org.autark.Contacts1` for Kith and for Mail.
+//! `autark-accounts`. While it runs it also serves `org.autark.Contacts1` for Mail.
 
 mod backend;
 mod editor;

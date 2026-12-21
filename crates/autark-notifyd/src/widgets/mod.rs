@@ -1,9 +1,8 @@
 //! Widgets, built in: the centre's Widgets view and the optional desktop layer. Each source is
-//! read only while something shows it, except Kith's suggestions, followed as `autark-ai` makes them.
+//! read only while something shows it.
 
 mod battery;
 mod clock;
-mod kith;
 mod note;
 mod resources;
 mod settings;
@@ -13,7 +12,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -23,20 +21,14 @@ use crate::shared::Shared;
 use resources::Feed;
 use settings::Settings;
 
-/// How often batteries and tasks are reread while shown.
+/// How often batteries are reread while shown.
 const REFRESH: Duration = Duration::from_secs(30);
 const WEATHER_EVERY: Duration = Duration::from_secs(30 * 60);
-/// How often suggestions are read again with nothing changed, as each stands for an hour.
-const SUGGESTIONS_AGAIN: Duration = Duration::from_secs(5 * 60);
 
 pub struct Sources {
     now: Shared<glib::DateTime>,
     batteries: Shared<Vec<battery::Battery>>,
     feed: Shared<Feed>,
-    tasks: Shared<Vec<kith::Task>>,
-    suggestion: Shared<Option<kith::Suggestion>>,
-    /// What Kith is doing, for its face.
-    kith: Shared<autark_common::visor::State>,
     note: Rc<note::Source>,
     weather: Shared<Option<weather::Weather>>,
     settings: Shared<Settings>,
@@ -45,8 +37,6 @@ pub struct Sources {
     showing: RefCell<Option<async_channel::Sender<()>>>,
     weather_fetched: Cell<Option<Instant>>,
     _watch: RefCell<Option<autark_common::watch::Watch>>,
-    /// The task following Kith's suggestions, while `suggestions` is on in `notifyd.toml`.
-    following: RefCell<Option<glib::JoinHandle<()>>>,
     me: Weak<Sources>,
 }
 
@@ -56,9 +46,6 @@ impl Sources {
             now: clock::source(),
             batteries: Shared::new(Vec::new()),
             feed: Shared::new(Feed::Waiting),
-            tasks: Shared::new(Vec::new()),
-            suggestion: Shared::new(None),
-            kith: Shared::new(autark_common::visor::State::Idle),
             note: note::Source::new(config.note.clone()),
             weather: Shared::new(None),
             settings: Shared::new(Settings::load()),
@@ -66,7 +53,6 @@ impl Sources {
             showing: RefCell::default(),
             weather_fetched: Cell::new(None),
             _watch: RefCell::default(),
-            following: RefCell::default(),
             me: me.clone(),
         });
         let me = Rc::downgrade(&sources);
@@ -81,28 +67,7 @@ impl Sources {
                 }
             },
         ));
-        sources.set_suggestions(config.suggestions);
         sources
-    }
-
-    /// Starts or stops following Kith's suggestions. Off, the widget shows none.
-    pub fn set_suggestions(&self, on: bool) {
-        let mut following = self.following.borrow_mut();
-        match (on, following.is_some()) {
-            (true, false) => {
-                *following = Some(glib::spawn_future_local(follow_suggestions(
-                    self.me.clone(),
-                )));
-            }
-            (false, true) => {
-                if let Some(task) = following.take() {
-                    task.abort();
-                }
-                drop(following);
-                self.suggestion.set(None);
-            }
-            _ => {}
-        }
     }
 
     /// Starts or stops reading for the centre's Widgets view.
@@ -124,7 +89,6 @@ impl Sources {
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let system = zbus::Connection::system().await;
-            let session = zbus::Connection::session().await;
             loop {
                 let Some(sources) = me.upgrade() else { return };
                 if let Ok(system) = &system {
@@ -134,12 +98,6 @@ impl Sources {
                             eprintln!("notifyd: reading batteries from UPower: {err}");
                             sources.batteries.set(Vec::new());
                         }
-                    }
-                }
-                if let Ok(session) = &session {
-                    match kith::tasks(session).await {
-                        Ok(tasks) => sources.tasks.set(tasks),
-                        Err(err) => eprintln!("notifyd: listing Kith's task timers: {err}"),
                     }
                 }
                 drop(sources);
@@ -191,93 +149,6 @@ impl Sources {
         change(&mut settings);
         settings.save();
         self.settings.set(settings);
-    }
-
-    fn answer(&self, answer: kith::Answer) {
-        let Some(suggestion) = self.suggestion.get() else {
-            return;
-        };
-        self.suggestion.set(None);
-        glib::spawn_future_local(async move {
-            // Accepting runs the offer, so it is the card's approval at Kith's Gate, not a bus call.
-            let answered = if matches!(answer, kith::Answer::Accept) {
-                let entry = suggestion.entry;
-                gio::spawn_blocking(move || kith::accept(entry))
-                    .await
-                    .unwrap_or_else(|_| Err("asking Kith's Gate stopped".to_owned()))
-            } else {
-                async {
-                    kith::AiProxy::new(&zbus::Connection::session().await?)
-                        .await?
-                        .answer_suggestion(suggestion.entry, answer.word())
-                        .await
-                }
-                .await
-                .map_err(|err| err.to_string())
-            };
-            match answered {
-                Ok(result) if !result.is_empty() => {
-                    eprintln!("notifyd: {}: {result}", suggestion.offer)
-                }
-                Ok(_) => {}
-                Err(err) => eprintln!("notifyd: answering Kith's suggestion: {err}"),
-            }
-        });
-    }
-}
-
-/// Reads Kith's open suggestions whenever its conversation changes, and every few minutes, since each
-/// stands only an hour.
-async fn follow_suggestions(sources: Weak<Sources>) {
-    let followed = async {
-        let connection = zbus::Connection::session().await?;
-        let ai = kith::AiProxy::new(&connection).await?;
-        let mut changes = ai.receive_history_changed().await?;
-        let mut states = ai.receive_state_changed().await?;
-        if let (Some(sources), Ok(state)) = (sources.upgrade(), ai.state().await) {
-            sources
-                .kith
-                .set(autark_common::visor::State::from_word(&state));
-        }
-        loop {
-            let Some(live) = sources.upgrade() else {
-                return Ok::<(), zbus::Error>(());
-            };
-            let found = ai
-                .open_suggestions()
-                .await
-                .ok()
-                .and_then(|json| kith::newest(&json));
-            if live.suggestion.get() != found {
-                live.suggestion.set(found);
-            }
-            drop(live);
-            // Kith's state changes often while it answers, so it's handled here without reading suggestions again.
-            loop {
-                let again = std::pin::pin!(glib::timeout_future(SUGGESTIONS_AGAIN));
-                let state = std::pin::pin!(states.next());
-                let changed = std::pin::pin!(changes.next());
-                match futures_util::future::select(
-                    futures_util::future::select(again, changed),
-                    state,
-                )
-                .await
-                {
-                    futures_util::future::Either::Right((Some(signal), _)) => {
-                        let Some(live) = sources.upgrade() else {
-                            return Ok(());
-                        };
-                        live.kith.set(autark_common::visor::State::from_word(
-                            &signal.args()?.state,
-                        ));
-                    }
-                    _ => break,
-                }
-            }
-        }
-    };
-    if let Err(err) = followed.await {
-        eprintln!("notifyd: following Kith's suggestions: {err}");
     }
 }
 
@@ -333,21 +204,6 @@ pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
     pair.append(&resources);
 
     let weather = weather::view(&sources.weather);
-    let me = Rc::downgrade(sources);
-    let kith = kith::view(
-        &sources.tasks,
-        &sources.now,
-        &sources.suggestion,
-        &sources.kith,
-        move |answer| {
-            if let Some(sources) = me.upgrade() {
-                sources.answer(answer);
-            }
-        },
-    );
-    show_while(&kith, settings, settings, |settings, _| {
-        settings.shows("kith")
-    });
     let note = note::view(&sources.note.note);
     show_while(&note, settings, settings, |settings, _| {
         settings.shows("note")
@@ -358,7 +214,6 @@ pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
     page.append(&clock);
     page.append(&pair);
     page.append(&weather);
-    page.append(&kith);
     page.append(&note);
     let (footer, edit) = footer(sources);
     page.append(&footer);

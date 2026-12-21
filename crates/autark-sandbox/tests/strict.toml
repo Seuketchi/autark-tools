@@ -1,0 +1,30 @@
+# A strict cage for an outside program: the profile the escape tests (tests/escape.rs) run, as an
+# example of the tightest one. Copied to /etc/autark/sandbox/<name>.toml (root-owned, 0644) to use it.
+#
+# The program is external, so it gets nothing of its own here: no session bus, no Wayland, no sound, no GPU, no home
+# folder but its state, the minimal system list, and TCP to one TCP port only. The one socket it can reach is a
+# broker's, in a folder of its own; it never sees `autark-approve/` nor `autark/`. Started through `autark-launch`
+# (scope `app-autark-<name>-*`, with memory and task limits), so `autark-netpolicy` applies its line for that name.
+#
+# What this cage does not stop, so nobody counts on it:
+# - TCP port 11434 is open to ANY address: Landlock matches the port, not the host. Which hosts it reaches is
+#   autark-netpolicy's line for it, and only once netpolicy is loaded (it needs the M1-12 kernel).
+# - UDP is not restricted at all by the cage (Landlock has no UDP rules), so UDP to anywhere works until netpolicy
+#   is loaded, and after that to whatever its line allows.
+# - There is no pid or network namespace here, so /proc/<pid>/cmdline of every process, and /proc/net (the
+#   machine's sockets and connections), are readable. Other processes' environ, memory and fds are not (Landlock
+#   scopes ptrace).
+#
+# The escape tests in autark-tools (`crates/autark-sandbox/tests/escape.rs`) run this file as it is, with only
+# `exec`, `args` and `env` replaced by their probe.
+description = "An outside program, in the strictest cage"
+exec = "/opt/example/program"
+read = []
+write = ["~/.local/state/caged"]
+network = { connect = [11434] }
+system = "minimal"
+sockets = ["$XDG_RUNTIME_DIR/autark-gate"]
+wayland = false
+gpu = false
+audio = false
+dbus = false

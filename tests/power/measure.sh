@@ -7,16 +7,15 @@
 #
 # SCENARIO says what is forced on, through stand-in services on the private bus (crates/autark-bar/examples):
 #   island        an agent is working             (fake_agents)               -> the Island's pulse
-#   kith          Kith is thinking, AI is on      (fake_ai thinking, ai.toml)  -> the bar's Kith face
-#   idle          nothing is working, AI is on    (both idle)                  -> what the bar costs at rest
+#   idle          nothing is working              (fake_agents idle)          -> what the bar costs at rest
 #   media         a player is playing             (fake_mpris)                 -> the Island's stepped sound wave (4 Hz)
 #   paused        a player is paused              (fake_mpris paused)          -> the notch with nothing moving: 0
-#   all           music, an agent at work and Kith thinking, all at once       -> the worst case: wave + dots + pulse
-#   bare          nothing live, no player, AI off                              -> the notch at rest: 0
+#   all           music and an agent at work, at once                          -> the worst case: wave + pulse
+#   bare          nothing live, no player                                      -> the notch at rest: 0
 #   card          a player is paused; the notch is clicked open and closed     -> frames per second DURING the move, the
 #                 commits per second with the card open, and 0 again once it has closed
 #
-# Build first:  cargo build --release -p autark-bar --example fake_agents --example fake_ai --example fake_mpris
+# Build first:  cargo build --release -p autark-bar --example fake_agents --example fake_mpris
 # --bin is where autark-bar is (default target/release), --fakes where the examples are (default target/release/examples).
 # It prints, over SECS (default 10) after a 6 s settle: the bar's surface commits per second (the wl_surface.commit
 # requests of WAYLAND_DEBUG=1, per layer surface) and the CPU milliseconds per second of autark-bar and of Wayfire.
@@ -38,17 +37,16 @@ done
 SCENARIO=${1:-}
 MPRIS=
 case $SCENARIO in
-  island) AGENTS= AI=idle ;;
-  kith) AGENTS=idle AI=thinking ;;
-  idle) AGENTS=idle AI=idle ;;
-  media) AGENTS=idle AI=idle MPRIS=playing ;;
-  paused) AGENTS=idle AI=idle MPRIS=paused ;;
-  all) AGENTS= AI=thinking MPRIS=playing ;;
-  bare) AGENTS=idle AI=idle ;;
-  card) AGENTS=idle AI=idle MPRIS=paused ;;
+  island) AGENTS= ;;
+  idle) AGENTS=idle ;;
+  media) AGENTS=idle MPRIS=playing ;;
+  paused) AGENTS=idle MPRIS=paused ;;
+  all) AGENTS= MPRIS=playing ;;
+  bare) AGENTS=idle ;;
+  card) AGENTS=idle MPRIS=paused ;;
   *) sed -n '2,24p' "$0" >&2; exit 2 ;;
 esac
-for f in "$BIN/autark-bar" "$FAKES/fake_agents" "$FAKES/fake_ai" "$FAKES/fake_mpris"; do
+for f in "$BIN/autark-bar" "$FAKES/fake_agents" "$FAKES/fake_mpris"; do
   [ -x "$f" ] || { echo "missing $f (build it first)" >&2; exit 2; }
 done
 
@@ -57,7 +55,7 @@ LK_SOURCE=$ROOT/tests/look/session.sh
 export AUTARK_BIN LK_SOURCE
 # shellcheck source=../look/session.sh
 . "$ROOT/tests/look/session.sh"
-# Everything the session started, or its bus started on its own (autark-ai, activated by the bus, outlives the app that
+# Everything the session started, or its bus started on its own (a service activated by the bus outlives the app that
 # asked for it), ends with it; a process that will not end fails the run.
 finish() {
   session_stop
@@ -66,12 +64,9 @@ finish() {
 trap 'finish' EXIT
 trap 'exit 130' INT TERM
 session_start light || exit 1
-case $SCENARIO in kith | idle | all | media | paused | card) echo 'enabled = true' >"$XDG_CONFIG_HOME/autark/ai.toml" ;; esac
 
 # The stand-ins take their names before the bar looks, so the bus never starts an installed service of the same name.
 "$FAKES/fake_agents" --private-bus $AGENTS >"$LK_TMP/fake_agents.log" 2>&1 &
-LK_PIDS="$LK_PIDS $!"
-"$FAKES/fake_ai" --private-bus $AI >"$LK_TMP/fake_ai.log" 2>&1 &
 LK_PIDS="$LK_PIDS $!"
 if [ -n "$MPRIS" ]; then
   "$FAKES/fake_mpris" --private-bus $([ "$MPRIS" = paused ] && echo paused) >"$LK_TMP/fake_mpris.log" 2>&1 &

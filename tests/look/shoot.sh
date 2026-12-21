@@ -24,9 +24,9 @@
 #   BLUR=0               no blur in the compositor
 #   ARGS='...'           words passed to the settings / app surface's binary (split on spaces, no quoting)
 #   APP=autark-files     the binary for the `app` surface; the shot waits for a view with that name
-#   FAKES='mpris agents kith rec'   stand-in services on the private bus before the surface starts, to give the Island something live:
+#   FAKES='mpris agents rec'   stand-in services on the private bus before the surface starts, to give the Island something live:
 #                        mpris (a player playing; mpris-paused), agents (two agents at work with a few weeks of use; agents-idle,
-#                        agents-empty: none working / nothing ever ran), kith (AI on, thinking), rec (a recording)
+#                        agents-empty: none working / nothing ever ran), rec (a recording)
 #                        A name it doesn't know runs examples/fake_<name>, and what follows a dash is the argument it is given
 #                        (agents-idle runs fake_agents idle). They need `cargo build -p autark-bar --examples`; each refuses the
 #                        live bus.
@@ -124,10 +124,6 @@ for fake in ${FAKES:-}; do
     agents) "$ex/fake_agents" --private-bus >"$LK_TMP/fake_agents.log" 2>&1 & ;;
     agents-idle) "$ex/fake_agents" --private-bus idle >"$LK_TMP/fake_agents.log" 2>&1 & ;;
     agents-empty) "$ex/fake_agents" --private-bus empty >"$LK_TMP/fake_agents.log" 2>&1 & ;;
-    kith)
-      echo 'enabled = true' >"$XDG_CONFIG_HOME/autark/ai.toml"
-      "$ex/fake_ai" --private-bus thinking >"$LK_TMP/fake_ai.log" 2>&1 &
-      ;;
     rec)
       # The bar's recording item looks for a process called autark-shot in the pid file.
       mkdir -p "$XDG_RUNTIME_DIR/autark"

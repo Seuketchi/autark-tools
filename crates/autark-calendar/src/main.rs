@@ -1,7 +1,7 @@
 //! Calendar: every account's events in one place, over CalDAV. Accounts are signed in once, by
-//! `autark-accounts`. While it runs it also serves `org.autark.Calendar1` for Kith. With `--service` it only serves
+//! `autark-accounts`. While it runs it also serves `org.autark.Calendar1` for the Island and scripts. With `--service` it only serves
 //! that, with no window and no display, and leaves after it has been idle for a while: the session bus starts it
-//! (`data/org.autark.Calendar1.service`) when the Island's Calendar page, Kith or a script calls it.
+//! (`data/org.autark.Calendar1.service`) when the Island's Calendar page or a script calls it.
 
 mod backend;
 mod editor;

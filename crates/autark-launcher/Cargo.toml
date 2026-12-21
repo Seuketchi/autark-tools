@@ -1,13 +1,13 @@
 [package]
 name = "autark-launcher"
-description = "Spotlight-style launcher, clipboard history (Super+V) and Kith's entry point."
+description = "Spotlight-style launcher and clipboard history (Super+V)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["style", "launch", "pick", "outside"] }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["style", "launch", "outside"] }
 futures-util = "0.3.34"
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
 gtk4-layer-shell = "0.8.1"
