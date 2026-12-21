@@ -30,7 +30,8 @@
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
 # The one exception is a unit or D-Bus file whose first line says this script installed it: its Exec lines that name ~/.local/bin are
 # pointed at /usr/bin, once every program they name is root's there. Never touched: ~/.config/autark*, ai.toml, wayfire.ini, or
-# anything else of yours.
+# anything else of yours: a copy in ~/.local/bin that one of your units, D-Bus files, wayfire.ini or autostart entries still runs
+# by its ~/.local/bin path stays where it is, and the run says which file names it.
 #
 # If something fails after the first file has been changed, the run rolls itself back. ^C does the same.
 #
@@ -447,7 +448,7 @@ enable_units() { # user units shipped here that have an [Install] section
 }
 
 do_dry_run() {
-  local n kind src dest state units
+  local n kind src dest state units caller
   git_info
   say "install.sh --dry-run: nothing is built, written or changed."
   say
@@ -460,7 +461,8 @@ do_dry_run() {
     printf '  %-9s %s   (./install.sh --root installs it)\n' "/usr/bin" "$n"
     if [ -e "$BIN_DIR/$n" ] || [ -L "$BIN_DIR/$n" ]; then
       state=$(sysbin_state "$n")
-      if [ "$state" = ok ]; then say "  would move aside  $n"
+      if [ "$state" = ok ] && caller=$(still_run_by "$n"); then say "  would keep        $n in $(tilde "$BIN_DIR") ($(tilde "$caller") still runs it from there)"
+      elif [ "$state" = ok ]; then say "  would move aside  $n"
       else say "  would keep        $n in $(tilde "$BIN_DIR") ($(sysbin_why "$n" "$state")) until ./install.sh --root is run, then ./install.sh again"; fi
     fi
   done < <(all_user_side_bins)
@@ -511,6 +513,24 @@ repointable() {
 repointed() {
   sed -e "1s|Exec points at .*|Exec points at /usr/bin.|" -e "s|^\(Exec[A-Za-z]*=\)$BIN_DIR/|\1/usr/bin/|" "$1"
 }
+# Files of yours that may start a program by its ~/.local/bin path: the user units, the session D-Bus files, the compositor's
+# config and the autostart entries. (Units and D-Bus files this script installed are pointed at /usr/bin instead; see repointable.)
+callers() {
+  local f
+  for f in "$UNIT_DIR"/* "$DBUS_DIR"/* "${WAYFIRE_CONFIG_FILE:-$HOME/.config/wayfire.ini}" "$HOME"/.config/autostart/*; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    repointable "$f" && continue
+    printf '%s\n' "$f"
+  done
+}
+# The first file of yours that still runs <name> from ~/.local/bin, if any.
+still_run_by() {
+  local f
+  while IFS= read -r f; do
+    if grep -qE "$BIN_DIR/$1([[:space:]\"']|\$)" "$f"; then printf '%s\n' "$f"; return 0; fi
+  done < <(callers)
+  return 1
+}
 # Every program, the four shell UI ones included: each lives in /usr/bin only, so a copy here is moved aside once root's is there.
 all_user_side_bins() { user_bins; tr ' ' '\n' <<< "$SHELL_UI"; }
 
@@ -533,7 +553,7 @@ do_install() {
   trap ':' INT TERM   # the parent outlives a ^C (a handled signal is reset to default in the subshell, which dies and is rolled back)
   (
     set -e
-    FILELINES='' waiting=0
+    FILELINES='' waiting=0 inuse=0 caller=''
     # The programs are root's, in /usr/bin (./install.sh --root). A copy here comes first on PATH and would hide it: move it aside,
     # but only once root's is there, or the shell would be left with an older build, or none.
     while IFS= read -r n; do
@@ -545,11 +565,19 @@ do_install() {
         say "kept      $n in ~/.local/bin ($(sysbin_why "$n" "$st"))"
         continue
       fi
+      if caller=$(still_run_by "$n"); then
+        inuse=1
+        say "kept      $n in ~/.local/bin ($(tilde "$caller") still runs it from there)"
+        continue
+      fi
       cur=$(sha_of "$dest" 2> /dev/null || echo -)
       printf 'shadow\t%s\t%s\n' "$n" "$cur" >> "$dir/manifest"
       mv -f "$dest" "$dir/bin/$n"
       printf 'moved     %s (to the backup: PATH finds /usr/bin/%s, which ./install.sh --root installs)\n' "$n" "$n"
     done < <(all_user_side_bins)
+    if [ "$inuse" = 1 ]; then
+      warn "some copies in ~/.local/bin are still named by files of yours (above): point those at /usr/bin/<name>, then run ./install.sh again"
+    fi
     if [ "$waiting" = 1 ]; then
       warn "some programs are not root's in /usr/bin yet, so their copies in ~/.local/bin stay (and the shell UI approves nothing): run ./install.sh --root, then ./install.sh again"
     fi

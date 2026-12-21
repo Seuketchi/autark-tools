@@ -84,7 +84,7 @@ EOS
 chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE
 export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy"
 
 # ---- the repository ------------------------------------------------------------------------------------------------------------
@@ -322,6 +322,29 @@ out=$(inst)
 has "shadow: with root's file in /usr/bin the copy is moved aside" "$out" "moved     autark-dock"
 absent "shadow: and is gone from ~/.local/bin" "$HOME/.local/bin/autark-dock"
 has "shadow: the D-Bus file now names /usr/bin" "$(cat "$D")" "Exec=/usr/bin/autark-alpha daemon"
+
+# a copy that a file of the owner's still runs by its ~/.local/bin path stays, and the run says which file
+newhome inuse
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services" "$HOME/.config"
+echo 'dev alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
+echo 'dev beta' > "$HOME/.local/bin/autark-beta"; chmod +x "$HOME/.local/bin/autark-beta"
+printf '[D-BUS Service]\nName=org.autark.Mine1\nExec=%s/autark-alpha daemon\n' "$HOME/.local/bin" > "$HOME/.local/share/dbus-1/services/org.autark.Mine1.service"
+printf '[command]\ncommand_beta = %s/autark-beta\n' "$HOME/.local/bin" > "$HOME/.config/wayfire.ini"
+wf_before=$(cat "$HOME/.config/wayfire.ini")
+out=$(inst --dry-run)
+has "in use: dry-run says the alpha copy would stay" "$out" "would keep        autark-alpha in ~/.local/bin (~/.local/share/dbus-1/services/org.autark.Mine1.service still runs it from there)"
+out=$(inst); rc=$?
+check "in use: exits 0" 0 "$rc"
+check "in use: the copy a D-Bus file of the owner's runs stays" "dev alpha" "$(cat "$HOME/.local/bin/autark-alpha")"
+has "in use: and the run names that file" "$out" "kept      autark-alpha in ~/.local/bin (~/.local/share/dbus-1/services/org.autark.Mine1.service still runs it from there)"
+check "in use: the copy wayfire.ini runs stays" "dev beta" "$(cat "$HOME/.local/bin/autark-beta")"
+has "in use: and the run names wayfire.ini" "$out" "(~/.config/wayfire.ini still runs it from there)"
+check "in use: wayfire.ini is untouched" "$wf_before" "$(cat "$HOME/.config/wayfire.ini")"
+has "in use: says what to do" "$out" "point those at /usr/bin/<name>, then run ./install.sh again"
+sed -i "s#$HOME/.local/bin/#/usr/bin/#" "$HOME/.config/wayfire.ini" "$HOME/.local/share/dbus-1/services/org.autark.Mine1.service"
+out=$(inst)
+has "in use, once pointed at /usr/bin: alpha is moved aside" "$out" "moved     autark-alpha"
+has "in use, once pointed at /usr/bin: beta too" "$out" "moved     autark-beta"
 
 # ---- --enable, and a rollback that disables ------------------------------------------------------------------------------------
 newhome en
