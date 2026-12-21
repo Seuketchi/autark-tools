@@ -24,6 +24,12 @@ window:not(.frost) .titlebar.top {
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
+/* The title starts 16 px in, as Files' and Notes' do: the shared header's own 8 px puts it further left than theirs. Linen's
+   14px 16px above is the same inset. */
+window.archive.frost .app-header.app-header {
+  padding-left: var(--space-4);
+}
+
 window:not(.frost) .top .title {
   font-weight: 500;
 }
