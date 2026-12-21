@@ -44,6 +44,14 @@ static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// Misses allowed before each further one makes the next try wait.
 const FREE_MISSES: u32 = 5;
 
+/// What the hint says after a check that didn't unlock: a wrong password, or PAM failing to check it at all.
+fn miss_words(verdict: auth::Verdict) -> &'static str {
+    match verdict {
+        auth::Verdict::Broken => "Couldn't check the password. Try again",
+        _ => "Wrong password. Try again",
+    }
+}
+
 /// How long the password field stays closed after `misses` wrong passwords in a row: nothing for the first five, then
 /// 30 seconds, doubling with each miss up to five minutes.
 fn wait_after(misses: u32) -> Option<Duration> {
@@ -271,7 +279,9 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
         .vscrollbar_policy(gtk::PolicyType::External)
         .propagate_natural_height(true)
         .vexpand(true)
-        .valign(gtk::Align::Start)
+        // Filling the room left (the cards still sit at the top), so its height is the room the cards may have, not
+        // the height of the cards shown: else a card hidden once would never fit again.
+        .valign(gtk::Align::Fill)
         .build();
     notifications::fit(&between, &notifications);
 
@@ -407,7 +417,8 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
                 (lock.clone(), entry.clone(), hint.clone(), field.clone());
             glib::spawn_future_local(async move {
                 let user = lock.user.name.clone();
-                if auth::check(lock.config.pam_service.clone(), user, password).await {
+                let verdict = auth::check(lock.config.pam_service.clone(), user, password).await;
+                if verdict == auth::Verdict::Right {
                     lock.misses.set(0);
                     lock.instance.unlock();
                     return;
@@ -428,7 +439,7 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
                         lock.checking.set(false);
                     });
                 } else {
-                    hint.set_label("Wrong password. Try again");
+                    hint.set_label(miss_words(verdict));
                     entry.set_sensitive(true);
                     entry.grab_focus();
                     lock.checking.set(false);

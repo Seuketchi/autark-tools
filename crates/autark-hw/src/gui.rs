@@ -41,6 +41,7 @@ fn snapshot() -> Snapshot {
         notes: &notes,
         firmware_root: Path::new("/lib/firmware"),
     });
+    let findings = doctor::without_blocked(findings, &autark_hw::blocklist::system());
     let loose = doctor::loose_notes(&findings, &notes, &doctor::loaded_modules())
         .into_iter()
         .cloned()
@@ -79,11 +80,16 @@ fn set_level(subsystem: &str, name: &str, value: u32) {
 
 /// Calls the root helper (see `autark-hw-helper`), which polkit lets act for the person at the keyboard. When it isn't
 /// installed that's said plainly, as that's the likeliest reason it fails.
-fn helper(method: &str, arguments: glib::Variant) -> Result<(), String> {
-    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)
-        .map_err(|error| error.message().to_owned())?;
+///
+/// The call runs in the background and `done` gets its result on the window's thread: polkit may ask for a password
+/// and wait up to two minutes for it, and the window keeps drawing meanwhile.
+fn helper(method: &str, arguments: glib::Variant, done: impl FnOnce(Result<(), String>) + 'static) {
+    let bus = match gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
+        Ok(bus) => bus,
+        Err(error) => return done(Err(error.message().to_owned())),
+    };
     // A password may be asked for, so there's time to type it.
-    bus.call_sync(
+    bus.call(
         Some("org.autark.Hardware1"),
         "/org/autark/Hardware1",
         "org.autark.Hardware1",
@@ -93,28 +99,40 @@ fn helper(method: &str, arguments: glib::Variant) -> Result<(), String> {
         gio::DBusCallFlags::NONE,
         120_000,
         gio::Cancellable::NONE,
-    )
-    .map(drop)
-    .map_err(|error| {
-        let message = error.message().to_owned();
-        if message.contains("ServiceUnknown") || message.contains("not provided by any .service") {
-            "The hardware helper isn’t installed. It needs root once: see hardware/README.md."
-                .to_owned()
-        } else {
-            message
-                .rsplit_once(": ")
-                .map_or(message.clone(), |(_, rest)| rest.to_owned())
-        }
-    })
+        move |result| {
+            done(
+                result
+                    .map(drop)
+                    .map_err(|error| helper_error(error.message())),
+            )
+        },
+    );
 }
 
-/// Sets a sysfs setting: directly if this user may, and through the helper if not.
-fn apply_setting(path: &std::path::Path, value: &str) -> Result<(), String> {
+/// What a failed helper call says to the person.
+fn helper_error(message: &str) -> String {
+    if message.contains("ServiceUnknown") || message.contains("not provided by any .service") {
+        "The hardware helper isn’t installed. It needs root once: see hardware/README.md."
+            .to_owned()
+    } else {
+        message
+            .rsplit_once(": ")
+            .map_or(message.to_owned(), |(_, rest)| rest.to_owned())
+    }
+}
+
+/// Sets a sysfs setting: directly if this user may, and through the helper (in the background) if not.
+fn apply_setting(
+    path: &std::path::Path,
+    value: &str,
+    done: impl FnOnce(Result<(), String>) + 'static,
+) {
     match controls::write_value(path, value) {
-        Ok(()) => Ok(()),
+        Ok(()) => done(Ok(())),
         Err(_) => helper(
             "WriteSetting",
             (path.to_string_lossy().as_ref(), value).to_variant(),
+            done,
         ),
     }
 }
@@ -224,6 +242,7 @@ fn status_chip(finding: &Finding) -> gtk::Label {
         Status::NoDriver => chip("No driver", "bad"),
         Status::Loadable(_) => chip("Driver not loaded", "warn"),
         Status::Declined(_) => chip("Not supported", "warn"),
+        Status::Blocked(_) => chip("Switched off", "quiet"),
         _ if !finding.unsupported.is_empty() => chip("Not supported", "warn"),
         Status::Working => chip("Working", "ok"),
         Status::Quiet => chip("Not needed", "quiet"),
@@ -404,13 +423,20 @@ impl Hardware {
                     button.connect_clicked(move |button| {
                         let Some(me) = me.upgrade() else { return };
                         button.set_sensitive(false);
-                        match helper("LoadModule", (module.as_str(),).to_variant()) {
-                            Ok(()) => me.scan(),
-                            Err(error) => {
-                                me.say(&format!("Couldn’t load {module}: {error}"));
-                                button.set_sensitive(true);
-                            }
-                        }
+                        let (button, module_name) = (button.downgrade(), module.clone());
+                        helper(
+                            "LoadModule",
+                            (module.as_str(),).to_variant(),
+                            move |result| match result {
+                                Ok(()) => me.scan(),
+                                Err(error) => {
+                                    me.say(&format!("Couldn’t load {module_name}: {error}"));
+                                    if let Some(button) = button.upgrade() {
+                                        button.set_sensitive(true);
+                                    }
+                                }
+                            },
+                        );
                     });
                     buttons.append(&button);
                 }
@@ -464,10 +490,12 @@ impl Hardware {
                 let choices = choices(&profile.choices, &profile.current, {
                     let (me, path) = (Rc::downgrade(self), profile.path.clone());
                     move |value| {
-                        if let (Some(me), Err(error)) = (me.upgrade(), apply_setting(&path, value))
-                        {
-                            me.say(&format!("Couldn’t change the power profile: {error}"));
-                        }
+                        let me = me.clone();
+                        apply_setting(&path, value, move |result| {
+                            if let (Some(me), Err(error)) = (me.upgrade(), result) {
+                                me.say(&format!("Couldn’t change the power profile: {error}"));
+                            }
+                        });
                     }
                 });
                 self.laptop.append(&line(
@@ -486,12 +514,15 @@ impl Hardware {
             let choices = choices(&mode.choices, &mode.current, {
                 let (me, path, label) = (Rc::downgrade(self), mode.path.clone(), mode.label);
                 move |value| {
-                    if let (Some(me), Err(error)) = (me.upgrade(), apply_setting(&path, value)) {
-                        me.say(&format!(
-                            "Couldn’t change {}: {error}",
-                            label.to_lowercase()
-                        ));
-                    }
+                    let me = me.clone();
+                    apply_setting(&path, value, move |result| {
+                        if let (Some(me), Err(error)) = (me.upgrade(), result) {
+                            me.say(&format!(
+                                "Couldn’t change {}: {error}",
+                                label.to_lowercase()
+                            ));
+                        }
+                    });
                 }
             });
             self.laptop
@@ -521,10 +552,13 @@ impl Hardware {
                     });
                     let drag = gtk::GestureClick::new();
                     drag.connect_released(move |_, _, _, _| {
-                        if let (Some(percent), Some(me)) = (pending.take(), me.upgrade())
-                            && let Err(error) = apply_setting(&path, &percent.to_string())
-                        {
-                            me.say(&format!("Couldn’t set the charge limit: {error}"));
+                        if let Some(percent) = pending.take() {
+                            let me = me.clone();
+                            apply_setting(&path, &percent.to_string(), move |result| {
+                                if let (Some(me), Err(error)) = (me.upgrade(), result) {
+                                    me.say(&format!("Couldn’t set the charge limit: {error}"));
+                                }
+                            });
                         }
                     });
                     slider.widget.add_controller(drag);

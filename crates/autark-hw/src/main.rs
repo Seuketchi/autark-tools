@@ -35,6 +35,7 @@ fn findings() -> (Vec<Finding>, Vec<kernel_log::Note>) {
         notes: &notes,
         firmware_root: std::path::Path::new("/lib/firmware"),
     });
+    let findings = doctor::without_blocked(findings, &autark_hw::blocklist::system());
     (findings, notes)
 }
 
