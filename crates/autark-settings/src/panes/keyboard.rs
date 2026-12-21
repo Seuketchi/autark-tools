@@ -1,9 +1,10 @@
 //! Keyboard: key repeat, what Caps Lock does, the layouts (Alt+Shift switches between them), and the
 //! desktop's shortcuts. All of it is Wayfire's, set live over its IPC and kept in `wayfire.ini`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use autark_common::shortcuts::{self, Row, Style};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
@@ -21,29 +22,13 @@ const CAPS_OPTIONS: [&str; 3] = ["ctrl:nocaps", "caps:escape", "caps:ctrl_modifi
 const SWITCH: &str = "grp:alt_shift_toggle";
 const RULES: &str = "/usr/share/X11/xkb/rules/evdev.lst";
 
-/// The shortcuts the pane offers: what they do, the command Wayfire runs, and its name in `[command]`
-/// if there isn't one yet.
-const SHORTCUTS: [(&str, &str, &str); 5] = [
-    ("Open the launcher", "autark-launcher", "launcher"),
-    (
-        "Screenshot of the screen",
-        "autark-shot screen",
-        "shot_screen",
-    ),
-    (
-        "Screenshot of an area or window",
-        "autark-shot area",
-        "shot_area",
-    ),
-    ("Screenshot options", "autark-shot options", "shot_options"),
-    ("Force quit", "autark-monitor --force-quit", "force_quit"),
-];
-
 struct Keyboard {
     status: gtk::Label,
     layouts: gtk::Box,
     note: gtk::Label,
+    /// The shortcuts' lines, grouped; rebuilt when one changes or the search does.
     shortcuts: gtk::Box,
+    query: RefCell<String>,
 }
 
 pub fn build() -> gtk::Widget {
@@ -57,7 +42,8 @@ pub fn build() -> gtk::Widget {
         status,
         layouts: ui::group(),
         note: ui::note(""),
-        shortcuts: ui::group(),
+        shortcuts: gtk::Box::new(gtk::Orientation::Vertical, 14),
+        query: RefCell::new(String::new()),
     });
     let ini = read();
     let value = |key: &str, default: &str| {
@@ -120,7 +106,7 @@ pub fn build() -> gtk::Widget {
     column.append(&ui::section(
         "Shortcuts",
         Some(&ui::note("Kept in wayfire.ini")),
-        &keyboard.shortcuts,
+        &keyboard.shortcuts_body(),
     ));
     keyboard.show_shortcuts();
     ui::status_at_top(&column, &keyboard.status);
@@ -230,57 +216,6 @@ fn layout_name(known: &[(String, String, String)], layout: &str, variant: &str) 
         })
 }
 
-/// A binding as keycaps: "<shift> <super> KEY_3" is Shift, Super, 3.
-fn keycaps(binding: &str) -> Vec<String> {
-    binding
-        .split_whitespace()
-        .map(|part| match part.trim_matches(|c| c == '<' || c == '>') {
-            "super" | "logo" => "Super".to_owned(),
-            "shift" => "Shift".to_owned(),
-            "ctrl" => "Ctrl".to_owned(),
-            "alt" => "Alt".to_owned(),
-            key => key_label(key.strip_prefix("KEY_").unwrap_or(key)),
-        })
-        .collect()
-}
-
-fn key_label(key: &str) -> String {
-    match key {
-        "SPACE" => "Space".into(),
-        "ESC" => "Esc".into(),
-        "ENTER" => "Enter".into(),
-        "TAB" => "Tab".into(),
-        "BACKSPACE" => "Backspace".into(),
-        "DELETE" => "Delete".into(),
-        "SYSRQ" => "Print".into(),
-        "MINUS" => "-".into(),
-        "EQUAL" => "=".into(),
-        "COMMA" => ",".into(),
-        "DOT" => ".".into(),
-        "SLASH" => "/".into(),
-        "SEMICOLON" => ";".into(),
-        "APOSTROPHE" => "'".into(),
-        "GRAVE" => "`".into(),
-        "BACKSLASH" => "\\".into(),
-        "LEFTBRACE" => "[".into(),
-        "RIGHTBRACE" => "]".into(),
-        "UP" => "↑".into(),
-        "DOWN" => "↓".into(),
-        "LEFT" => "←".into(),
-        "RIGHT" => "→".into(),
-        key if key.len() == 1 || key.starts_with('F') && key[1..].parse::<u8>().is_ok() => {
-            key.to_owned()
-        }
-        key => {
-            let mut chars = key.chars();
-            chars
-                .next()
-                .map(|first| first.to_string() + &chars.as_str().to_lowercase())
-                .unwrap_or_default()
-        }
-    }
-}
-
 /// The Linux key name for an evdev code, for the keys a shortcut can use.
 fn evdev_name(code: u32) -> Option<&'static str> {
     const ROW: [&str; 12] = [
@@ -316,6 +251,9 @@ fn evdev_name(code: u32) -> Option<&'static str> {
     ];
     const BOTTOM: [&str; 10] = ["Z", "X", "C", "V", "B", "N", "M", "COMMA", "DOT", "SLASH"];
     const FUNCTION: [&str; 10] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"];
+    const HIGH: [&str; 12] = [
+        "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+    ];
     Some(match code {
         1 => "ESC",
         2..=13 => ROW[(code - 2) as usize],
@@ -328,6 +266,16 @@ fn evdev_name(code: u32) -> Option<&'static str> {
         44..=53 => BOTTOM[(code - 44) as usize],
         57 => "SPACE",
         59..=68 => FUNCTION[(code - 59) as usize],
+        71 => "KP7",
+        72 => "KP8",
+        73 => "KP9",
+        75 => "KP4",
+        76 => "KP5",
+        77 => "KP6",
+        79 => "KP1",
+        80 => "KP2",
+        81 => "KP3",
+        82 => "KP0",
         87 => "F11",
         88 => "F12",
         99 => "SYSRQ",
@@ -341,27 +289,54 @@ fn evdev_name(code: u32) -> Option<&'static str> {
         109 => "PAGEDOWN",
         110 => "INSERT",
         111 => "DELETE",
+        113 => "MUTE",
+        114 => "VOLUMEDOWN",
+        115 => "VOLUMEUP",
+        183..=194 => HIGH[(code - 183) as usize],
+        224 => "BRIGHTNESSDOWN",
+        225 => "BRIGHTNESSUP",
+        237 => "BLUETOOTH",
+        248 => "MICMUTE",
         _ => return None,
     })
+}
+
+/// Keys that mean something with no modifier: function and media keys, and Print.
+fn stands_alone(key: &str) -> bool {
+    (key.starts_with('F') && key.len() > 1)
+        || matches!(
+            key,
+            "SYSRQ"
+                | "MUTE"
+                | "VOLUMEDOWN"
+                | "VOLUMEUP"
+                | "BRIGHTNESSDOWN"
+                | "BRIGHTNESSUP"
+                | "BLUETOOTH"
+                | "MICMUTE"
+        )
+}
+
+/// The modifiers in `state`, as a binding names them, in the order the pane writes them.
+fn modifiers_of(state: gdk::ModifierType) -> Vec<&'static str> {
+    [
+        (gdk::ModifierType::CONTROL_MASK, "<ctrl>"),
+        (gdk::ModifierType::ALT_MASK, "<alt>"),
+        (gdk::ModifierType::SHIFT_MASK, "<shift>"),
+        (gdk::ModifierType::SUPER_MASK, "<super>"),
+    ]
+    .into_iter()
+    .filter(|(mask, _)| state.contains(*mask))
+    .map(|(_, name)| name)
+    .collect()
 }
 
 /// A key press as a Wayfire binding, if it can be one: a modifier and a key, or a function key alone.
 fn binding_of(code: u32, state: gdk::ModifierType) -> Option<String> {
     let key = evdev_name(code)?;
-    let mut parts = Vec::new();
-    for (mask, name) in [
-        (gdk::ModifierType::CONTROL_MASK, "<ctrl>"),
-        (gdk::ModifierType::ALT_MASK, "<alt>"),
-        (gdk::ModifierType::SHIFT_MASK, "<shift>"),
-        (gdk::ModifierType::SUPER_MASK, "<super>"),
-    ] {
-        if state.contains(mask) {
-            parts.push(name);
-        }
-    }
+    let mut parts = modifiers_of(state);
     // Alone or with only Shift, a typing key would stop typing.
-    let function = (key.starts_with('F') && key.len() > 1) || key == "SYSRQ";
-    if (parts.is_empty() || parts == ["<shift>"]) && !function {
+    if (parts.is_empty() || parts == ["<shift>"]) && !stands_alone(key) {
         return None;
     }
     let key = format!("KEY_{key}");
@@ -369,13 +344,166 @@ fn binding_of(code: u32, state: gdk::ModifierType) -> Option<String> {
     Some(parts.join(" "))
 }
 
-/// Where each shortcut's binding lives in `[command]`: the name after `command_`, found by its command.
-fn command_name(ini: &Ini, command: &str, fallback: &str) -> String {
-    ini.keys("command")
-        .into_iter()
-        .filter_map(|key| key.strip_prefix("command_").map(str::to_owned))
-        .find(|name| ini.get("command", &format!("command_{name}")).as_deref() == Some(command))
-        .unwrap_or_else(|| fallback.to_owned())
+/// A click with modifiers held as a Wayfire binding: a plain click would stop clicking.
+fn click_binding(button: u32, state: gdk::ModifierType) -> Option<String> {
+    let parts = modifiers_of(state);
+    let button = match button {
+        1 => "BTN_LEFT",
+        2 => "BTN_MIDDLE",
+        3 => "BTN_RIGHT",
+        _ => return None,
+    };
+    (!parts.is_empty()).then(|| format!("{} {button}", parts.join(" ")))
+}
+
+/// The modifiers held and let go with no key between: Super on its own is a binding.
+#[derive(Default)]
+struct Bare {
+    peak: Vec<&'static str>,
+    other: bool,
+}
+
+impl Bare {
+    fn modifier(key: gdk::Key) -> Option<&'static str> {
+        match key {
+            gdk::Key::Super_L | gdk::Key::Super_R | gdk::Key::Meta_L | gdk::Key::Meta_R => {
+                Some("<super>")
+            }
+            gdk::Key::Control_L | gdk::Key::Control_R => Some("<ctrl>"),
+            gdk::Key::Alt_L | gdk::Key::Alt_R => Some("<alt>"),
+            gdk::Key::Shift_L | gdk::Key::Shift_R => Some("<shift>"),
+            _ => None,
+        }
+    }
+
+    fn press(&mut self, modifier: &'static str) {
+        if !self.peak.contains(&modifier) {
+            self.peak.push(modifier);
+        }
+    }
+
+    /// A key that isn't a modifier went down, so this isn't a modifier on its own.
+    fn key(&mut self) {
+        self.other = true;
+    }
+
+    /// A modifier came up: the binding, if the modifiers were held on their own.
+    fn release(&mut self) -> Option<String> {
+        let peak = std::mem::take(&mut self.peak);
+        let other = std::mem::take(&mut self.other);
+        if other || peak.is_empty() {
+            return None;
+        }
+        let order = ["<ctrl>", "<alt>", "<shift>", "<super>"];
+        let mut peak = peak;
+        peak.sort_by_key(|name| order.iter().position(|o| o == name));
+        Some(peak.join(" "))
+    }
+}
+
+/// What a window that waits for keys says, for what the shortcut is made of.
+fn prompt_for(style: Style, what: &str) -> (String, &'static str) {
+    match style {
+        Style::Keys => (
+            format!("Press the keys for “{what}”"),
+            "A modifier and a key, or a function key. Esc cancels.",
+        ),
+        Style::KeysOrModifier => (
+            format!("Press the keys for “{what}”"),
+            "A modifier and a key, or a modifier on its own, like Super: press it and let go. Esc cancels.",
+        ),
+        Style::Mouse => (
+            format!("Hold the keys, then click, for “{what}”"),
+            "Hold Ctrl, Alt, Shift or Super, and click a mouse button. Esc cancels.",
+        ),
+        Style::Modifier => (
+            format!("Hold the keys for “{what}”"),
+            "Hold Ctrl, Alt, Shift or Super, then let go. Esc cancels.",
+        ),
+    }
+}
+
+/// Listens on `window`, while `active`, for the keys (or the click) that make a shortcut of `style`; `chosen` gets the
+/// binding. Esc calls `cancel`.
+fn listen(
+    window: &gtk::Window,
+    style: Style,
+    active: Rc<Cell<bool>>,
+    cancel: impl Fn() + 'static,
+    chosen: impl Fn(String) + 'static,
+) {
+    let chosen = Rc::new(chosen);
+    let bare = Rc::new(RefCell::new(Bare::default()));
+    let by_modifier = matches!(style, Style::KeysOrModifier | Style::Modifier);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let (active, bare, chosen) = (active.clone(), bare.clone(), chosen.clone());
+        move |_, key, keycode, state| {
+            if !active.get() {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(modifier) = Bare::modifier(key) {
+                bare.borrow_mut().press(modifier);
+                return glib::Propagation::Stop;
+            }
+            bare.borrow_mut().key();
+            let code = keycode.saturating_sub(8);
+            let state = state & gtk::accelerator_get_default_mod_mask();
+            if code == 1 && state.is_empty() {
+                cancel();
+                return glib::Propagation::Stop;
+            }
+            if matches!(style, Style::Keys | Style::KeysOrModifier)
+                && let Some(binding) = binding_of(code, state)
+            {
+                chosen(binding);
+            }
+            glib::Propagation::Stop
+        }
+    });
+    keys.connect_key_released({
+        let (active, chosen) = (active.clone(), chosen.clone());
+        move |_, key, _, _| {
+            if active.get()
+                && by_modifier
+                && Bare::modifier(key).is_some()
+                && let Some(binding) = bare.borrow_mut().release()
+            {
+                chosen(binding);
+            }
+        }
+    });
+    window.add_controller(keys);
+    if style == Style::Mouse {
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        click.connect_pressed({
+            let (active, chosen) = (active.clone(), chosen.clone());
+            move |gesture, _, _, _| {
+                if !active.get() {
+                    return;
+                }
+                let state = gesture.current_event_state() & gtk::accelerator_get_default_mod_mask();
+                if let Some(binding) = click_binding(gesture.current_button(), state) {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    chosen(binding);
+                }
+            }
+        });
+        window.add_controller(click);
+    }
+    window.connect_map(|window| {
+        if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
+            toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
+        }
+    });
+    window.connect_unmap(|window| {
+        if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
+            toplevel.restore_system_shortcuts();
+        }
+    });
 }
 
 impl Keyboard {
@@ -575,70 +703,265 @@ impl Keyboard {
         search.grab_focus();
     }
 
+    /// The search and the button to make a shortcut of your own, over the shortcuts' own list.
+    fn shortcuts_body(self: &Rc<Self>) -> gtk::Box {
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search shortcuts")
+            .hexpand(true)
+            .build();
+        search.update_property(&[gtk::accessible::Property::Label("Search shortcuts")]);
+        search.connect_search_changed({
+            let keyboard = self.clone();
+            move |search| {
+                *keyboard.query.borrow_mut() = search.text().to_string();
+                keyboard.show_shortcuts();
+            }
+        });
+        bar.append(&search);
+        let add = ui::button("Add a shortcut…", {
+            let keyboard = self.clone();
+            move |button| keyboard.add_custom(button.root().and_downcast::<gtk::Window>().as_ref())
+        });
+        add.update_property(&[gtk::accessible::Property::Label(
+            "Add a shortcut that runs a command",
+        )]);
+        bar.append(&add);
+        body.append(&bar);
+        body.append(&self.shortcuts);
+        body
+    }
+
+    /// Every shortcut, by group, the ones the search fits.
     fn show_shortcuts(self: &Rc<Self>) {
         ui::clear(&self.shortcuts);
-        let ini = read();
-        for (what, command, fallback) in SHORTCUTS {
-            let name = command_name(&ini, command, fallback);
-            let binding = ini.get("command", &format!("binding_{name}"));
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            let label = gtk::Label::new(Some(what));
-            label.add_css_class("row-label");
-            label.set_xalign(0.0);
-            label.set_hexpand(true);
-            line.append(&label);
-            let keys = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            keys.set_valign(gtk::Align::Center);
-            match &binding {
-                Some(binding) => {
-                    for cap in keycaps(binding) {
-                        let key = gtk::Label::new(Some(&cap));
-                        key.add_css_class("keycap");
-                        keys.append(&key);
-                    }
-                }
-                None => keys.append(&ui::note("Not set")),
+        let query = self.query.borrow().clone();
+        let rows: Vec<Row> = shortcuts::rows(&read_text())
+            .into_iter()
+            .filter(|row| row.matches(&query))
+            .collect();
+        if rows.is_empty() {
+            self.shortcuts.append(&ui::note(if query.is_empty() {
+                "No shortcuts."
+            } else {
+                "No shortcut fits that."
+            }));
+        }
+        for (name, rows) in shortcuts::grouped(rows) {
+            let heading = ui::note(&name.to_uppercase());
+            heading.add_css_class("row-label");
+            self.shortcuts.append(&heading);
+            let card = ui::group();
+            for row in &rows {
+                card.append(&self.line(row));
             }
-            line.append(&keys);
-            let keyboard = self.clone();
-            let change = ui::button(
-                if binding.is_some() { "Change" } else { "Set" },
-                move |button| {
-                    keyboard.capture(
-                        button.root().and_downcast::<gtk::Window>().as_ref(),
-                        what,
-                        command,
-                        fallback,
-                    );
-                },
-            );
-            change.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Change the shortcut for {}",
-                what.to_lowercase()
-            ))]);
-            line.append(&change);
-            self.shortcuts.append(&line);
+            self.shortcuts.append(&card);
         }
     }
 
-    /// Waits for the new keys of one shortcut. The compositor's own shortcuts are held off meanwhile,
-    /// so the keys of another one can be taken.
+    /// One shortcut: its name and what is wrong with it, its keys (each one changes it), and what can be done with it.
+    fn line(self: &Rc<Self>, row: &Row) -> gtk::Box {
+        let marks = row.marks();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        ui::mark_row(&line);
+        let text = ui::row_label(
+            &row.label,
+            (!marks.is_empty()).then(|| marks.join("\n")).as_deref(),
+        );
+        if !marks.is_empty()
+            && let Some(note) = text.last_child()
+        {
+            note.add_css_class("error");
+        }
+        line.append(&text);
+        let keys = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        keys.set_valign(gtk::Align::Center);
+        let mut first = true;
+        for (way, slot, set) in row.slots() {
+            if !first {
+                keys.append(&ui::note("or"));
+            }
+            first = false;
+            let caps = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            for cap in shortcuts::caps(&set.combo) {
+                let key = gtk::Label::new(Some(&cap));
+                key.add_css_class("keycap");
+                caps.append(&key);
+            }
+            let change = gtk::Button::builder().child(&caps).build();
+            change.add_css_class("flat");
+            change.set_tooltip_text(Some("Change"));
+            change.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Change {} for {}",
+                shortcuts::caps(&set.combo).join("+"),
+                row.label.to_lowercase()
+            ))]);
+            let (keyboard, row) = (self.clone(), row.clone());
+            change.connect_clicked(move |button| {
+                keyboard.capture(
+                    button.root().and_downcast::<gtk::Window>().as_ref(),
+                    &row,
+                    way,
+                    Some(slot),
+                );
+            });
+            keys.append(&change);
+        }
+        line.append(&keys);
+        // Another way to do it, or the first.
+        if let Some(way) = row.add_to() {
+            let add = ui::button(if row.is_set() { "+" } else { "Set" }, {
+                let (keyboard, row) = (self.clone(), row.clone());
+                move |button| {
+                    keyboard.capture(
+                        button.root().and_downcast::<gtk::Window>().as_ref(),
+                        &row,
+                        way,
+                        None,
+                    );
+                }
+            });
+            add.update_property(&[gtk::accessible::Property::Label(&if row.is_set() {
+                format!("Add another shortcut for {}", row.label.to_lowercase())
+            } else {
+                format!("Set a shortcut for {}", row.label.to_lowercase())
+            })]);
+            line.append(&add);
+        }
+        if row.resettable() && !row.at_default() {
+            let reset = ui::button("Reset", {
+                let (keyboard, row) = (self.clone(), row.clone());
+                move |button| {
+                    keyboard.reset(button.root().and_downcast::<gtk::Window>().as_ref(), &row);
+                }
+            });
+            reset.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Reset the shortcuts for {} to what Autark ships",
+                row.label.to_lowercase()
+            ))]);
+            line.append(&reset);
+        }
+        line
+    }
+
+    /// Writes `changes` and what they take from another shortcut, once, and shows the list as it now is.
+    fn put(self: &Rc<Self>, changes: Vec<(String, String)>, taking: &[(String, wayfire::Clash)]) {
+        let mut writes: Vec<(String, String)> = Vec::new();
+        for (binding, clash) in taking {
+            // The other shortcut keeps whatever else it had; two taken from one option come out of one value.
+            let have = writes
+                .iter()
+                .find(|(option, _)| *option == clash.option)
+                .map_or_else(|| clash.keys.clone(), |(_, value)| value.clone());
+            let rest = without_keys(&have, binding);
+            writes.retain(|(option, _)| *option != clash.option);
+            writes.push((clash.option.clone(), rest));
+        }
+        writes.extend(changes);
+        let writes: Vec<(&str, String)> = writes
+            .iter()
+            .map(|(option, value)| (option.as_str(), value.clone()))
+            .collect();
+        // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
+        self.report(wayfire::write(&writes));
+        self.show_shortcuts();
+    }
+
+    /// Brings the shipped keys back for a shortcut, asking first if something else has them now.
+    fn reset(self: &Rc<Self>, parent: Option<&gtk::Window>, row: &Row) {
+        let Some(row) = fresh(&row.group, &row.label) else {
+            return;
+        };
+        let changes = row.reset();
+        let (options, keys) = reset_keys(&changes);
+        let taking = clashes_for(&read_text(), &keys, &options);
+        if taking.is_empty() {
+            self.put(changes, &[]);
+            return;
+        }
+        let message = taking
+            .iter()
+            .map(|(binding, clash)| clash_texts(&shortcuts::caps(binding).join("+"), clash).1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (label, _) = clash_texts(&shortcuts::caps(&taking[0].0).join("+"), &taking[0].1);
+        let window = dialog("Reset shortcut", parent, 400, -1);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        column.add_css_class("page");
+        let prompt = gtk::Label::new(Some(&format!("Reset “{}”?", row.label)));
+        prompt.add_css_class("row-label");
+        column.append(&prompt);
+        let problem = ui::note(&message);
+        problem.add_css_class("error");
+        problem.set_wrap(true);
+        column.append(&problem);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = ui::button("Cancel", {
+            let window = window.downgrade();
+            move |_| {
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
+            }
+        });
+        buttons.append(&cancel);
+        let yes = ui::button(&label, {
+            let (keyboard, window) = (self.clone(), window.downgrade());
+            let (group, name) = (row.group.clone(), row.label.clone());
+            move |_| {
+                // The file may have changed meanwhile: what has the keys now is what goes.
+                if let Some(row) = fresh(&group, &name) {
+                    let changes = row.reset();
+                    let (options, keys) = reset_keys(&changes);
+                    let taking = clashes_for(&read_text(), &keys, &options);
+                    keyboard.put(changes, &taking);
+                }
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
+            }
+        });
+        yes.add_css_class("danger");
+        buttons.append(&yes);
+        column.append(&buttons);
+        window.set_child(Some(&column));
+        window.present();
+    }
+
+    /// Waits for the new keys of one shortcut (`slot`), or for another way to do it (`None`). The compositor's own
+    /// shortcuts are held off meanwhile, so the keys of another one can be taken.
     fn capture(
         self: &Rc<Self>,
         parent: Option<&gtk::Window>,
-        what: &'static str,
-        command: &'static str,
-        fallback: &'static str,
+        row: &Row,
+        way: usize,
+        slot: Option<usize>,
     ) {
-        let window = dialog("Change shortcut", parent, 380, -1);
+        let Some(chosen_way) = row.ways.get(way) else {
+            return;
+        };
+        let (option, style) = (chosen_way.option.clone(), chosen_way.style);
+        let (group, label) = (row.group.clone(), row.label.clone());
+        let window = dialog(
+            if slot.is_some() {
+                "Change shortcut"
+            } else {
+                "Add a shortcut"
+            },
+            parent,
+            400,
+            -1,
+        );
         let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
         column.add_css_class("page");
-        let prompt = gtk::Label::new(Some(&format!("Press the keys for “{what}”")));
+        let (words, how) = prompt_for(style, &label);
+        let prompt = gtk::Label::new(Some(&words));
         prompt.add_css_class("row-label");
         prompt.set_wrap(true);
         column.append(&prompt);
-        let hint = ui::note("A modifier and a key, or a function key. Esc cancels.");
+        let hint = ui::note(how);
         hint.set_wrap(true);
         column.append(&hint);
         let problem = ui::note("");
@@ -648,39 +971,35 @@ impl Keyboard {
         column.append(&problem);
         // The keys pressed that something else already has, while the pane offers to take them over.
         let pending: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let name = command_name(&read(), command, fallback);
         let save = {
             let keyboard = self.clone();
             let weak = window.downgrade();
-            let name = name.clone();
-            move |binding: String, from: Option<wayfire::Clash>| {
-                // Wayfire rereads `wayfire.ini` when it changes, which is how `[command]`'s bindings apply.
-                let mut options = Vec::new();
-                if let Some(clash) = &from {
-                    options.push((clash.option.clone(), clash.without(&binding)));
+            let (group, label, option) = (group.clone(), label.clone(), option.clone());
+            move |binding: Option<String>| {
+                // What the file says now, not what the list said when it was drawn.
+                if let Some(way) = fresh(&group, &label)
+                    .and_then(|row| row.ways.into_iter().find(|way| way.option == option))
+                {
+                    let taking = match &binding {
+                        Some(binding) => clashes_for(
+                            &read_text(),
+                            std::slice::from_ref(binding),
+                            std::slice::from_ref(&option),
+                        ),
+                        None => Vec::new(),
+                    };
+                    keyboard.put(way.edit(slot, binding.as_deref()), &taking);
                 }
-                options.push((format!("command/binding_{name}"), binding));
-                options.push((format!("command/command_{name}"), command.to_owned()));
-                let options: Vec<(&str, String)> = options
-                    .iter()
-                    .map(|(option, value)| (option.as_str(), value.clone()))
-                    .collect();
-                keyboard.report(wayfire::write(&options));
-                keyboard.show_shortcuts();
                 if let Some(window) = weak.upgrade() {
                     window.close();
                 }
             }
         };
         let replace = ui::button("Replace it", {
-            let pending = pending.clone();
-            let save = save.clone();
-            let name = name.clone();
+            let (pending, save) = (pending.clone(), save.clone());
             move |_| {
                 if let Some(binding) = pending.borrow_mut().take() {
-                    // The file may have changed since the keys were pressed: whatever has them now is what goes.
-                    let clash = wayfire::find_clash(&read(), &binding, Some(&name));
-                    save(binding, clash);
+                    save(Some(binding));
                 }
             }
         });
@@ -688,6 +1007,30 @@ impl Keyboard {
         replace.set_halign(gtk::Align::Start);
         replace.set_visible(false);
         column.append(&replace);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        if let Some(at) = slot {
+            let many = chosen_way.slots.len() > 1;
+            let off = ui::button(
+                if many {
+                    "Remove these keys"
+                } else {
+                    "Turn off"
+                },
+                {
+                    let save = save.clone();
+                    move |_| save(None)
+                },
+            );
+            off.add_css_class("danger");
+            off.update_property(&[gtk::accessible::Property::Label(&format!(
+                "{} {}",
+                if many { "Remove" } else { "Turn off" },
+                shortcuts::caps(&chosen_way.slots[at.min(chosen_way.slots.len() - 1)].combo)
+                    .join("+")
+            ))]);
+            buttons.append(&off);
+        }
         let cancel = ui::button("Cancel", {
             let window = window.downgrade();
             move |_| {
@@ -696,78 +1039,233 @@ impl Keyboard {
                 }
             }
         });
-        cancel.set_halign(gtk::Align::End);
-        column.append(&cancel);
+        buttons.append(&cancel);
+        column.append(&buttons);
         window.set_child(Some(&column));
 
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let weak = window.downgrade();
-        keys.connect_key_pressed(move |_, _, keycode, state| {
-            let code = keycode.saturating_sub(8);
-            let state = state & gtk::accelerator_get_default_mod_mask();
-            if code == 1 && state.is_empty() {
-                if let Some(window) = weak.upgrade() {
+        listen(
+            &window,
+            style,
+            Rc::new(Cell::new(true)),
+            {
+                let weak = window.downgrade();
+                move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.close();
+                    }
+                }
+            },
+            {
+                let option = option.clone();
+                move |binding| {
+                    // Every binding in wayfire.ini counts, in whatever order its modifiers are written.
+                    let taking = clashes_for(
+                        &read_text(),
+                        std::slice::from_ref(&binding),
+                        std::slice::from_ref(&option),
+                    );
+                    match taking.first() {
+                        Some((_, clash)) => {
+                            let keys = shortcuts::caps(&binding).join("+");
+                            let (words, message) = clash_texts(&keys, clash);
+                            problem.set_label(&message);
+                            problem.set_visible(true);
+                            replace.set_label(&words);
+                            replace.update_property(&[gtk::accessible::Property::Label(&words)]);
+                            replace.set_visible(true);
+                            *pending.borrow_mut() = Some(binding);
+                        }
+                        None => save(Some(binding)),
+                    }
+                }
+            },
+        );
+        window.present();
+    }
+
+    /// A shortcut that runs a command of your own.
+    fn add_custom(self: &Rc<Self>, parent: Option<&gtk::Window>) {
+        let window = dialog("Add a shortcut", parent, 420, -1);
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        column.add_css_class("page");
+        let prompt = gtk::Label::new(Some("Run this command"));
+        prompt.add_css_class("row-label");
+        prompt.set_xalign(0.0);
+        column.append(&prompt);
+        let command = gtk::Entry::builder()
+            .placeholder_text("a command, such as my-script --now")
+            .activates_default(false)
+            .build();
+        command.update_property(&[gtk::accessible::Property::Label("Command to run")]);
+        column.append(&command);
+        let armed = Rc::new(Cell::new(false));
+        let keys = gtk::Button::with_label("Press the keys…");
+        keys.set_halign(gtk::Align::Start);
+        keys.update_property(&[gtk::accessible::Property::Label("Choose the keys")]);
+        column.append(&keys);
+        let problem = ui::note("");
+        problem.add_css_class("error");
+        problem.set_wrap(true);
+        problem.set_visible(false);
+        column.append(&problem);
+        // The keys chosen.
+        let chosen: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = ui::button("Cancel", {
+            let window = window.downgrade();
+            move |_| {
+                if let Some(window) = window.upgrade() {
                     window.close();
                 }
-                return glib::Propagation::Stop;
             }
-            let Some(binding) = binding_of(code, state) else {
-                return glib::Propagation::Stop;
-            };
-            // Every binding in wayfire.ini counts, in whatever order its modifiers are written.
-            match wayfire::find_clash(&read(), &binding, Some(&name)) {
-                Some(clash) => {
-                    let keys = keycaps(&binding).join("+");
-                    let (label, message) = clash_texts(&keys, &clash);
-                    problem.set_label(&message);
-                    problem.set_visible(true);
-                    replace.set_label(&label);
-                    replace.update_property(&[gtk::accessible::Property::Label(&label)]);
-                    replace.set_visible(true);
-                    *pending.borrow_mut() = Some(binding);
+        });
+        buttons.append(&cancel);
+        let add = ui::button("Add", {
+            let (keyboard, window) = (self.clone(), window.downgrade());
+            let (command, chosen) = (command.clone(), chosen.clone());
+            move |_| {
+                let text = command.text().trim().to_owned();
+                let Some(binding) = chosen.borrow().clone() else {
+                    return;
+                };
+                if text.is_empty() {
+                    return;
                 }
-                None => save(binding, None),
-            }
-            glib::Propagation::Stop
-        });
-        window.add_controller(keys);
-        window.connect_map(|window| {
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
-            }
-        });
-        window.connect_unmap(|window| {
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.restore_system_shortcuts();
+                // What has the keys now is what goes.
+                let taking = clashes_for(&read_text(), std::slice::from_ref(&binding), &[]);
+                keyboard.put(
+                    shortcuts::new_custom(&read_text(), &text, &binding),
+                    &taking,
+                );
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
             }
         });
+        add.set_sensitive(false);
+        buttons.append(&add);
+        column.append(&buttons);
+        window.set_child(Some(&column));
+
+        let ready = {
+            let (add, command, chosen) = (add.clone(), command.clone(), chosen.clone());
+            move || {
+                add.set_sensitive(!command.text().trim().is_empty() && chosen.borrow().is_some())
+            }
+        };
+        command.connect_changed({
+            let ready = ready.clone();
+            move |_| ready()
+        });
+        keys.connect_clicked({
+            let (armed, keys) = (armed.clone(), keys.clone());
+            move |_| {
+                armed.set(true);
+                keys.set_label("Press the keys…");
+                keys.grab_focus();
+            }
+        });
+        listen(
+            &window,
+            Style::Keys,
+            armed.clone(),
+            {
+                let (armed, keys) = (armed.clone(), keys.clone());
+                move || {
+                    armed.set(false);
+                    keys.set_label("Press the keys…");
+                }
+            },
+            {
+                let (armed, keys, chosen) = (armed.clone(), keys.clone(), chosen.clone());
+                move |binding| {
+                    armed.set(false);
+                    let caps = shortcuts::caps(&binding).join("+");
+                    let taking = clashes_for(&read_text(), std::slice::from_ref(&binding), &[]);
+                    match taking.first() {
+                        Some((_, clash)) => {
+                            let (words, message) = clash_texts(&caps, clash);
+                            problem.set_label(&format!(
+                                "{message} Add takes it: {}.",
+                                words.to_lowercase()
+                            ));
+                            problem.set_visible(true);
+                        }
+                        None => problem.set_visible(false),
+                    }
+                    keys.set_label(&caps);
+                    *chosen.borrow_mut() = Some(binding);
+                    ready();
+                }
+            },
+        );
         window.present();
     }
 }
 
-/// Whether this pane can set the shortcut that `clash` holds again: only its own few.
-fn editable_here(clash: &wayfire::Clash) -> bool {
-    clash
-        .command
-        .as_deref()
-        .is_some_and(|command| SHORTCUTS.iter().any(|(_, own, _)| *own == command))
+fn read_text() -> String {
+    std::fs::read_to_string(wayfire::ini_path()).unwrap_or_default()
+}
+
+/// A shortcut as the file has it now.
+fn fresh(group: &str, label: &str) -> Option<Row> {
+    shortcuts::rows(&read_text())
+        .into_iter()
+        .find(|row| row.group == group && row.label == label)
+}
+
+/// What a reset sets: the options it writes keys to, and the keys it gives them.
+fn reset_keys(changes: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    let writes: Vec<&(String, String)> = changes
+        .iter()
+        .filter(|(option, _)| !option.starts_with("command/command_"))
+        .collect();
+    (
+        writes.iter().map(|(option, _)| option.clone()).collect(),
+        writes
+            .iter()
+            .flat_map(|(_, value)| shortcuts::alternatives(value))
+            .collect(),
+    )
+}
+
+/// What already has each of `bindings`, in whatever order the modifiers are written. The options in `own` don't
+/// count: they are the ones being set.
+fn clashes_for(text: &str, bindings: &[String], own: &[String]) -> Vec<(String, wayfire::Clash)> {
+    let mut probe = Ini::parse(text);
+    for option in own {
+        if let Some((section, key)) = option.split_once('/') {
+            probe.set(section, key, "none");
+        }
+    }
+    bindings
+        .iter()
+        .filter_map(|binding| {
+            wayfire::find_clash(&probe, binding, None).map(|clash| (binding.clone(), clash))
+        })
+        .collect()
+}
+
+/// `keys` (alternatives with `|`) without `binding`, whatever order its modifiers are in; `none` if that leaves none.
+fn without_keys(keys: &str, binding: &str) -> String {
+    wayfire::Clash {
+        option: String::new(),
+        keys: keys.to_owned(),
+        owner: String::new(),
+        does: String::new(),
+        command: None,
+    }
+    .without(binding)
 }
 
 /// The Replace button's words and the warning over it, for keys `clash` already has.
 fn clash_texts(keys: &str, clash: &wayfire::Clash) -> (String, String) {
     let label = format!("Turn off {keys} for {}", clash.owner);
-    let mut message = format!(
-        "{keys} already {}. Press other keys, or turn it off there and use it here.",
+    let message = format!(
+        "{keys} already {}. Press other keys, or turn it off there and use it here. It stays in the list, to set again.",
         clash.does
     );
-    if !editable_here(clash) {
-        message.push_str(if clash.command.is_some() {
-            " It can't be turned back on from this pane."
-        } else {
-            " It's one of Wayfire's own, and can't be turned back on from this pane."
-        });
-    }
     (label, message)
 }
 
@@ -832,8 +1330,14 @@ mod tests {
 
     #[test]
     fn bindings_read_and_capture() {
-        assert_eq!(keycaps("<shift> <super> KEY_3"), ["Shift", "Super", "3"]);
-        assert_eq!(keycaps("<ctrl> <alt> KEY_ESC"), ["Ctrl", "Alt", "Esc"]);
+        assert_eq!(
+            shortcuts::caps("<shift> <super> KEY_3"),
+            ["Shift", "Super", "3"]
+        );
+        assert_eq!(
+            shortcuts::caps("<ctrl> <alt> KEY_ESC"),
+            ["Ctrl", "Alt", "Esc"]
+        );
         assert_eq!(
             binding_of(57, gdk::ModifierType::SUPER_MASK).as_deref(),
             Some("<super> KEY_SPACE")
@@ -859,64 +1363,144 @@ mod tests {
     }
 
     #[test]
-    fn a_shortcut_taken_by_another_app_is_a_clash_in_any_modifier_order() {
-        let ini = Ini::parse(
-            "[command]\nbinding_files = <super> KEY_E\ncommand_files = autark-launch --app autark-files -- autark-files\n\
-             binding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n",
-        );
-        // Launcher (name `l`) set to Super+E: Files has it.
-        let clash = wayfire::find_clash(&ini, "<super> KEY_E", Some("l")).unwrap();
-        assert_eq!(clash.does, "opens Files");
-        let (label, message) = clash_texts("Super+E", &clash);
-        assert_eq!(label, "Turn off Super+E for Files");
+    fn every_key_a_shortcut_ships_with_can_be_captured_again() {
+        // Media keys and the keypad are in the shipped file; changing one must be able to give it back.
+        let none = gdk::ModifierType::empty();
+        assert_eq!(binding_of(115, none).as_deref(), Some("KEY_VOLUMEUP"));
+        assert_eq!(binding_of(224, none).as_deref(), Some("KEY_BRIGHTNESSDOWN"));
+        assert_eq!(binding_of(248, none).as_deref(), Some("KEY_MICMUTE"));
         assert_eq!(
-            format!(
-                "{} already {}",
-                keycaps("<super> KEY_E").join("+"),
-                clash.does
-            ),
-            "Super+E already opens Files"
+            binding_of(71, gdk::ModifierType::SUPER_MASK).as_deref(),
+            Some("<super> KEY_KP7")
         );
+        assert_eq!(
+            binding_of(71, none),
+            None,
+            "a bare keypad digit would stop typing"
+        );
+        assert_eq!(
+            binding_of(
+                194,
+                gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK
+            )
+            .as_deref(),
+            Some("<ctrl> <super> KEY_F24")
+        );
+    }
+
+    #[test]
+    fn a_click_with_modifiers_is_a_binding_and_a_plain_click_is_not() {
+        assert_eq!(
+            click_binding(1, gdk::ModifierType::SUPER_MASK).as_deref(),
+            Some("<super> BTN_LEFT")
+        );
+        assert_eq!(
+            click_binding(
+                3,
+                gdk::ModifierType::SUPER_MASK | gdk::ModifierType::CONTROL_MASK
+            )
+            .as_deref(),
+            Some("<ctrl> <super> BTN_RIGHT")
+        );
+        assert_eq!(click_binding(1, gdk::ModifierType::empty()), None);
+    }
+
+    #[test]
+    fn a_modifier_held_and_let_go_alone_is_a_binding() {
+        let mut bare = Bare::default();
+        bare.press("<super>");
+        assert_eq!(bare.release().as_deref(), Some("<super>"));
+        let mut bare = Bare::default();
+        bare.press("<super>");
+        bare.press("<alt>");
+        assert_eq!(bare.release().as_deref(), Some("<alt> <super>"));
+        // Super then a key is a shortcut with a key, not Super alone.
+        let mut bare = Bare::default();
+        bare.press("<super>");
+        bare.key();
+        assert_eq!(bare.release(), None);
+        assert_eq!(bare.release(), None, "and what follows starts fresh");
+    }
+
+    #[test]
+    fn a_shortcut_taken_by_another_app_is_a_clash_in_any_modifier_order() {
+        let ini = "[command]\nbinding_files = <super> KEY_E\ncommand_files = autark-launch --app autark-files -- autark-files\n\
+                   binding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n";
+        // The launcher's keys (its own, so no clash with them) set to Super+E: Files has it.
+        let own = ["command/binding_l".to_owned()];
+        let taking = clashes_for(ini, &["<super> KEY_E".to_owned()], &own);
+        let (binding, clash) = &taking[0];
+        assert_eq!(binding, "<super> KEY_E");
+        assert_eq!(clash.does, "opens Files");
+        let (label, message) = clash_texts("Super+E", clash);
+        assert_eq!(label, "Turn off Super+E for Files");
         assert!(
             message.starts_with("Super+E already opens Files."),
             "{message}"
         );
-        assert!(
-            message.ends_with("can't be turned back on from this pane."),
-            "{message}"
-        );
-        // The launcher's own binding can be set again here, so no warning of that.
-        let taken =
-            Ini::parse("[command]\nbinding_x = <super> KEY_L\ncommand_x = autark-launcher\n");
-        let clash = wayfire::find_clash(&taken, "<super> KEY_L", None).unwrap();
-        assert!(!clash_texts("Super+L", &clash).1.contains("turned back on"));
-        // A Wayfire built-in can't.
-        let builtin = Ini::parse("[wm-actions]\ntoggle_fullscreen = <super> KEY_F\n");
-        let clash = wayfire::find_clash(&builtin, "<super> KEY_F", None).unwrap();
-        let (label, message) = clash_texts("Super+F", &clash);
+        // A Wayfire built-in is named as Wayfire's.
+        let builtin = "[wm-actions]\ntoggle_fullscreen = <super> KEY_F\n";
+        let taking = clashes_for(builtin, &["<super> KEY_F".to_owned()], &[]);
+        let (label, message) = clash_texts("Super+F", &taking[0].1);
         assert_eq!(label, "Turn off Super+F for Wayfire's “toggle fullscreen”");
-        assert!(message.contains("Wayfire's own"), "{message}");
+        assert!(message.contains("belongs to Wayfire's"), "{message}");
         // The keys captured come out in the pane's own order (ctrl, alt, shift, super); the file may have another.
-        let ini = Ini::parse(
-            "[command]\nbinding_a = <super> <shift> KEY_3\ncommand_a = autark-shot screen\n",
-        );
+        let ini = "[command]\nbinding_a = <super> <shift> KEY_3\ncommand_a = autark-shot screen\n";
         let captured = binding_of(
             4,
             gdk::ModifierType::SUPER_MASK | gdk::ModifierType::SHIFT_MASK,
         )
         .unwrap();
         assert_eq!(captured, "<shift> <super> KEY_3");
-        assert!(wayfire::find_clash(&ini, &captured, Some("b")).is_some());
+        assert_eq!(
+            clashes_for(ini, std::slice::from_ref(&captured), &[]).len(),
+            1
+        );
+        // The option being set doesn't clash with itself: its own keys are free to be set again.
+        assert!(clashes_for(ini, &[captured], &["command/binding_a".to_owned()]).is_empty());
     }
 
     #[test]
-    fn shortcuts_are_found_by_command() {
-        let ini =
-            Ini::parse("[command]\nbinding_l = <super> KEY_SPACE\ncommand_l = autark-launcher\n");
-        assert_eq!(command_name(&ini, "autark-launcher", "launcher"), "l");
+    fn taking_keys_from_a_shortcut_leaves_its_other_keys() {
         assert_eq!(
-            command_name(&ini, "autark-shot area", "shot_area"),
-            "shot_area"
+            without_keys("<super> KEY_Q | <alt> KEY_F4", "<alt> KEY_F4"),
+            "<super> KEY_Q"
         );
+        assert_eq!(
+            without_keys("<shift> <super> KEY_3", "<super> <shift> KEY_3"),
+            "none"
+        );
+        assert_eq!(without_keys("none", "<super> KEY_3"), "none");
+    }
+
+    #[test]
+    fn a_reset_that_would_take_keys_names_them() {
+        // The launcher moved to Super+E, and Notes has Super+Space now; reset gives the launcher Super+Space back.
+        let ini = "[command]\nbinding_launcher = <super> KEY_E\ncommand_launcher = autark-launcher\n\
+                   binding_x = <super> KEY_SPACE\ncommand_x = autark-notes\n";
+        let rows = shortcuts::rows_with(ini, &|_| true);
+        let launcher = rows.iter().find(|row| row.label == "Launcher").unwrap();
+        let changes = launcher.reset();
+        let (options, keys) = reset_keys(&changes);
+        assert_eq!(options, ["command/binding_launcher"]);
+        assert_eq!(keys, ["<super> KEY_SPACE"]);
+        let taking = clashes_for(ini, &keys, &options);
+        assert_eq!(taking[0].1.owner, "Notes");
+    }
+
+    #[test]
+    fn the_pane_and_the_shared_list_spell_the_same_keys_the_same() {
+        for binding in [
+            "<shift> <super> KEY_3",
+            "<win> KEY_e",
+            "<control> <alt> KEY_T",
+            "<logo>",
+        ] {
+            assert_eq!(
+                shortcuts::canonical(binding),
+                wayfire::canonical_binding(binding),
+                "{binding}"
+            );
+        }
     }
 }
