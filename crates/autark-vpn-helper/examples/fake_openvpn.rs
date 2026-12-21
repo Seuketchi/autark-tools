@@ -8,7 +8,10 @@
 //! else is logged as `invalid:` and turned down, as a server would. A `signal SIGTERM` while the login is asked for
 //! ends it as openvpn does, with `>FATAL:ERROR: could not read Auth username/password/ok/string from management
 //! interface`. The test's logins are made up, so they are logged. With `remote fatal.invalid 1194` in the profile it
-//! fails as openvpn does when it can't go on, with a `>FATAL:` of its own, once the hold is released.
+//! fails as openvpn does when it can't go on, with a `>FATAL:` of its own, once the hold is released. With
+//! `remote garbled.invalid 1194` it first sends a line that isn't UTF-8, as a server's text can be; with
+//! `remote mute.invalid 1194` it closes the socket once the hold is released and runs on for a minute, as openvpn
+//! runs on when no one is listening.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -155,6 +158,23 @@ fn main() {
                     )
                     .unwrap();
                     std::process::exit(1);
+                }
+                if held
+                    && config
+                        .lines()
+                        .any(|line| line == "remote mute.invalid 1194")
+                {
+                    out.shutdown(std::net::Shutdown::Both).unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    std::process::exit(0);
+                }
+                if held
+                    && config
+                        .lines()
+                        .any(|line| line == "remote garbled.invalid 1194")
+                {
+                    out.write_all(b">INFO:Bienvenue \xe0 \xff\xfe bord\r\n")
+                        .unwrap();
                 }
                 if held {
                     held = false;
