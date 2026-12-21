@@ -258,11 +258,9 @@ impl Calc {
 
 /// Just a number, with nothing to work out.
 fn is_plain_number(text: &str) -> bool {
-    let text = text.trim().trim_start_matches(['-', '−']);
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    let text = text.trim().trim_start_matches(['-', '−']).replace(',', "");
+    // 1e-9 too, which is how a tiny answer is shown; but not "inf" or "nan", which Rust would read.
+    text.starts_with(|c: char| c.is_ascii_digit() || c == '.') && text.parse::<f64>().is_ok()
 }
 
 #[cfg(test)]
@@ -274,6 +272,10 @@ mod tests {
         assert!(is_plain_number("42"));
         assert!(is_plain_number("-3.5"));
         assert!(is_plain_number("1,000"));
+        assert!(is_plain_number("1e-9"));
+        assert!(is_plain_number("2.5e20"));
+        assert!(!is_plain_number("2e"));
+        assert!(!is_plain_number("1-9"));
         assert!(!is_plain_number("2+2"));
         assert!(!is_plain_number(""));
         assert!(!is_plain_number("50%"));
