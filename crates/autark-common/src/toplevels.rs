@@ -41,6 +41,9 @@ struct State {
     /// Applied on each handle's `done` event, as the protocol asks.
     pending: HashMap<ObjectId, Window>,
     windows: HashMap<ObjectId, Window>,
+    /// When each window opened, as a count: ids are used again once a window closes, so they don't say which came first.
+    opened: HashMap<ObjectId, u64>,
+    next: u64,
     changed: bool,
 }
 
@@ -55,9 +58,17 @@ impl State {
     }
 
     fn snapshot(&self) -> Vec<Window> {
-        let mut windows: Vec<Window> = self.windows.values().cloned().collect();
-        windows.sort_by_key(|window| window.id);
-        windows
+        in_opening_order(
+            self.windows
+                .iter()
+                .map(|(id, window)| {
+                    (
+                        self.opened.get(id).copied().unwrap_or(u64::MAX),
+                        window.clone(),
+                    )
+                })
+                .collect(),
+        )
     }
 }
 
@@ -200,6 +211,8 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for State {
     ) {
         if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
             state.pending(&toplevel.id());
+            state.opened.insert(toplevel.id(), state.next);
+            state.next += 1;
             state.handles.insert(toplevel.id(), toplevel);
         }
     }
@@ -246,11 +259,34 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
             Event::Closed => {
                 state.pending.remove(&id);
                 state.windows.remove(&id);
+                state.opened.remove(&id);
                 state.handles.remove(&id);
                 handle.destroy();
                 state.changed = true;
             }
             _ => {}
         }
+    }
+}
+
+/// Windows in the order they opened (the first of each pair), the oldest first.
+fn in_opening_order(mut windows: Vec<(u64, Window)>) -> Vec<Window> {
+    windows.sort_by_key(|(opened, _)| *opened);
+    windows.into_iter().map(|(_, window)| window).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_comes_last_even_with_an_id_used_before() {
+        let window = |id: u32| Window {
+            id,
+            ..Window::default()
+        };
+        // Window 7 closed and its id went to the newest window.
+        let order = in_opening_order(vec![(5, window(7)), (2, window(9)), (3, window(8))]);
+        assert_eq!(order.iter().map(|w| w.id).collect::<Vec<_>>(), [9, 8, 7]);
     }
 }

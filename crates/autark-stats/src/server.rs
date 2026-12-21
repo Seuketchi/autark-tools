@@ -189,6 +189,26 @@ pub const NOTICE: Notice = Notice {
     actions: [FORCE_QUIT, "Force Quit…"],
 };
 
+/// What a change of memory pressure does to [`NOTICE`]: ask (again), close the one shown now that the level is normal,
+/// or leave it as it is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoticeStep {
+    Ask,
+    Close(u32),
+    Leave,
+}
+
+/// The step for a change to `level` that `ask`s or not, with the notice `shown` (0: none).
+pub fn notice_step(level: crate::psi::Level, ask: bool, shown: u32) -> NoticeStep {
+    if ask {
+        NoticeStep::Ask
+    } else if level == crate::psi::Level::Normal && shown != 0 {
+        NoticeStep::Close(shown)
+    } else {
+        NoticeStep::Leave
+    }
+}
+
 /// Sends [`NOTICE`], replacing the one before it, and returns its id.
 pub async fn ask(connection: &zbus::Connection, replaces: u32) -> zbus::Result<u32> {
     let mut hints = HashMap::new();
@@ -286,6 +306,15 @@ pub async fn notify_alert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_notice_closes_when_the_level_is_normal_again() {
+        use crate::psi::Level;
+        assert_eq!(notice_step(Level::High, true, 0), NoticeStep::Ask);
+        assert_eq!(notice_step(Level::Warning, false, 7), NoticeStep::Leave);
+        assert_eq!(notice_step(Level::Normal, false, 7), NoticeStep::Close(7));
+        assert_eq!(notice_step(Level::Normal, false, 0), NoticeStep::Leave);
+    }
 
     #[test]
     fn free_up_space_opens_the_reclaim_picker_on_the_mount() {

@@ -750,6 +750,10 @@ impl Launcher {
     /// on its own, so that what the history keeps and what is on the clipboard is the clean link, or after a question in a
     /// notification; `off` leaves it.
     fn arrived(self: &Rc<Self>, copy: clipboard::Incoming, latest: bool) -> Option<String> {
+        // A picture (or anything not text) copied after a link: a yes to the link's question must not overwrite it.
+        if latest && !matches!(copy, clipboard::Incoming::Text(_)) {
+            self.last_copy.replace(String::new());
+        }
         if latest
             && let clipboard::Incoming::Text(text) = &copy
             && let mode = url_clean::Settings::load().clean_url

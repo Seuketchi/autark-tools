@@ -92,6 +92,8 @@ pub fn new(notification: &Notification, handlers: &Rc<Handlers>) -> gtk::Widget 
         .iter()
         .filter(|(key, _)| key != "default")
         .collect();
+    // A button runs its action and takes the notification away, unless the sender asked it to stay (`resident`).
+    let dismiss = crate::server::dismissed_by_button(notification);
     if !buttons.is_empty() {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.add_css_class("actions");
@@ -100,7 +102,12 @@ pub fn new(notification: &Notification, handlers: &Rc<Handlers>) -> gtk::Widget 
             button.add_css_class("action");
             button.set_hexpand(true);
             let (handlers, key) = (handlers.clone(), key.clone());
-            button.connect_clicked(move |_| (handlers.action)(id, &key));
+            button.connect_clicked(move |_| {
+                (handlers.action)(id, &key);
+                if dismiss {
+                    (handlers.dismiss)(id);
+                }
+            });
             row.append(&button);
         }
         text.append(&row);
