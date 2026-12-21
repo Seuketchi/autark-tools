@@ -1,8 +1,9 @@
-//! The window: the sidebar (search, the panes) and the open pane. Panes are built the first
-//! time they're opened and kept, each keeping itself current.
+//! The window: the sidebar (search, the panes) and the open pane. A pane is built each time it's opened from
+//! another (so it shows what the files and services say now), except the few that follow their service live.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -10,7 +11,7 @@ use gtk::{gdk, gio, glib};
 use autark_common::app;
 use autark_common::theme::{self, Design, Look, Palette};
 
-use crate::panes::{self, INDEX, PANES};
+use crate::panes::{self, Hit, PANES};
 use crate::{icon, ui};
 
 pub struct Shell {
@@ -22,8 +23,38 @@ pub struct Shell {
     /// Config files with a mistake in them, over the open pane.
     problems: gtk::Label,
     search: gtk::SearchEntry,
-    /// Bumped with each search, so a slow answer to an old one is dropped.
-    first: RefCell<Option<&'static str>>,
+    /// The sidebar's scrolled list, to bring the open pane's button into view.
+    side: gtk::ScrolledWindow,
+    /// The first result of the search, which Enter opens.
+    first: RefCell<Option<Hit>>,
+}
+
+/// How long a row found by search stays marked.
+const FLASH: Duration = Duration::from_millis(1600);
+
+/// What marks the row a search result opened on: a wash of the accent that fades out. It is written to outrank the
+/// rows' own background, and installed once for the display.
+const FLASH_CSS: &str =
+    "window.settings .search-flash.search-flash { background-color: alpha(@accent, 0.22); }
+window.settings .search-flash { transition: background-color 400ms ease-out; }
+window.settings .nav-heading { font-weight: 600; letter-spacing: 0.02em; }";
+
+fn install_flash_css() {
+    thread_local! {
+        static DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    if DONE.replace(true) {
+        return;
+    }
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(FLASH_CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 10,
+        );
+    }
 }
 
 /// The sidebar tile's size: Linen's 24 px gradient squares, Frost's flat 20 px ones.
@@ -67,11 +98,18 @@ impl Shell {
         let browse = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let mut nav = Vec::new();
         let mut tiles: Vec<gtk::DrawingArea> = Vec::new();
-        for pane in PANES {
-            if pane.gap {
-                let gap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                gap.set_size_request(-1, 10);
-                browse.append(&gap);
+        for (index, pane) in PANES.iter().enumerate() {
+            if let Some(group) = pane.group {
+                let heading = gtk::Label::builder()
+                    .label(group)
+                    .xalign(0.0)
+                    .margin_start(10)
+                    .margin_top(if index == 0 { 4 } else { 14 })
+                    .margin_bottom(2)
+                    .build();
+                heading.add_css_class("note");
+                heading.add_css_class("nav-heading");
+                browse.append(&heading);
             }
             let (button, tile) = nav_button(pane);
             tiles.push(tile);
@@ -91,13 +129,12 @@ impl Shell {
         side.set_hexpand(false);
         side.append(&dots_gap);
         side.append(&search);
-        side.append(
-            &gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .vexpand(true)
-                .child(&lists)
-                .build(),
-        );
+        let side_list = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&lists)
+            .build();
+        side.append(&side_list);
 
         let pages = gtk::Stack::builder()
             .hexpand(true)
@@ -150,6 +187,7 @@ impl Shell {
         };
         restyle(&theme::look());
         theme::on_change(restyle);
+        install_flash_css();
 
         let shell = Rc::new(Self {
             window,
@@ -159,6 +197,7 @@ impl Shell {
             pages,
             problems,
             search,
+            side: side_list,
             first: RefCell::new(None),
         });
         // Whatever is pending is saved before the window goes: a slider moved or a snippet typed just before.
@@ -210,9 +249,9 @@ impl Shell {
             let shell = Rc::downgrade(&shell);
             move |_| {
                 if let Some(shell) = shell.upgrade()
-                    && let Some(id) = *shell.first.borrow()
+                    && let Some(hit) = *shell.first.borrow()
                 {
-                    shell.show(id);
+                    shell.show_hit(&hit);
                 }
             }
         });
@@ -249,10 +288,37 @@ impl Shell {
         self.problems.set_label(&problems.join("\n"));
     }
 
-    /// Opens a pane, building it the first time.
+    /// Opens a pane, built afresh when it comes from another pane (S22): what was changed elsewhere meanwhile
+    /// (another pane, the keys, a file by hand) shows, and a service that was down when it first opened is tried
+    /// again. Saves still waiting are put through first, so the new page reads them.
     pub fn show(&self, id: &str) {
-        let Some(pane) = panes::find(id) else { return };
+        self.open(id);
+    }
+
+    /// Opens a search result: its pane, scrolled to the row it names, which flashes.
+    fn show_hit(&self, hit: &Hit) {
+        if let Some(page) = self.open(hit.pane)
+            && let Some(row) = hit.row
+        {
+            bring_up_row(&page, row);
+        }
+    }
+
+    fn open(&self, id: &str) -> Option<gtk::Widget> {
+        let pane = panes::find(id)?;
         self.check_files();
+        let open_now = self
+            .pages
+            .visible_child_name()
+            .is_some_and(|name| name == pane.id);
+        if !open_now {
+            ui::flush_pending();
+            if panes::rebuilds_on_show(pane.id)
+                && let Some(old) = self.pages.child_by_name(pane.id)
+            {
+                self.pages.remove(&old);
+            }
+        }
         if self.pages.child_by_name(pane.id).is_none() {
             self.pages.add_named(&panes::build(pane.id), Some(pane.id));
         }
@@ -260,6 +326,7 @@ impl Shell {
         for (other, button) in &self.nav {
             if *other == pane.id {
                 button.add_css_class("current");
+                reveal(&self.side, button);
             } else {
                 button.remove_css_class("current");
             }
@@ -267,10 +334,11 @@ impl Shell {
         if !self.search.text().is_empty() {
             self.search.set_text("");
         }
+        self.pages.child_by_name(pane.id)
     }
 
     fn searched(self: &Rc<Self>) {
-        let query = self.search.text().trim().to_lowercase();
+        let query = self.search.text().trim().to_owned();
         ui::clear(&self.results);
         *self.first.borrow_mut() = None;
         self.browse.set_visible(query.is_empty());
@@ -278,23 +346,24 @@ impl Shell {
         if query.is_empty() {
             return;
         }
-        let found: Vec<(&str, &str)> = INDEX
-            .iter()
-            .filter(|(label, _)| label.to_lowercase().contains(&query))
-            .copied()
-            .collect();
+        let found = panes::search(&query);
         let note = found.is_empty().then_some("No settings match.");
         self.list(&found, note);
     }
 
-    fn list(self: &Rc<Self>, found: &[(&'static str, &'static str)], note: Option<&str>) {
-        *self.first.borrow_mut() = found.first().map(|(_, pane)| *pane);
-        for (index, (label, pane)) in found.iter().enumerate() {
+    fn list(self: &Rc<Self>, found: &[Hit], note: Option<&str>) {
+        *self.first.borrow_mut() = found.first().copied();
+        for (index, hit) in found.iter().enumerate() {
             let content = gtk::Box::new(gtk::Orientation::Vertical, 1);
-            let name = gtk::Label::builder().label(*label).xalign(0.0).build();
+            let name = gtk::Label::builder().label(hit.label).xalign(0.0).build();
             content.append(&name);
+            // A setting says which pane it's in; a pane says which group.
             let where_ = gtk::Label::builder()
-                .label(panes::find(pane).map_or("", |pane| pane.label))
+                .label(if hit.row.is_some() {
+                    panes::find(hit.pane).map_or("", |pane| pane.label)
+                } else {
+                    panes::group_of(hit.pane)
+                })
                 .xalign(0.0)
                 .build();
             where_.add_css_class("pane-name");
@@ -304,10 +373,10 @@ impl Shell {
             if index == 0 {
                 button.add_css_class("first");
             }
-            let (shell, pane) = (Rc::downgrade(self), *pane);
+            let (shell, hit) = (Rc::downgrade(self), *hit);
             button.connect_clicked(move |_| {
                 if let Some(shell) = shell.upgrade() {
-                    shell.show(pane);
+                    shell.show_hit(&hit);
                 }
             });
             self.results.append(&button);
@@ -322,6 +391,163 @@ impl Shell {
             self.results.append(&label);
         }
     }
+}
+
+/// How many frames to wait for a page to be laid out (or, for a pane that fills in from a service, to have the row)
+/// before giving up: about a second and a half.
+const FRAMES: u32 = 90;
+
+/// Scrolls the sidebar's list so that `button` is whole in it, once the list has been laid out: opened from the
+/// command line, from search or from another pane, the open pane is never hidden below the fold (V5).
+fn reveal(side: &gtk::ScrolledWindow, button: &gtk::Button) {
+    let side = side.clone();
+    let (frames, steady) = (Cell::new(0), Cell::new(0));
+    button.add_tick_callback(move |button, _| {
+        frames.set(frames.get() + 1);
+        // Once it is in view it is watched for a few frames more, in case the window's first layout or focus moves
+        // the list back; only then is it left to the user.
+        if let Some(wanted) = scroll_target(&side, button, 8.0) {
+            let adjustment = side.vadjustment();
+            if (adjustment.value() - wanted).abs() > 0.5 {
+                adjustment.set_value(wanted);
+                steady.set(0);
+            } else {
+                steady.set(steady.get() + 1);
+            }
+            if steady.get() >= 15 {
+                return glib::ControlFlow::Break;
+            }
+        }
+        if frames.get() > FRAMES {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// The scrolled window's content, under its viewport.
+fn content_of(scrolled: &gtk::ScrolledWindow) -> Option<gtk::Widget> {
+    scrolled
+        .child()
+        .and_then(|view| view.downcast::<gtk::Viewport>().ok())
+        .and_then(|view| view.child())
+}
+
+/// The scroll value that puts `widget` whole in view with `pad` px around it (the least move from where it is), or
+/// none while the page has not been laid out far enough to tell.
+fn scroll_target(
+    scrolled: &gtk::ScrolledWindow,
+    widget: &impl IsA<gtk::Widget>,
+    pad: f64,
+) -> Option<f64> {
+    let content = content_of(scrolled)?;
+    let adjustment = scrolled.vadjustment();
+    let height = f64::from(widget.height());
+    if height <= 0.0 || adjustment.page_size() <= 0.0 || !widget.is_mapped() {
+        return None;
+    }
+    let top = widget
+        .compute_point(&content, &gtk::graphene::Point::new(0.0, 0.0))?
+        .y() as f64;
+    // The content must have grown to hold it, or the value would be cut short.
+    if adjustment.upper() < top + height {
+        return None;
+    }
+    let (value, page) = (adjustment.value(), adjustment.page_size());
+    Some(if top - pad < value {
+        top - pad
+    } else if top + height + pad > value + page {
+        top + height + pad - page
+    } else {
+        value
+    })
+}
+
+/// The row of a pane that a search result means: the label that best fits the words of `row`, and the row it's in.
+fn find_row(page: &gtk::Widget, row: &str) -> Option<gtk::Widget> {
+    let asked = panes::plain_words(row).join(" ");
+    let mut best: Option<(u8, gtk::Widget)> = None;
+    let mut labels = Vec::new();
+    collect_labels(page, &mut labels);
+    for label in labels {
+        let text = panes::plain_words(&label.text()).join(" ");
+        if text.is_empty() {
+            continue;
+        }
+        // A row's own name beats a note that mentions it, and the whole name beats part of it.
+        let named = label.has_css_class("row-label") || label.has_css_class("section-heading");
+        let score = match (text == asked, text.contains(&asked), named) {
+            (true, _, true) => 6,
+            (_, true, true) => 5,
+            (true, _, false) => 3,
+            (_, true, false) => 1,
+            _ => continue,
+        };
+        if best.as_ref().is_none_or(|(seen, _)| score > *seen) {
+            best = Some((score, label.upcast()));
+        }
+    }
+    let label = best?.1;
+    // The row it's in, else its section's heading line, else the label itself.
+    let row = std::iter::successors(Some(label.clone()), |widget| widget.parent())
+        .take_while(|widget| widget != page)
+        .find(|widget| widget.has_css_class("row") || widget.has_css_class("app-row"));
+    Some(row.unwrap_or(label))
+}
+
+fn collect_labels(widget: &gtk::Widget, found: &mut Vec<gtk::Label>) {
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        found.push(label.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        collect_labels(&next, found);
+        child = next.next_sibling();
+    }
+}
+
+/// Finds the row in a pane just opened, scrolls the pane to it and flashes it. A pane that fills in from a service
+/// may not have the row yet, so it is looked for on each frame for a while; none found, the pane stays at its top.
+fn bring_up_row(page: &gtk::Widget, row: &'static str) {
+    let Some(scrolled) = page
+        .downcast_ref::<gtk::ScrolledWindow>()
+        .cloned()
+        .or_else(|| {
+            page.ancestor(gtk::ScrolledWindow::static_type())
+                .and_downcast()
+        })
+    else {
+        return;
+    };
+    let frames = Cell::new(0);
+    let page_widget = page.clone();
+    page.add_tick_callback(move |_, _| {
+        frames.set(frames.get() + 1);
+        if let Some(target) = find_row(&page_widget, row)
+            && let Some(wanted) = scroll_target(&scrolled, &target, 24.0)
+        {
+            scrolled.vadjustment().set_value(wanted);
+            flash(&target);
+            return glib::ControlFlow::Break;
+        }
+        if frames.get() > FRAMES {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// Marks `target` for a moment.
+fn flash(target: &gtk::Widget) {
+    target.add_css_class("search-flash");
+    let target = target.downgrade();
+    glib::timeout_add_local_once(FLASH, move || {
+        if let Some(target) = target.upgrade() {
+            target.remove_css_class("search-flash");
+        }
+    });
 }
 
 /// A pane's sidebar row, and its tile so the look can resize it.
@@ -423,4 +649,248 @@ pub fn rounded(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f64
     cr.arc(x + radius, y + height - radius, radius, FRAC_PI_2, PI);
     cr.arc(x + radius, y + radius, radius, PI, 3.0 * FRAC_PI_2);
     cr.close_path();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the main loop for `ms`.
+    fn spin(ms: u64) {
+        let context = glib::MainContext::default();
+        let until = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            context.iteration(false);
+        }
+    }
+
+    /// Runs the main loop until `done` holds, for `ms` at most; whether it did.
+    fn until(ms: u64, done: impl Fn() -> bool) -> bool {
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while !done() {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            context.iteration(false);
+        }
+        true
+    }
+
+    /// A page of rows, `names` in order, each followed by room to scroll.
+    fn rows_page(names: &[&str]) -> (gtk::ScrolledWindow, gtk::Box) {
+        let (page, column) = ui::page();
+        let group = ui::group();
+        for name in names {
+            group.append(&ui::row(name, Some("a note"), &gtk::Switch::new()));
+            let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            filler.set_size_request(10, 150);
+            group.append(&filler);
+        }
+        column.append(&group);
+        (page, column)
+    }
+
+    /// S37: a search result brings its row up and flashes it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_result_scrolls_to_its_row_and_flashes_it() {
+        gtk::init().expect("a display");
+        let (page, column) = rows_page(&[
+            "First",
+            "Second",
+            "Third",
+            "Fourth",
+            "Fifth",
+            "Sixth",
+            "Seventh",
+            "Dark mode",
+        ]);
+        let holder = gtk::Window::new();
+        holder.set_default_size(600, 400);
+        holder.set_child(Some(&page));
+        holder.present();
+        spin(200);
+        let adjustment = page.vadjustment();
+        assert_eq!(adjustment.value(), 0.0);
+        let row = find_row(page.upcast_ref(), "Dark mode").expect("the row");
+        assert!(row.has_css_class("row"), "the row, not its label");
+        assert!(row.is_ancestor(&column));
+        bring_up_row(page.upcast_ref(), "Dark mode");
+        until(3000, || {
+            adjustment.value() > 0.0 && row.has_css_class("search-flash")
+        });
+        assert!(
+            adjustment.value() > 0.0,
+            "scrolled to {}",
+            adjustment.value()
+        );
+        assert!(row.has_css_class("search-flash"), "flashing");
+        let y = row
+            .compute_point(&page, &gtk::graphene::Point::new(0.0, 0.0))
+            .expect("point")
+            .y();
+        assert!(
+            y >= 0.0 && y + row.height() as f32 <= 400.0,
+            "in view at {y}"
+        );
+        spin(FLASH.as_millis() as u64 + 300);
+        assert!(!row.has_css_class("search-flash"), "and stops");
+        // A row that is not there leaves the page where it is.
+        let before = adjustment.value();
+        assert!(find_row(page.upcast_ref(), "No such setting").is_none());
+        assert_eq!(adjustment.value(), before);
+        holder.close();
+    }
+
+    /// The row's own name beats a note that mentions it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_row_name_beats_a_note_that_mentions_it() {
+        gtk::init().expect("a display");
+        let (page, column) = ui::page();
+        let group = ui::group();
+        group.append(&ui::row(
+            "Something else",
+            Some("Turns on dark mode at night"),
+            &gtk::Switch::new(),
+        ));
+        group.append(&ui::row("Dark mode", None, &gtk::Switch::new()));
+        column.append(&group);
+        let row = find_row(page.upcast_ref(), "dark mode").expect("a row");
+        assert_eq!(
+            row.first_child()
+                .and_then(|text| text.first_child())
+                .and_downcast::<gtk::Label>()
+                .map(|label| label.text())
+                .as_deref(),
+            Some("Dark mode")
+        );
+    }
+
+    /// V5 and S22 in the real window: the open pane is in view in the sidebar, and a pane opened from another is
+    /// built again. Run like `every_pane_fits_the_window_at_both_text_sizes` (a throwaway HOME, a private session bus,
+    /// no system bus, a display of its own).
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn the_open_pane_is_in_view_and_panes_are_built_again() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        crate::load_css();
+        let app = gtk::Application::builder()
+            .application_id("org.autark.SettingsTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).expect("register");
+        let shell = Shell::new(&app);
+        shell.window.set_default_size(960, 420);
+        shell.window.present();
+        shell.show("about");
+        let adjustment = shell.side.vadjustment();
+        // The list is laid out and scrolled within a few frames; wait for that, not for a fixed time.
+        until(3000, || adjustment.value() > 0.0);
+        assert!(
+            adjustment.value() > 0.0,
+            "the list is at its top: {}",
+            adjustment.value()
+        );
+        let button = &shell
+            .nav
+            .iter()
+            .find(|(id, _)| *id == "about")
+            .expect("about")
+            .1;
+        let content = content_of(&shell.side).expect("content");
+        let top = f64::from(
+            button
+                .compute_point(&content, &gtk::graphene::Point::new(0.0, 0.0))
+                .expect("point")
+                .y(),
+        );
+        assert!(
+            top >= adjustment.value()
+                && top + f64::from(button.height()) <= adjustment.value() + adjustment.page_size(),
+            "About is whole in the sidebar"
+        );
+        assert!(button.has_css_class("current"));
+
+        // Opened from another pane, a pane is a new page; opened where it is, it is kept.
+        shell.show("keyboard");
+        let first = shell.pages.child_by_name("keyboard").expect("keyboard");
+        shell.show("keyboard");
+        assert_eq!(
+            shell.pages.child_by_name("keyboard"),
+            Some(first.clone()),
+            "kept where it is"
+        );
+        shell.show("users");
+        shell.show("keyboard");
+        assert_ne!(
+            shell.pages.child_by_name("keyboard"),
+            Some(first),
+            "built again"
+        );
+        // The ones that follow their service are kept.
+        shell.show("sound");
+        let sound = shell.pages.child_by_name("sound").expect("sound");
+        shell.show("users");
+        shell.show("sound");
+        assert_eq!(shell.pages.child_by_name("sound"), Some(sound));
+        for (id, _) in panes::KEPT {
+            let id: &str = id;
+            shell.show("users");
+            shell.show(id);
+            let kept = shell.pages.child_by_name(id);
+            shell.show("users");
+            shell.show(id);
+            assert_eq!(shell.pages.child_by_name(id), kept, "{id} is kept");
+        }
+
+        // A result opens Users at its row.
+        shell.show_hit(&Hit {
+            label: "Administrator",
+            pane: "users",
+            row: Some("Administrator"),
+        });
+        assert_eq!(shell.pages.visible_child_name().as_deref(), Some("users"));
+        shell.window.close();
+    }
+    /// Every label in the search index finds a row (or a heading) in its pane, so a result never just opens the top.
+    /// Same harness as `every_pane_fits_the_window_at_both_text_sizes` (a throwaway HOME, a private session bus, no
+    /// system bus, a display of its own). Services are not there, so a row that only a service fills in shows up as not
+    /// found: those go in `NEEDS_A_SERVICE`, anything else is a label to fix in `INDEX` or a row to name.
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn every_index_label_finds_a_row_in_its_pane() {
+        const NEEDS_A_SERVICE: &[&str] = &[];
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        crate::load_css();
+        let mut missing = Vec::new();
+        for pane in PANES {
+            let page = panes::build(pane.id);
+            let holder = gtk::Window::new();
+            holder.set_default_size(960 - 252, 700);
+            holder.set_child(Some(&page));
+            holder.present();
+            until(1000, || page.is_mapped() && page.height() > 0);
+            spin(200);
+            for (label, id) in panes::INDEX.iter().filter(|(_, id)| *id == pane.id) {
+                if find_row(&page, label).is_none() && !NEEDS_A_SERVICE.contains(label) {
+                    missing.push(format!("{id}: {label}"));
+                }
+            }
+            holder.close();
+        }
+        println!("no row found for: {missing:#?}");
+        assert!(missing.is_empty(), "no row found for: {missing:?}");
+    }
 }
