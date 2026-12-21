@@ -140,6 +140,7 @@ mkrepo() { # dir
   echo '<busconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.NetPolicy1.conf"
   mkdir -p "$R/crates/autark-reclaim/data/reclaim.d"
   printf '[[entry]]\nid = "trash"\nkind = "trash"\nauto = true\n' > "$R/crates/autark-reclaim/data/reclaim.d/00-autark.toml"
+  echo '<policyconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.netpolicy.policy"
   mkdir -p "$R/plugins/autark-decor"
   echo "project('autark-decor', 'cpp')" > "$R/plugins/autark-decor/meson.build"
   echo '<wayfire/>' > "$R/plugins/autark-decor/autark-decor.xml"
@@ -474,7 +475,12 @@ check "root run: data files are mode 644" 644 "$(stat -c %a "$RFS/usr/share/polk
 check "root run: the unit is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw-helper/data/autark-hw-helper.service)" "$(cat "$RFS/usr/lib/systemd/system/autark-hw-helper.service")"
 check "root run: the cleaner's rules are the commit's" "$(git -C "$R" show HEAD:crates/autark-reclaim/data/reclaim.d/00-autark.toml)" "$(cat "$RFS/usr/share/autark/reclaim.d/00-autark.toml" 2> /dev/null)"
 check "root run: the cleaner's rules are mode 644" 644 "$(stat -c %a "$RFS/usr/share/autark/reclaim.d/00-autark.toml" 2> /dev/null)"
-absent "root run: netpolicy is not installed" "$RFS/usr/lib/systemd/system/autark-netpolicy.service"
+for p in usr/bin/autark-netpolicy usr/lib/systemd/system/autark-netpolicy.service usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf \
+  usr/share/polkit-1/actions/org.autark.netpolicy.policy; do
+  exists "root run: netpolicy installed /$p" "$RFS/$p"
+done
+check "root run: netpolicy is the sandbox's build" "$(printf '\177ELF autark-netpolicy v7')" "$(cat "$RFS/usr/bin/autark-netpolicy")"
+absent "root run: netpolicy is installed but not enabled" "$RFS/etc/systemd/system/multi-user.target.wants/autark-netpolicy.service"
 absent "root run: fingerprint-sudo is not installed" "$RFS/usr/libexec/autark/autark-fingerprint-sudo"
 cl=$(cat "$STUB_LOG/cargo.log")
 has "root run: cargo ran --locked, every program but autark-init" "$cl" "cargo build --release --locked --workspace --exclude autark-init"
@@ -486,7 +492,7 @@ for b in $UBIN; do
   check "root run: /usr/bin/$b is mode 755" 755 "$(stat -c %a "$RFS/usr/bin/$b")"
 done
 has "root run: says to run ./install.sh next" "$out" "Then, as yourself: ./install.sh"
-for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-fingerprint-sudo autark-netpolicy autark-splash-font autark-init autark-init-test-payload; do
+for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-fingerprint-sudo autark-splash-font autark-init autark-init-test-payload; do
   absent "root run: $b is not put in /usr/bin" "$RFS/usr/bin/$b"
 done
 has "root run: in the unpacked archive, under the temp state folder" "$cl" "(in $RFS/var/lib/autark-tools/src."
@@ -665,7 +671,7 @@ for f in "$ROOT"/crates/*/data/*; do
     autark-hw-helper.service | autark-stats-power.service | org.autark.Hardware1.service | org.autark.StatsPower1.service | org.autark.Hardware1.conf \
       | org.autark.StatsPower1.conf | org.autark.hardware.policy | autark-vpn-helper.service | org.autark.Vpn1.service \
       | org.autark.Vpn1.conf | org.autark.vpn.policy) continue ;;                    # --root installs these
-    autark-netpolicy.service | org.autark.NetPolicy1.conf | org.autark.netpolicy.policy | autark-app.nft) continue ;;   # netpolicy: by hand
+    autark-netpolicy.service | org.autark.NetPolicy1.conf | org.autark.netpolicy.policy | autark-app.nft) continue ;;   # netpolicy: --root (not enabled)
     install-helper.sh) continue ;;                                                   # run by hand, as root
   esac
   unclassified+=" $base"

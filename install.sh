@@ -51,6 +51,9 @@
 #        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
 #        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
 #        /usr/share/autark/reclaim.d/00-autark.toml        (the rules of "Free up space"; without them the cleaner says so)
+#        autark-netpolicy (the per-app firewall): /usr/bin/autark-netpolicy, /usr/lib/systemd/system/autark-netpolicy.service,
+#                                                       its D-Bus policy and org.autark.netpolicy.policy. NOT enabled: it fails
+#                                                       closed, so the owner turns it on by hand (systemctl enable --now autark-netpolicy)
 #        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
 #                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
@@ -58,8 +61,7 @@
 #      is running has the old file's inode, which the Gate does not take, so log out and back in (or restart the four) after it.
 #   4. leaves /var/lib/autark-tools/installed-root.toml and /var/lib/autark-tools/rollback.sh; the latter undoes the run:
 #        su - -c 'sh /var/lib/autark-tools/rollback.sh [TS]'
-# Not installed by either side: autark-netpolicy (a root firewall daemon that fails closed; install it by hand on purpose),
-# autark-fingerprint-sudo, and the other configs and examples under crates/*/data.
+# Not installed by either side: autark-fingerprint-sudo and the other configs and examples under crates/*/data.
 #
 # Test settings (tests/install.sh; AUTARK_INSTALL_TEST=1, refused as root): AUTARK_INSTALL_ROOT=<dir> is put in front of every
 # system path that --root-apply writes, and the build output folder is under it. Nothing else is configurable.
@@ -213,6 +215,10 @@ data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/syst
 data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
 data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
+bin:autark-netpolicy:/usr/bin/autark-netpolicy
+data:crates/autark-netpolicy/data/autark-netpolicy.service:/usr/lib/systemd/system/autark-netpolicy.service
+data:crates/autark-netpolicy/data/org.autark.NetPolicy1.conf:/usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf
+data:crates/autark-netpolicy/data/org.autark.netpolicy.policy:/usr/share/polkit-1/actions/org.autark.netpolicy.policy
 "
 
 UI_NAMES="autark-launcher, autark-dock, autark-notifyd and autark-bar"
@@ -425,6 +431,8 @@ do_root_apply() {
   say
   say "root pieces installed (run $ts). Nothing was enabled or restarted: a helper that is running keeps its old binary until it exits"
   say "(\`systemctl restart autark-hw-helper\` if one is). Undo: su - -c 'sh /var/lib/autark-tools/rollback.sh'"
+  say "The per-app firewall (autark-netpolicy) is installed but off; it fails closed, so turn it on by hand:"
+  say "  systemctl enable --now autark-netpolicy"
   if [ "$bin_swapped" = 1 ]; then
     say
     say "Then, as yourself: ./install.sh. It moves the older copies in ~/.local/bin aside, so /usr/bin is the only place left."
@@ -476,7 +484,7 @@ do_dry_run() {
       else say "  would keep        $n in $(tilde "$BIN_DIR") ($(sysbin_why "$n" "$state")) until ./install.sh --root is run, then ./install.sh again"; fi
     fi
   done < <(all_user_side_bins)
-  say "  not installed: autark-init, autark-splash-font, autark-netpolicy; the root helpers go to /usr/libexec"
+  say "  not installed: autark-init, autark-splash-font; autark-netpolicy is --root's (not enabled); the root helpers go to /usr/libexec"
   say
   say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin):"
   while IFS=$'\t' read -r kind src dest; do
