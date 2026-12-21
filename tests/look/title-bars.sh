@@ -38,7 +38,7 @@ printf '[main]\nfont=monospace:size=10\n[colors-dark]\nbackground=%s\nforeground
 session_run foot --title 'base for talking to a bank – Notes' --window-size-pixels=900x420 sleep 120
 session_wait_view 'Notes' 15
 sleep 0.5
-session_run foot --title 'asenso-send-nearby-flow – FigCraft' --window-size-pixels=900x420 sleep 120
+session_run foot --title 'acme-send-flow – FigCraft' --window-size-pixels=900x420 sleep 120
 session_wait_view 'FigCraft' 15
 sleep "${SETTLE:-1.5}"
 
