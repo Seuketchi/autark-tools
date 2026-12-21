@@ -7,6 +7,8 @@
   wf.py move X Y                     moves the pointer to X, Y (needs the stipc plugin)
   wf.py click X Y [BTN_LEFT]         moves there and clicks
   wf.py drag X1 Y1 X2 Y2             presses at X1, Y1, moves to X2, Y2 in steps and lets go
+  wf.py view TEXT                    the first view whose app-id or title has TEXT, as JSON (geometry, minimized, ...)
+  wf.py place TEXT X Y W H           moves and sizes that view (its whole frame, title bar included)
   wf.py key COMBO...                 presses and releases keys, each a combo such as KEY_T or "<ctrl> KEY_A"
   wf.py type TEXT                    types letters, digits and spaces as key presses
 
@@ -86,6 +88,13 @@ def wait_view(text, seconds):
     return False
 
 
+def find_view(text):
+    for view in views():
+        if text.lower() in f"{view.get('app-id', '')} {view.get('title', '')}".lower():
+            return view
+    raise OSError(f"no view with {text!r}")
+
+
 def move(x, y):
     checked(call("stipc/move_cursor", {"x": x, "y": y}))
 
@@ -157,6 +166,12 @@ def main(argv):
         click(int(rest[0]), int(rest[1]), rest[2] if len(rest) > 2 else "BTN_LEFT")
     elif cmd == "drag":
         drag(*(int(arg) for arg in rest[:4]))
+    elif cmd == "view":
+        print(json.dumps(find_view(rest[0])))
+    elif cmd == "place":
+        x, y, w, h = (int(arg) for arg in rest[1:5])
+        data = {"id": find_view(rest[0])["id"], "geometry": {"x": x, "y": y, "width": w, "height": h}}
+        checked(call("window-rules/configure-view", data))
     elif cmd == "key":
         for combo in rest:
             key(combo)
