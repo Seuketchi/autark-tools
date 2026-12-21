@@ -1,5 +1,5 @@
 //! Notifications: Focus (do not disturb) through `autark-notifyd` live, its `notifyd.toml` for how long banners stay,
-//! how many show at once and Kith's suggestions in the widgets, and `alerts.toml` for when the processor is worth a notice.
+//! how many show at once, and `alerts.toml` for when the processor is worth a notice.
 //! The daemons follow their files, so every change applies as it is made. The chime is on the Sound pane, and the lock
 //! screen's text on Fingerprint & Lock.
 
@@ -140,17 +140,6 @@ pub fn build() -> gtk::Widget {
             let set = set.clone();
             move |count| set("max_banners", count.parse::<i64>().unwrap_or(3).into())
         }),
-    ));
-    banners.append(&ui::row(
-        "Kith's suggestions in widgets",
-        None,
-        &ui::switch(
-            config::get_bool(&document, "suggestions").unwrap_or(true),
-            {
-                let set = set.clone();
-                move |on| set("suggestions", on.into())
-            },
-        ),
     ));
     column.append(&ui::section("Banners", None, &banners));
 

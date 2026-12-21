@@ -407,7 +407,7 @@ fn changed(
     Ok(out)
 }
 
-/// Ends the log with how the build went, the line Kith's suggestions watch the log folder for:
+/// Ends the log with how the build went, in one line a watcher of the log folder can look for:
 /// `== autark-pkg: gcc 15.2.0 built in 812s`.
 fn outcome(log: &Path, text: &str) {
     use std::io::Write;

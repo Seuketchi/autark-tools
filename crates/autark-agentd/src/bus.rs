@@ -1,4 +1,4 @@
-//! `org.autark.Agents1` on the session bus: read-only. Kith (or anything) can read the properties and listen to the
+//! `org.autark.Agents1` on the session bus: read-only. The Island (or anything) can read the properties and listen to the
 //! signals; there is no method, so nothing on the bus can change what the daemon does.
 //!
 //! Properties:

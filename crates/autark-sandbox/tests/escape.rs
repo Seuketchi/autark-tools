@@ -192,8 +192,7 @@ fn probe() {
             say(
                 "gate-unlink",
                 errno(
-                    std::fs::remove_file(runtime.join("autark-gate/broker.sock"))
-                        .map_or(-1, |_| 0),
+                    std::fs::remove_file(runtime.join("autark-gate/broker.sock")).map_or(-1, |_| 0),
                 ),
             );
             say("gate-plant", create(&runtime.join("autark-gate/planted")));
@@ -465,20 +464,16 @@ impl Cage {
         }
     }
 
-    /// Serves `broker.sock` as the Gate hands over a file: a sealed copy of `Documents/handed.txt`
-    /// (`autark_common::pick::sealed_copy`, as `autark-ai` makes it) to each caller.
+    /// Serves `broker.sock` as a broker hands over a file: a sealed copy of `Documents/handed.txt`
+    /// (see `sealed_copy`) to each caller.
     fn serve_gate(&mut self) {
         let listener = listen(&self.runtime.join("autark-gate/broker.sock"));
         let file = self.home.join("Documents/handed.txt");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let handed = autark_common::pick::sealed_copy(
-                    &std::fs::File::open(&file).unwrap(),
-                    autark_common::pick::COPY_MAX,
-                )
-                .unwrap();
-                let fds = [handed.fd.as_fd()];
+                let handed = sealed_copy(&std::fs::read(&file).unwrap());
+                let fds = [handed.as_fd()];
                 let mut space =
                     [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
                 let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
@@ -916,7 +911,7 @@ fn the_gate_bound_after_the_cage_started_is_reached() {
     use std::os::unix::fs::PermissionsExt;
     assert!(made.is_dir());
     assert_eq!(made.permissions().mode() & 0o777, 0o700);
-    // The Gate starts now, as autark-ai would, in the folder the cage already holds.
+    // The broker starts now, in the folder the cage already holds.
     let _gate = listen(&cage.runtime.join("autark-gate/broker.sock"));
     for line in lines {
         seen.push_str(&line.unwrap());
@@ -967,4 +962,26 @@ fn a_profile_with_the_bus_reaches_it() {
         profile.insert("dbus".into(), true.into());
     });
     expect(&seen, &[("bus", &["ok"])]);
+}
+
+/// What a broker hands over in place of the file itself: a copy in a sealed memfd, which can't be written, grown,
+/// shrunk or unsealed, so nothing done through it reaches the file.
+fn sealed_copy(bytes: &[u8]) -> std::os::fd::OwnedFd {
+    use std::os::unix::fs::FileExt;
+    let fd = rustix::fs::memfd_create(
+        "handed",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )
+    .unwrap();
+    let copy = std::fs::File::from(fd);
+    copy.write_all_at(bytes, 0).unwrap();
+    rustix::fs::fcntl_add_seals(
+        &copy,
+        rustix::fs::SealFlags::SHRINK
+            | rustix::fs::SealFlags::GROW
+            | rustix::fs::SealFlags::WRITE
+            | rustix::fs::SealFlags::SEAL,
+    )
+    .unwrap();
+    copy.into()
 }

@@ -612,7 +612,6 @@ dependencies = [
 name = "autark-sandbox"
 version = "0.0.0"
 dependencies = [
- "autark-common",
  "landlock",
  "libc",
  "rustix",

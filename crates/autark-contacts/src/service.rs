@@ -1,5 +1,4 @@
-//! `org.autark.Contacts1`: the address book for Kith and for Mail's address completion while the app runs.
-//! Changing asks nothing here because Kith asks you first, on a card, before it calls.
+//! `org.autark.Contacts1`: the address book for Mail's address completion and scripts while the app runs.
 
 use std::sync::Arc;
 

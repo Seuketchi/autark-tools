@@ -25,7 +25,7 @@ window is open. For the page it gained a mode with no window:
 - `autark-calendar --service` serves `org.autark.Calendar1` and nothing else (no GTK, no display) and leaves after 120 s
   with no call. `crates/autark-calendar/data/org.autark.Calendar1.service` is the session D-Bus activation file for it
   (`install.sh` installs it with the other `data/*.service` files that have a `[D-BUS Service]` section), so the first
-  call from the page, Kith or a script starts it.
+  call from the page or a script starts it.
 - `Agenda(from, days)` (as before) now also gives each event its `color` and the `day` it is listed under, so a caller
   can group by day and colour a bar without a second call. `Calendars()` is as it was.
 - New signals: `EventsChanged()` (an event was added or deleted through the service) and `CalendarsChanged()` (a fresh

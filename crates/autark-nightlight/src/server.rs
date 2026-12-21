@@ -1,4 +1,4 @@
-//! `org.autark.NightLight1` on the session bus, for Settings, the bar and Kith ("my screen is too bright").
+//! `org.autark.NightLight1` on the session bus, for Settings and the bar.
 
 use std::sync::{Arc, Mutex};
 

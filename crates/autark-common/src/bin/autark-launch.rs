@@ -7,8 +7,8 @@
 //! ```
 //!
 //! The limits go on the program's scope, before it runs: `--memory-max <bytes>`, `--memory-high <bytes>`, `--memory-swap-max <bytes>` (with `K`, `M`,
-//! `G` or `T`), `--tasks-max <n>`, `--cpu-weight <1-10000>` (see [`launch::Limits`]). Kith is started this way, inside its
-//! sandbox: `autark-launch --app kith --memory-max 4G --memory-swap-max 0 --tasks-max 256 -- autark-sandbox run kith`.
+//! `G` or `T`), `--tasks-max <n>`, `--cpu-weight <1-10000>` (see [`launch::Limits`]). A program in a sandbox is started
+//! this way: `autark-launch --app <name> --memory-max 4G --memory-swap-max 0 --tasks-max 256 -- autark-sandbox run <name>`.
 //!
 //! It returns once the app is running (or has been refused), not when it ends. Exit status: 0 started, 1 not started.
 

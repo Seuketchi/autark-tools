@@ -1,4 +1,4 @@
-//! `org.autark.Displays1` on the session bus, for Settings › Display and Kith. Monitors go over the bus as
+//! `org.autark.Displays1` on the session bus, for Settings › Display. Monitors go over the bus as
 //! JSON: `List()` gives the heads (`layout::Head`), `Apply()` takes outputs (`layout::Output`) by id or connector, and `Project()` goes
 //! to the next way of using the screens (the projection key) and says which.
 

@@ -56,23 +56,7 @@ cargo builds in other sessions, which starved Wayfire and made Alt+Tab and scree
 
 ## Findings
 
-### The Kith face redrew on every frame (fixed)
-
-`autark-bar` used 12% of a core and woke about 230 times a second while idle, and Wayfire used another 11% to composite
-it. Only the Kith item caused it. `Visor::now()` kept its start time in a `Cell<Option<f64>>` with
-`start.get().get_or_insert(..)`; `Cell::get` returns a copy, so the start was never stored and the clock read 0.000
-for ever. With the clock stuck, the face always believed its eyes were still turning (`now - since < GLANCE`) and ticked
-on every frame, and its pulse and blink never moved either. Fixed with `elapsed()` in `crates/autark-common/src/visor.rs`.
-
-| | Before | After |
-|---|---|---|
-| `autark-bar` CPU at idle | 12% of a core | 0% |
-| Frames drawn in 8 s | 939 | 0 |
-| Wayfire CPU at idle | 11 to 15% | 2% |
-
-The launcher's Ask Kith and the notification centre's Widgets use the same face, so they have it fixed once rebuilt.
-
-### Baseline memory, 2026-10-23, before the fix
+### Baseline memory, 2026-10-23
 
 | Process | RSS | PSS | Private | Heap and other anonymous |
 |---|---|---|---|---|

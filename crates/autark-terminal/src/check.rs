@@ -42,20 +42,26 @@ pub fn rules(command: &str) -> Option<&'static str> {
 
 /// Programs that run another one: what follows them (after their own options) is the command that matters.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "run0", "env", "nice", "ionice", "time", "exec", "nohup", "timeout", "xargs", "command", "builtin",
-    "stdbuf", "setsid", "chroot",
+    "sudo", "doas", "run0", "env", "nice", "ionice", "time", "exec", "nohup", "timeout", "xargs",
+    "command", "builtin", "stdbuf", "setsid", "chroot",
 ];
 
 /// A wrapper's options that take the next word as their value.
 fn takes_value(wrapper: &str, flag: &str) -> bool {
     match wrapper {
-        "sudo" => matches!(flag, "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U"),
+        "sudo" => matches!(
+            flag,
+            "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U"
+        ),
         "doas" => matches!(flag, "-u" | "-C"),
         "env" => matches!(flag, "-u" | "-C" | "-S"),
         "nice" => matches!(flag, "-n"),
         "ionice" => matches!(flag, "-c" | "-n" | "-p" | "-P" | "-u"),
         "timeout" => matches!(flag, "-s" | "-k"),
-        "xargs" => matches!(flag, "-I" | "-n" | "-P" | "-L" | "-d" | "-s" | "-a" | "-E" | "-e"),
+        "xargs" => matches!(
+            flag,
+            "-I" | "-n" | "-P" | "-L" | "-d" | "-s" | "-a" | "-E" | "-e"
+        ),
         "run0" => matches!(flag, "-u" | "-g" | "-D"),
         _ => false,
     }
@@ -99,7 +105,11 @@ fn program(words: &[String]) -> Option<(&str, &[String])> {
             i += if takes_value(name, option) { 2 } else { 1 };
         }
         // timeout's duration, and env's or sudo's assignments, come before the program.
-        if name == "timeout" && words.get(i).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit())) {
+        if name == "timeout"
+            && words
+                .get(i)
+                .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+        {
             i += 1;
         }
     }
@@ -149,7 +159,14 @@ fn git(args: &[String]) -> Option<&'static str> {
         if !arg.starts_with('-') {
             break;
         }
-        i += if matches!(arg.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") { 2 } else { 1 };
+        i += if matches!(
+            arg.as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            2
+        } else {
+            1
+        };
     }
     let args = &args[i.min(args.len())..];
     let has = |flag: &str| args.iter().any(|arg| arg == flag);

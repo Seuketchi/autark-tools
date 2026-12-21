@@ -1,4 +1,4 @@
-//! The window: tabs of terminals, a search bar, and the confirmation bar for a paste Kith rates risky.
+//! The window: tabs of terminals, a search bar, and the confirmation bar for a paste the check finds risky.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;

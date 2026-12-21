@@ -1,5 +1,5 @@
-//! `notifyd.toml`: every field is optional. The daemon follows the file while it runs: `banner_seconds`, `max_banners` and
-//! `suggestions` apply as soon as it is saved; `note` and `weather` are read when the daemon starts.
+//! `notifyd.toml`: every field is optional. The daemon follows the file while it runs: `banner_seconds` and `max_banners`
+//! apply as soon as it is saved; `note` and `weather` are read when the daemon starts.
 
 use std::path::{Path, PathBuf};
 
@@ -12,14 +12,16 @@ pub struct Notifyd {
     pub banner_seconds: u32,
     /// Banners shown at once; older ones go straight to the centre.
     pub max_banners: usize,
-    /// Kith's suggestions in its widget; `autark-ai` makes them.
-    pub suggestions: bool,
     /// The note in the Pinned note widget, as a path inside the Notes vault. Without it, the
     /// first note pinned in Notes.
     pub note: Option<String>,
     /// Where to show the weather for. Weather stays off until this is set and switched on in
     /// Edit widgets, since each update sends the location to Open-Meteo.
     pub weather: Option<Location>,
+    /// The switch for Kith's suggestions, which are gone: still read, so a file that has it isn't refused whole, and
+    /// never used.
+    #[serde(rename = "suggestions")]
+    pub _suggestions: Option<bool>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -36,9 +38,9 @@ impl Default for Notifyd {
         Self {
             banner_seconds: 5,
             max_banners: 3,
-            suggestions: true,
             note: None,
             weather: None,
+            _suggestions: None,
         }
     }
 }
@@ -98,16 +100,9 @@ mod tests {
         std::fs::write(&system, "max_banners = 6\n").unwrap();
         let both = [user.clone(), system.clone()];
         assert_eq!(Notifyd::load_from(&both).max_banners, 6);
-        std::fs::write(&user, "banner_seconds = 9\nsuggestions = false\n").unwrap();
+        std::fs::write(&user, "banner_seconds = 9\n").unwrap();
         let config = Notifyd::load_from(&both);
-        assert_eq!(
-            (
-                config.banner_seconds,
-                config.max_banners,
-                config.suggestions
-            ),
-            (9, 3, false)
-        );
+        assert_eq!((config.banner_seconds, config.max_banners), (9, 3));
         std::fs::write(&user, "banner_secs = 9\n").unwrap();
         assert_eq!(Notifyd::load_from(&both).max_banners, 6);
         assert_eq!(Notifyd::load_from(&[]), Notifyd::default());
@@ -146,10 +141,10 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!((seen[0].banner_seconds, seen[0].max_banners), (12, 2));
         }
-        save("suggestions = false\n");
+        save("max_banners = 4\n");
         pump(|| seen.borrow().len() == 2);
         assert_eq!(seen.borrow().len(), 2);
-        assert!(!seen.borrow()[1].suggestions);
+        assert_eq!(seen.borrow()[1].max_banners, 4);
         assert_eq!(seen.borrow()[1].banner_seconds, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }

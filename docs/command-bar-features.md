@@ -15,7 +15,7 @@ written from the owner's description: **nothing here is its code, its wording or
 
 ## 2. What we build, and where it lives
 
-All in `crates/autark-launcher/src/`; the launcher's own apps, recent files, actions, clipboard history (Super+V) and Ask Kith are
+All in `crates/autark-launcher/src/`; the launcher's own apps, recent files, actions, clipboard history (Super+V) are
 as they were.
 
 | Result | Where | How it is found |
@@ -43,7 +43,7 @@ text = "Notes for {date} at {time}\n\nQuoted: {clipboard}"
 
 ## 3. Interactions
 
-- Results are in groups: Conversion, Applications, Windows, Snippets, Emoji, Files, Actions, then Ask Kith. A group with nothing
+- Results are in groups: Conversion, Applications, Windows, Snippets, Emoji, Files, then Actions. A group with nothing
   to show is left out, and under Frost each kind has its chip.
 - **A window** says "↵ switch": the launcher closes, then the window is focused.
 - **A conversion** says "↵ copy": its answer goes on the clipboard.

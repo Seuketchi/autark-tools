@@ -341,12 +341,12 @@ impl Centre {
         self.is_open() && self.stack.visible_child_name().as_deref() == Some("notifications")
     }
 
-    /// Opens on the Widgets view with Edit widgets showing, for Settings' Edit widgets button.
-    /// Focus on or off from elsewhere (Kith), as if its toggle were pressed.
+    /// Focus on or off from elsewhere (the bar), as if its toggle were pressed.
     pub fn set_focus(&self, on: bool) {
         self.focus.borrow().set_active(on);
     }
 
+    /// Opens on the Widgets view with Edit widgets showing, for Settings' Edit widgets button.
     pub fn edit_widgets(&self) {
         if !self.is_open() {
             self.veil.open();

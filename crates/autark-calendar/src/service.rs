@@ -1,6 +1,6 @@
-//! `org.autark.Calendar1`: the calendar for Kith, the Island's Calendar page and scripts, while the app runs or, with
+//! `org.autark.Calendar1`: the calendar for the Island's Calendar page and scripts, while the app runs or, with
 //! `--service`, with no window, started by the session bus and gone again after it has been idle for a while. Reading
-//! is open to the session; changing asks nothing here because Kith asks you first, on a card, before it calls.
+//! is open to the session, and so is changing: the session is yours.
 //!
 //! `EventsChanged` is sent when a call here added or deleted an event, and `CalendarsChanged` when a fresh read found
 //! a different set of calendars. Both say only that: the listener asks again with `Agenda` or `Calendars`.

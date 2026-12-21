@@ -17,7 +17,5 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [dev-dependencies]
 wayland-backend = "0.3"
-# The escape tests pass a descriptor over a Unix socket, as the Gate does.
-rustix = { version = "1", features = ["net"] }
-# ...and hand over what the Gate hands: a sealed copy of the file.
-autark-common = { path = "../autark-common", features = ["pick"] }
+# The escape tests pass a descriptor over a Unix socket, as a broker does: a sealed copy of a file.
+rustix = { version = "1", features = ["net", "fs"] }

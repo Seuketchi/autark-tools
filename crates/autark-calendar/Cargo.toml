@@ -1,6 +1,6 @@
 [package]
 name = "autark-calendar"
-description = "Calendar: events from every account you've signed in (Google, iCloud, Fastmail, any CalDAV server), for you and for Kith."
+description = "Calendar: events from every account you've signed in (Google, iCloud, Fastmail, any CalDAV server)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

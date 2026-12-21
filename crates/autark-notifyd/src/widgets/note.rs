@@ -411,11 +411,11 @@ fn check_row(note: &Note, item: &Item) -> gtk::Button {
 mod tests {
     use super::*;
 
-    const TEXT: &str = "---\ntags: [plan]\n- [ ] not an item\n---\n# Kith\n\nThe plan.\n\n- [x] Spec the **assistant**\n- [ ] Write [[autark-ai|the daemon]]\n```\n- [ ] in code\n```\n  * [X] Pick a `name`\n";
+    const TEXT: &str = "---\ntags: [plan]\n- [ ] not an item\n---\n# Dock\n\nThe plan.\n\n- [x] Spec the **assistant**\n- [ ] Write [[autark-dock|the daemon]]\n```\n- [ ] in code\n```\n  * [X] Pick a `name`\n";
 
     #[test]
     fn reads_the_checklist_and_skips_front_matter_and_code() {
-        let note = parse(PathBuf::from("Kith.md"), "Kith", TEXT);
+        let note = parse(PathBuf::from("Dock.md"), "Dock", TEXT);
         let items: Vec<(&str, bool, usize)> = note
             .items
             .iter()
@@ -447,12 +447,12 @@ mod tests {
     fn toggles_only_the_same_item() {
         let dir = std::env::temp_dir().join(format!("notifyd-note-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Kith.md");
+        let path = dir.join("Dock.md");
         std::fs::write(&path, TEXT).unwrap();
-        let note = parse(path.clone(), "Kith", TEXT);
+        let note = parse(path.clone(), "Dock", TEXT);
         toggle(&note, &note.items[1]).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("- [x] Write [[autark-ai|the daemon]]\n"));
+        assert!(text.contains("- [x] Write [[autark-dock|the daemon]]\n"));
         toggle(&note, &note.items[0]).unwrap();
         assert!(
             std::fs::read_to_string(&path)

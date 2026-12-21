@@ -12,5 +12,5 @@ needs a decision; the recommendation is a starting point, not the decision.
 | `autark-cursors` | Draws the cursor theme | No | Decide |
 | Looks gallery (`data/looks`, `data/wallpapers`, `autark-common/src/looks.rs`) | Named bundles of colour, accent, wallpaper and font | No; the Frost look replaced it | Decide whether Looks sit on top of Frost |
 | `data/session` | Session script and default wayfire.ini | No | Fold into one install place (G45) |
-| Kith supervisor cut (#37) and Kith removal | Public main cut Kith down | Laptop still has the full Kith code, switched off | Covered by #44 |
+| Kith supervisor cut (#37) | Public main cut Kith down | Not any more | Moot: Kith is removed (#44) |
 | `docs/reference.md` | Reference of every program | No | Rewrite against this tree (G45) |

@@ -1,5 +1,5 @@
 //! What the launcher finds: apps by name, open windows, text snippets, emoji, files by name, unit conversions and system
-//! actions, ranked with how often each app was opened from here, then, with AI on, a row that asks Kith.
+//! actions, ranked with how often each app was opened from here.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -21,7 +21,6 @@ pub enum Group {
     Emoji,
     Files,
     Actions,
-    Kith,
     Clipboard,
 }
 
@@ -35,7 +34,6 @@ impl Group {
             Group::Emoji => "EMOJI",
             Group::Files => "FILES",
             Group::Actions => "ACTIONS",
-            Group::Kith => "KITH",
             Group::Clipboard => "CLIPBOARD",
         }
     }
@@ -45,8 +43,6 @@ pub enum Target {
     App(gio::AppInfo),
     File(String),
     Action(Action),
-    /// Ask Kith about what's typed.
-    Kith(String),
     /// An earlier copy (its id in the clipboard history), to put back on the clipboard.
     Clip(String),
     /// An open window (Wayfire's id for it), to bring up.
@@ -65,8 +61,6 @@ pub enum Icon {
     Gicon(gio::Icon),
     /// A symbolic icon shown on a grey tile.
     Glyph(&'static str),
-    /// Kith's sparkle.
-    Kith,
     /// A character on the tile, such as an emoji.
     Text(String),
 }
@@ -148,9 +142,9 @@ impl Index {
         }
     }
 
-    /// What matches `query`, ending with a row that asks Kith about it when `kith` is on. `found` is what a search of the
-    /// home folder for the same query has turned up so far (see `finder`).
-    pub fn search(&self, query: &str, kith: bool, found: &[finder::Found]) -> Vec<Hit> {
+    /// What matches `query`. `found` is what a search of the home folder for the same query has turned up so far (see
+    /// `finder`).
+    pub fn search(&self, query: &str, found: &[finder::Found]) -> Vec<Hit> {
         let typed = query.trim();
         let query = typed.to_lowercase();
         let mut hits = Vec::new();
@@ -171,15 +165,6 @@ impl Index {
             hits.extend(emoji_hits(&query));
             hits.extend(files(&query, found));
             hits.extend(actions(&query));
-        }
-        if kith && !typed.is_empty() {
-            hits.push(Hit {
-                group: Group::Kith,
-                title: format!("Ask Kith: {typed}"),
-                detail: "Do it or answer it, from what you typed".to_owned(),
-                icon: Icon::Kith,
-                target: Target::Kith(typed.to_owned()),
-            });
         }
         hits
     }

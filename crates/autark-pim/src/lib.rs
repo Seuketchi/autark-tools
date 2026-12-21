@@ -1,4 +1,4 @@
-//! Personal information over open protocols, for Autark's Calendar, Tasks, Contacts and Mail and for Kith:
+//! Personal information over open protocols, for Autark's Calendar, Tasks, Contacts and Mail:
 //! iCalendar and vCard text, CalDAV and CardDAV over HTTP, and IMAP and SMTP mail. Nothing here knows about
 //! accounts or windows; callers pass an `Auth` and get plain values back.
 

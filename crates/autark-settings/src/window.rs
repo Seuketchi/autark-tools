@@ -1,9 +1,8 @@
 //! The window: the sidebar (search, the panes) and the open pane. Panes are built the first
 //! time they're opened and kept, each keeping itself current.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -12,16 +11,7 @@ use autark_common::app;
 use autark_common::theme::{self, Design, Look, Palette};
 
 use crate::panes::{self, INDEX, PANES};
-use crate::{bus, config, icon, ui};
-
-#[zbus::proxy(
-    interface = "org.autark.AI1",
-    default_service = "org.autark.AI1",
-    default_path = "/org/autark/AI1"
-)]
-trait Ai {
-    fn rank_for(&self, source: &str, query: &str, items: Vec<String>) -> zbus::Result<Vec<f64>>;
-}
+use crate::{icon, ui};
 
 pub struct Shell {
     pub window: gtk::ApplicationWindow,
@@ -31,8 +21,6 @@ pub struct Shell {
     pages: gtk::Stack,
     search: gtk::SearchEntry,
     /// Bumped with each search, so a slow answer to an old one is dropped.
-    searches: Cell<u32>,
-    debounce: ui::Debounce,
     first: RefCell<Option<&'static str>>,
 }
 
@@ -156,8 +144,6 @@ impl Shell {
             results,
             pages,
             search,
-            searches: Cell::new(0),
-            debounce: ui::Debounce::default(),
             first: RefCell::new(None),
         });
         // `win.show-pane` with a pane's id opens it, for a pane that points at another (Network at Wi-Fi).
@@ -245,7 +231,6 @@ impl Shell {
 
     fn searched(self: &Rc<Self>) {
         let query = self.search.text().trim().to_lowercase();
-        self.searches.set(self.searches.get() + 1);
         ui::clear(&self.results);
         *self.first.borrow_mut() = None;
         self.browse.set_visible(query.is_empty());
@@ -258,51 +243,8 @@ impl Shell {
             .filter(|(label, _)| label.to_lowercase().contains(&query))
             .copied()
             .collect();
-        if !found.is_empty() {
-            self.list(&found, None);
-            return;
-        }
-        // Nothing by name: let the AI find it by meaning, when it's on.
-        let ai_on = config::get_bool(&config::read("ai"), "enabled").unwrap_or(false);
-        if !ai_on || query.chars().count() < 3 {
-            self.list(
-                &[],
-                Some("No settings match. Turn on AI to search by meaning."),
-            );
-            return;
-        }
-        self.list(&[], Some("Searching by meaning…"));
-        let search = self.searches.get();
-        let shell = Rc::downgrade(self);
-        self.debounce.run(Duration::from_millis(350), move || {
-            glib::spawn_future_local(async move {
-                let scores = rank(&query).await;
-                let Some(shell) = shell.upgrade() else { return };
-                if shell.searches.get() != search {
-                    return;
-                }
-                ui::clear(&shell.results);
-                match scores {
-                    Ok(scores) => {
-                        let mut ranked: Vec<(f64, (&str, &str))> = scores
-                            .into_iter()
-                            .zip(INDEX.iter().copied())
-                            .filter(|(score, _)| *score >= 0.5)
-                            .collect();
-                        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-                        let found: Vec<(&str, &str)> =
-                            ranked.into_iter().take(4).map(|(_, entry)| entry).collect();
-                        let note = if found.is_empty() {
-                            "No settings match."
-                        } else {
-                            "Ranked by AI"
-                        };
-                        shell.list(&found, Some(note));
-                    }
-                    Err(error) => shell.list(&[], Some(&format!("No settings match. ({error})"))),
-                }
-            });
-        });
+        let note = found.is_empty().then_some("No settings match.");
+        self.list(&found, note);
     }
 
     fn list(self: &Rc<Self>, found: &[(&'static str, &'static str)], note: Option<&str>) {
@@ -340,18 +282,6 @@ impl Shell {
             self.results.append(&label);
         }
     }
-}
-
-async fn rank(query: &str) -> Result<Vec<f64>, String> {
-    let connection = bus::session().await.map_err(|error| error.to_string())?;
-    let proxy = AiProxy::new(&connection)
-        .await
-        .map_err(|error| bus::message(error, "The AI daemon"))?;
-    let items = INDEX.iter().map(|(label, _)| label.to_string()).collect();
-    proxy
-        .rank_for("settings", query, items)
-        .await
-        .map_err(|error| bus::message(error, "The AI daemon"))
 }
 
 /// A pane's sidebar row, and its tile so the look can resize it.

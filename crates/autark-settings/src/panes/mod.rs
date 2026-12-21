@@ -2,7 +2,6 @@
 
 mod about;
 mod accessibility;
-mod ai;
 mod appearance;
 mod bluetooth;
 mod datetime;
@@ -229,18 +228,11 @@ pub const PANES: &[Pane] = &[
         gap: false,
     },
     Pane {
-        id: "ai",
-        label: "AI",
-        glyph: "M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z",
-        tile: ("#7FB89A", "#3F7A5F"),
-        gap: true,
-    },
-    Pane {
         id: "about",
         label: "About Autark",
         glyph: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM12 11v5M12 8h.01",
         tile: SILVER,
-        gap: false,
+        gap: true,
     },
 ];
 
@@ -410,12 +402,6 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Terminal colours", "terminal"),
     ("Terminal cursor", "terminal"),
     ("Scrollback", "terminal"),
-    ("Local-only mode", "ai"),
-    ("Jev", "ai"),
-    ("Ollama model", "ai"),
-    ("Tasks", "ai"),
-    ("Memory", "ai"),
-    ("Call log", "ai"),
     ("About Autark", "about"),
 ];
 
@@ -451,7 +437,6 @@ pub fn build(id: &str) -> gtk::Widget {
         "network" => network::build(),
         "bluetooth" => bluetooth::build(),
         "vpn" => vpn::build(),
-        "ai" => ai::build(),
         "about" => about::build(),
         _ => {
             let (page, column) = ui::page();

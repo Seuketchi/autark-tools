@@ -1,8 +1,8 @@
-//! The signs the notch draws for live things (see [`super::live`]): the sound wave, Kith's dots, a recording's red dot, an
-//! app's icon, the agent dot and a cup.
+//! The signs the notch draws for live things (see [`super::live`]): the sound wave, a recording's red dot, an app's icon,
+//! the agent dot and a cup.
 //!
 //! Each is made once. The notch moves them with [`Signs::apply`] (which sign goes at which end) and [`Signs::step`] (the
-//! 4 Hz beat, which redraws only the wave and Kith's dots, and only when they are shown). The wave is not the audio: a
+//! 4 Hz beat, which redraws only the wave, and only when it is shown). The wave is not the audio: a
 //! row of bars that steps through a fixed list of heights, because a real spectrum would need a frame clock.
 
 use std::cell::{Cell, RefCell};
@@ -33,11 +33,6 @@ const PATTERNS: [[u8; BARS]; FRAMES] = [
 /// The bar heights at beat `phase`: a loop of [`FRAMES`] steps.
 pub fn wave(phase: u32) -> [u8; BARS] {
     PATTERNS[phase as usize % FRAMES]
-}
-
-/// Which of Kith's three dots is lit at beat `phase`.
-pub fn kith_lit(phase: u32) -> usize {
-    phase as usize % 3
 }
 
 /// The names to try for an app's icon, best first: the desktop entry the player gave, then its name as the icon themes
@@ -84,7 +79,6 @@ pub struct Signs {
     pub agent: gtk::Box,
     app: gtk::Image,
     wave: gtk::DrawingArea,
-    kith: gtk::DrawingArea,
     rec: gtk::DrawingArea,
     cup: gtk::Image,
     /// A page's sign: its icon and a few words.
@@ -116,32 +110,6 @@ impl Signs {
                     cr.rectangle(x, middle - tall / 2.0, bar, tall);
                 }
                 let _ = cr.fill();
-            }
-        });
-        let kith = drawing(14, 8, "island-kith");
-        kith.set_draw_func({
-            let phase = phase.clone();
-            move |area, cr, width, height| {
-                let color = area.color();
-                let lit = kith_lit(phase.get());
-                for index in 0..3 {
-                    let alpha = if index == lit { 1.0 } else { 0.35 };
-                    cr.set_source_rgba(
-                        f64::from(color.red()),
-                        f64::from(color.green()),
-                        f64::from(color.blue()),
-                        alpha,
-                    );
-                    cr.arc(
-                        2.0 + index as f64 * 5.0,
-                        f64::from(height) / 2.0,
-                        2.0,
-                        0.0,
-                        std::f64::consts::TAU,
-                    );
-                    let _ = cr.fill();
-                }
-                let _ = width;
             }
         });
         let rec = drawing(10, 10, "island-rec");
@@ -185,7 +153,6 @@ impl Signs {
             agent,
             app,
             wave: wave_area,
-            kith,
             rec,
             cup,
             page,
@@ -204,7 +171,6 @@ impl Signs {
             Glyph::App => self.app.clone().upcast(),
             Glyph::Wave => self.wave.clone().upcast(),
             Glyph::Agent => self.agent.clone().upcast(),
-            Glyph::Kith => self.kith.clone().upcast(),
             Glyph::Cup => self.cup.clone().upcast(),
             Glyph::Page => self.page.clone().upcast(),
         }
@@ -273,15 +239,12 @@ impl Signs {
         self.app.set_icon_name(Some(&name));
     }
 
-    /// One beat: the wave and Kith's dots take their next step, if they are shown.
+    /// One beat: the wave takes its next step, if it is shown.
     pub fn step(&self) {
         self.phase.set(self.phase.get().wrapping_add(1));
         let shown = self.shown.borrow();
         if shown.contains(&Glyph::Wave) {
             self.wave.queue_draw();
-        }
-        if shown.contains(&Glyph::Kith) {
-            self.kith.queue_draw();
         }
     }
 }
@@ -314,14 +277,6 @@ mod tests {
                 (0..FRAMES as u32).map(|p| wave(p)[bar]).collect();
             assert!(heights.len() >= 3, "bar {bar} hardly moves: {heights:?}");
         }
-    }
-
-    #[test]
-    fn kith_lights_its_dots_in_turn() {
-        assert_eq!(
-            (0..6).map(kith_lit).collect::<Vec<_>>(),
-            vec![0, 1, 2, 0, 1, 2]
-        );
     }
 
     #[test]

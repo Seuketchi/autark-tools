@@ -1,17 +1,17 @@
 //! What the notch shows while it rests: which live activities there are and where their signs go. No widgets and no
 //! clock, so the choices are tested without a compositor.
 //!
-//! Six things can be live, in the order they win a place: a recording, a page's own sign (a timer running, a download), music
-//! playing, an agent at work, Kith thinking and a keep-awake hold. The first one is the *lead* (the sign at the notch's left end); the signs of the rest, and the
+//! Five things can be live, in the order they win a place: a recording, a page's own sign (a timer running, a download), music
+//! playing, an agent at work and a keep-awake hold. The first one is the *lead* (the sign at the notch's left end); the signs of the rest, and the
 //! second half of the lead's own (the sound wave of music), are the *trail* at its right end.
 //!
-//! Power: only music playing and Kith thinking move at a rate of their own, and they share one timer of [`BEAT`] (4 Hz).
+//! Power: only music playing moves at a rate of its own, on one timer of [`BEAT`] (4 Hz).
 //! An agent at work is [`super::pulse`]'s one-second dot. Everything else is still, and with none of them live the
 //! notch asks for no timer at all.
 
 use std::time::Duration;
 
-/// One step of the sound wave and of Kith's dots. 4 Hz is the ceiling: each step is one redraw of a small widget, and
+/// One step of the sound wave. 4 Hz is the ceiling: each step is one redraw of a small widget, and
 /// nothing here runs on the frame clock.
 pub const BEAT: Duration = Duration::from_millis(250);
 
@@ -23,7 +23,6 @@ pub enum Kind {
     Page,
     Media,
     Agents,
-    Kith,
     KeepAwake,
 }
 
@@ -40,8 +39,6 @@ pub enum Glyph {
     Wave,
     /// The accent dot of an agent at work.
     Agent,
-    /// Kith's three dots, one lit at a time.
-    Kith,
     /// A cup, for keep-awake.
     Cup,
 }
@@ -54,7 +51,6 @@ impl Kind {
             Kind::Page => Glyph::Page,
             Kind::Media => Glyph::App,
             Kind::Agents => Glyph::Agent,
-            Kind::Kith => Glyph::Kith,
             Kind::KeepAwake => Glyph::Cup,
         }
     }
@@ -78,7 +74,6 @@ pub struct Live {
     /// A player is playing (paused or stopped is not live).
     pub media: bool,
     pub agents: bool,
-    pub kith: bool,
     pub keep_awake: bool,
 }
 
@@ -98,7 +93,6 @@ impl Live {
             (Kind::Page, self.page),
             (Kind::Media, self.media),
             (Kind::Agents, self.agents),
-            (Kind::Kith, self.kith),
             (Kind::KeepAwake, self.keep_awake),
         ]
         .into_iter()
@@ -127,9 +121,9 @@ impl Live {
         }
     }
 
-    /// Whether the [`BEAT`] timer has anything to move: music playing or Kith thinking.
+    /// Whether the [`BEAT`] timer has anything to move: music playing.
     pub fn needs_beat(&self) -> bool {
-        self.media || self.kith
+        self.media
     }
 
     /// What the strip says for the live things the pages do not say themselves, most important first. `glance` is what
@@ -138,9 +132,7 @@ impl Live {
         if self.recording {
             return Some("Recording".to_owned());
         }
-        glance
-            .or_else(|| self.kith.then(|| "Kith is thinking".to_owned()))
-            .or(hold)
+        glance.or(hold)
     }
 }
 
@@ -225,7 +217,6 @@ mod tests {
             page: true,
             media: true,
             agents: true,
-            kith: true,
             keep_awake: true,
         };
         let slots = all.slots();
@@ -238,13 +229,7 @@ mod tests {
         assert_eq!(slots.lead, Some(Glyph::Rec));
         assert_eq!(
             slots.trail,
-            vec![
-                Glyph::Page,
-                Glyph::Wave,
-                Glyph::Agent,
-                Glyph::Kith,
-                Glyph::Cup
-            ]
+            vec![Glyph::Page, Glyph::Wave, Glyph::Agent, Glyph::Cup]
         );
     }
 
@@ -274,12 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn kith_thinking_needs_the_beat_and_a_hold_does_not() {
-        let kith = Live {
-            kith: true,
-            ..Live::default()
-        };
-        assert!(kith.needs_beat());
+    fn a_hold_needs_no_beat() {
         let hold = Live {
             keep_awake: true,
             ..Live::default()
@@ -289,11 +269,10 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_says_the_recording_first_then_the_pages_then_kith_then_the_hold() {
+    fn the_strip_says_the_recording_first_then_the_pages_then_the_hold() {
         let all = Live {
             recording: true,
             media: true,
-            kith: true,
             keep_awake: true,
             ..Live::default()
         };
@@ -314,7 +293,7 @@ mod tests {
             }
             .text(None, Some("Keeping awake".into()))
             .as_deref(),
-            Some("Kith is thinking")
+            Some("Keeping awake")
         );
         assert_eq!(
             Live {

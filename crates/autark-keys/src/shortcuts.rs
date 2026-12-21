@@ -112,7 +112,6 @@ const GROUPS: [&str; 7] = [
 const KNOWN: &[(&str, &str, Is)] = &[
     ("Apps", "Launcher", Command("autark-launcher")),
     ("Apps", "All apps", Runs("autark-launcher --apps")),
-    ("Apps", "Ask Kith", Runs("autark-launcher --assistant")),
     (
         "Apps",
         "Clipboard history",

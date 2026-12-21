@@ -13,7 +13,7 @@
 # --refresh is the output's refresh rate in mHz (default 144000), --blur-rule replaces [blur] blur_by_default (to try
 # a rule before it goes into wayfire.ini), --no-blur leaves the blur plugin out, --out keeps the logs there.
 #
-# Build first:  cargo build --release -p autark-bar --example fake_agents --example fake_ai --example fake_mpris
+# Build first:  cargo build --release -p autark-bar --example fake_agents --example fake_mpris
 # It prints a line per kind of move, from frames.py: the moves, frames per move, frames per second, late frames (a gap
 # of more than 1.5 refresh intervals, a vblank skipped), the outside-click catcher's commits per move, and the client's
 # layout and paint time per frame (GDK_DEBUG=frames). The bar runs with WAYLAND_DEBUG=1, GSK_DEBUG=renderer and
@@ -43,7 +43,7 @@ while [ $# -gt 1 ]; do
 done
 WHAT=${1:-all}
 case $WHAT in island | cc | all) ;; *) sed -n '2,23p' "$0" >&2; exit 2 ;; esac
-for f in "$BIN/autark-bar" "$FAKES/fake_agents" "$FAKES/fake_ai" "$FAKES/fake_mpris"; do
+for f in "$BIN/autark-bar" "$FAKES/fake_agents" "$FAKES/fake_mpris"; do
   [ -x "$f" ] || { echo "missing $f (build it first)" >&2; exit 2; }
 done
 
@@ -97,12 +97,9 @@ EOF
 WAYFIRE_INI=$INI
 export WAYFIRE_INI
 session_start dark || exit 1
-echo 'enabled = true' >"$XDG_CONFIG_HOME/autark/ai.toml"
 
 # The stand-ins take their names before the bar looks; a paused player gives the card a page to open on.
 "$FAKES/fake_agents" --private-bus idle >"$LK_TMP/fake_agents.log" 2>&1 &
-LK_PIDS="$LK_PIDS $!"
-"$FAKES/fake_ai" --private-bus idle >"$LK_TMP/fake_ai.log" 2>&1 &
 LK_PIDS="$LK_PIDS $!"
 "$FAKES/fake_mpris" --private-bus paused >"$LK_TMP/fake_mpris.log" 2>&1 &
 LK_PIDS="$LK_PIDS $!"

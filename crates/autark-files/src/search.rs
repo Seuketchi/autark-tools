@@ -4,8 +4,6 @@
 //! last, unless a source before it covers the whole scope. Hidden things stay hidden as the folders show them
 //! (`tidy`), unless Show Hidden is on. The sources run on a worker thread; a new search, an emptied box or
 //! leaving the folder (which empties it) cancels the one before. Nothing runs at rest.
-//! With `autark-ai` on, a looser set of candidates also goes to Jev, which ranks them by meaning
-//! (`org.autark.AI1.RankFor`); with it off or missing, the code's own ranking stands.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -28,24 +26,10 @@ pub const RESERVED: &[&str] = &[];
 pub const ACCELS: &[(&str, &[&str])] = &[("find", &["<Control>f"])];
 pub const KEYS: &[(&str, &str)] = &[];
 
-#[zbus::proxy(
-    interface = "org.autark.AI1",
-    default_service = "org.autark.AI1",
-    default_path = "/org/autark/AI1"
-)]
-trait Ai {
-    fn rank_for(&self, source: &str, query: &str, items: &[String]) -> zbus::Result<Vec<f64>>;
-}
-
 /// Stops a walk through a huge tree.
 const MAX_VISITED: usize = 100_000;
 /// How many name matches a search shows at most.
 const MAX_RESULTS: usize = 300;
-/// How many looser candidates (score 0) a search keeps for Jev; it ranks no more than this.
-const MAX_LOOSE: usize = RANKED;
-/// How many candidates Jev ranks at most, and the score it takes to stay in the results.
-const RANKED: usize = 40;
-const RELEVANT: f64 = 0.3;
 
 /// Where a search looks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -72,29 +56,23 @@ const KINDS: [(Category, &str); 6] = [
 pub struct Query {
     /// Where to look, and below it.
     pub root: PathBuf,
-    /// What was typed, as it was, for a source that takes the text whole.
-    pub text: String,
     /// The words, lower case: every one must be in a name.
     pub words: Vec<String>,
     /// Show Hidden: hidden things are found too.
     pub hidden: bool,
     /// Only these kinds; all when empty.
     pub kinds: Vec<Category>,
-    /// Also names holding any one word, as candidates for Jev (score 0).
-    pub loose: bool,
     /// Stay on the root's disk, as `find -xdev` does: a home search doesn't go into mounted drives.
     pub one_disk: bool,
 }
 
 impl Query {
-    pub fn new(root: &Path, text: &str, hidden: bool, kinds: &[Category], loose: bool) -> Self {
+    pub fn new(root: &Path, text: &str, hidden: bool, kinds: &[Category]) -> Self {
         Self {
             root: root.to_path_buf(),
-            text: text.to_owned(),
             words: text.split_whitespace().map(str::to_lowercase).collect(),
             hidden,
             kinds: kinds.to_vec(),
-            loose,
             one_disk: false,
         }
     }
@@ -108,7 +86,7 @@ impl Query {
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub entry: Entry,
-    /// How well the name matches: higher is better. Candidates only Jev would keep score 0.
+    /// How well the name matches: higher is better.
     pub score: u32,
 }
 
@@ -177,21 +155,7 @@ pub fn gather(sources: &[Arc<dyn Source>], query: &Query, cancelled: &AtomicBool
     }
     // Stable: equal scores keep the order they were found in, nearest first.
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
-    let (mut named, mut loose) = (0, 0);
-    hits.retain(|hit| {
-        let count = if hit.score > 0 {
-            &mut named
-        } else {
-            &mut loose
-        };
-        *count += 1;
-        *count
-            <= if hit.score > 0 {
-                MAX_RESULTS
-            } else {
-                MAX_LOOSE
-            }
-    });
+    hits.truncate(MAX_RESULTS);
     hits
 }
 
@@ -224,7 +188,7 @@ impl Rules {
 
 /// Walks `query.root` breadth first. Hidden folders aren't gone into and hidden names aren't matched, unless the
 /// query shows hidden things; links to folders aren't followed, as they can loop. It stops at `MAX_RESULTS` name
-/// matches, keeping up to `MAX_LOOSE` candidates on the way, or after `MAX_VISITED` items.
+/// matches, or after `MAX_VISITED` items.
 fn walk(query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
     if query.words.is_empty() {
         return Vec::new();
@@ -232,7 +196,7 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
     let disk = std::fs::metadata(&query.root).map(|meta| meta.dev()).ok();
     let mut hits = Vec::new();
     let mut queue = VecDeque::from([query.root.clone()]);
-    let (mut visited, mut named, mut loose) = (0, 0, 0);
+    let (mut visited, mut named) = (0, 0);
     'walk: while let Some(dir) = queue.pop_front() {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -255,21 +219,11 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
                 continue;
             }
             let name = os_name.to_string_lossy();
-            let score = score(&name, &query.words).or_else(|| {
-                let lower = name.to_lowercase();
-                (query.loose && query.words.iter().any(|word| lower.contains(word.as_str())))
-                    .then_some(0)
-            });
-            if let Some(score) = score
-                && (score > 0 || loose < MAX_LOOSE)
+            if let Some(score) = score(&name, &query.words)
                 && let Some(entry) = Entry::read(&item.path())
                 && query.wants(&entry)
             {
-                if score > 0 {
-                    named += 1;
-                } else {
-                    loose += 1;
-                }
+                named += 1;
                 hits.push(Hit::new(entry, score));
             }
             if is_dir && !(query.one_disk && item.metadata().map(|meta| meta.dev()).ok() != disk) {
@@ -306,55 +260,6 @@ fn score(name: &str, words: &[String]) -> Option<u32> {
         };
     }
     Some(total)
-}
-
-/// Reorders `hits` by Jev's scores, dropping candidates it finds unrelated. `None` when
-/// `autark-ai` is off or not running, so the caller keeps the code's order.
-pub async fn rank(query: &str, root: &Path, hits: &[Hit]) -> Option<Vec<Hit>> {
-    let candidates: Vec<&Hit> = hits.iter().take(RANKED).collect();
-    let items: Vec<String> = candidates
-        .iter()
-        .map(|hit| {
-            hit.entry
-                .path
-                .strip_prefix(root)
-                .unwrap_or(&hit.entry.path)
-                .display()
-                .to_string()
-        })
-        .collect();
-    let connection = zbus::Connection::session().await.ok()?;
-    let scores = AiProxy::new(&connection)
-        .await
-        .ok()?
-        .rank_for("files", query, &items)
-        .await
-        .ok()?;
-    if scores.len() != candidates.len() {
-        return None;
-    }
-    let mut ranked: Vec<(f64, Hit)> = candidates
-        .into_iter()
-        .cloned()
-        .zip(scores)
-        .map(|(hit, score)| (score, hit))
-        .filter(|(score, hit)| *score >= RELEVANT || hit.score > 0)
-        .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut out: Vec<Hit> = ranked.into_iter().map(|(_, hit)| hit).collect();
-    // Name matches Jev never saw keep their place after the ranked ones.
-    out.extend(
-        hits.iter()
-            .skip(RANKED)
-            .filter(|hit| hit.score > 0)
-            .cloned(),
-    );
-    Some(out)
-}
-
-/// Drops the candidates only Jev could have kept.
-pub fn named(hits: Vec<Hit>) -> Vec<Hit> {
-    hits.into_iter().filter(|hit| hit.score > 0).collect()
 }
 
 #[derive(Default)]
@@ -498,12 +403,11 @@ pub fn start(win: &Window, folder: &Path, text: &str, hidden: bool) {
     show_chips(win, true);
     views::show_where(&win.list, true);
     let root = root(part.scope.get(), folder, &glib::home_dir());
-    let mut query = Query::new(&root, text, hidden, &part.kinds.borrow(), true);
+    let mut query = Query::new(&root, text, hidden, &part.kinds.borrow());
     query.one_disk = part.scope.get() == Scope::Home;
     let me = win.me.clone();
     glib::spawn_future_local(async move {
-        let looking = query.clone();
-        let Ok(hits) = gio::spawn_blocking(move || gather(&sources(), &looking, &cancelled)).await
+        let Ok(hits) = gio::spawn_blocking(move || gather(&sources(), &query, &cancelled)).await
         else {
             return;
         };
@@ -511,18 +415,8 @@ pub fn start(win: &Window, folder: &Path, text: &str, hidden: bool) {
             me.upgrade()
                 .filter(|this| this.part::<Part>().generation.get() == generation)
         };
-        let show = |this: &Window, hits: Vec<Hit>| {
-            listing::fill(this, hits.into_iter().map(|hit| hit.entry).collect());
-        };
-        // The code's matches first; Jev's order replaces them if it answers.
         let Some(this) = current(&me) else { return };
-        show(&this, named(hits.clone()));
-        drop(this);
-        if let Some(ranked) = rank(&query.text, &query.root, &hits).await
-            && let Some(this) = current(&me)
-        {
-            show(&this, ranked);
-        }
+        listing::fill(&this, hits.into_iter().map(|hit| hit.entry).collect());
     });
 }
 
@@ -606,7 +500,7 @@ mod tests {
     }
 
     fn find(root: &Path, text: &str, hidden: bool, kinds: &[Category]) -> Vec<Hit> {
-        let query = Query::new(root, text, hidden, kinds, false);
+        let query = Query::new(root, text, hidden, kinds);
         gather(&sources(), &query, &AtomicBool::new(false))
     }
 
@@ -640,9 +534,6 @@ mod tests {
             hits[1].entry.path.parent(),
             Some(temp.0.join("a/b").as_path())
         );
-        let query = Query::new(&temp.0, "plan other", false, &[], true);
-        let loose = gather(&sources(), &query, &AtomicBool::new(false));
-        assert_eq!(loose.iter().filter(|hit| hit.score == 0).count(), 4);
     }
 
     #[test]
@@ -740,7 +631,7 @@ mod tests {
             false,
         );
         let sources: Vec<Arc<dyn Source>> = vec![Arc::new(fake), Arc::new(Walk)];
-        let query = Query::new(&home, "plan", false, &[], false);
+        let query = Query::new(&home, "plan", false, &[]);
         let hits = gather(&sources, &query, &AtomicBool::new(false));
         // Each once, with the walk's better scores; nothing hidden or outside home.
         assert_eq!(paths(&hits, &home), ["Documents/plan.md", "plan-photo.jpg"]);
@@ -749,7 +640,7 @@ mod tests {
             hits[0].entry.path.parent(),
             Some(home.join("Documents").as_path())
         );
-        let query = Query::new(&home, "plan", false, &[Category::Image], false);
+        let query = Query::new(&home, "plan", false, &[Category::Image]);
         assert_eq!(
             paths(&gather(&sources, &query, &AtomicBool::new(false)), &home),
             ["plan-photo.jpg"]
@@ -760,7 +651,7 @@ mod tests {
     fn a_cancelled_search_finds_nothing_more() {
         let temp = Temp::new("cancel");
         temp.make(&["plan.md"]);
-        let query = Query::new(&temp.0, "plan", false, &[], false);
+        let query = Query::new(&temp.0, "plan", false, &[]);
         assert!(gather(&sources(), &query, &AtomicBool::new(true)).is_empty());
     }
 
@@ -770,8 +661,7 @@ mod tests {
         temp.make(&["plan.md", "Documents/plan notes.md"]);
         let indexed = Fake(vec![(temp.0.join("Documents/plan notes.md"), 60)], true);
         let sources: Vec<Arc<dyn Source>> = vec![Arc::new(indexed), Arc::new(Walk)];
-        let query = Query::new(&temp.0, "Plan", false, &[], false);
-        assert_eq!(query.text, "Plan");
+        let query = Query::new(&temp.0, "Plan", false, &[]);
         // The index has no plan.md yet, and the walk that would find it isn't asked.
         let hits = gather(&sources, &query, &AtomicBool::new(false));
         assert_eq!(paths(&hits, &temp.0), ["Documents/plan notes.md"]);
@@ -785,20 +675,15 @@ mod tests {
     }
 
     #[test]
-    fn loose_candidates_leave_room_for_name_matches() {
+    fn a_search_shows_at_most_its_cap() {
         let temp = Temp::new("cap");
         let many: Vec<String> = (0..MAX_RESULTS + 50)
             .map(|n| format!("plan-{n}.txt"))
             .collect();
         temp.make(&many.iter().map(String::as_str).collect::<Vec<_>>());
-        temp.make(&["deeper/plan notes.md"]);
-        let query = Query::new(&temp.0, "plan notes", false, &[], true);
+        let query = Query::new(&temp.0, "plan", false, &[]);
         let hits = gather(&sources(), &query, &AtomicBool::new(false));
-        assert_eq!(
-            paths(&named(hits.clone()), &temp.0),
-            ["deeper/plan notes.md"]
-        );
-        assert!(hits.iter().filter(|hit| hit.score == 0).count() <= MAX_LOOSE);
+        assert_eq!(hits.len(), MAX_RESULTS);
     }
 
     #[test]
@@ -809,7 +694,7 @@ mod tests {
         if device(root).is_none() || device(root) == device(mount) {
             return;
         }
-        let mut query = Query::new(root, "cgroup.procs", true, &[], false);
+        let mut query = Query::new(root, "cgroup.procs", true, &[]);
         assert!(!walk(&query, &AtomicBool::new(false)).is_empty());
         query.one_disk = true;
         assert!(walk(&query, &AtomicBool::new(false)).is_empty());

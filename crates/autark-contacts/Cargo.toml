@@ -1,6 +1,6 @@
 [package]
 name = "autark-contacts"
-description = "Contacts: address books from every account you have signed in (Google, iCloud, Fastmail, any CardDAV server), for you and for Kith."
+description = "Contacts: address books from every account you have signed in (Google, iCloud, Fastmail, any CardDAV server)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
