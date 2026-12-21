@@ -268,6 +268,8 @@ trait Clipboard1 {
     fn pin(&self, id: &str, pinned: bool) -> zbus::Result<()>;
     fn delete(&self, id: &str) -> zbus::Result<()>;
     fn clear(&self) -> zbus::Result<()>;
+    fn paused(&self) -> zbus::Result<bool>;
+    fn set_paused(&self, paused: bool) -> zbus::Result<()>;
     #[zbus(signal)]
     fn changed(&self) -> zbus::Result<()>;
 }
@@ -335,6 +337,15 @@ pub(super) fn load_thumb(path: &str, px: i32) -> Option<Thumb> {
     })
 }
 
+/// The pause switch's tip, which says what it does now.
+fn pause_tip(paused: bool) -> &'static str {
+    if paused {
+        "History paused: new copies are not kept. Click to keep them again"
+    } else {
+        "Pause the history"
+    }
+}
+
 /// How the page reaches the Island.
 type Tell = Rc<dyn Fn(PageEvent)>;
 
@@ -342,6 +353,10 @@ pub struct Page {
     widget: gtk::Box,
     top: gtk::Box,
     pinned_only: gtk::ToggleButton,
+    /// Pauses the history: new copies are not kept.
+    pause: gtk::ToggleButton,
+    /// Set while `pause` is made to match the launcher, so that it does not call back.
+    syncing: Cell<bool>,
     search: gtk::Entry,
     confirm: gtk::Box,
     scroller: gtk::ScrolledWindow,
@@ -384,10 +399,17 @@ impl Page {
         pinned_only.add_css_class("island-quick");
         pinned_only.add_css_class("island-clip-button");
         pinned_only.set_focusable(false);
+        let pause = gtk::ToggleButton::new();
+        pause.set_icon_name("lucide-pause-symbolic");
+        pause.set_tooltip_text(Some(pause_tip(false)));
+        pause.add_css_class("island-quick");
+        pause.add_css_class("island-clip-button");
+        pause.set_focusable(false);
         let clear = icon_button("lucide-eraser-symbolic", "Clear recent copies");
         let window = icon_button("lucide-app-window-symbolic", "Open the full history");
         for button in [
             pinned_only.upcast_ref::<gtk::Widget>(),
+            pause.upcast_ref(),
             clear.upcast_ref(),
             window.upcast_ref(),
         ] {
@@ -441,6 +463,8 @@ impl Page {
             widget,
             top,
             pinned_only,
+            pause,
+            syncing: Cell::new(false),
             search,
             confirm,
             scroller,
@@ -474,6 +498,17 @@ impl Page {
             move |_| {
                 if let Some(page) = page.upgrade() {
                     page.rebuild(true);
+                }
+            }
+        });
+        page.pause.connect_toggled({
+            let page = Rc::downgrade(&page);
+            move |button| {
+                let Some(page) = page.upgrade() else { return };
+                let paused = button.is_active();
+                button.set_tooltip_text(Some(pause_tip(paused)));
+                if !page.syncing.get() {
+                    page.call(move |proxy| async move { proxy.set_paused(paused).await });
                 }
             }
         });
@@ -856,6 +891,13 @@ impl Page {
         frame.upcast()
     }
 
+    /// Sets the pause switch to what the launcher says, without asking it again.
+    fn show_paused(&self, paused: bool) {
+        self.syncing.set(true);
+        self.pause.set_active(paused);
+        self.syncing.set(false);
+    }
+
     /// Shows what `json` lists, or says the history is out of reach.
     fn show(self: &Rc<Self>, listed: Result<String, String>) {
         match listed {
@@ -961,7 +1003,10 @@ impl ModulePage for Page {
             let mut events = futures_util::stream::select(changed, owner);
             loop {
                 let listed = proxy.list().await.map_err(|err| err.to_string());
+                // A launcher from before the pause switch has no `Paused`: it is never paused.
+                let paused = proxy.paused().await.unwrap_or(false);
                 let Some(page) = weak.upgrade() else { return };
+                page.show_paused(paused);
                 page.show(listed);
                 drop(page);
                 if events.next().await.is_none() {

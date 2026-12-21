@@ -1,6 +1,6 @@
 //! A stand-in clipboard history for the Island's Clipboard page: it owns `org.autark.Clipboard1` on a private bus
 //! (`fake_clipboard --private-bus`, or `... empty` for no history) and serves a small history that Pin, Delete and Clear
-//! change, with the signal `Changed` after each. Copy only counts. It refuses the live session's bus, where the real
+//! change, with the signal `Changed` after each (`... paused` starts it paused). Copy only counts. It refuses the live session's bus, where the real
 //! launcher serves the real history.
 
 use std::sync::Mutex;
@@ -13,6 +13,7 @@ mod guard;
 
 struct Clipboard {
     entries: Mutex<Vec<Value>>,
+    paused: Mutex<bool>,
 }
 
 #[zbus::interface(name = "org.autark.Clipboard1")]
@@ -58,6 +59,15 @@ impl Clipboard {
         let _ = Self::changed(&emitter).await;
     }
 
+    fn paused(&self) -> bool {
+        *self.paused.lock().unwrap()
+    }
+
+    async fn set_paused(&self, paused: bool, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
+        *self.paused.lock().unwrap() = paused;
+        let _ = Self::changed(&emitter).await;
+    }
+
     #[zbus(signal)]
     async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
@@ -88,6 +98,7 @@ fn picture(path: &std::path::Path, seed: u8) -> bool {
 fn main() {
     let args = guard::private_bus_only("fake_clipboard", "org.autark.Clipboard1");
     let empty = args.iter().any(|a| a == "empty");
+    let paused = args.iter().any(|a| a == "paused");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -138,6 +149,7 @@ fn main() {
                 "/org/autark/Clipboard",
                 Clipboard {
                     entries: Mutex::new(entries),
+                    paused: Mutex::new(paused),
                 },
             )
             .build()
