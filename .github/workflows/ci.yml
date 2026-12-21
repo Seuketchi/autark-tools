@@ -40,7 +40,13 @@ jobs:
           chmod 700 /run/user/$(id -u tester)
           runuser -u tester -- env PATH=/opt/cargo/bin:$PATH RUSTUP_HOME=$RUSTUP_HOME CARGO_HOME=$CARGO_HOME \
             CARGO_TARGET_DIR=$CARGO_TARGET_DIR XDG_RUNTIME_DIR=/run/user/$(id -u tester) HOME=/home/tester \
-            dbus-run-session -- cargo test --workspace --locked --no-fail-fast
+            dbus-run-session -- sh -ec '
+              # The sandbox cage needs unprivileged user namespaces and Landlock ABI 9 (Linux 7.1), and the
+              # Gate test needs a systemd cgroup of its own. GitHub runners have none of these, so those
+              # tests run on an Autark machine: cargo test -p autark-sandbox, and the one skipped below.
+              cargo test --workspace --locked --no-fail-fast --exclude autark-sandbox -- --skip escape::e4_an_approval_from_the_cage_is_refused
+              cargo test -p autark-sandbox --locked --no-fail-fast --lib --bins
+            '
 
   secrets:
     name: secrets

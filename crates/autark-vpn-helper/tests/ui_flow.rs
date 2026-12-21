@@ -13,15 +13,14 @@ use std::time::{Duration, Instant};
 use autark_vpn_helper::client::{self, Failure, Prompt, State, Update};
 
 fn example(name: &str) -> PathBuf {
-    // target/debug/deps/ui_flow-… → target/debug/examples/<name>, which `cargo test` builds.
+    // `cargo test` builds the examples into target/<profile>/examples. The test program sits in
+    // target/<profile>/deps, or deeper under build/<crate>/<hash>/ when a separate build directory is in use.
     let exe = std::env::current_exe().unwrap();
     let path = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join(name);
+        .ancestors()
+        .map(|dir| dir.join("examples").join(name))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| exe.parent().unwrap().parent().unwrap().join("examples").join(name));
     assert!(
         path.exists(),
         "{} isn't built: run the whole `cargo test -p autark-vpn-helper`, which builds the examples",

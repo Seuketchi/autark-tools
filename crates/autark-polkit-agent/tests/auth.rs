@@ -13,12 +13,14 @@ use zeroize::Zeroizing;
 fn fake_helper() -> PathBuf {
     // target/debug/deps/auth-… → target/debug/examples/fake_polkit_helper, which `cargo test` builds.
     let exe = std::env::current_exe().unwrap();
+    // Cargo keeps test programs under target/<profile>/deps, or deeper under
+    // build/<crate>/<hash>/ when a separate build directory is in use; the
+    // examples are always in target/<profile>/examples.
     let fake = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/fake_polkit_helper");
+        .ancestors()
+        .map(|dir| dir.join("examples/fake_polkit_helper"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| exe.parent().unwrap().parent().unwrap().join("examples/fake_polkit_helper"));
     assert!(
         fake.exists(),
         "{} isn't built: run the whole `cargo test -p autark-polkit-agent`, which builds the examples",

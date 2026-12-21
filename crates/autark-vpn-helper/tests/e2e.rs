@@ -13,12 +13,14 @@ use autark_vpn_helper::trust;
 fn fake_openvpn() -> PathBuf {
     // target/debug/deps/e2e-… → target/debug/examples/fake_openvpn, which `cargo test` builds.
     let exe = std::env::current_exe().unwrap();
+    // Cargo keeps test programs under target/<profile>/deps, or deeper under
+    // build/<crate>/<hash>/ when a separate build directory is in use; the
+    // examples are always in target/<profile>/examples.
     let fake = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/fake_openvpn");
+        .ancestors()
+        .map(|dir| dir.join("examples/fake_openvpn"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| exe.parent().unwrap().parent().unwrap().join("examples/fake_openvpn"));
     assert!(
         fake.exists(),
         "{} isn't built: run the whole `cargo test -p autark-vpn-helper`, which builds the examples",
