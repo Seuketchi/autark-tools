@@ -230,9 +230,13 @@ async fn daemon() -> Result<(), String> {
                         match event {
                             Event::Idle(Timer::ScreenOff) => {
                                 idle.screens(true);
-                                lock_at = power
-                                    .lock_delay()
-                                    .map(|delay| std::time::Instant::now() + delay);
+                                // A timer started afresh while the screens were off goes idle again
+                                // later; the lock keeps the time from when they first went off.
+                                if lock_at.is_none() {
+                                    lock_at = power
+                                        .lock_delay()
+                                        .map(|delay| std::time::Instant::now() + delay);
+                                }
                             }
                             Event::Back(Timer::ScreenOff) => {
                                 idle.screens(false);

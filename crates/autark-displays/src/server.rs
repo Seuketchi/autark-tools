@@ -13,6 +13,10 @@ pub const PATH: &str = "/org/autark/Displays1";
 /// What a caller asks the daemon to do.
 pub enum Request {
     Apply(Vec<Output>),
+    /// Applied but not remembered: it goes back by itself unless kept (see `trial`).
+    Try(Vec<Output>),
+    Keep,
+    Revert,
     Project,
 }
 
@@ -55,6 +59,25 @@ impl Displays {
         ask(&self.requests, Request::Apply(outputs))
             .await
             .map(|_| ())
+    }
+
+    /// Sets monitors as given but only for `trial::KEEP_FOR`: `Keep()` remembers it, and without that (or with
+    /// `Revert()`) the remembered layout comes back.
+    #[zbus(name = "Try")]
+    async fn try_outputs(&self, outputs: &str) -> zbus::fdo::Result<()> {
+        let outputs: Vec<Output> = serde_json::from_str(outputs)
+            .map_err(|error| zbus::fdo::Error::InvalidArgs(error.to_string()))?;
+        ask(&self.requests, Request::Try(outputs)).await.map(|_| ())
+    }
+
+    /// Keeps what `Try()` set; fails when it already went back.
+    async fn keep(&self) -> zbus::fdo::Result<()> {
+        ask(&self.requests, Request::Keep).await.map(|_| ())
+    }
+
+    /// Goes back from a `Try()` now.
+    async fn revert(&self) -> zbus::fdo::Result<()> {
+        ask(&self.requests, Request::Revert).await.map(|_| ())
     }
 
     /// The projection key: the next of the laptop's panel only, the panel and the others side by side, the others only. Remembered like an

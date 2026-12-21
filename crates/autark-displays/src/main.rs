@@ -8,6 +8,7 @@ mod layout;
 mod lid;
 mod project;
 mod server;
+mod trial;
 
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -190,6 +191,8 @@ enum Event {
     Tick,
     Lid(bool),
     Request((server::Request, server::Reply)),
+    /// A try was not kept in time.
+    TrialOver,
 }
 
 async fn daemon() -> Result<(), String> {
@@ -229,6 +232,7 @@ async fn daemon() -> Result<(), String> {
         let mut react = true;
         // Tries at putting a set's layout back, so a compositor that won't take it isn't asked forever.
         let mut tries = 0;
+        let mut trial: Option<trial::Trial> = None;
         loop {
             // An apply reads the compositor's next report in with its answer, so go round until none is waiting.
             while outputs.take_changed() || react {
@@ -239,7 +243,19 @@ async fn daemon() -> Result<(), String> {
                     last_key = Some(key.clone());
                     tries = 0;
                 }
-                match layout::plan(&store.saved, &heads, lid_closed) {
+                if trial
+                    .as_ref()
+                    .is_some_and(|trial| trial.over(std::time::Instant::now(), &key))
+                {
+                    trial = None;
+                }
+                // While a try waits to be kept, the remembered layout is not put back over it.
+                let planned = if trial.is_some() {
+                    Ok(Vec::new())
+                } else {
+                    layout::plan(&store.saved, &heads, lid_closed)
+                };
+                match planned {
                     Ok(plan) if layout::differs(&heads, &plan) => {
                         if tries < 3 {
                             tries += 1;
@@ -265,7 +281,19 @@ async fn daemon() -> Result<(), String> {
                 let lid = pin!(lid_changed.recv());
                 let request = pin!(requested.recv());
                 let tick = pin!(async_io::Timer::after(FILE_CHECK));
-                match select(select(select(wayland, lid), request), tick).await {
+                let until = trial.as_ref().map(|trial| trial.until);
+                let trial_over = pin!(async move {
+                    match until {
+                        Some(until) => async_io::Timer::at(until).await,
+                        None => futures_util::future::pending().await,
+                    }
+                });
+                match select(
+                    select(select(wayland, lid), request),
+                    select(tick, trial_over),
+                )
+                .await
+                {
                     Either::Left((Either::Left((Either::Left((result, _)), _)), _)) => {
                         Event::Wayland(result)
                     }
@@ -276,7 +304,8 @@ async fn daemon() -> Result<(), String> {
                         Ok(request) => Event::Request(request),
                         Err(_) => continue,
                     },
-                    Either::Right(_) => Event::Tick,
+                    Either::Right((Either::Left(_), _)) => Event::Tick,
+                    Either::Right((Either::Right(_), _)) => Event::TrialOver,
                 }
             };
             // A hand edit of displays.toml is taken in, and its layout put on if it is for these monitors.
@@ -285,6 +314,10 @@ async fn daemon() -> Result<(), String> {
             }
             match event {
                 Event::Tick => {}
+                Event::TrialOver => {
+                    trial = None;
+                    react = true;
+                }
                 Event::Wayland(result) => result?,
                 Event::Lid(closed) => {
                     react = closed != lid_closed;
@@ -292,9 +325,32 @@ async fn daemon() -> Result<(), String> {
                 }
                 Event::Request((request, reply)) => {
                     let heads = outputs.heads();
+                    // Only set for a while, not remembered.
+                    let mut trying = false;
                     // What to set, and what to tell the caller once it is.
                     let wanted = match request {
                         server::Request::Apply(wanted) => Ok((wanted, String::new())),
+                        server::Request::Try(wanted) => {
+                            trying = true;
+                            Ok((wanted, String::new()))
+                        }
+                        server::Request::Keep => {
+                            let result = match trial.take() {
+                                Some(kept) => {
+                                    remember(&mut store, &kept.tried, lid_closed);
+                                    Ok(String::new())
+                                }
+                                None => Err("it already went back".to_owned()),
+                            };
+                            let _ = reply.send(result).await;
+                            continue;
+                        }
+                        server::Request::Revert => {
+                            trial = None;
+                            react = true;
+                            let _ = reply.send(Ok(String::new())).await;
+                            continue;
+                        }
                         server::Request::Project => {
                             project::next(&heads, &store.saved).map(|(way, wanted)| {
                                 (
@@ -310,11 +366,18 @@ async fn daemon() -> Result<(), String> {
                             Ok(settings) => match outputs.apply(&settings).await {
                                 Ok(true) => {
                                     // Remembered as asked for, not as next reported: Wayfire may reset it first.
-                                    remember(
-                                        &mut store,
-                                        &layout::applied(&heads, &settings),
-                                        lid_closed,
-                                    );
+                                    let set = layout::applied(&heads, &settings);
+                                    if trying {
+                                        trial = Some(trial::Trial::new(
+                                            set,
+                                            layout::key(&heads, lid_closed),
+                                            std::time::Instant::now(),
+                                        ));
+                                    } else {
+                                        // A plain apply keeps whatever a try had set too.
+                                        trial = None;
+                                        remember(&mut store, &set, lid_closed);
+                                    }
                                     tries = 0;
                                     Ok(said)
                                 }

@@ -88,6 +88,21 @@ pub struct Head {
     pub y: i32,
     pub scale: f64,
     pub transform: String,
+    /// Another head has the same make, model and serial (two of a model with a made-up serial), so the
+    /// connector goes into the id to tell them apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub twin: bool,
+}
+
+/// Marks the heads that would share an id with another (see `Head::twin`).
+pub fn mark_twins(heads: &mut [Head]) {
+    for head in heads.iter_mut() {
+        head.twin = false;
+    }
+    let ids: Vec<String> = heads.iter().map(Head::id).collect();
+    for (index, head) in heads.iter_mut().enumerate() {
+        head.twin = ids.iter().filter(|id| **id == ids[index]).count() > 1;
+    }
 }
 
 impl Head {
@@ -106,6 +121,7 @@ impl Head {
         match (id.is_empty(), self.serial.is_empty()) {
             (true, _) => self.name.clone(),
             (false, true) => format!("{id} ({})", self.name),
+            (false, false) if self.twin => format!("{id} ({})", self.name),
             (false, false) => id,
         }
     }
@@ -718,6 +734,24 @@ mod tests {
         assert_eq!(key(&heads, true), vec![monitor().id()]);
         // Shut with nothing else plugged in: the panel still counts.
         assert_eq!(key(&[laptop()], true), vec![laptop().id()]);
+    }
+
+    #[test]
+    fn twin_monitors_get_their_connector_in_the_id() {
+        let mut heads = [
+            monitor(),
+            Head {
+                name: "DP-3".into(),
+                ..monitor()
+            },
+        ];
+        mark_twins(&mut heads);
+        assert_ne!(heads[0].id(), heads[1].id());
+        assert_eq!(heads[1].id(), "Dell Inc. DELL U2723QE 5KC0Y83 (DP-3)");
+        assert_eq!(key(&heads, false).len(), 2);
+        let mut single = [monitor(), laptop()];
+        mark_twins(&mut single);
+        assert_eq!(single[0].id(), monitor().id());
     }
 
     #[test]
