@@ -1926,6 +1926,7 @@ mod widgets {
         an_empty_new_note_goes_when_the_window_closes(&app);
         a_save_that_changes_nothing_shown_leaves_the_lists_be(&app);
         a_note_draws_its_tasks_and_tables_and_fits_half_a_screen(&app);
+        backspace_and_delete_do_not_reach_text_that_is_not_shown(&app);
     }
 
     /// Tasks are real check boxes that write back to the text, a table is a grid, a first heading that says what the
@@ -1954,9 +1955,16 @@ mod widgets {
             buffer.iter_at_offset(5).has_tag(&hidden),
             "the heading that repeats the title is shown twice"
         );
-        // Ticking the box rewrites the task; the box stays in step with the text.
+        // Ticking the box rewrites the task; the box stays in step with the text, and the note counts as changed once
+        // the tick is done.
+        notes.dirty.set(false);
         checks[1].set_active(true);
+        assert!(
+            !notes.dirty.get(),
+            "restyled and reported inside the handler"
+        );
         settle();
+        assert!(notes.dirty.get());
         assert!(
             notes.editor.text().contains("- [x] Tea"),
             "{}",
@@ -1973,6 +1981,102 @@ mod widgets {
             .expect("a window with contents")
             .measure(gtk::Orientation::Horizontal, -1);
         assert!(min <= 960, "the window is {min} px wide at least");
+    }
+
+    /// Presses `key` as the view sees it first, and says whether the editor took it.
+    fn pressed(notes: &Notes, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        let controllers = notes.editor.view.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .filter_map(|i| {
+                controllers
+                    .item(i)?
+                    .downcast::<gtk::EventControllerKey>()
+                    .ok()
+            })
+            .find(|keys| keys.propagation_phase() == gtk::PropagationPhase::Capture)
+            .expect("the editor's key handler");
+        keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &state])
+    }
+
+    fn cursor_at(notes: &Notes, line: i32, column: i32) {
+        let mut at = notes.editor.buffer.iter_at_line(line).unwrap();
+        at.forward_chars(column);
+        notes.editor.buffer.place_cursor(&at);
+    }
+
+    fn cursor(notes: &Notes) -> (i32, i32) {
+        let at = notes
+            .editor
+            .buffer
+            .iter_at_offset(notes.editor.buffer.cursor_position());
+        (at.line(), at.line_offset())
+    }
+
+    /// Text that is hidden stays in the note, so a key that would delete it (or join the lines round it) shows it
+    /// instead and deletes nothing.
+    fn backspace_and_delete_do_not_reach_text_that_is_not_shown(app: &gtk::Application) {
+        let text = "before\n```rust\ncode\n```\nafter";
+        let root = vault(
+            "hidden",
+            &[("Other.md", text), ("Plain.md", "# Plain\n\nbody")],
+        );
+        let notes = notes(app, &root);
+        notes.open("Other.md");
+        settle();
+        let none = gdk::ModifierType::empty();
+        let (back, delete) = (gdk::Key::BackSpace, gdk::Key::Delete);
+        let hidden = notes.editor.buffer.tag_table().lookup("hidden").unwrap();
+        let fence_hidden = || {
+            notes
+                .editor
+                .buffer
+                .iter_at_line(1)
+                .unwrap()
+                .has_tag(&hidden)
+        };
+        // The view has no focus here to say which line is being edited, so each case starts the note again.
+        let fresh = || {
+            notes.editor.load("Other", text);
+            settle();
+        };
+        assert!(fence_hidden());
+        // Backspace at the start of the first code line would join it to the fence above.
+        cursor_at(&notes, 2, 0);
+        assert!(pressed(&notes, back, none));
+        assert_eq!(notes.editor.text(), text);
+        assert_eq!(cursor(&notes), (1, 7), "the end of the fence, now shown");
+        assert!(!fence_hidden());
+        // Delete at the end of the last code line would join the closing fence to it.
+        fresh();
+        cursor_at(&notes, 2, 4);
+        assert!(pressed(&notes, delete, none));
+        assert_eq!(cursor(&notes), (3, 0));
+        // Delete at the end of the line above the opening fence, and Backspace at the start of the line under the
+        // closing one.
+        fresh();
+        cursor_at(&notes, 0, 6);
+        assert!(pressed(&notes, delete, none));
+        assert_eq!(cursor(&notes), (1, 0));
+        fresh();
+        cursor_at(&notes, 4, 0);
+        assert!(pressed(&notes, back, gdk::ModifierType::CONTROL_MASK));
+        assert_eq!(cursor(&notes), (3, 3));
+        assert_eq!(notes.editor.text(), text);
+        // Inside a line of text that is shown they are left alone.
+        fresh();
+        cursor_at(&notes, 4, 3);
+        assert!(!pressed(&notes, back, none));
+        assert!(!pressed(&notes, delete, none));
+        assert!(!pressed(&notes, delete, gdk::ModifierType::SHIFT_MASK));
+
+        // A first heading that repeats the title, and the blank line after it.
+        notes.open("Plain.md");
+        settle();
+        cursor_at(&notes, 2, 0);
+        assert!(pressed(&notes, back, none));
+        assert_eq!(notes.editor.text(), "# Plain\n\nbody");
+        assert!(cursor(&notes).0 < 2);
+        assert!(!notes.editor.buffer.iter_at_offset(3).has_tag(&hidden));
     }
 
     fn current(notes: &Notes) -> Option<String> {

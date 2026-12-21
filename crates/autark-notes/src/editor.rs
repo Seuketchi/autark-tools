@@ -3,11 +3,12 @@
 //! one.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use autark_common::theme::{self, Palette};
 use gtk::prelude::*;
-use gtk::{gdk, pango};
+use gtk::{gdk, glib, pango};
 
 use crate::markdown::{self, Align, Span, Style, Table};
 
@@ -24,6 +25,12 @@ pub struct Editor {
     /// The view, with the check boxes and tables drawn over the text that holds their source.
     overlay: gtk::Overlay,
     layer: RefCell<Layer>,
+    /// The lines the text holds but does not show (see [`markdown::Analysis`]).
+    concealed: RefCell<Vec<usize>>,
+    /// A tick of a check box is being written to the text; the restyle waits until it is done.
+    deferring: Cell<bool>,
+    /// Counts the notes loaded, so a restyle that waited does not run on another note.
+    generation: Cell<u32>,
     /// This editor, for the handlers of what is drawn over it.
     this: RefCell<std::rc::Weak<Editor>>,
     /// Set while the check boxes are brought up to date, so that is not taken for a click.
@@ -82,6 +89,9 @@ impl Editor {
             view,
             overlay,
             layer: RefCell::default(),
+            concealed: RefCell::default(),
+            deferring: Cell::new(false),
+            generation: Cell::new(0),
             this: RefCell::default(),
             syncing: Cell::new(false),
             replacing: Cell::new(false),
@@ -125,7 +135,7 @@ impl Editor {
         let weak = Rc::downgrade(self);
         self.buffer.connect_changed(move |_| {
             let Some(editor) = weak.upgrade() else { return };
-            if editor.loading.get() {
+            if editor.loading.get() || editor.deferring.get() {
                 return;
             }
             editor.highlight();
@@ -195,6 +205,48 @@ impl Editor {
         });
         self.view.add_controller(click);
 
+        // Backspace and Delete next to text that is not shown would change what the reader cannot see: they show it
+        // first.
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(editor) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let backwards = key == gdk::Key::BackSpace;
+            let forwards = matches!(key, gdk::Key::Delete | gdk::Key::KP_Delete);
+            // Shift+Delete cuts, and Alt+Backspace is undo in some setups.
+            let other =
+                state.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::ALT_MASK);
+            let word = state.contains(gdk::ModifierType::CONTROL_MASK);
+            if (backwards || forwards) && !other && editor.guard_deletion(backwards, word) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        self.view.add_controller(keys);
+
+        // The address a link goes to, which its text does not say.
+        self.view.set_has_tooltip(true);
+        let weak = Rc::downgrade(self);
+        self.view.connect_query_tooltip(move |_, x, y, _, tooltip| {
+            let Some(editor) = weak.upgrade() else {
+                return false;
+            };
+            match editor
+                .span_at(f64::from(x), f64::from(y))
+                .map(|span| span.style)
+            {
+                Some(Style::Url(address)) => {
+                    tooltip.set_text(Some(&address));
+                    true
+                }
+                _ => false,
+            }
+        });
+
         // A pointer over a link or checkbox shows it's clickable.
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
@@ -253,6 +305,7 @@ impl Editor {
     }
 
     pub fn load(&self, title: &str, text: &str) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         self.loading.set(true);
         self.title.set_text(title);
         self.buffer.begin_irreversible_action();
@@ -273,6 +326,7 @@ impl Editor {
 
     /// Replaces the text after it changed on disk, keeping the cursor where it was.
     pub fn reload(&self, text: &str) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         let offset = self.buffer.cursor_position();
         self.loading.set(true);
         self.buffer.set_text(text);
@@ -302,8 +356,12 @@ impl Editor {
     fn restyle(&self, everything: bool) {
         let (start, end) = self.buffer.bounds();
         let text: String = self.buffer.text(&start, &end, true).into();
-        let spans = markdown::spans(&text, self.editing.get(), &self.title.text());
-        let tables = markdown::tables(&text, self.editing.get());
+        let markdown::Analysis {
+            spans,
+            tables,
+            concealed,
+        } = markdown::analyse(&text, self.editing.get(), &self.title.text());
+        self.concealed.replace(concealed);
         let matches = find_all(&text, &self.query.borrow());
         let marks: Vec<Mark> = spans
             .iter()
@@ -437,14 +495,81 @@ impl Editor {
             .cloned()
     }
 
+    /// Writes a tick (or its removal) into the `[ ]` at `start`. The text is restyled, and the change reported, once the
+    /// caller is done: a check box is a widget that restyling may rebuild, and this runs in its own handler.
     fn set_checked(&self, start: usize, checked: bool) {
         let mut from = self.buffer.iter_at_offset(start as i32 + 1);
         let mut to = self.buffer.iter_at_offset(start as i32 + 2);
+        self.deferring.set(true);
         self.buffer.begin_user_action();
         self.buffer.delete(&mut from, &mut to);
         self.buffer
             .insert(&mut from, if checked { "x" } else { " " });
         self.buffer.end_user_action();
+        self.deferring.set(false);
+        let (weak, generation) = (self.this.borrow().clone(), self.generation.get());
+        gtk::glib::idle_add_local_once(move || {
+            let Some(editor) = weak.upgrade() else { return };
+            if editor.generation.get() != generation || editor.loading.get() {
+                return;
+            }
+            editor.highlight();
+            if let Some(on_edit) = &*editor.on_edit.borrow() {
+                on_edit(());
+            }
+        });
+    }
+
+    /// Whether the deletion Backspace or Delete (a word of it, with Ctrl) is about to make reaches a line that is not
+    /// shown (a code fence, a heading that repeats the title), which would join it to the line next to it unseen. If
+    /// so nothing is deleted: the cursor steps into that line, which shows it, and this returns `true`.
+    pub fn guard_deletion(&self, backwards: bool, word: bool) -> bool {
+        if self.buffer.has_selection() {
+            return false;
+        }
+        let cursor = self.buffer.iter_at_offset(self.buffer.cursor_position());
+        let mut other = cursor;
+        let moved = match (backwards, word) {
+            (true, false) => other.backward_char(),
+            (true, true) => other.backward_word_start(),
+            (false, false) => other.forward_char(),
+            (false, true) => other.forward_word_end(),
+        };
+        if !moved {
+            return false;
+        }
+        let (low, high) = (
+            cursor.line().min(other.line()) as usize,
+            cursor.line().max(other.line()) as usize,
+        );
+        let hit = {
+            let concealed = self.concealed.borrow();
+            let first = concealed.partition_point(|&line| line < low);
+            let inside = concealed[first..]
+                .iter()
+                .copied()
+                .take_while(|&line| line <= high);
+            // The one nearest the cursor, on the side it is deleting.
+            if backwards {
+                inside.last()
+            } else {
+                inside.take(1).next()
+            }
+        };
+        let Some(line) = hit else { return false };
+        let Some(mut at) = self.buffer.iter_at_line(line as i32) else {
+            return false;
+        };
+        // (On an empty line the iterator is at its end already, and asking again would move on to the next one.)
+        if backwards && !at.ends_line() {
+            at.forward_to_line_end();
+        }
+        self.buffer.place_cursor(&at);
+        // Shown now, whether or not the view has the focus to say so.
+        self.editing.set(Some(line));
+        self.highlight();
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+        true
     }
 
     /// Puts `[[]]` at the cursor, with the cursor inside.
@@ -499,6 +624,9 @@ impl Editor {
 struct Layer {
     checks: Vec<Check>,
     tables: Vec<Grid>,
+    /// Which of them a widget is, for placing it without searching.
+    check_of: HashMap<gtk::Widget, usize>,
+    table_of: HashMap<gtk::Widget, usize>,
 }
 
 struct Check {
@@ -529,6 +657,7 @@ impl Editor {
         for (i, &(at, checked)) in boxes.iter().enumerate() {
             if i == layer.checks.len() {
                 let check = self.new_check();
+                layer.check_of.insert(check.button.clone().upcast(), i);
                 self.overlay.add_overlay(&check.button);
                 self.overlay.set_measure_overlay(&check.button, false);
                 layer.checks.push(check);
@@ -539,36 +668,62 @@ impl Editor {
                 check.button.set_active(checked);
             }
         }
-        for check in layer.checks.drain(boxes.len()..) {
+        for check in layer.checks.split_off(boxes.len()) {
+            layer
+                .check_of
+                .remove(check.button.upcast_ref::<gtk::Widget>());
             self.overlay.remove_overlay(&check.button);
         }
         self.syncing.set(false);
 
         let same =
             |a: &Table, b: &Table| a.header == b.header && a.rows == b.rows && a.align == b.align;
+        // The tables keep their order, so what is drawn matches the tables from both ends; only the stretch between
+        // that changed is rebuilt. (A grid kept is for the same table, which only moved.)
         let mut old = std::mem::take(&mut layer.tables);
-        for table in tables {
-            // Keep the grid already drawn for the same table, which only moved.
-            let kept = old.iter().position(|drawn| same(&drawn.table, &table));
-            let mut drawn = match kept {
-                Some(i) => old.remove(i),
-                None => {
-                    let (grid, rows) = build_table(&table);
-                    self.overlay.add_overlay(&grid);
-                    self.overlay.set_measure_overlay(&grid, false);
-                    Grid {
-                        table: table.clone(),
-                        grid,
-                        rows,
-                    }
-                }
-            };
-            drawn.table = table;
-            layer.tables.push(drawn);
-        }
-        for drawn in old {
+        let mut tables = tables;
+        let head = old
+            .iter()
+            .zip(&tables)
+            .take_while(|(drawn, table)| same(&drawn.table, table))
+            .count();
+        let tail = old[head..]
+            .iter()
+            .rev()
+            .zip(tables[head..].iter().rev())
+            .take_while(|(drawn, table)| same(&drawn.table, table))
+            .count();
+        let old_tail = old.split_off(old.len() - tail);
+        let old_middle = old.split_off(head);
+        let new_tail = tables.split_off(tables.len() - tail);
+        let new_middle = tables.split_off(head);
+        for drawn in old_middle {
+            layer
+                .table_of
+                .remove(drawn.grid.upcast_ref::<gtk::Widget>());
             self.overlay.remove_overlay(&drawn.grid);
         }
+        let mut kept = old;
+        for (drawn, table) in kept.iter_mut().zip(tables) {
+            drawn.table = table;
+        }
+        for table in new_middle {
+            let (grid, rows) = build_table(&table);
+            self.overlay.add_overlay(&grid);
+            self.overlay.set_measure_overlay(&grid, false);
+            kept.push(Grid { table, grid, rows });
+        }
+        let mut old_tail = old_tail;
+        for (drawn, table) in old_tail.iter_mut().zip(new_tail) {
+            drawn.table = table;
+        }
+        kept.extend(old_tail);
+        layer.table_of = kept
+            .iter()
+            .enumerate()
+            .map(|(i, drawn)| (drawn.grid.clone().upcast(), i))
+            .collect();
+        layer.tables = kept;
         drop(layer);
         self.overlay.queue_allocate();
         // The text is laid out again, with these tags, only after this; so place what is drawn once more then.
@@ -610,11 +765,7 @@ impl Editor {
             self.view
                 .buffer_to_window_coords(gtk::TextWindowType::Widget, x, y)
         };
-        if let Some(check) = layer
-            .checks
-            .iter()
-            .find(|check| check.button.upcast_ref::<gtk::Widget>() == child)
-        {
+        if let Some(check) = layer.check_of.get(child).map(|&i| &layer.checks[i]) {
             let at = self.buffer.iter_at_offset(check.at.get() as i32);
             let line = self.view.iter_location(&at);
             let (_, size) = child.preferred_size();
@@ -627,10 +778,7 @@ impl Editor {
                 height,
             ));
         }
-        let drawn = layer
-            .tables
-            .iter()
-            .find(|drawn| drawn.grid.upcast_ref::<gtk::Widget>() == child)?;
+        let drawn = layer.table_of.get(child).map(|&i| &layer.tables[i])?;
         let line = |n: usize| {
             self.buffer
                 .iter_at_line(n as i32)

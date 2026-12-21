@@ -59,9 +59,13 @@ pub struct Table {
 
 /// The tables in `text` that are drawn as tables: all but one whose line holds the cursor (`editing`), which shows its
 /// source to be edited.
+#[cfg(test)]
 pub fn tables(text: &str, editing: Option<usize>) -> Vec<Table> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let fenced = fenced_lines(&lines);
+    tables_in(&lines, &fenced_lines(&lines), editing)
+}
+
+fn tables_in(lines: &[&str], fenced: &[bool], editing: Option<usize>) -> Vec<Table> {
     let mut found = Vec::new();
     let mut i = 0;
     while i + 1 < lines.len() {
@@ -225,12 +229,64 @@ pub fn openable(address: &str) -> bool {
     let lower = address.to_ascii_lowercase();
     lower.starts_with("https://") && lower.len() > 8
         || lower.starts_with("http://") && lower.len() > 7
-        || lower.starts_with("mailto:") && lower.len() > 7
+        || lower.starts_with("mailto:") && lower.len() > 7 && !attaches(&lower[7..])
+}
+
+/// Whether a `mailto:` address (after the colon, in lower case) asks the mail app to attach a file, which a note
+/// must not do by being clicked.
+fn attaches(mailto: &str) -> bool {
+    let Some((_, query)) = mailto.split_once('?') else {
+        return false;
+    };
+    query.split(['&', ';']).any(|field| {
+        let name = field.split('=').next().unwrap_or("");
+        // `%61ttach` is `attach` too.
+        let name = percent_decode(name);
+        name.trim().starts_with("attach")
+    })
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Every styled range in `text`. `editing` is the line holding the cursor, whose markers stay
 /// visible. `title` is the note's name: a first heading that says the same is hidden, as the title is shown above it.
+#[cfg(test)]
 pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
+    analyse(text, editing, title).spans
+}
+
+/// What [`analyse`] finds in a note.
+pub struct Analysis {
+    pub spans: Vec<Span>,
+    /// The tables drawn as tables.
+    pub tables: Vec<Table>,
+    /// The lines (in order) that are not shown at all: fences and a heading that repeats the title. Text typed or
+    /// deleted next to one would change what the reader cannot see.
+    pub concealed: Vec<usize>,
+}
+
+/// The styled ranges, tables and hidden lines of `text`, in one pass over it.
+pub fn analyse(text: &str, editing: Option<usize>, title: &str) -> Analysis {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut starts = Vec::with_capacity(lines.len());
     let mut offset = 0;
@@ -238,8 +294,10 @@ pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
         starts.push(offset);
         offset += line.chars().count() + 1;
     }
-    let tables = tables(text, editing);
-    let table_at = |number: usize| tables.iter().find(|t| (t.first..=t.last).contains(&number));
+    let tables = tables_in(&lines, &fenced_lines(&lines), editing);
+    // Tables come in order, so the one a line is in is found by stepping along them with the lines.
+    let mut next_table = 0;
+    let mut concealed = Vec::new();
     let repeated = repeated_title(&lines, title).filter(|range| {
         !editing.is_some_and(|line| range.contains(&line)) && range.end < lines.len()
     });
@@ -265,10 +323,18 @@ pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
         };
         let trimmed = line.trim_start();
         let indent = chars.len() - trimmed.chars().count();
+        while tables
+            .get(next_table)
+            .is_some_and(|table| table.last < number)
+        {
+            next_table += 1;
+        }
+        let table_at = tables.get(next_table).filter(|table| table.first <= number);
         if repeated
             .as_ref()
             .is_some_and(|range| range.contains(&number))
         {
+            concealed.push(number);
             // The line and its line break, so no empty line is left at the top.
             push(0, chars.len() + 1, Style::Hidden);
         } else if trimmed.starts_with("```") {
@@ -277,6 +343,7 @@ pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
             if editing == Some(number) {
                 push(0, chars.len(), Style::Marker);
             } else if opening {
+                concealed.push(number);
                 // The fence and its line break; the last line has no break to hide.
                 push(
                     0,
@@ -284,6 +351,7 @@ pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
                     Style::Hidden,
                 );
             } else if let Some(before) = offset.checked_sub(1) {
+                concealed.push(number);
                 // The line break before it, so the code ends on its own last line.
                 spans.push(Span {
                     start: before,
@@ -293,7 +361,7 @@ pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
             }
         } else if fenced {
             push(0, chars.len(), Style::Code);
-        } else if let Some(table) = table_at(number) {
+        } else if let Some(table) = table_at {
             let style = if number == table.first + 1 {
                 Style::Rule
             } else {
@@ -341,7 +409,11 @@ pub fn spans(text: &str, editing: Option<usize>, title: &str) -> Vec<Span> {
             inline(&chars, body, &marker, &mut push);
         }
     }
-    spans
+    Analysis {
+        spans,
+        tables,
+        concealed,
+    }
 }
 
 /// The lines of a first heading that repeats `title`, and the blank lines after it: what the title above the note
@@ -648,5 +720,47 @@ mod tests {
         );
         assert_eq!(first_shown_line(text, "Shopping"), 2);
         assert_eq!(first_shown_line(text, "Other"), 0);
+    }
+
+    #[test]
+    fn a_mailto_that_attaches_a_file_is_not_a_link() {
+        assert!(openable("mailto:a@b.c?subject=Hi&body=Hello"));
+        for address in [
+            "mailto:a@b.c?attach=/etc/passwd",
+            "mailto:a@b.c?subject=x&Attachment=/home/me/.ssh/id_rsa",
+            "mailto:a@b.c?%61ttach=/etc/passwd",
+            "MAILTO:a@b.c?ATTACH=x",
+        ] {
+            assert!(!openable(address), "{address}");
+        }
+        assert!(
+            styled("[mail](mailto:a@b.c?attach=/etc/passwd)", None)
+                .iter()
+                .all(|(_, style)| !matches!(style, Style::Url(_)))
+        );
+    }
+
+    #[test]
+    fn the_lines_that_are_not_shown_are_listed() {
+        let text = "# Shopping\n\nbefore\n```\ncode\n```\nafter";
+        assert_eq!(analyse(text, None, "Shopping").concealed, [0, 1, 3, 5]);
+        assert_eq!(analyse(text, None, "Other").concealed, [3, 5]);
+        // The line being edited is shown, so it is not one of them.
+        assert_eq!(analyse(text, Some(3), "Other").concealed, [5]);
+        assert_eq!(analyse(text, Some(1), "Shopping").concealed, [3, 5]);
+    }
+
+    /// Restyling runs on every key, so a long note with many tables must cost no more than its length.
+    #[test]
+    fn a_long_note_with_many_tables_is_analysed_in_a_fraction_of_a_second() {
+        let block = "| a | b |\n|---|---|\n| 1 | 2 |\n\n- [ ] task\n\n```\ncode\n```\n";
+        let text = block.repeat(10_000);
+        assert!(text.split('\n').count() > 80_000);
+        let started = std::time::Instant::now();
+        let found = analyse(&text, Some(3), "");
+        let took = started.elapsed();
+        assert_eq!(found.tables.len(), 10_000);
+        assert_eq!(found.concealed.len(), 20_000);
+        assert!(took.as_secs_f32() < 2.0, "{took:?} for 80,000 lines");
     }
 }
