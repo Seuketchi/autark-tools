@@ -3,6 +3,7 @@
 mod card;
 mod centre;
 mod config;
+mod focus;
 mod frost;
 mod island;
 mod server;
@@ -44,7 +45,9 @@ fn start(app: &gtk::Application) {
 
     let (events, received) = async_channel::unbounded();
     let kept: Arc<Mutex<Vec<server::KeptItem>>> = Arc::new(Mutex::new(Vec::new()));
-    let focus = Arc::new(AtomicBool::new(false));
+    let focus = Arc::new(AtomicBool::new(
+        focus::path().is_some_and(|path| focus::load(&path)),
+    ));
     let app = app.clone();
     glib::spawn_future_local(async move {
         let connection = zbus::connection::Builder::session()
@@ -108,7 +111,7 @@ fn start(app: &gtk::Application) {
                 Event::Dismiss(id) => daemon.dismiss(id, server::DISMISSED),
                 Event::Clear => daemon.clear(),
                 Event::Open(id) => daemon.open(id),
-                Event::Invoke(id, key) => daemon.invoke(id, &key),
+                Event::Invoke(id, key) => daemon.press(id, &key),
             }
         }
     });
@@ -134,6 +137,8 @@ pub struct Daemon {
     /// The app of each banner by notification ID, for stacking them under Frost; entries of banners that are gone
     /// are dropped the next time they stack.
     banner_apps: RefCell<HashMap<u32, String>>,
+    /// The expiry timer of each transient banner handed to the Island, so a replacement cancels the one before.
+    island_timers: RefCell<HashMap<u32, glib::SourceId>>,
     centre: centre::Centre,
     handlers: Rc<card::Handlers>,
     _desktop: gtk::ApplicationWindow,
@@ -181,6 +186,7 @@ impl Daemon {
                 }),
             });
             let config = config::Notifyd::load();
+            let focus_on = focus.load(Ordering::Relaxed);
             let sources = widgets::Sources::new(&config);
             Self {
                 connection,
@@ -194,7 +200,8 @@ impl Daemon {
                 banner_window,
                 banners,
                 banner_apps: RefCell::default(),
-                centre: centre::Centre::new(app, daemon.clone(), &sources),
+                island_timers: RefCell::default(),
+                centre: centre::Centre::new(app, daemon.clone(), &sources, focus_on),
                 handlers,
                 _desktop: widgets::desktop(app, &sources),
                 _sources: sources,
@@ -242,6 +249,7 @@ impl Daemon {
 
     fn notify(self: &Rc<Self>, notification: Notification) {
         let update;
+        let dropped;
         {
             let mut kept = self.notifications.borrow_mut();
             update = kept.iter().any(|kept| kept.id == notification.id)
@@ -250,6 +258,12 @@ impl Daemon {
             if !notification.transient {
                 kept.insert(0, notification.clone());
             }
+            dropped = server::trim(&mut kept, server::MAX_KEPT);
+        }
+        for id in dropped {
+            self.remove_banner(id);
+            self.emit_closed(id, server::EXPIRED);
+            self.banner_closed(id);
         }
         self.share_kept();
         // With the centre open on them, new notifications show up there instead of as banners.
@@ -297,13 +311,19 @@ impl Daemon {
                 .await;
             }
         });
+        // A replacement brings its own timer: the one before must not say this id expired.
+        if let Some(old) = self.island_timers.borrow_mut().remove(&notification.id) {
+            old.remove();
+        }
         if let (true, Some(timeout)) = (notification.transient, timeout) {
             let (daemon, id) = (Rc::downgrade(self), notification.id);
-            glib::timeout_add_local_once(timeout, move || {
+            let source = glib::timeout_add_local_once(timeout, move || {
                 if let Some(daemon) = daemon.upgrade() {
+                    daemon.island_timers.borrow_mut().remove(&id);
                     daemon.emit_closed(id, server::EXPIRED);
                 }
             });
+            self.island_timers.borrow_mut().insert(id, source);
         }
     }
 
@@ -483,11 +503,33 @@ impl Daemon {
         self.centre.refresh();
         self.emit_closed(id, reason);
         self.banner_closed(id);
+        forget_image(id);
     }
 
+    /// Dismisses every kept notification in one step: the centre is drawn again and the lock screen told once, not once
+    /// per notification. Each sender still hears that its notification closed.
     pub fn clear(&self) {
-        let ids = server::ids(&self.notifications.borrow());
-        for id in ids {
+        let ids = server::ids(&self.notifications.take());
+        self.share_kept();
+        for &id in &ids {
+            self.remove_banner(id);
+            self.emit_closed(id, server::DISMISSED);
+            self.banner_closed(id);
+            forget_image(id);
+        }
+        self.centre.refresh();
+    }
+
+    /// A button of a notification was pressed: its action runs, then it is dismissed unless it is `resident`.
+    pub fn press(&self, id: u32, key: &str) {
+        let dismiss = self
+            .notifications
+            .borrow()
+            .iter()
+            .find(|kept| kept.id == id)
+            .is_none_or(server::dismissed_by_button);
+        self.invoke(id, key);
+        if dismiss {
             self.dismiss(id, server::DISMISSED);
         }
     }
@@ -570,6 +612,13 @@ impl Daemon {
                 let _ = Server::notification_closed(&emitter, id, reason).await;
             }
         });
+    }
+}
+
+/// Deletes the picture a notification came with as data, if it did.
+fn forget_image(id: u32) {
+    if let Some(dir) = server::image_dir() {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.png")));
     }
 }
 

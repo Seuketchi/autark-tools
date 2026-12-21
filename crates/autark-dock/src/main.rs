@@ -73,7 +73,10 @@ struct Dock {
     toplevels: RefCell<Option<Toplevels>>,
     /// The pointer in the window while it's over the dock.
     pointer: Cell<Option<(f64, f64)>>,
+    /// The desktop file of each app id seen, `None` when it had none; the misses are forgotten when the number of
+    /// installed apps changes (`installed_count`), so an app installed while its window is open gets its icon.
     desktop_ids: RefCell<HashMap<String, Option<String>>>,
+    installed_count: Cell<usize>,
     hide_timer: RefCell<Option<glib::SourceId>>,
     /// The input region last set, as setting it again lays the surface out again.
     region: Rc<Cell<(i32, i32, i32, i32)>>,
@@ -128,6 +131,7 @@ fn start(app: &gtk::Application) {
         toplevels: RefCell::default(),
         pointer: Cell::new(None),
         desktop_ids: RefCell::default(),
+        installed_count: Cell::new(0),
         hide_timer: RefCell::default(),
         region: Rc::default(),
         _watch: RefCell::default(),
@@ -372,7 +376,9 @@ impl Dock {
         } else {
             0
         });
-        self.revealer.set_reveal_child(!config.autohide);
+        // A hiding dock stays up while the pointer is on it: a change of look must not pull it away.
+        self.revealer
+            .set_reveal_child(!config.autohide || self.pointer.get().is_some());
     }
 
     /// Brings the icons up to date with the pinned list and the open windows. The icons are only made again when the
@@ -380,6 +386,11 @@ impl Dock {
     /// (see [`Dock::refresh`]), so the widget under the pointer stays the one that was pressed and no click is lost.
     fn update(self: &Rc<Self>) {
         let installed = gio::AppInfo::all();
+        if self.installed_count.replace(installed.len()) != installed.len() {
+            self.desktop_ids
+                .borrow_mut()
+                .retain(|_, found| found.is_some());
+        }
         let find = |id: &str| find_installed(&installed, id);
         let config = self.config.borrow().clone();
 

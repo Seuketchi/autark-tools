@@ -47,6 +47,8 @@ pub struct Notification {
     /// What to open for an action key, as URIs: the `x-autark-open` hint (`a{ss}`), so the buttons work after
     /// the sender has gone.
     pub opens: Vec<(String, String)>,
+    /// The spec's `resident` hint: pressing one of its buttons leaves it where it is. Without it a button dismisses it.
+    pub resident: bool,
     pub received: SystemTime,
 }
 
@@ -101,9 +103,71 @@ impl Notification {
     }
 }
 
-/// The ids of `kept`, for clearing them one by one.
+/// The ids of `kept`, for clearing them.
 pub fn ids(kept: &[Notification]) -> Vec<u32> {
     kept.iter().map(|kept| kept.id).collect()
+}
+
+/// How many notifications the centre keeps; past it the oldest go.
+pub const MAX_KEPT: usize = 100;
+
+/// Drops the oldest of `kept` (newest first) past `max`, and returns their ids.
+pub fn trim(kept: &mut Vec<Notification>, max: usize) -> Vec<u32> {
+    if kept.len() <= max {
+        return Vec::new();
+    }
+    ids(&kept.split_off(max))
+}
+
+/// Whether pressing a button of `notification` (not clicking the card) dismisses it: yes, unless it is `resident`.
+pub fn dismissed_by_button(notification: &Notification) -> bool {
+    !notification.resident
+}
+
+/// A picture sent as data (the spec's `image-data` hint, `(iiibiiay)`): width, height, bytes per row, whether there is
+/// an alpha channel, bits per sample, channels, and the pixels.
+pub type ImageData = (i32, i32, i32, bool, i32, i32, Vec<u8>);
+
+/// Checks a picture sent as data: 8-bit RGB or RGBA, at most 1024 pixels a side, with enough bytes for every row.
+pub fn valid_image(image: &ImageData) -> bool {
+    let (width, height, stride, alpha, bits, channels, data) = image;
+    let (width, height, stride) = (*width as i64, *height as i64, *stride as i64);
+    let channels_ok = (*channels == 4 && *alpha) || (*channels == 3 && !*alpha);
+    channels_ok
+        && *bits == 8
+        && (1..=1024).contains(&width)
+        && (1..=1024).contains(&height)
+        && stride >= width * i64::from(*channels)
+        && (stride * (height - 1) + width * i64::from(*channels)) <= data.len() as i64
+}
+
+/// The folder the pictures sent as data are written to, as PNG files named by notification id.
+pub fn image_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("autark/notifyd"))
+}
+
+/// Writes a picture sent as data to `dir/<id>.png` and returns the path; `None` when it is not a picture we take or
+/// the file cannot be written.
+pub fn save_image(dir: &std::path::Path, id: u32, image: ImageData) -> Option<std::path::PathBuf> {
+    use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
+    if !valid_image(&image) {
+        return None;
+    }
+    let (width, height, stride, alpha, bits, _, data) = image;
+    let pixbuf = Pixbuf::from_bytes(
+        &gtk::glib::Bytes::from_owned(data),
+        Colorspace::Rgb,
+        alpha,
+        bits,
+        width,
+        height,
+        stride,
+    );
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{id}.png"));
+    pixbuf.savev(&path, "png", &[]).ok()?;
+    Some(path)
 }
 
 impl Server {
@@ -151,7 +215,14 @@ impl Server {
     ) -> u32 {
         let id = self.assign_id(replaces_id);
         let hint = |name: &str| hints.get(name).and_then(|value| value.try_clone().ok());
-        let image = hint("image-path").and_then(|value| String::try_from(value).ok());
+        // The spec's order: a picture sent as data (older names too), then a picture's path, then the app's icon.
+        let data = ["image-data", "image_data", "icon_data"]
+            .into_iter()
+            .find_map(|name| hint(name).and_then(|value| ImageData::try_from(value).ok()))
+            .and_then(|image| save_image(&image_dir()?, id, image))
+            .map(|path| path.to_string_lossy().into_owned());
+        let image =
+            data.or_else(|| hint("image-path").and_then(|value| String::try_from(value).ok()));
         let notification = Notification {
             id,
             app_name,
@@ -183,6 +254,9 @@ impl Server {
                 .and_then(|value| HashMap::<String, String>::try_from(value).ok())
                 .map(|opens| opens.into_iter().collect())
                 .unwrap_or_default(),
+            resident: hint("resident")
+                .and_then(|value| bool::try_from(value).ok())
+                .unwrap_or(false),
             received: SystemTime::now(),
         };
         let _ = self.events.send(Event::Notify(notification)).await;
@@ -297,7 +371,7 @@ impl Control {
     }
 
     /// Runs an action of a notification, as its button in a banner does: the sender hears `ActionInvoked`, or the page of its
-    /// `x-autark-open` hint opens. The notification is not dismissed.
+    /// `x-autark-open` hint opens. The notification is dismissed then, unless it has the `resident` hint.
     async fn invoke(&self, id: u32, action: String) {
         let _ = self.events.send(Event::Invoke(id, action)).await;
     }
@@ -346,8 +420,48 @@ mod tests {
             silent: false,
             quiet: false,
             opens: Vec::new(),
+            resident: false,
             received: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
         }
+    }
+
+    #[test]
+    fn the_centre_keeps_the_newest_hundred_and_says_which_went() {
+        let mut kept: Vec<Notification> = (1..=105).rev().map(note).collect();
+        assert_eq!(trim(&mut kept, MAX_KEPT), [5, 4, 3, 2, 1]);
+        assert_eq!(kept.len(), MAX_KEPT);
+        assert_eq!(kept[0].id, 105);
+        assert!(trim(&mut kept, MAX_KEPT).is_empty());
+    }
+
+    #[test]
+    fn a_button_dismisses_unless_the_notification_is_resident() {
+        let mut n = note(1);
+        assert!(dismissed_by_button(&n));
+        n.resident = true;
+        assert!(!dismissed_by_button(&n));
+    }
+
+    #[test]
+    fn a_picture_sent_as_data_is_written_as_a_png() {
+        let dir = std::env::temp_dir().join(format!("notifyd-image-{}", std::process::id()));
+        let rgba = (2, 2, 8, true, 8, 4, vec![255u8; 16]);
+        let path = save_image(&dir, 9, rgba).expect("written");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        // Too few bytes, odd channels or a huge picture are not taken.
+        assert!(save_image(&dir, 10, (2, 2, 8, true, 8, 4, vec![0u8; 15])).is_none());
+        assert!(save_image(&dir, 11, (2, 2, 6, true, 8, 3, vec![0u8; 12])).is_none());
+        assert!(!valid_image(&(
+            5000,
+            1,
+            20000,
+            true,
+            8,
+            4,
+            vec![0u8; 20000]
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

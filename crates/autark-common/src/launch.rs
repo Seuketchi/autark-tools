@@ -980,6 +980,7 @@ pub fn launch_app_later(
     glib::spawn_future_local(async move {
         if let Err(err) = launch_app(&app, &[], Some(&context)).await {
             eprintln!("{who}: opening {}: {err}", app.display_name());
+            tell_failure(&app.display_name(), &err.to_string()).await;
         }
     });
 }
@@ -998,6 +999,7 @@ pub fn open_uri_later(
     glib::spawn_future_local(async move {
         if let Err(err) = open_uri(&uri, Some(&context)).await {
             eprintln!("{who}: opening {uri}: {err}");
+            tell_failure(&uri, &err.to_string()).await;
         }
     });
 }
@@ -1010,8 +1012,45 @@ pub fn run_later(who: &'static str, argv: &[&str]) {
     glib::spawn_future_local(async move {
         if let Err(err) = launch(&request).await {
             eprintln!("{who}: starting {}: {err}", request.app);
+            tell_failure(&request.app, &err.to_string()).await;
         }
     });
+}
+
+/// The notice for an app that could not be started: its name, and why.
+pub fn failure_notice(name: &str, why: &str) -> (String, String) {
+    (format!("{name} could not be opened"), why.to_owned())
+}
+
+/// Tells the user, in a notification, that `name` could not be started and why; it used to go only to a log no one reads.
+async fn tell_failure(name: &str, why: &str) {
+    let (summary, body) = failure_notice(name, why);
+    let sent = async {
+        let connection = zbus::Connection::session().await?;
+        let hints: std::collections::HashMap<&str, zbus::Variant<'_>> = Default::default();
+        connection
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "Autark",
+                    0u32,
+                    "dialog-error",
+                    summary.as_str(),
+                    body.as_str(),
+                    Vec::<&str>::new(),
+                    hints,
+                    -1i32,
+                ),
+            )
+            .await
+            .map(drop)
+    };
+    if let Err(err) = sent.await {
+        eprintln!("autark launch: telling that {name} did not start: {err}");
+    }
 }
 
 fn context_environment(context: &gio::AppLaunchContext) -> Vec<(OsString, OsString)> {
@@ -1034,6 +1073,13 @@ fn context_environment(context: &gio::AppLaunchContext) -> Vec<(OsString, OsStri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_cannot_start_is_named_with_why() {
+        let (summary, body) = failure_notice("Figma", "no such file");
+        assert_eq!(summary, "Figma could not be opened");
+        assert_eq!(body, "no such file");
+    }
 
     #[test]
     fn a_scope_is_named_after_the_launcher_and_the_desktop_id_without_its_suffix() {

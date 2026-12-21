@@ -3,6 +3,7 @@
 //! something is watching, so it costs nothing when no one looks.
 
 mod alerts;
+mod oom;
 mod power;
 mod psi;
 mod reload;
@@ -141,7 +142,13 @@ async fn run() -> zbus::Result<()> {
         zbus::Result::Ok(())
     };
 
-    futures_util::try_join!(departures, polling, pressure, space, alerts, buttons)?;
+    // Apps the kernel killed because memory ran out.
+    let kills = async {
+        watch_kills(connection.clone()).await;
+        zbus::Result::Ok(())
+    };
+
+    futures_util::try_join!(departures, polling, pressure, space, alerts, buttons, kills)?;
     Ok(())
 }
 
@@ -188,9 +195,9 @@ async fn watch_pressure(
             if let Err(err) = Stats::pressure(&emitter, change.level.name(), some, full).await {
                 eprintln!("stats: sending a pressure change: {err}");
             }
-            if change.ask {
-                let replaced = notice.load(Ordering::Relaxed);
-                match server::ask(&connection, replaced).await {
+            let replaced = notice.load(Ordering::Relaxed);
+            match server::notice_step(change.level, change.ask, replaced) {
+                server::NoticeStep::Ask => match server::ask(&connection, replaced).await {
                     Ok(id) => {
                         notice.store(id, Ordering::Relaxed);
                         let mut actions = actions.lock().unwrap();
@@ -198,12 +205,79 @@ async fn watch_pressure(
                         actions.insert(id, server::Action::ForceQuit);
                     }
                     Err(err) => eprintln!("stats: asking about memory: {err}"),
+                },
+                // Memory is fine again: the notice no longer applies.
+                server::NoticeStep::Close(shown) => {
+                    notice.store(0, Ordering::Relaxed);
+                    actions.lock().unwrap().remove(&shown);
+                    let closed = async {
+                        server::NotificationsProxy::new(&connection)
+                            .await?
+                            .close_notification(shown)
+                            .await
+                    };
+                    if let Err(err) = closed.await {
+                        eprintln!("stats: closing the memory notice: {err}");
+                    }
                 }
+                server::NoticeStep::Leave => {}
             }
         }
         zbus::Result::Ok(())
     };
     signals.await
+}
+
+/// Tells the user when the kernel kills one of their apps because memory ran out: looks every few seconds.
+async fn watch_kills(connection: zbus::Connection) {
+    let uid = std::fs::metadata("/proc/self")
+        .map_or(0, |meta| std::os::unix::fs::MetadataExt::uid(&meta));
+    let root = std::path::PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice"));
+    let start = root.clone();
+    let Some(mut watch) = apart(move || oom::Watch::start(&start)).await else {
+        return;
+    };
+    loop {
+        async_io::Timer::after(Duration::from_secs(5)).await;
+        let root = root.clone();
+        let Some((back, found)) = apart(move || {
+            let found = watch.look(&root);
+            (watch, found)
+        })
+        .await
+        else {
+            return;
+        };
+        watch = back;
+        for unit in found {
+            let app = (!unit.is_empty()).then(|| {
+                let (name, _) = sample::name_for(&unit);
+                name.split('\u{0}').next().unwrap_or_default().to_owned()
+            });
+            let (summary, body) = oom::notice(app.as_deref().filter(|name| !name.is_empty()));
+            let mut hints = std::collections::HashMap::new();
+            hints.insert("urgency", zbus::Variant::from(1u8));
+            hints.insert("desktop-entry", zbus::Variant::from("autark-monitor"));
+            let sent = async {
+                server::NotificationsProxy::new(&connection)
+                    .await?
+                    .notify(
+                        "Autark",
+                        0,
+                        "dialog-warning",
+                        &summary,
+                        &body,
+                        &[],
+                        hints,
+                        -1,
+                    )
+                    .await
+            };
+            if let Err(err) = sent.await {
+                eprintln!("stats: telling about an app killed for memory: {err}");
+            }
+        }
+    }
 }
 
 /// Runs `work` on a thread of its own and waits for the answer, `None` if it panicked. For the looks that happen every
