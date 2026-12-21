@@ -299,6 +299,8 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
         }
     });
     add.set_halign(gtk::Align::Start);
+    // The page's gap, not the card's edge: it sits under the account cards in `body`, which has no spacing (V30).
+    add.set_margin_top(18);
     body.append(&add);
 }
 
