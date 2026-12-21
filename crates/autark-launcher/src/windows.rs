@@ -45,6 +45,29 @@ pub fn parse(views: serde_json::Value) -> Vec<Window> {
         .collect()
 }
 
+/// What `wtype` presses to paste into a window of `app_id`: Ctrl+V, or Ctrl+Shift+V in a terminal, where Ctrl+V is a key
+/// of the program running in it.
+pub fn paste_keys(app_id: &str) -> &'static [&'static str] {
+    const TERMINALS: [&str; 8] = [
+        "foot",
+        "footclient",
+        "kitty",
+        "alacritty",
+        "konsole",
+        "org.kde.konsole",
+        "org.gnome.console",
+        "com.mitchellh.ghostty",
+    ];
+    let id = app_id.to_lowercase();
+    if id.contains("term") || TERMINALS.contains(&id.as_str()) {
+        &[
+            "-M", "ctrl", "-M", "shift", "v", "-m", "shift", "-m", "ctrl",
+        ]
+    } else {
+        &["-M", "ctrl", "v", "-m", "ctrl"]
+    }
+}
+
 /// The open windows; none when Wayfire's IPC isn't there.
 pub fn list() -> Vec<Window> {
     request("window-rules/list-views", serde_json::json!({}))
@@ -134,6 +157,29 @@ fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_gets_ctrl_shift_v_and_other_windows_ctrl_v() {
+        for app in [
+            "autark-terminal",
+            "foot",
+            "org.gnome.Console",
+            "kitty",
+            "Alacritty",
+            "org.wezfurlong.wezterm",
+        ] {
+            assert_eq!(
+                paste_keys(app),
+                [
+                    "-M", "ctrl", "-M", "shift", "v", "-m", "shift", "-m", "ctrl"
+                ],
+                "{app}"
+            );
+        }
+        for app in ["firefox", "org.gnome.TextEditor", "autark-notes", ""] {
+            assert_eq!(paste_keys(app), ["-M", "ctrl", "v", "-m", "ctrl"], "{app}");
+        }
+    }
 
     #[test]
     fn only_mapped_toplevels_are_listed_the_one_used_last_first() {

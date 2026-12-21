@@ -43,12 +43,17 @@ text = "Notes for {date} at {time}\n\nQuoted: {clipboard}"
 
 ## 3. Interactions
 
-- Results are in groups: Conversion, Applications, Windows, Snippets, Emoji, Files, then Actions. A group with nothing
+- Results are in groups: Conversion (or a sum's answer), Applications, Windows, Snippets, Files, Actions, then Emoji. A word an
+  action starts with ("lock", "sleep", "reboot") puts Actions right after Conversion, so Enter does what it says. A group with nothing
   to show is left out, and under Frost each kind has its chip.
+- **Restart, Shut down and Log out ask.** The first Enter changes the row to "Press Enter again to …"; typing anything puts it
+  back. `autark-launcher --power` opens the launcher with "Log out" typed (bind Super+Esc to it).
+- **The selection stays on its item** when files found late are put above it.
 - **A window** says "↵ switch": the launcher closes, then the window is focused.
 - **A conversion** says "↵ copy": its answer goes on the clipboard.
 - **An emoji or a snippet** goes on the clipboard and is pasted into the window you came from, with Ctrl+V typed by `wtype` **when
-  it is installed**. Without it the row says "↵ copy" and the paste is yours to make.
+  it is installed** (Ctrl+Shift+V when the window used last is a terminal). Without it the row says "↵ copy" and the paste is
+  yours to make.
 - **Files** open in their app, folders in the file manager.
 - **One letter** matches only the start of a name, a word of it, or a snippet's keyword typed whole; two or more find the rest.
 - **Free when idle.** Nothing is watched or polled while the launcher is hidden. The window list and the snippets are read at
@@ -62,6 +67,7 @@ text = "Notes for {date} at {time}\n\nQuoted: {clipboard}"
   adding one would add a crate; `wtype` is the usual tool and is used when found.
 - **The file search is a walk, not an index.** It is fast enough under a few hundred thousand files and needs no daemon; very
   deep or very big folders are reached only in part, and hidden folders, `node_modules`, `target` and caches are not entered.
-- **No calculator in the launcher.** (There was none before; the Calculator app is found by name.)
+- **A small calculator only:** + - * / ^ and brackets (`x`, `×`, `÷` too), and `1,000` read as a thousand; the Calculator app
+  is found by name for more.
 - **The emoji table is ours**, with short English names; there is no skin tone or flag picker beyond a handful of flags.
 - **Unchecked:** the paste itself with `wtype` (it is not installed here), and a snippet's `{clipboard}` on the live desktop.
