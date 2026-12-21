@@ -37,9 +37,10 @@ limit is nearly spent or has renewed, or when a budget the user set is reached.
 
 ### Settings
 
-Which agents to show; which cards, and their order; period; whether limits read as left or used; the readout of the
-closed island; a daily or monthly budget; more than one Codex home (`CODEX_HOME`) or Claude account, each with its own
-limits card.
+Built: the height of the page, in Settings > Island ("AI Agents page height", the page scrolls past it). The period and
+left/used are chosen on the page itself. **Not built yet:** choosing which agents to show; which cards, and their order;
+the readout of the closed island; a daily or monthly budget; more than one Codex home (`CODEX_HOME`) or Claude account,
+each with its own limits card. Settings has no switch to hide a card or move it.
 
 ## 2. The agents and where each piece of data comes from
 
@@ -73,7 +74,7 @@ Derived numbers:
 - The Activity heat map: hover a day.
 - Codex Resets: a button that asks before it spends.
 - Per-account refresh button on a Limits card for a Codex home or Claude account that asks the account itself (network).
-- The page scrolls; cards can be hidden and reordered in Settings.
+- The page scrolls; its height is set in Settings. Cards cannot be hidden or reordered yet (see Settings above).
 - The closed island's readout and finish notices (above).
 
 ## 4. What we already have, and what we reuse
@@ -128,5 +129,6 @@ Code's version does not send `rate_limits` (or the account is not a claude.ai su
 and writes nothing, and the card stays as before.
 - **Refresh only while the page is open**: the page reads the bus when it opens and listens to the daemon's signals while
   it is open; the daemon itself keeps its own, cheap, watch (it also drives the sign and the finish notice).
-- Settings are the few that matter at first: the period and left/used live on the page; the rest of the reference's
-  settings (card order, readout choice, budgets, extra accounts) come later.
+- Settings are the few that matter at first: only the page height is in Settings; the period and left/used live on the
+  page; the rest of the reference's settings (which cards and their order, readout choice, budgets, extra accounts) are
+  not built yet.

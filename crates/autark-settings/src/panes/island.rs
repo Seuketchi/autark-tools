@@ -1,6 +1,6 @@
 //! Island: the options the bar's Island reads from `island.toml`, `island-camera.toml`, `island-clipboard.toml`
 //! and `island-downloads.toml`. The bar follows those files, so a change
-//! shows in the Island at once. The order of the tiles and which are hidden are edited inside the Island itself.
+//! shows in the Island at once. The order of the Tools and which are hidden are edited inside the Island itself (Tools, Edit).
 
 use std::path::Path;
 use std::rc::Rc;
@@ -176,7 +176,7 @@ pub fn build() -> gtk::Widget {
     column.append(&ui::section("Downloads", None, &group));
 
     let tiles = ui::note(
-        "The order of the Island’s tiles and which ones are hidden are changed inside the Island: open it, then use its grid.",
+        "The order of the Tools and which ones are hidden are changed inside the Island: open it, go to Tools and press Edit.",
     );
     tiles.set_wrap(true);
     column.append(&tiles);
