@@ -478,6 +478,7 @@ fn clean_with(
             let path = entry.path();
             cleaned.bytes += size_of(&path);
             if !dry_run {
+                take_back(&config.builds, &name).ctx(&path)?;
                 match std::fs::remove_dir_all(&path) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                         return Err(error).ctx(&path);
@@ -491,6 +492,70 @@ fn clean_with(
     cleaned.archives.sort();
     cleaned.trees.sort();
     Ok(cleaned)
+}
+
+/// Makes the build folder `name` in `builds`, and every folder in it, root's (when run as root) and writable by its
+/// owner, so it can be removed. A failed build leaves its folder the build user's, and root without CAP_DAC_OVERRIDE
+/// (a hardened unit) may not delete in it. Every folder is opened from its parent's descriptor with O_NOFOLLOW, and
+/// changed through that descriptor, so a link swapped in by the build user can never point the change elsewhere. Only
+/// folders change: removing a file needs write permission on its folder alone.
+fn take_back(builds: &Path, name: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_at(parent: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<Option<OwnedFd>> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: a valid descriptor and a NUL-terminated name; the result is checked.
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            // Not a folder (a file, or a link: O_NOFOLLOW refuses it), or gone: nothing to take back.
+            return match error.raw_os_error() {
+                Some(libc::ENOTDIR | libc::ELOOP | libc::ENOENT) => Ok(None),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: fd was just opened and nothing else owns it.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn walk(folder: &OwnedFd, root: bool) -> std::io::Result<()> {
+        let fd = folder.as_raw_fd();
+        // SAFETY: plain system calls on a descriptor this function holds.
+        unsafe {
+            if root && libc::fchown(fd, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fchmod(fd, 0o700) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        // The names, read through the descriptor's own entry in /proc, which names this folder whatever happens to the path.
+        let listing = std::fs::read_dir(format!("/proc/self/fd/{fd}"))?;
+        for entry in listing {
+            let entry = entry?;
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = CString::new(entry.file_name().as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            if let Some(child) = open_at(fd, &name)? {
+                walk(&child, root)?;
+            }
+        }
+        Ok(())
+    }
+
+    let parent = std::fs::File::open(builds)?;
+    let name =
+        CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    // SAFETY: geteuid has no failure.
+    let root = unsafe { libc::geteuid() } == 0;
+    match open_at(parent.as_raw_fd(), &name)? {
+        Some(folder) => walk(&folder, root),
+        None => Ok(()),
+    }
 }
 
 /// Whether the cache holds any archive.
@@ -689,6 +754,36 @@ mod clean_tests {
         assert!(!stale.exists() && recent.exists());
         assert_eq!(cleaned.trees, [stale]);
         assert!(cleaned.bytes >= 1000);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn clean_takes_back_a_build_folder_it_may_not_write_and_drops_it() {
+        // A failed build leaves its folder owned by the build user; root without CAP_DAC_OVERRIDE may not write in it.
+        // The same refusal for this test's user: folders without write permission for their owner.
+        use std::os::unix::fs::PermissionsExt;
+        let (root, config) = repo();
+        let stale = tree(&config, "zlib-1.2.0-1", 8);
+        std::fs::create_dir_all(stale.join("dest/usr")).unwrap();
+        // A link to a folder outside, which must not be changed through it.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::os::unix::fs::symlink(&outside, stale.join("dest/link")).unwrap();
+        for folder in ["dest/usr", "dest", "src"] {
+            std::fs::set_permissions(stale.join(folder), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+        let when = SystemTime::now() - Duration::from_secs(8 * 86400);
+        File::open(&stale).unwrap().set_modified(when).unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let db = Db::open(&config).unwrap();
+        let cleaned = clean(&config, &db, SystemTime::now(), false).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(cleaned.trees, [stale]);
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555, "the folder behind the link was changed");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

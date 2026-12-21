@@ -83,6 +83,7 @@ fn loadable() -> Vec<String> {
         notes: &[],
         firmware_root: Path::new("/lib/firmware"),
     });
+    let findings = doctor::without_blocked(findings, &autark_hw::blocklist::system());
     let mut modules: Vec<String> = findings
         .into_iter()
         .filter_map(|finding| {
@@ -131,6 +132,12 @@ impl Helper {
         if !policy::module_name(&name) {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "that isn't a module name".to_owned(),
+            ));
+        }
+        // modprobe loads a module named outright even when a blocklist says no, so the helper says no for it.
+        if autark_hw::blocklist::is_blocked(&autark_hw::blocklist::system(), &name) {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "that driver is switched off by this system's settings".to_owned(),
             ));
         }
         let candidates = blocking::unblock(loadable).await;

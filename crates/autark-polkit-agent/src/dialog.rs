@@ -67,8 +67,22 @@ impl Dialog {
         window.set_default_size(WIDTH, -1);
         window.set_title(Some("Authentication Required"));
         window.add_css_class("polkit-agent");
-        if theme::look().theme.design == theme::Design::Frost {
-            window.add_css_class("frost");
+        // Frost or not follows the look as it changes, not only as it was when the agent started.
+        let frost = |window: &gtk::Window, design| {
+            if design == theme::Design::Frost {
+                window.add_css_class("frost");
+            } else {
+                window.remove_css_class("frost");
+            }
+        };
+        frost(&window, theme::look().theme.design);
+        {
+            let window = window.downgrade();
+            theme::on_change(move |look| {
+                if let Some(window) = window.upgrade() {
+                    frost(&window, look.theme.design);
+                }
+            });
         }
 
         let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -233,6 +247,16 @@ impl Dialog {
                     "That can't be sent: it has a line break in it, or it is too long. Try again."
                 }
             },
+            true,
+        );
+    }
+
+    /// polkit's helper failed: nothing was changed, and the person is told so instead of the dialog just going.
+    pub fn failed(&self) {
+        self.waiting();
+        self.info.set_visible(false);
+        self.say(
+            "The password couldn't be checked: polkit's helper failed. Nothing was changed.",
             true,
         );
     }

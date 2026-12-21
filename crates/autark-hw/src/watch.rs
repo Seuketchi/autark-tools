@@ -26,13 +26,14 @@ fn findings() -> Vec<Finding> {
     let aliases = aliases::load(&kernel);
     let loaded = doctor::loaded_modules();
     let notes = kernel_log::read();
-    doctor::diagnose(&Machine {
+    let findings = doctor::diagnose(&Machine {
         devices: &devices,
         aliases: &aliases,
         loaded: &loaded,
         notes: &notes,
         firmware_root: Path::new("/lib/firmware"),
-    })
+    });
+    doctor::without_blocked(findings, &autark_hw::blocklist::system())
 }
 
 fn what(finding: &Finding) -> &'static str {

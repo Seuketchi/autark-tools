@@ -106,18 +106,35 @@ pub fn fit(scroller: &gtk::ScrolledWindow, list: &gtk::Box) {
             else {
                 return;
             };
-            let room = scroller.height() as f32;
-            for card in std::iter::successors(list.first_child(), |card| card.next_sibling()) {
-                if card.is_visible()
-                    && card
-                        .compute_bounds(&scroller)
-                        .is_some_and(|bounds| bounds.y() + bounds.height() > room + 0.5)
-                {
-                    card.set_visible(false);
+            // From each card's own height rather than where it is drawn, so a card hidden once comes back when the room does.
+            let room = scroller.height();
+            let width = list.width().max(1);
+            let cards: Vec<gtk::Widget> =
+                std::iter::successors(list.first_child(), |card| card.next_sibling()).collect();
+            let heights: Vec<i32> = cards
+                .iter()
+                .map(|card| card.measure(gtk::Orientation::Vertical, width).1)
+                .collect();
+            let shown = fitting(room, &heights, list.spacing());
+            for (at, card) in cards.iter().enumerate() {
+                if card.is_visible() != (at < shown) {
+                    card.set_visible(at < shown);
                 }
             }
         });
     });
+}
+
+/// How many cards of `heights`, top first with `spacing` between them, fit whole in `room`.
+pub fn fitting(room: i32, heights: &[i32], spacing: i32) -> usize {
+    let mut used = 0;
+    for (at, height) in heights.iter().enumerate() {
+        used += height + if at > 0 { spacing } else { 0 };
+        if used > room {
+            return at;
+        }
+    }
+    heights.len()
 }
 
 /// A card; its labels ellipsize and ask for one character's width, so every card is the stylesheet's width.
@@ -220,18 +237,19 @@ pub fn hide_codes(text: &str) -> String {
 }
 
 /// The app's icon from a path or the icon theme, else a tile with its initial, as the centre does.
+/// The theme icon name in a notification's icon, if it is one. A file (a path or a `file://` link) is never opened in
+/// the lock: a broken or huge picture could stall or crash it, so such a card gets the app's initial.
+pub fn theme_icon(icon: &str) -> Option<&str> {
+    (!icon.is_empty() && !icon.contains('/') && !icon.contains(':')).then_some(icon)
+}
+
 fn icon(group: &Group) -> gtk::Widget {
-    let name = group.icon.strip_prefix("file://").unwrap_or(&group.icon);
-    let image = if name.starts_with('/') {
-        Some(gtk::Image::from_file(name))
-    } else if !name.is_empty()
-        && gtk::gdk::Display::default()
-            .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name))
-    {
-        Some(gtk::Image::from_icon_name(name))
-    } else {
-        None
-    };
+    let image = theme_icon(&group.icon)
+        .filter(|name| {
+            gtk::gdk::Display::default()
+                .is_some_and(|display| gtk::IconTheme::for_display(&display).has_icon(name))
+        })
+        .map(gtk::Image::from_icon_name);
     if let Some(image) = image {
         image.set_pixel_size(32);
         image.set_valign(gtk::Align::Center);
@@ -254,6 +272,25 @@ fn icon(group: &Group) -> gtk::Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_icon_is_never_opened_in_the_lock() {
+        assert_eq!(theme_icon("/home/someone/.cache/huge.png"), None);
+        assert_eq!(theme_icon("file:///tmp/x.png"), None);
+        assert_eq!(theme_icon("../x"), None);
+        assert_eq!(theme_icon(""), None);
+        assert_eq!(theme_icon("firefox"), Some("firefox"));
+    }
+
+    #[test]
+    fn cards_come_back_when_the_room_does() {
+        let heights = [60, 60, 60];
+        assert_eq!(fitting(130, &heights, 8), 2);
+        assert_eq!(fitting(100, &heights, 8), 1);
+        // The same cards with more room again: all of them.
+        assert_eq!(fitting(400, &heights, 8), 3);
+        assert_eq!(fitting(10, &heights, 8), 0);
+    }
 
     fn kept(app: &str, summary: &str, received: i64) -> (String, String, String, String, i64) {
         (
