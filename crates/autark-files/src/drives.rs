@@ -42,6 +42,8 @@ pub struct Volume {
     pub mount: Option<PathBuf>,
     /// The object path of the drive it sits on.
     pub drive: String,
+    /// For an unlocked encrypted volume: the encrypted device, locked again once this is unmounted.
+    pub backing: Option<String>,
 }
 
 /// What UDisks2 says about a drive that decides how it is let go of.
@@ -261,6 +263,7 @@ fn snapshot_in(objects: &Managed, roots: &[PathBuf]) -> Snapshot {
             size,
             mount: mount_of(filesystem),
             drive,
+            backing: object_at(block, "CryptoBackingDevice"),
         });
     }
     snapshot.volumes.sort_by(|a, b| a.object.cmp(&b.object));
@@ -275,6 +278,8 @@ pub struct Release {
     pub unmount: String,
     pub name: String,
     pub then: Option<(String, Then)>,
+    /// The encrypted device to lock once it is unmounted, before the drive is powered off.
+    pub lock: Option<String>,
     /// No other volume of the drive is mounted, so once this one is, it can be unplugged.
     pub last: bool,
 }
@@ -310,6 +315,7 @@ pub fn release(snapshot: &Snapshot, path: &Path) -> Option<Release> {
         unmount: volume.object.clone(),
         name: volume.name.clone(),
         then,
+        lock: volume.backing.clone(),
         last: !others_mounted,
     })
 }
@@ -631,6 +637,9 @@ mod tests {
         // ...nor the unlocked one while the plain one is.
         let secret = release(&snapshot, Path::new("/run/media/tan/SECRET")).unwrap();
         assert_eq!(secret.unmount, object("dm-0"));
+        // Locked again once unmounted, so the drive can be powered off.
+        assert_eq!(secret.lock, Some(object("sdb4")));
+        assert_eq!(plain.lock, None);
         assert_eq!(secret.then, None);
         // Alone on the drive, it is the last.
         found.remove(&object("sdb1"));

@@ -47,6 +47,8 @@ pub struct Window {
     #[allow(dead_code, reason = "filled by FILES-12 (search) and M7-03 (timeline)")]
     pub timeline_slot: gtk::Box,
     pub info: Info,
+    /// Over the views when they list nothing.
+    pub empty: views::Empty,
     pub status: gtk::Label,
     pub undo: gtk::Button,
     /// What sits in the toolbar beside the path: stretched to its height in Linen, centred at its own in Frost.
@@ -219,7 +221,10 @@ impl Window {
 
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.set_vexpand(true);
-        body.append(&views);
+        let empty = views::Empty::new();
+        let over = gtk::Overlay::builder().child(&views).hexpand(true).build();
+        over.add_overlay(&empty.root);
+        body.append(&over);
         body.append(
             &gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
@@ -266,6 +271,7 @@ impl Window {
             search_slot,
             timeline_slot,
             info,
+            empty,
             status,
             undo,
             header_items,

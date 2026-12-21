@@ -334,7 +334,35 @@ pub fn count(n: usize) -> String {
     out
 }
 
-/// "Today 14:32", "Yesterday 09:10", "16 Oct 2026".
+/// The bar's clock setting, which Settings > Date & Time switches between 24 and 12 hours.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BarClock {
+    clock_format: String,
+}
+
+/// Whether times show on the 12-hour clock, as the bar's clock does. Read once.
+fn twelve_hour() -> bool {
+    static TWELVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TWELVE.get_or_init(|| is_twelve(&autark_common::config::load::<BarClock>("bar").clock_format))
+}
+
+fn is_twelve(clock_format: &str) -> bool {
+    ["%p", "%I", "%-I", "%l"]
+        .iter()
+        .any(|part| clock_format.contains(part))
+}
+
+/// How today's and yesterday's times are written.
+fn day_formats(twelve: bool) -> (&'static str, &'static str) {
+    if twelve {
+        ("Today %-I:%M %p", "Yesterday %-I:%M %p")
+    } else {
+        ("Today %H:%M", "Yesterday %H:%M")
+    }
+}
+
+/// "Today 14:32" (or "Today 2:32 PM" on the 12-hour clock), "Yesterday 09:10", "16 Oct 2026".
 pub fn date(time: Option<SystemTime>) -> String {
     let Some(seconds) = time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
     else {
@@ -349,13 +377,14 @@ pub fn date(time: Option<SystemTime>) -> String {
     let same_day = |a: &glib::DateTime, b: &glib::DateTime| {
         a.year() == b.year() && a.day_of_year() == b.day_of_year()
     };
+    let (today, yesterday) = day_formats(twelve_hour());
     let format = if same_day(&when, &now) {
-        "Today %H:%M"
+        today
     } else if now
         .add_days(-1)
         .is_ok_and(|yesterday| same_day(&when, &yesterday))
     {
-        "Yesterday %H:%M"
+        yesterday
     } else {
         "%-d %b %Y"
     };
@@ -379,6 +408,18 @@ pub fn tilde_in(path: &Path, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_follow_the_bars_twelve_hour_clock() {
+        assert!(is_twelve("%a %-d %b  %-I:%M %p"));
+        assert!(!is_twelve("%a %-d %b  %H:%M"));
+        assert!(!is_twelve(""));
+        let when = glib::DateTime::from_local(2026, 12, 21, 14, 5, 0.0).unwrap();
+        let (today, _) = day_formats(true);
+        assert_eq!(when.format(today).unwrap(), "Today 2:05 PM");
+        let (today, _) = day_formats(false);
+        assert_eq!(when.format(today).unwrap(), "Today 14:05");
+    }
 
     #[test]
     fn natural_order() {

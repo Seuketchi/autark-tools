@@ -21,8 +21,9 @@ pub struct State {
     pub sort_descending: bool,
     /// The size of grid icons in pixels.
     pub icon_size: u32,
-    /// Whether the info pane is open.
-    pub show_info: bool,
+    /// Whether the info pane was closed. `show_info` before it was ever read: every file saved it off, so it is
+    /// left behind rather than hide the pane for everyone.
+    pub hide_info: bool,
     /// Where a new window opens: a folder, `~` for the home folder.
     pub start: String,
     /// Sidebar sections folded shut, by name.
@@ -44,7 +45,7 @@ impl Default for State {
             sort_by: Sort::Name,
             sort_descending: false,
             icon_size: 64,
-            show_info: false,
+            hide_info: false,
             start: "~".to_owned(),
             sidebar_collapsed: Vec::new(),
             xdg_migrated: false,
@@ -139,6 +140,19 @@ impl State {
         }
         self.xdg_migrated = true;
         true
+    }
+}
+
+/// The folder a new window opens in: `start` when it is a folder, else home.
+pub fn start_folder(start: &str, home: &Path) -> PathBuf {
+    let path = match start.strip_prefix('~') {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(start),
+    };
+    if path.is_absolute() && path.is_dir() {
+        path
+    } else {
+        home.to_path_buf()
     }
 }
 
@@ -307,23 +321,45 @@ mod tests {
         home.write_state("favourites = [\"~\", \"~/Music\"]\n");
         let mut state = home.load();
         assert_eq!(state.sort_by, Sort::Name);
-        assert!(!state.sort_descending && !state.show_info);
+        assert!(!state.sort_descending && !state.hide_info);
         assert_eq!(state.start, "~");
         assert!(state.sidebar_collapsed.is_empty());
 
         state.sort_by = Sort::Modified;
         state.sort_descending = true;
         state.icon_size = 96;
-        state.show_info = true;
+        state.hide_info = true;
         state.start = "~/Documents".to_owned();
         state.sidebar_collapsed = vec!["Code".to_owned()];
         state.save_to(&home.state_file());
         let back = home.load();
         assert_eq!(back.sort_by, Sort::Modified);
-        assert!(back.sort_descending && back.show_info);
+        assert!(back.sort_descending && back.hide_info);
         assert_eq!(back.icon_size, 96);
         assert_eq!(back.start, "~/Documents");
         assert_eq!(back.sidebar_collapsed, ["Code"]);
+    }
+
+    #[test]
+    fn a_new_window_opens_in_the_saved_start_folder_if_it_is_there() {
+        let home = Home::new("start");
+        home.folders(&["Documents"]);
+        let root = home.home.clone();
+        assert_eq!(start_folder("~", &root), root);
+        assert_eq!(start_folder("~/Documents", &root), root.join("Documents"));
+        assert_eq!(
+            start_folder(&root.join("Documents").to_string_lossy(), &root),
+            root.join("Documents")
+        );
+        assert_eq!(start_folder("~/Gone", &root), root);
+        assert_eq!(start_folder("relative", &root), root);
+    }
+
+    #[test]
+    fn an_old_show_info_line_is_left_behind_and_the_pane_shows() {
+        let home = Home::new("old-info");
+        home.write_state("show_info = false\n");
+        assert!(!home.load().hide_info);
     }
 
     #[test]

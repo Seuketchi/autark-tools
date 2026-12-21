@@ -31,6 +31,7 @@ const SERVICE: &str = "org.freedesktop.UDisks2";
 const ROOT: &str = "/org/freedesktop/UDisks2";
 const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const DRIVE: &str = "org.freedesktop.UDisks2.Drive";
+const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
 
 thread_local! {
     static STARTED: Cell<bool> = const { Cell::new(false) };
@@ -324,6 +325,11 @@ fn eject(win: &Window, path: &str) {
     let (me, path) = (win.me.clone(), PathBuf::from(path));
     match drives::release(&drives::snapshot(), &path) {
         Some(release) => {
+            // Unmounting writes out what is still cached, which can take a while after a big copy.
+            listing::say_while(
+                win,
+                &format!("Ejecting “{}”, don't unplug it yet…", release.name),
+            );
             glib::spawn_future_local(async move {
                 let Some(connection) = CONNECTION.with(|slot| slot.borrow().clone()) else {
                     return;
@@ -345,6 +351,22 @@ fn eject(win: &Window, path: &str) {
                             None,
                         );
                     }
+                    return;
+                }
+                // An unlocked encrypted volume is locked again: a drive with it still open won't power off.
+                if let Some(lock) = &release.lock
+                    && let Err(error) =
+                        call(&connection, lock, ENCRYPTED, "Lock", &no_options()).await
+                {
+                    ejected(
+                        &this,
+                        &path,
+                        &format!(
+                            "Unmounted “{}”, but couldn't lock it: {}",
+                            release.name,
+                            reason(&error)
+                        ),
+                    );
                     return;
                 }
                 let Some((drive, then)) = &release.then else {
@@ -378,7 +400,10 @@ fn eject(win: &Window, path: &str) {
                 }
             });
         }
-        None => umount(me, path),
+        None => {
+            listing::say_while(win, "Ejecting, don't unplug it yet…");
+            umount(me, path);
+        }
     }
 }
 

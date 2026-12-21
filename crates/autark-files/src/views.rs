@@ -429,15 +429,129 @@ fn set_list_view(win: &Window, list: bool) {
     win.focus_view();
 }
 
-/// Shows or hides the list's Where column (each item's folder, for search results).
-#[allow(dead_code, reason = "shown during search once FILES-04 does")]
+/// What the views show when there is nothing to list: a picture, what that means and what can be done.
+pub struct Empty {
+    pub root: gtk::Box,
+    icon: gtk::Image,
+    title: gtk::Label,
+    hint: gtk::Label,
+}
+
+impl Empty {
+    pub fn new() -> Self {
+        let icon = gtk::Image::builder().pixel_size(64).build();
+        icon.add_css_class("empty-icon");
+        let title = gtk::Label::new(None);
+        title.add_css_class("empty-title");
+        let hint = gtk::Label::builder()
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
+        hint.add_css_class("empty-hint");
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            // Clicks and drops go through to the view under it.
+            .can_target(false)
+            .build();
+        root.add_css_class("empty-state");
+        root.append(&icon);
+        root.append(&title);
+        root.append(&hint);
+        Self {
+            root,
+            icon,
+            title,
+            hint,
+        }
+    }
+
+    /// Shows what an empty `location` means, or nothing when `count` rows are listed.
+    pub fn show(&self, location: &Location, searching: bool, count: u32) {
+        if count > 0 {
+            self.root.set_visible(false);
+            return;
+        }
+        let (icon, title, hint) = empty_text(location, searching);
+        self.icon.set_icon_name(Some(icon));
+        self.title.set_label(title);
+        self.hint.set_label(hint);
+        self.hint.set_visible(!hint.is_empty());
+        self.root.set_visible(true);
+    }
+}
+
+/// The icon, title and hint for an empty view of `location`, or of a search there that found nothing.
+fn empty_text(location: &Location, searching: bool) -> (&'static str, &'static str, &'static str) {
+    if searching {
+        return (
+            "system-search-symbolic",
+            "No results",
+            "Try other words, or search all of Home.",
+        );
+    }
+    match location {
+        Location::Trash => (
+            "user-trash-symbolic",
+            "The Trash is empty",
+            "What you delete waits here until the Trash is emptied.",
+        ),
+        Location::Recents => (
+            "document-open-recent-symbolic",
+            "Nothing recent yet",
+            "Files you open or save show up here.",
+        ),
+        Location::Past { .. } => ("folder-symbolic", "This folder was empty then", ""),
+        Location::Folder(_) if location.read_only() => {
+            ("folder-symbolic", "This folder is empty", "")
+        }
+        Location::Folder(_) => (
+            "folder-symbolic",
+            "This folder is empty",
+            "Drag files here, or paste them with Ctrl+V.",
+        ),
+    }
+}
+
+/// The fixed widths of the list's columns; the name takes what is left.
+const WIDTHS: [(&str, i32); 6] = [
+    (SIZE, 90),
+    (MODIFIED, 150),
+    // Wide enough for "OpenDocument Text document" and the like.
+    (KIND, 210),
+    (WHERE, 240),
+    (DELETED, 150),
+    (FROM, 240),
+];
+
+fn width(id: &str) -> i32 {
+    WIDTHS
+        .iter()
+        .find(|(column, _)| *column == id)
+        .map_or(100, |(_, width)| *width)
+}
+
+/// Whether a column shows during a search, for those a search changes: Where comes in, and Kind makes room for it,
+/// or the names would be cut to a letter or two.
+fn in_search(id: &str) -> Option<bool> {
+    match id {
+        WHERE => Some(true),
+        KIND => Some(false),
+        _ => None,
+    }
+}
+
+/// Shows the list's search columns (each item's folder in Where), or puts them back as a folder has them.
 pub fn show_where(list: &gtk::ColumnView, show: bool) {
     let columns = list.columns();
     for column in (0..columns.n_items())
         .filter_map(|n| columns.item(n).and_downcast::<gtk::ColumnViewColumn>())
     {
-        if column.id().as_deref() == Some(WHERE) {
-            column.set_visible(show);
+        if let Some(shown) = column.id().as_deref().and_then(in_search) {
+            column.set_visible(shown == show);
         }
     }
 }
@@ -988,7 +1102,7 @@ pub fn list(model: &gtk::MultiSelection, hooks: &Rc<Hooks>) -> gtk::ColumnView {
                 }
             },
             by: Some(Sort::Size),
-            width: 90,
+            width: width(SIZE),
             end: true,
         },
         Column {
@@ -996,16 +1110,15 @@ pub fn list(model: &gtk::MultiSelection, hooks: &Rc<Hooks>) -> gtk::ColumnView {
             title: "MODIFIED",
             text: |entry| entry::date(entry.modified),
             by: Some(Sort::Modified),
-            width: 150,
+            width: width(MODIFIED),
             end: false,
         },
-        // Wide enough for "OpenDocument Text document" and the like.
         Column {
             id: KIND,
             title: "KIND",
             text: Entry::kind,
             by: Some(Sort::Kind),
-            width: 210,
+            width: width(KIND),
             end: false,
         },
         Column {
@@ -1013,7 +1126,7 @@ pub fn list(model: &gtk::MultiSelection, hooks: &Rc<Hooks>) -> gtk::ColumnView {
             title: "WHERE",
             text: |entry| entry.path.parent().map(entry::tilde).unwrap_or_default(),
             by: None,
-            width: 240,
+            width: width(WHERE),
             end: false,
         },
         Column {
@@ -1021,7 +1134,7 @@ pub fn list(model: &gtk::MultiSelection, hooks: &Rc<Hooks>) -> gtk::ColumnView {
             title: "DELETED",
             text: deleted_text,
             by: None,
-            width: 150,
+            width: width(DELETED),
             end: false,
         },
         Column {
@@ -1029,7 +1142,7 @@ pub fn list(model: &gtk::MultiSelection, hooks: &Rc<Hooks>) -> gtk::ColumnView {
             title: "FROM",
             text: from_text,
             by: None,
-            width: 240,
+            width: width(FROM),
             end: false,
         },
     ];
@@ -1095,6 +1208,31 @@ fn first_label(widget: &gtk::Widget) -> Option<gtk::Label> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_view_says_what_it_is_and_what_to_do() {
+        assert_eq!(empty_text(&Location::Trash, false).1, "The Trash is empty");
+        assert_eq!(
+            empty_text(&Location::Recents, false).1,
+            "Nothing recent yet"
+        );
+        assert_eq!(empty_text(&Location::Trash, true).1, "No results");
+        let writable = std::env::temp_dir();
+        let (_, title, hint) = empty_text(&Location::Folder(writable), false);
+        assert_eq!(title, "This folder is empty");
+        assert!(hint.contains("paste"));
+    }
+
+    #[test]
+    fn a_search_leaves_the_names_room() {
+        // The list in a default window with the info pane open is about 736 px wide.
+        let fixed: i32 = WIDTHS
+            .iter()
+            .filter(|(id, _)| in_search(id).unwrap_or(matches!(*id, SIZE | MODIFIED)))
+            .map(|(_, width)| width)
+            .sum();
+        assert!(736 - fixed >= 240, "names get {} px", 736 - fixed);
+    }
 
     #[test]
     fn zoom_steps_stay_within_the_sizes() {

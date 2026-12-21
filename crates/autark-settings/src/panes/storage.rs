@@ -26,30 +26,38 @@ pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Storage", None));
 
+    // Each disk is asked how full it is on a thread of its own: a network mount that doesn't answer leaves only its
+    // own row waiting, not the page.
     let disks = ui::group();
-    for disk in mounted() {
-        let fraction = if disk.size == 0 {
-            0.0
-        } else {
-            disk.used as f64 / disk.size as f64
-        };
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    for (target, kind) in mounted(&table) {
         let bar = gtk::LevelBar::builder()
             .min_value(0.0)
             .max_value(1.0)
-            .value(fraction)
             .width_request(220)
             .valign(gtk::Align::Center)
             .build();
         bar.add_offset_value("low", 0.8);
         bar.add_offset_value("high", 0.9);
         bar.add_offset_value("full", 1.0);
-        let note = format!(
-            "{} used of {} · {}",
-            size(disk.used),
-            size(disk.size),
-            disk.kind
-        );
-        disks.append(&ui::row(&disk.target, Some(&note), &bar));
+        let row = ui::row(&target, Some("Working it out…"), &bar);
+        disks.append(&row);
+        let note = row_note(&row);
+        glib::spawn_future_local(async move {
+            let asked = target.clone();
+            let Ok(Some((total, used))) = gio::spawn_blocking(move || usage(&asked)).await else {
+                return;
+            };
+            // As df does: a file system with no size is not a disk.
+            if total == 0 {
+                row.set_visible(false);
+                return;
+            }
+            bar.set_value(used as f64 / total as f64);
+            if let Some(note) = note {
+                note.set_label(&format!("{} used of {} · {kind}", size(used), size(total)));
+            }
+        });
     }
     column.append(&ui::section("Disks", None, &disks));
 
@@ -161,49 +169,98 @@ pub fn build() -> gtk::Widget {
     page.upcast()
 }
 
-struct Disk {
-    target: String,
-    size: u64,
-    used: u64,
-    kind: String,
-}
+/// File system kinds that hold no files of their own on a disk.
+const NOT_DISKS: &[&str] = &[
+    "tmpfs",
+    "devtmpfs",
+    "efivarfs",
+    "squashfs",
+    "overlay",
+    "proc",
+    "sysfs",
+    "cgroup",
+    "cgroup2",
+    "devpts",
+    "mqueue",
+    "debugfs",
+    "tracefs",
+    "securityfs",
+    "pstore",
+    "bpf",
+    "configfs",
+    "fusectl",
+    "hugetlbfs",
+    "autofs",
+    "binfmt_misc",
+    "ramfs",
+    "nsfs",
+    "rpc_pipefs",
+    "fuse.portal",
+    "fuse.gvfsd-fuse",
+];
 
-/// The real mounted file systems, from `df`.
-fn mounted() -> Vec<Disk> {
-    let output = Command::new("df")
-        .args([
-            "-B1",
-            "--output=target,size,used,fstype",
-            "-x",
-            "tmpfs",
-            "-x",
-            "devtmpfs",
-            "-x",
-            "efivarfs",
-            "-x",
-            "squashfs",
-            "-x",
-            "overlay",
-        ])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
-    output
+/// The mounted disks in a mount table (`/proc/self/mountinfo`): where each is mounted and its kind, each device
+/// once. Read from the table itself, so a name with spaces stays whole.
+fn mounted(table: &str) -> Vec<(String, String)> {
+    let mut seen = std::collections::HashSet::new();
+    table
         .lines()
-        .skip(1)
         .filter_map(|line| {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let [target, total, used, kind] = parts[..] else {
-                return None;
-            };
-            Some(Disk {
-                target: target.to_owned(),
-                size: total.parse().ok()?,
-                used: used.parse().ok()?,
-                kind: kind.to_owned(),
-            })
+            let fields: Vec<&str> = line.split(' ').collect();
+            let dash = fields.iter().position(|field| *field == "-")?;
+            let (device, target) = (*fields.get(2)?, *fields.get(4)?);
+            let kind = *fields.get(dash + 1)?;
+            (!NOT_DISKS.contains(&kind) && seen.insert(device))
+                .then(|| (unescape(target), kind.to_owned()))
         })
         .collect()
+}
+
+/// A mount table's path with its `\040`-style escapes (space, tab, newline, backslash) turned back.
+fn unescape(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let octal = bytes.get(at + 1..at + 4).filter(|digits| {
+            bytes[at] == b'\\' && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
+        });
+        match octal.and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok())
+        {
+            Some(byte) => {
+                out.push(byte);
+                at += 4;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// How big the file system at `target` is and how much of it is used, in bytes.
+fn usage(target: &str) -> Option<(u64, u64)> {
+    let path = std::ffi::CString::new(target).ok()?;
+    // SAFETY: statvfs fills in the struct it is given, and the path is a valid C string.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let unit = stat.f_frsize.max(1);
+    let blocks = stat.f_blocks;
+    Some((
+        blocks.saturating_mul(unit),
+        blocks.saturating_sub(stat.f_bfree).saturating_mul(unit),
+    ))
+}
+
+/// The note under a row's name, as `ui::row` builds it, to fill in later.
+fn row_note(row: &gtk::Box) -> Option<gtk::Label> {
+    row.first_child()
+        .and_then(|text| text.last_child())
+        .and_downcast::<gtk::Label>()
 }
 
 fn folder_size(path: &std::path::Path) -> u64 {
@@ -877,6 +934,27 @@ fn run_reclaim(program: &str, apply: bool) -> Result<Summary, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn disks_come_from_the_mount_table_whole_names_and_all() {
+        let table = "\
+22 1 0:21 / /proc rw - proc proc rw
+29 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw
+30 29 259:2 /home /home rw - ext4 /dev/nvme0n1p2 rw
+31 29 0:30 / /tmp rw - tmpfs tmpfs rw
+40 29 8:17 / /run/media/tan/My\\040Stick rw,nosuid shared:5 - vfat /dev/sdb1 rw
+41 29 0:50 / /mnt/share rw - nfs4 server:/share rw
+";
+        assert_eq!(
+            mounted(table),
+            [
+                ("/".to_owned(), "ext4".to_owned()),
+                ("/run/media/tan/My Stick".to_owned(), "vfat".to_owned()),
+                ("/mnt/share".to_owned(), "nfs4".to_owned()),
+            ]
+        );
+        assert_eq!(unescape("a\\134b\\011c\\9"), "a\\b\tc\\9");
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::fs::canonicalize(std::env::temp_dir())
