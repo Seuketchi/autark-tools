@@ -303,36 +303,182 @@ pub fn reply_to(message: &Message, mine: &str, all: bool) -> (Vec<Address>, Vec<
     )
 }
 
-/// The message as text: the plain part, else the HTML part with its markup taken out.
-pub fn body_text(message: &Message) -> String {
-    if !message.text.trim().is_empty() {
-        return message.text.replace("\r\n", "\n");
-    }
-    message.html.as_deref().map(strip_html).unwrap_or_default()
+/// A link in a message body: the characters `start..end` of the text (counted in characters, the way a GTK text
+/// buffer counts) open `url`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
 }
 
-/// HTML as plain text: scripts, styles and tags dropped, block ends as new lines, entities decoded.
-pub fn strip_html(html: &str) -> String {
+/// A message as it is read: the text, and which stretches of it are links.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Body {
+    pub text: String,
+    /// In order, never overlapping, never empty.
+    pub links: Vec<Link>,
+}
+
+impl Body {
+    /// The text with each link's address after it (`confirm <https://x.org/c?1>`), for a reply or a forward,
+    /// which carry text and so would otherwise lose where the link went.
+    pub fn with_urls(&self) -> String {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut out = String::new();
+        let mut at = 0;
+        for link in &self.links {
+            out.extend(&chars[at..link.end]);
+            at = link.end;
+            let shown: String = chars[link.start..link.end].iter().collect();
+            let shown = shown.trim();
+            if shown != link.url && shown != link.url.strip_prefix("mailto:").unwrap_or(&link.url) {
+                out.push_str(&format!(" <{}>", link.url));
+            }
+        }
+        out.extend(&chars[at..]);
+        out
+    }
+}
+
+/// The address of a link if it is one to open: `http`, `https` or `mailto` and nothing else (not `javascript:`,
+/// `file:`, `data:`, or a bare `#top` in the mail itself), with the control characters a browser ignores taken out.
+pub fn safe_url(raw: &str) -> Option<String> {
+    let url: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    if url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once(':')?;
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => {
+            let host = rest.strip_prefix("//")?;
+            host.chars()
+                .next()
+                .is_some_and(|c| !matches!(c, '/' | '?' | '#'))
+                .then_some(url)
+        }
+        "mailto" => (!rest.is_empty()).then_some(url),
+        _ => None,
+    }
+}
+
+/// The message to read: the plain part, else the HTML part with its markup taken out. When the plain part has no
+/// link in it and the HTML part has, the HTML wins, so a "Confirm" button is not left without its address.
+pub fn body(message: &Message) -> Body {
+    let plain = (!message.text.trim().is_empty()).then(|| plain_body(&message.text));
+    let html = message.html.as_deref().map(html_body);
+    match (plain, html) {
+        (Some(plain), Some(html)) if plain.links.is_empty() && !html.links.is_empty() => html,
+        (Some(plain), _) => plain,
+        (None, Some(html)) => html,
+        (None, None) => Body::default(),
+    }
+}
+
+/// The message as text (for a reply, a forward or the service), each link's address kept beside its words.
+pub fn body_text(message: &Message) -> String {
+    body(message).with_urls()
+}
+
+fn plain_body(text: &str) -> Body {
+    let mut body = Body {
+        text: text.replace("\r\n", "\n"),
+        links: Vec::new(),
+    };
+    link_bare_urls(&mut body);
+    body
+}
+
+/// Marks in the text while it is worked on: where a link's words begin and end. Private-use characters, which the
+/// mail's own text cannot hold (they are taken out first), so the clean-up of spaces and blank lines can go on
+/// over the text and the places of the links be read off at the end.
+const OPEN: char = '\u{E000}';
+const CLOSE: char = '\u{E001}';
+
+/// The value of an attribute in a tag as written (`<a href="x">`), without its quotes, entities decoded.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(name) {
+        let at = from + at;
+        from = at + name.len();
+        let before = lower[..at].chars().next_back();
+        if !before.is_some_and(|c| c.is_ascii_whitespace() || c == '"' || c == '\'') {
+            continue;
+        }
+        let rest = tag[from..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = match rest.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let inner = &rest[1..];
+                &inner[..inner.find(quote).unwrap_or(inner.len())]
+            }
+            _ => {
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                rest[..end].trim_end_matches('/')
+            }
+        };
+        return Some(decode_entities(value));
+    }
+    None
+}
+
+/// HTML as plain text and the links in it: scripts, styles and tags dropped, block ends as new lines, entities decoded.
+pub fn html_body(html: &str) -> Body {
+    let html: String = html.chars().filter(|c| *c != OPEN && *c != CLOSE).collect();
     let mut out = String::new();
-    let mut rest = html;
+    let mut urls: Vec<String> = Vec::new();
+    // Where the words of the open link begin in `out`, and its address.
+    let mut open: Option<(usize, String)> = None;
+    let mut rest = html.as_str();
+    let close_link = |out: &mut String, open: &mut Option<(usize, String)>| {
+        if let Some((from, url)) = open.take() {
+            let words = out[from..].replace(OPEN, "");
+            let has_words = words.chars().any(|c| !c.is_whitespace() && c != CLOSE);
+            // A link with no words (a picture, an empty button) shows its address instead.
+            if !has_words {
+                out.push_str(&url.replace('&', "&amp;"));
+            }
+            out.push(CLOSE);
+        }
+    };
     while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
+        // A line break in the source is a space (the tags make the breaks).
+        out.push_str(&rest[..start].replace(['\r', '\n'], " "));
         let end = rest[start..]
             .find('>')
             .map_or(rest.len(), |at| start + at + 1);
-        let tag = rest[start..end].to_lowercase();
+        let raw_tag = &rest[start..end];
+        let tag = raw_tag.to_ascii_lowercase();
         rest = &rest[end..];
         let name: String = tag
             .trim_start_matches(['<', '/'])
             .chars()
             .take_while(char::is_ascii_alphanumeric)
             .collect();
-        if (name == "script" || name == "style" || name == "head") && !tag.starts_with("</") {
+        let closing = tag.starts_with("</");
+        if (name == "script" || name == "style" || name == "head") && !closing {
             let close = format!("</{name}");
             rest = rest
-                .to_lowercase()
+                .to_ascii_lowercase()
                 .find(&close)
                 .map_or("", |at| &rest[at..]);
+            continue;
+        }
+        if name == "a" {
+            close_link(&mut out, &mut open);
+            if !closing
+                && let Some(url) = attribute(raw_tag, "href").and_then(|href| safe_url(&href))
+            {
+                out.push(OPEN);
+                open = Some((out.len(), url.clone()));
+                urls.push(url);
+            }
             continue;
         }
         if [
@@ -354,24 +500,172 @@ pub fn strip_html(html: &str) -> String {
         .contains(&name.as_str())
         {
             out.push('\n');
-        } else {
+        } else if ![
+            "b", "i", "u", "s", "em", "strong", "span", "font", "small", "big", "sup", "sub",
+            "code", "abbr", "mark",
+        ]
+        .contains(&name.as_str())
+        {
+            // Words in a tag that only styles them stay one word (`<b>bold</b>.`); any other tag is a gap.
             out.push(' ');
         }
     }
-    out.push_str(rest);
+    out.push_str(&rest.replace(['\r', '\n'], " "));
+    close_link(&mut out, &mut open);
     let decoded = decode_entities(&out);
-    let lines: Vec<String> = decoded
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect();
-    // No more than one blank line in a row.
-    let mut kept: Vec<&str> = Vec::new();
-    for line in &lines {
-        if !(line.is_empty() && kept.last().is_none_or(|last| last.is_empty())) {
-            kept.push(line);
+    let mut body = settle(&decoded, &urls);
+    link_bare_urls(&mut body);
+    body
+}
+
+/// A line with its runs of spaces made one and none at its ends; the marks take no room, so a space beside one is
+/// still at the end of the line (or the start of the link's words) and goes.
+fn squeeze(line: &str) -> String {
+    let mut out = String::new();
+    let (mut seen_word, mut gap) = (false, false);
+    for c in line.chars() {
+        if c == OPEN || c == CLOSE {
+            out.push(c);
+        } else if c.is_whitespace() {
+            gap = seen_word;
+        } else {
+            if gap {
+                out.push(' ');
+            }
+            (seen_word, gap) = (true, false);
+            out.push(c);
         }
     }
-    kept.join("\n").trim().to_owned()
+    out
+}
+
+/// Cleans the text (spaces, no more than one blank line in a row, no blank lines at either end) and reads the places
+/// of the links off the marks in it.
+fn settle(text: &str, urls: &[String]) -> Body {
+    let blank = |line: &str| line.chars().all(|c| c == OPEN || c == CLOSE);
+    let marks = |line: &str| {
+        line.chars()
+            .filter(|c| *c == OPEN || *c == CLOSE)
+            .collect::<String>()
+    };
+    let mut kept: Vec<String> = Vec::new();
+    // The marks of blank lines that were dropped go with the line before them, so no link loses an end.
+    let mut carried = String::new();
+    for line in text.lines() {
+        let line = squeeze(line);
+        if blank(&line) && kept.last().is_none_or(|last: &String| blank(last)) {
+            match kept.last_mut() {
+                Some(last) => last.push_str(&marks(&line)),
+                None => carried.push_str(&marks(&line)),
+            }
+        } else {
+            kept.push(format!("{}{line}", std::mem::take(&mut carried)));
+        }
+    }
+    while kept.len() > 1 && kept.last().is_some_and(|last| blank(last)) {
+        let last = kept.pop().unwrap_or_default();
+        if let Some(before) = kept.last_mut() {
+            before.push_str(&marks(&last));
+        }
+    }
+    if kept.len() == 1 && blank(&kept[0]) {
+        kept.clear();
+    }
+
+    let mut body = Body::default();
+    let (mut position, mut opened, mut last_word) = (0, None::<(usize, usize)>, 0);
+    let mut next_url = 0;
+    for (index, line) in kept.iter().enumerate() {
+        if index > 0 {
+            body.text.push('\n');
+            position += 1;
+        }
+        for c in line.chars() {
+            match c {
+                OPEN => opened = Some((usize::MAX, next_url)),
+                CLOSE => {
+                    if let Some((start, which)) = opened.take()
+                        && start != usize::MAX
+                        && last_word > start
+                        && let Some(url) = urls.get(which)
+                    {
+                        body.links.push(Link {
+                            start,
+                            end: last_word,
+                            url: url.clone(),
+                        });
+                    }
+                    next_url += 1;
+                }
+                _ => {
+                    body.text.push(c);
+                    position += 1;
+                    if !c.is_whitespace() {
+                        if let Some((start, _)) = opened.as_mut()
+                            && *start == usize::MAX
+                        {
+                            *start = position - 1;
+                        }
+                        last_word = position;
+                    }
+                }
+            }
+        }
+    }
+    body
+}
+
+/// Makes a link of each `http://` or `https://` address written out in the text outside the links already there.
+fn link_bare_urls(body: &mut Body) {
+    let chars: Vec<char> = body.text.chars().collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let starts = |scheme: &str| {
+            chars[at..]
+                .iter()
+                .zip(scheme.chars())
+                .filter(|(c, s)| c.to_ascii_lowercase() == *s)
+                .count()
+                == scheme.len()
+        };
+        let on_word_start =
+            at == 0 || chars[at - 1].is_whitespace() || "([<\"'".contains(chars[at - 1]);
+        if on_word_start && (starts("https://") || starts("http://")) {
+            let mut end = at;
+            while end < chars.len() && !chars[end].is_whitespace() && !"<>\"".contains(chars[end]) {
+                end += 1;
+            }
+            while end > at {
+                let last = chars[end - 1];
+                let opens = chars[at..end].iter().filter(|c| **c == '(').count();
+                let closes = chars[at..end].iter().filter(|c| **c == ')').count();
+                if ".,;:!?'\"]}".contains(last) || (last == ')' && closes > opens) {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let url: String = chars[at..end].iter().collect();
+            if let Some(url) = safe_url(&url)
+                && !body
+                    .links
+                    .iter()
+                    .any(|link| at < link.end && end > link.start)
+            {
+                found.push(Link {
+                    start: at,
+                    end,
+                    url,
+                });
+            }
+            at = end.max(at + 1);
+        } else {
+            at += 1;
+        }
+    }
+    body.links.extend(found);
+    body.links.sort_by_key(|link| link.start);
 }
 
 fn decode_entities(text: &str) -> String {
@@ -652,7 +946,7 @@ mod tests {
     fn html_mail_reads_as_text() {
         let html = "<html><head><title>x</title><style>p{}</style></head><body><p>Hi&nbsp;there &amp; welcome</p><p>Line<br>two &#233; &#x41;</p><script>bad()</script><ul><li>one</li><li>two</li></ul><p></p><p></p><p>End</p></body></html>";
         assert_eq!(
-            strip_html(html),
+            html_body(html).text,
             "Hi there & welcome\n\nLine\ntwo é A\n\none\n\ntwo\n\nEnd"
         );
         let only_html = Message {
@@ -669,5 +963,153 @@ mod tests {
             "plain\ntext"
         );
         assert_eq!(message_id("abc", "ada@x.org"), "<abc@x.org>");
+    }
+
+    fn linked(body: &Body) -> Vec<(String, String)> {
+        let chars: Vec<char> = body.text.chars().collect();
+        body.links
+            .iter()
+            .map(|link| {
+                (
+                    chars[link.start..link.end].iter().collect(),
+                    link.url.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn pair(words: &str, url: &str) -> (String, String) {
+        (words.to_owned(), url.to_owned())
+    }
+
+    #[test]
+    fn html_mail_keeps_its_links() {
+        // Before, every tag was dropped, so "Confirm my account" was words with nowhere to go.
+        let html = "<p>Hi Ada,</p><p>Please <a href=\"https://x.org/confirm?id=7&amp;t=9\">confirm\n   your <b>account</b></a>. Or write <a href='mailto:help@x.org'>help@x.org</a>.</p>";
+        let body = html_body(html);
+        assert_eq!(
+            body.text,
+            "Hi Ada,\n\nPlease confirm your account. Or write help@x.org."
+        );
+        assert_eq!(
+            linked(&body),
+            vec![
+                pair("confirm your account", "https://x.org/confirm?id=7&t=9"),
+                pair("help@x.org", "mailto:help@x.org"),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_come_out_at_the_right_place_after_the_clean_up() {
+        // Accents before the link (characters, not bytes), a link over several blocks, and blank lines dropped.
+        let html = "<p>Café ☕</p><p></p><p></p><a href=\"https://x.org/a\"><div>Big</div><div>button</div></a><p>after</p>";
+        let body = html_body(html);
+        assert_eq!(body.text, "Café ☕\n\nBig\n\nbutton\n\nafter");
+        assert_eq!(
+            linked(&body),
+            vec![pair("Big\n\nbutton", "https://x.org/a")]
+        );
+    }
+
+    #[test]
+    fn a_link_with_no_words_shows_its_address() {
+        let body = html_body("<a href=\"https://x.org/go?a=1&amp;b=2\"><img src=\"cid:1\"></a>");
+        assert_eq!(body.text, "https://x.org/go?a=1&b=2");
+        assert_eq!(
+            linked(&body),
+            vec![pair("https://x.org/go?a=1&b=2", "https://x.org/go?a=1&b=2")]
+        );
+    }
+
+    #[test]
+    fn only_web_and_mail_addresses_open() {
+        for bad in [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html;base64,AAAA",
+            "#top",
+            "/relative",
+            "https://",
+            "https:///x",
+            "https://x.org/a b",
+            "x-evil://run",
+            "",
+        ] {
+            assert_eq!(safe_url(bad), None, "{bad}");
+        }
+        assert_eq!(
+            safe_url(" HTTPS://X.org/a\n").as_deref(),
+            Some("HTTPS://X.org/a")
+        );
+        assert_eq!(
+            safe_url("mailto:a@x.org").as_deref(),
+            Some("mailto:a@x.org")
+        );
+        let body =
+            html_body("<a href=\"javascript:steal()\">Click</a> <a href=\"https://ok.org\">ok</a>");
+        assert_eq!(body.text, "Click ok");
+        assert_eq!(linked(&body), vec![pair("ok", "https://ok.org")]);
+    }
+
+    #[test]
+    fn addresses_written_out_are_links_too() {
+        let body = plain_body(
+            "See https://x.org/a?b=(1), or (http://y.org/z). Not ftp://nope.org\nhttps://z.org/end.",
+        );
+        assert_eq!(
+            linked(&body),
+            vec![
+                pair("https://x.org/a?b=(1)", "https://x.org/a?b=(1)"),
+                pair("http://y.org/z", "http://y.org/z"),
+                pair("https://z.org/end", "https://z.org/end"),
+            ]
+        );
+        // One that is already a link is not made twice.
+        let both = html_body("<a href=\"https://x.org\">https://x.org</a> https://y.org");
+        assert_eq!(both.links.len(), 2);
+    }
+
+    #[test]
+    fn the_html_is_read_when_the_plain_part_has_no_address() {
+        let html = Some("<p>Hello</p><a href=\"https://x.org/c\">Confirm</a>".to_owned());
+        let stub = Message {
+            text: "Hello\nConfirm".into(),
+            html: html.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            linked(&body(&stub)),
+            vec![pair("Confirm", "https://x.org/c")]
+        );
+        let full = Message {
+            text: "Hello\nhttps://x.org/c".into(),
+            html,
+            ..Default::default()
+        };
+        assert_eq!(body(&full).text, "Hello\nhttps://x.org/c");
+    }
+
+    #[test]
+    fn a_reply_keeps_where_the_links_went() {
+        let message = Message {
+            html: Some(
+                "<a href=\"https://x.org/c\">Confirm</a> or <a href=\"mailto:a@x.org\">a@x.org</a>"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(body_text(&message), "Confirm <https://x.org/c> or a@x.org");
+    }
+
+    #[test]
+    fn html_with_odd_letters_and_open_links_does_not_panic() {
+        // The close of a script was looked up in a lower-cased copy, which is longer for some letters.
+        let body = html_body("<script>İİİ</script><p>x</p><a href=\"https://x.org\">never closed");
+        assert_eq!(body.text, "x\nnever closed");
+        assert_eq!(linked(&body), vec![pair("never closed", "https://x.org")]);
+        assert_eq!(html_body("<a href=\"https://x.org\"></a>").links.len(), 1);
+        assert_eq!(html_body("").links.len(), 0);
     }
 }

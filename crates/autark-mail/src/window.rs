@@ -721,7 +721,9 @@ impl Mail {
             .wrap_mode(gtk::WrapMode::Word)
             .vexpand(true)
             .build();
-        body.buffer().set_text(&logic::body_text(&message));
+        let parsed = logic::body(&message);
+        body.buffer().set_text(&parsed.text);
+        self.link_body(&body, parsed.links);
         self.reader.append(
             &gtk::ScrolledWindow::builder()
                 .child(&body)
@@ -729,6 +731,72 @@ impl Mail {
                 .margin_top(10)
                 .build(),
         );
+    }
+}
+
+impl Mail {
+    /// Makes the links of a message's text work: underlined, a pointer and the address on hover, and a click opens
+    /// the address in the desktop's browser (or mail app). A click that ends a text selection opens nothing.
+    fn link_body(self: &Rc<Self>, body: &gtk::TextView, links: Vec<logic::Link>) {
+        if links.is_empty() {
+            return;
+        }
+        let buffer = body.buffer();
+        let tag = gtk::TextTag::builder()
+            .name("link")
+            .underline(gtk::pango::Underline::Single)
+            .build();
+        buffer.tag_table().add(&tag);
+        for link in &links {
+            let (start, end) = (
+                buffer.iter_at_offset(i32::try_from(link.start).unwrap_or(i32::MAX)),
+                buffer.iter_at_offset(i32::try_from(link.end).unwrap_or(i32::MAX)),
+            );
+            buffer.apply_tag(&tag, &start, &end);
+        }
+        let links = Rc::new(links);
+        // The address under a point of the view.
+        let under = {
+            let (body, links) = (body.clone(), links.clone());
+            move |x: f64, y: f64| -> Option<String> {
+                let (x, y) =
+                    body.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+                let at = usize::try_from(body.iter_at_location(x, y)?.offset()).ok()?;
+                links
+                    .iter()
+                    .find(|link| (link.start..link.end).contains(&at))
+                    .map(|link| link.url.clone())
+            }
+        };
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let (body, under) = (body.clone(), under.clone());
+            motion.connect_motion(move |_, x, y| {
+                let url = under(x, y);
+                body.set_cursor_from_name(Some(if url.is_some() { "pointer" } else { "text" }));
+                if body.tooltip_text().as_deref() != url.as_deref() {
+                    body.set_tooltip_text(url.as_deref());
+                }
+            });
+        }
+        body.add_controller(motion);
+        let click = gtk::GestureClick::builder().button(1).build();
+        let weak = Rc::downgrade(self);
+        let view = body.clone();
+        click.connect_released(move |_, _, x, y| {
+            if view.buffer().has_selection() {
+                return;
+            }
+            let (Some(me), Some(url)) = (weak.upgrade(), under(x, y)) else {
+                return;
+            };
+            if let Err(why) =
+                gtk::gio::AppInfo::launch_default_for_uri(&url, None::<&gtk::gio::AppLaunchContext>)
+            {
+                me.say(&format!("Could not open {url}: {}", why.message()), true);
+            }
+        });
+        body.add_controller(click);
     }
 }
 

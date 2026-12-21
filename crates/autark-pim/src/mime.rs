@@ -584,4 +584,15 @@ mod tests {
         });
         assert!(plain.contains("Content-Transfer-Encoding: 7bit") && !plain.contains("multipart"));
     }
+
+    #[test]
+    fn an_html_part_keeps_its_links_through_quoted_printable() {
+        // A long address is cut with "=" and a line break, and every "=" in it is "=3D": both must come back out.
+        let raw = "From: a@x.org\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<a href=3D\"https://x.org/confirm?token=3Dabc=\r\ndef&amp;id=3D7\">Confirm</a>\r\n--b--\r\n";
+        let message = parse(raw.as_bytes());
+        assert_eq!(
+            message.html.as_deref(),
+            Some("<a href=\"https://x.org/confirm?token=abcdef&amp;id=7\">Confirm</a>")
+        );
+    }
 }
