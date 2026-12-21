@@ -2,3 +2,4 @@
 [D-BUS Service]
 Name=org.autark.Stats1
 Exec=/usr/bin/autark-stats
+SystemdService=autark-stats.service

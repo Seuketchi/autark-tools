@@ -1,0 +1,15 @@
+# For the autark repo: config/systemd/user/autark-stats.service
+# Starts autark-stats with the session, so its disk, memory, processor and heat alerts run from login (they used to wait
+# for something, Kith most of all, to ask it for a reading). D-Bus activation starts this same unit.
+[Unit]
+Description=Resource readings, and the disk, memory, processor and heat alerts
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/autark-stats
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
