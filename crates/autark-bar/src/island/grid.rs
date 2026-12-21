@@ -158,6 +158,15 @@ impl Nav {
         self.columns
     }
 
+    /// The tile that Enter opens with `text` in the search field. The field tells of a change a moment after it, and
+    /// Enter comes at once: what is in the field counts, not the query last told.
+    pub fn chosen(&mut self, text: &str) -> Option<&'static str> {
+        if self.query != text {
+            self.set_query(text);
+        }
+        self.highlighted().map(|m| m.id)
+    }
+
     /// The tiles left by the query, in order.
     pub fn shown(&self) -> Vec<&'static Module> {
         self.shown.iter().map(|&i| self.all[i]).collect()
@@ -251,6 +260,14 @@ mod tests {
 
     fn highlighted(nav: &Nav) -> &'static str {
         nav.highlighted().unwrap().id
+    }
+
+    #[test]
+    fn enter_opens_what_the_field_says_even_before_the_search_has_caught_up() {
+        let mut nav = Nav::of_all(5);
+        nav.set_query("");
+        assert_eq!(nav.chosen("tim"), Some("timer"));
+        assert_eq!(highlighted(&nav), "timer");
     }
 
     #[test]

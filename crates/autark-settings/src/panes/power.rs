@@ -51,6 +51,18 @@ trait Device {
     fn charge_cycles(&self) -> zbus::Result<i32>;
 }
 
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait Login {
+    fn list_inhibitors(&self) -> zbus::Result<Vec<Inhibitor>>;
+}
+
+/// logind's inhibitor: what it holds back (`sleep:idle:handle-lid-switch`), who, why, `block` or `delay`, uid, pid.
+type Inhibitor = (String, String, String, String, u32, u32);
+
 const UPOWER: &str = "UPower";
 /// UPower's device states and the battery type.
 const CHARGING: u32 = 1;
@@ -160,6 +172,27 @@ pub fn build() -> gtk::Widget {
     health.add_css_class("value");
     group.append(&ui::row("Battery health", None, &health));
     column.append(&group);
+    // A lock that blocks sleep (a "keep awake" for remote work, say) makes the timers and the lid do nothing: say so.
+    let blocked = ui::note("");
+    blocked.set_wrap(true);
+    blocked.set_visible(false);
+    column.append(&blocked);
+    glib::spawn_future_local({
+        let blocked = blocked.downgrade();
+        async move {
+            let Ok(connection) = bus::system().await else {
+                return;
+            };
+            let Ok(login) = LoginProxy::new(&connection).await else {
+                return;
+            };
+            let found = login.list_inhibitors().await.unwrap_or_default();
+            if let (Some(blocked), Some(text)) = (blocked.upgrade(), blocking(&found)) {
+                blocked.set_label(&text);
+                blocked.set_visible(true);
+            }
+        }
+    });
 
     let document = config::read("power");
     let timers = |section: &'static str,
@@ -289,6 +322,47 @@ pub fn build() -> gtk::Widget {
     });
     glib::spawn_future_local(watch(battery));
     page.upcast()
+}
+
+/// What the pane says when an inhibitor that blocks (not one that only delays) holds back sleep, idle or the lid:
+/// "Sleep and the lid are blocked by always-on (Remote work over SSH)".
+fn blocking(inhibitors: &[Inhibitor]) -> Option<String> {
+    let mut sleep = false;
+    let mut lid = false;
+    let mut who: Vec<String> = Vec::new();
+    for (what, name, why, mode, _, _) in inhibitors {
+        if mode != "block" {
+            continue;
+        }
+        let holds: Vec<&str> = what.split(':').collect();
+        let (this_sleep, this_lid) = (
+            holds.iter().any(|word| matches!(*word, "sleep" | "idle")),
+            holds.contains(&"handle-lid-switch"),
+        );
+        if !this_sleep && !this_lid {
+            continue;
+        }
+        sleep |= this_sleep;
+        lid |= this_lid;
+        let named = if why.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} ({why})")
+        };
+        if !who.contains(&named) {
+            who.push(named);
+        }
+    }
+    let held = match (sleep, lid) {
+        (true, true) => "Sleep and the lid are",
+        (true, false) => "Sleep is",
+        (false, true) => "The lid is",
+        (false, false) => return None,
+    };
+    Some(format!(
+        "{held} blocked by {}, so the timers below may not take effect.",
+        who.join(", ")
+    ))
 }
 
 /// Which of `LID` a drop-in is: the one that sets all three lid keys to one action, else logind's own.
@@ -473,14 +547,80 @@ fn processor(
     )]);
     on_battery.set_sensitive(profiles.is_active());
     plugged_in.set_sensitive(profiles.is_active());
+    let rows = [
+        ui::row(
+            "Change power mode with the power source",
+            Some("Uses power-profiles-daemon"),
+            &profiles,
+        ),
+        ui::row("Power mode on battery", None, &on_battery),
+        ui::row("Power mode when plugged in", None, &plugged_in),
+    ];
+    for row in &rows {
+        group.append(row);
+    }
+    // Without power-profiles-daemon these rows would save and change nothing, so they make way for a note.
+    let missing = ui::row(
+        "Power modes",
+        Some(
+            "Needs power-profiles-daemon, which isn't installed. This laptop's own modes are in Hardware.",
+        ),
+        &{
+            let value = ui::value("Not available");
+            value.set_wrap(false);
+            value
+        },
+    );
+    missing.set_visible(false);
+    group.append(&missing);
+    glib::spawn_future_local(async move {
+        if !profiles_daemon().await {
+            for row in &rows {
+                row.set_visible(false);
+            }
+            missing.set_visible(true);
+        }
+    });
     group.append(&ui::row(
-        "Change power mode with the power source",
-        Some("Uses power-profiles-daemon"),
-        &profiles,
+        "Charge limit, fans, performance mode and keyboard light",
+        Some("In the Hardware app"),
+        &ui::button("Open Hardware", |_| open_hardware()),
     ));
-    group.append(&ui::row("Power mode on battery", None, &on_battery));
-    group.append(&ui::row("Power mode when plugged in", None, &plugged_in));
     group
+}
+
+/// Whether power-profiles-daemon runs or can be started on the system bus.
+async fn profiles_daemon() -> bool {
+    const NAME: &str = "net.hadess.PowerProfiles";
+    let Ok(connection) = zbus::Connection::system().await else {
+        return false;
+    };
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(&connection).await else {
+        return false;
+    };
+    let Ok(name) = zbus::names::BusName::try_from(NAME) else {
+        return false;
+    };
+    if dbus.name_has_owner(name).await.unwrap_or(false) {
+        return true;
+    }
+    dbus.list_activatable_names()
+        .await
+        .is_ok_and(|names| names.iter().any(|name| name.as_str() == NAME))
+}
+
+/// Opens the Hardware app (`autark-hw`) in its own scope, as the launcher would.
+fn open_hardware() {
+    match std::process::Command::new("autark-launch")
+        .arg("autark-hw.desktop")
+        .spawn()
+    {
+        // Waited for on a thread so it leaves no zombie; it returns once the app runs.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(error) => eprintln!("settings: autark-launch: {error}"),
+    }
 }
 
 /// A drop-down of minutes, with the file's own value added when it isn't one of the choices.
@@ -706,6 +846,46 @@ mod tests {
         assert_eq!(
             word(&document, "plugged_in_profile", &PROFILES, "balanced"),
             "balanced"
+        );
+    }
+
+    #[test]
+    fn a_blocking_inhibitor_is_named_and_a_delaying_one_is_not() {
+        let inhibitor = |what: &str, who: &str, why: &str, mode: &str| {
+            (
+                what.to_owned(),
+                who.to_owned(),
+                why.to_owned(),
+                mode.to_owned(),
+                1000,
+                1,
+            )
+        };
+        let found = [
+            inhibitor("sleep", "UPower", "Pause device polling", "delay"),
+            inhibitor(
+                "sleep:idle:handle-power-key:handle-lid-switch",
+                "always-on",
+                "Remote work over SSH",
+                "block",
+            ),
+            inhibitor(
+                "sleep",
+                "autark-lock",
+                "Lock the screen before sleep",
+                "delay",
+            ),
+        ];
+        assert_eq!(
+            blocking(&found).as_deref(),
+            Some(
+                "Sleep and the lid are blocked by always-on (Remote work over SSH), so the timers below may not take effect."
+            )
+        );
+        assert_eq!(blocking(&found[..1]), None);
+        assert_eq!(
+            blocking(&[inhibitor("handle-lid-switch", "x", "", "block")]).as_deref(),
+            Some("The lid is blocked by x, so the timers below may not take effect.")
         );
     }
 

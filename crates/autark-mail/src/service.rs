@@ -50,7 +50,7 @@ impl Service {
         })
         .await
         .map_err(failed)?;
-        Ok(json!(list.iter().map(|m| json!({ "uid": m.uid, "from": m.from, "subject": m.subject, "date": logic::short_date(&m.date, today), "unread": !m.is_seen() })).collect::<Vec<_>>()).to_string())
+        Ok(json!(list.iter().map(|m| json!({ "uid": m.uid, "from": m.from, "subject": m.subject, "date": logic::short_date(&m.date, today, autark_common::hours::twelve()), "unread": !m.is_seen() })).collect::<Vec<_>>()).to_string())
     }
 
     /// One message as JSON: `{"from","to","subject","date","text","attachments"}`. The text is cut at 8 KB.

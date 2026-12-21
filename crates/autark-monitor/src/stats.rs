@@ -25,20 +25,40 @@ pub enum Event {
     Unavailable(String),
 }
 
-/// Calls `on_event` with every update for as long as the main loop runs, reconnecting if
-/// `autark-stats` restarts.
+/// What the feed hears: an update, or `autark-stats` coming (a new owner of its name) or going (none).
+enum Heard {
+    Update(Updated),
+    Owner(bool),
+}
+
+/// Calls `on_event` with every update for as long as the main loop runs. When `autark-stats` restarts, the new one is
+/// asked to watch again: it starts with no watchers, and would otherwise send nothing.
 pub fn follow(on_event: impl Fn(Event) + 'static) {
     glib::spawn_future_local(async move {
         loop {
             let result = async {
                 let connection = zbus::Connection::session().await?;
                 let proxy = StatsProxy::new(&connection).await?;
-                let mut updates = proxy.receive_updated().await?;
+                let updates = proxy.receive_updated().await?.map(Heard::Update);
+                let owners = proxy
+                    .inner()
+                    .receive_owner_changed()
+                    .await?
+                    .map(|owner| Heard::Owner(owner.is_some()));
+                let mut heard = futures_util::stream::select(updates, owners);
                 proxy.watch(1000).await?;
-                while let Some(update) = updates.next().await {
-                    match serde_json::from_str::<Snapshot>(update.args()?.snapshot) {
-                        Ok(snapshot) => on_event(Event::Snapshot(Box::new(snapshot))),
-                        Err(err) => eprintln!("monitor: an update didn't parse: {err}"),
+                while let Some(heard) = heard.next().await {
+                    match heard {
+                        Heard::Update(update) => {
+                            match serde_json::from_str::<Snapshot>(update.args()?.snapshot) {
+                                Ok(snapshot) => on_event(Event::Snapshot(Box::new(snapshot))),
+                                Err(err) => eprintln!("monitor: an update didn't parse: {err}"),
+                            }
+                        }
+                        Heard::Owner(true) => proxy.watch(1000).await?,
+                        Heard::Owner(false) => on_event(Event::Unavailable(
+                            "autark-stats stopped; waiting for it to start again".to_owned(),
+                        )),
                     }
                 }
                 zbus::Result::Ok(())
@@ -112,5 +132,84 @@ impl History {
     pub fn flag(&self, id: &str) -> Option<String> {
         let since = self.busy_since.get(id)?.elapsed();
         (since >= FLAG_AFTER).then(|| format!("High CPU for {} min", since.as_secs() / 60))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    /// A stand-in for autark-stats that counts its watchers.
+    struct Fake(Arc<AtomicU32>);
+
+    #[zbus::interface(name = "org.autark.Stats1")]
+    impl Fake {
+        fn watch(&self, _interval_ms: u32) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn serve(watches: Arc<AtomicU32>) -> zbus::Connection {
+        zbus::connection::Builder::session()
+            .name("org.autark.Stats1")
+            .serve_at("/org/autark/Stats1", Fake(watches))
+            .build()
+            .await
+            .expect("a session bus")
+    }
+
+    /// Runs the main loop until `done`, or fails after five seconds.
+    fn until(context: &glib::MainContext, what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never: {what}");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a session bus of its own: dbus-run-session -- cargo test -- --ignored"]
+    fn a_restarted_service_is_asked_to_watch_again() {
+        let context = glib::MainContext::default();
+        let _owner = context.acquire().expect("the main context");
+        let snapshots = Rc::new(Cell::new(0));
+        let first = Arc::new(AtomicU32::new(0));
+        let service = context.block_on(serve(first.clone()));
+        follow({
+            let snapshots = snapshots.clone();
+            move |event| {
+                if let Event::Snapshot(_) = event {
+                    snapshots.set(snapshots.get() + 1);
+                }
+            }
+        });
+        until(&context, "the first service is watched", || {
+            first.load(Ordering::SeqCst) == 1
+        });
+
+        // autark-stats restarts: the old one leaves the bus, a new one takes the name.
+        drop(service);
+        let second = Arc::new(AtomicU32::new(0));
+        let service = context.block_on(serve(second.clone()));
+        until(&context, "the restarted service is watched", || {
+            second.load(Ordering::SeqCst) >= 1
+        });
+        let json = serde_json::to_string(&Snapshot::default()).expect("json");
+        context
+            .block_on(service.emit_signal(
+                None::<()>,
+                "/org/autark/Stats1",
+                "org.autark.Stats1",
+                "Updated",
+                &(json.as_str(),),
+            ))
+            .expect("an update");
+        until(&context, "its update arrives", || snapshots.get() == 1);
     }
 }

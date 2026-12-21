@@ -79,6 +79,7 @@ mod tests {
             silent: false,
             quiet: false,
             opens: Vec::new(),
+            resident: false,
             received: SystemTime::UNIX_EPOCH,
         }
     }

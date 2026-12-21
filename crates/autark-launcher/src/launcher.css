@@ -39,7 +39,8 @@ window.launcher {
 }
 
 .header entry text placeholder {
-  color: @text3;
+  opacity: 1;
+  color: @text2;
 }
 
 .key {
@@ -214,7 +215,8 @@ window.launcher {
 }
 
 .frost .header entry text placeholder {
-  color: @text3;
+  opacity: 1;
+  color: @text2;
 }
 
 .frost .browse {

@@ -126,6 +126,20 @@ pub fn install(win: &Rc<Window>) {
             finish_rename(&this, entry.text().trim());
         }
     });
+    // Escape or a click elsewhere closes the popover with no rename: the folder's changes may show again. Once the
+    // event is over, so Enter's own handler still finds the file it is renaming.
+    let me = win.me.clone();
+    part.rename.connect_closed(move |_| {
+        let me = me.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(this) = me.upgrade() {
+                let part = this.part::<Part>();
+                if !part.rename.is_visible() {
+                    part.renaming.take();
+                }
+            }
+        });
+    });
     // The popover itself, not the window: the window's own close handler may already have let go of it.
     let rename = part.rename.clone();
     win.window.connect_close_request(move |_| {
@@ -725,6 +739,11 @@ fn begin_rename(win: &Window) {
     part.rename.popup();
     part.rename_entry.grab_focus();
     part.rename_entry.select_region(0, stem as i32);
+}
+
+/// Whether a name box (on the item or in the popover) is open in `win`.
+pub fn renaming(win: &Window) -> bool {
+    win.part::<Part>().renaming.borrow().is_some()
 }
 
 /// Puts the rename popover away without renaming anything (the window moved to another place).

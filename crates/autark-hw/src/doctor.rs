@@ -13,6 +13,8 @@ pub enum Status {
     Working,
     /// The kernel has a driver for it that isn't loaded.
     Loadable(Vec<String>),
+    /// Its only drivers are switched off on purpose (a blocklist in modprobe.d or on the kernel command line).
+    Blocked(Vec<String>),
     /// A driver was loaded for it and didn't take it.
     Declined(Vec<String>),
     /// No driver in this kernel for it, and it's the kind that needs one.
@@ -34,8 +36,10 @@ pub struct Finding {
 impl Finding {
     /// Whether it's something to look at.
     pub fn is_problem(&self) -> bool {
-        !matches!(self.status, Status::Working | Status::Quiet)
-            || !self.missing_firmware.is_empty()
+        !matches!(
+            self.status,
+            Status::Working | Status::Quiet | Status::Blocked(_)
+        ) || !self.missing_firmware.is_empty()
             || !self.unsupported.is_empty()
     }
 }
@@ -51,6 +55,31 @@ pub struct Machine<'a> {
     pub loaded: &'a [String],
     pub notes: &'a [Note],
     pub firmware_root: &'a Path,
+}
+
+/// Leaves the modules in `blocked` out of what may be loaded: a device whose every driver is blocked is `Blocked`, not
+/// a problem, so nothing offers to load a driver the system switched off.
+pub fn without_blocked(
+    findings: Vec<Finding>,
+    blocked: &std::collections::BTreeSet<String>,
+) -> Vec<Finding> {
+    findings
+        .into_iter()
+        .map(|mut finding| {
+            if let Status::Loadable(modules) = &finding.status {
+                let (off, on): (Vec<String>, Vec<String>) = modules
+                    .iter()
+                    .cloned()
+                    .partition(|module| crate::blocklist::is_blocked(blocked, module));
+                finding.status = if on.is_empty() {
+                    Status::Blocked(off)
+                } else {
+                    Status::Loadable(on)
+                };
+            }
+            finding
+        })
+        .collect()
 }
 
 pub fn diagnose(machine: &Machine) -> Vec<Finding> {
@@ -184,6 +213,7 @@ pub fn advice(finding: &Finding) -> Option<String> {
     }
     match &finding.status {
         Status::Loadable(modules) => Some(format!("This kernel has a driver for it ({}) that isn't loaded: load it, or let the hardware service do it.", modules.join(", "))),
+        Status::Blocked(modules) => Some(format!("Its driver ({}) is switched off on purpose by this system's settings (a blocklist in modprobe.d or on the kernel command line), so it isn't offered.", modules.join(", "))),
         Status::Declined(modules) => Some(format!("{} loaded and didn't take it, so this model isn't supported by that driver version.", modules.join(", "))),
         Status::NoDriver if device.class == Class::Graphics && device.id.starts_with("10de:") => {
             Some("This kernel has no driver for this NVIDIA GPU: it needs the open nouveau driver (with its GSP firmware) or NVIDIA's own.".to_owned())
@@ -226,6 +256,20 @@ mod tests {
             notes: &notes,
             firmware_root: Path::new("/nonexistent-firmware-root"),
         })
+    }
+
+    #[test]
+    fn a_driver_switched_off_on_purpose_is_not_offered() {
+        // An NVIDIA boot: nouveau is blocked, so the card is not a driver to load.
+        let devices = [
+            device("10de:25a2", Class::Graphics, &[], &["pci:v10DEd25A2"]),
+            device("8086:7777", Class::Wireless, &[], &["pci:v8086d7777"]),
+        ];
+        let blocked = std::collections::BTreeSet::from(["nouveau".to_owned()]);
+        let findings = without_blocked(machine_findings(&devices, &[], ""), &blocked);
+        assert_eq!(findings[0].status, Status::Blocked(vec!["nouveau".into()]));
+        assert!(!findings[0].is_problem());
+        assert_eq!(findings[1].status, Status::Loadable(vec!["gizmo".into()]));
     }
 
     #[test]

@@ -79,7 +79,10 @@ pub fn view(now: &Shared<glib::DateTime>, large: bool) -> gtk::Box {
                 .map(|day| day.to_uppercase())
                 .unwrap_or_default(),
         );
-        time.set_label(&now.format("%H:%M").unwrap_or_default());
+        time.set_label(
+            &now.format(autark_common::hours::pattern(autark_common::hours::twelve()))
+                .unwrap_or_default(),
+        );
         let format = if large {
             "%-d %B %Y"
         } else {

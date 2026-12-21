@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -24,6 +24,8 @@ pub const KEYS: &[(&str, &str)] = &[];
 
 /// An item older than this has sat in the Inbox too long.
 const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The folder is counted again at most this often: a download writes to it many times a second.
+const RECOUNT_EVERY: Duration = Duration::from_secs(30);
 
 /// The folder that is the Inbox: Downloads, when there is one.
 pub fn folder() -> Option<PathBuf> {
@@ -77,11 +79,21 @@ thread_local! {
     static CHANGED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     /// Watches the folder for changes, so the count stays right when nothing lists it.
     static MONITOR: RefCell<Option<gio::FileMonitor>> = const { RefCell::new(None) };
+    /// When the folder was last counted.
+    static COUNTED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// How long from `now` until the folder may be counted again, when it was last counted at `last`.
+fn recount_in(last: Option<Instant>, now: Instant) -> Duration {
+    last.map_or(Duration::ZERO, |last| {
+        (last + RECOUNT_EVERY).saturating_duration_since(now)
+    })
 }
 
 /// A count found by listing the folder: newer than any look still on its way.
 fn remember_listed(count: usize) {
     GENERATION.with(|generation| generation.set(generation.get() + 1));
+    COUNTED.with(|counted| counted.set(Some(Instant::now())));
     remember(count);
 }
 
@@ -95,13 +107,15 @@ fn remember(count: usize) {
     }
 }
 
-/// Counts again once the event is over, off the main thread.
+/// Counts again off the main thread, once the event is over and at most every `RECOUNT_EVERY`.
 fn look_again() {
     if PENDING.with(|pending| pending.replace(true)) {
         return;
     }
-    glib::idle_add_local_once(|| {
+    let delay = recount_in(COUNTED.with(Cell::get), Instant::now());
+    glib::timeout_add_local_once(delay, || {
         PENDING.with(|pending| pending.set(false));
+        COUNTED.with(|counted| counted.set(Some(Instant::now())));
         let Some(dir) = folder() else { return };
         let generation = GENERATION.with(|generation| {
             generation.set(generation.get() + 1);
@@ -178,7 +192,7 @@ pub fn install(win: &Rc<Window>) {
     CHANGED.with(|changed| {
         changed
             .borrow_mut()
-            .get_or_insert_with(|| Rc::new(move || app.each_window(sidebar::refresh)));
+            .get_or_insert_with(|| Rc::new(move || app.each_window(recounted)));
     });
     win.search_slot.append(&part.row);
     let action = gio::SimpleAction::new_stateful("inbox-stale", None, &false.to_variant());
@@ -207,16 +221,41 @@ pub fn on_fill(win: &Window, mut entries: Vec<Entry>) -> Vec<Entry> {
     }
     let now = SystemTime::now();
     let count = stale_in(&entries, now);
-    part.toggle.set_label(&match count {
-        0 => "Older than a week".to_owned(),
-        n => format!("Older than a week ({n})"),
-    });
+    part.toggle.set_label(&toggle_label(count));
     // What the listing found is the count; the sidebars follow it, in every window.
     remember_listed(count);
     if part.only_stale.get() {
         entries.retain(|entry| is_stale(&entry.path, now));
     }
     entries
+}
+
+fn toggle_label(count: usize) -> String {
+    match count {
+        0 => "Older than a week".to_owned(),
+        n => format!("Older than a week ({n})"),
+    }
+}
+
+/// The count changed: the sidebar and the toggle show the new one.
+fn recounted(win: &Window) {
+    sidebar::refresh(win);
+    if let Some(count) = STALE.with(Cell::get) {
+        win.part::<Part>().toggle.set_label(&toggle_label(count));
+    }
+}
+
+/// Whether `win` shows the Inbox's old items only: the listing then reads it whole on a change.
+pub fn only_stale(win: &Window) -> bool {
+    let part = win.part::<Part>();
+    part.row.is_visible() && part.only_stale.get()
+}
+
+/// Rows changed one by one in `win`: if it is the Inbox, the count is looked at again (not at once).
+pub fn after_change(win: &Window) {
+    if folder().is_some_and(|inbox| win.folder().as_deref() == Some(inbox.as_path())) {
+        look_again();
+    }
 }
 
 pub fn menu(_win: &Window, _ctx: &Ctx) -> Option<gio::Menu> {
@@ -298,6 +337,22 @@ mod tests {
         assert_eq!(shown.len(), 3);
         assert_eq!(stale_in(&shown, later), 2);
         assert_eq!(count_in(&temp.0.join("missing"), later), 0);
+    }
+
+    #[test]
+    fn the_folder_is_counted_at_most_every_thirty_seconds() {
+        let now = Instant::now();
+        assert_eq!(recount_in(None, now), Duration::ZERO);
+        assert_eq!(recount_in(Some(now), now), RECOUNT_EVERY);
+        assert_eq!(
+            recount_in(Some(now), now + Duration::from_secs(10)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            recount_in(Some(now), now + Duration::from_secs(45)),
+            Duration::ZERO
+        );
+        assert_eq!(RECOUNT_EVERY, Duration::from_secs(30));
     }
 
     #[test]

@@ -180,7 +180,12 @@ pub struct Centre {
 }
 
 impl Centre {
-    pub fn new(app: &gtk::Application, daemon: Weak<Daemon>, sources: &Rc<Sources>) -> Self {
+    pub fn new(
+        app: &gtk::Application,
+        daemon: Weak<Daemon>,
+        sources: &Rc<Sources>,
+        focus_on: bool,
+    ) -> Self {
         let window = gtk::ApplicationWindow::new(app);
         window.init_layer_shell();
         window.set_layer(Layer::Overlay);
@@ -218,7 +223,7 @@ impl Centre {
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 12);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        let (quick, focus) = quick_settings(daemon.clone(), false);
+        let (quick, focus) = quick_settings(daemon.clone(), focus_on);
         let focus = Rc::new(RefCell::new(focus));
         let quick_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         quick_slot.append(&quick);
@@ -537,10 +542,14 @@ fn quick_settings(daemon: Weak<Daemon>, active: bool) -> (gtk::Box, gtk::ToggleB
             (true, true) => "On",
             (true, false) => "Do not disturb",
         });
-        if let Some(daemon) = daemon.upgrade() {
-            daemon
+        if let Some(daemon) = daemon.upgrade()
+            && daemon
                 .do_not_disturb
-                .store(on, std::sync::atomic::Ordering::Relaxed);
+                .swap(on, std::sync::atomic::Ordering::Relaxed)
+                != on
+            && let Some(path) = crate::focus::path()
+        {
+            crate::focus::save(&path, on);
         }
     });
 

@@ -30,6 +30,8 @@ pub struct Shown<'a> {
     pub icon: &'a str,
     pub message: &'a str,
     pub action_id: &'a str,
+    /// Which program is asking, when polkit's details say.
+    pub asker: Option<&'a str>,
     pub user: &'a str,
 }
 
@@ -42,6 +44,7 @@ pub struct Dialog {
     icon: gtk::Image,
     message: gtk::Label,
     action: gtk::Label,
+    asker: gtk::Label,
     who: gtk::Label,
     prompt: gtk::Label,
     secret: gtk::PasswordEntry,
@@ -67,8 +70,22 @@ impl Dialog {
         window.set_default_size(WIDTH, -1);
         window.set_title(Some("Authentication Required"));
         window.add_css_class("polkit-agent");
-        if theme::look().theme.design == theme::Design::Frost {
-            window.add_css_class("frost");
+        // Frost or not follows the look as it changes, not only as it was when the agent started.
+        let frost = |window: &gtk::Window, design| {
+            if design == theme::Design::Frost {
+                window.add_css_class("frost");
+            } else {
+                window.remove_css_class("frost");
+            }
+        };
+        frost(&window, theme::look().theme.design);
+        {
+            let window = window.downgrade();
+            theme::on_change(move |look| {
+                if let Some(window) = window.upgrade() {
+                    frost(&window, look.theme.design);
+                }
+            });
         }
 
         let card = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -91,6 +108,12 @@ impl Dialog {
         words.append(&title);
         words.append(&message);
         words.append(&action);
+        let asker = label("", "asker");
+        asker.set_wrap(true);
+        asker.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        asker.set_max_width_chars(44);
+        asker.set_visible(false);
+        words.append(&asker);
         head.append(&words);
         card.append(&head);
 
@@ -130,6 +153,7 @@ impl Dialog {
             icon,
             message,
             action,
+            asker,
             who,
             prompt,
             secret,
@@ -184,6 +208,11 @@ impl Dialog {
         self.icon.set_icon_name(Some(icon));
         self.message.set_label(shown.message);
         self.action.set_label(shown.action_id);
+        match shown.asker {
+            Some(asker) => self.asker.set_label(&format!("Asked by {asker}")),
+            None => self.asker.set_label(""),
+        }
+        self.asker.set_visible(shown.asker.is_some());
         self.who
             .set_label(&format!("Enter the password for {}.", shown.user));
         self.info.set_visible(false);
@@ -233,6 +262,16 @@ impl Dialog {
                     "That can't be sent: it has a line break in it, or it is too long. Try again."
                 }
             },
+            true,
+        );
+    }
+
+    /// polkit's helper failed: nothing was changed, and the person is told so instead of the dialog just going.
+    pub fn failed(&self) {
+        self.waiting();
+        self.info.set_visible(false);
+        self.say(
+            "The password couldn't be checked: polkit's helper failed. Nothing was changed.",
             true,
         );
     }

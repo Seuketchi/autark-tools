@@ -193,6 +193,22 @@ pub fn load(folders: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
     (entries, problems)
 }
 
+/// An error when no folder holds a single rule. Without one "Free up space" can only ever say there is nothing to remove,
+/// which reads as a clean disk when it is a missing install, so it is said as an error instead.
+pub fn require_rules(entries: &[Entry], folders: &[PathBuf]) -> Result<(), String> {
+    if !entries.is_empty() {
+        return Ok(());
+    }
+    let places: Vec<String> = folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect();
+    Err(format!(
+        "no rules: none of {} holds a reclaim.d/*.toml entry (is 00-autark.toml installed?), so nothing can be freed",
+        places.join(", ")
+    ))
+}
+
 /// Where the contract is read from.
 pub fn folders(home: &Path) -> Vec<PathBuf> {
     vec![

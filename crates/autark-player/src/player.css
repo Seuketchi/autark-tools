@@ -139,3 +139,26 @@ window.player.frost .controls button.control.primary {
 window.player.frost .controls button.control.primary:hover {
   background-color: alpha(white, 0.85);
 }
+
+/* Sound alone: the cover, the title and who it is by, on the black. */
+
+.music .cover {
+  margin-bottom: 18px;
+  border-radius: 12px;
+  background-color: alpha(#fff, 0.08);
+}
+
+.music .cover.none {
+  padding: 62px;
+  color: alpha(#fff, 0.45);
+}
+
+.music .song {
+  font-size: 17px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.music .artist {
+  color: alpha(#fff, 0.6);
+}

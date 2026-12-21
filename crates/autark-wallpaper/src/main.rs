@@ -265,15 +265,23 @@ fn start(app: &gtk::Application) {
     });
 }
 
-/// A background for each display, replacing the ones before.
+/// A background for each display. A display that already has one keeps it, with what it has drawn, so plugging a screen in
+/// does not flash the others; the backgrounds of displays that are gone are closed.
 fn cover(app: &gtk::Application, display: &gdk::Display) {
     let name = theme::look().theme.wallpaper.clone();
     let monitors = display.monitors();
+    let mut before = WINDOWS.take();
     let windows = (0..monitors.n_items())
         .filter_map(|index| monitors.item(index).and_downcast::<gdk::Monitor>())
-        .map(|monitor| background(app, &monitor, &name))
+        .map(
+            |monitor| match before.iter().position(|kept| kept.monitor == monitor) {
+                Some(at) => before.remove(at),
+                None => background(app, &monitor, &name),
+            },
+        )
         .collect();
-    for background in WINDOWS.replace(windows) {
+    WINDOWS.replace(windows);
+    for background in before {
         background.window.destroy();
     }
 }

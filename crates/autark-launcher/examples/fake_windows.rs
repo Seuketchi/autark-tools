@@ -21,10 +21,13 @@ fn main() -> gtk::glib::ExitCode {
         .application_id("org.autark.FakeWindows")
         .build();
     app.connect_activate(|app| {
+        // The last is a 300-letter title, which once stretched the launcher across the screen.
+        let long = format!("Quarterly {} - Browser", "long title ".repeat(28));
         for title in [
             "Quarterly report - Notes",
             "Inbox - Mail",
             "Design review - Calendar",
+            long.as_str(),
         ] {
             let window = gtk::ApplicationWindow::builder()
                 .application(app)
@@ -32,7 +35,11 @@ fn main() -> gtk::glib::ExitCode {
                 .default_width(360)
                 .default_height(200)
                 .build();
-            window.set_child(Some(&gtk::Label::new(Some(title))));
+            let label = gtk::Label::builder()
+                .label(title)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            window.set_child(Some(&label));
             window.present();
         }
     });

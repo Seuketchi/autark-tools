@@ -41,6 +41,8 @@ pub struct Request {
     pub message: String,
     /// The icon the action names, if any.
     pub icon_name: String,
+    /// Which program is asking, from polkit's details, when it can be told; see [`asker`].
+    pub asker: Option<String>,
     /// Whose password it takes.
     pub user: String,
     pub cookie: String,
@@ -99,8 +101,8 @@ impl Agent {
         identities: Vec<(String, HashMap<String, OwnedVariant>)>,
     ) -> Result<(), Error> {
         from_polkit(connection, &header).await?;
-        // polkit's details are for the action's own message, which polkitd has already filled in.
-        let _ = details;
+        // polkitd has filled the action's message in already; the details still say who is asking.
+        let asker = asker(&details, process_name);
         let uid = choose(&identities, self.own_uid)
             .ok_or_else(|| Error::Failed("no user to authenticate as".to_owned()))?;
         let user =
@@ -123,6 +125,7 @@ impl Agent {
             action_id,
             message,
             icon_name,
+            asker,
             user,
             cookie: cookie.clone(),
             helper: self.helper.clone(),
@@ -207,6 +210,70 @@ pub fn choose(identities: &[(String, HashMap<String, OwnedVariant>)], own_uid: u
         .copied()
         .find(|uid| *uid == own_uid)
         .or_else(|| users.first().copied())
+}
+
+/// The longest program description the dialog shows, in characters.
+const ASKER_LEN: usize = 120;
+
+/// Which program is asking, for the dialog, from the details polkitd passes: pkexec's `command_line` (or
+/// `program`), else the name of the subject's process (polkitd's `polkit.subject-pid`), else the caller's
+/// (`polkit.caller-pid`), as `name` reads it. None when none of them says. It is a hint for the person, not a proof:
+/// a process picks its own name. Control and direction-changing characters are taken out and it is cut to
+/// [`ASKER_LEN`] characters, so a program cannot make the line say something else.
+pub fn asker(
+    details: &HashMap<String, String>,
+    name: impl Fn(u32) -> Option<String>,
+) -> Option<String> {
+    let named = ["command_line", "program"]
+        .iter()
+        .filter_map(|key| details.get(*key))
+        .map(|value| tame(value))
+        .find(|value| !value.is_empty());
+    let shown = named.or_else(|| {
+        ["polkit.subject-pid", "polkit.caller-pid"]
+            .iter()
+            .filter_map(|key| details.get(*key)?.trim().parse::<u32>().ok())
+            .find_map(|pid| {
+                let name = tame(&name(pid)?);
+                (!name.is_empty()).then(|| format!("{name} (process {pid})"))
+            })
+    })?;
+    Some(cut(shown))
+}
+
+/// `text` with control characters as spaces, direction and invisible format characters dropped, and runs of
+/// whitespace made one space.
+fn tame(text: &str) -> String {
+    let invisible = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    text.chars()
+        .filter(|c| !invisible(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` cut to [`ASKER_LEN`] characters, with an ellipsis when it was longer.
+fn cut(text: String) -> String {
+    if text.chars().count() <= ASKER_LEN {
+        return text;
+    }
+    let mut short: String = text.chars().take(ASKER_LEN).collect();
+    short.push('…');
+    short
+}
+
+/// A process's program name: the file name of `/proc/<pid>/exe` when it can be read (it can't for another user's
+/// process), else `/proc/<pid>/comm`.
+fn process_name(pid: u32) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    if let Some(file) = exe.as_deref().and_then(std::path::Path::file_name) {
+        let file = file.to_string_lossy();
+        return Some(file.trim_end_matches(" (deleted)").to_owned());
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim().to_owned())
 }
 
 /// A user's name, from the system's user database.

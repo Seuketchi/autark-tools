@@ -14,6 +14,7 @@ use crate::entry::Entry;
 use crate::listing;
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
+use crate::state;
 use crate::window::Window;
 
 pub const ACTIONS: &[&str] = &[
@@ -229,7 +230,10 @@ pub fn command_line(
         }
     }
     if paths.is_empty() && skipped.is_empty() {
-        paths.push(glib::home_dir());
+        paths.push(state::start_folder(
+            &shared.state.borrow().start,
+            &glib::home_dir(),
+        ));
     }
     show_all(app, shared, paths, false, &skipped, "");
     glib::ExitCode::SUCCESS

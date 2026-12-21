@@ -334,8 +334,18 @@ pub fn count(n: usize) -> String {
     out
 }
 
-/// "Today 14:32", "Yesterday 09:10", "16 Oct 2026".
+/// How today's and yesterday's times are written, on the 12- or 24-hour clock.
+fn day_formats(twelve: bool) -> (String, String) {
+    let hours = autark_common::hours::pattern(twelve);
+    (format!("Today {hours}"), format!("Yesterday {hours}"))
+}
+
+/// "Today 14:32" (or "Today 2:32 PM" on the 12-hour clock), "Yesterday 09:10", "16 Oct 2026".
 pub fn date(time: Option<SystemTime>) -> String {
+    date_as(time, autark_common::hours::twelve())
+}
+
+fn date_as(time: Option<SystemTime>, twelve: bool) -> String {
     let Some(seconds) = time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
     else {
         return String::new();
@@ -349,17 +359,18 @@ pub fn date(time: Option<SystemTime>) -> String {
     let same_day = |a: &glib::DateTime, b: &glib::DateTime| {
         a.year() == b.year() && a.day_of_year() == b.day_of_year()
     };
+    let (today, yesterday) = day_formats(twelve);
     let format = if same_day(&when, &now) {
-        "Today %H:%M"
+        today
     } else if now
         .add_days(-1)
         .is_ok_and(|yesterday| same_day(&when, &yesterday))
     {
-        "Yesterday %H:%M"
+        yesterday
     } else {
-        "%-d %b %Y"
+        "%-d %b %Y".to_owned()
     };
-    when.format(format).map(String::from).unwrap_or_default()
+    when.format(&format).map(String::from).unwrap_or_default()
 }
 
 /// A path with the home folder shown as `~`.
@@ -379,6 +390,29 @@ pub fn tilde_in(path: &Path, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn todays_files_show_the_time_as_the_clock_setting_says() {
+        let now = Some(SystemTime::now());
+        let twelve = date_as(now, true);
+        assert!(
+            twelve.starts_with("Today ") && (twelve.ends_with(" AM") || twelve.ends_with(" PM")),
+            "{twelve}"
+        );
+        assert_eq!(date_as(now, false).len(), "Today 14:32".len());
+    }
+
+    #[test]
+    fn times_follow_the_bars_twelve_hour_clock() {
+        assert!(autark_common::hours::is_twelve("%a %-d %b  %-I:%M %p"));
+        assert!(!autark_common::hours::is_twelve("%a %-d %b  %H:%M"));
+        assert!(!autark_common::hours::is_twelve(""));
+        let when = glib::DateTime::from_local(2026, 12, 21, 14, 5, 0.0).unwrap();
+        let (today, _) = day_formats(true);
+        assert_eq!(when.format(&today).unwrap(), "Today 2:05 PM");
+        let (today, _) = day_formats(false);
+        assert_eq!(when.format(&today).unwrap(), "Today 14:05");
+    }
 
     #[test]
     fn natural_order() {

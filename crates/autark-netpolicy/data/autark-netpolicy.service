@@ -1,4 +1,5 @@
-# Per-app outbound network policy (org.autark.NetPolicy1). Install as /etc/systemd/system/autark-netpolicy.service.
+# Per-app outbound network policy (org.autark.NetPolicy1). `install.sh --root` installs it as
+# /usr/lib/systemd/system/autark-netpolicy.service and does not enable it: `systemctl enable --now autark-netpolicy`.
 #
 # What happens when this service is not running (it crashed, was stopped, or has not started yet):
 #  - not started yet this boot: there is no firewall table at all, and no app is held back;

@@ -14,7 +14,7 @@ use gtk::{gdk, glib, pango};
 
 use crate::force_quit::{kill, quittable};
 use crate::wayfire::{self, Window};
-use crate::window::app_icon;
+use crate::window::{app_icon, patch};
 
 /// How long a quit is waited for before the app is called stuck.
 const STUCK_AFTER: Duration = Duration::from_secs(8);
@@ -41,9 +41,16 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
-/// The app that owns the frontmost window.
+/// The app that owns the frontmost window. Activity's own windows don't count: when Quit all but frontmost is clicked,
+/// the dialog is in front, so the app in front is the one that was before it.
 pub fn frontmost<'a>(apps: &'a [App], windows: &[Window]) -> Option<&'a App> {
-    let pid = windows.iter().find(|window| window.frontmost)?.pid;
+    let me = std::process::id();
+    let pid = windows
+        .iter()
+        .filter(|window| window.pid != me)
+        .max_by_key(|window| (window.frontmost, window.last_focus))
+        .filter(|window| window.frontmost || window.last_focus > 0)?
+        .pid;
     apps.iter()
         .find(|app| app.processes.iter().any(|process| process.pid == pid))
 }
@@ -212,9 +219,8 @@ pub fn dialog(
         let (list, asked, act, apps) = (list.clone(), asked.clone(), act.clone(), apps.clone());
         let (all, all_but) = (all.clone(), all_but.clone());
         move || {
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
+            // Built fresh, then patched onto the list: a row that is still there stays, so a click on it isn't lost.
+            let fresh = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let running = quittable(&apps());
             // An app that is gone is no longer waited for.
             asked
@@ -260,13 +266,16 @@ pub fn dialog(
                     _ => act(Which::One(id.clone())),
                 });
                 row.append(&button);
-                list.append(&row);
+                // Its button does what this state says to this app.
+                row.set_widget_name(&format!("quit:{}:{state:?}", app.id));
+                fresh.append(&row);
             }
             if running.is_empty() {
                 let empty = gtk::Label::new(Some("No apps are running"));
                 empty.add_css_class("note");
-                list.append(&empty);
+                fresh.append(&empty);
             }
+            patch(&list, &fresh);
             all.set_sensitive(!running.is_empty());
             all_but.set_sensitive(running.len() > 1);
         }
@@ -336,6 +345,7 @@ mod tests {
             pid,
             title: String::new(),
             frontmost,
+            last_focus: 0,
         }
     }
 
@@ -395,6 +405,38 @@ mod tests {
             ["/app.slice/firefox.scope", "/app.slice/syncthing.scope"]
         );
         assert!(!rest.steps.contains(&Step::Close { window: 3 }));
+    }
+
+    #[test]
+    fn all_but_frontmost_spares_the_app_that_was_in_front_of_this_dialog() {
+        // The dialog has the keyboard when its button is clicked; code was used before it, firefox before that.
+        let mut windows = vec![
+            Window {
+                last_focus: 10,
+                ..window(1, 101, false)
+            },
+            Window {
+                last_focus: 20,
+                ..window(3, 200, false)
+            },
+            Window {
+                last_focus: 30,
+                ..window(9, std::process::id(), true)
+            },
+        ];
+        let rest = plan(&apps(), &windows, &Which::AllButFrontmost);
+        assert_eq!(
+            rest.apps,
+            ["/app.slice/firefox.scope", "/app.slice/syncthing.scope"]
+        );
+        // With nothing else focused before it, no app is spared.
+        for window in &mut windows[..2] {
+            window.last_focus = 0;
+        }
+        assert_eq!(
+            plan(&apps(), &windows, &Which::AllButFrontmost).apps.len(),
+            3
+        );
     }
 
     #[test]

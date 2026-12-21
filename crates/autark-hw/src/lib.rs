@@ -3,6 +3,7 @@
 //! described as well as one everybody has.
 
 pub mod aliases;
+pub mod blocklist;
 pub mod controls;
 pub mod devices;
 pub mod doctor;

@@ -22,8 +22,8 @@ pub struct Reading {
     pub value: String,
 }
 
-/// The lowest charge limit the driver takes; it takes up to 100.
-pub const LIMIT_MIN: u32 = 10;
+/// The lowest charge limit offered: the root helper takes 20 to 100 (below a fifth a battery is no use).
+pub const LIMIT_MIN: u32 = 20;
 
 /// Where a charge limit of `percent` sits on a slider from the lowest limit to full, 0 to 1. A reading outside the
 /// driver's range is held to it, so the slider and the number beside it agree.
@@ -215,7 +215,7 @@ pub fn detect(sys: &Path) -> Controls {
         .map(|(now, new)| (now / new * 100.0).round().min(100.0) as u8);
         let limit_path = path.join("charge_control_end_threshold");
         let limit = number::<u8>(&limit_path).map(|percent| Limit {
-            // The driver takes 10 to 100. It reads 0 while the firmware has no limit set (the battery is charging to
+            // The helper takes 20 to 100. The driver reads 0 while the firmware has no limit set (the battery is charging to
             // full), which is no limit, not a limit of nothing.
             percent: if percent == 0 { 100 } else { percent },
             writable: writable(&limit_path),
@@ -223,7 +223,7 @@ pub fn detect(sys: &Path) -> Controls {
         });
         controls.batteries.push(Battery {
             name: file_name(&path),
-            percent: if percent == 0 { 100 } else { percent },
+            percent,
             status: text(&path.join("status")).unwrap_or_default(),
             cycles: number(&path.join("cycle_count")).filter(|cycles| *cycles > 0),
             health,
@@ -611,13 +611,14 @@ mod tests {
 
     #[test]
     fn the_limit_slider_spans_what_the_driver_takes() {
-        assert_eq!(limit_at(0.0), 10);
+        // The helper takes 20 to 100, so the slider never offers less.
+        assert_eq!(limit_at(0.0), 20);
         assert_eq!(limit_at(1.0), 100);
-        assert_eq!(limit_at(-3.0), 10);
+        assert_eq!(limit_at(-3.0), 20);
         assert_eq!(limit_at(7.0), 100);
         // A limit of 30 is not shown as the end of the track.
         assert!(limit_position(30) > 0.0 && limit_position(30) < 0.5);
-        for percent in 10..=100 {
+        for percent in 20..=100 {
             assert_eq!(limit_at(limit_position(percent)), percent, "{percent}");
         }
         // Out of range, the slider holds to the ends, and what it would write is in range.
@@ -642,6 +643,14 @@ mod tests {
                 .map(|limit| limit.percent),
             Some(100)
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_battery_reads_empty_not_full() {
+        let root = fake_sys();
+        put(&root, "class/power_supply/BAT1/capacity", "0\n");
+        assert_eq!(detect(&root).batteries[0].percent, 0);
         fs::remove_dir_all(&root).unwrap();
     }
 

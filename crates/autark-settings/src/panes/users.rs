@@ -3,6 +3,7 @@
 //! `privileged.rs`); the helper refuses what would lock everyone out (removing yourself or the last administrator).
 //! Your own password is changed on Fingerprint & Lock, which can do it without root.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -91,20 +92,28 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
             &name_field,
         ));
 
+        let admin_slot = ui::Slot::default();
         let admin = ui::switch(admins.contains(&account.name), {
-            let (name, status, refresh) = (account.name.clone(), status.clone(), refresh.clone());
+            let (name, status, refresh, slot) = (
+                account.name.clone(),
+                status.clone(),
+                refresh.clone(),
+                admin_slot.clone(),
+            );
             move |on| {
-                let refresh = refresh.clone();
-                privileged::apply(
+                let (refresh, slot) = (refresh.clone(), slot.clone());
+                privileged::apply_or(
                     &status.clone(),
                     "change what the account can do",
                     &["user-admin", &name, if on { "yes" } else { "no" }],
                     None,
                     &status,
                     move |_| refresh(),
+                    move || slot.put_back(|switch: &gtk::Switch| switch.set_active(!on)),
                 );
             }
         });
+        admin_slot.set(&admin);
         admin.set_sensitive(!yours);
         group.append(&ui::row(
             "Administrator",
@@ -120,23 +129,39 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
             .iter()
             .map(|shell| (shell.as_str(), shell.as_str()))
             .collect();
-        group.append(&ui::row(
-            "Shell",
-            None,
-            &ui::choice(&options, &account.shell, {
-                let (name, status) = (account.name.clone(), status.clone());
-                move |shell| {
-                    privileged::apply(
-                        &status.clone(),
-                        "change the shell",
-                        &["user-shell", &name, shell],
-                        None,
-                        &status,
-                        |_| {},
-                    )
-                }
-            }),
-        ));
+        let shell_slot = ui::Slot::default();
+        let shell = ui::choice(&options, &account.shell, {
+            let (name, status, slot) = (account.name.clone(), status.clone(), shell_slot.clone());
+            let (shells, first) = (shells.clone(), account.shell.clone());
+            let shown = Rc::new(RefCell::new(account.shell.clone()));
+            move |shell| {
+                let (after, wanted, back, slot, shells, first) = (
+                    shown.clone(),
+                    shell.to_owned(),
+                    shown.borrow().clone(),
+                    slot.clone(),
+                    shells.clone(),
+                    first.clone(),
+                );
+                privileged::apply_or(
+                    &status.clone(),
+                    "change the shell",
+                    &["user-shell", &name, shell],
+                    None,
+                    &status,
+                    move |_| *after.borrow_mut() = wanted,
+                    move || {
+                        let options: Vec<(&str, &str)> = shells
+                            .iter()
+                            .map(|shell| (shell.as_str(), shell.as_str()))
+                            .collect();
+                        slot.put_back_choice(&options, &first, &back);
+                    },
+                )
+            }
+        });
+        shell_slot.set(&shell);
+        group.append(&ui::row("Shell", None, &shell));
 
         group.append(&ui::row("Home folder", None, &ui::value(&account.home)));
 

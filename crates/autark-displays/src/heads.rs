@@ -80,7 +80,8 @@ impl Outputs {
 
     /// The monitors as last reported, in the compositor's order.
     pub fn heads(&self) -> Vec<Head> {
-        self.state
+        let mut heads: Vec<Head> = self
+            .state
             .heads
             .iter()
             .map(|state| {
@@ -96,7 +97,9 @@ impl Outputs {
                     });
                 head
             })
-            .collect()
+            .collect();
+        crate::layout::mark_twins(&mut heads);
+        heads
     }
 
     /// Whether the compositor has reported a change since the last call.

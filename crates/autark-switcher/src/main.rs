@@ -180,19 +180,7 @@ impl Switcher {
 
     /// Keeps the use order: windows that closed go, new ones join at the back, and the focused one moves to the front.
     fn seen(&self, windows: &[Window]) {
-        let mut recent = self.recent.borrow_mut();
-        recent.retain(|id| windows.iter().any(|window| window.id == *id));
-        for window in windows {
-            if !recent.contains(&window.id) {
-                recent.push(window.id);
-            }
-        }
-        if let Some(focused) = windows.iter().find(|window| window.activated)
-            && let Some(position) = recent.iter().position(|id| *id == focused.id)
-        {
-            let id = recent.remove(position);
-            recent.insert(0, id);
-        }
+        use_order(&mut self.recent.borrow_mut(), windows);
         *self.windows.borrow_mut() = windows.to_vec();
     }
 
@@ -275,12 +263,13 @@ impl Switcher {
             } else {
                 self.entries()
             };
-            if entries.len() < 2 {
+            let focused = self.windows.borrow().iter().any(|window| window.activated);
+            let Some(first) = first_selection(entries.len(), focused, delta) else {
                 return;
-            }
+            };
             self.build(&entries);
             *self.entries.borrow_mut() = entries;
-            self.selected.set(0);
+            self.selected.set(first);
             self.open.set(true);
             self.epoch.set(self.epoch.get().wrapping_add(1));
             self.panel.add_css_class("waiting");
@@ -294,13 +283,13 @@ impl Switcher {
                     switcher.commit();
                 }
             });
-        } else {
-            // Moving on shows the row at once.
-            self.panel.remove_css_class("waiting");
+            self.select();
+            return;
         }
-        let count = self.entries.borrow().len() as isize;
-        self.selected
-            .set((self.selected.get() as isize + delta).rem_euclid(count) as usize);
+        // Moving on shows the row at once.
+        self.panel.remove_css_class("waiting");
+        let count = self.entries.borrow().len();
+        self.selected.set(moved(self.selected.get(), delta, count));
         self.select();
     }
 
@@ -401,4 +390,102 @@ fn alt_held() -> bool {
                 .modifier_state()
                 .contains(gdk::ModifierType::ALT_MASK)
         })
+}
+
+/// Which tile the first press selects, or none when there is nothing to switch to. The first tile is the focused app,
+/// so with one focused the press moves off it and needs a second tile; with none focused (every window minimised) the
+/// first tile is the one to bring back, even when it is the only one.
+fn first_selection(count: usize, focused: bool, delta: isize) -> Option<usize> {
+    match (count, focused) {
+        (0, _) | (1, true) => None,
+        (_, true) => Some(moved(0, delta, count)),
+        (_, false) => Some(0),
+    }
+}
+
+/// Keeps `recent` in use order: windows that closed go, new ones join at the back, and the focused one moves to the front.
+fn use_order(recent: &mut Vec<u32>, windows: &[Window]) {
+    recent.retain(|id| windows.iter().any(|window| window.id == *id));
+    for window in windows {
+        if !recent.contains(&window.id) {
+            recent.push(window.id);
+        }
+    }
+    if let Some(focused) = windows.iter().find(|window| window.activated)
+        && let Some(position) = recent.iter().position(|id| *id == focused.id)
+    {
+        let id = recent.remove(position);
+        recent.insert(0, id);
+    }
+}
+
+/// The tile `delta` steps from `selected` in a row of `count`, wrapping round both ends.
+fn moved(selected: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    (selected as isize + delta).rem_euclid(count as isize) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_only_window_comes_back_when_nothing_has_focus() {
+        assert_eq!(first_selection(1, false, 1), Some(0));
+        assert_eq!(first_selection(3, false, -1), Some(0));
+    }
+
+    #[test]
+    fn with_a_focused_app_the_first_press_moves_off_it() {
+        assert_eq!(first_selection(1, true, 1), None);
+        assert_eq!(first_selection(3, true, 1), Some(1));
+        assert_eq!(first_selection(3, true, -1), Some(2));
+        assert_eq!(first_selection(0, false, 1), None);
+    }
+
+    fn window(id: u32, activated: bool) -> Window {
+        Window {
+            id,
+            app_id: format!("app{id}"),
+            title: String::new(),
+            activated,
+            minimized: false,
+            fullscreen: false,
+        }
+    }
+
+    #[test]
+    fn the_focused_window_moves_to_the_front_and_closed_ones_go() {
+        let mut recent = vec![1, 2, 3];
+        use_order(
+            &mut recent,
+            &[window(1, false), window(3, true), window(4, false)],
+        );
+        assert_eq!(recent, vec![3, 1, 4]);
+    }
+
+    #[test]
+    fn new_windows_join_at_the_back_in_the_order_seen() {
+        let mut recent = Vec::new();
+        use_order(&mut recent, &[window(5, false), window(6, false)]);
+        assert_eq!(recent, vec![5, 6]);
+    }
+
+    #[test]
+    fn the_first_press_picks_the_app_used_before_this_one() {
+        assert_eq!(moved(0, 1, 3), 1);
+    }
+
+    #[test]
+    fn stepping_wraps_round_both_ends() {
+        assert_eq!(moved(2, 1, 3), 0);
+        assert_eq!(moved(0, -1, 3), 2);
+    }
+
+    #[test]
+    fn an_empty_row_does_not_panic() {
+        assert_eq!(moved(0, 1, 0), 0);
+    }
 }

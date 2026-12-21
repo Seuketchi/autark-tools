@@ -26,10 +26,18 @@ pub struct Window {
     /// The paste waiting for a yes, with the terminal it was meant for.
     held: RefCell<Option<(Terminal, String)>>,
     zoom: Cell<f64>,
+    /// The link under the last right-click, for the menu's Open link.
+    link: RefCell<Option<String>>,
+    /// Said yes to closing with programs running in it, or nothing was.
+    closing: Cell<bool>,
 }
 
 impl Window {
-    pub fn new(app: &gtk::Application, folder: Option<&Path>) -> Rc<Self> {
+    pub fn new(
+        app: &gtk::Application,
+        folder: Option<&Path>,
+        command: Option<&[String]>,
+    ) -> Rc<Self> {
         let notebook = gtk::Notebook::builder()
             .scrollable(true)
             .show_border(false)
@@ -121,15 +129,6 @@ impl Window {
             let restyle = restyle.clone();
             move |config| restyle(&theme::look(), config)
         });
-        window.connect_close_request({
-            let chrome = chrome.clone();
-            move |_| {
-                if let Some(display) = gdk::Display::default() {
-                    gtk::style_context_remove_provider_for_display(&display, &chrome);
-                }
-                glib::Propagation::Proceed
-            }
-        });
 
         // The title bar: the window's title, which the shell changes as it goes, in the app header.
         autark_common::app::adopt(&window);
@@ -151,11 +150,32 @@ impl Window {
             warning_text,
             held: RefCell::default(),
             zoom: Cell::new(1.0),
+            link: RefCell::default(),
+            closing: Cell::new(false),
         });
+
+        // Closing the window ends what runs in it, after a yes when a program is running; nothing is left behind
+        // without a window.
+        this.window.connect_close_request({
+            let this = this.clone();
+            move |_| {
+                let running = this.running();
+                if !this.closing.get() && !running.is_empty() {
+                    this.ask_to_close(&running, None);
+                    return glib::Propagation::Stop;
+                }
+                this.end_all();
+                if let Some(display) = gdk::Display::default() {
+                    gtk::style_context_remove_provider_for_display(&display, &chrome);
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        this.actions();
 
         add.connect_clicked({
             let this = this.clone();
-            move |_| this.new_tab(this.current_folder().as_deref())
+            move |_| this.new_tab(this.current_folder().as_deref(), None)
         });
         this.notebook.connect_page_added({
             let this = this.clone();
@@ -185,6 +205,26 @@ impl Window {
             let this = this.clone();
             move |entry| this.search_for(&entry.text())
         });
+        // Enter finds the next one, as Ctrl+G does.
+        this.search.connect_activate({
+            let this = this.clone();
+            move |_| {
+                if let Some(terminal) = this.current() {
+                    terminal.search_find_next();
+                }
+            }
+        });
+        // A closed search leaves no highlight behind.
+        this.search_bar.connect_search_mode_enabled_notify({
+            let this = this.clone();
+            move |bar| {
+                if !bar.is_search_mode()
+                    && let Some(terminal) = this.current()
+                {
+                    terminal.search_set_regex(None, 0);
+                }
+            }
+        });
         this.search.connect_next_match({
             let this = this.clone();
             move |_| {
@@ -211,8 +251,165 @@ impl Window {
             }
         });
         this.shortcuts();
-        this.new_tab(folder);
+        this.new_tab(folder, command);
         this
+    }
+
+    /// What is running in each tab that closing would end, by name.
+    fn running(&self) -> Vec<String> {
+        self.terminals().iter().filter_map(tab::running).collect()
+    }
+
+    fn terminals(&self) -> Vec<Terminal> {
+        (0..self.notebook.n_pages())
+            .filter_map(|page| {
+                self.notebook
+                    .nth_page(Some(page))
+                    .and_downcast::<Terminal>()
+            })
+            .collect()
+    }
+
+    /// Ends every tab's programs and lets go of the tabs, so nothing goes on running without a window.
+    fn end_all(&self) {
+        self.held.borrow_mut().take();
+        for terminal in self.terminals() {
+            tab::hang_up(&terminal);
+        }
+        while self.notebook.n_pages() > 0 {
+            self.notebook.remove_page(Some(0));
+        }
+    }
+
+    /// Asks before closing the window (`tab` None) or one tab, saying what would end; Close does it.
+    fn ask_to_close(self: &Rc<Self>, running: &[String], tab: Option<Terminal>) {
+        let (message, detail) = question(running, tab.is_none());
+        let dialog = gtk::AlertDialog::builder()
+            .message(message)
+            .detail(detail)
+            .buttons(["Cancel", "Close"])
+            .cancel_button(0)
+            .default_button(0)
+            .modal(true)
+            .build();
+        let this = self.clone();
+        dialog.choose(
+            Some(&self.window),
+            None::<&gio::Cancellable>,
+            move |answer| {
+                if answer != Ok(1) {
+                    return;
+                }
+                match &tab {
+                    Some(terminal) => this.close_tab(terminal),
+                    None => {
+                        this.closing.set(true);
+                        this.window.close();
+                    }
+                }
+            },
+        );
+    }
+
+    /// Closes a tab as its close button and Ctrl+Shift+W do: after a yes if a program is running in it.
+    fn ask_close_tab(self: &Rc<Self>, terminal: &Terminal) {
+        match tab::running(terminal) {
+            Some(name) => self.ask_to_close(&[name], Some(terminal.clone())),
+            None => self.close_tab(terminal),
+        }
+    }
+
+    /// The right-click menu's actions, on the window.
+    fn actions(self: &Rc<Self>) {
+        let add = |name: &str, act: fn(&Rc<Self>)| {
+            let action = gio::SimpleAction::new(name, None);
+            let this = self.clone();
+            action.connect_activate(move |_, _| act(&this));
+            self.window.add_action(&action);
+        };
+        add("copy", |this| {
+            if let Some(terminal) = this.current() {
+                terminal.copy_clipboard_format(vte::Format::Text);
+            }
+        });
+        add("paste", |this| this.paste(false));
+        add("select-all", |this| {
+            if let Some(terminal) = this.current() {
+                terminal.select_all();
+            }
+        });
+        add("open-link", |this| {
+            if let (Some(terminal), Some(uri)) = (this.current(), this.link.borrow().clone()) {
+                tab::open(&terminal, &uri);
+            }
+        });
+        add("copy-link", |this| {
+            if let Some(uri) = this.link.borrow().as_deref() {
+                this.window.clipboard().set_text(uri);
+            }
+        });
+        add("new-tab", |this| {
+            this.new_tab(this.current_folder().as_deref(), None)
+        });
+        add("search", |this| {
+            this.search_bar.set_search_mode(true);
+            this.search.grab_focus();
+        });
+    }
+
+    /// The menu a right-click on a terminal opens, at the pointer.
+    fn menu(self: &Rc<Self>, terminal: &Terminal) {
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        // One menu for every click; what can't be done there and then is greyed out.
+        let menu = gio::Menu::new();
+        let links = gio::Menu::new();
+        links.append(Some("Open link"), Some("win.open-link"));
+        links.append(Some("Copy link"), Some("win.copy-link"));
+        let edit = gio::Menu::new();
+        edit.append(Some("Copy"), Some("win.copy"));
+        edit.append(Some("Paste"), Some("win.paste"));
+        edit.append(Some("Select all"), Some("win.select-all"));
+        let more = gio::Menu::new();
+        more.append(Some("New tab"), Some("win.new-tab"));
+        more.append(Some("Search"), Some("win.search"));
+        menu.append_section(None, &edit);
+        menu.append_section(None, &links);
+        menu.append_section(None, &more);
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        popover.set_parent(terminal);
+        terminal.connect_destroy({
+            let popover = popover.clone();
+            move |_| popover.unparent()
+        });
+        let this = Rc::downgrade(self);
+        click.connect_pressed(move |click, _, x, y| {
+            let Some(this) = this.upgrade() else { return };
+            let Some(terminal) = click.widget().and_downcast::<Terminal>() else {
+                return;
+            };
+            click.set_state(gtk::EventSequenceState::Claimed);
+            let link = tab::link_at(&terminal, x, y);
+            let enable = |name: &str, on: bool| {
+                if let Some(action) = this
+                    .window
+                    .lookup_action(name)
+                    .and_downcast::<gio::SimpleAction>()
+                {
+                    action.set_enabled(on);
+                }
+            };
+            enable("copy", terminal.has_selection());
+            enable("open-link", link.is_some());
+            enable("copy-link", link.is_some());
+            this.link.replace(link);
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.popup();
+        });
+        terminal.add_controller(click);
     }
 
     fn current(&self) -> Option<Terminal> {
@@ -229,12 +426,13 @@ impl Window {
         self.notebook.set_show_tabs(self.notebook.n_pages() > 1);
     }
 
-    pub fn new_tab(self: &Rc<Self>, folder: Option<&Path>) {
-        let terminal = tab::new(folder, {
+    pub fn new_tab(self: &Rc<Self>, folder: Option<&Path>, command: Option<&[String]>) {
+        let terminal = tab::new(folder, command, {
             let this = self.clone();
             move |terminal| this.close_tab(terminal)
         });
         terminal.set_font_scale(self.zoom.get());
+        self.menu(&terminal);
 
         let title = gtk::Label::builder()
             .label("Terminal")
@@ -250,7 +448,7 @@ impl Window {
         close.connect_clicked({
             let this = self.clone();
             let terminal = terminal.clone();
-            move |_| this.close_tab(&terminal)
+            move |_| this.ask_close_tab(&terminal)
         });
         terminal.connect_window_title_notify({
             let this = self.clone();
@@ -271,6 +469,7 @@ impl Window {
     }
 
     fn close_tab(&self, terminal: &Terminal) {
+        tab::hang_up(terminal);
         if let Some(page) = self.notebook.page_num(terminal) {
             self.notebook.remove_page(Some(page));
         }
@@ -380,7 +579,7 @@ impl Window {
             "<Control><Shift>t",
             Box::new({
                 let this = this.clone();
-                move || this.new_tab(this.current_folder().as_deref())
+                move || this.new_tab(this.current_folder().as_deref(), None)
             }),
         );
         add(
@@ -389,7 +588,7 @@ impl Window {
                 let this = this.clone();
                 move || {
                     if let Some(terminal) = this.current() {
-                        this.close_tab(&terminal);
+                        this.ask_close_tab(&terminal);
                     }
                 }
             }),
@@ -400,7 +599,7 @@ impl Window {
                 let this = this.clone();
                 move || {
                     if let Some(app) = this.window.application() {
-                        Window::new(&app, this.current_folder().as_deref())
+                        Window::new(&app, this.current_folder().as_deref(), None)
                             .window
                             .present();
                     }
@@ -500,6 +699,21 @@ impl Window {
     }
 }
 
+/// The question before closing, and what it says will end.
+fn question(running: &[String], window: bool) -> (String, String) {
+    let what = if window { "window" } else { "tab" };
+    let names = match running {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => "A program".to_owned(),
+    };
+    let verb = if running.len() > 1 { "are" } else { "is" };
+    (
+        format!("Close this {what}?"),
+        format!("{names} {verb} still running in it. Closing ends it."),
+    )
+}
+
 /// What a terminal's title is for the tab: the program's, or "Terminal".
 fn title_of(terminal: &Terminal) -> String {
     terminal
@@ -512,3 +726,92 @@ fn title_of(terminal: &Terminal) -> String {
 // `gdk` is for the clipboard's types when the bindings need them spelled out.
 #[allow(unused_imports)]
 use gdk as _;
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn the_question_names_what_would_end() {
+        let one = question(&["htop".to_owned()], true);
+        assert_eq!(one.0, "Close this window?");
+        assert_eq!(one.1, "htop is still running in it. Closing ends it.");
+        let two = question(&["vim".to_owned(), "make".to_owned()], false);
+        assert_eq!(two.0, "Close this tab?");
+        assert_eq!(
+            two.1,
+            "vim and make are still running in it. Closing ends it."
+        );
+    }
+
+    /// A process that is there and not a zombie.
+    fn alive(pid: i32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+        })
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn shell(window: &Window) -> Option<i32> {
+        window
+            .current()
+            .and_then(|terminal| tab::groups(&terminal))
+            .map(|(session, _)| session)
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn closing_one_of_two_windows_ends_its_shell_and_asks_first_when_a_program_runs() {
+        gtk::init().expect("a display");
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        let first = Window::new(&app, None, None);
+        let second = Window::new(&app, None, None);
+        first.window.present();
+        second.window.present();
+        until("both shells start", || {
+            shell(&first).is_some() && shell(&second).is_some()
+        });
+        let (gone, kept) = (
+            shell(&first).expect("a shell"),
+            shell(&second).expect("a shell"),
+        );
+        first.window.close();
+        until("the closed window's shell ends", || !alive(gone));
+        assert!(alive(kept), "the other window's shell ended too");
+
+        let terminal = second.current().expect("a tab");
+        // A new tab opens where the shell is, even when the shell doesn't say (no OSC 7 from a plain bash).
+        terminal.feed_child(b"cd /\n");
+        until("the shell's folder is read", || {
+            tab::folder(&terminal).as_deref() == Some(Path::new("/"))
+        });
+        terminal.feed_child(b"exec sleep 300\n");
+        until("sleep runs", || {
+            tab::running(&terminal).as_deref() == Some("sleep")
+        });
+        second.window.close();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(300) {
+            glib::MainContext::default().iteration(false);
+        }
+        assert_eq!(second.notebook.n_pages(), 1, "closed without asking");
+        // The yes.
+        second.closing.set(true);
+        second.window.close();
+        until("sleep ends with the window", || !alive(kept));
+    }
+}

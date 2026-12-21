@@ -34,6 +34,7 @@ fn main() -> glib::ExitCode {
     let daemon = std::env::args().any(|arg| arg == "--daemon");
     let apps = std::env::args().any(|arg| arg == "--apps");
     let clipboard = std::env::args().any(|arg| arg == "--clipboard");
+    let power = std::env::args().any(|arg| arg == "--power");
     let app = gtk::Application::builder()
         .application_id("org.autark.Launcher")
         .build();
@@ -68,20 +69,37 @@ fn main() -> glib::ExitCode {
         }
     });
     app.add_action(&toggle_clipboard);
+    // `--power` opens it on Log out (Super+Esc): Enter asks, Enter again logs out.
+    let ask_power = gio::SimpleAction::new("power", None);
+    ask_power.connect_activate({
+        let (app, get) = (app.downgrade(), get.clone());
+        move |_, _| {
+            let Some(app) = app.upgrade() else { return };
+            get(&app).show_power();
+        }
+    });
+    app.add_action(&ask_power);
     // Started hidden, the first activation is the daemon's own and shows nothing.
-    let skip = Cell::new(daemon || apps || clipboard);
+    let skip = Cell::new(daemon || apps || clipboard || power);
     app.connect_activate(move |app| {
         let launcher = get(app);
         if !skip.replace(false) {
             launcher.toggle();
         }
     });
-    if apps || clipboard {
+    if apps || clipboard || power {
         if let Err(err) = app.register(None::<&gio::Cancellable>) {
             eprintln!("launcher: {err}");
             return glib::ExitCode::FAILURE;
         }
-        app.activate_action(if clipboard { "clipboard" } else { "apps" }, None);
+        let action = if clipboard {
+            "clipboard"
+        } else if power {
+            "power"
+        } else {
+            "apps"
+        };
+        app.activate_action(action, None);
         if app.is_remote() {
             // The call goes out before this exits; the app is left as it is rather than torn down unrun.
             if let Some(connection) = app.dbus_connection()
@@ -130,6 +148,8 @@ struct Launcher {
     can_paste: bool,
     rows: RefCell<Vec<gtk::Box>>,
     selected: Cell<usize>,
+    /// The action picked once that asks before it runs (restart, shut down, log out): picked again, it runs.
+    armed: Cell<Option<actions::Action>>,
     /// The "esc" key in the field; Frost's capsule leaves it out.
     esc: gtk::Label,
     /// Frost's category chips, under the field once something is typed.
@@ -257,6 +277,7 @@ impl Launcher {
             can_paste: on_path("wtype"),
             rows: RefCell::default(),
             selected: Cell::new(0),
+            armed: Cell::new(None),
             esc,
             chips,
             frost: Cell::new(false),
@@ -575,6 +596,10 @@ impl Launcher {
             },
             0,
             Vec::new(),
+            self.window
+                .surface()
+                .and_then(|surface| WidgetExt::display(&self.window).monitor_at_surface(&surface))
+                .as_ref(),
         ));
     }
 
@@ -607,6 +632,7 @@ impl Launcher {
 
     /// The window is hidden: the view goes back to results, and the catcher goes.
     fn hidden(&self) {
+        self.armed.set(None);
         self.leave_clipboard();
         self.leave_apps();
         self.catcher.borrow_mut().take();
@@ -750,6 +776,10 @@ impl Launcher {
     /// on its own, so that what the history keeps and what is on the clipboard is the clean link, or after a question in a
     /// notification; `off` leaves it.
     fn arrived(self: &Rc<Self>, copy: clipboard::Incoming, latest: bool) -> Option<String> {
+        // A picture (or anything not text) copied after a link: a yes to the link's question must not overwrite it.
+        if latest && !matches!(copy, clipboard::Incoming::Text(_)) {
+            self.last_copy.replace(String::new());
+        }
         if latest
             && let clipboard::Incoming::Text(text) = &copy
             && let mode = url_clean::Settings::load().clean_url
@@ -972,6 +1002,15 @@ impl Launcher {
         self.entry.grab_focus();
     }
 
+    /// Opens the launcher with "Log out" typed, which puts that action first.
+    fn show_power(self: &Rc<Self>) {
+        if !self.is_open() {
+            self.toggle();
+        }
+        self.entry.set_text("Log out");
+        self.entry.set_position(-1);
+    }
+
     /// Back to results, as typing does.
     fn leave_apps(&self) {
         if !self.browsing.replace(false) {
@@ -1041,6 +1080,9 @@ impl Launcher {
 
     /// Builds the rows for what is typed. `keep` leaves the selection where it is, as when files turn up while one reads.
     fn render(self: &Rc<Self>, keep: bool) {
+        if !keep {
+            self.armed.set(None);
+        }
         let typed = !self.entry.text().trim().is_empty();
         let hits = if !shape(self.frost.get(), typed, self.showing()).results {
             // Frost's empty field is the field alone, as Spotlight's: nothing to open with Enter either.
@@ -1085,12 +1127,16 @@ impl Launcher {
         self.pointer.borrow_mut().rows_changed();
         *self.rows.borrow_mut() = rows;
         let count = hits.len();
-        *self.hits.borrow_mut() = hits;
-        self.select(if keep {
-            self.selected.get().min(count.saturating_sub(1))
+        let selected = if keep {
+            // The selected item, not its row number: files found late are put above the actions.
+            let at = self.selected.get();
+            search::follow(self.hits.borrow().get(at), &hits)
+                .unwrap_or(at.min(count.saturating_sub(1)))
         } else {
             0
-        });
+        };
+        *self.hits.borrow_mut() = hits;
+        self.select(selected);
         self.reshape();
     }
 
@@ -1159,12 +1205,23 @@ impl Launcher {
                 tile.upcast()
             }
         };
-        let title = gtk::Label::builder().label(&hit.title).xalign(0.0).build();
-        title.add_css_class("title");
-        let detail = gtk::Label::builder()
-            .label(&hit.detail)
+        let asked = match hit.target {
+            Target::Action(action) if self.armed.get() == Some(action) => Some(action),
+            _ => None,
+        };
+        // Cut short and held to a width: a long window title once stretched the panel across the screen.
+        let title = gtk::Label::builder()
+            .label(&hit.title)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(48)
+            .build();
+        title.add_css_class("title");
+        let detail = gtk::Label::builder()
+            .label(asked.map_or(hit.detail.as_str(), |action| action.question()))
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(64)
             .build();
         detail.add_css_class("detail");
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1177,6 +1234,7 @@ impl Launcher {
             Target::Insert { .. } if self.can_paste => "↵ paste",
             Target::Insert { .. } => "↵ copy",
             Target::Window(_) => "↵ switch",
+            Target::Action(_) if asked.is_some() => "↵ again",
             _ => "↵ open",
         }));
         open.add_css_class("open");
@@ -1308,13 +1366,17 @@ impl Launcher {
                 };
                 match clipboard::copy_text(&text) {
                     Ok(()) if self.can_paste => {
+                        let keys = windows::paste_keys(&self.index.borrow().front_app());
                         // Typed once the launcher has given the keyboard back.
-                        glib::timeout_add_local_once(std::time::Duration::from_millis(200), || {
-                            autark_common::launch::run_later(
-                                "launcher",
-                                &["wtype", "-M", "ctrl", "v", "-m", "ctrl"],
-                            );
-                        });
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(200),
+                            move || {
+                                let command: Vec<&str> = std::iter::once("wtype")
+                                    .chain(keys.iter().copied())
+                                    .collect();
+                                autark_common::launch::run_later("launcher", &command);
+                            },
+                        );
                     }
                     Ok(()) => {}
                     Err(err) => eprintln!("launcher: copying: {err}"),
@@ -1327,6 +1389,14 @@ impl Launcher {
             }
             Target::Action(action) => {
                 let action = *action;
+                if action.asks() && self.armed.get() != Some(action) {
+                    // Restart, Shut down and Log out ask first: the row says so, and Enter again runs it.
+                    self.armed.set(Some(action));
+                    drop(hits);
+                    self.render(true);
+                    return;
+                }
+                self.armed.set(None);
                 glib::spawn_future_local(async move {
                     if let Err(err) = action.run().await {
                         eprintln!("launcher: {}: {err}", action.title());
@@ -1550,7 +1620,10 @@ fn now_text() -> (String, String) {
             .map(|text| text.to_string())
             .unwrap_or_default()
     };
-    (format("%Y-%m-%d"), format("%H:%M"))
+    (
+        format("%Y-%m-%d"),
+        format(autark_common::hours::pattern(autark_common::hours::twelve())),
+    )
 }
 
 /// What was copied last, as text (a snippet's `{clipboard}`): nothing when it was an image or there is no history.

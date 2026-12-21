@@ -376,7 +376,7 @@ const GENERIC: &str = "\u{0}";
 
 /// A readable name for a cgroup: `app-gnome-google\x2dchrome-2219790.scope` is Google Chrome,
 /// from its desktop file when there is one.
-fn name_for(leaf: &str) -> (String, Option<String>) {
+pub(crate) fn name_for(leaf: &str) -> (String, Option<String>) {
     let unit = unescape(leaf);
     if unit.starts_with("session-") && unit.ends_with(".scope") {
         return ("Login session".to_owned(), None);

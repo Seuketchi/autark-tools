@@ -78,6 +78,12 @@ pub struct Clock {
     form: gtk::Revealer,
     hour: gtk::SpinButton,
     minute: gtk::SpinButton,
+    /// AM or PM, there with the 12-hour clock (then `hour` is 1 to 12).
+    half: gtk::ToggleButton,
+    twelve: bool,
+    /// The alarm the form is changing; none while it makes a new one.
+    editing: Cell<Option<u64>>,
+    save_button: gtk::Button,
     label: gtk::Entry,
     day_buttons: Vec<gtk::ToggleButton>,
     problem: gtk::Label,
@@ -187,15 +193,26 @@ impl Clock {
         // Alarm page.
         let alarm_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         alarm_list.add_css_class("alarms");
+        let twelve = autark_common::hours::twelve();
         let hour = spin(23.0, 7.0);
+        if twelve {
+            hour.set_range(1.0, 12.0);
+        }
         let minute = spin(59.0, 0.0);
         let colon = gtk::Label::new(Some(":"));
         colon.add_css_class("colon");
+        let half = gtk::ToggleButton::with_label("AM");
+        half.add_css_class("half");
+        half.set_valign(gtk::Align::Center);
+        half.set_tooltip_text(Some("AM or PM"));
+        half.connect_toggled(|half| half.set_label(if half.is_active() { "PM" } else { "AM" }));
+        half.set_visible(twelve);
         let clock_set = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         clock_set.set_halign(gtk::Align::Center);
         clock_set.append(&hour);
         clock_set.append(&colon);
         clock_set.append(&minute);
+        clock_set.append(&half);
         let label = gtk::Entry::builder()
             .placeholder_text("Label (optional)")
             .build();
@@ -335,6 +352,10 @@ impl Clock {
             form,
             hour,
             minute,
+            half,
+            twelve,
+            editing: Cell::new(None),
+            save_button: save.clone(),
             label,
             day_buttons,
             problem,
@@ -399,6 +420,7 @@ impl Clock {
         }
         // Escape shuts the new-alarm form, if it's open.
         clock.expire_once_alarms();
+        clock.renew_units();
         clock.refresh_alarms();
         clock.sync_timer();
         clock.keep_ticking();
@@ -428,9 +450,15 @@ impl Clock {
         let weak = Rc::downgrade(self);
         monitor.connect_changed(move |_, _, _, _| {
             if let Some(clock) = weak.upgrade() {
-                *clock.state.borrow_mut() = State::load();
+                let fresh = State::load();
+                // `autark-clock ring` switches a one-time alarm off once it has rung.
+                let alarms_changed = fresh.alarms != clock.state.borrow().alarms;
+                *clock.state.borrow_mut() = fresh;
                 clock.sync_timer();
                 clock.watch_from_state();
+                if alarms_changed {
+                    clock.refresh_alarms();
+                }
             }
         });
         *self.monitor.borrow_mut() = Some(monitor);
@@ -441,15 +469,67 @@ impl Clock {
     fn open_form(&self) {
         if let Ok(time) = glib::DateTime::now_local() {
             let next = time.add_minutes(1).unwrap_or(time);
-            self.hour.set_value(f64::from(next.hour()));
-            self.minute.set_value(f64::from(next.minute()));
+            self.set_form_time(next.hour() as u32, next.minute() as u32);
         }
         self.label.set_text("");
         self.problem.set_visible(false);
         for day in &self.day_buttons {
             day.set_active(false);
         }
+        self.editing.set(None);
+        self.save_button.set_label("Set alarm");
         self.form.set_reveal_child(true);
+    }
+
+    /// Opens the form on an alarm that is there, to change it.
+    fn edit_alarm(&self, id: u64) {
+        let Some(alarm) = self
+            .state
+            .borrow()
+            .alarms
+            .iter()
+            .find(|alarm| alarm.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.set_form_time(u32::from(alarm.hour), u32::from(alarm.minute));
+        self.label.set_text(&alarm.label);
+        self.problem.set_visible(false);
+        for (day, toggle) in DAYS.iter().zip(&self.day_buttons) {
+            toggle.set_active(alarm.days.iter().any(|d| d == day));
+        }
+        self.editing.set(Some(id));
+        self.save_button.set_label("Save");
+        self.form.set_reveal_child(true);
+    }
+
+    /// Puts `hour:minute` (0-23) in the form, as the clock setting shows hours.
+    fn set_form_time(&self, hour: u32, minute: u32) {
+        let (shown, pm) = form_hour(hour, self.twelve);
+        self.hour.set_value(f64::from(shown));
+        self.half.set_active(pm);
+        self.minute.set_value(f64::from(minute));
+    }
+
+    /// The hour the form says, 0-23.
+    fn chosen_hour(&self) -> u8 {
+        day_hour(
+            self.hour.value_as_int() as u32,
+            self.half.is_active(),
+            self.twelve,
+        ) as u8
+    }
+
+    /// Rewrites the units of alarms made by an older clock, so they too wake the laptop and ring when missed.
+    fn renew_units(&self) {
+        for alarm in &self.state.borrow().alarms {
+            if !schedule::up_to_date(alarm, &self.exe)
+                && let Err(error) = schedule::apply(alarm, &self.exe)
+            {
+                eprintln!("clock: {error}");
+            }
+        }
     }
 
     /// Today's date and the minute of the day, as the local clock has them.
@@ -474,10 +554,7 @@ impl Clock {
             .filter(|(_, toggle)| toggle.is_active())
             .map(|(day, _)| (*day).to_owned())
             .collect();
-        let (hour, minute) = (
-            self.hour.value_as_int() as u8,
-            self.minute.value_as_int() as u8,
-        );
+        let (hour, minute) = (self.chosen_hour(), self.minute.value_as_int() as u8);
         let date = if days.is_empty() {
             Self::date_for(hour, minute)
         } else {
@@ -487,7 +564,7 @@ impl Clock {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_millis() as u64);
         let alarm = Alarm {
-            id: millis,
+            id: self.editing.get().unwrap_or(millis),
             hour,
             minute,
             days,
@@ -501,8 +578,10 @@ impl Clock {
             self.problem.set_visible(true);
             return;
         }
+        self.editing.set(None);
         {
             let mut state = self.state.borrow_mut();
+            state.alarms.retain(|old| old.id != alarm.id);
             state.alarms.push(alarm);
             state.alarms.sort_by_key(|alarm| (alarm.hour, alarm.minute));
         }
@@ -553,7 +632,11 @@ impl Clock {
         }
         for alarm in alarms {
             let time = gtk::Label::builder()
-                .label(format!("{:02}:{:02}", alarm.hour, alarm.minute))
+                .label(autark_common::hours::hm(
+                    u32::from(alarm.hour),
+                    u32::from(alarm.minute),
+                    self.twelve,
+                ))
                 .xalign(0.0)
                 .build();
             time.add_css_class("alarm-time");
@@ -576,6 +659,10 @@ impl Clock {
                 .active(alarm.enabled)
                 .valign(gtk::Align::Center)
                 .build();
+            let change = gtk::Button::from_icon_name("document-edit-symbolic");
+            change.add_css_class("flat");
+            change.set_tooltip_text(Some("Edit"));
+            change.set_valign(gtk::Align::Center);
             let delete = gtk::Button::from_icon_name("user-trash-symbolic");
             delete.add_css_class("trash");
             delete.add_css_class("flat");
@@ -588,6 +675,7 @@ impl Clock {
             }
             row.append(&text);
             row.append(&switch);
+            row.append(&change);
             row.append(&delete);
             self.alarm_list.append(&row);
 
@@ -600,6 +688,14 @@ impl Clock {
                         clock.set_enabled(id, on);
                     }
                     glib::Propagation::Proceed
+                }
+            });
+            change.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(clock) = weak.upgrade() {
+                        clock.edit_alarm(id);
+                    }
                 }
             });
             delete.connect_clicked(move |_| {
@@ -888,6 +984,27 @@ impl Clock {
     }
 }
 
+/// An hour of the day (0-23) as the form shows it: itself, or 1-12 and whether it's PM.
+fn form_hour(hour: u32, twelve: bool) -> (u32, bool) {
+    if !twelve {
+        return (hour, false);
+    }
+    let shown = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    (shown, hour >= 12)
+}
+
+/// The hour of the day (0-23) the form says.
+fn day_hour(shown: u32, pm: bool, twelve: bool) -> u32 {
+    if twelve {
+        shown % 12 + if pm { 12 } else { 0 }
+    } else {
+        shown
+    }
+}
+
 /// Whether the clock has anything to tick for: a running stopwatch shows its hundredths, and a timer that isn't
 /// paused counts down (and is cleared a little after it rings).
 fn ticking(stopwatch_running: bool, timer: Option<&Timer>) -> bool {
@@ -914,6 +1031,20 @@ mod tests {
         };
         assert!(!ticking(false, Some(&paused)), "a paused timer shows still");
         assert!(ticking(true, Some(&paused)));
+    }
+
+    #[test]
+    fn the_form_shows_hours_as_the_clock_setting_says_and_reads_them_back() {
+        assert_eq!(form_hour(0, true), (12, false));
+        assert_eq!(form_hour(7, true), (7, false));
+        assert_eq!(form_hour(12, true), (12, true));
+        assert_eq!(form_hour(19, true), (7, true));
+        assert_eq!(form_hour(19, false), (19, false));
+        for hour in 0..24 {
+            let (shown, pm) = form_hour(hour, true);
+            assert_eq!(day_hour(shown, pm, true), hour);
+            assert_eq!(day_hour(hour, false, false), hour);
+        }
     }
 
     #[test]

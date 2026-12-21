@@ -303,9 +303,169 @@ fn leading_number(text: &str) -> Option<(f64, &str)> {
     Some((value, text[end..].trim_start()))
 }
 
+/// `1,000` as `1000`: a comma with a digit before it and three after, and no digit after those.
+fn drop_thousands(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .filter(|(at, c)| {
+            let grouping = **c == ','
+                && *at > 0
+                && chars[at - 1].is_ascii_digit()
+                && chars.len() >= at + 4
+                && chars[at + 1..at + 4].iter().all(char::is_ascii_digit)
+                && chars.get(at + 4).is_none_or(|next| !next.is_ascii_digit());
+            !grouping
+        })
+        .map(|(_, c)| *c)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Token {
+    Number(f64),
+    Op(char),
+    Open,
+    Close,
+}
+
+/// A sum split into numbers, operators and brackets; nothing if anything else is in it.
+fn tokens(text: &str) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            ' ' => {}
+            '0'..='9' | '.' => {
+                let mut end = at + 1;
+                while let Some(&(next_at, next)) = chars.peek() {
+                    if !(next.is_ascii_digit() || next == '.') {
+                        break;
+                    }
+                    end = next_at + 1;
+                    chars.next();
+                }
+                out.push(Token::Number(text[at..end].parse().ok()?));
+            }
+            '+' | '-' | '*' | '/' | '^' => out.push(Token::Op(c)),
+            'x' | '×' => out.push(Token::Op('*')),
+            '÷' => out.push(Token::Op('/')),
+            '(' => out.push(Token::Open),
+            ')' => out.push(Token::Close),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Reads a sum: + and - below * and /, below ^, below a sign and brackets.
+struct Sum<'a> {
+    tokens: &'a [Token],
+    at: usize,
+}
+
+impl Sum<'_> {
+    fn op(&mut self, ops: &[char]) -> Option<char> {
+        match self.tokens.get(self.at) {
+            Some(Token::Op(op)) if ops.contains(op) => {
+                self.at += 1;
+                Some(*op)
+            }
+            _ => None,
+        }
+    }
+
+    fn sum(&mut self) -> Option<f64> {
+        let mut value = self.product()?;
+        while let Some(op) = self.op(&['+', '-']) {
+            let next = self.product()?;
+            value = if op == '+' {
+                value + next
+            } else {
+                value - next
+            };
+        }
+        Some(value)
+    }
+
+    fn product(&mut self) -> Option<f64> {
+        let mut value = self.power()?;
+        while let Some(op) = self.op(&['*', '/']) {
+            let next = self.power()?;
+            if op == '/' && next == 0.0 {
+                return None;
+            }
+            value = if op == '*' {
+                value * next
+            } else {
+                value / next
+            };
+        }
+        Some(value)
+    }
+
+    fn power(&mut self) -> Option<f64> {
+        let base = self.single()?;
+        if self.op(&['^']).is_some() {
+            return Some(base.powf(self.power()?));
+        }
+        Some(base)
+    }
+
+    fn single(&mut self) -> Option<f64> {
+        if let Some(sign) = self.op(&['+', '-']) {
+            let value = self.single()?;
+            return Some(if sign == '-' { -value } else { value });
+        }
+        match *self.tokens.get(self.at)? {
+            Token::Number(value) => {
+                self.at += 1;
+                Some(value)
+            }
+            Token::Open => {
+                self.at += 1;
+                let value = self.sum()?;
+                if self.tokens.get(self.at) != Some(&Token::Close) {
+                    return None;
+                }
+                self.at += 1;
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What a sum such as `12*8` or `(2 + 3) × 4` comes to: + - * / ^ and brackets, with `x`, `×` and `÷` too. Nothing for a
+/// lone number, a division by nothing, or anything that is not a sum.
+pub fn calculate(query: &str) -> Option<Conversion> {
+    let typed = query.trim();
+    let tokens = tokens(&drop_thousands(typed))?;
+    // A sum has an operator after a number or a bracket; `-5` alone is a number.
+    if !tokens
+        .windows(2)
+        .any(|pair| matches!(pair, [Token::Number(_) | Token::Close, Token::Op(_)]))
+    {
+        return None;
+    }
+    let mut sum = Sum {
+        tokens: &tokens,
+        at: 0,
+    };
+    let value = sum.sum()?;
+    if sum.at != tokens.len() || !value.is_finite() {
+        return None;
+    }
+    Some(Conversion {
+        answer: number(value),
+        detail: format!("{typed} ="),
+    })
+}
+
 /// What `query` converts to, if it is a conversion.
 pub fn convert(query: &str) -> Option<Conversion> {
-    let query = query.trim().to_lowercase();
+    let query = drop_thousands(&query.trim().to_lowercase());
     let (value, rest) = leading_number(&query)?;
     let (from, to) = [" in ", " to ", " as ", " into ", "->", "=", "→"]
         .iter()
@@ -333,6 +493,32 @@ mod tests {
 
     fn answer(query: &str) -> Option<String> {
         convert(query).map(|c| c.answer)
+    }
+
+    #[test]
+    fn a_thousands_comma_is_read_as_part_of_the_number() {
+        assert_eq!(answer("1,000 km to mi").as_deref(), Some("621.371 mi"));
+        assert_eq!(answer("1,000,000 g to kg").as_deref(), Some("1000 kg"));
+    }
+
+    #[test]
+    fn sums_are_worked_out() {
+        let sum = |query: &str| calculate(query).map(|c| c.answer);
+        assert_eq!(sum("12*8").as_deref(), Some("96"));
+        assert_eq!(sum("2 + 3 * 4").as_deref(), Some("14"));
+        assert_eq!(sum("(2+3)*4").as_deref(), Some("20"));
+        assert_eq!(sum("10 / 4").as_deref(), Some("2.5"));
+        assert_eq!(sum("2^10").as_deref(), Some("1024"));
+        assert_eq!(sum("-3 + 1").as_deref(), Some("-2"));
+        assert_eq!(sum("1,200 x 3").as_deref(), Some("3600"));
+        assert_eq!(sum("7 ÷ 2").as_deref(), Some("3.5"));
+        // A plain number, a word, half a sum and a division by nothing are not sums.
+        assert_eq!(sum("42"), None);
+        assert_eq!(sum("-5"), None);
+        assert_eq!(sum("c++"), None);
+        assert_eq!(sum("12*"), None);
+        assert_eq!(sum("1/0"), None);
+        assert_eq!(sum("lock"), None);
     }
 
     #[test]

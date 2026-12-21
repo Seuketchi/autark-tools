@@ -11,7 +11,8 @@
 #   blur            the same on a striped wallpaper, to see what the blur does (BLUR=0 turns Wayfire's blur off)
 #   launcher        the launcher, empty
 #   launcher-typed  the launcher after typing "te"
-#   notify          one notification banner;  notify-stack: three from one app
+#   notify          one notification banner;  notify-stack: three from one app;  notify-picture: one with a picture sent as data
+#                   (a chat avatar's way, the image-data hint) and a Reply button
 #   osd             the key HUD (autark-osd preview; ARGS='volume 60' is the default, see `autark-osd preview`; ARGS2= is a second press)
 #   settings        the Settings window (ARGS=... is given to it, for an app that takes a pane or a page)
 #   app             any app window: APP=autark-files (the binary's name) and ARGS='...' for what it is given
@@ -63,7 +64,7 @@ mode=${2:-light}
 [ "$surface" != -h ] && [ "$surface" != --help ] || usage 0
 case $mode in light | dark | auto) ;; *) usage ;; esac
 case $surface in
-  wall | bar | dock | desktop | blur | launcher | launcher-typed | notify | notify-stack | osd | settings | app | gallery | lock) ;;
+  wall | bar | dock | desktop | blur | launcher | launcher-typed | notify | notify-stack | notify-picture | osd | settings | app | gallery | lock) ;;
   *)
     echo "shoot.sh: unknown surface '$surface'" >&2
     usage
@@ -183,7 +184,7 @@ case $surface in
     sleep 1
     [ "$surface" = launcher ] || wf type te
     ;;
-  notify | notify-stack)
+  notify | notify-stack | notify-picture)
     session_run autark-notifyd
     # The daemon takes the bus name a moment after it starts.
     i=0
@@ -197,6 +198,13 @@ case $surface in
       sleep 0.1
     done
     notify Files folder "Download finished" "report.pdf is ready in Downloads"
+    if [ "$surface" = notify-picture ]; then
+      # A 48x48 RGBA picture, a diagonal gradient, as the image-data hint carries it.
+      pixels=$(python3 -I -c 'print(", ".join("byte 0x%02x" % v for y in range(48) for x in range(48) for v in (40 + 4 * x, 90, 200 - 3 * y, 255)))')
+      gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications \
+        --method org.freedesktop.Notifications.Notify Chat 0 '' "Ada" "Are we still on for lunch?" '["reply", "Reply"]' \
+        "{\"image-data\": <(48, 48, 192, true, 8, 4, [$pixels])>}" 30000 >/dev/null
+    fi
     if [ "$surface" = notify-stack ]; then
       notify Files folder "Download finished" "photos.zip is ready in Downloads"
       notify Files folder "Download finished" "notes.txt is ready in Downloads"

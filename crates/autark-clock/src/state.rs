@@ -24,6 +24,18 @@ pub struct Alarm {
     pub enabled: bool,
 }
 
+impl Alarm {
+    /// Whether ringing now, on `today` (`2026-10-20`) at `now_minutes` past midnight, is late: the laptop was off or
+    /// asleep at the alarm's time and it rings as it comes back. A couple of minutes' slack is on time.
+    pub fn missed(&self, today: &str, now_minutes: u32) -> bool {
+        if self.date.as_deref().is_some_and(|date| date != today) {
+            return true;
+        }
+        let set = u32::from(self.hour) * 60 + u32::from(self.minute);
+        (now_minutes + 24 * 60 - set) % (24 * 60) > 2
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Timer {
@@ -242,6 +254,35 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alarm_that_rings_late_was_missed() {
+        let daily = Alarm {
+            hour: 7,
+            minute: 5,
+            ..Alarm::default()
+        };
+        assert!(!daily.missed("2026-10-20", 7 * 60 + 5));
+        assert!(
+            !daily.missed("2026-10-20", 7 * 60 + 6),
+            "a minute late is on time"
+        );
+        assert!(
+            daily.missed("2026-10-20", 8 * 60),
+            "rang as the laptop woke"
+        );
+        let near_midnight = Alarm {
+            hour: 23,
+            minute: 59,
+            ..Alarm::default()
+        };
+        assert!(!near_midnight.missed("2026-10-21", 0));
+        let once = Alarm {
+            date: Some("2026-10-19".into()),
+            ..daily.clone()
+        };
+        assert!(once.missed("2026-10-20", 7 * 60 + 5), "a day late");
+    }
 
     #[test]
     fn state_round_trips_and_an_empty_file_is_a_clean_start() {

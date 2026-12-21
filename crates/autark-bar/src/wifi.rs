@@ -7,6 +7,7 @@ mod network_manager;
 use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::stream::{Fuse, LocalBoxStream};
@@ -43,8 +44,43 @@ pub struct Network {
 pub enum Update {
     Status(Wifi),
     Networks(Vec<Network>),
+    /// Joining this network (by name) has started.
+    Joining(String),
     /// Joining this network failed.
-    Failed(String),
+    Failed(Failed),
+    /// The backend stopped: nothing it said can be trusted until it is back.
+    Lost,
+}
+
+/// The network that last failed to join: its id to ask for the password under its row, its name to say so.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failed {
+    pub id: String,
+    pub name: String,
+}
+
+/// Why a backend's run ended.
+#[derive(Debug, PartialEq)]
+pub enum Ended {
+    /// Its service isn't running.
+    NotRunning,
+    /// It runs, but has no Wi-Fi device (yet).
+    NoDevice,
+    /// The bar is done with it.
+    Closed,
+}
+
+/// The first wait before a backend is started again, and the longest.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// The wait before the next start: doubled while starts keep failing, back to the first after a run that lasted.
+fn next_wait(wait: Duration, ran_for: Duration) -> Duration {
+    if ran_for >= LONGEST_WAIT {
+        FIRST_WAIT
+    } else {
+        (wait * 2).min(LONGEST_WAIT)
+    }
 }
 
 pub enum Command {
@@ -54,6 +90,10 @@ pub enum Command {
         passphrase: Option<String>,
     },
     SetPowered(bool),
+    /// Forgets a network joined before, with its saved password.
+    Forget {
+        id: String,
+    },
 }
 
 /// A change notification the backends wait on; `never()` stands in when there's nothing to watch.
@@ -72,8 +112,10 @@ fn never() -> Changes {
 pub struct State {
     status: Wifi,
     networks: Vec<Network>,
-    /// The network that last failed to join, until something connects.
-    failed: Option<String>,
+    /// The network that last failed to join, until something connects or another join starts.
+    failed: Option<Failed>,
+    /// The network being joined, until it is joined or fails.
+    joining: Option<String>,
 }
 
 #[derive(Clone)]
@@ -87,15 +129,28 @@ pub fn source() -> Source {
     let state = Shared::new(State::default());
     let (commands, received_commands) = async_channel::unbounded();
     let (updates, received) = async_channel::unbounded();
+    // A hiccup (iwd restarting, a network gone while it is read, no device yet) ends a run; the next one starts after
+    // a short wait, so the tile comes back without a new login.
     glib::spawn_future_local(async move {
-        match iwd::run(updates.clone(), received_commands.clone()).await {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(err) = network_manager::run(updates, received_commands).await {
-                    eprintln!("wifi: NetworkManager: {err}");
+        let mut wait = FIRST_WAIT;
+        loop {
+            let started = Instant::now();
+            let ended = match iwd::run(updates.clone(), received_commands.clone()).await {
+                Ok(Ended::NotRunning) => {
+                    network_manager::run(updates.clone(), received_commands.clone()).await
                 }
+                other => other,
+            };
+            match ended {
+                Ok(Ended::Closed) => return,
+                Ok(_) => {}
+                Err(err) => eprintln!("wifi: {err}"),
             }
-            Err(err) => eprintln!("wifi: iwd: {err}"),
+            if updates.send(Update::Lost).await.is_err() {
+                return;
+            }
+            wait = next_wait(wait, started.elapsed());
+            glib::timeout_future(wait).await;
         }
     });
     glib::spawn_future_local({
@@ -103,16 +158,7 @@ pub fn source() -> Source {
         async move {
             let mut current = State::default();
             while let Ok(update) = received.recv().await {
-                match update {
-                    Update::Status(status) => {
-                        if matches!(status, Wifi::Connected { .. }) {
-                            current.failed = None;
-                        }
-                        current.status = status;
-                    }
-                    Update::Networks(networks) => current.networks = networks,
-                    Update::Failed(name) => current.failed = Some(name),
-                }
+                current.apply(update);
                 state.set(current.clone());
             }
             // The backend has stopped, so what's shown can't be trusted.
@@ -126,6 +172,39 @@ impl State {
     pub fn status(&self) -> &Wifi {
         &self.status
     }
+
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Status(status) => {
+                if matches!(status, Wifi::Connected { .. }) {
+                    self.failed = None;
+                }
+                self.status = status;
+            }
+            Update::Networks(networks) => self.networks = networks,
+            Update::Joining(name) => {
+                self.failed = None;
+                self.joining = Some(name);
+            }
+            Update::Failed(failed) => {
+                self.joining = None;
+                self.failed = Some(failed);
+            }
+            Update::Lost => *self = State::default(),
+        }
+        // Joined: whatever was being joined is done.
+        if let Wifi::Connected { name, .. } = &self.status
+            && self.joining.as_ref() == Some(name)
+        {
+            self.joining = None;
+        }
+    }
+}
+
+/// Whether the list is to be built again: not while the password field is open under a row, since rebuilding moves
+/// the focus back into the field and GTK selects its text, so the next key would replace what was typed.
+fn rebuild_list(shown: Option<&[Network]>, found: &[Network], typing: bool) -> bool {
+    !typing && shown != Some(found)
 }
 
 impl Source {
@@ -171,11 +250,18 @@ pub fn panel(source: &Source) -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
     // Frost groups the rows in a card; Linen has no rule for it.
     list.add_css_class("card");
+    // A long list scrolls instead of running off the screen.
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(LIST_HEIGHT)
+        .child(&list)
+        .build();
     let networks = gtk::Box::new(gtk::Orientation::Vertical, 10);
     networks.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     networks.append(&menu::caption("Networks"));
     networks.append(&message);
-    networks.append(&list);
+    networks.append(&scroller);
 
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
     panel.append(&header);
@@ -183,39 +269,69 @@ pub fn panel(source: &Source) -> gtk::Box {
 
     let join = Join::new(commands.clone());
     let shown = RefCell::new(None::<Vec<Network>>);
+    let rows: Rows = Rc::default();
+    let last_failed = RefCell::new(None::<Failed>);
     source.state.watch(&panel, move |_, state| {
         syncing.set(true);
         power.set_active(state.status != Wifi::Off);
         syncing.set(false);
         networks.set_visible(state.status != Wifi::Off);
-        message.set_visible(state.failed.is_some());
-        if let Some(name) = &state.failed {
-            message.set_label(&format!("Couldn't join {name}"));
+        let note = match (&state.joining, &state.failed) {
+            (Some(name), _) => Some(format!("Connecting to {name}…")),
+            (None, Some(failed)) => Some(format!("Couldn't join {}", failed.name)),
+            (None, None) => None,
+        };
+        message.set_visible(note.is_some());
+        if let Some(note) = note {
+            message.set_label(&note);
         }
         let mut shown = shown.borrow_mut();
-        if shown.as_ref() != Some(&state.networks) {
-            show_networks(&list, &state.networks, &join, &commands);
+        if rebuild_list(shown.as_deref(), &state.networks, join.is_typing()) {
+            show_networks(&list, &state.networks, &join, &commands, &rows);
             *shown = Some(state.networks.clone());
+        }
+        // A join that failed: ask for the password under its row (a saved one may have changed), once per failure.
+        if *last_failed.borrow() != state.failed {
+            last_failed.replace(state.failed.clone());
+            if let Some(failed) = &state.failed
+                && let Some((row, network)) = rows
+                    .borrow()
+                    .iter()
+                    .find(|(_, network)| network.id == failed.id)
+                && network.secured
+            {
+                join.show_after(row, network, true);
+            }
         }
     });
     panel
 }
+
+/// The rows shown, with the network each is for.
+type Rows = Rc<RefCell<Vec<(gtk::Button, Network)>>>;
+
+/// The tallest the list grows before it scrolls.
+const LIST_HEIGHT: i32 = 360;
 
 fn show_networks(
     list: &gtk::Box,
     found: &[Network],
     join: &Join,
     commands: &async_channel::Sender<Command>,
+    rows: &Rows,
 ) {
     join.detach();
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
+    rows.borrow_mut().clear();
     for network in found {
         let row = network_row(network);
         list.append(&row);
+        rows.borrow_mut().push((row.clone(), network.clone()));
+        // Put back under its row as it was, without taking the focus (which would select what was typed).
         if join.is_for(&network.id) {
-            join.show_after(&row, &network.id);
+            join.show_after(&row, network, false);
         }
         let (network, join, commands) = (network.clone(), join.clone(), commands.clone());
         row.connect_clicked(move |row| {
@@ -223,7 +339,7 @@ fn show_networks(
                 return;
             }
             if network.secured && !network.known {
-                join.show_after(row, &network.id);
+                join.show_after(row, &network, true);
             } else {
                 let _ = commands.try_send(Command::Connect {
                     id: network.id.clone(),
@@ -258,11 +374,13 @@ fn network_row(network: &Network) -> gtk::Button {
     row
 }
 
-/// The password field shown under a secured network that hasn't been joined before.
+/// The password field shown under a secured network that hasn't been joined before, or whose join failed; for one
+/// joined before it has Forget too.
 #[derive(Clone)]
 struct Join {
     widget: gtk::Box,
     entry: gtk::PasswordEntry,
+    forget: gtk::Button,
     network: Rc<RefCell<Option<String>>>,
 }
 
@@ -275,15 +393,30 @@ impl Join {
         entry.set_placeholder_text(Some("Password"));
         let button = gtk::Button::with_label("Join");
         button.add_css_class("join");
+        let forget = gtk::Button::with_label("Forget");
+        forget.add_css_class("join");
+        forget.set_tooltip_text(Some("Forget this network and its saved password"));
         let widget = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         widget.add_css_class("join-row");
         widget.append(&entry);
         widget.append(&button);
+        widget.append(&forget);
         let join = Self {
             widget,
             entry,
+            forget,
             network: Rc::default(),
         };
+        join.forget.connect_clicked({
+            let (join, commands) = (join.clone(), commands.clone());
+            move |_| {
+                if let Some(id) = join.network.borrow_mut().take() {
+                    let _ = commands.try_send(Command::Forget { id });
+                }
+                join.entry.set_text("");
+                join.detach();
+            }
+        });
         let submit = {
             let join = join.clone();
             move || {
@@ -313,15 +446,27 @@ impl Join {
         self.network.borrow().as_deref() == Some(id)
     }
 
-    fn show_after(&self, row: &gtk::Button, id: &str) {
+    /// Whether the field is open under a row and has the keyboard.
+    fn is_typing(&self) -> bool {
+        self.widget.parent().is_some()
+            && self
+                .entry
+                .state_flags()
+                .contains(gtk::StateFlags::FOCUS_WITHIN)
+    }
+
+    fn show_after(&self, row: &gtk::Button, network: &Network, focus: bool) {
         self.detach();
-        if !self.is_for(id) {
+        if !self.is_for(&network.id) {
             self.entry.set_text("");
-            *self.network.borrow_mut() = Some(id.to_owned());
+            *self.network.borrow_mut() = Some(network.id.clone());
         }
+        self.forget.set_visible(network.known);
         if let Some(list) = row.parent().and_downcast::<gtk::Box>() {
             list.insert_child_after(&self.widget, Some(row));
-            self.entry.grab_focus();
+            if focus {
+                self.entry.grab_focus();
+            }
         }
     }
 
@@ -427,4 +572,76 @@ fn sorted(mut networks: Vec<Network>) -> Vec<Network> {
     let mut seen = std::collections::HashSet::new();
     networks.retain(|network| seen.insert(network.name.clone()));
     networks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(id: &str) -> Network {
+        Network {
+            id: id.into(),
+            name: id.into(),
+            bars: 2,
+            secured: true,
+            known: false,
+            connected: false,
+        }
+    }
+
+    #[test]
+    fn the_list_is_left_alone_while_a_password_is_typed_so_a_scan_cannot_wipe_it() {
+        let before = [net("a")];
+        let after = [net("a"), net("b")];
+        assert!(rebuild_list(None, &before, false));
+        assert!(rebuild_list(Some(&before), &after, false));
+        assert!(!rebuild_list(Some(&before), &before, false));
+        // Typing: a scan's new list waits until the field is closed.
+        assert!(!rebuild_list(Some(&before), &after, true));
+    }
+
+    #[test]
+    fn joining_says_connecting_until_it_is_joined_or_fails() {
+        let mut state = State::default();
+        state.apply(Update::Joining("Cafe".into()));
+        assert_eq!(state.joining.as_deref(), Some("Cafe"));
+        state.apply(Update::Status(Wifi::Connected {
+            name: "Cafe".into(),
+            bars: 3,
+        }));
+        assert_eq!(state.joining, None);
+        let failed = Failed {
+            id: "/net/1".into(),
+            name: "Home".into(),
+        };
+        state.apply(Update::Joining("Home".into()));
+        state.apply(Update::Failed(failed.clone()));
+        assert_eq!(state.joining, None);
+        assert_eq!(state.failed, Some(failed));
+        // Trying again clears the old failure.
+        state.apply(Update::Joining("Home".into()));
+        assert_eq!(state.failed, None);
+    }
+
+    #[test]
+    fn a_lost_backend_shows_nothing_until_it_is_back() {
+        let mut state = State::default();
+        state.apply(Update::Status(Wifi::Disconnected));
+        state.apply(Update::Networks(vec![net("a")]));
+        state.apply(Update::Lost);
+        assert!(state == State::default());
+        assert!(state.status == Wifi::Unavailable);
+    }
+
+    #[test]
+    fn a_failing_backend_is_started_again_less_and_less_often_and_at_once_after_a_long_run() {
+        let short = Duration::from_millis(10);
+        assert_eq!(next_wait(FIRST_WAIT, short), FIRST_WAIT * 2);
+        assert_eq!(next_wait(LONGEST_WAIT, short), LONGEST_WAIT);
+        assert_eq!(next_wait(Duration::from_secs(40), short), LONGEST_WAIT);
+        assert_eq!(
+            next_wait(LONGEST_WAIT, Duration::from_secs(3600)),
+            FIRST_WAIT
+        );
+    }
 }

@@ -14,6 +14,8 @@ pub struct Window {
     pub title: String,
     /// The window that has the keyboard now (else, by focus time, the one used last).
     pub frontmost: bool,
+    /// When it last had the keyboard, in Wayfire's clock; 0 when not known.
+    pub last_focus: i64,
 }
 
 /// The windows people see, from `window-rules/list-views`: mapped toplevels (the bar, the dock and the launcher are not).
@@ -32,6 +34,7 @@ pub fn parse(views: &serde_json::Value) -> Vec<Window> {
                     pid: u32::try_from(view["pid"].as_i64()?).ok()?,
                     title: view["title"].as_str().unwrap_or_default().to_owned(),
                     frontmost: false,
+                    last_focus: view["last-focus-timestamp"].as_i64().unwrap_or(0),
                 },
                 view["activated"].as_bool().unwrap_or(false),
                 view["last-focus-timestamp"].as_i64().unwrap_or(0),

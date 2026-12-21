@@ -75,7 +75,7 @@ The plain run builds nothing. It moves each Autark program it finds in `~/.local
 
 `--rollback` puts the moved copies back, points the files it changed back at `~/.local/bin`, removes the files that run created, and disables what it enabled. Anything you changed since is left alone and listed. Backups are kept until you delete them.
 
-Not installed anywhere by it: `autark-init`, the build tool `autark-splash-font`, and `autark-netpolicy` (a root firewall daemon: install it by hand, on purpose). The helpers that only root runs go to `/usr/libexec`.
+Not installed anywhere by it: `autark-init`, the build tool `autark-splash-font`, `./install.sh --root` installs `autark-netpolicy` (the per-app firewall, a root daemon that fails closed) but does not enable it: turn it on with `systemctl enable --now autark-netpolicy`. The helpers that only root runs go to `/usr/libexec`.
 
 ### The root pieces
 

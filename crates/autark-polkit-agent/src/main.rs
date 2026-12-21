@@ -4,7 +4,7 @@
 //! no idle timer and stays as long as the session does.
 //!
 //! `autark-polkit-agent preview [--error]`: the dialog for a made-up request, with no bus and no helper, for looking at
-//! it; `--error` shows it after a wrong password. Cancel or Escape closes it.
+//! it; `--error` shows it after a wrong password, `--failed` after polkit's helper failed. Cancel or Escape closes it.
 //!
 //! See docs/polkit-agent.md.
 
@@ -18,14 +18,24 @@ use zeroize::Zeroizing;
 
 mod dialog;
 
+/// How long a failure of polkit's helper stays in the dialog when nobody closes it.
+const SHOW_FAILURE: std::time::Duration = std::time::Duration::from_secs(8);
+
 use dialog::{Dialog, Reply, Shown};
 
 /// What an authentication's thread tells the dialog.
 enum Event {
-    Ask { prompt: String, echo: bool },
-    Say { text: String, error: bool },
+    Ask {
+        prompt: String,
+        echo: bool,
+    },
+    Say {
+        text: String,
+        error: bool,
+    },
     Retry(Retry),
-    Done,
+    /// It is over; with why, when the helper failed and the person should hear it.
+    Done(Option<String>),
 }
 
 /// The dialog, as an authentication's thread sees it: events go to the main thread, answers come back. A closed
@@ -72,11 +82,14 @@ async fn show(dialog: &Rc<Dialog>, request: Request) {
         closer.close();
     });
     let replies = answer.clone();
+    // Closed when the person cancels, so a failure shown to them can be put away at once.
+    let (gone, put_away) = async_channel::bounded::<()>(1);
     dialog.open(
         &Shown {
             icon: &request.icon_name,
             message: &request.message,
             action_id: &request.action_id,
+            asker: request.asker.as_deref(),
             user: &request.user,
         },
         move |reply| match reply {
@@ -85,6 +98,7 @@ async fn show(dialog: &Rc<Dialog>, request: Request) {
             }
             Reply::Cancel => {
                 replies.close();
+                gone.close();
             }
         },
     );
@@ -92,15 +106,26 @@ async fn show(dialog: &Rc<Dialog>, request: Request) {
     std::thread::spawn(move || {
         let mut ui = DialogUi { events, answers };
         let outcome = request.authenticate(&mut ui);
+        let failed = match &outcome {
+            Outcome::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
         request.finish(outcome);
-        let _ = done.send_blocking(Event::Done);
+        let _ = done.send_blocking(Event::Done(failed));
     });
     while let Ok(event) = heard.recv().await {
         match event {
             Event::Ask { prompt, echo } => dialog.ask(&prompt, echo),
             Event::Say { text, error } => dialog.say(&text, error),
             Event::Retry(why) => dialog.retry(why),
-            Event::Done => break,
+            Event::Done(failed) => {
+                if failed.is_some() {
+                    // The helper failed: said in the dialog, not closed without a word. It goes on Cancel or by itself.
+                    dialog.failed();
+                    let _ = glib::future_with_timeout(SHOW_FAILURE, put_away.recv()).await;
+                }
+                break;
+            }
         }
     }
     answer.close();
@@ -151,10 +176,11 @@ fn run() -> Result<(), String> {
 /// The dialog for a made-up request, with nothing behind it.
 fn preview(args: &[String]) -> Result<(), String> {
     gtk::init().map_err(|error| format!("no display: {error}"))?;
-    let error = match args {
-        [] => false,
-        [flag] if flag == "--error" => true,
-        _ => return Err("usage: autark-polkit-agent preview [--error]".to_owned()),
+    let (error, failed) = match args {
+        [] => (false, false),
+        [flag] if flag == "--error" => (true, false),
+        [flag] if flag == "--failed" => (false, true),
+        _ => return Err("usage: autark-polkit-agent preview [--error | --failed]".to_owned()),
     };
     // SAFETY: getuid has no failure and touches no memory.
     let user = agent::user_name(unsafe { libc::getuid() }).unwrap_or_else(|| "you".to_owned());
@@ -166,6 +192,7 @@ fn preview(args: &[String]) -> Result<(), String> {
             icon: "",
             message: "Authentication is required to connect a VPN",
             action_id: "org.autark.vpn.connect",
+            asker: Some("autark-settings (process 4242)"),
             user: &user,
         },
         move |reply| {
@@ -178,6 +205,9 @@ fn preview(args: &[String]) -> Result<(), String> {
     if error {
         dialog.retry(Retry::Failed);
     }
+    if failed {
+        dialog.failed();
+    }
     main_loop.run();
     Ok(())
 }
@@ -187,7 +217,7 @@ fn main() {
     let result = match args.first().map(String::as_str) {
         Some("preview") => preview(&args[1..]),
         None => run(),
-        Some(_) => Err("usage: autark-polkit-agent [preview [--error]]".to_owned()),
+        Some(_) => Err("usage: autark-polkit-agent [preview [--error | --failed]]".to_owned()),
     };
     if let Err(error) = result {
         eprintln!("autark-polkit-agent: {error}");

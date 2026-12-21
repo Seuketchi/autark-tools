@@ -41,7 +41,7 @@ trait AgentManager {
     fn register_agent(&self, agent: &zbus::ObjectPath<'_>, capability: &str) -> zbus::Result<()>;
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub adapter: Option<Radio>,
     /// Paired, by name.
@@ -50,7 +50,7 @@ pub struct Snapshot {
     pub nearby: Vec<Gadget>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Radio {
     pub path: OwnedObjectPath,
     /// What other devices see this laptop called.
@@ -59,7 +59,7 @@ pub struct Radio {
     pub discovering: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Gadget {
     pub path: OwnedObjectPath,
     pub name: String,
