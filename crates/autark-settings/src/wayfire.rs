@@ -468,20 +468,6 @@ impl Ini {
         line.split_once('=').map(|(key, _)| key.trim())
     }
 
-    /// The keys set in a section, in order.
-    pub fn keys(&self, section: &str) -> Vec<String> {
-        let mut inside = false;
-        let mut keys = Vec::new();
-        for line in &self.lines {
-            if let Some(name) = Self::section_of(line) {
-                inside = name == section;
-            } else if inside && let Some(key) = Self::key_of(line) {
-                keys.push(key.to_owned());
-            }
-        }
-        keys
-    }
-
     /// Every option as (section, key, value), in file order. A value that runs over several lines (a trailing `\`) is
     /// joined into one, and comments are cut off, as `list` reads them.
     pub fn entries(&self) -> Vec<(String, String, String)> {
