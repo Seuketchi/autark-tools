@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use serde_json::Value;
 
-use super::network::{dns_mode, resolved_config};
+use super::network::{dns_mode, local_encryption, resolved_config};
 use crate::{privileged, ui};
 
 const TLS: [(&str, &str); 3] = [
@@ -61,10 +61,12 @@ pub fn build() -> gtk::Widget {
         .get("DNSOverTLS")
         .map(String::as_str)
         .unwrap_or("no");
-    network.append(&ui::row(
-        "Encrypted DNS",
-        Some("Lookups can't be read or changed on the way"),
-        &ui::choice(&TLS, tls, {
+    let unbound = std::fs::read_to_string("/etc/unbound/unbound.conf").unwrap_or_default();
+    // Lookups that go to Autark's blocker on this laptop are encrypted by it, whatever resolved's switch says.
+    let blocker = local_encryption(&config_now, &unbound);
+    let encrypted: gtk::Widget = match blocker {
+        Some(text) => ui::value(text).upcast(),
+        None => ui::choice(&TLS, tls, {
             let status = status.clone();
             move |choice| {
                 if choice == "yes" && dns_mode().0 == "network" {
@@ -74,7 +76,13 @@ pub fn build() -> gtk::Widget {
                 }
                 privileged::apply(&status.clone(), "change whether DNS is encrypted", &["resolved-tls", choice], None, &status, |_| {});
             }
-        }),
+        })
+        .upcast(),
+    };
+    network.append(&ui::row(
+        "Encrypted DNS",
+        Some("Lookups can't be read or changed on the way"),
+        &encrypted,
     ));
     let announcing = config_now.get("LLMNR").is_none_or(|value| value != "no")
         || config_now

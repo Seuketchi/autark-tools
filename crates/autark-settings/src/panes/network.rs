@@ -204,10 +204,19 @@ fn first_ipv4(detail: &Value) -> Option<(String, Option<String>)> {
     ))
 }
 
+const RESOLVED_DIR: &str = "/etc/systemd/resolved.conf.d";
+/// Settings' own drop-in: today's name, which sorts after the blocker's, then the name it had before.
+const OURS: [&str; 2] = ["zzz-autark-settings.conf", "zz-autark-settings.conf"];
+/// The system's drop-in that sends every lookup to the local unbound, which blocks ads and trackers.
+const BLOCKER: &str = "zz-autark-unbound.conf";
+const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf";
+/// Keys whose value is a list: a non-empty line adds to it, an empty one clears it.
+const LIST_KEYS: [&str; 3] = ["DNS", "FallbackDNS", "Domains"];
+
 /// The DNS settings in effect: every file in `resolved.conf.d` in order, later files winning, as systemd reads them.
 pub fn resolved_config() -> BTreeMap<String, String> {
     let mut files: Vec<std::path::PathBuf> = vec!["/etc/systemd/resolved.conf".into()];
-    let mut dropins: Vec<std::path::PathBuf> = std::fs::read_dir("/etc/systemd/resolved.conf.d")
+    let mut dropins: Vec<std::path::PathBuf> = std::fs::read_dir(RESOLVED_DIR)
         .into_iter()
         .flatten()
         .flatten()
@@ -219,13 +228,34 @@ pub fn resolved_config() -> BTreeMap<String, String> {
         .collect();
     dropins.sort();
     files.extend(dropins);
-    let mut values = BTreeMap::new();
-    for file in files {
-        for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
-            if let Some((key, value)) = line.split_once('=')
-                && !line.trim_start().starts_with(['#', ';'])
-            {
-                values.insert(key.trim().to_owned(), value.trim().to_owned());
+    let texts: Vec<String> = files
+        .iter()
+        .map(|file| std::fs::read_to_string(file).unwrap_or_default())
+        .collect();
+    merge(&texts)
+}
+
+/// Files read in order, as resolved does: a later value wins, except that a list key's lines add up and an empty line
+/// clears what came before.
+pub fn merge(texts: &[String]) -> BTreeMap<String, String> {
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for text in texts {
+        for line in text.lines() {
+            if line.trim_start().starts_with(['#', ';']) {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match values.get_mut(key) {
+                Some(list) if LIST_KEYS.contains(&key) && !value.is_empty() && !list.is_empty() => {
+                    list.push(' ');
+                    list.push_str(value);
+                }
+                _ => {
+                    values.insert(key.to_owned(), value.to_owned());
+                }
             }
         }
     }
@@ -234,10 +264,17 @@ pub fn resolved_config() -> BTreeMap<String, String> {
 
 /// What the settings drop-in says about DNS: "default" (it says nothing), "network", a preset's id, or "custom".
 pub(super) fn dns_mode() -> (String, String) {
-    let ours = std::fs::read_to_string("/etc/systemd/resolved.conf.d/zz-autark-settings.conf")
+    let ours = OURS
+        .iter()
+        .find_map(|name| std::fs::read_to_string(format!("{RESOLVED_DIR}/{name}")).ok())
         .unwrap_or_default();
+    mode_of(&ours)
+}
+
+fn mode_of(ours: &str) -> (String, String) {
     let ours: BTreeMap<String, String> = ours
         .lines()
+        .filter(|line| !line.trim_start().starts_with(['#', ';']))
         .filter_map(|line| line.split_once('='))
         .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
         .collect();
@@ -257,60 +294,173 @@ pub(super) fn dns_mode() -> (String, String) {
     }
 }
 
-fn dns_rows(body: &gtk::Box, status: &gtk::Label) -> gtk::Box {
-    let group = ui::group();
+/// The address of a server as resolved's files write it: `9.9.9.9#name`, `127.0.0.1:5335`, `[::1]:53` or `::1`.
+fn server_address(server: &str) -> Option<std::net::IpAddr> {
+    let server = server.split('#').next()?;
+    let server = server.split('%').next()?;
+    server.parse::<std::net::IpAddr>().ok().or_else(|| {
+        server
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|socket| socket.ip())
+    })
+}
+
+/// The global servers the files in effect list.
+fn configured(config: &BTreeMap<String, String>) -> Vec<std::net::IpAddr> {
+    config
+        .get("DNS")
+        .map(|list| list.split_whitespace().filter_map(server_address).collect())
+        .unwrap_or_default()
+}
+
+/// Every lookup goes to a server on this laptop itself: Autark's blocker, or something like it.
+fn local_only(config: &BTreeMap<String, String>) -> bool {
+    let servers = configured(config);
+    !servers.is_empty() && servers.iter().all(std::net::IpAddr::is_loopback)
+}
+
+/// unbound's file sends what it forwards over TLS.
+fn unbound_encrypts(text: &str) -> bool {
+    text.lines().map(str::trim).any(|line| {
+        matches!(
+            line.split_once(':'),
+            Some((key, value)) if key.trim() == "forward-tls-upstream" && value.trim() == "yes"
+        )
+    })
+}
+
+/// Whether lookups are encrypted when resolved's own switch doesn't decide it: resolved asks a server on this laptop,
+/// and that server (unbound) does the encrypting, or doesn't. None when resolved's switch is the one that counts.
+pub(super) fn local_encryption(
+    config: &BTreeMap<String, String>,
+    unbound: &str,
+) -> Option<&'static str> {
+    local_only(config).then(|| {
+        if unbound_encrypts(unbound) {
+            "On: Autark's blocker sends them to Quad9 over TLS"
+        } else {
+            "Off: the DNS server on this laptop sends them as they are"
+        }
+    })
+}
+
+/// The global servers resolved asks now, and those the links have, from `resolvectl --json=short status`.
+fn servers_in_use(status: &Value) -> (Vec<std::net::IpAddr>, Vec<std::net::IpAddr>) {
+    let addresses = |scope: &Value| -> Vec<std::net::IpAddr> {
+        scope["servers"]
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter_map(|server| server["addressString"].as_str())
+                    .filter_map(|address| address.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (mut global, mut links) = (Vec::new(), Vec::new());
+    for scope in status.as_array().into_iter().flatten() {
+        if scope.get("ifname").is_some() {
+            links.extend(addresses(scope));
+        } else {
+            global.extend(addresses(scope));
+        }
+    }
+    (global, links)
+}
+
+/// After a change: what's wrong with what resolved really uses, if anything.
+fn mismatch(
+    config: &BTreeMap<String, String>,
+    mode: &str,
+    global: &[std::net::IpAddr],
+    links: &[std::net::IpAddr],
+) -> Option<String> {
+    let list = |all: &[std::net::IpAddr]| {
+        all.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if mode == "network" {
+        return (links.is_empty() && global.is_empty()).then(|| {
+            "Saved, but the network hasn't given any DNS servers yet. If names don't look up in a moment, pick another choice.".to_owned()
+        });
+    }
+    let mut wanted = configured(config);
+    let mut used = global.to_vec();
+    wanted.sort();
+    wanted.dedup();
+    used.sort();
+    used.dedup();
+    if wanted == used {
+        return None;
+    }
+    Some(if used.is_empty() {
+        format!(
+            "Saved, but resolved isn't asking any server, not even {}.",
+            list(&wanted)
+        )
+    } else {
+        format!(
+            "Saved, but resolved still asks {} and not {}.",
+            list(&used),
+            list(&wanted)
+        )
+    })
+}
+
+/// What the DNS rows show, read once per fill.
+struct DnsState {
+    mode: String,
+    servers: String,
+    config: BTreeMap<String, String>,
+    /// The blocker's drop-in is installed, so Autark's choice is the blocker.
+    blocker: bool,
+    unbound: String,
+    status: Option<Value>,
+}
+
+fn read_dns() -> DnsState {
     let (mode, servers) = dns_mode();
-    let config = resolved_config();
+    DnsState {
+        mode,
+        servers,
+        config: resolved_config(),
+        blocker: std::path::Path::new(RESOLVED_DIR).join(BLOCKER).exists(),
+        unbound: std::fs::read_to_string(UNBOUND_CONF).unwrap_or_default(),
+        status: json(&["resolvectl", "--json=short", "status"]),
+    }
+}
+
+/// Shows the pane again, and says so if resolved isn't using what was just chosen.
+fn refill(body: &gtk::Box, status: &gtk::Label) {
+    fill(body, status);
+    let state = read_dns();
+    let (global, links) = state
+        .status
+        .as_ref()
+        .map(servers_in_use)
+        .unwrap_or_default();
+    if let Some(problem) = mismatch(&state.config, &state.mode, &global, &links) {
+        status.set_label(&problem);
+        status.set_visible(true);
+    }
+}
+
+fn dns_rows(body: &gtk::Box, status: &gtk::Label) -> gtk::Box {
+    dns_rows_for(body, status, &read_dns())
+}
+
+fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::Box {
+    let group = ui::group();
+    let (mode, servers) = (state.mode.clone(), state.servers.clone());
+    let config = &state.config;
     let tls = config
         .get("DNSOverTLS")
         .map(String::as_str)
         .unwrap_or("no")
         .to_owned();
-
-    let mut options: Vec<(&str, &str)> = vec![
-        ("default", "Autark's choice (Quad9)"),
-        ("network", "From the network"),
-    ];
-    options.extend(PRESETS.iter().map(|(id, name, _)| (*id, *name)));
-    options.push(("custom", "My own servers"));
-    let servers_dropdown = ui::choice(&options, &mode, {
-        let (body, status, tls) = (body.clone(), status.clone(), tls.clone());
-        move |choice| {
-            let preset = PRESETS.iter().find(|(id, _, _)| *id == choice);
-            let mut args: Vec<&str> = vec!["resolved-dns"];
-            match (choice, preset) {
-                ("default", _) => args.push("default"),
-                ("network", _) => args.push("network"),
-                (_, Some((_, _, list))) => {
-                    args.push("custom");
-                    args.extend(list.iter());
-                }
-                _ => {
-                    // "My own servers" waits for addresses typed in the box below.
-                    return;
-                }
-            }
-            if choice == "network" && tls == "yes" {
-                status.set_label("Required encryption needs servers with a name, which the network's don't have. Choose “When the server can” first.");
-                status.set_visible(true);
-                return;
-            }
-            let (body, status_for_after) = (body.clone(), status.clone());
-            privileged::apply(
-                &body.clone(),
-                "change the DNS servers",
-                &args,
-                None,
-                &status,
-                move |_| fill(&body, &status_for_after),
-            );
-        }
-    });
-    group.append(&ui::row(
-        "DNS servers",
-        Some("Who answers when this laptop looks up a name"),
-        &servers_dropdown,
-    ));
 
     let own = ui::field(&servers, 38, {
         let (body, status, tls) = (body.clone(), status.clone(), tls.clone());
@@ -344,57 +494,130 @@ fn dns_rows(body: &gtk::Box, status: &gtk::Label) -> gtk::Box {
                 &args,
                 None,
                 &status,
-                move |_| fill(&body, &status_for_after),
+                move |_| refill(&body, &status_for_after),
             );
             true
         }
     });
+    own.set_widget_name("dns-own");
     own.set_placeholder_text(Some("9.9.9.9 149.112.112.112"));
     own.set_sensitive(mode == "custom" || mode == "default");
-    group.append(&ui::row(
-        "Your own servers",
-        Some("Addresses with spaces between; add #name for encryption. Press Enter to apply."),
-        &own,
-    ));
 
-    let tls_dropdown = ui::choice(&TLS, &tls, {
-        let (body, status, mode) = (body.clone(), status.clone(), mode.clone());
+    let mut options: Vec<(&str, &str)> = vec![
+        (
+            "default",
+            if state.blocker {
+                "Autark (blocks ads and trackers)"
+            } else {
+                "Autark's choice (Quad9)"
+            },
+        ),
+        ("network", "From the network"),
+    ];
+    options.extend(PRESETS.iter().map(|(id, name, _)| (*id, *name)));
+    options.push(("custom", "My own servers"));
+    let servers_dropdown = ui::choice(&options, &mode, {
+        let (body, status, tls, own) = (body.clone(), status.clone(), tls.clone(), own.clone());
         move |choice| {
-            if choice == "yes" && mode == "network" {
-                status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick Quad9, Cloudflare or your own first.");
+            let preset = PRESETS.iter().find(|(id, _, _)| *id == choice);
+            let mut args: Vec<&str> = vec!["resolved-dns"];
+            match (choice, preset) {
+                ("default", _) => args.push("default"),
+                ("network", _) => args.push("network"),
+                (_, Some((_, _, list))) => {
+                    args.push("custom");
+                    args.extend(list.iter());
+                }
+                _ => {
+                    // "My own servers" waits for addresses typed in the box below, so the box opens.
+                    own.set_sensitive(true);
+                    own.grab_focus();
+                    return;
+                }
+            }
+            if choice == "network" && tls == "yes" {
+                status.set_label("Required encryption needs servers with a name, which the network's don't have. Choose “When the server can” first.");
                 status.set_visible(true);
                 return;
             }
             let (body, status_for_after) = (body.clone(), status.clone());
             privileged::apply(
                 &body.clone(),
-                "change whether DNS is encrypted",
-                &["resolved-tls", choice],
+                "change the DNS servers",
+                &args,
                 None,
                 &status,
-                move |_| fill(&body, &status_for_after),
+                move |_| refill(&body, &status_for_after),
             );
         }
     });
+    servers_dropdown.set_widget_name("dns-servers");
     group.append(&ui::row(
-        "Encrypted DNS",
-        Some("DNS over TLS: lookups can't be read or changed on the way"),
-        &tls_dropdown,
+        "DNS servers",
+        Some("Who answers when this laptop looks up a name"),
+        &servers_dropdown,
+    ));
+    group.append(&ui::row(
+        "Your own servers",
+        Some("Addresses with spaces between; add #name for encryption. Press Enter to apply."),
+        &own,
     ));
 
-    let servers: Vec<String> = json(&["resolvectl", "--json=short", "status"])
+    if let Some(text) = local_encryption(config, &state.unbound) {
+        group.append(&ui::row(
+            "Encrypted DNS",
+            Some("Lookups can't be read or changed on the way"),
+            &value(text),
+        ));
+    } else {
+        let tls_dropdown = ui::choice(&TLS, &tls, {
+            let (body, status, mode) = (body.clone(), status.clone(), mode.clone());
+            move |choice| {
+                if choice == "yes" && mode == "network" {
+                    status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick Quad9, Cloudflare or your own first.");
+                    status.set_visible(true);
+                    return;
+                }
+                let (body, status_for_after) = (body.clone(), status.clone());
+                privileged::apply(
+                    &body.clone(),
+                    "change whether DNS is encrypted",
+                    &["resolved-tls", choice],
+                    None,
+                    &status,
+                    move |_| refill(&body, &status_for_after),
+                );
+            }
+        });
+        group.append(&ui::row(
+            "Encrypted DNS",
+            Some("DNS over TLS: lookups can't be read or changed on the way"),
+            &tls_dropdown,
+        ));
+    }
+
+    let in_use: Vec<String> = state
+        .status
         .as_ref()
         .and_then(|all| all.as_array())
         .and_then(|all| all.first())
         .and_then(|global| global["servers"].as_array())
         .map(|all| {
             all.iter()
-                .filter_map(|server| server["addressString"].as_str().map(str::to_owned))
+                .filter_map(|server| {
+                    let address = server["addressString"].as_str()?;
+                    Some(match server["port"].as_u64() {
+                        Some(port) if port != 53 && port != 853 => {
+                            format!("{address} (port {port})")
+                        }
+                        _ => address.to_owned(),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
-    if !servers.is_empty() {
-        group.append(&ui::row("In use now", None, &value(&servers.join("\n"))));
+    if !in_use.is_empty() {
+        group.append(&ui::row("In use now", None, &value(&in_use.join("\n"))));
     }
     group
 }
@@ -979,6 +1202,129 @@ fn private_address_section(body: &gtk::Box, backend: Rc<dyn PrivateAddress>, sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BLOCKER_FILE: &str =
+        "[Resolve]\nDNS=\nDNS=127.0.0.1:5335\nDNSOverTLS=no\nFallbackDNS=\nDomains=~.\n";
+    const AUTARK_DNS: &str = "[Resolve]\nDNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net\nDNSOverTLS=yes\nFallbackDNS=\n";
+    const UNBOUND: &str = "server:\n    verbosity: 1\nforward-zone:\n    name: \".\"\n    forward-tls-upstream: yes\n    forward-addr: 9.9.9.9@853#dns.quad9.net\n";
+
+    #[test]
+    fn the_blocker_is_seen_as_encrypting_not_as_off() {
+        // S1: on this laptop the files in effect say DNSOverTLS=no, yet unbound sends everything to Quad9 over TLS.
+        let config = merge(&[AUTARK_DNS.to_owned(), BLOCKER_FILE.to_owned()]);
+        assert_eq!(config["DNS"], "127.0.0.1:5335");
+        assert_eq!(config["DNSOverTLS"], "no");
+        let shown = local_encryption(&config, UNBOUND).expect("the blocker decides");
+        assert!(shown.starts_with("On"), "{shown}");
+        assert!(
+            local_encryption(&config, "forward-tls-upstream: no\n")
+                .unwrap()
+                .starts_with("Off")
+        );
+        assert!(
+            local_encryption(&config, "# forward-tls-upstream: yes\n")
+                .unwrap()
+                .starts_with("Off")
+        );
+        // Servers picked in Settings, in a file sorting after the blocker's, take over and resolved's switch counts.
+        let ours = "[Resolve]\nDNS=\nDNS=1.1.1.1#cloudflare-dns.com\nDNSOverTLS=yes\n".to_owned();
+        let config = merge(&[AUTARK_DNS.to_owned(), BLOCKER_FILE.to_owned(), ours]);
+        assert_eq!(config["DNS"], "1.1.1.1#cloudflare-dns.com");
+        assert_eq!(config["DNSOverTLS"], "yes");
+        assert_eq!(local_encryption(&config, UNBOUND), None);
+    }
+
+    #[test]
+    fn dns_lines_add_up_unless_cleared() {
+        let config = merge(&[
+            "DNS=1.1.1.1\n".to_owned(),
+            "DNS=8.8.8.8\n# DNS=9.9.9.9\n".to_owned(),
+        ]);
+        assert_eq!(config["DNS"], "1.1.1.1 8.8.8.8");
+        let config = merge(&["DNS=1.1.1.1\n".to_owned(), "DNS=\n".to_owned()]);
+        assert_eq!(config["DNS"], "");
+        // Other keys: the last one wins.
+        let config = merge(&["DNSOverTLS=yes\n".to_owned(), "DNSOverTLS=no\n".to_owned()]);
+        assert_eq!(config["DNSOverTLS"], "no");
+    }
+
+    #[test]
+    fn the_settings_file_is_read_for_the_mode() {
+        assert_eq!(mode_of("").0, "default");
+        assert_eq!(
+            mode_of("[Resolve]\nDNS=\nDNSOverTLS=opportunistic\n").0,
+            "network"
+        );
+        let cloudflare =
+            "[Resolve]\nDNS=\nDNS=1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com\n";
+        assert_eq!(mode_of(cloudflare).0, "cloudflare");
+        assert_eq!(mode_of("[Resolve]\nDNS=\nDNS=10.0.0.1\n").0, "custom");
+        // The new name sorts after the blocker's, so it wins; the old one didn't.
+        assert!(OURS[0] > BLOCKER && OURS[1] < BLOCKER);
+    }
+
+    #[test]
+    fn a_change_that_resolved_did_not_take_is_said() {
+        let status: Value = serde_json::from_str(
+            r#"[{"servers":[{"addressString":"127.0.0.1","port":5335}]},{"ifname":"wlan0"},{"ifname":"tailscale0","servers":[{"addressString":"100.100.100.100","port":53}]}]"#,
+        )
+        .unwrap();
+        let (global, links) = servers_in_use(&status);
+        assert_eq!(global, ["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]);
+        assert_eq!(links.len(), 1);
+        let blocker = merge(&[BLOCKER_FILE.to_owned()]);
+        assert_eq!(mismatch(&blocker, "default", &global, &links), None);
+        // Cloudflare picked, but the blocker's file still won: that's the S1 bug, and it's said.
+        let cloudflare = merge(&["DNS=1.1.1.1#cloudflare-dns.com\n".to_owned()]);
+        let said = mismatch(&cloudflare, "cloudflare", &global, &links).unwrap();
+        assert!(
+            said.contains("127.0.0.1") && said.contains("1.1.1.1"),
+            "{said}"
+        );
+        assert!(
+            mismatch(&cloudflare, "cloudflare", &[], &[])
+                .unwrap()
+                .contains("isn't asking")
+        );
+        assert!(mismatch(&merge(&[]), "network", &[], &[]).is_some());
+        assert_eq!(mismatch(&merge(&[]), "network", &[], &links), None);
+    }
+
+    fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+        if root.widget_name() == name {
+            return Some(root.clone());
+        }
+        std::iter::successors(root.first_child(), |child| child.next_sibling())
+            .find_map(|child| named(&child, name))
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn my_own_servers_opens_the_box_from_a_preset() {
+        // S12: on Quad9, picking "My own servers" left the box greyed out.
+        gtk::init().expect("a display");
+        let state = DnsState {
+            mode: "quad9".to_owned(),
+            servers: PRESETS[0].2.join(" "),
+            config: merge(&[]),
+            blocker: true,
+            unbound: UNBOUND.to_owned(),
+            status: None,
+        };
+        let (body, status) = (
+            gtk::Box::new(gtk::Orientation::Vertical, 0),
+            gtk::Label::new(None),
+        );
+        let rows = dns_rows_for(&body, &status, &state);
+        let own = named(rows.upcast_ref(), "dns-own").expect("the box");
+        let choice = named(rows.upcast_ref(), "dns-servers")
+            .and_downcast::<gtk::DropDown>()
+            .expect("the choice");
+        assert!(!own.is_sensitive());
+        choice.set_selected(choice.model().unwrap().n_items() - 1);
+        assert!(own.is_sensitive());
+        assert!(!status.is_visible(), "nothing was applied");
+    }
 
     fn file(name: &str, text: &str) -> (String, String) {
         (name.to_owned(), text.to_owned())

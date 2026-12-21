@@ -5,7 +5,8 @@
 //! - `Copy(s id)`: puts the entry on the clipboard, as it was copied.
 //! - `Pin(s id, b pinned)`, `Delete(s id)`: change one entry.
 //! - `Clear()`: deletes every entry that is not pinned.
-//! - signal `Changed()`: the history changed (a copy, a pin, a delete); call `List` again.
+//! - `Paused() -> b`, `SetPaused(b paused)`: whether new copies are left out of the history. It lasts past a restart.
+//! - signal `Changed()`: the history changed (a copy, a pin, a delete, a pause); call `List` again.
 //!
 //! The history lives on the launcher's main thread, while zbus answers calls on a thread of its own. A call is
 //! therefore handed to the main context as a [`Request`] that carries a [`Reply`], and the call waits for the answer.
@@ -88,6 +89,9 @@ pub enum Request {
     Pin(String, bool, Reply),
     Delete(String, Reply),
     Clear(Reply),
+    /// Answered `true` or `false`.
+    Paused(Reply),
+    SetPaused(bool, Reply),
 }
 
 /// What answers a [`Request`], on the main thread.
@@ -135,6 +139,18 @@ impl Clipboard1 {
 
     async fn clear(&self) -> zbus::fdo::Result<()> {
         self.ask(Request::Clear).await.map(drop)
+    }
+
+    async fn paused(&self) -> zbus::fdo::Result<bool> {
+        self.ask(Request::Paused)
+            .await
+            .map(|answer| answer == "true")
+    }
+
+    async fn set_paused(&self, paused: bool) -> zbus::fdo::Result<()> {
+        self.ask(|reply| Request::SetPaused(paused, reply))
+            .await
+            .map(drop)
     }
 
     /// The history changed; call `List` again.
