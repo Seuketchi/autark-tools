@@ -163,33 +163,41 @@ pub fn run_with(op: Op, options: Options) -> Done {
         Op::Copy(paths, into) => {
             let (bytes, items) = files::measure(&paths);
             tracker.set_totals(bytes, items);
-            transfer(
-                &paths,
-                &into,
-                false,
-                &plan,
-                &mut tracker,
-                &mut done,
-                &mut results,
-            );
+            match room(&paths, &into, bytes) {
+                Err(why) => done.errors.push(why),
+                Ok(()) => transfer(
+                    &paths,
+                    &into,
+                    false,
+                    &plan,
+                    &mut tracker,
+                    &mut done,
+                    &mut results,
+                ),
+            }
             (results.len(), format!("Copied {}", things(&results)))
         }
         Op::Move(paths, into) => {
+            let mut fits = Ok(());
             if paths.iter().all(|path| files::same_disk(path, &into)) {
                 tracker.set_totals(0, paths.len());
             } else {
                 let (bytes, items) = files::measure(&paths);
                 tracker.set_totals(bytes, items);
+                fits = room(&paths, &into, bytes);
             }
-            transfer(
-                &paths,
-                &into,
-                true,
-                &plan,
-                &mut tracker,
-                &mut done,
-                &mut results,
-            );
+            match fits {
+                Err(why) => done.errors.push(why),
+                Ok(()) => transfer(
+                    &paths,
+                    &into,
+                    true,
+                    &plan,
+                    &mut tracker,
+                    &mut done,
+                    &mut results,
+                ),
+            }
             (results.len(), format!("Moved {}", things(&results)))
         }
         Op::Trash(paths, now) => {
@@ -367,6 +375,53 @@ pub fn run_with(op: Op, options: Options) -> Done {
     done
 }
 
+/// Whether `bytes` of `paths` fit into `into`: its disk's free space, and on a FAT drive the file size it takes (under
+/// 4 GB). Found before the first byte is written, rather than as one error per file at the end. Fine when it
+/// can't be told.
+fn room(paths: &[PathBuf], into: &Path, bytes: u64) -> Result<(), String> {
+    use gtk::gio;
+    use gtk::gio::prelude::*;
+    let Ok(info) = gio::File::for_path(into).query_filesystem_info(
+        "filesystem::free,filesystem::type",
+        None::<&gio::Cancellable>,
+    ) else {
+        return Ok(());
+    };
+    if info.has_attribute("filesystem::free") {
+        let free = info.attribute_uint64("filesystem::free");
+        if bytes > free {
+            return Err(format!(
+                "There isn't room for it there: it needs {}, and {} is free",
+                crate::entry::size(bytes),
+                crate::entry::size(free)
+            ));
+        }
+    }
+    let fat = info
+        .attribute_string("filesystem::type")
+        .is_some_and(|kind| matches!(kind.as_str(), "msdos" | "vfat" | "fat"));
+    if fat && let Some(big) = paths.iter().find_map(|path| too_big_for_fat(path)) {
+        return Err(format!(
+            "“{}” is too big for that drive: a FAT drive takes files under 4 GB",
+            name(&big)
+        ));
+    }
+    Ok(())
+}
+
+/// The first file in `path` (or `path` itself) of 4 GB or more.
+fn too_big_for_fat(path: &Path) -> Option<PathBuf> {
+    let metadata = path.symlink_metadata().ok()?;
+    if metadata.is_dir() {
+        std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .find_map(|child| too_big_for_fat(&child.path()))
+    } else {
+        (metadata.is_file() && metadata.len() >= 4 << 30).then(|| path.to_path_buf())
+    }
+}
+
 /// How a copy or move deals with names that are taken, and where the old files go.
 struct Plan<'a> {
     clash: Clash,
@@ -412,8 +467,9 @@ fn transfer(
             continue;
         }
         let mut target = into.join(file_name);
-        // What to put back if a replacing copy fails.
-        let mut aside = None;
+        // When replacing: the name the new one gets once it is whole. Until then it is made under a hidden name
+        // and the old one stays where it is, so a crash or a closed app half way leaves the old one untouched.
+        let mut replacing = None;
         if target.symlink_metadata().is_ok() {
             // Copying a file onto itself can only mean a second copy.
             let policy = if !moving && target == *path {
@@ -432,16 +488,13 @@ fn transfer(
                         fail(done, verb, path, &"it is inside what it would replace");
                         continue;
                     }
-                    // Named after the file, so a crash in the middle leaves it findable.
-                    let mut held_name = OsString::from(".");
-                    held_name.push(file_name);
-                    held_name.push(".autark-replaced");
-                    let held = files::free_name_os(into, &held_name);
-                    if let Err(err) = std::fs::rename(&target, &held) {
-                        fail(done, verb, path, &err);
-                        continue;
-                    }
-                    aside = Some(held);
+                    let mut new_name = OsString::from(".");
+                    new_name.push(file_name);
+                    new_name.push(".autark-new");
+                    replacing = Some(std::mem::replace(
+                        &mut target,
+                        files::free_name_os(into, &new_name),
+                    ));
                 }
             }
         }
@@ -457,45 +510,63 @@ fn transfer(
         for (inner, err) in tracker.errors.drain(errors..) {
             fail(done, verb, &inner, &err);
         }
-        let made = target.symlink_metadata().is_ok();
+        let mut made = target.symlink_metadata().is_ok();
         // Whether Undo may take the new one away: not when the old one could not be kept, for
         // then Undo would leave nothing at all.
         let mut undoable = true;
-        if let Some(held) = aside {
-            // The old one goes only for a new one that is all there: a lone FIFO makes
-            // nothing, and a tree that lost files is not a replacement. It goes to the Trash
-            // under its own name, and ahead of the new one in the undo records, so that Undo
-            // takes the new one away first and then puts the old one back.
+        if let Some(real) = replacing {
+            // The new one is whole under its hidden name. Only now the old one steps aside, the new one takes
+            // its name, and the old one goes to the Trash. A new one that isn't all there (a lone FIFO makes
+            // nothing, and a tree that lost files is no replacement) is taken away, and the old one never moved.
             if complete && made && whole {
-                match files::trash_item_as(&held, &target, &stamp(), plan.home) {
-                    Ok(item) => done.undo.push(Undo::Trashed(item)),
-                    // No Trash for it: it was to be replaced, so it is deleted, and nothing in the
-                    // history brings it back.
+                let mut held_name = OsString::from(".");
+                held_name.push(file_name);
+                held_name.push(".autark-replaced");
+                let held = files::free_name_os(into, &held_name);
+                let swapped = std::fs::rename(&real, &held).and_then(|()| {
+                    std::fs::rename(&target, &real).inspect_err(|_| {
+                        let _ = std::fs::rename(&held, &real);
+                    })
+                });
+                match swapped {
                     Err(err) => {
-                        undoable = false;
-                        if let Err(err) = files::remove_tree(&held) {
-                            fail(done, "remove the old", &target, &err);
+                        if !moving {
+                            let _ = files::remove_tree(&target);
+                        } else {
+                            // The moved one is only here: put it back where it came from.
+                            let _ = std::fs::rename(&target, path);
                         }
-                        done.errors.push(format!(
-                            "Replaced “{}”, but the old one couldn't be kept: {err}",
-                            name(&target)
-                        ));
+                        made = false;
+                        result = Err(err);
+                    }
+                    Ok(()) => {
+                        target = real;
+                        // It goes to the Trash under its own name, and ahead of the new one in the undo records,
+                        // so that Undo takes the new one away first and then puts the old one back.
+                        match files::trash_item_as(&held, &target, &stamp(), plan.home) {
+                            Ok(item) => done.undo.push(Undo::Trashed(item)),
+                            // No Trash for it: it was to be replaced, so it is deleted, and nothing in the
+                            // history brings it back.
+                            Err(err) => {
+                                undoable = false;
+                                if let Err(err) = files::remove_tree(&held) {
+                                    fail(done, "remove the old", &target, &err);
+                                }
+                                done.errors.push(format!(
+                                    "Replaced “{}”, but the old one couldn't be kept: {err}",
+                                    name(&target)
+                                ));
+                            }
+                        }
                     }
                 }
             } else {
                 if made {
                     let _ = files::remove_tree(&target);
                 }
-                if let Err(err) = std::fs::rename(&held, &target) {
-                    // Still there under its other name.
-                    fail(
-                        done,
-                        "put back",
-                        &target,
-                        &format!("{err}; the old one is kept as {}", held.display()),
-                    );
-                } else if result.is_ok() {
-                    result = Err(std::io::Error::other(if made {
+                made = false;
+                if result.is_ok() {
+                    result = Err(std::io::Error::other(if complete {
                         "not everything could be copied, so the old one stays"
                     } else {
                         "it can't be copied, so the old one stays"
@@ -757,9 +828,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// F38: a copy that can't fit is refused before anything is written.
     #[test]
-    fn a_held_copy_is_named_after_its_file() {
-        // Seen only if a crash interrupts a replace: the name says what it is.
+    fn a_copy_that_cannot_fit_is_refused_before_it_starts() {
+        let dir = scratch("room");
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        assert!(room(&[dir.join("a.txt")], &dir, 1).is_ok());
+        let why = room(&[dir.join("a.txt")], &dir, u64::MAX).unwrap_err();
+        assert!(why.starts_with("There isn't room for it there"), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replace_keeps_the_old_file_until_the_new_one_is_whole() {
+        // While the new one is written, the old one is still there under its own name: a crash or a closed app
+        // half way leaves it as it was. The new one is under a hidden name that says what it is.
         let dir = scratch("held");
         std::fs::create_dir(dir.join("into")).unwrap();
         std::fs::write(dir.join("into/a.txt"), "old").unwrap();
@@ -768,11 +851,12 @@ mod tests {
         let trash = dir.join("Trash");
         let mut seen = Vec::new();
         let mut watch = |_: &Progress| {
-            seen.extend(
-                std::fs::read_dir(dir.join("into"))
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name()),
-            );
+            let names: Vec<_> = std::fs::read_dir(dir.join("into"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            let old = std::fs::read(dir.join("into/a.txt")).ok();
+            seen.push((names, old));
         };
         let done = run_with(
             Op::Copy(vec![dir.join("a.txt")], dir.join("into")),
@@ -784,10 +868,19 @@ mod tests {
             },
         );
         assert!(done.errors.is_empty(), "{:?}", done.errors);
-        assert!(
-            seen.iter().any(|name| name == ".a.txt.autark-replaced"),
-            "{seen:?}"
-        );
+        // The reports from while the new one is written (the last report comes after the swap).
+        let writing: Vec<_> = seen
+            .iter()
+            .filter(|(names, _)| {
+                names
+                    .iter()
+                    .any(|name| name == ".a.txt.autark-new.autark-part")
+            })
+            .collect();
+        assert!(!writing.is_empty(), "{seen:?}");
+        for (names, old) in writing {
+            assert_eq!(old.as_deref(), Some(&b"old"[..]), "{names:?}");
+        }
         assert_eq!(std::fs::read(dir.join("into/a.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();

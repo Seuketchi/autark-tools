@@ -641,13 +641,14 @@ fn place_row(win: &Window, row: &gtk::Button, location: Location) {
         gdk::DragAction::COPY | gdk::DragAction::MOVE,
     );
     let me = win.me.clone();
-    drop.connect_drop(move |_, value, _, _| {
+    drop.connect_drop(move |target, value, _, _| {
         let Some(this) = me.upgrade() else {
             return false;
         };
         let paths = dropped_paths(value);
         match &location {
-            Location::Folder(folder) => edit::dropped(&this, paths, folder.clone(), false),
+            // As in the views: Ctrl copies, Shift moves, and a source that can only give a copy is copied.
+            Location::Folder(folder) => edit::drop_on(&this, paths, folder.clone(), target),
             Location::Trash => {
                 edit::trash(&this, paths);
                 true

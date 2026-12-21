@@ -1487,9 +1487,12 @@ mod tests {
         assert!(appears(&rig.mark));
     }
 
-    /// The pid the fake systemd was asked to put in the scope.
+    /// The pid the fake systemd was asked to put in the scope. The line holds the variant's debug form,
+    /// `pids=OwnedVariant(Array(Array { elements: [U32(1103382)], … }))`: the number is the one inside `U32(…)`,
+    /// not the 32 of the type's name.
     fn pid_in(line: &str) -> i32 {
         let rest = &line[line.find("pids=").unwrap()..];
+        let rest = &rest[rest.find("U32(").expect("a pid in the scope request") + 4..];
         let digits: String = rest
             .chars()
             .skip_while(|c| !c.is_ascii_digit())
@@ -1515,6 +1518,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    #[test]
+    fn the_pid_is_read_from_the_scope_request_not_from_its_type() {
+        let line = "scope x mode=fail slice=OwnedVariant(Str(\"app.slice\")) pids=OwnedVariant(Array(Array { elements: [U32(1103382)], signature: Array(Dynamic { child: U32 }) })) ran=false";
+        assert_eq!(pid_in(line), 1103382);
     }
 
     #[test]

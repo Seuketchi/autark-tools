@@ -253,15 +253,45 @@ fn ignore_unsupported(result: io::Result<()>) -> io::Result<()> {
 /// permissions and times. Special files in a tree are skipped and listed in `tracker.skipped`;
 /// an error on something inside a tree is listed in `tracker.errors` and the rest goes on. If
 /// the copy is cancelled or the item itself can't be made, what was made is removed again.
+///
+/// The copy is made under a hidden name beside `to` (`.name.autark-part`), written to the disk (each file and
+/// folder synced), and only then renamed to `to`, whose folder is synced too. So `to` never names half a copy:
+/// a copy cut short by a crash, a pulled drive or a closed app leaves at most the hidden part, and a copy that
+/// returns `Ok` is on the disk, not only in memory, which is what lets a move remove the original after it.
 pub fn copy_item(from: &Path, to: &Path, tracker: &mut Tracker) -> io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let folder = to.parent().unwrap_or(Path::new("."));
+    let name = to.file_name().unwrap_or_default();
+    // Hidden, and named after what it will be: `.photo.jpg.autark-part`.
+    let mut part_name = OsString::from(if name.as_bytes().starts_with(b".") {
+        ""
+    } else {
+        "."
+    });
+    part_name.push(name);
+    part_name.push(".autark-part");
+    let part = free_name_os(folder, &part_name);
     let mut made = false;
-    let result = copy_node(from, to, tracker, &mut made);
-    // Only what this call made is its to remove: `to` was not there before, or it fails with
-    // `AlreadyExists` and `made` stays false.
+    let mut result = copy_node(from, &part, tracker, &mut made);
+    if result.is_ok() && made {
+        result = rename_noreplace(&part, to);
+        if result.is_ok() {
+            sync_folder(folder);
+        }
+    }
+    // Only what this call made is its to remove.
     if result.is_err() && made {
-        let _ = remove_tree(to);
+        let _ = remove_tree(&part);
     }
     result
+}
+
+/// Syncs a folder, so the names made in it are on the disk. A folder that can't be opened or synced (some
+/// filesystems refuse) is left as it is: the files in it are synced already.
+fn sync_folder(folder: &Path) {
+    let _ = std::fs::File::open(folder).and_then(|folder| folder.sync_all());
 }
 
 /// `made` is set as soon as `to` exists because of this call.
@@ -298,6 +328,7 @@ fn copy_node(from: &Path, to: &Path, tracker: &mut Tracker, made: &mut bool) -> 
         ))?;
         if let Ok(folder) = std::fs::File::open(to) {
             copy_time(&metadata, &folder);
+            let _ = folder.sync_all();
         }
         tracker.item_done(from);
     } else if is_special(&kind) {
@@ -366,11 +397,13 @@ fn copy_file(
         }
         ignore_unsupported(
             target.set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7777)),
-        )
+        )?;
+        copy_time(&metadata, &target);
+        // On the disk, not only in memory: a move removes the original once the copy says it is done.
+        target.sync_all()
     })();
     match result {
         Ok(()) => {
-            copy_time(&metadata, &target);
             tracker.item_done(from);
             Ok(())
         }
@@ -517,9 +550,23 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether `inner` is `outer` or somewhere inside it: a folder can't go into itself.
+/// Whether `inner` is `outer` or somewhere inside it: a folder can't go into itself. Links are followed, so a
+/// folder reached through a link (`~/link` to `~/A`, and copying `~/A` into `~/link`) is caught too; `outer` itself
+/// is taken as it is, so a link copied into the folder it points to is only a link, and fine.
 pub fn is_within(inner: &Path, outer: &Path) -> bool {
-    inner.starts_with(outer)
+    if inner.starts_with(outer) {
+        return true;
+    }
+    let outer = match (outer.parent(), outer.file_name()) {
+        (Some(parent), Some(name)) => match parent.canonicalize() {
+            Ok(parent) => parent.join(name),
+            Err(_) => return false,
+        },
+        _ => outer.to_path_buf(),
+    };
+    inner
+        .canonicalize()
+        .is_ok_and(|inner| inner.starts_with(&outer))
 }
 
 /// Whether `path` is on the same disk as `folder` (or as the nearest folder above it that
@@ -1030,6 +1077,84 @@ mod tests {
         copy_item(&dir.join("pipe"), &dir.join("pipe 2"), &mut tracker).unwrap();
         assert_eq!(tracker.skipped, [dir.join("pipe")]);
         assert!(dir.join("pipe 2").symlink_metadata().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F3: while a copy runs, its real name is free and only a hidden part exists, so a copy cut short by a
+    /// closed app or a pulled drive never leaves half a file under the name the user sees.
+    #[test]
+    fn a_copy_in_progress_is_never_under_its_real_name() {
+        let dir = scratch("part");
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        for name in ["one", "sub/two"] {
+            std::fs::write(dir.join("src").join(name), vec![7u8; 900 * 1024]).unwrap();
+        }
+        let (target, seen) = (dir.join("copy"), std::cell::RefCell::new(Vec::new()));
+        let mut look = |progress: &Progress| {
+            if progress.bytes > 0 {
+                let names: Vec<String> = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                seen.borrow_mut()
+                    .push((target.symlink_metadata().is_ok(), names));
+            }
+        };
+        let mut tracker = Tracker::new(None, Some(&mut look));
+        copy_item(&dir.join("src"), &target, &mut tracker).unwrap();
+        let seen = seen.into_inner();
+        assert!(!seen.is_empty());
+        for (real_name_there, names) in &seen {
+            assert!(
+                !real_name_there,
+                "the real name was there mid-copy: {names:?}"
+            );
+            assert!(
+                names.iter().any(|name| name == ".copy.autark-part"),
+                "{names:?}"
+            );
+        }
+        // Done: the real name, whole, and no part left.
+        assert_eq!(
+            std::fs::read(target.join("sub/two")).unwrap().len(),
+            900 * 1024
+        );
+        assert!(dir.join(".copy.autark-part").symlink_metadata().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_copy_leaves_no_part_behind() {
+        let dir = scratch("part-cancel");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/one"), vec![7u8; 900 * 1024]).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut raise = |progress: &Progress| {
+            if progress.bytes > 0 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        };
+        let mut tracker = Tracker::new(Some(&flag), Some(&mut raise));
+        assert!(copy_item(&dir.join("src"), &dir.join("copy"), &mut tracker).is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [OsString::from("src")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F18: `~/link` points to `~/A`; copying `~/A` into `~/link` is copying it into itself.
+    #[test]
+    fn a_folder_reached_through_a_link_is_still_itself() {
+        let dir = scratch("within-link");
+        std::fs::create_dir_all(dir.join("A/inner")).unwrap();
+        std::os::unix::fs::symlink(dir.join("A"), dir.join("link")).unwrap();
+        assert!(is_within(&dir.join("link"), &dir.join("A")));
+        assert!(is_within(&dir.join("link/inner"), &dir.join("A")));
+        // The link itself copied into the folder it points to is only a link.
+        assert!(!is_within(&dir.join("A"), &dir.join("link")));
+        assert!(!is_within(&dir.join("B"), &dir.join("A")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
