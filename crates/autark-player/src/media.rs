@@ -25,6 +25,9 @@ unsafe extern "C" {
         h: *mut c_int,
     ) -> c_int;
     fn player_free(player: *mut Raw);
+    fn player_tag(player: *mut Raw, name: *const c_char, buf: *mut c_char, len: usize) -> c_int;
+    fn player_cover(player: *mut Raw, dst: *mut u8, cap: usize) -> usize;
+    fn player_video_streams(player: *mut Raw) -> c_int;
     fn player_watch(
         player: *mut Raw,
         woken: extern "C" fn(*mut c_void),
@@ -56,6 +59,8 @@ pub enum Event {
     Failed(String),
     /// Prerolled: the duration is known and the first picture is there.
     Ready,
+    /// The streams said more about themselves: a title, an artist, a cover.
+    Tags,
 }
 
 pub struct Player {
@@ -108,6 +113,7 @@ impl Player {
             1 => Some(Event::Ended),
             2 => Some(Event::Failed(text(&error))),
             3 => Some(Event::Ready),
+            4 => Some(Event::Tags),
             _ => None,
         }
     }
@@ -157,6 +163,41 @@ impl Player {
                 _ => return None,
             }
         }
+    }
+
+    /// A text tag the streams gave, such as `title`, `artist` or `album`.
+    pub fn tag(&self, name: &str) -> Option<String> {
+        let name = CString::new(name).ok()?;
+        let mut buffer = [0u8; 512];
+        // SAFETY: `raw` is live until `drop`; `buffer` is as long as the length says.
+        let found = unsafe {
+            player_tag(
+                self.raw,
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        Some(text(&buffer)).filter(|value| found == 1 && !value.trim().is_empty())
+    }
+
+    /// The cover picture the streams carry, as stored (JPEG, PNG...).
+    pub fn cover(&self) -> Option<Vec<u8>> {
+        // SAFETY: as above; with no room, nothing is written and the size comes back.
+        let size = unsafe { player_cover(self.raw, std::ptr::null_mut(), 0) };
+        if size == 0 || size > 32 * 1024 * 1024 {
+            return None;
+        }
+        let mut bytes = vec![0u8; size];
+        // SAFETY: `bytes` is `size` long.
+        let copied = unsafe { player_cover(self.raw, bytes.as_mut_ptr(), bytes.len()) };
+        (copied == size).then_some(bytes)
+    }
+
+    /// Whether there is a picture to show at all: false for sound alone. Known once [`Event::Ready`] came.
+    pub fn has_video(&self) -> bool {
+        // SAFETY: `raw` is live until `drop`.
+        unsafe { player_video_streams(self.raw) > 0 }
     }
 
     /// The last picture `frame` took, packed BGRx.
@@ -288,6 +329,57 @@ mod tests {
 
         player.borrow_mut().take();
         run(100, || false);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A song with a title and an artist says so, and has no picture.
+    #[test]
+    #[ignore = "needs ffmpeg and GStreamer's vorbis decoder"]
+    fn a_song_tells_its_title_and_artist() {
+        let dir = std::env::temp_dir().join(format!("autark-player-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.ogg");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=2"])
+            .args([
+                "-metadata",
+                "title=Linen Song",
+                "-metadata",
+                "artist=The Folds",
+            ])
+            .args(["-c:a", "libvorbis"])
+            .arg(&song)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success());
+        let uri = format!("file://{}", song.display());
+        let player: Rc<RefCell<Option<Player>>> = Rc::default();
+        let (ready, tagged) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let woken = {
+            let (player, ready, tagged) = (player.clone(), ready.clone(), tagged.clone());
+            move || {
+                let mut player = player.borrow_mut();
+                let Some(player) = player.as_mut() else {
+                    return;
+                };
+                while let Some(event) = player.poll() {
+                    match event {
+                        Event::Ready => ready.set(true),
+                        Event::Tags => tagged.set(true),
+                        _ => {}
+                    }
+                }
+            }
+        };
+        *player.borrow_mut() = Some(Player::open(&uri, woken).expect("opens"));
+        run(3000, || ready.get() && tagged.get());
+        let player = player.borrow_mut().take().unwrap();
+        assert!(tagged.get(), "tags came");
+        assert_eq!(player.tag("title").as_deref(), Some("Linen Song"));
+        assert_eq!(player.tag("artist").as_deref(), Some("The Folds"));
+        assert!(!player.has_video());
+        assert!(player.cover().is_none());
+        drop(player);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

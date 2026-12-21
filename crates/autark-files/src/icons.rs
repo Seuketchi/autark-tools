@@ -151,22 +151,11 @@ pub fn icon(entry: &Entry, width: i32, height: i32, thumbnails: &Thumbnails) -> 
         // Drawn scaled into the icon's box, so a big image never makes the tile bigger.
         let picture = area(width, height);
         picture.set_draw_func(move |_, cr, width, height| {
-            let (w, h) = (f64::from(surface.width()), f64::from(surface.height()));
-            let scale = (f64::from(width) / w).min(f64::from(height) / h);
-            let (x, y) = (
-                (f64::from(width) - w * scale) / 2.0,
-                (f64::from(height) - h * scale) / 2.0,
-            );
-            cr.save().ok();
-            cr.translate(x, y);
-            cr.scale(scale, scale);
-            let _ = cr.set_source_surface(&surface, 0.0, 0.0);
-            cr.source().set_filter(gtk::cairo::Filter::Good);
-            let _ = cr.paint();
-            cr.restore().ok();
+            let edge = &autark_common::theme::look().palette.text;
+            let (x, y, h) = paint_thumbnail(cr, &surface, width, height, edge);
             if link {
                 // The thumbnail's own corner, not the box's.
-                link_badge(cr, x + 8.0, y + h * scale - 8.0, 6.0);
+                link_badge(cr, x + 8.0, y + h - 8.0, 6.0);
             }
         });
         while let Some(child) = holder.first_child() {
@@ -175,6 +164,59 @@ pub fn icon(entry: &Entry, width: i32, height: i32, thumbnails: &Thumbnails) -> 
         holder.append(&picture);
     });
     holder.upcast()
+}
+
+/// How round a thumbnail's corners are, and how strong its hairline (a share of the text colour).
+const THUMB_RADIUS: f64 = 4.0;
+const THUMB_EDGE: f64 = 0.16;
+
+/// Paints `surface` fitted and centred in `width` × `height`, with small round corners and a 1 px hairline in `edge`, so
+/// a picture as pale as the ground (a scan, a screenshot) still has an edge. Gives where it went: x, y and the height.
+fn paint_thumbnail(
+    cr: &Context,
+    surface: &gtk::cairo::ImageSurface,
+    width: i32,
+    height: i32,
+    edge: &str,
+) -> (f64, f64, f64) {
+    let (w, h) = (f64::from(surface.width()), f64::from(surface.height()));
+    let scale = (f64::from(width) / w).min(f64::from(height) / h);
+    let (dw, dh) = ((w * scale).round(), (h * scale).round());
+    let (x, y) = (
+        ((f64::from(width) - dw) / 2.0).round(),
+        ((f64::from(height) - dh) / 2.0).round(),
+    );
+    let radius = THUMB_RADIUS.min(dw / 2.0).min(dh / 2.0);
+    let rounded = |cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64| {
+        cr.new_sub_path();
+        cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+        cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+        cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
+        cr.arc(x + r, y + r, r, PI, 1.5 * PI);
+        cr.close_path();
+    };
+    cr.save().ok();
+    rounded(cr, x, y, dw, dh, radius);
+    cr.clip();
+    cr.translate(x, y);
+    cr.scale(dw / w, dh / h);
+    let _ = cr.set_source_surface(surface, 0.0, 0.0);
+    cr.source().set_filter(gtk::cairo::Filter::Good);
+    let _ = cr.paint();
+    cr.restore().ok();
+    // The hairline sits half a pixel inside, so it is one crisp pixel on the picture's own edge.
+    autark_common::theme::set_source(cr, edge, THUMB_EDGE);
+    cr.set_line_width(1.0);
+    rounded(
+        cr,
+        x + 0.5,
+        y + 0.5,
+        dw - 1.0,
+        dh - 1.0,
+        (radius - 0.5).max(0.0),
+    );
+    let _ = cr.stroke();
+    (x, y, dh)
 }
 
 /// Whether the icon in `holder` is gone, on its scrolling view's screen (a little beyond it counts), or not yet.
@@ -577,6 +619,31 @@ mod tests {
                 assert!(g.abs_diff(want) <= 6, "{got:?} is not {hex:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_white_thumbnail_on_white_still_has_an_edge() {
+        let white = ImageSurface::create(Format::ARgb32, 100, 60).unwrap();
+        {
+            let cr = Context::new(&white).unwrap();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().unwrap();
+        }
+        let mut tile = ImageSurface::create(Format::ARgb32, 120, 120).unwrap();
+        {
+            let cr = Context::new(&tile).unwrap();
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            cr.paint().unwrap();
+            let (x, y, h) = paint_thumbnail(&cr, &white, 120, 120, "#1c1c1e");
+            assert_eq!((x, y, h), (0.0, 24.0, 72.0));
+        }
+        tile.flush();
+        // The picture's top edge, midway along, is darker than white; its middle is still white.
+        let edge = pixel(&mut tile, 60, 24);
+        assert!(edge.iter().all(|c| *c < 245), "{edge:?}");
+        assert_eq!(pixel(&mut tile, 60, 60), [255, 255, 255]);
+        // Outside the picture nothing is drawn.
+        assert_eq!(pixel(&mut tile, 60, 10), [255, 255, 255]);
     }
 
     #[test]

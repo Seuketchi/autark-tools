@@ -2,13 +2,17 @@
 //! dragging pans, a double click switches between fitting the window and actual size, ← and → (or Page Up and
 //! Page Down) go through the folder, R turns it clockwise, F goes full screen, Ctrl+C copies it, Ctrl+O opens
 //! another and a file dropped on the window opens too.
+//!
+//! Pictures are decoded off the main thread, one at a time, the one on screen first and then its neighbours, so holding
+//! an arrow key skips what it passes over instead of decoding each. The folder is watched, so a picture added or
+//! deleted there is in the list (or out of it) at once.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use gtk::gdk_pixbuf::Pixbuf;
+use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, gio, glib, pango};
 
@@ -16,19 +20,55 @@ const MIN_ZOOM: f64 = 0.02;
 const MAX_ZOOM: f64 = 64.0;
 /// How long the bar stays once the pointer stops, in full screen.
 const IDLE: Duration = Duration::from_millis(2500);
+/// The most pixels a picture is shown at: a bigger one is decoded scaled down to this, so a huge panorama neither
+/// stalls nor fills memory.
+const MAX_PIXELS: f64 = 64_000_000.0;
 
-/// One loaded picture, turned the right way up by its own orientation tag.
+/// One loaded picture, turned the right way up by its own orientation tag. Only the surface is kept: one copy.
 struct Picture {
-    pixbuf: Pixbuf,
     surface: cairo::ImageSurface,
+    alpha: bool,
+    /// Its size in the file (after turning upright), which may be more than the surface's if it was scaled down.
+    full: (i32, i32),
 }
+
+/// A decoded picture as bytes that can leave the thread it was decoded on: premultiplied ARGB32 as cairo has it,
+/// `width * 4` to a row.
+struct Decoded {
+    pixels: Vec<u8>,
+    width: i32,
+    height: i32,
+    alpha: bool,
+    full: (i32, i32),
+}
+
+impl Decoded {
+    fn into_picture(self) -> Option<Picture> {
+        let surface = cairo::ImageSurface::create_for_data(
+            self.pixels,
+            cairo::Format::ARgb32,
+            self.width,
+            self.height,
+            self.width * 4,
+        )
+        .ok()?;
+        Some(Picture {
+            surface,
+            alpha: self.alpha,
+            full: self.full,
+        })
+    }
+}
+
+/// A picture, or why it could not be shown.
+type Loaded = Result<Rc<Picture>, String>;
 
 #[derive(Default)]
 struct State {
     /// The pictures beside this one, by name, and which this is.
     files: Vec<PathBuf>,
     index: usize,
-    picture: Option<Picture>,
+    picture: Option<Rc<Picture>>,
     /// Fitting the window (without growing a small picture), or at `zoom`.
     fit: bool,
     zoom: f64,
@@ -50,6 +90,12 @@ pub struct Viewer {
     fullscreen: gtk::Button,
     state: RefCell<State>,
     pointer: Cell<(f64, f64)>,
+    /// The pictures decoded so far that are still wanted: the one on screen and its neighbours.
+    loaded: RefCell<Vec<(PathBuf, Loaded)>>,
+    /// Whether a picture is being decoded; one at a time.
+    decoding: Cell<bool>,
+    /// The folder being watched, and its watch.
+    watching: RefCell<Option<(PathBuf, gio::FileMonitor)>>,
     /// Bumped each time the bar is shown, so a hide timer from before knows it's out of date.
     shown: Rc<Cell<u32>>,
 }
@@ -59,8 +105,8 @@ impl State {
     fn shown_size(&self) -> Option<(f64, f64)> {
         let picture = self.picture.as_ref()?;
         let (w, h) = (
-            f64::from(picture.pixbuf.width()),
-            f64::from(picture.pixbuf.height()),
+            f64::from(picture.surface.width()),
+            f64::from(picture.surface.height()),
         );
         Some(if self.turns % 2 == 1 { (h, w) } else { (w, h) })
     }
@@ -99,16 +145,25 @@ fn readable(path: &Path, extensions: &[String]) -> bool {
     })
 }
 
-/// The pictures in `path`'s folder, by name with numbers in order ("2.png" before "10.png").
+/// The pictures in `path`'s folder, by name with numbers in order ("2.png" before "10.png"), `path` among them.
 fn siblings(path: &Path) -> Vec<PathBuf> {
+    let Some(folder) = path.parent() else {
+        return vec![path.to_owned()];
+    };
+    let mut files = scan(folder);
+    if !files.iter().any(|file| file == path) {
+        files.push(path.to_owned());
+    }
+    files
+}
+
+/// The pictures in `folder`, by name with numbers in order.
+fn scan(folder: &Path) -> Vec<PathBuf> {
     let extensions: Vec<String> = Pixbuf::formats()
         .iter()
         .flat_map(|format| format.extensions())
         .map(|ext| ext.to_string())
         .collect();
-    let Some(folder) = path.parent() else {
-        return vec![path.to_owned()];
-    };
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -124,10 +179,126 @@ fn siblings(path: &Path) -> Vec<PathBuf> {
                 .unwrap_or_default(),
         )
     });
-    if !files.iter().any(|file| file == path) {
-        files.push(path.to_owned());
-    }
     files
+}
+
+/// Where the list stands after the folder changed: on the same picture if it is still there, else on the one that took
+/// its place (the next, or the last when it was the last). `None` when no picture is left.
+fn index_after_change(old: &[PathBuf], index: usize, new: &[PathBuf]) -> Option<usize> {
+    if new.is_empty() {
+        return None;
+    }
+    let current = old.get(index);
+    if let Some(at) = current.and_then(|current| new.iter().position(|file| file == current)) {
+        return Some(at);
+    }
+    // The first picture after it in the old list that is still there.
+    let after = old
+        .iter()
+        .skip(index + 1)
+        .find_map(|file| new.iter().position(|kept| kept == file));
+    Some(after.unwrap_or(new.len() - 1))
+}
+
+/// What to decode next: the picture on screen, then the next, then the previous, whichever is not loaded yet.
+fn next_to_decode(
+    files: &[PathBuf],
+    index: usize,
+    loaded: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    near(files, index).into_iter().find(|file| !loaded(file))
+}
+
+/// The picture at `index` and its neighbours either side (wrapping round), each once: the ones worth keeping.
+fn near(files: &[PathBuf], index: usize) -> Vec<PathBuf> {
+    let count = files.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for at in [index, (index + 1) % count, (index + count - 1) % count] {
+        if let Some(file) = files.get(at)
+            && !out.contains(file)
+        {
+            out.push(file.clone());
+        }
+    }
+    out
+}
+
+/// `width` × `height` cut down, keeping its shape, to no more than `max` pixels.
+fn within(width: i32, height: i32, max: f64) -> (i32, i32) {
+    let pixels = f64::from(width) * f64::from(height);
+    if pixels <= max {
+        return (width, height);
+    }
+    let scale = (max / pixels).sqrt();
+    let cut = |length: i32| ((f64::from(length) * scale).floor() as i32).max(1);
+    (cut(width), cut(height))
+}
+
+/// Reads and decodes the picture at `path`, turned upright and no bigger than `MAX_PIXELS`. Runs off the main thread.
+fn decode(path: &Path) -> Result<Decoded, String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let loader = PixbufLoader::new();
+    let full = Rc::new(Cell::new((0, 0)));
+    loader.connect_size_prepared({
+        let full = full.clone();
+        move |loader, width, height| {
+            full.set((width, height));
+            let fitted = within(width, height, MAX_PIXELS);
+            if fitted != (width, height) {
+                loader.set_size(fitted.0, fitted.1);
+            }
+        }
+    });
+    let written = loader.write(&bytes);
+    let closed = loader.close();
+    written
+        .and(closed)
+        .map_err(|error| error.message().to_owned())?;
+    let pixbuf = loader
+        .pixbuf()
+        .ok_or_else(|| "the picture couldn’t be read".to_owned())?;
+    let turned = pixbuf
+        .apply_embedded_orientation()
+        .unwrap_or(pixbuf.clone());
+    let mut full = full.get();
+    if turned.width() != pixbuf.width() {
+        full = (full.1, full.0);
+    }
+    let pixels =
+        premultiplied(&turned).ok_or_else(|| "the picture couldn’t be drawn".to_owned())?;
+    Ok(Decoded {
+        pixels,
+        width: turned.width(),
+        height: turned.height(),
+        alpha: turned.has_alpha(),
+        full,
+    })
+}
+
+/// The part of a canvas `width` × `height` a picture is fitted to: below a header `header` tall. Its centre and size.
+fn picture_area(width: f64, height: f64, header: f64) -> (f64, f64, f64, f64) {
+    let free = (height - header).max(1.0);
+    (width / 2.0, header + free / 2.0, width, free)
+}
+
+/// `surface` turned `turns` quarter turns clockwise, as a new surface.
+fn turned(surface: &cairo::ImageSurface, turns: u32) -> Option<cairo::ImageSurface> {
+    let (w, h) = (surface.width(), surface.height());
+    let (tw, th) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+    let out = cairo::ImageSurface::create(cairo::Format::ARgb32, tw, th).ok()?;
+    {
+        let cr = cairo::Context::new(&out).ok()?;
+        cr.translate(f64::from(tw) / 2.0, f64::from(th) / 2.0);
+        cr.rotate(f64::from(turns % 4) * std::f64::consts::FRAC_PI_2);
+        cr.translate(-f64::from(w) / 2.0, -f64::from(h) / 2.0);
+        cr.set_source_surface(surface, 0.0, 0.0).ok()?;
+        cr.paint().ok()?;
+    }
+    out.flush();
+    Some(out)
 }
 
 /// A name split into text and number parts, so numbers compare as numbers.
@@ -153,19 +324,18 @@ fn natural_key(name: &str) -> Vec<(String, u64)> {
     parts
 }
 
-/// A pixbuf as a cairo surface: premultiplied, with blue first in each little-endian pixel.
-fn surface_from(pixbuf: &Pixbuf) -> Option<cairo::ImageSurface> {
+/// A pixbuf's pixels as cairo has them: premultiplied, with blue first in each little-endian pixel, `width * 4` to a row.
+fn premultiplied(pixbuf: &Pixbuf) -> Option<Vec<u8>> {
     let (width, height) = (pixbuf.width(), pixbuf.height());
     let (channels, row, alpha) = (
         pixbuf.n_channels() as usize,
         pixbuf.rowstride() as usize,
         pixbuf.has_alpha(),
     );
-    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).ok()?;
-    let stride = surface.stride() as usize;
+    let stride = width as usize * 4;
     let source = pixbuf.read_pixel_bytes();
+    let mut data = vec![0u8; stride * height as usize];
     {
-        let mut data = surface.data().ok()?;
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let pixel =
@@ -182,7 +352,7 @@ fn surface_from(pixbuf: &Pixbuf) -> Option<cairo::ImageSurface> {
             }
         }
     }
-    Some(surface)
+    Some(data)
 }
 
 /// Two squares by two of the theme's greys, for behind transparency.
@@ -302,6 +472,9 @@ impl Viewer {
                 ..State::default()
             }),
             pointer: Cell::new((0.0, 0.0)),
+            loaded: RefCell::default(),
+            decoding: Cell::new(false),
+            watching: RefCell::default(),
             shown: Rc::default(),
         });
         let me = Rc::downgrade(&viewer);
@@ -505,52 +678,184 @@ impl Viewer {
             state.files = files;
             state.index = index;
         }
+        self.loaded.borrow_mut().clear();
+        self.watch(path.parent());
         self.load();
     }
 
-    /// Loads the current file, fitted to the window and the right way up.
-    fn load(&self) {
-        let (path, position) = {
-            let state = self.state.borrow();
-            (
-                state.files.get(state.index).cloned(),
-                (state.index + 1, state.files.len()),
-            )
+    /// Watches `folder` for pictures added, deleted or changed, instead of the one watched before.
+    fn watch(self: &Rc<Self>, folder: Option<&Path>) {
+        let Some(folder) = folder else {
+            self.watching.replace(None);
+            return;
         };
-        let Some(path) = path else { return };
-        let loaded = Pixbuf::from_file(&path)
-            .map_err(|error| error.to_string())
-            .map(|pixbuf| pixbuf.apply_embedded_orientation().unwrap_or(pixbuf))
-            .and_then(|pixbuf| {
-                surface_from(&pixbuf)
-                    .map(|surface| Picture { pixbuf, surface })
-                    .ok_or_else(|| "the picture couldn't be drawn".to_owned())
+        if self
+            .watching
+            .borrow()
+            .as_ref()
+            .is_some_and(|(watched, _)| watched == folder)
+        {
+            return;
+        }
+        let Ok(monitor) = gio::File::for_path(folder).monitor_directory(
+            gio::FileMonitorFlags::WATCH_MOVES,
+            None::<&gio::Cancellable>,
+        ) else {
+            self.watching.replace(None);
+            return;
+        };
+        let me = Rc::downgrade(self);
+        monitor.connect_changed(move |_, file, other, event| {
+            let Some(me) = me.upgrade() else { return };
+            use gio::FileMonitorEvent as E;
+            match event {
+                E::Created | E::Deleted | E::MovedIn | E::MovedOut | E::Renamed => {
+                    me.folder_changed(&[Some(file.clone()), other.cloned()]);
+                }
+                E::ChangesDoneHint => me.folder_changed(&[Some(file.clone())]),
+                _ => {}
+            }
+        });
+        self.watching.replace(Some((folder.to_owned(), monitor)));
+    }
+
+    /// The folder changed: the list is read again, what changed is decoded again, and the picture on screen stays if it
+    /// is still there.
+    fn folder_changed(self: &Rc<Self>, touched: &[Option<gio::File>]) {
+        let Some(folder) = self
+            .watching
+            .borrow()
+            .as_ref()
+            .map(|(folder, _)| folder.clone())
+        else {
+            return;
+        };
+        let touched: Vec<PathBuf> = touched
+            .iter()
+            .flatten()
+            .filter_map(|file| file.path())
+            .collect();
+        self.loaded
+            .borrow_mut()
+            .retain(|(path, _)| !touched.contains(path));
+        let new = scan(&folder);
+        let (current, index) = {
+            let state = self.state.borrow();
+            let current = state.files.get(state.index).cloned();
+            (current, index_after_change(&state.files, state.index, &new))
+        };
+        let Some(index) = index else {
+            // Nothing left to show.
+            {
+                let mut state = self.state.borrow_mut();
+                state.files.clear();
+                state.index = 0;
+                state.picture = None;
+            }
+            self.title.set_text("");
+            self.info.set_text("");
+            self.fail("The picture is no longer there.");
+            self.canvas.queue_draw();
+            return;
+        };
+        let same = current.as_ref() == new.get(index)
+            && current.as_ref().is_some_and(|path| !touched.contains(path));
+        {
+            let mut state = self.state.borrow_mut();
+            state.files = new;
+            state.index = index;
+        }
+        if same {
+            // Only the count changed.
+            self.show_info();
+        } else {
+            self.load();
+        }
+    }
+
+    /// Shows the current file: at once if it is decoded, else as soon as it is; meanwhile its name is up already.
+    fn load(self: &Rc<Self>) {
+        let Some(path) = self.current() else { return };
+        self.title.set_text(&file_name(&path));
+        self.window.set_title(Some(&file_name(&path)));
+        let ready = self.found(&path);
+        match ready {
+            Some(loaded) => self.show(&path, &loaded),
+            None => self.info.set_text("Loading…"),
+        }
+        self.decode_next();
+    }
+
+    fn current(&self) -> Option<PathBuf> {
+        let state = self.state.borrow();
+        state.files.get(state.index).cloned()
+    }
+
+    fn found(&self, path: &Path) -> Option<Loaded> {
+        self.loaded
+            .borrow()
+            .iter()
+            .find(|(held, _)| held == path)
+            .map(|(_, loaded)| loaded.clone())
+    }
+
+    /// Starts decoding what is wanted next, unless something is being decoded: when that is done it looks again, so
+    /// stepping fast through a folder decodes only where it stopped.
+    fn decode_next(self: &Rc<Self>) {
+        if self.decoding.get() {
+            return;
+        }
+        let next = {
+            let state = self.state.borrow();
+            next_to_decode(&state.files, state.index, |path| self.found(path).is_some())
+        };
+        let Some(path) = next else { return };
+        self.decoding.set(true);
+        let me = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let source = path.clone();
+            let decoded = gio::spawn_blocking(move || decode(&source))
+                .await
+                .unwrap_or_else(|_| Err("decoding stopped".to_owned()));
+            let Some(me) = me.upgrade() else { return };
+            me.decoding.set(false);
+            let loaded: Loaded = decoded.and_then(|decoded| {
+                decoded
+                    .into_picture()
+                    .map(Rc::new)
+                    .ok_or_else(|| "the picture couldn’t be drawn".to_owned())
             });
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            {
+                // Kept only while it is on screen or beside it.
+                let state = me.state.borrow();
+                let keep = near(&state.files, state.index);
+                let mut held = me.loaded.borrow_mut();
+                held.retain(|(path, _)| keep.contains(path));
+                if keep.contains(&path) {
+                    held.push((path.clone(), loaded.clone()));
+                }
+            }
+            if me.current().as_ref() == Some(&path) {
+                me.show(&path, &loaded);
+            }
+            me.decode_next();
+        });
+    }
+
+    /// Puts a decoded picture (or why it failed) on screen, fitted to the window.
+    fn show(&self, path: &Path, loaded: &Loaded) {
+        let name = file_name(path);
         match loaded {
             Ok(picture) => {
-                let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                let mut info = format!(
-                    "{} × {} · {}",
-                    picture.pixbuf.width(),
-                    picture.pixbuf.height(),
-                    size_text(bytes)
-                );
-                if position.1 > 1 {
-                    info.push_str(&format!(" · {} of {}", position.0, position.1));
-                }
                 {
                     let mut state = self.state.borrow_mut();
-                    state.picture = Some(picture);
+                    state.picture = Some(picture.clone());
                     state.fit = true;
                     state.offset = (0.0, 0.0);
                     state.turns = 0;
                 }
+                self.show_info();
                 self.title.set_text(&name);
-                self.info.set_text(&info);
                 self.window.set_title(Some(&name));
                 self.empty.set_visible(false);
                 self.problem.set_visible(false);
@@ -565,6 +870,33 @@ impl Viewer {
         self.canvas.queue_draw();
     }
 
+    /// The line beside the title: the size, the file's size and where it is in the folder.
+    fn show_info(&self) {
+        let state = self.state.borrow();
+        let (Some(picture), Some(path)) = (&state.picture, state.files.get(state.index)) else {
+            return;
+        };
+        let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let mut info = format!(
+            "{} × {} · {}",
+            picture.full.0,
+            picture.full.1,
+            size_text(bytes)
+        );
+        if state.files.len() > 1 {
+            info.push_str(&format!(" · {} of {}", state.index + 1, state.files.len()));
+        }
+        self.info.set_text(&info);
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+impl Viewer {
     pub fn fail(&self, message: &str) {
         self.empty.set_visible(
             self.state.borrow().picture.is_none() && self.state.borrow().files.is_empty(),
@@ -620,15 +952,27 @@ impl Viewer {
 
     /// Pixels on screen for each picture pixel right now.
     fn current_scale(&self) -> f64 {
-        self.state.borrow().scale(
+        let (_, _, width, height) = self.area(
             f64::from(self.canvas.width()),
             f64::from(self.canvas.height()),
-        )
+        );
+        self.state.borrow().scale(width, height)
+    }
+
+    /// Where the picture goes on a canvas `width` × `height`: below the bar, unless the bar fades (full screen). Its
+    /// centre and size.
+    fn area(&self, width: f64, height: f64) -> (f64, f64, f64, f64) {
+        let header = if self.window.is_fullscreen() {
+            0.0
+        } else {
+            f64::from(self.top.height())
+        };
+        picture_area(width, height, header)
     }
 
     /// Zooms by `factor`, keeping the point under `around` (in the window) where it is; without one, the centre.
     fn zoom_by(&self, factor: f64, around: Option<(f64, f64)>) {
-        let (width, height) = (
+        let (cx, cy, width, height) = self.area(
             f64::from(self.canvas.width()),
             f64::from(self.canvas.height()),
         );
@@ -638,7 +982,7 @@ impl Viewer {
         }
         let now = state.scale(width, height);
         let next = (now * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        let (px, py) = around.map_or((0.0, 0.0), |(x, y)| (x - width / 2.0, y - height / 2.0));
+        let (px, py) = around.map_or((0.0, 0.0), |(x, y)| (x - cx, y - cy));
         state.offset = (
             px - (px - state.offset.0) * next / now,
             py - (py - state.offset.1) * next / now,
@@ -688,15 +1032,19 @@ impl Viewer {
         let Some(picture) = &state.picture else {
             return;
         };
-        let mut pixbuf = picture.pixbuf.clone();
-        for _ in 0..state.turns {
-            pixbuf = pixbuf
-                .rotate_simple(gtk::gdk_pixbuf::PixbufRotation::Clockwise)
-                .unwrap_or(pixbuf);
-        }
-        self.window
-            .clipboard()
-            .set_texture(&gdk::Texture::for_pixbuf(&pixbuf));
+        let Some(mut shown) = turned(&picture.surface, state.turns) else {
+            return;
+        };
+        let (width, height, stride) = (shown.width(), shown.height(), shown.stride());
+        let Ok(data) = shown.data() else { return };
+        let texture = gdk::MemoryTexture::new(
+            width,
+            height,
+            gdk::MemoryFormat::B8g8r8a8Premultiplied,
+            &glib::Bytes::from(&*data),
+            stride as usize,
+        );
+        self.window.clipboard().set_texture(&texture);
     }
 
     fn toggle_fullscreen(&self) {
@@ -708,6 +1056,7 @@ impl Viewer {
             self.fullscreen.set_icon_name("view-restore-symbolic");
         }
         self.show_bar();
+        self.canvas.queue_draw();
     }
 
     /// Shows the bar, and in full screen hides it again once the pointer has been still.
@@ -738,19 +1087,17 @@ impl Viewer {
         let (Some(picture), Some((w, h))) = (&state.picture, state.shown_size()) else {
             return;
         };
+        let (cx, cy, width, height) = self.area(width, height);
         let scale = state.scale(width, height);
         let (pw, ph) = (
-            f64::from(picture.pixbuf.width()),
-            f64::from(picture.pixbuf.height()),
+            f64::from(picture.surface.width()),
+            f64::from(picture.surface.height()),
         );
-        cr.translate(
-            (width / 2.0 + state.offset.0).round(),
-            (height / 2.0 + state.offset.1).round(),
-        );
+        cr.translate((cx + state.offset.0).round(), (cy + state.offset.1).round());
         cr.rotate(f64::from(state.turns) * std::f64::consts::FRAC_PI_2);
         cr.scale(scale, scale);
         cr.translate(-pw / 2.0, -ph / 2.0);
-        if picture.pixbuf.has_alpha() {
+        if picture.alpha {
             // Transparent parts show a checkerboard, 16 screen pixels to a tile, so they read as empty and not as part of the ground.
             if let Some(tile) = checkerboard(&look.palette) {
                 let pattern = cairo::SurfacePattern::create(&tile);
@@ -810,6 +1157,84 @@ mod tests {
         );
     }
 
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn the_picture_on_screen_is_decoded_first_then_its_neighbours() {
+        let files = paths(&["a", "b", "c", "d"]);
+        assert_eq!(next_to_decode(&files, 1, |_| false), Some("b".into()));
+        assert_eq!(
+            next_to_decode(&files, 1, |p| p == Path::new("b")),
+            Some("c".into())
+        );
+        assert_eq!(
+            next_to_decode(&files, 1, |p| p != Path::new("a")),
+            Some("a".into())
+        );
+        assert_eq!(next_to_decode(&files, 1, |_| true), None);
+        // Wrapping round at the ends, and nothing twice in a short folder.
+        assert_eq!(near(&files, 0), paths(&["a", "b", "d"]));
+        assert_eq!(near(&paths(&["a", "b"]), 0), paths(&["a", "b"]));
+    }
+
+    #[test]
+    fn a_change_in_the_folder_keeps_the_picture_or_takes_the_next() {
+        let old = paths(&["a", "b", "c"]);
+        // One added before it: still on b.
+        assert_eq!(
+            index_after_change(&old, 1, &paths(&["0", "a", "b", "c"])),
+            Some(2)
+        );
+        // b deleted: c takes its place.
+        assert_eq!(index_after_change(&old, 1, &paths(&["a", "c"])), Some(1));
+        // The last deleted: the new last.
+        assert_eq!(index_after_change(&old, 2, &paths(&["a", "b"])), Some(1));
+        assert_eq!(index_after_change(&old, 0, &[]), None);
+    }
+
+    #[test]
+    fn a_huge_picture_is_decoded_smaller_and_keeps_its_shape() {
+        assert_eq!(within(4000, 3000, MAX_PIXELS), (4000, 3000));
+        let (w, h) = within(20_000, 10_000, MAX_PIXELS);
+        assert!(f64::from(w) * f64::from(h) <= MAX_PIXELS);
+        assert_eq!(w / h, 2);
+    }
+
+    #[test]
+    fn a_fitted_picture_sits_below_the_header() {
+        // A 1600 × 1000 picture in an 1100 × 760 window under a 52 px bar.
+        let header = 52.0;
+        let (_, cy, width, height) = picture_area(1100.0, 760.0, header);
+        let scale = (width / 1600.0).min(height / 1000.0).min(1.0);
+        let top = cy - 1000.0 * scale / 2.0;
+        let bottom = cy + 1000.0 * scale / 2.0;
+        assert!(top >= header - 0.5, "top at {top}");
+        assert!(bottom <= 760.0 + 0.5, "bottom at {bottom}");
+    }
+
+    #[test]
+    fn every_common_picture_type_opens_in_the_viewer() {
+        let desktop = include_str!("../data/autark-viewer.desktop");
+        let types = desktop
+            .lines()
+            .find_map(|line| line.strip_prefix("MimeType="))
+            .unwrap();
+        for kind in [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/svg+xml",
+            "image/heic",
+            "image/heif",
+            "image/avif",
+            "image/gif",
+        ] {
+            assert!(types.split(';').any(|known| known == kind), "{kind}");
+        }
+    }
+
     #[test]
     fn fitting_never_grows_a_small_picture() {
         let state = State {
@@ -831,8 +1256,7 @@ mod surface_tests {
         // Opaque red, then half-transparent green.
         pixbuf.put_pixel(0, 0, 255, 0, 0, 255);
         pixbuf.put_pixel(1, 0, 0, 200, 0, 128);
-        let mut surface = surface_from(&pixbuf).unwrap();
-        let data = surface.data().unwrap();
+        let data = premultiplied(&pixbuf).unwrap();
         assert_eq!(data[0..4], [0, 0, 255, 255], "opaque red as BGRA");
         assert_eq!(
             data[4..8],

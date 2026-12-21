@@ -24,6 +24,8 @@ done < <(find "target/$profile" -maxdepth 1 -type f -perm -u+x -name 'autark-*' 
 
 find crates -path '*/data/*.desktop' -exec install -m 644 {} "$root/share/applications/" \;
 find crates -path '*/data/*.svg' -exec install -m 644 {} "$root/share/icons/" \;
+mkdir -p "$root/share/thumbnailers"
+find crates -path '*/data/*.thumbnailer' -exec install -m 644 {} "$root/share/thumbnailers/" \;
 cp LICENSE-MIT LICENSE-APACHE "$root/"
 cat > "$root/README.txt" <<TXT
 autark-tools $tag, built on Arch Linux (x86-64, glibc as in Arch at the time of the build).
@@ -32,7 +34,8 @@ These are convenience builds for other wlroots desktops. They are NOT the packag
 its own from recipes with its own libraries and flags, and signs them with the release key. These tarballs are not signed.
 Check the download against SHA256SUMS, and read the source before you run anything as root.
 
-Programs are in bin/, desktop entries in share/applications/, icons in share/icons/.
+Programs are in bin/, desktop entries in share/applications/, icons in share/icons/, Files' video thumbnailer (GStreamer's
+gst-launch-1.0) in share/thumbnailers/.
 The root helpers (autark-settings-helper, autark-hub-helper, autark-hw-helper) go in /usr/libexec/autark/; the
 install-helper.sh scripts in the source tree show how.
 TXT

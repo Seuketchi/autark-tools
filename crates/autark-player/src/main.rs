@@ -19,12 +19,12 @@ fn main() -> glib::ExitCode {
         .build();
     app.connect_startup(|_| autark_common::app::install(include_str!("player.css")));
     app.connect_activate(|app| new_player(app).window.present());
+    // Several files play one after another in one window, not all at once in several.
     app.connect_open(|app, files, _| {
-        for file in files {
-            let player = new_player(app);
-            player.open(&file.uri());
-            player.window.present();
-        }
+        let uris: Vec<String> = files.iter().map(|file| file.uri().to_string()).collect();
+        let player = new_player(app);
+        player.open_all(&uris);
+        player.window.present();
     });
     app.run()
 }

@@ -192,10 +192,12 @@ impl Thumbnails {
     /// Whether a thumbnail can be tried for the entry: an image, or a kind some installed thumbnailer covers; and
     /// not a folder, a FIFO or the like, nor too big.
     pub fn can_make(entry: &Entry) -> bool {
-        !entry.is_dir
-            && !entry.special
-            && entry.size <= MAX_BYTES
-            && (entry.is_image() || thumbnailer_for(&entry.content_type, thumbnailers()).is_some())
+        worth_trying(
+            entry.is_dir || entry.special,
+            entry.size,
+            entry.is_image(),
+            || thumbnailer_for(&entry.content_type, thumbnailers()).is_some(),
+        )
     }
 
     /// Calls `ready` with the thumbnail, now if it's loaded, later if it has to be made, never if it can't be.
@@ -300,6 +302,18 @@ impl Thumbnails {
     }
 }
 
+/// Whether a thumbnail is worth trying: never for a folder, FIFO or the like; for a picture we decode ourselves, only up
+/// to `MAX_BYTES` (it is read whole); for anything a thumbnailer covers, whatever its size, as the thumbnailer reads
+/// only what it needs (a video is mostly bigger than any picture).
+fn worth_trying(
+    not_a_file: bool,
+    size: u64,
+    image: bool,
+    thumbnailer: impl FnOnce() -> bool,
+) -> bool {
+    !not_a_file && ((image && size <= MAX_BYTES) || thumbnailer())
+}
+
 /// Forgets the thumbnails held in memory, for when memory runs low. The ones in the cache folder stay, so they come back
 /// from disk when they are needed again; what is on screen keeps its own copy.
 fn forget(loaded: &RefCell<Lru>) {
@@ -398,6 +412,22 @@ pub fn decode_scaled(bytes: &[u8], side: i32) -> Option<Pixbuf> {
     loader.pixbuf()
 }
 
+/// A picture decoded as [`decode_scaled`] does, then turned the right way up by its own orientation tag (a phone photo
+/// is stored sideways with a tag saying so), as Quick Look and the Viewer show it.
+pub fn decode_upright(bytes: &[u8], side: i32) -> Option<Pixbuf> {
+    let pixbuf = decode_scaled(bytes, side)?;
+    Some(pixbuf.apply_embedded_orientation().unwrap_or(pixbuf))
+}
+
+/// Who made a cached thumbnail goes in its `tEXt::Software`. Ours from before pictures were turned upright carry none.
+const MAKER: &str = "autark-files";
+
+/// Whether a thumbnail found in the cache can be used: made for this file time, and by something that says who it is
+/// (ours from before carry no maker and may be sideways, so they are made again).
+fn cached_is_current(made_by: Option<&str>, made_for: Option<&str>, mtime: &str) -> bool {
+    made_by.is_some() && made_for == Some(mtime)
+}
+
 fn seconds(time: Option<SystemTime>) -> u64 {
     time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs())
@@ -427,7 +457,7 @@ fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Up to `max` bytes of what `file` holds.
-fn read_from(file: std::fs::File, max: u64) -> Option<Vec<u8>> {
+fn read_from(file: &std::fs::File, max: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(max).read_to_end(&mut bytes).ok()?;
     Some(bytes)
@@ -435,7 +465,7 @@ fn read_from(file: std::fs::File, max: u64) -> Option<Vec<u8>> {
 
 /// Up to `max` bytes of the regular file at `path`.
 fn read_regular(path: &Path, max: u64) -> Option<Vec<u8>> {
-    read_from(open_regular(path).ok()?, max)
+    read_from(&open_regular(path).ok()?, max)
 }
 
 /// A program from a `.thumbnailer` entry: the command line with `%i` (input file), `%u` (its URI), `%o` (output file)
@@ -674,9 +704,11 @@ fn make(path: &Path, modified: Option<SystemTime>, content_type: &str) -> Option
         let cached = read_regular(&dir.join(&name), MAX_CACHED)
             .and_then(|bytes| decode_scaled(&bytes, SIZE))
             .filter(|cached| {
-                cached
-                    .option("tEXt::Thumb::MTime")
-                    .is_some_and(|value| value == mtime)
+                cached_is_current(
+                    cached.option("tEXt::Software").as_deref(),
+                    cached.option("tEXt::Thumb::MTime").as_deref(),
+                    &mtime,
+                )
             });
         if let Some(cached) = cached {
             return Rendered::of(&cached);
@@ -716,14 +748,19 @@ fn keep(
         .savev(
             &temporary,
             "png",
-            &[("tEXt::Thumb::URI", uri), ("tEXt::Thumb::MTime", mtime)],
+            &[
+                ("tEXt::Thumb::URI", uri),
+                ("tEXt::Thumb::MTime", mtime),
+                ("tEXt::Software", MAKER),
+            ],
         )
         .ok()?;
     std::fs::rename(&temporary, dir.join(name)).ok()
 }
 
-/// The picture for the file: decoded from `file`'s bytes if it is an image, else made by the thumbnailer for its type
-/// (which only runs for a file that has passed `open_regular`, held open meanwhile).
+/// The picture for the file: decoded from `file`'s bytes if it is an image we can read, else made by the thumbnailer for
+/// its type (an image type with no loader, a video, a PDF), which only runs for a file that has passed `open_regular`,
+/// held open meanwhile.
 fn draw(
     file: std::fs::File,
     path: &Path,
@@ -732,8 +769,11 @@ fn draw(
     dir: &Path,
     name: &str,
 ) -> Option<Pixbuf> {
-    if content_type.starts_with("image/") {
-        return decode_scaled(&read_from(file, MAX_BYTES)?, SIZE);
+    if content_type.starts_with("image/")
+        && let Some(picture) =
+            read_from(&file, MAX_BYTES).and_then(|bytes| decode_upright(&bytes, SIZE))
+    {
+        return Some(picture);
     }
     let thumbnailer = thumbnailer_for(content_type, thumbnailers())?;
     std::fs::create_dir_all(dir).ok()?;
@@ -968,5 +1008,72 @@ mod tests {
             command_line(&thumbnailer, Path::new("/i"), "u", Path::new("/o"))[0],
             "sleep"
         );
+    }
+
+    /// A JPEG of `width` × `height` whose EXIF says it is stored turned (6: show it a quarter turn clockwise).
+    fn jpeg_turned(width: i32, height: i32, orientation: u8) -> Vec<u8> {
+        let pixbuf =
+            Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, width, height).unwrap();
+        pixbuf.fill(0x8080_80ff);
+        let jpeg = pixbuf.save_to_bufferv("jpeg", &[]).unwrap();
+        let mut exif = vec![0xFF, 0xE1, 0, 34];
+        exif.extend_from_slice(b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0");
+        exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+        let mut out = jpeg[..2].to_vec();
+        out.extend(exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn a_phone_photo_is_turned_the_right_way_up() {
+        let picture = decode_upright(&jpeg_turned(40, 20, 6), SIZE).unwrap();
+        assert_eq!((picture.width(), picture.height()), (20, 40));
+        let plain = decode_upright(&jpeg_turned(40, 20, 1), SIZE).unwrap();
+        assert_eq!((plain.width(), plain.height()), (40, 20));
+    }
+
+    #[test]
+    fn our_old_cached_thumbnails_are_made_again() {
+        // Ours from before carry no maker: they may be sideways.
+        assert!(!cached_is_current(None, Some("5"), "5"));
+        assert!(cached_is_current(Some(MAKER), Some("5"), "5"));
+        assert!(cached_is_current(
+            Some("GNOME::ThumbnailFactory"),
+            Some("5"),
+            "5"
+        ));
+        assert!(!cached_is_current(Some(MAKER), Some("4"), "5"));
+    }
+
+    #[test]
+    fn the_size_limit_is_for_pictures_only() {
+        const BIG: u64 = 2 * 1024 * 1024 * 1024;
+        assert!(worth_trying(false, BIG, false, || true), "a big video");
+        assert!(!worth_trying(false, BIG, true, || false), "a huge picture");
+        assert!(worth_trying(false, 1024, true, || false));
+        assert!(!worth_trying(true, 0, false, || true), "a folder or FIFO");
+    }
+
+    #[test]
+    fn the_video_thumbnailer_we_ship_covers_videos() {
+        let shipped = parse_thumbnailer(
+            include_str!("../data/autark-video.thumbnailer"),
+            |program| program == "gst-launch-1.0",
+        )
+        .unwrap();
+        for kind in [
+            "video/mp4",
+            "video/webm",
+            "video/x-matroska",
+            "video/quicktime",
+        ] {
+            assert!(
+                thumbnailer_for(kind, std::slice::from_ref(&shipped)).is_some(),
+                "{kind}"
+            );
+        }
+        assert!(shipped.exec.iter().any(|word| word.contains("%u")));
+        assert!(shipped.exec.iter().any(|word| word.contains("%o")));
     }
 }
