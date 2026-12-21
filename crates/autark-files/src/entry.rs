@@ -334,7 +334,13 @@ pub fn count(n: usize) -> String {
     out
 }
 
-/// "Today 14:32", "Yesterday 09:10", "16 Oct 2026" (or "Today 2:32 PM" with the 12-hour clock).
+/// How today's and yesterday's times are written, on the 12- or 24-hour clock.
+fn day_formats(twelve: bool) -> (String, String) {
+    let hours = autark_common::hours::pattern(twelve);
+    (format!("Today {hours}"), format!("Yesterday {hours}"))
+}
+
+/// "Today 14:32" (or "Today 2:32 PM" on the 12-hour clock), "Yesterday 09:10", "16 Oct 2026".
 pub fn date(time: Option<SystemTime>) -> String {
     date_as(time, autark_common::hours::twelve())
 }
@@ -353,14 +359,14 @@ fn date_as(time: Option<SystemTime>, twelve: bool) -> String {
     let same_day = |a: &glib::DateTime, b: &glib::DateTime| {
         a.year() == b.year() && a.day_of_year() == b.day_of_year()
     };
-    let hours = autark_common::hours::pattern(twelve);
+    let (today, yesterday) = day_formats(twelve);
     let format = if same_day(&when, &now) {
-        format!("Today {hours}")
+        today
     } else if now
         .add_days(-1)
         .is_ok_and(|yesterday| same_day(&when, &yesterday))
     {
-        format!("Yesterday {hours}")
+        yesterday
     } else {
         "%-d %b %Y".to_owned()
     };
@@ -394,6 +400,18 @@ mod tests {
             "{twelve}"
         );
         assert_eq!(date_as(now, false).len(), "Today 14:32".len());
+    }
+
+    #[test]
+    fn times_follow_the_bars_twelve_hour_clock() {
+        assert!(autark_common::hours::is_twelve("%a %-d %b  %-I:%M %p"));
+        assert!(!autark_common::hours::is_twelve("%a %-d %b  %H:%M"));
+        assert!(!autark_common::hours::is_twelve(""));
+        let when = glib::DateTime::from_local(2026, 12, 21, 14, 5, 0.0).unwrap();
+        let (today, _) = day_formats(true);
+        assert_eq!(when.format(&today).unwrap(), "Today 2:05 PM");
+        let (today, _) = day_formats(false);
+        assert_eq!(when.format(&today).unwrap(), "Today 14:05");
     }
 
     #[test]

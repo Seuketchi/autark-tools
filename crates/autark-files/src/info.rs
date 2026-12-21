@@ -29,19 +29,34 @@ pub const KEYS: &[(&str, &str)] = &[];
 /// Here are Get Info and the toggle that shows and hides the pane.
 pub fn install(win: &Rc<Window>) {
     win.add_action("get-info", get_info);
-    let toggle = gio::SimpleAction::new_stateful("toggle-info", None, &true.to_variant());
+    // Shown or hidden as it was last left.
+    let shown = !win.app.state.borrow().hide_info;
+    place(win, shown);
+    let toggle = gio::SimpleAction::new_stateful("toggle-info", None, &shown.to_variant());
     let me = win.me.clone();
     toggle.connect_change_state(move |action, state| {
         let shown = state.and_then(|state| state.get::<bool>()).unwrap_or(true);
         action.set_state(&shown.to_variant());
         if let Some(this) = me.upgrade() {
-            // The pane sits in a scrolled window of its own.
-            if let Some(holder) = this.info.root.ancestor(gtk::ScrolledWindow::static_type()) {
-                holder.set_visible(shown);
+            place(&this, shown);
+            let mut saved = this.app.state.borrow_mut();
+            saved.hide_info = !shown;
+            saved.save();
+            drop(saved);
+            // A hidden pane isn't kept up to date, so it catches up as it shows.
+            if shown {
+                this.info.show(&this.selected());
             }
         }
     });
     win.window.add_action(&toggle);
+}
+
+/// Shows or hides the pane, which sits in a scrolled window of its own.
+fn place(win: &Window, shown: bool) {
+    if let Some(holder) = win.info.root.ancestor(gtk::ScrolledWindow::static_type()) {
+        holder.set_visible(shown);
+    }
 }
 
 pub fn menu(_win: &Window, _ctx: &Ctx) -> Option<gio::Menu> {
@@ -226,6 +241,11 @@ impl Info {
             thumbnails,
             generation: Rc::new(Cell::new(0)),
         }
+    }
+
+    /// Whether the pane is on screen: when it isn't, there is no point in filling it.
+    pub fn shown(&self) -> bool {
+        self.root.is_visible()
     }
 
     pub fn show(&self, selected: &[Entry]) {

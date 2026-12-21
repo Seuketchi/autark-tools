@@ -74,6 +74,8 @@ struct Part {
     settling: Cell<bool>,
     /// What the window was last arranged for.
     arranged: Cell<Option<Arrangement>>,
+    /// The selection changed and the info pane and the counts are to catch up, once, when the main loop is free.
+    selection_due: Cell<bool>,
 }
 
 pub fn install(win: &Rc<Window>) {
@@ -274,6 +276,11 @@ fn arm(win: &Window, delay: Duration) {
         };
         let part = this.part::<Part>();
         part.pending.borrow_mut().timer = None;
+        // Replacing the row being renamed would take its name box away mid-word: hold until it closes.
+        if crate::edit::renaming(&this) {
+            arm(&this, SETTLE);
+            return;
+        }
         // A row noted now may be in a batch still to come, or be applied by the settle under way.
         if part.listed.get() != part.generation.get() || part.settling.get() {
             let mut pending = part.pending.borrow_mut();
@@ -300,7 +307,8 @@ fn settle(win: &Window, pending: Pending) {
     }
     let location = win.location.borrow().clone();
     let one_by_one = match &location {
-        Location::Folder(folder) => inbox::folder().as_deref() != Some(folder.as_path()),
+        // The Inbox shows only its old items when asked to; then it is read whole.
+        Location::Folder(_) => !inbox::only_stale(win),
         Location::Past { .. } => true,
         // The Trash's rows come from its info files; the Inbox counts and filters all it holds.
         Location::Trash | Location::Recents => false,
@@ -340,6 +348,7 @@ fn settle(win: &Window, pending: Pending) {
             let applying = Instant::now();
             let count = read.len();
             apply(&this, read);
+            inbox::after_change(&this);
             debug(&format!(
                 "refresh {count} ({} ms)",
                 applying.elapsed().as_millis()
@@ -380,6 +389,9 @@ fn apply(win: &Window, read: Vec<(PathBuf, Option<Entry>)>) {
         }
         let entry = entry.clone().filter(|_| !hidden);
         match (at.get(path.as_path()), entry) {
+            // A row that reads the same stays as it is: replacing it would redraw it and close a name box on it.
+            (Some(&position), Some(entry))
+                if with_entry(&win.store, position, |shown| same(shown, &entry)) == Some(true) => {}
             (Some(&position), entry) => there.push((position, entry)),
             (None, Some(entry)) => new.push(entry),
             (None, None) => {}
@@ -396,8 +408,24 @@ fn apply(win: &Window, read: Vec<(PathBuf, Option<Entry>)>) {
         let position = place(&win.store, &entry);
         win.store.insert(position, &views::object(entry));
     }
-    select(win, &keep, false);
+    select(win, &keep, false, true);
     show_counts(win);
+}
+
+/// Whether two reads of a file would show the same.
+fn same(a: &Entry, b: &Entry) -> bool {
+    a.path == b.path
+        && a.name == b.name
+        && a.is_dir == b.is_dir
+        && a.size == b.size
+        && a.modified == b.modified
+        && a.content_type == b.content_type
+        && a.link == b.link
+        && a.broken == b.broken
+        && a.special == b.special
+        && a.hidden == b.hidden
+        && a.trashed.is_none()
+        && b.trashed.is_none()
 }
 
 /// Where `entry` goes in a store in a folder's own order: folders first, then by name.
@@ -516,7 +544,7 @@ fn load(win: &Window, keep: Option<Vec<PathBuf>>) {
                 let _listed = listed;
                 if let Some(this) = current(&me, generation) {
                     fill(&this, named(entries));
-                    select(&this, keep.as_deref().unwrap_or_default(), false);
+                    select(&this, keep.as_deref().unwrap_or_default(), false, false);
                 }
             });
         }
@@ -702,7 +730,7 @@ fn read_folder(
                 first = Some((entries.len(), started.elapsed().as_millis()));
                 fill(&this, entries);
                 if let Some(keep) = &keep {
-                    select(&this, keep, false);
+                    select(&this, keep, false, false);
                 }
             } else {
                 let objects: Vec<glib::BoxedAnyObject> =
@@ -814,48 +842,93 @@ fn column(list: &gtk::ColumnView, id: &str) -> Option<gtk::ColumnViewColumn> {
 /// Selects `paths`, scrolling the view shown to the first of them, once they are listed.
 pub fn select_paths(win: &Window, paths: &[PathBuf]) {
     let paths = paths.to_vec();
-    when_listed(win, move |win| select(win, &paths, true));
+    when_listed(win, move |win| select(win, &paths, true, false));
 }
 
-fn select(win: &Window, paths: &[PathBuf], scroll: bool) {
+/// The positions, in order, of the rows whose paths are among `wanted`: each row looked up once in a set, so
+/// thousands of rows and thousands of paths cost thousands of steps, not millions.
+fn positions<'a>(rows: impl Iterator<Item = Option<&'a Path>>, wanted: &[PathBuf]) -> Vec<u32> {
+    let wanted: HashSet<&Path> = wanted.iter().map(PathBuf::as_path).collect();
+    rows.enumerate()
+        .filter(|(_, path)| path.is_some_and(|path| wanted.contains(path)))
+        .filter_map(|(position, _)| u32::try_from(position).ok())
+        .collect()
+}
+
+/// Selects the rows showing `paths` in one change. `adding`: the rows selected now stay selected; otherwise only
+/// these are.
+fn select(win: &Window, paths: &[PathBuf], scroll: bool, adding: bool) {
     if paths.is_empty() {
         return;
     }
-    let mut first = true;
-    for position in 0..win.selection.n_items() {
-        if win
-            .entry_at(position)
-            .is_some_and(|entry| paths.contains(&entry.path))
-        {
-            win.selection.select_item(position, first);
-            if first && scroll {
-                if win.views.visible_child_name().as_deref() == Some("list") {
-                    win.list
-                        .scroll_to(position, None, gtk::ListScrollFlags::FOCUS, None);
-                } else {
-                    win.grid
-                        .scroll_to(position, gtk::ListScrollFlags::FOCUS, None);
-                }
-            }
-            first = false;
+    let count = win.selection.n_items();
+    let items: Vec<Option<glib::BoxedAnyObject>> = (0..count)
+        .map(|position| win.selection.item(position).and_downcast())
+        .collect();
+    let borrowed: Vec<Option<std::cell::Ref<'_, Entry>>> = items
+        .iter()
+        .map(|item| item.as_ref().map(|boxed| boxed.borrow::<Entry>()))
+        .collect();
+    let found = positions(
+        borrowed
+            .iter()
+            .map(|entry| entry.as_ref().map(|entry| entry.path.as_path())),
+        paths,
+    );
+    drop(borrowed);
+    let Some(&first) = found.first() else { return };
+    let chosen = gtk::Bitset::new_empty();
+    for &position in &found {
+        chosen.add(position);
+    }
+    let mask = if adding {
+        chosen.copy()
+    } else {
+        gtk::Bitset::new_range(0, count)
+    };
+    win.selection.set_selection(&chosen, &mask);
+    if scroll {
+        if win.views.visible_child_name().as_deref() == Some("list") {
+            win.list
+                .scroll_to(first, None, gtk::ListScrollFlags::FOCUS, None);
+        } else {
+            win.grid.scroll_to(first, gtk::ListScrollFlags::FOCUS, None);
         }
     }
 }
 
+/// The info pane and the counts follow the selection once the main loop is free, so a thousand changes in a row
+/// (a paste selecting what it made, Select All) cost one update; a hidden pane isn't updated at all.
 fn selection_changed(win: &Window) {
-    win.info.show(&win.selected());
-    if win.part::<Part>().message.borrow().is_none() {
-        show_counts(win);
+    let part = win.part::<Part>();
+    if part.selection_due.replace(true) {
+        return;
     }
+    let me = win.me.clone();
+    glib::idle_add_local_once(move || {
+        let Some(this) = me.upgrade() else { return };
+        this.part::<Part>().selection_due.set(false);
+        if this.info.shown() {
+            this.info.show(&this.selected());
+        }
+        if this.part::<Part>().message.borrow().is_none() {
+            show_counts(&this);
+        }
+    });
 }
 
 pub fn show_counts(win: &Window) {
     let total = win.selection.n_items();
     let selected = win.selection.selection().size();
     let text = if !win.search.text().is_empty() {
-        match total {
+        let found = match total {
             1 => "1 result".to_owned(),
             n => format!("{n} results"),
+        };
+        if search::stopped_early(win) {
+            format!("{found}; the search stopped early, so there may be more")
+        } else {
+            found
         }
     } else if win.in_trash() {
         match total {
@@ -887,10 +960,30 @@ pub fn show_counts(win: &Window) {
     win.status.set_label(&text);
     win.undo.set_visible(false);
     win.part::<Part>().undo.take();
+    win.empty
+        .show(&win.location.borrow(), !win.search.text().is_empty(), total);
+    // Nothing to empty, nothing to press.
+    if win.in_trash()
+        && let Some(action) = win
+            .window
+            .lookup_action("empty-trash")
+            .and_downcast::<gio::SimpleAction>()
+    {
+        action.set_enabled(total > 0);
+    }
 }
 
 /// A message in the status bar for a few seconds, with Undo when `undo` is given.
 pub fn say(win: &Window, text: &str, undo: Option<Undo>) {
+    say_for(win, text, undo, MESSAGE);
+}
+
+/// A message that stays while work goes on, until the next message replaces it (or, at the latest, a few minutes).
+pub fn say_while(win: &Window, text: &str) {
+    say_for(win, text, None, Duration::from_secs(300));
+}
+
+fn say_for(win: &Window, text: &str, undo: Option<Undo>, shown: Duration) {
     let part = win.part::<Part>();
     if let Some(previous) = part.message.take() {
         previous.remove();
@@ -899,7 +992,7 @@ pub fn say(win: &Window, text: &str, undo: Option<Undo>) {
     win.undo.set_visible(undo.is_some());
     part.undo.replace(undo);
     let me = win.me.clone();
-    *part.message.borrow_mut() = Some(glib::timeout_add_local_once(MESSAGE, move || {
+    *part.message.borrow_mut() = Some(glib::timeout_add_local_once(shown, move || {
         if let Some(this) = me.upgrade() {
             this.part::<Part>().message.take();
             show_counts(&this);
@@ -973,6 +1066,21 @@ mod tests {
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn rows_to_select_are_found_by_path_in_one_pass() {
+        let rows: Vec<PathBuf> = (0..20_000)
+            .map(|n| PathBuf::from(format!("/folder/{n}")))
+            .collect();
+        let wanted: Vec<PathBuf> = rows.iter().skip(1).step_by(2).cloned().collect();
+        let found = positions(
+            rows.iter().map(|path| Some(path.as_path())).chain([None]),
+            &wanted,
+        );
+        assert_eq!(found.len(), 10_000);
+        assert_eq!((found[0], found[9_999]), (1, 19_999));
+        assert!(positions(std::iter::empty(), &wanted).is_empty());
     }
 
     #[test]

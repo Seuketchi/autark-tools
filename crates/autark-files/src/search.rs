@@ -99,17 +99,24 @@ impl Hit {
 /// Somewhere hits come from.
 pub trait Source: Send + Sync {
     /// What `query` finds, best first. Blocks: it runs on a worker thread, and stops soon after `cancelled` is set.
-    fn find(&self, query: &Query, cancelled: &AtomicBool) -> Vec<Hit>;
+    fn find(&self, query: &Query, cancelled: &AtomicBool) -> Found;
 
     /// Whether this source finds everything under `root` the walk would, so the sources after it needn't be asked.
     fn covers(&self, root: &Path) -> bool;
+}
+
+/// What a source or a search found, and whether it stopped before it had looked everywhere.
+#[derive(Default)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    pub cut: bool,
 }
 
 /// Walking the folders, breadth first, so nearer matches come first.
 pub struct Walk;
 
 impl Source for Walk {
-    fn find(&self, query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
+    fn find(&self, query: &Query, cancelled: &AtomicBool) -> Found {
         walk(query, cancelled)
     }
 
@@ -126,15 +133,18 @@ fn sources() -> Vec<Arc<dyn Source>> {
 /// Asks each source in turn, up to the first that covers the root, and merges what they find: each path once with
 /// its best score, only what the query's kinds and the hidden rule let through, best first, at most `MAX_RESULTS`
 /// name matches and `MAX_LOOSE` candidates.
-pub fn gather(sources: &[Arc<dyn Source>], query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
+pub fn gather(sources: &[Arc<dyn Source>], query: &Query, cancelled: &AtomicBool) -> Found {
     let mut hits: Vec<Hit> = Vec::new();
+    let mut cut = false;
     let mut at: HashMap<PathBuf, usize> = HashMap::new();
     let mut rules = Rules::default();
     for source in sources {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
-        for hit in source.find(query, cancelled) {
+        let found = source.find(query, cancelled);
+        cut |= found.cut;
+        for hit in found.hits {
             if !hit.entry.path.starts_with(&query.root)
                 || !query.wants(&hit.entry)
                 || (!query.hidden && rules.hidden(&query.root, &hit.entry))
@@ -155,8 +165,9 @@ pub fn gather(sources: &[Arc<dyn Source>], query: &Query, cancelled: &AtomicBool
     }
     // Stable: equal scores keep the order they were found in, nearest first.
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+    cut |= hits.len() > MAX_RESULTS;
     hits.truncate(MAX_RESULTS);
-    hits
+    Found { hits, cut }
 }
 
 /// Each folder's hidden rule, read once.
@@ -189,10 +200,11 @@ impl Rules {
 /// Walks `query.root` breadth first. Hidden folders aren't gone into and hidden names aren't matched, unless the
 /// query shows hidden things; links to folders aren't followed, as they can loop. It stops at `MAX_RESULTS` name
 /// matches, or after `MAX_VISITED` items.
-fn walk(query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
+fn walk(query: &Query, cancelled: &AtomicBool) -> Found {
     if query.words.is_empty() {
-        return Vec::new();
+        return Found::default();
     }
+    let mut cut = false;
     let disk = std::fs::metadata(&query.root).map(|meta| meta.dev()).ok();
     let mut hits = Vec::new();
     let mut queue = VecDeque::from([query.root.clone()]);
@@ -208,6 +220,7 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
         for item in items.flatten() {
             visited += 1;
             if visited > MAX_VISITED || named >= MAX_RESULTS {
+                cut = true;
                 break 'walk;
             }
             let os_name = item.file_name();
@@ -232,7 +245,7 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Vec<Hit> {
         }
     }
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
-    hits
+    Found { hits, cut }
 }
 
 /// Every word must be in the name; a whole-name match beats a prefix, which beats a word start,
@@ -272,6 +285,13 @@ struct Part {
     cancel: RefCell<Option<Arc<AtomicBool>>>,
     /// Counts searches, so an old one's results are dropped.
     generation: Cell<u64>,
+    /// The last search stopped before it had looked everywhere.
+    cut: Cell<bool>,
+}
+
+/// Whether the search shown stopped early, so what it shows may not be all there is.
+pub fn stopped_early(win: &Window) -> bool {
+    win.part::<Part>().cut.get()
 }
 
 /// The search box: typing searches (`listing::reload` calls `start`), Esc clears it, and the chips under the
@@ -416,7 +436,8 @@ pub fn start(win: &Window, folder: &Path, text: &str, hidden: bool) {
                 .filter(|this| this.part::<Part>().generation.get() == generation)
         };
         let Some(this) = current(&me) else { return };
-        listing::fill(&this, hits.into_iter().map(|hit| hit.entry).collect());
+        this.part::<Part>().cut.set(hits.cut);
+        listing::fill(&this, hits.hits.into_iter().map(|hit| hit.entry).collect());
     });
 }
 
@@ -501,7 +522,7 @@ mod tests {
 
     fn find(root: &Path, text: &str, hidden: bool, kinds: &[Category]) -> Vec<Hit> {
         let query = Query::new(root, text, hidden, kinds);
-        gather(&sources(), &query, &AtomicBool::new(false))
+        gather(&sources(), &query, &AtomicBool::new(false)).hits
     }
 
     #[test]
@@ -599,11 +620,15 @@ mod tests {
     struct Fake(Vec<(PathBuf, u32)>, bool);
 
     impl Source for Fake {
-        fn find(&self, _query: &Query, _cancelled: &AtomicBool) -> Vec<Hit> {
-            self.0
-                .iter()
-                .filter_map(|(path, score)| Some(Hit::new(Entry::read(path)?, *score)))
-                .collect()
+        fn find(&self, _query: &Query, _cancelled: &AtomicBool) -> Found {
+            Found {
+                hits: self
+                    .0
+                    .iter()
+                    .filter_map(|(path, score)| Some(Hit::new(Entry::read(path)?, *score)))
+                    .collect(),
+                cut: false,
+            }
         }
 
         fn covers(&self, _root: &Path) -> bool {
@@ -632,7 +657,7 @@ mod tests {
         );
         let sources: Vec<Arc<dyn Source>> = vec![Arc::new(fake), Arc::new(Walk)];
         let query = Query::new(&home, "plan", false, &[]);
-        let hits = gather(&sources, &query, &AtomicBool::new(false));
+        let hits = gather(&sources, &query, &AtomicBool::new(false)).hits;
         // Each once, with the walk's better scores; nothing hidden or outside home.
         assert_eq!(paths(&hits, &home), ["Documents/plan.md", "plan-photo.jpg"]);
         assert_eq!(hits[0].score, 100);
@@ -642,7 +667,10 @@ mod tests {
         );
         let query = Query::new(&home, "plan", false, &[Category::Image]);
         assert_eq!(
-            paths(&gather(&sources, &query, &AtomicBool::new(false)), &home),
+            paths(
+                &gather(&sources, &query, &AtomicBool::new(false)).hits,
+                &home
+            ),
             ["plan-photo.jpg"]
         );
     }
@@ -652,7 +680,11 @@ mod tests {
         let temp = Temp::new("cancel");
         temp.make(&["plan.md"]);
         let query = Query::new(&temp.0, "plan", false, &[]);
-        assert!(gather(&sources(), &query, &AtomicBool::new(true)).is_empty());
+        assert!(
+            gather(&sources(), &query, &AtomicBool::new(true))
+                .hits
+                .is_empty()
+        );
     }
 
     #[test]
@@ -663,11 +695,11 @@ mod tests {
         let sources: Vec<Arc<dyn Source>> = vec![Arc::new(indexed), Arc::new(Walk)];
         let query = Query::new(&temp.0, "Plan", false, &[]);
         // The index has no plan.md yet, and the walk that would find it isn't asked.
-        let hits = gather(&sources, &query, &AtomicBool::new(false));
+        let hits = gather(&sources, &query, &AtomicBool::new(false)).hits;
         assert_eq!(paths(&hits, &temp.0), ["Documents/plan notes.md"]);
         let partial = Fake(vec![(temp.0.join("Documents/plan notes.md"), 60)], false);
         let sources: Vec<Arc<dyn Source>> = vec![Arc::new(partial), Arc::new(Walk)];
-        let hits = gather(&sources, &query, &AtomicBool::new(false));
+        let hits = gather(&sources, &query, &AtomicBool::new(false)).hits;
         assert_eq!(
             paths(&hits, &temp.0),
             ["plan.md", "Documents/plan notes.md"]
@@ -682,8 +714,14 @@ mod tests {
             .collect();
         temp.make(&many.iter().map(String::as_str).collect::<Vec<_>>());
         let query = Query::new(&temp.0, "plan", false, &[]);
-        let hits = gather(&sources(), &query, &AtomicBool::new(false));
-        assert_eq!(hits.len(), MAX_RESULTS);
+        let found = gather(&sources(), &query, &AtomicBool::new(false));
+        assert_eq!(found.hits.len(), MAX_RESULTS);
+        // It says so, rather than look like all there is.
+        assert!(found.cut);
+        let temp = Temp::new("not-cut");
+        temp.make(&["plan.md"]);
+        let query = Query::new(&temp.0, "plan", false, &[]);
+        assert!(!gather(&sources(), &query, &AtomicBool::new(false)).cut);
     }
 
     #[test]
@@ -695,8 +733,8 @@ mod tests {
             return;
         }
         let mut query = Query::new(root, "cgroup.procs", true, &[]);
-        assert!(!walk(&query, &AtomicBool::new(false)).is_empty());
+        assert!(!walk(&query, &AtomicBool::new(false)).hits.is_empty());
         query.one_disk = true;
-        assert!(walk(&query, &AtomicBool::new(false)).is_empty());
+        assert!(walk(&query, &AtomicBool::new(false)).hits.is_empty());
     }
 }
