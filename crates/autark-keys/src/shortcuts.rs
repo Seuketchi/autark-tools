@@ -120,6 +120,7 @@ mod tests {
             has("Apps", "Terminal"),
             ["<super> KEY_ENTER", "<ctrl> <alt> KEY_T"]
         );
+        assert_eq!(has("Apps", "Drop-down terminal"), ["<super> KEY_GRAVE"]);
         assert_eq!(has("Apps", "Activity"), ["<ctrl> <shift> KEY_ESC"]);
         assert_eq!(has("Apps", "Force quit"), ["<ctrl> <alt> KEY_ESC"]);
         assert_eq!(has("Windows", "Next app"), ["<alt> KEY_TAB"]);

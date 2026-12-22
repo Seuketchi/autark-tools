@@ -151,6 +151,12 @@ impl Catcher {
         Catcher { window, state }
     }
 
+    /// For a panel that opens below the bar instead of over it: leaves the bars the room they keep, so the surface
+    /// starts where that panel does and the holes still line up. A click on a bar is then the bar's.
+    pub fn below_bars(&self) {
+        self.window.set_exclusive_zone(0);
+    }
+
     /// Notes the part of the panel's window that takes the pointer now, to be sent with the next
     /// [`flush`](Self::flush) or [`set_hole_now`](Self::set_hole_now). Cheap: call it on every layout of a move.
     pub fn set_hole(&self, width: i32, holes: &[Rect]) {
@@ -269,11 +275,43 @@ mod tests {
         assert!(narrow.contains_point(539, 10));
     }
 
+    /// Below the bars the surface is the output less the room they keep, so it starts where a panel that leaves them
+    /// that room does.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display with layer-shell (tests/look/session.sh)"]
+    fn outside_below_the_bars_leaves_them_their_room() {
+        let bar = gtk::Window::new();
+        bar.init_layer_shell();
+        for edge in [Edge::Top, Edge::Left, Edge::Right] {
+            bar.set_anchor(edge, true);
+        }
+        bar.set_default_size(100, 40);
+        bar.set_exclusive_zone(40);
+        bar.present();
+        let catcher = Catcher::new(|| {}, PANEL, holes(), None);
+        let context = glib::MainContext::default();
+        let height = || catcher.state.size.get().1;
+        let wait = |done: &dyn Fn() -> bool| {
+            for _ in 0..200 {
+                while context.iteration(false) {}
+                if done() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait(&|| height() > 0);
+        let whole = height();
+        catcher.below_bars();
+        wait(&|| height() != whole);
+        assert_eq!(height(), whole - 40);
+        bar.destroy();
+    }
+
     /// The region changes at most twice a move however often the layout reports, and not at all while it holds.
-    #[test]
+    #[gtk::test]
     #[ignore = "needs a Wayland display with layer-shell (tests/look/session.sh)"]
     fn outside_a_move_sends_the_region_twice_at_most() {
-        gtk::init().expect("a display");
         let catcher = Catcher::new(|| {}, PANEL, holes(), None);
         let context = glib::MainContext::default();
         for _ in 0..200 {

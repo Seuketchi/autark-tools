@@ -1,26 +1,13 @@
-//! The terminal's colours: Linen's surface and text for the background and foreground, and a muted warm set of sixteen for
-//! what programs paint. Light and dark each have their own sixteen, tuned so every colour reads on its own background
-//! (the "bright black" is a readable grey, not the invisible one many terminals ship).
+//! The terminal's colours: the theme's own tokens for the background, the text, the cursor and the selection, and for
+//! what programs paint the sixteen of the preset asked for (presets.rs). The background can let the desktop through.
 
+use autark_common::shortcuts;
 use autark_common::theme::{Design, Look, Palette};
 use gtk::gdk;
+use gtk::prelude::*;
 
 use crate::config::{Config, Scheme};
 use vte::{Terminal, TerminalExt, TerminalExtManual};
-
-const LIGHT: [&str; 16] = [
-    "#3A3731", "#B5483A", "#4F7A52", "#9A7420", "#3F6A98", "#8A5A8F", "#2F7F80",
-    "#CFC9BE", // black … white
-    "#6B665C", "#CB5A4A", "#5F8F62", "#B08A2C", "#527FAE", "#A06FA6", "#3D9496",
-    "#F2EEE6", // bright
-];
-
-const DARK: [&str; 16] = [
-    "#2E2B26", "#E0806F", "#8DBE8A", "#D8B263", "#7FA6D6", "#C092C6", "#6DBDBE",
-    "#D8D2C6", // black … white
-    "#7C766A", "#EE9A8A", "#A3D0A0", "#E6C77E", "#98BCE6", "#D3A8D8", "#88CFCF",
-    "#F4F0E8", // bright
-];
 
 fn parse(hex: &str) -> Option<gdk::RGBA> {
     gdk::RGBA::parse(hex.trim()).ok()
@@ -69,28 +56,38 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
     };
     format!(
         "{w} {{ background-color: {sidebar}; color: {heading}; }}
+{w}.translucent {{ background-color: transparent; }}
+{w}.translucent .terminal-titlebar {{ background-color: {sidebar}; }}
+{w}.translucent .status-bar {{ background-color: {sidebar}; }}
+{w} .status-bar {{ color: {text2}; border-top-color: alpha({text}, 0.06); }}
+{w} .status-bar .failed {{ color: {danger}; }}
 {w} .terminal-titlebar {{ border-bottom-color: alpha({text}, 0.06); }}
 {w} .terminal-titlebar .window-title {{ color: {heading}; }}
-{buttons}{w} .tabs > header {{ background-color: {sidebar}; border-bottom-color: {border}; }}
-{w} .tabs > header.top > tabs > tab {{ color: {text2}; }}
-{w} .tabs > header.top > tabs > tab:hover {{ color: {text}; }}
-{w} .tabs > header.top > tabs > tab:checked {{ background-color: {surface}; color: {text}; }}
-{w} .tabs > header button.flat {{ color: {text3}; }}
-{w} .tabs > header button.flat:hover {{ background-color: {accent_soft}; color: {text}; }}
+{buttons}{w} .tabstrip .tab {{ color: {text2}; }}
+{w} .tabstrip .tab:hover {{ background-color: alpha({text}, 0.06); color: {text}; }}
+{w} .tabstrip .tab.active {{ background-color: alpha({text}, 0.12); color: {text}; }}
+{w} .tabstrip button:hover {{ background-color: alpha({text}, 0.1); }}
+{w} .tabstrip button.tab-add {{ color: {text2}; }}
+{w} .tabstrip button.tab-add:hover {{ color: {text}; }}
 {w} .paste-warning {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .paste-warning label {{ color: {danger}; }}
-{w} searchbar {{ background-color: {sidebar}; border-bottom-color: {border}; }}
+{w} .find-bar {{ background-color: {raised}; border-color: {border}; color: {text}; }}
+{w} .find-bar entry {{ background-color: {surface}; border-color: {border}; color: {text}; }}
+{w} .find-bar button {{ color: {text2}; }}
+{w} .find-bar button:hover {{ background-color: alpha({text}, 0.08); color: {text}; }}
+{w} .find-bar button:checked {{ background-color: {accent_text}; color: {raised}; }}
+{w} .find-bar .find-count {{ color: {text2}; }}
+{w} .find-bar .find-error {{ color: {danger}; }}
 ",
         sidebar = p.sidebar,
         heading = p.heading,
         text = p.text,
         text2 = p.text2,
-        text3 = p.text3,
         danger = p.danger,
         border = p.border,
-        surface = p.surface,
-        accent_soft = p.accent_soft,
         raised = p.raised,
+        surface = p.surface,
+        accent_text = p.accent_text,
     )
 }
 
@@ -126,26 +123,76 @@ pub fn body(look: &Look, config: &Config, shade: &dyn Fn(&str) -> String) -> Bod
     }
 }
 
+/// Whether a `wayfire.ini` has Wayfire load its blur plugin. With none to read, or no list of plugins in it, it is
+/// taken to.
+fn blurs(ini: Option<&str>) -> bool {
+    ini.and_then(shortcuts::plugins)
+        .is_none_or(|plugins| plugins.iter().any(|plugin| plugin == "blur"))
+}
+
+/// [`blurs`] of the desktop's own `wayfire.ini`, read once.
+fn wayfire_blurs() -> bool {
+    thread_local!(static BLURS: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() });
+    BLURS.with(|read| {
+        *read.get_or_init(|| blurs(std::fs::read_to_string(shortcuts::path()).ok().as_deref()))
+    })
+}
+
+/// How opaque the terminal's body is: as `terminal.toml` asks, but whole when nothing blurs the desktop behind it (text
+/// over a sharp desktop is hard to read), by the theme's choice or with Wayfire's plugin not loaded, or when more
+/// contrast is asked for.
+pub fn opacity(look: &Look, config: &Config) -> f64 {
+    if look.theme.blur && !look.theme.contrast && wayfire_blurs() {
+        config.opacity
+    } else {
+        1.0
+    }
+}
+
+/// Marks `window` for the stylesheets while the terminal's body lets the desktop through: the window then has no fill of
+/// its own.
+pub fn mark_translucent(window: &impl IsA<gtk::Widget>, look: &Look, config: &Config) {
+    if opacity(look, config) < 1.0 {
+        window.add_css_class("translucent");
+    } else {
+        window.remove_css_class("translucent");
+    }
+}
+
+/// The sixteen colours programs paint with: the preset's for the terminal's light or dark, or sixteen written out in
+/// `terminal.toml`.
+fn sixteen(look: &Look, config: &Config) -> Vec<gdk::RGBA> {
+    let custom: Vec<gdk::RGBA> = config
+        .palette
+        .iter()
+        .flatten()
+        .filter_map(|hex| parse(hex))
+        .collect();
+    if custom.len() == 16 && config.palette.as_ref().is_some_and(|all| all.len() == 16) {
+        return custom;
+    }
+    let (_, dark) = scheme(look, config);
+    config
+        .preset
+        .sixteen(dark)
+        .iter()
+        .map(|hex| rgba(hex))
+        .collect()
+}
+
 /// Paints `terminal` as the design's Terminal window: the sidebar's warm linen behind the heading colour, a block cursor in the
 /// text colour, the accent on the selection. `config` can force a light or dark body and replace any of the colours.
 /// While the desktop fades between light and dark, its colours are where the fade has them (the sixteen change at
 /// once).
 pub fn apply(terminal: &Terminal, look: &Look, config: &Config) {
-    let (_, dark) = scheme(look, config);
-    let mut sixteen: Vec<gdk::RGBA> = (if dark { DARK } else { LIGHT })
-        .iter()
-        .map(|hex| rgba(hex))
-        .collect();
-    if let Some(custom) = config.palette.as_ref().filter(|custom| custom.len() == 16) {
-        let parsed: Vec<gdk::RGBA> = custom.iter().filter_map(|hex| parse(hex)).collect();
-        if parsed.len() == 16 {
-            sixteen = parsed;
-        }
-    }
+    let sixteen = sixteen(look, config);
     let sixteen: Vec<&gdk::RGBA> = sixteen.iter().collect();
     let body = body(look, config, &autark_common::theme::now);
     let background = rgba(&body.background);
-    terminal.set_colors(Some(&rgba(&body.foreground)), Some(&background), &sixteen);
+    // Only the fill is let through: VTE draws text in the background's colour (reverse video, under the cursor) opaque.
+    let mut fill = background;
+    fill.set_alpha(opacity(look, config) as f32);
+    terminal.set_colors(Some(&rgba(&body.foreground)), Some(&fill), &sixteen);
     terminal.set_color_cursor(Some(&rgba(&body.cursor)));
     terminal.set_color_cursor_foreground(Some(&background));
     terminal.set_color_highlight(Some(&rgba(&body.highlight)));
@@ -154,9 +201,10 @@ pub fn apply(terminal: &Terminal, look: &Look, config: &Config) {
 
 #[cfg(test)]
 mod tests {
-    use autark_common::theme::Theme;
+    use autark_common::theme::{Theme, contrast_ratio, mix};
 
     use super::*;
+    use crate::presets::Preset;
 
     fn look(design: Design, dark: bool) -> Look {
         let theme = Theme {
@@ -248,6 +296,258 @@ mod tests {
                 let (palette, now_dark) = scheme(&look, &forced(Scheme::Follow));
                 assert_eq!((palette, now_dark), (look.palette.clone(), dark));
             }
+        }
+    }
+
+    /// The terminal's own scheme paints the tab strip too, where the stylesheet tests can't see it: every name on it
+    /// reads at 4.5:1 on what is under it.
+    #[test]
+    fn a_forced_schemes_tabs_read() {
+        // `alpha(#RRGGBB, a)` over `ground`, or a colour as it is.
+        let over = |value: &str, ground: &str| match value
+            .strip_prefix("alpha(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|rest| rest.split_once(", "))
+        {
+            Some((hex, alpha)) => mix(hex, ground, alpha.parse().expect("an alpha")),
+            None => value.to_owned(),
+        };
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                for more in [false, true] {
+                    let mut look = look(design, dark);
+                    look.theme.contrast = more;
+                    let scheme_of = if dark { Scheme::Dark } else { Scheme::Light };
+                    let (p, _) = scheme(&look, &forced(scheme_of));
+                    let css = chrome_css(&p, false);
+                    for selector in [".tab", ".tab:hover", ".tab.active", "button.tab-add"] {
+                        let wanted = format!(
+                            "window.terminal-window.scheme-override .tabstrip {selector} {{"
+                        );
+                        let body = css
+                            .lines()
+                            .find_map(|line| line.strip_prefix(&wanted))
+                            .unwrap_or_else(|| panic!("no rule for {selector}"));
+                        let value = |name: &str| {
+                            body.trim_end_matches('}')
+                                .split(';')
+                                .filter_map(|line| line.split_once(':'))
+                                .find(|(property, _)| property.trim() == name)
+                                .map(|(_, value)| value.trim())
+                        };
+                        let under = value("background-color")
+                            .map_or_else(|| p.sidebar.clone(), |fill| over(fill, &p.sidebar));
+                        let ink = value("color").expect("a colour");
+                        let ratio = contrast_ratio(ink, &under);
+                        assert!(
+                            ratio >= 4.5,
+                            "{design:?} dark={dark} more={more} {selector}: {ratio:.2}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The find bar in a scheme of the terminal's own: what it says and what is typed in it reads at 4.5:1.
+    #[test]
+    fn a_forced_schemes_find_bar_reads() {
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                let scheme_of = if dark { Scheme::Dark } else { Scheme::Light };
+                let (p, _) = scheme(&look(design, dark), &forced(scheme_of));
+                let css = chrome_css(&p, false);
+                let rule = |selector: &str| {
+                    let wanted = format!("window.terminal-window.scheme-override {selector} {{");
+                    css.lines()
+                        .find_map(|line| line.strip_prefix(&wanted))
+                        .unwrap_or_else(|| panic!("no rule for {selector}"))
+                        .trim_end_matches('}')
+                };
+                let value = |body: &str, name: &str| {
+                    body.split(';')
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(property, _)| property.trim() == name)
+                        .map(|(_, value)| value.trim().to_owned())
+                };
+                let bar = value(rule(".find-bar"), "background-color").expect("the bar has a fill");
+                for selector in [
+                    ".find-bar",
+                    ".find-bar entry",
+                    ".find-bar button",
+                    ".find-bar button:checked",
+                    ".find-bar .find-error",
+                ] {
+                    let body = rule(selector);
+                    let under = match value(body, "background-color") {
+                        Some(fill) => match fill
+                            .strip_prefix("alpha(")
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .and_then(|rest| rest.split_once(", "))
+                        {
+                            Some((hex, alpha)) => mix(hex, &bar, alpha.parse().expect("an alpha")),
+                            None => fill,
+                        },
+                        None => bar.clone(),
+                    };
+                    let ink = value(body, "color").expect("a colour");
+                    let ratio = contrast_ratio(&ink, &under);
+                    assert!(
+                        ratio >= 4.5,
+                        "{design:?} dark={dark} {selector}: {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A toggle that is on shows it: its fill stands 3:1 off the bar's, in the desktop's scheme and in one of the
+    /// terminal's own.
+    #[test]
+    fn a_checked_toggle_stands_off_the_find_bar() {
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                let p = look(design, dark).palette;
+                let token = |name: &str| {
+                    p.tokens()
+                        .iter()
+                        .find(|(token, _)| *token == name)
+                        .unwrap_or_else(|| panic!("no token {name}"))
+                        .1
+                        .to_owned()
+                };
+                let colour = |value: &str, under: &str| {
+                    let plain = |value: &str| match value.strip_prefix('@') {
+                        Some(name) => token(name),
+                        None => value.to_owned(),
+                    };
+                    match value
+                        .strip_prefix("alpha(")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .and_then(|rest| rest.split_once(", "))
+                    {
+                        Some((hex, alpha)) => {
+                            mix(&plain(hex), under, alpha.parse().expect("an alpha"))
+                        }
+                        None => plain(value),
+                    }
+                };
+                let sheets = [
+                    (
+                        "window.terminal-window",
+                        include_str!("terminal.css").to_owned(),
+                    ),
+                    (
+                        "window.terminal-window.scheme-override",
+                        chrome_css(&p, false),
+                    ),
+                ];
+                for (window, css) in sheets {
+                    let fill = |selector: &str| {
+                        let (_, rule) = css
+                            .split_once(&format!("{window} {selector} {{"))
+                            .unwrap_or_else(|| panic!("no rule for {selector}"));
+                        rule.split_once('}')
+                            .expect("a rule's end")
+                            .0
+                            .split(';')
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(property, _)| property.trim() == "background-color")
+                            .expect("a fill")
+                            .1
+                            .trim()
+                            .to_owned()
+                    };
+                    let bar = colour(&fill(".find-bar"), &p.surface);
+                    let checked = colour(&fill(".find-bar button:checked"), &bar);
+                    let ratio = contrast_ratio(&checked, &bar);
+                    assert!(ratio >= 3.0, "{design:?} dark={dark} {window}: {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_body_is_whole_with_blur_off_or_more_contrast_asked() {
+        // Nor with Wayfire not set to blur: its ini is where that is read.
+        let ini =
+            |plugins: &str| format!("[core]\nplugins = {plugins}\n\n[blur]\nmethod = kawase\n");
+        assert!(blurs(Some(&ini("animate blur command"))));
+        assert!(blurs(Some(&ini("animate \\\n  blur \\\n  command"))));
+        assert!(!blurs(Some(&ini("animate command"))));
+        // With nothing to read, or nothing said of plugins, it is taken to blur.
+        assert!(blurs(None));
+        assert!(blurs(Some("[command]\n")));
+        let config = Config {
+            opacity: 0.6,
+            ..Config::default()
+        };
+        for (blur, contrast, wanted) in [
+            (true, false, 0.6),
+            (false, false, 1.0),
+            (true, true, 1.0),
+            (false, true, 1.0),
+        ] {
+            let mut look = look(Design::Frost, false);
+            (look.theme.blur, look.theme.contrast) = (blur, contrast);
+            assert_eq!(
+                opacity(&look, &config),
+                wanted,
+                "blur={blur} contrast={contrast}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sixteen_are_the_presets_in_the_terminals_mode_unless_sixteen_are_written_out() {
+        let desktop = look(Design::Linen, false);
+        let of = |preset: Preset, dark| -> Vec<gdk::RGBA> {
+            preset.sixteen(dark).iter().map(|hex| rgba(hex)).collect()
+        };
+        let cool = Config {
+            preset: Preset::Cool,
+            ..Config::default()
+        };
+        assert_eq!(sixteen(&desktop, &cool), of(Preset::Cool, false));
+        let dark = Config {
+            scheme: Scheme::Dark,
+            ..cool.clone()
+        };
+        assert_eq!(sixteen(&desktop, &dark), of(Preset::Cool, true));
+        let own = Config {
+            palette: Some(vec!["#010203".to_owned(); 16]),
+            ..cool.clone()
+        };
+        assert_eq!(sixteen(&desktop, &own), vec![rgba("#010203"); 16]);
+        // Short of sixteen colours that parse, the preset's stay.
+        for palette in [vec!["#010203".to_owned(); 15], vec!["no".to_owned(); 16]] {
+            let short = Config {
+                palette: Some(palette),
+                ..cool.clone()
+            };
+            assert_eq!(sixteen(&desktop, &short), of(Preset::Cool, false));
+        }
+    }
+
+    /// The window's own colours are the theme's tokens, so that they follow the look, the mode and more contrast.
+    #[test]
+    fn the_stylesheet_has_no_colour_of_its_own() {
+        let mut rules = include_str!("terminal.css");
+        let mut plain = String::new();
+        while let Some((before, comment)) = rules.split_once("/*") {
+            plain.push_str(before);
+            rules = comment.split_once("*/").expect("a comment's end").1;
+        }
+        plain.push_str(rules);
+        let words: Vec<&str> = plain
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "#-_@.".contains(c)))
+            .collect();
+        for word in words {
+            assert!(
+                !word.starts_with('#')
+                    && !["black", "white", "rgb", "rgba", "hsl", "hsla"].contains(&word),
+                "{word}"
+            );
         }
     }
 
