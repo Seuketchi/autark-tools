@@ -17,6 +17,7 @@ mod mpris;
 mod notifications;
 mod recording;
 mod shared;
+mod speak;
 mod volume;
 mod wifi;
 

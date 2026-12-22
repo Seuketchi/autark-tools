@@ -17,6 +17,9 @@ use crate::scale::Scale;
 /// How long the controls stay once the pointer stops, while a video plays.
 const IDLE: Duration = Duration::from_millis(2500);
 const SKIP_MS: i64 = 5000;
+/// The empty window's picture: a play triangle. The generic "video" icon is a camera body with its lens at the back,
+/// which reads as a camera facing the wrong way.
+const EMPTY_ICON: &str = "media-playback-start-symbolic";
 
 /// Told what changed, for MPRIS.
 type Observer = Box<dyn Fn(Change)>;
@@ -175,7 +178,7 @@ impl Player {
         empty.set_valign(gtk::Align::Center);
         empty.append(
             &gtk::Image::builder()
-                .icon_name("video-x-generic-symbolic")
+                .icon_name(EMPTY_ICON)
                 .pixel_size(56)
                 .css_classes(["glyph"])
                 .build(),

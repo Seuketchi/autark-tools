@@ -1,8 +1,9 @@
 /* The Frost app sheet: what makes every Autark app window one family with the shell (the bar's panels, Control
    Center, the Island, the dock and Settings). `app::install` loads it after the tokens and the lengths, and before
-   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost; under Linen it is not loaded at all, so
-   Linen draws what it always did. Only app processes load it, so the unscoped rules below (tooltip, popover,
-   window.dialog.alert) never reach the shell. Colours are tokens, lengths var(); the one exception is `.app-hud`,
+   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost;
+   Linen gets app-linen.css instead, and the level bars, the same in both, are in levelbar.css. Only app processes load
+   it, so the unscoped rules below (tooltip, popover, window.dialog.alert) never reach the shell. Colours are tokens,
+   lengths var(); the one exception is `.app-hud`,
    the Island's black material with white on it in both modes. The knob of a switch or slider is white in both modes
    as in Control Center, and the "now" tag is black on orange as in the Island: those are the `white` and `black`
    keywords.
@@ -169,7 +170,7 @@ listview.app-list row:selected label {
   color: @text2;
 }
 
-/* On the sidebar's glass `@text2` falls under 4.5:1. */
+/* The sidebar's section labels: `@text`, softened. */
 .app-sidebar .app-section {
   color: alpha(@text, 0.8);
 }
@@ -206,8 +207,10 @@ entry,
   color: @text;
 }
 
+/* The ring is the accent's text shade, not the accent: a light accent (yellow, green, orange) is under 3:1 on a
+   white card, and accent_text is at least 4.5:1 on every ground, so the ring is always 3:1 or better. */
 entry:focus-within {
-  box-shadow: 0 0 0 2px alpha(@accent, 0.45);
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 .app-field textview {
@@ -239,7 +242,7 @@ dropdown popover listview row:selected {
 
 entry.app-search,
 searchbar entry,
-window.autark-app searchentry {
+window.autark-app entry.search {
   min-height: 28px;
   padding: 0 var(--space-3) 0 var(--space-2);
   border: none;
@@ -251,13 +254,14 @@ window.autark-app searchentry {
 }
 
 entry.app-search:focus-within,
-window.autark-app searchentry:focus-within {
+searchbar entry:focus-within,
+window.autark-app entry.search:focus-within {
   outline: none;
-  box-shadow: none;
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 entry.app-search image,
-window.autark-app searchentry image {
+window.autark-app entry.search image {
   color: @text3;
 }
 
@@ -379,9 +383,10 @@ window.autark-app.dark .app-group {
   border-color: alpha(@text, 0.10);
 }
 
+/* A row is 44 px: the content box is 28 and the padding adds 8 above and below. */
 .app-group > .app-row {
-  min-height: 44px;
-  padding: 0 var(--space-4);
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
@@ -390,8 +395,8 @@ window.autark-app.dark .app-group {
 }
 
 .app-row {
-  min-height: 44px;
-  padding: 0 var(--space-4);
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4);
 }
 
 /* Sliders */

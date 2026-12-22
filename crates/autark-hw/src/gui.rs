@@ -150,10 +150,43 @@ fn heading(text: &str) -> gtk::Label {
     label
 }
 
-/// A row of choices, one picked at a time, as a segmented control; `pick` is told which one is chosen when the user
-/// changes it, not when it is first set.
+/// What a kernel's word for a choice (`auto`, `low-power`, `turbo`) is called on a button: capitalised, with
+/// spaces, and `auto` as the word it stands for.
+fn plain_choice(word: &str) -> String {
+    if word == "auto" {
+        return "Automatic".to_owned();
+    }
+    let spaced = word.replace(['-', '_'], " ");
+    let mut letters = spaced.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
+/// What a radio is called and what it does, in place of the kernel's `hci0` and `phy0`. `same_kind` is how many
+/// radios of its kind there are and `nth` which this is (from 1), so two Wi-Fi adapters can be told apart.
+fn radio_words(kind: &str, same_kind: usize, nth: usize) -> (String, &'static str) {
+    let (name, detail) = match kind {
+        "wlan" => ("Wi-Fi", "Joins wireless networks."),
+        "bluetooth" => ("Bluetooth", "Connects headphones, mice and keyboards."),
+        "wwan" => ("Mobile data", "Connects through the mobile network."),
+        "gps" => ("GPS", "Finds where the laptop is."),
+        "nfc" => ("NFC", "Talks to cards and phones held close."),
+        "uwb" => ("Ultra-wideband", "Finds nearby devices precisely."),
+        _ => ("Wireless", "A radio that can be switched off."),
+    };
+    if same_kind > 1 {
+        (format!("{name} {nth}"), detail)
+    } else {
+        (name.to_owned(), detail)
+    }
+}
+
+/// A row of choices, one picked at a time, as a segmented control; `pick` is told which one is chosen (by the
+/// kernel's word for it, not the button's) when the user changes it, not when it is first set.
 fn choices(labels: &[String], current: &str, pick: impl Fn(&str) + Clone + 'static) -> gtk::Box {
-    let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let shown: Vec<String> = labels.iter().map(|word| plain_choice(word)).collect();
+    let names: Vec<&str> = shown.iter().map(String::as_str).collect();
     let row = autark_common::app::segmented(&names);
     // Linen spaces its choices apart, as loose buttons.
     row.set_spacing(4);
@@ -595,19 +628,24 @@ impl Hardware {
                 }
                 glib::Propagation::Proceed
             });
-            let name = match radio.kind.as_str() {
-                "wlan" => "Wi-Fi",
-                "bluetooth" => "Bluetooth",
-                "wwan" => "Mobile data",
-                other => other,
-            };
+            let same_kind = controls
+                .radios
+                .iter()
+                .filter(|other| other.kind == radio.kind)
+                .count();
+            let nth = controls
+                .radios
+                .iter()
+                .filter(|other| other.kind == radio.kind && other.index <= radio.index)
+                .count();
+            let (name, what) = radio_words(&radio.kind, same_kind, nth);
             let detail = if radio.hard_blocked {
-                "Turned off by a switch on the laptop.".to_owned()
+                "Turned off by a switch on the laptop."
             } else {
-                radio.name.clone()
+                what
             };
             self.radios
-                .append(&line(name, &detail, Some(switch.upcast_ref())));
+                .append(&line(&name, detail, Some(switch.upcast_ref())));
         }
         self.radios.set_visible(!controls.radios.is_empty());
         *self.controls.borrow_mut() = controls;
@@ -727,4 +765,42 @@ pub fn run() -> ExitCode {
     });
     let code = app.run_with_args::<&str>(&[]);
     ExitCode::from(code.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plain_choice, radio_words};
+
+    /// The header's left inset in Frost is 16 px, as Files' and Notes' are: the shared header's 8 px put the title
+    /// further left than theirs.
+    #[test]
+    fn the_title_starts_16_px_in_under_frost() {
+        let css = include_str!("hw.css");
+        let at = css
+            .find("window.hw.frost .app-header.app-header {")
+            .expect("a Frost header rule");
+        let body = &css[at..css[at..].find('}').map(|end| at + end).unwrap()];
+        assert!(body.contains("padding-left: var(--space-4);"), "{body}");
+    }
+
+    #[test]
+    fn choices_are_words_not_kernel_names() {
+        assert_eq!(plain_choice("auto"), "Automatic");
+        assert_eq!(plain_choice("turbo"), "Turbo");
+        assert_eq!(plain_choice("off"), "Off");
+        assert_eq!(plain_choice("low-power"), "Low power");
+        assert_eq!(plain_choice("balanced_performance"), "Balanced performance");
+        assert_eq!(plain_choice(""), "");
+    }
+
+    #[test]
+    fn a_radio_is_named_by_what_it_does_not_by_hci0_or_phy0() {
+        assert_eq!(radio_words("wlan", 1, 1).0, "Wi-Fi");
+        assert_eq!(radio_words("bluetooth", 1, 1).0, "Bluetooth");
+        assert_eq!(radio_words("wlan", 2, 2).0, "Wi-Fi 2");
+        for kind in ["wlan", "bluetooth", "wwan", "gps", "nfc", "uwb", "other"] {
+            let detail = radio_words(kind, 1, 1).1;
+            assert!(!detail.contains("hci") && !detail.contains("phy"), "{kind}");
+        }
+    }
 }

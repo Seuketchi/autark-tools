@@ -13,6 +13,8 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+use crate::speak;
+
 use crate::code;
 use crate::edit;
 use crate::entry::{self, Category, Entry};
@@ -412,6 +414,7 @@ fn row(
     words.append(&where_to);
     row.append(&words);
     let show = gtk::Button::with_label("Show");
+    speak::name(&show, &format!("Show {}", suggestion.entry.name));
     let me = win.me.clone();
     let path = suggestion.entry.path.clone();
     show.connect_clicked(move |_| {
@@ -423,6 +426,7 @@ fn row(
     row.append(&show);
     let move_it = gtk::Button::with_label("Move…");
     move_it.add_css_class("suggested-action");
+    speak::name(&move_it, &format!("Move {}…", suggestion.entry.name));
     let (me, left, count) = (win.me.clone(), left.clone(), count.clone());
     let weak_row = row.downgrade();
     move_it.connect_clicked(move |button| {

@@ -438,8 +438,18 @@ fn fill_shares(card: &gtk::Box, shares: &[usage::Share]) {
         row.append(&figure);
         card.append(&row);
         let bar = gtk::ProgressBar::new();
+        crate::island::speak::name(&bar, &format!("{} share", s.name));
         bar.set_fraction(s.fraction.clamp(0.0, 1.0));
         card.append(&bar);
+    }
+}
+
+/// What the button that turns the limits round says.
+fn mode_name(left: bool) -> &'static str {
+    if left {
+        "Limits shown as the share left"
+    } else {
+        "Limits shown as the share used"
     }
 }
 
@@ -522,6 +532,7 @@ impl Page {
         let mode = gtk::Button::with_label("Left");
         mode.add_css_class("island-choice");
         mode.set_tooltip_text(Some("Show limits as the share left or the share used"));
+        crate::island::speak::name(&mode, mode_name(true));
         top.append(&mode);
         widget.append(&top);
 
@@ -720,6 +731,7 @@ impl Page {
         }
         self.mode
             .set_label(if options.left { "Left" } else { "Used" });
+        crate::island::speak::name(&self.mode, mode_name(options.left));
         let mut shown = self.shown.borrow_mut();
         let old = shown.as_ref();
         let changed = |f: &dyn Fn(&View) -> bool| old.is_none_or(f);
@@ -776,6 +788,25 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     } else {
         widget.remove_css_class(class);
     }
+}
+
+/// The page and a card of shares, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&Page::new(400).widget);
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    fill_shares(
+        &card,
+        &[usage::Share {
+            name: "Opus".into(),
+            figure: "2M".into(),
+            percent: "60%".into(),
+            fraction: 0.6,
+        }],
+    );
+    root.append(&card);
+    root.upcast()
 }
 
 #[cfg(test)]

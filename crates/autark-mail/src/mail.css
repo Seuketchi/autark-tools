@@ -62,6 +62,11 @@ window.mail:not(.frost) .messages .snippet {
   font-size: 12px;
 }
 
+window.mail:not(.frost) .messages row:selected .date,
+window.mail:not(.frost) .messages row:selected .snippet {
+  color: @accent_text;
+}
+
 window.mail:not(.frost) .reader {
   padding: 20px 28px;
 }
@@ -75,6 +80,35 @@ window.mail:not(.frost) .reader .subject {
 window.mail:not(.frost) .reader .meta {
   color: @text3;
   font-size: 12px;
+}
+
+window.mail:not(.frost) .messages entry.app-search {
+  margin: 8px 8px 4px;
+}
+
+window.mail:not(.frost) .messages .load-older {
+  color: @accent_text;
+  font-weight: 500;
+  padding: 6px 0;
+}
+
+window.mail:not(.frost) .messages row:hover .load-older {
+  text-decoration: underline;
+}
+
+/* The empty states (no messages, no account) in Linen, which has no shared sheet for them. */
+window.mail:not(.frost) .app-empty {
+  color: @text3;
+  padding: 32px 16px;
+}
+
+window.mail:not(.frost) .app-empty image {
+  -gtk-icon-size: 32px;
+  opacity: 0.7;
+}
+
+window.mail:not(.frost) .status-actions {
+  padding: 0 12px 10px;
 }
 
 window.mail:not(.frost) .reader .empty {
@@ -173,8 +207,18 @@ window.mail.frost .messages row:not(:selected) .date {
   color: @text3;
 }
 
-window.mail.frost .messages row:selected .date {
-  opacity: 0.85;
+window.mail.frost .messages entry.app-search {
+  margin: var(--space-2) var(--space-2) var(--space-1);
+}
+
+window.mail.frost .messages .load-older {
+  color: @text2;
+  font-weight: 600;
+  padding: var(--space-2) 0;
+}
+
+window.mail.frost .status-actions {
+  padding: 0 var(--space-3) var(--space-2);
 }
 
 window.mail.frost .reader {

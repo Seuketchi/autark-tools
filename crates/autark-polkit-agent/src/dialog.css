@@ -17,7 +17,7 @@ window.polkit-agent .card {
 }
 
 window.polkit-agent .glyph {
-  color: @accent;
+  color: @accent_text;
 }
 
 window.polkit-agent .title {

@@ -46,18 +46,97 @@ pub struct Chip {
     pub notable: bool,
 }
 
+/// Plain words for the tools we know: the package, what you get, and a line about it. The recipes are written for
+/// whoever builds them; a package that isn't here shows its own name and description.
+const PLAIN: [(&str, &str, &str); 11] = [
+    (
+        "atuin",
+        "Searchable command history",
+        "Find a command you typed before by any part of it",
+    ),
+    (
+        "bat",
+        "Coloured file viewer",
+        "Shows files in the terminal with code in colour",
+    ),
+    (
+        "cuda-nvrtc",
+        "NVIDIA support for hashcat",
+        "Lets hashcat run on an NVIDIA graphics chip",
+    ),
+    (
+        "cups",
+        "Printing library some apps need",
+        "Apps such as Discord need it to start; it doesn't add printing",
+    ),
+    (
+        "eza",
+        "Friendlier file lists",
+        "A replacement for ls, the command that lists files",
+    ),
+    (
+        "libnotify",
+        "Notifications from scripts",
+        "Lets programs and the notify-send command show notifications",
+    ),
+    (
+        "nvidia-utils",
+        "NVIDIA graphics support",
+        "What apps need to draw with an NVIDIA graphics chip",
+    ),
+    (
+        "starship",
+        "Nicer terminal prompt",
+        "Shows the folder, the Git branch and more where you type",
+    ),
+    (
+        "tesseract",
+        "Copy text from screenshots",
+        "Reads English text in a picture you capture",
+    ),
+    (
+        "tmux",
+        "Split terminal sessions",
+        "Several terminals in one window, which keep running if it closes",
+    ),
+    (
+        "xdg-utils",
+        "Open links from the terminal",
+        "Lets programs open links and files in your apps",
+    ),
+];
+
+/// What a feature is called, and the line under it.
+fn words(feature: &Feature) -> (&str, String) {
+    match PLAIN.iter().find(|(name, ..)| *name == feature.name) {
+        // The package name stays in sight, to look it up or remove it by hand.
+        Some((name, title, line)) => (title, format!("{line} · {name}")),
+        None => (&feature.name, feature.description.clone()),
+    }
+}
+
 /// What a recipe says about a feature's cost, as chips: its idle cost if stated, then each permission.
 pub fn chips(feature: &Feature) -> Vec<Chip> {
     let cost = feature.idle_cost.map(|cost| Chip {
         text: match cost {
-            IdleCost::None => "Idle: nothing runs".to_owned(),
-            other => format!("Idle: {}", other.name()),
-        },
+            IdleCost::None => "No background use",
+            IdleCost::Low => "Light background use",
+            IdleCost::Medium => "Some background use",
+            IdleCost::High => "Heavy background use",
+        }
+        .to_owned(),
         notable: cost > IdleCost::Low,
     });
     cost.into_iter()
         .chain(feature.permissions.iter().map(|permission| Chip {
-            text: permission.replace(['-', '_'], " "),
+            text: match permission.as_str() {
+                "network" => "Uses the network".to_owned(),
+                "microphone" => "Uses the microphone".to_owned(),
+                "camera" => "Uses the camera".to_owned(),
+                "screen" => "Sees your screen".to_owned(),
+                "files" => "Uses your files".to_owned(),
+                other => format!("May use: {}", other.replace(['-', '_'], " ")),
+            },
             notable: true,
         }))
         .collect()
@@ -117,17 +196,17 @@ pub struct Preset {
 pub const PRESETS: [Preset; 3] = [
     Preset {
         name: "Nothing in the background",
-        note: "Features whose recipe says nothing runs until you use them",
+        note: "Only tools that do nothing until you use them",
         wanted: |feature| feature.idle_cost == Some(IdleCost::None),
     },
     Preset {
         name: "Light",
-        note: "Features whose recipe says they cost little or nothing while idle",
+        note: "Tools that use little or nothing in the background",
         wanted: |feature| feature.idle_cost.is_some_and(|cost| cost <= IdleCost::Low),
     },
     Preset {
         name: "Everything",
-        note: "Every optional feature",
+        note: "Every optional tool",
         wanted: |_| true,
     },
 ];
@@ -140,6 +219,21 @@ impl Preset {
             .filter(|feature| (self.wanted)(feature) && feature.installed.is_none())
             .map(|feature| feature.name.clone())
             .collect()
+    }
+
+    /// The line under its name: what it is, then what pressing Install would give you.
+    fn says(&self, features: &[Feature]) -> String {
+        let missing = self.to_install(features);
+        let gets: Vec<&str> = features
+            .iter()
+            .filter(|feature| missing.contains(&feature.name))
+            .map(|feature| words(feature).0)
+            .collect();
+        if gets.is_empty() {
+            format!("{}. You have all of these.", self.note)
+        } else {
+            format!("{}. Adds: {}.", self.note, gets.join(", "))
+        }
     }
 }
 
@@ -178,7 +272,7 @@ pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title(
         "Features",
-        Some("Optional tools. What each costs while it sits idle, and what it may reach, is as its recipe states."),
+        Some("Optional tools you can add or remove. The tags say what each does in the background and what it may use."),
     ));
     let status = ui::note("");
     status.add_css_class("error");
@@ -230,10 +324,11 @@ fn show(body: &gtk::Box, status: &gtk::Label, loaded: &Loaded) {
         };
         let apply = ui::button(&label, {
             let (body, status, missing) = (body.clone(), status.clone(), missing.clone());
-            move |button| change(button, "install", &missing, &body, &status)
+            move |button| change(button, None, "install", &missing, &body, &status)
         });
         apply.set_sensitive(can_change && !missing.is_empty());
-        presets.append(&ui::row(preset.name, Some(preset.note), &apply));
+        let note = preset.says(&loaded.features);
+        presets.append(&ui::row(preset.name, Some(&note), &apply));
     }
     body.append(&ui::section("Presets", None, &presets));
 
@@ -266,38 +361,64 @@ fn feature_row(
     } else {
         ("install", "Install")
     };
+    let (title, line) = words(feature);
     let button = ui::button(caption, {
         let (name, body, status) = (feature.name.clone(), body.clone(), status.clone());
-        move |button| change(button, verb, std::slice::from_ref(&name), &body, &status)
+        let called = title.to_owned();
+        move |button| {
+            if verb == "install" {
+                let names = std::slice::from_ref(&name);
+                return change(button, Some(&called), verb, names, &body, &status);
+            }
+            let (from, name, body, status) =
+                (button.clone(), name.clone(), body.clone(), status.clone());
+            let title = called.clone();
+            privileged::confirm(
+                button,
+                &format!("Remove {called}?"),
+                &format!(
+                    "This takes the {name} package off this laptop. You can install it again here."
+                ),
+                "Remove",
+                move || change(&from, Some(&title), verb, &[name], &body, &status),
+            );
+        }
     });
     button.set_sensitive(can_change);
+    ui::name(&button, &format!("{caption} {title}"));
     end.append(&button);
-    let note = match (&feature.installed, feature.description.is_empty()) {
-        (Some(version), false) => format!("{} · installed {version}", feature.description),
+    let note = match (&feature.installed, line.is_empty()) {
+        (Some(version), false) => format!("{line} · installed {version}"),
         (Some(version), true) => format!("Installed {version}"),
-        (None, _) => feature.description.clone(),
+        (None, _) => line,
     };
     ui::row(
-        &feature.name,
+        title,
         Some(&note).filter(|n| !n.is_empty()).map(String::as_str),
         &end,
     )
 }
 
-/// Installs or removes `names` through the helper, then reads the list again.
+/// Installs or removes `names` through the helper, then reads the list again. `called` is the feature a named button
+/// is about, so its name follows its words.
 fn change(
     button: &gtk::Button,
+    called: Option<&str>,
     verb: &'static str,
     names: &[String],
     body: &gtk::Box,
     status: &gtk::Label,
 ) {
     button.set_sensitive(false);
-    button.set_label(if verb == "install" {
-        "Installing…"
+    let doing = if verb == "install" {
+        "Installing"
     } else {
-        "Removing…"
-    });
+        "Removing"
+    };
+    button.set_label(&format!("{doing}…"));
+    if let Some(called) = called {
+        ui::name(button, &format!("{doing} {called}"));
+    }
     let (body, status) = (body.clone(), status.clone());
     let parent = button.root().and_downcast::<gtk::Window>();
     let reason = format!("{verb} {}", names.join(", "));
@@ -426,21 +547,54 @@ mod tests {
         assert_eq!(
             chips_of("ocr"),
             [
-                ("Idle: nothing runs".to_owned(), false),
-                ("files".to_owned(), true)
+                ("No background use".to_owned(), false),
+                ("Uses your files".to_owned(), true)
             ]
         );
         assert_eq!(
             chips_of("recorder"),
             [
-                ("Idle: medium".to_owned(), true),
-                ("microphone".to_owned(), true),
-                ("screen".to_owned(), true)
+                ("Some background use".to_owned(), true),
+                ("Uses the microphone".to_owned(), true),
+                ("Sees your screen".to_owned(), true)
             ]
         );
-        assert_eq!(chips_of("clip"), [("Idle: low".to_owned(), false)]);
+        assert_eq!(
+            chips_of("clip"),
+            [("Light background use".to_owned(), false)]
+        );
         // No idle_cost in the recipe: no cost chip, not an invented one.
-        assert_eq!(chips_of("sync"), [("network".to_owned(), true)]);
+        assert_eq!(chips_of("sync"), [("Uses the network".to_owned(), true)]);
+    }
+
+    #[test]
+    fn a_feature_is_said_in_plain_words_and_a_preset_says_what_it_adds() {
+        let list = features(
+            &[
+                recipe("tesseract", "group=Capture\nidle_cost=none"),
+                recipe("cuda-nvrtc", "group=Graphics\nidle_cost=none"),
+                recipe("unheard-of", "group=Graphics\nidle_cost=high"),
+            ]
+            .into(),
+            &installed(&["tesseract"]),
+        );
+        assert_eq!(
+            words(&list[0]),
+            (
+                "Copy text from screenshots",
+                "Reads English text in a picture you capture · tesseract".to_owned()
+            )
+        );
+        assert_eq!(words(&list[2]), ("unheard-of", "The unheard-of".to_owned()));
+        assert_eq!(
+            PRESETS[2].says(&list),
+            "Every optional tool. Adds: NVIDIA support for hashcat, unheard-of."
+        );
+        let all = features(
+            &[recipe("bat", "group=Terminal\nidle_cost=none")].into(),
+            &installed(&["bat"]),
+        );
+        assert!(PRESETS[0].says(&all).ends_with("You have all of these."));
     }
 
     #[test]
@@ -475,5 +629,44 @@ mod tests {
                 ("ocr".to_owned(), "1.0-2".to_owned())
             ])
         );
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn removing_a_feature_asks_first_even_with_the_password_remembered() {
+        gtk::init().expect("a display");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        privileged::fake_helper({
+            let calls = calls.clone();
+            move |args, _| {
+                calls.borrow_mut().push(args.to_vec());
+                Ok(String::new())
+            }
+        });
+        let status = ui::note("");
+        // A change made just before, so the password is remembered.
+        privileged::run(None, "test", vec!["ntp".into()], None, |_| {});
+        privileged::answer_prompt(Some("password"));
+        calls.borrow_mut().clear();
+        let feature = features(&recipes(), &installed(&["ocr"])).remove(0);
+        let row = feature_row(
+            &feature,
+            true,
+            &gtk::Box::new(gtk::Orientation::Vertical, 0),
+            &status,
+        );
+        let remove = row
+            .last_child()
+            .and_then(|end| end.last_child())
+            .and_downcast::<gtk::Button>()
+            .expect("Remove");
+        let pump = || while glib::MainContext::default().iteration(false) {};
+        remove.emit_clicked();
+        pump();
+        assert!(calls.borrow().is_empty(), "nothing removed yet");
+        let (_, ok, _) = privileged::take_question().expect("a question");
+        ok.emit_clicked();
+        pump();
+        assert_eq!(*calls.borrow(), [["pkg-remove", "ocr"]]);
     }
 }

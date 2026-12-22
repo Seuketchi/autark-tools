@@ -19,6 +19,7 @@ pub mod launch;
 pub mod motion;
 #[cfg(feature = "outside")]
 pub mod outside;
+pub mod shortcuts;
 #[cfg(feature = "style")]
 pub mod slider;
 pub mod stats;

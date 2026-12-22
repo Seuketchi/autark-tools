@@ -44,7 +44,7 @@ windowcontrols.autark-controls.autark-controls button:active {
 
 windowcontrols.autark-controls.autark-controls button.close:hover {
   background-color: @danger;
-  color: #FFFFFF;
+  color: @on_danger;
 }
 
 /* The default theme draws a round plate behind the symbol itself; here the button is the only plate. */
@@ -197,6 +197,19 @@ mod tests {
             assert!(dots.contains(want), "{want}");
         }
         assert!(!dots.contains("28px"), "none of the quiet buttons' rules");
+    }
+
+    /// White on the dark looks' danger (a light red) is 2.1:1, so the close button's hover takes `@on_danger`.
+    #[test]
+    fn the_close_hover_reads_on_the_danger_fill() {
+        let hover = CSS
+            .split("button.close:hover {")
+            .nth(1)
+            .and_then(|rule| rule.split('}').next())
+            .expect("a rule for the close hover");
+        assert!(hover.contains("background-color: @danger;"), "{hover}");
+        assert!(hover.contains("color: @on_danger;"), "{hover}");
+        assert!(!hover.contains("#FFFFFF"), "{hover}");
     }
 }
 

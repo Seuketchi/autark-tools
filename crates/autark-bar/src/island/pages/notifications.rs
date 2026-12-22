@@ -140,6 +140,7 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     button.add_css_class("island-quick");
     button.add_css_class("island-note-button");
     button.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&button, tip);
     button.set_focusable(false);
     button
 }
@@ -345,6 +346,9 @@ impl Page {
         buttons.set_valign(gtk::Align::Start);
         let open = icon_button("lucide-folder-open-symbolic", "Open");
         let dismiss = icon_button("lucide-x-symbolic", "Dismiss");
+        let what = crate::island::speak::short(&format!("{}: {}", item.app, item.summary));
+        crate::island::speak::name(&open, &format!("Open notification from {what}"));
+        crate::island::speak::name(&dismiss, &format!("Dismiss notification from {what}"));
         buttons.append(&open);
         buttons.append(&dismiss);
         card.append(&buttons);
@@ -481,6 +485,21 @@ impl ModulePage for Page {
         }
         false
     }
+}
+
+/// The page with one notification, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = Page::new();
+    page.show(Ok(vec![(
+        1,
+        "Mail".into(),
+        String::new(),
+        "Lunch?".into(),
+        "At noon".into(),
+        0,
+    )]));
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

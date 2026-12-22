@@ -19,7 +19,7 @@ use gtk::{gio, glib};
 use crate::entry::{Category, Entry};
 use crate::menus::Ctx;
 use crate::window::Window;
-use crate::{listing, nav, tidy, views};
+use crate::{listing, nav, speak, tidy, views};
 
 pub const ACTIONS: &[&str] = &["find"];
 pub const RESERVED: &[&str] = &[];
@@ -341,6 +341,7 @@ fn chips(win: &Window) -> gtk::Box {
     let scopes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     scopes.add_css_class("app-segmented");
     scopes.add_css_class("linked");
+    speak::group(&scopes, "Search in");
     let mut first: Option<gtk::ToggleButton> = None;
     for (scope, label) in [(Scope::Folder, "This Folder"), (Scope::Home, "Home")] {
         let chip = gtk::ToggleButton::with_label(label);
@@ -367,6 +368,7 @@ fn chips(win: &Window) -> gtk::Box {
     let kinds = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     kinds.add_css_class("app-segmented");
     kinds.add_css_class("linked");
+    speak::group(&kinds, "Only these kinds");
     for (kind, label) in KINDS {
         let chip = gtk::ToggleButton::with_label(label);
         chip.set_focus_on_click(false);

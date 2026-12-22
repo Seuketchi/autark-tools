@@ -44,6 +44,9 @@ pub struct Resource {
     pub data: String,
 }
 
+/// What a refused replace or delete says: the item's ETag on the server is no longer the one sent.
+pub const CHANGED: &str = "Changed since you opened it. Refresh and try again.";
+
 pub struct Dav {
     auth: Auth,
 }
@@ -198,7 +201,8 @@ impl Dav {
         )?;
         match status {
             200 | 201 | 204 => Ok(new_etag),
-            412 => Err("it has changed on the server since it was read".to_owned()),
+            412 if etag.is_none() => Err("it is already on the server".to_owned()),
+            412 => Err(CHANGED.to_owned()),
             _ => Err(format!(
                 "{url}: the server answered {status}{}",
                 detail(&text)
@@ -212,7 +216,7 @@ impl Dav {
             self.send("DELETE", url, &[("If-Match", &format!("\"{etag}\""))], "")?;
         match status {
             200 | 202 | 204 | 404 => Ok(()),
-            412 => Err("it has changed on the server since it was read".to_owned()),
+            412 => Err(CHANGED.to_owned()),
             _ => Err(format!(
                 "{url}: the server answered {status}{}",
                 detail(&text)
@@ -538,6 +542,7 @@ mod tests {
                 String::new(),
             ),
             ("PUT", "/card/work/old.vcf", 412, "", String::new()),
+            ("DELETE", "/card/work/old.vcf", 412, "", String::new()),
             ("DELETE", "/card/work/a.vcf", 204, "", String::new()),
         ]);
         let base = format!("http://127.0.0.1:{port}/");
@@ -571,15 +576,16 @@ mod tests {
             .unwrap(),
             "e2"
         );
-        assert!(
-            dav.put(
-                &format!("{base}card/work/old.vcf"),
-                "x",
-                "text/vcard",
-                Some("stale")
-            )
-            .unwrap_err()
-            .contains("changed on the server")
+        let old = format!("{base}card/work/old.vcf");
+        assert_eq!(
+            dav.put(&old, "x", "text/vcard", Some("stale")).unwrap_err(),
+            "Changed since you opened it. Refresh and try again."
+        );
+        assert_eq!(dav.delete(&old, "stale").unwrap_err(), CHANGED);
+        // A new item was never opened: the server has another at its address.
+        assert_eq!(
+            dav.put(&old, "x", "text/vcard", None).unwrap_err(),
+            "it is already on the server"
         );
         dav.delete(&format!("{base}card/work/a.vcf"), "e1").unwrap();
         let seen = seen.lock().unwrap().join("\n---\n").to_ascii_lowercase();

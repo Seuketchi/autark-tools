@@ -129,9 +129,7 @@ pub fn build() -> gtk::Widget {
             )
         }
     });
-    unlock.update_property(&[gtk::accessible::Property::Label(
-        "Unlock the screen with a fingerprint",
-    )]);
+    ui::name(&unlock, "Unlock the screen with a fingerprint");
     unlocking.append(&ui::row(
         "Unlock the screen with a fingerprint",
         None,
@@ -156,7 +154,7 @@ pub fn build() -> gtk::Widget {
             }));
         }
     });
-    idle_choice.update_property(&[gtk::accessible::Property::Label("Lock when idle for")]);
+    ui::name(&idle_choice, "Lock when idle for");
     locking.append(&ui::row(
         "Lock when idle for",
         Some("Even when the screen stays on"),
@@ -178,9 +176,7 @@ pub fn build() -> gtk::Widget {
             }));
         }
     });
-    choice.update_property(&[gtk::accessible::Property::Label(
-        "Lock after the screen turns off",
-    )]);
+    ui::name(&choice, "Lock after the screen turns off");
     locking.append(&ui::row("Lock after the screen turns off", None, &choice));
     let sleep = ui::switch(config::get_bool(&lock, "lock_on_sleep").unwrap_or(true), {
         let report = report.clone();
@@ -193,9 +189,7 @@ pub fn build() -> gtk::Widget {
             )
         }
     });
-    sleep.update_property(&[gtk::accessible::Property::Label(
-        "Lock the screen before the laptop sleeps",
-    )]);
+    ui::name(&sleep, "Lock the screen before the laptop sleeps");
     locking.append(&ui::row(
         "Lock before the laptop sleeps",
         Some("Sleeping from the lid, the power button or the timer"),
@@ -215,9 +209,7 @@ pub fn build() -> gtk::Widget {
             }
         },
     );
-    texts.update_property(&[gtk::accessible::Property::Label(
-        "Show notification text on the lock screen",
-    )]);
+    ui::name(&texts, "Show notification text on the lock screen");
     locking.append(&ui::row(
         "Show notification text on the lock screen",
         None,
@@ -283,25 +275,7 @@ impl Fingerprints {
         };
         ui::clear(&self.group);
         for finger in &enrolled {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            line.append(&glyph(20));
-            let name = label(finger);
-            let text = gtk::Label::new(Some(&name));
-            text.add_css_class("row-label");
-            text.set_xalign(0.0);
-            text.set_hexpand(true);
-            line.append(&text);
-            let fingerprints = self.clone();
-            let finger = finger.clone();
-            let delete = ui::button("Delete", move |_| {
-                let (fingerprints, finger) = (fingerprints.clone(), finger.clone());
-                glib::spawn_future_local(async move { fingerprints.delete(&finger).await });
-            });
-            delete.add_css_class("danger");
-            delete.update_property(&[gtk::accessible::Property::Label(&format!("Delete {name}"))]);
-            line.append(&delete);
-            self.group.append(&line);
+            self.group.append(&self.finger_row(finger));
         }
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
         ui::mark_row(&line);
@@ -320,6 +294,38 @@ impl Fingerprints {
         line.append(&add);
         line.append(&ui::note("Up to 10, read by fprintd"));
         self.group.append(&line);
+    }
+
+    /// An enrolled finger, with its Delete button.
+    fn finger_row(self: &Rc<Self>, finger: &str) -> gtk::Box {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
+        ui::mark_row(&line);
+        line.append(&glyph(20));
+        let name = label(finger);
+        let text = gtk::Label::new(Some(&name));
+        text.add_css_class("row-label");
+        text.set_xalign(0.0);
+        text.set_hexpand(true);
+        line.append(&text);
+        let fingerprints = self.clone();
+        let finger = finger.to_owned();
+        let called = name.clone();
+        let delete = ui::button("Delete", move |button| {
+            let (fingerprints, finger) = (fingerprints.clone(), finger.clone());
+            privileged::confirm(
+                button,
+                &format!("Delete {called}?"),
+                "That finger no longer unlocks the screen or sudo. You can add it again.",
+                "Delete",
+                move || {
+                    glib::spawn_future_local(async move { fingerprints.delete(&finger).await });
+                },
+            );
+        });
+        delete.add_css_class("danger");
+        ui::name(&delete, &format!("Delete {name}"));
+        line.append(&delete);
+        line
     }
 
     fn report(&self, error: Option<String>) {
@@ -547,9 +553,7 @@ fn sudo_switch(report: impl Fn(Result<(), String>) + Clone + 'static) -> gtk::Sw
     let switch = gtk::Switch::new();
     switch.set_active(sudo_on());
     switch.set_valign(gtk::Align::Center);
-    switch.update_property(&[gtk::accessible::Property::Label(
-        "Use a fingerprint for sudo",
-    )]);
+    ui::name(&switch, "Use a fingerprint for sudo");
     if !std::path::Path::new(HELPER).exists() {
         switch.set_sensitive(false);
         switch.set_tooltip_text(Some("autark-fingerprint-sudo isn’t installed"));
@@ -624,5 +628,26 @@ mod tests {
     fn fingers_are_named() {
         assert_eq!(label("left-thumb"), "Left thumb");
         assert_eq!(label("some-new-finger"), "some new finger");
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn deleting_a_fingerprint_asks_first() {
+        gtk::init().expect("a display");
+        let fingerprints = Rc::new(Fingerprints {
+            group: ui::group(),
+            status: ui::note(""),
+            device: RefCell::default(),
+            user: "someone".to_owned(),
+            enrolling: RefCell::default(),
+            stage: Rc::default(),
+        });
+        let row = fingerprints.finger_row("left-thumb");
+        row.last_child()
+            .and_downcast::<gtk::Button>()
+            .expect("Delete")
+            .emit_clicked();
+        let (title, ..) = crate::privileged::take_question().expect("a question");
+        assert_eq!(title, "Delete Left thumb?");
     }
 }

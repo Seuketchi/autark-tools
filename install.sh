@@ -25,6 +25,7 @@
 #                                                     kept until you delete them.
 #   ~/.local/share/autark-tools/installed.toml        the commit sha and the files of the last run (--list reads it)
 #   ~/.config/systemd/user                            user units (their Exec lines name /usr/bin, as shipped)
+#   ~/.config/environment.d                           10-autark-path.conf: ~/.local/bin on the user manager's PATH (so services find it)
 #   ~/.local/share/dbus-1/services                    session D-Bus activation files (same)
 #   ~/.local/share/applications, ~/.local/share/icons/hicolor/scalable/apps   .desktop files and icons
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
@@ -166,6 +167,11 @@ data_plan() {
       esac
     done
   done < <(crate_dirs)
+  # the user manager's environment: data/environment.d/*.conf go to ~/.config/environment.d
+  for f in "$HERE"/data/environment.d/*.conf; do
+    [ -f "$f" ] || continue
+    printf 'env\t%s\t%s\n' "$f" "$ENV_DIR/$(basename "$f")"
+  done
 }
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -453,6 +459,7 @@ STATE=${HOME:-/nonexistent}/.local/share/autark-tools
 BACKUPS=$STATE/backup
 INSTALLED=$STATE/installed.toml
 UNIT_DIR=${HOME:-/nonexistent}/.config/systemd/user
+ENV_DIR=${HOME:-/nonexistent}/.config/environment.d
 DBUS_DIR=${HOME:-/nonexistent}/.local/share/dbus-1/services
 APP_DIR=${HOME:-/nonexistent}/.local/share/applications
 ICON_DIR=${HOME:-/nonexistent}/.local/share/icons/hicolor/scalable/apps
@@ -633,7 +640,8 @@ do_install() {
       printf 'data\t%s\t%s\n' "$dest" "$new" >> "$dir/manifest"
       mv -f "$tmp" "$dest"
       FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
-      say "installed $(tilde "$dest")"
+      if [ "$kind" = env ]; then say "installed $(tilde "$dest"): the user manager reads it when it starts, so log out of every session (or reboot) for it to apply"
+      else say "installed $(tilde "$dest")"; fi
     done < <(data_plan)
 
     {

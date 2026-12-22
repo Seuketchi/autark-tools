@@ -34,7 +34,30 @@ mod backend {
         }
     }
 
+    /// `AUTARK_MAIL_FIXTURE=none` is a desktop with no mail account, `=down` one where the accounts service is not
+    /// running (the error as D-Bus words it), `=locked` one whose keyring is locked; `AUTARK_MAIL_FIXTURE_BULK=n`
+    /// adds n older messages to the Inbox, to page through.
+    fn mode() -> String {
+        std::env::var("AUTARK_MAIL_FIXTURE").unwrap_or_default()
+    }
+
+    pub fn add_account() -> Result<(), String> {
+        Err("the accounts service: the browser sign-in was closed".to_owned())
+    }
+
+    pub fn unlock() -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn accounts() -> Result<Vec<Account>, String> {
+        match mode().as_str() {
+            "none" => return Ok(Vec::new()),
+            "down" => {
+                return Err("the accounts service: org.freedesktop.DBus.Error.ServiceUnknown: The name org.autark.Accounts1 was not provided by any .service files".to_owned());
+            }
+            "locked" => return Err("Fixture: the keyring is locked".to_owned()),
+            _ => {}
+        }
         Ok(vec![Account {
             id: "fixture".into(),
             name: "Fixture".into(),
@@ -157,39 +180,163 @@ mod backend {
         ),
     ];
 
+    /// A message that arrives in the Inbox a few seconds after the first list was asked for, so Refresh (and the
+    /// minute timer) have something to bring without a click.
+    const ARRIVING: Mail = (
+        "Marguerite Dubois",
+        "marguerite@example.com",
+        "Just in: the key is under the mat",
+        0,
+        false,
+        "Ada,\n\nThe key is under the mat, as promised.\n\nMarguerite",
+    );
+    const ARRIVES_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// When the first list was asked for: the stand-in's one "sign-in", kept for every call after it.
+    static SIGNED_IN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+    fn arrived() -> bool {
+        SIGNED_IN.get_or_init(std::time::Instant::now).elapsed() >= ARRIVES_AFTER
+    }
+
+    /// The Inbox as it is now: newest first, so the arrival (uid 12) leads once it has come.
+    fn inbox() -> Vec<(u32, &'static Mail)> {
+        let mut all: Vec<(u32, &Mail)> = INBOX
+            .iter()
+            .enumerate()
+            .map(|(index, mail)| (index as u32 + 1, mail))
+            .collect();
+        if arrived() {
+            all.insert(0, (INBOX.len() as u32 + 1, &ARRIVING));
+        }
+        all
+    }
+
     fn stamp(hours: i64) -> String {
         (Local::now() - Duration::hours(hours)).to_rfc2822()
     }
 
     pub fn summaries(_: &Account, folder: &str, count: usize) -> Result<Vec<Summary>, String> {
+        Ok(summaries_of(folder).into_iter().take(count).collect())
+    }
+
+    fn summaries_of(folder: &str) -> Vec<Summary> {
         if !folder.eq_ignore_ascii_case("inbox") {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        Ok(INBOX
-            .iter()
-            .enumerate()
-            .take(count)
-            .map(
-                |(index, (name, address, subject, hours, read, _))| Summary {
-                    uid: index as u32 + 1,
-                    flags: if *read {
-                        vec!["\\Seen".to_owned()]
-                    } else {
-                        Vec::new()
-                    },
-                    size: 2048,
-                    from: format!("{name} <{address}>"),
-                    subject: (*subject).to_owned(),
-                    date: stamp(*hours),
-                    message_id: format!("<{index}@fixture>"),
+        inbox()
+            .into_iter()
+            .map(|(uid, (name, address, subject, hours, read, _))| Summary {
+                uid,
+                flags: if *read {
+                    vec!["\\Seen".to_owned()]
+                } else {
+                    Vec::new()
                 },
-            )
-            .collect())
+                size: 2048,
+                from: format!("{name} <{address}>"),
+                subject: (*subject).to_owned(),
+                date: stamp(*hours),
+                message_id: format!("<{uid}@fixture>"),
+            })
+            .collect()
+    }
+
+    /// How many filler messages the Inbox has besides the dozen: numbered from 100, so they are the newest.
+    fn bulk() -> u32 {
+        std::env::var("AUTARK_MAIL_FIXTURE_BULK")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// The Inbox, newest first, as summaries.
+    fn all(folder: &str) -> Vec<Summary> {
+        let mut list = summaries_of(folder);
+        for n in 1..=bulk() {
+            list.push(Summary {
+                uid: 99 + n,
+                size: 1024,
+                from: format!("Sender {n} <sender{n}@example.com>"),
+                subject: format!("Filler message {n}"),
+                date: stamp(i64::from(n)),
+                message_id: format!("<{}@fixture>", 99 + n),
+                ..Summary::default()
+            });
+        }
+        list.sort_by_key(|summary| std::cmp::Reverse(summary.uid));
+        list
+    }
+
+    /// One page, as the real backend gives it: the messages holding `query` in their sender or subject.
+    pub fn page(
+        _: &Account,
+        folder: &str,
+        query: &str,
+        below: Option<u32>,
+        count: usize,
+    ) -> Result<super::logic::Page, String> {
+        let query = query.trim().to_lowercase();
+        let found: Vec<Summary> = all(folder)
+            .into_iter()
+            .filter(|summary| {
+                query.is_empty()
+                    || summary.from.to_lowercase().contains(&query)
+                    || summary.subject.to_lowercase().contains(&query)
+            })
+            .collect();
+        let uids: Vec<u32> = found.iter().map(|summary| summary.uid).collect();
+        let (chosen, more) = super::logic::page_of(&uids, below, count);
+        let mut summaries: Vec<Summary> = found
+            .into_iter()
+            .filter(|summary| chosen.contains(&summary.uid))
+            .collect();
+        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.uid));
+        Ok(super::logic::Page { summaries, more })
     }
 
     pub fn read(_: &Account, _: &str, uid: u32) -> Result<Message, String> {
-        let (name, address, subject, hours, _, text) =
-            INBOX.get(uid as usize - 1).ok_or("that message is gone")?;
+        // The newest filler message carries a link whose words name another site, a real one, and four files with
+        // long names, for the link hint and the attachment row.
+        if uid >= 100 && uid == 99 + bulk() {
+            let file = |name: &str, size: usize| autark_pim::mime::Attachment {
+                name: name.to_owned(),
+                content_type: "application/pdf".to_owned(),
+                data: vec![0; size],
+            };
+            return Ok(Message {
+                from: vec![Address {
+                    name: "Pay Pal".into(),
+                    email: "service@example.com".into(),
+                }],
+                subject: "Confirm your account".into(),
+                date: stamp(1),
+                html: Some("<p>Please <a href=\"https://paypal.com.secure-login.example/c?1\">https://www.paypal.com/confirm</a> or visit <a href=\"https://www.example.org/ok\">example.org</a> today.</p>".to_owned()),
+                attachments: vec![
+                    file("Quarterly report with a very long name 2026 final v7.pdf", 3_500_000),
+                    file("notes.pdf", 900),
+                    file("Another-extremely-long-file-name-for-the-wrapping-check.pdf", 20_000),
+                    file("last.pdf", 5_000),
+                ],
+                ..Message::default()
+            });
+        }
+        if uid >= 100 {
+            return Ok(Message {
+                from: vec![Address {
+                    name: format!("Sender {}", uid - 99),
+                    email: "sender@example.com".into(),
+                }],
+                subject: format!("Filler message {}", uid - 99),
+                date: stamp(1),
+                text: "Nothing in it.".to_owned(),
+                ..Message::default()
+            });
+        }
+        let (_, (name, address, subject, hours, _, text)) = inbox()
+            .into_iter()
+            .find(|(has, _)| *has == uid)
+            .ok_or("that message is gone")?;
         Ok(Message {
             from: vec![Address {
                 name: (*name).to_owned(),
@@ -222,7 +369,20 @@ fn main() -> glib::ExitCode {
         .build();
     app.connect_startup(|_| autark_common::app::install(include_str!("../src/mail.css")));
     app.connect_activate(|app| {
-        window::Mail::new(app).window.present();
+        let mail = window::Mail::new(app);
+        mail.window.present();
+        // `AUTARK_MAIL_FIXTURE_MEASURE=<ms>` prints the narrowest the window can be made once that long has passed
+        // (a list and a message have loaded by then), for the "fits half of a 1920 px screen" check.
+        if let Some(wait) = std::env::var("AUTARK_MAIL_FIXTURE_MEASURE")
+            .ok()
+            .and_then(|ms| ms.parse::<u64>().ok())
+        {
+            let window = mail.window.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(wait), move || {
+                let (narrowest, ..) = window.measure(gtk::Orientation::Horizontal, -1);
+                println!("narrowest window: {narrowest} px");
+            });
+        }
     });
     app.run()
 }

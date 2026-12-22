@@ -295,6 +295,65 @@ impl<S: Io> Imap<S> {
         Ok(uids)
     }
 
+    /// The messages whose headers or text hold `words`, oldest first (`TEXT` is how a server searches both). The
+    /// words go to the server as one quoted string, or as a literal with `CHARSET UTF-8` when they are not plain
+    /// ASCII, so nothing a person types can end the command and start another.
+    pub fn search_text(&mut self, words: &str) -> Result<Vec<u32>, String> {
+        let words = search_words(words);
+        if words.is_empty() {
+            return self.search("ALL");
+        }
+        if words.is_ascii() {
+            return self.search(&format!("TEXT {}", quote(&words)));
+        }
+        self.tag += 1;
+        let tag = format!("A{}", self.tag);
+        let head = format!(
+            "{tag} UID SEARCH CHARSET UTF-8 TEXT {{{}}}\r\n",
+            words.len()
+        );
+        self.stream
+            .write_all(head.as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|err| format!("writing to the server: {err}"))?;
+        // The server may say other things first (`* 3 EXISTS` when mail comes in), and those are not the go-ahead:
+        // read until the `+`, or the tagged answer that is the server turning the search down.
+        loop {
+            let reply = self.line()?;
+            if reply.starts_with(b"+") {
+                break;
+            }
+            if let Some(status) = reply.strip_prefix(format!("{tag} ").as_bytes()) {
+                // A refusal (no UTF-8 search, say) leaves the connection in step: the server is not waiting for the words.
+                return Err(format!(
+                    "the server refused the search: {}",
+                    String::from_utf8_lossy(status).trim()
+                ));
+            }
+            if reply.starts_with(b"* BYE") || !reply.starts_with(b"* ") {
+                // Anything else and the two are out of step: the session must not be used again.
+                return Err(format!(
+                    "the server closed the connection (it said {:?} where a go-ahead was due)",
+                    String::from_utf8_lossy(&reply)
+                ));
+            }
+        }
+        self.stream
+            .write_all(words.as_bytes())
+            .and_then(|()| self.stream.write_all(b"\r\n"))
+            .and_then(|()| self.stream.flush())
+            .map_err(|err| format!("writing to the server: {err}"))?;
+        let raw = self.finish(&tag)?;
+        let mut uids: Vec<u32> = untagged(&raw)?
+            .into_iter()
+            .filter(|reply| reply.keyword == "SEARCH")
+            .flat_map(|reply| reply.rest)
+            .filter_map(|token| token.text().parse().ok())
+            .collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
     /// The headers worth listing, for `uids`.
     pub fn summaries(&mut self, uids: &[u32]) -> Result<Vec<Summary>, String> {
         if uids.is_empty() {
@@ -422,9 +481,22 @@ impl<S: Io> Imap<S> {
         self.finish(&tag).map(drop)
     }
 
+    /// Asks the server to do nothing: it answers if the connection is still there.
+    pub fn noop(&mut self) -> Result<(), String> {
+        self.run("NOOP").map(drop)
+    }
+
     pub fn logout(&mut self) {
         let _ = self.run("LOGOUT");
     }
+}
+
+/// Whether `why` (an error from this module) says the connection itself is gone, as opposed to the server
+/// refusing a command: a session that failed this way must not be used again.
+pub fn is_lost(why: &str) -> bool {
+    why.starts_with("reading from the server")
+        || why.starts_with("writing to the server")
+        || why.starts_with("the server closed the connection")
 }
 
 /// `{123}` at the end of a line: the literal's size.
@@ -438,6 +510,17 @@ fn literal_size(line: &[u8]) -> Option<usize> {
 }
 
 /// A string as an IMAP quoted string.
+/// What a person typed to search for, made safe to send: line breaks and other control characters become spaces,
+/// and the ends are trimmed.
+fn search_words(words: &str) -> String {
+    words
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn quote(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -720,6 +803,92 @@ mod tests {
         String::from_utf8_lossy(&imap.stream.written).into_owned()
     }
 
+    #[test]
+    fn searching_words_sends_one_quoted_string() {
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK selected\r\n* SEARCH 9 2 5\r\nA3 OK searched\r\n"
+        ));
+        imap.select("INBOX").unwrap();
+        // A quote, a backslash and a line break cannot close the string or start another command.
+        let found = imap.search_text("a \"b\\\r\nA9 DELETE INBOX").unwrap();
+        assert_eq!(found, vec![2, 5, 9]);
+        let wrote = sent(&imap);
+        assert!(
+            wrote.contains("A3 UID SEARCH TEXT \"a \\\"b\\\\  A9 DELETE INBOX\"\r\n"),
+            "{wrote}"
+        );
+        assert_eq!(wrote.matches("\r\n").count(), 3, "{wrote}");
+    }
+
+    #[test]
+    fn searching_other_alphabets_sends_a_literal_in_utf8() {
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK selected\r\n+ go on\r\n* SEARCH 4\r\nA3 OK searched\r\n"
+        ));
+        imap.select("INBOX").unwrap();
+        assert_eq!(imap.search_text("café 🎉").unwrap(), vec![4]);
+        let wrote = sent(&imap);
+        let size = "café 🎉".len();
+        assert!(
+            wrote.ends_with(&format!(
+                "A3 UID SEARCH CHARSET UTF-8 TEXT {{{size}}}\r\ncafé 🎉\r\n"
+            )),
+            "{wrote}"
+        );
+    }
+
+    #[test]
+    fn a_search_the_server_turns_down_is_an_error() {
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK selected\r\nA3 NO [BADCHARSET] no utf-8\r\n"
+        ));
+        imap.select("INBOX").unwrap();
+        let why = imap.search_text("naïve").unwrap_err();
+        assert!(why.contains("refused the search"), "{why}");
+    }
+
+    #[test]
+    fn mail_arriving_before_the_go_ahead_does_not_end_the_search() {
+        // The server tells of new mail before it says `+`: that is read past, and the search goes on.
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK selected\r\n* 3 EXISTS\r\n* 1 RECENT\r\n+ go on\r\n* SEARCH 4\r\nA3 OK searched\r\n"
+        ));
+        imap.select("INBOX").unwrap();
+        assert_eq!(imap.search_text("café").unwrap(), vec![4]);
+        assert!(sent(&imap).ends_with("café\r\n"));
+    }
+
+    #[test]
+    fn a_go_ahead_that_never_comes_drops_the_session() {
+        let mut imap = session(&format!("{OPEN}A2 OK selected\r\nsomething odd\r\n"));
+        imap.select("INBOX").unwrap();
+        let why = imap.search_text("café").unwrap_err();
+        assert!(is_lost(&why), "{why}");
+        let mut bye = session(&format!("{OPEN}A2 OK selected\r\n* BYE going away\r\n"));
+        bye.select("INBOX").unwrap();
+        assert!(is_lost(&bye.search_text("café").unwrap_err()));
+        // The server turning the search down is not a lost connection: the session stays.
+        let mut no = session(&format!(
+            "{OPEN}A2 OK selected\r\n* 3 EXISTS\r\nA3 BAD no literals here\r\n"
+        ));
+        no.select("INBOX").unwrap();
+        let why = no.search_text("café").unwrap_err();
+        assert!(
+            why.contains("refused the search") && !is_lost(&why),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn searching_for_nothing_lists_everything() {
+        let mut imap = session(&format!(
+            "{OPEN}A2 OK selected\r\n* SEARCH 1 2\r\nA3 OK searched\r\n"
+        ));
+        imap.select("INBOX").unwrap();
+        assert_eq!(imap.search_text("  \n ").unwrap(), vec![1, 2]);
+        assert!(sent(&imap).contains("A3 UID SEARCH ALL\r\n"));
+    }
+
     const OPEN: &str = "* OK ready\r\n* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\nA1 OK done\r\n";
 
     #[test]
@@ -802,6 +971,18 @@ mod tests {
                 .unwrap_err()
                 .contains("Invalid credentials")
         );
+    }
+
+    #[test]
+    fn a_lost_connection_is_told_from_a_refusal() {
+        let mut imap = session(OPEN);
+        // The script has run out: the next command finds the connection gone.
+        let gone = imap.select("INBOX").unwrap_err();
+        assert!(is_lost(&gone), "{gone}");
+        assert!(!is_lost(
+            "the server refused: NO [AUTHENTICATIONFAILED] bad"
+        ));
+        assert!(!is_lost("sign-in refused: NO"));
     }
 
     #[test]
