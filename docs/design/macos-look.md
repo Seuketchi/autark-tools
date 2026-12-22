@@ -102,9 +102,17 @@ Frost has four fills. The fills are colour tokens; the blur itself comes from Wa
 | Material | Used for | Light | Dark |
 |---|---|---|---|
 | `glass_thin` | menu bar, dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
-| `glass` | drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
-| `glass_thick` | Settings sidebar, lock-screen cards, OSD | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,42,40,0.84)` **(E)**, from the measured `#2C2A28` |
+| `glass` | the shell's drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
+| `glass_thick` | app sidebars, popovers, alerts and tooltips; lock-screen cards, OSD | `rgba(236,236,236,0.95)` **(E)** | `rgba(44,42,40,0.95)` **(E)**, from the measured `#2C2A28` |
 | `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` **(E)** | `rgba(255,255,255,0.07)` **(E)**: `#292929` over `#181818` |
+
+**Text on glass must read with nothing blurred behind it** (a window Wayfire's rule misses, the pixman renderer, a
+popover over its own window). `frost_app_text_reads_over_unblurred_content` in `theme.rs` holds `glass_thick` to this
+over solid black and solid white: text, headings and section labels at 4.5:1 or more, and what is behind showing at no
+more than 1.25:1 against itself in dark and 1.15:1 in light. 4.5:1 alone would allow about 0.7, where a terminal behind
+a sidebar is still easy to read. Dark needs 0.95 for `text2`; in light a headless render at 0.92 (1.21:1) still let the
+terminal be read, so it is 0.95 too. Light `text2` is under 4.5:1 even on the opaque colour, so sidebar section labels
+are `alpha(@text, 0.8)`.
 
 Every glass surface also has a 1 px inner highlight (`glass_edge`) and a 1 px outer hairline (`glass_line`). That is
 how a Mac panel reads as a lit sheet of glass, and it is the cheapest way to fake Tahoe's specular edge.
@@ -269,7 +277,7 @@ For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise e
 |---|---|---|---|
 | `glass_thin` | `rgba(255,255,255,0.28)` | `rgba(30,30,30,0.34)` | Linen `bar` |
 | `glass` | `rgba(246,246,246,0.72)` | `rgba(24,24,24,0.74)` | `alpha(surface, 0.94)` |
-| `glass_thick` | `rgba(236,236,236,0.84)` | `rgba(44,42,40,0.84)` | `alpha(sidebar, 0.94)` |
+| `glass_thick` | `rgba(236,236,236,0.95)` | `rgba(44,42,40,0.95)` | `alpha(sidebar, 0.94)` |
 | `card_on_glass` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.07)` | `raised` |
 | `glass_edge` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.10)` | `transparent` |
 | `glass_line` | `rgba(0,0,0,0.12)` | `rgba(0,0,0,0.55)` | `alpha(text, 0.10)` |
@@ -377,6 +385,23 @@ alpha_exponent = 2.0        # keeps faint shadow pixels nearly unblurred
 ```
 
 Settings can set these live over IPC, as `autark-settings/src/wayfire.rs` already does for keyboard options.
+
+**The rule as it is now** (`blur_by_default`, one line; a copy is in
+`crates/autark-keys/tests/fixtures/wayfire.ini`):
+
+```ini
+blur_by_default = (type is "panel") | ((type is "overlay") & !(app_id is "autark-island") & !(app_id is "autark-outside") & !(app_id is "autark-island-outside")) | (app_id contains "org.autark.")
+```
+
+The last clause takes every Autark app window (`org.autark.Files`, `.Settings`, `.Notes`, …) and nothing else: layer
+surfaces' app-ids are their `autark-…` namespaces. `contains` was checked on Wayfire 0.10 with a window rule, which
+parses the same conditions. Blur needs the pixels to be translucent, so app windows now cast `--shadow-panel` (alpha
+0.25 at most) in place of GTK's heavier shadow, which would blur into a halo. Cost: the blur is redone for every damaged
+frame under the translucent parts of these windows; it was not measured for app windows (LOOK-2 measured about 8 to 10
+times the GPU render time for the bar and dock alone). With `glass_thick` at 0.95 only 5% of the blurred
+picture shows through, so the clause buys little to look at.
+Linen app windows match the clause too and keep GTK's shadow (`app.css` is Frost's), so under Linen with this rule
+expect the grey halo at their bottom edge.
 
 ### 4.2 Limits and degradations
 

@@ -527,8 +527,9 @@ const FROST_ALIASES: [(&str, &str); 4] = [
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
 /// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
-/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. Linen has the same tokens
-/// with its present, nearly opaque values, so shared CSS works in both looks.
+/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_thick` carries app text
+/// and must read with nothing blurred behind it, so it is nearly opaque (`frost_app_text_reads_over_unblurred_content`).
+/// Linen has the same tokens with its present, nearly opaque values, so shared CSS works in both looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub ground: String,
@@ -822,7 +823,7 @@ impl Palette {
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#181818", 0.74),
-                glass_thick: glass("#2C2A28", 0.84),
+                glass_thick: glass("#2C2A28", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.07),
                 glass_edge: rgba("#FFFFFF", 0.10),
                 glass_line: rgba("#000000", 0.55),
@@ -858,7 +859,7 @@ impl Palette {
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#F6F6F6", 0.72),
-                glass_thick: glass("#ECECEC", 0.84),
+                glass_thick: glass("#ECECEC", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.55),
                 glass_edge: rgba("#FFFFFF", 0.55),
                 glass_line: rgba("#000000", 0.12),
@@ -1784,8 +1785,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ),
             (
                 "glass_thick",
-                "rgba(236, 236, 236, 0.84)",
-                "rgba(44, 42, 40, 0.84)",
+                "rgba(236, 236, 236, 0.95)",
+                "rgba(44, 42, 40, 0.95)",
             ),
             (
                 "card_on_glass",
@@ -1863,13 +1864,18 @@ windowcontrols:not(.autark-controls) button.close:hover {
             for name in ["glass_thin", "glass", "glass_thick", "bar"] {
                 let alpha = alpha_of(token(&glass, name));
                 assert!(alpha >= 0.26, "{name} is {alpha}: too clear to blur well");
-                assert!(alpha < 0.9, "{name} is {alpha}: nothing to see through");
+                // `glass_thick` is under app text: how clear it may be is set by what reads over it.
+                assert!(
+                    alpha < 0.9 || name == "glass_thick",
+                    "{name} is {alpha}: nothing to see through"
+                );
             }
             // No blur: near-opaque, so text stays readable. More contrast: at least 0.92.
             let opaque = Palette::frost(dark, "blue", false, false);
             let contrast = Palette::frost(dark, "blue", true, true);
             for name in ["glass_thin", "glass", "glass_thick", "bar"] {
-                assert_eq!(alpha_of(token(&opaque, name)), 0.94, "{name}");
+                let own = alpha_of(token(&glass, name));
+                assert_eq!(alpha_of(token(&opaque, name)), own.max(0.94), "{name}");
                 assert!(alpha_of(token(&contrast, name)) >= 0.92, "{name}");
             }
             // The tint stays whatever the alpha.
@@ -1877,6 +1883,95 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 token(&opaque, "glass").rsplit_once(',').unwrap().0,
                 token(&glass, "glass").rsplit_once(',').unwrap().0
             );
+        }
+    }
+
+    /// The colour of an `rgba(r, g, b, a)` or `#RRGGBB` token as painted over `under`.
+    fn over(value: &str, under: [f64; 3]) -> [f64; 3] {
+        if value.starts_with('#') {
+            return channels(value);
+        }
+        let parts: Vec<f64> = value
+            .strip_prefix("rgba(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not a colour: {value}"))
+            .split(',')
+            .map(|part| part.trim().parse().unwrap())
+            .collect();
+        std::array::from_fn(|at| parts[at] * parts[3] + under[at] * (1.0 - parts[3]))
+    }
+
+    /// WCAG's contrast ratio between two colours in sRGB channels.
+    fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let luminance = |colour: [f64; 3]| {
+            let [r, g, b] = colour.map(|channel| {
+                let c = channel / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Nothing behind an app's glass is certain to be blurred, so it is checked bare, over the two ends of what can be
+    /// there: black and white. Any other content lies between them.
+    #[test]
+    fn frost_app_text_reads_over_unblurred_content() {
+        const BACKDROPS: [[f64; 3]; 2] = [[0.0; 3], [255.0; 3]];
+        // The sidebar's section labels, as `app.css` colours them.
+        const LABEL: f64 = 0.8;
+        assert!(include_str!("app.css").contains(&format!(
+            ".app-sidebar .app-section {{\n  color: alpha(@text, {LABEL});"
+        )));
+        for dark in [false, true] {
+            for (accent, ..) in FROST_ACCENTS {
+                for (contrast, blur) in [(false, true), (true, true), (false, false), (true, false)]
+                {
+                    let p = Palette::frost(dark, accent, contrast, blur);
+                    let case = format!("dark {dark}, {accent}, contrast {contrast}, blur {blur}");
+                    let glass = BACKDROPS.map(|under| over(&p.glass_thick, under));
+                    // What is behind shows as no more than a faint texture: its own black and white text ends up
+                    // this close together. Text behind is read at a lower ratio on a light fill than on a dark one.
+                    let ghost = ratio(glass[0], glass[1]);
+                    let most = if dark { 1.25 } else { 1.15 };
+                    assert!(ghost <= most, "what is behind shows at {ghost:.2}:1 ({case})");
+                    for fill in glass {
+                        let label = over(&rgba(&p.text, LABEL), fill);
+                        let hover = over(&p.control, fill);
+                        let card = over(&p.card_on_glass, fill);
+                        for (name, text, ground) in [
+                            ("text", &p.text, fill),
+                            ("heading", &p.heading, fill),
+                            ("text on a hovered row", &p.text, hover),
+                            ("text on a card", &p.text, card),
+                        ] {
+                            let got = ratio(channels(text), ground);
+                            assert!(got >= 4.5, "{name} is {got:.2}:1 ({case})");
+                        }
+                        let got = ratio(label, fill);
+                        assert!(got >= 4.5, "section label is {got:.2}:1 ({case})");
+                        // Light Frost's text2 is under 4.5 on the sidebar's colour even when it is opaque, which is why
+                        // the labels don't use it; dark's holds, for the rows apps draw in it.
+                        if dark {
+                            let got = ratio(channels(&p.text2), fill);
+                            assert!(got >= 4.5, "text2 is {got:.2}:1 ({case})");
+                        }
+                    }
+                    // The shell's thinner `glass`: its main text holds too, blurred or not.
+                    for under in BACKDROPS {
+                        let fill = over(&p.glass, under);
+                        for ground in [fill, over(&p.card_on_glass, fill)] {
+                            let got = ratio(channels(&p.text), ground);
+                            assert!(got >= 4.5, "text on glass is {got:.2}:1 ({case})");
+                        }
+                    }
+                }
+            }
         }
     }
 
