@@ -7,6 +7,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 
 use crate::config::{self, Config, Cursor};
+use crate::integration;
 use vte::{Terminal, TerminalExt, TerminalExtManual};
 
 /// A terminal running the user's shell, or `command` when there is one, in `folder` (the shell's own default when there's
@@ -16,6 +17,8 @@ pub fn new(
     command: Option<&[String]>,
     exited: impl Fn(&Terminal) + 'static,
 ) -> Terminal {
+    // Before the first terminal is made.
+    integration::install();
     let terminal = Terminal::new();
     terminal.set_scroll_on_keystroke(true);
     terminal.set_scroll_on_output(false);
@@ -50,6 +53,7 @@ pub fn new(
     });
 
     terminal.connect_child_exited(move |terminal, _status| exited(terminal));
+    integration::attach(&terminal);
     spawn_shell(&terminal, folder, command);
     terminal
 }
@@ -132,9 +136,15 @@ fn restyle(terminal: &Terminal, look: &Look, config: &Config) {
 }
 
 fn spawn_shell(terminal: &Terminal, folder: Option<&Path>, command: Option<&[String]>) {
-    let shell = vec![user_shell()];
+    let command = command.filter(|command| !command.is_empty());
+    // A shell of the user's own is started with its integration; a command is run as it was given.
+    let launch = match command {
+        Some(_) => None,
+        None => integration::launch(&user_shell()),
+    }
+    .unwrap_or_default();
+    let shell: Vec<String> = std::iter::once(user_shell()).chain(launch.args).collect();
     let argv: Vec<&str> = command
-        .filter(|command| !command.is_empty())
         .unwrap_or(&shell)
         .iter()
         .map(String::as_str)
@@ -156,6 +166,10 @@ fn spawn_shell(terminal: &Terminal, folder: Option<&Path>, command: Option<&[Str
     };
     env.retain(|entry| !entry.starts_with("PROMPT_COMMAND="));
     env.push(format!("PROMPT_COMMAND={hook}"));
+    for (name, value) in launch.env {
+        env.retain(|entry| entry.split_once('=').is_none_or(|(key, _)| key != name));
+        env.extend(value.map(|value| format!("{name}={value}")));
+    }
     let env: Vec<&str> = env.iter().map(String::as_str).collect();
     let folder = folder.and_then(Path::to_str);
     terminal.spawn_async(

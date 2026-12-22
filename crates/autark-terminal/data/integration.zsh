@@ -1,0 +1,48 @@
+# Autark Terminal's shell integration for zsh. Terminal starts zsh with ZDOTDIR at the folder this is in, as .zshenv: it
+# gives ZDOTDIR back, reads your own .zshenv, and hooks in at the first prompt, after your .zshrc. No file of yours is
+# changed. See integration.bash for what is told and how.
+
+if [[ -n ${AUTARK_ZDOTDIR+x} ]]; then
+    export ZDOTDIR=$AUTARK_ZDOTDIR
+    unset AUTARK_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
+
+if [[ -o interactive ]]; then
+    typeset -g __autark_n=0
+
+    __autark_started() {
+        printf '\e]133;C\a\e]666;vte.ext.autark.preexec=%s\e\\' "$__autark_n"
+    }
+
+    __autark_pre() {
+        local last=$?
+        printf '\e]133;D;%s\a\e]133;L\a' "$last"
+        printf '\e]666;vte.ext.autark.postexec=%s\e\\' "$((__autark_n * 256 + last))"
+        return $last
+    }
+
+    __autark_post() {
+        local last=$? from to lines
+        __autark_n=$((__autark_n + 1))
+        if [[ $PS1 != *'133;A'* ]]; then
+            from=$(printf '\e]133;A\a')
+            to=$(printf '\e]133;B\a')
+            PS1="%{$from%}$PS1%{$to%}"
+        fi
+        lines=${PS1//[^$'\n']/}
+        printf '\e]666;vte.ext.autark.prompt=%s\e\\' "$((${#lines} + 1))"
+        return $last
+    }
+
+    __autark_install() {
+        precmd_functions=(__autark_pre ${precmd_functions:#__autark_install} __autark_post)
+        preexec_functions+=(__autark_started)
+        __autark_pre
+        __autark_post
+    }
+    typeset -ag precmd_functions preexec_functions
+    precmd_functions+=(__autark_install)
+fi
