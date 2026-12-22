@@ -194,6 +194,8 @@ enum Event {
     Request((server::Request, server::Reply)),
     /// A try was not kept in time.
     TrialOver,
+    /// The other power source may have held long enough.
+    PowerSettled,
 }
 
 async fn daemon() -> Result<(), String> {
@@ -229,7 +231,8 @@ async fn daemon() -> Result<(), String> {
     let main = async move {
         let _keep = (power_changes, requests);
         let mut lid_closed = false;
-        let mut on_battery = false;
+        // Read before the first pass, so a start on battery doesn't go to the full rate and back.
+        let mut source = battery::Source::new(lid::on_battery().await);
         // The panel may be at 60 Hz because of the battery, so what it reports isn't the rate to keep.
         let mut held = false;
         let mut last_key: Option<(Vec<String>, bool)> = None;
@@ -243,7 +246,7 @@ async fn daemon() -> Result<(), String> {
                 react = false;
                 let heads = outputs.heads();
                 let key = layout::key(&heads, lid_closed);
-                let slow = on_battery && store.saved.battery_60hz;
+                let slow = source.on_battery && store.saved.battery_60hz;
                 held |= slow;
                 if last_key != Some((key.clone(), slow)) {
                     last_key = Some((key.clone(), slow));
@@ -303,9 +306,16 @@ async fn daemon() -> Result<(), String> {
                         None => futures_util::future::pending().await,
                     }
                 });
+                let until = source.until;
+                let settled = pin!(async move {
+                    match until {
+                        Some(until) => async_io::Timer::at(until).await,
+                        None => futures_util::future::pending().await,
+                    }
+                });
                 match select(
                     select(select(wayland, power), request),
-                    select(tick, trial_over),
+                    select(tick, select(trial_over, settled)),
                 )
                 .await
                 {
@@ -323,7 +333,8 @@ async fn daemon() -> Result<(), String> {
                         Err(_) => continue,
                     },
                     Either::Right((Either::Left(_), _)) => Event::Tick,
-                    Either::Right((Either::Right(_), _)) => Event::TrialOver,
+                    Either::Right((Either::Right((Either::Left(_), _)), _)) => Event::TrialOver,
+                    Either::Right((Either::Right((Either::Right(_), _)), _)) => Event::PowerSettled,
                 }
             };
             // A hand edit of displays.toml is taken in, and its layout put on if it is for these monitors.
@@ -342,9 +353,9 @@ async fn daemon() -> Result<(), String> {
                     lid_closed = closed;
                 }
                 Event::Power(lid::Change::OnBattery(on)) => {
-                    react |= on != on_battery;
-                    on_battery = on;
+                    source.report(on, std::time::Instant::now());
                 }
+                Event::PowerSettled => react |= source.settle(std::time::Instant::now()),
                 Event::Request((request, reply)) => {
                     let heads = outputs.heads();
                     // Only set for a while, not remembered.

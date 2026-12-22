@@ -1,7 +1,48 @@
 //! "60 Hz on battery" (Settings › Display; `battery_60hz = true` in displays.toml): on battery the laptop's
 //! panel runs at 60 Hz. What is remembered stays the rate it has plugged in, which is what comes back.
 
+use std::time::{Duration, Instant};
+
 use crate::layout::{self, Head, Mode, Saved, Setting};
+
+/// How long UPower has to keep saying the power source changed before the panel follows.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// Whether the laptop is on battery, taken in only once it has held for `SETTLE`, so a loose plug doesn't flap
+/// the panel.
+pub struct Source {
+    pub on_battery: bool,
+    /// When the other source counts, if it is still the one reported.
+    pub until: Option<Instant>,
+}
+
+impl Source {
+    pub fn new(on_battery: bool) -> Self {
+        Self {
+            on_battery,
+            until: None,
+        }
+    }
+
+    /// Takes what UPower says now.
+    pub fn report(&mut self, on_battery: bool, now: Instant) {
+        if on_battery == self.on_battery {
+            self.until = None;
+        } else {
+            self.until.get_or_insert(now + SETTLE);
+        }
+    }
+
+    /// Changes over if the other source has held long enough; says whether it did.
+    pub fn settle(&mut self, now: Instant) -> bool {
+        if self.until.is_none_or(|until| now < until) {
+            return false;
+        }
+        self.on_battery = !self.on_battery;
+        self.until = None;
+        true
+    }
+}
 
 const SLOW: i32 = 60_000;
 /// Panels say 59.94 to 60.05 Hz for "60".
@@ -163,6 +204,27 @@ mod tests {
             saved.remember(&remembered, false);
         }
         after
+    }
+
+    #[test]
+    fn the_power_source_counts_once_it_has_held() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut source = Source::new(false);
+        // Unplugged and back inside the window: nothing to apply.
+        source.report(true, at(0));
+        assert!(!source.settle(at(1)));
+        source.report(false, at(2));
+        assert_eq!(source.until, None);
+        assert!(!source.settle(at(10)));
+        assert!(!source.on_battery);
+        // Unplugged for good; hearing it again doesn't start the wait over.
+        source.report(true, at(10));
+        source.report(true, at(12));
+        assert!(!source.settle(at(12)));
+        assert!(source.settle(at(13)));
+        assert!(source.on_battery);
+        assert_eq!(source.until, None);
     }
 
     #[test]

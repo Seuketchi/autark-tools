@@ -22,6 +22,15 @@ pub enum Change {
     OnBattery(bool),
 }
 
+/// Whether the laptop runs on battery now; not, without UPower.
+pub async fn on_battery() -> bool {
+    let read = async {
+        let connection = zbus::Connection::system().await?;
+        UPowerProxy::new(&connection).await?.on_battery().await
+    };
+    read.await.unwrap_or(false)
+}
+
 /// Sends whether the lid is shut and whether the laptop runs on battery, now and whenever either changes. Ends
 /// quietly without UPower.
 pub async fn watch(changes: async_channel::Sender<Change>) {
