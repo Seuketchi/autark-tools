@@ -2,6 +2,7 @@
 //! always or only when the pointer reaches its edge. `dock.toml` is watched, so Settings' changes apply at once.
 
 mod config;
+mod speak;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -539,7 +540,7 @@ impl Dock {
             }
         };
         show_app(&item, app);
-        item.update_property(&[gtk::accessible::Property::Label(&app_name(app))]);
+        speak::name(&item, &app_name(app));
         // Under Frost the tooltip is a glass capsule, which needs its window to carry the `frost` class; the plain text
         // tooltip stays for Linen. The text is read when shown, as it changes with the windows' titles.
         item.connect_query_tooltip(move |item, _, _, _, tooltip| {

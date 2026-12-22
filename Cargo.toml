@@ -48,6 +48,14 @@ members = [
     "crates/autark-wallpaper",
 ]
 
+# Slim release builds: fat LTO + one codegen unit shrink and speed up the binaries,
+# strip drops symbols and debug info. panic stays "unwind" on purpose:
+# autark-init catches panics during boot (catch_unwind) and must keep surviving them.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
 [workspace.package]
 version = "0.0.0"
 edition = "2024"

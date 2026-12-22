@@ -166,4 +166,247 @@ mod tests {
         assert_eq!(stack_class(1), Some("stack-1"));
         assert_eq!(stack_class(2), Some("stack-2"));
     }
+
+    /// A token or `alpha(@token, a)` as colour and alpha; `None` for `none` and `transparent`.
+    fn paint(value: &str, palette: &theme::Palette) -> Option<(String, f64)> {
+        let token = |name: &str| {
+            let found = palette
+                .tokens()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|t| t.1.to_owned());
+            found.unwrap_or_else(|| panic!("no token {name}"))
+        };
+        if value == "none" || value == "transparent" {
+            return None;
+        }
+        if let Some(rest) = value.strip_prefix("alpha(@") {
+            let (name, alpha) = rest.trim_end_matches(')').split_once(',').unwrap();
+            let (hex, was) = paint(&format!("@{name}"), palette)?;
+            return Some((hex, was * alpha.trim().parse::<f64>().unwrap()));
+        }
+        let value = token(
+            value
+                .strip_prefix('@')
+                .unwrap_or_else(|| panic!("colour {value}")),
+        );
+        if value == "transparent" {
+            return None;
+        }
+        let Some(rest) = value.strip_prefix("rgba(") else {
+            return Some((value, 1.0));
+        };
+        let p: Vec<f64> = rest
+            .trim_end_matches(')')
+            .split(',')
+            .map(|p| p.trim().parse().unwrap())
+            .collect();
+        Some((
+            format!("#{:02X}{:02X}{:02X}", p[0] as u8, p[1] as u8, p[2] as u8),
+            p[3],
+        ))
+    }
+
+    /// What `property` is for an element matched by `selectors` (weakest first): the last rule that says it.
+    fn value(rules: &[(String, String)], selectors: &[String], property: &str) -> Option<String> {
+        selectors.iter().rev().find_map(|wanted| {
+            rules
+                .iter()
+                .rev()
+                .filter(|(list, _)| list.split(',').any(|s| s.trim() == wanted))
+                .find_map(|(_, body)| {
+                    body.split(';').rev().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim() == property).then(|| value.trim().to_owned())
+                    })
+                })
+        })
+    }
+
+    /// Every look, mode, accent and contrast setting.
+    fn themes() -> Vec<theme::Theme> {
+        let accents = theme::ACCENTS
+            .iter()
+            .map(|a| a.0)
+            .chain(theme::FROST_ACCENTS.iter().map(|a| a.0));
+        let mut themes = Vec::new();
+        for accent in accents {
+            for design in [Design::Linen, Design::Frost] {
+                for mode in [theme::Mode::Light, theme::Mode::Dark] {
+                    for contrast in [false, true] {
+                        themes.push(theme::Theme {
+                            design,
+                            theme: mode,
+                            accent: accent.into(),
+                            contrast,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+        themes
+    }
+
+    /// The rules of a stylesheet, comments cut out, as `(selector, body)`.
+    fn rules(css: &str) -> Vec<(String, String)> {
+        let plain: String = css
+            .split("/*")
+            .enumerate()
+            .map(|(at, part)| {
+                if at == 0 {
+                    part
+                } else {
+                    part.split_once("*/").map_or("", |p| p.1)
+                }
+            })
+            .collect();
+        plain
+            .split('}')
+            .filter_map(|rule| {
+                let (selector, body) = rule.split_once('{')?;
+                Some((selector.trim().to_string(), body.to_string()))
+            })
+            .collect()
+    }
+
+    /// #78 V4: all text of the centre (and the banners and desktop widgets, which share its stylesheet) reads at
+    /// 4.5:1 whatever the wallpaper is, a black photo or a white one included.
+    #[test]
+    fn centre_text_reads_on_a_black_and_a_white_wallpaper() {
+        // Each case is the elements from the wallpaper up, separated by `|`; an element is the selectors that match
+        // it, separated by `+`. The last one's colour is the text's.
+        const CARD: &str = ".card";
+        const LARGE: &str = ".card+.large.card";
+        let mut cases: Vec<String> = [
+            ".header|.header .heading",
+            ".header|.clear",
+            ".none",
+            ".footer|.footer .detail",
+            ".footer|.footer .edit > button",
+            ".switch|.switch button",
+            ".switch|.switch button:checked",
+            ".stack-toggle",
+            ".card|.card .action",
+            ".card|.card .tile",
+            ".card|.quick .toggle",
+            ".card|.quick .toggle|.quick .toggle .state",
+            ".card|.quick .toggle:checked",
+            ".card|.quick .toggle:checked|.quick .toggle .state+.quick .toggle:checked .state",
+            ".card|.quick .tile-state",
+            ".card|.clock .calendar .today",
+            ".card+.large.card|.clock .calendar .today",
+        ]
+        .map(str::to_owned)
+        .into();
+        for card in [CARD, LARGE] {
+            for text in [
+                ".card .meta",
+                ".card .summary",
+                ".card .body",
+                ".card .close",
+                ".card .when",
+                ".caption",
+                ".widget .name",
+                ".widget .detail",
+                ".widget .value",
+                ".ring-number",
+                ".clock .weekday",
+                ".clock .date",
+                ".clock .calendar .day-name",
+                ".note .item",
+                ".note .item.done",
+            ] {
+                cases.push(format!("{card}|{text}"));
+            }
+        }
+        let mut failures = Vec::new();
+        for look in themes() {
+            let palette = look.palette();
+            let rules = rules(&theme::adjust(include_str!("notifyd.css"), &look));
+            for case in &cases {
+                // Linen's tile has its state inside the button; Frost's is under it (`.tile-state`).
+                if look.design == Design::Frost && case.contains(".state") {
+                    continue;
+                }
+                for wallpaper in ["#000000", "#FFFFFF"] {
+                    let mut under = wallpaper.to_owned();
+                    let mut ink = value(&rules, &["window.notifications".to_owned()], "color");
+                    for element in case.split('|') {
+                        let mut selectors: Vec<String> =
+                            element.split('+').map(str::to_owned).collect();
+                        if look.design == Design::Frost {
+                            let frost: Vec<_> =
+                                selectors.iter().map(|s| format!(".frost {s}")).collect();
+                            selectors.extend(frost);
+                        }
+                        if let Some(value) = value(&rules, &selectors, "background-color")
+                            && let Some((hex, alpha)) = paint(&value, &palette)
+                        {
+                            under = theme::mix(&hex, &under, alpha);
+                        }
+                        ink = value(&rules, &selectors, "color").or(ink);
+                    }
+                    let (ink, _) = paint(&ink.expect("a text colour"), &palette).unwrap();
+                    let ratio = theme::contrast_ratio(&ink, &under);
+                    if ratio < 4.5 {
+                        failures.push(format!(
+                            "{:?} {:?} {} contrast={} over {wallpaper}: {case}: {ink} on {under} is {ratio:.2}",
+                            look.design, look.theme, look.accent, look.contrast
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Which half of the Notifications / Widgets switch is pressed can be seen: its fill or its ring stands 3:1 off
+    /// the track, over a black or a white wallpaper (WCAG's floor for a state that is not text).
+    #[test]
+    fn the_pressed_half_of_the_switch_stands_off_its_track() {
+        let mut failures = Vec::new();
+        for look in themes() {
+            let palette = look.palette();
+            let rules = rules(&theme::adjust(include_str!("notifyd.css"), &look));
+            let element = |selector: &str| {
+                let mut selectors = vec![selector.to_owned()];
+                if look.design == Design::Frost {
+                    selectors.push(format!(".frost {selector}"));
+                }
+                selectors
+            };
+            let checked = element(".switch button:checked");
+            for wallpaper in ["#000000", "#FFFFFF"] {
+                let over = |value: Option<String>, under: &str| {
+                    value
+                        .and_then(|value| paint(&value, &palette))
+                        .map_or(under.to_owned(), |(hex, alpha)| {
+                            theme::mix(&hex, under, alpha)
+                        })
+                };
+                let track = over(
+                    value(&rules, &element(".switch"), "background-color"),
+                    wallpaper,
+                );
+                let fill = over(value(&rules, &checked, "background-color"), &track);
+                // A ring is an `inset 0 0 0 <width> <colour>` among the shadows.
+                let ring = value(&rules, &checked, "box-shadow").and_then(|shadows| {
+                    let (_, after) = shadows.split_once("inset 0 0 0 ")?;
+                    let (_, colour) = after.split_once(' ')?;
+                    Some(colour.split(", ").next()?.to_owned())
+                });
+                let ring = over(ring, &track);
+                let ratio =
+                    theme::contrast_ratio(&fill, &track).max(theme::contrast_ratio(&ring, &track));
+                if ratio < 3.0 {
+                    failures.push(format!(
+                        "{:?} {:?} {} contrast={} over {wallpaper}: pressed {fill} (ring {ring}) on {track} is {ratio:.2}",
+                        look.design, look.theme, look.accent, look.contrast
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }

@@ -77,6 +77,40 @@ pub struct Attachment {
     pub data: Vec<u8>,
 }
 
+/// The type to send a file under, from its name's ending; anything not known goes as `application/octet-stream`,
+/// which a mail app saves instead of trying to show. Web pages and SVG (which can hold script) are never named as
+/// what they are, for that reason.
+pub fn content_type_for(name: &str) -> &'static str {
+    let ending = name
+        .rsplit_once('.')
+        .map_or("", |(_, ending)| ending)
+        .to_ascii_lowercase();
+    match ending.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "ics" => "text/calendar",
+        "vcf" => "text/vcard",
+        _ => "application/octet-stream",
+    }
+}
+
 /// A message as read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Message {
@@ -472,7 +506,10 @@ pub fn build(message: &Outgoing) -> String {
     ));
     out.push_str(&format!("--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{text}\r\n"));
     for attachment in &message.attachments {
-        let name = encode_word(&attachment.name).replace('"', "'");
+        // A quote or a backslash in a plain name would end the quoted string early or escape its end.
+        let name = encode_word(&attachment.name)
+            .replace('"', "'")
+            .replace('\\', "_");
         out.push_str(&format!(
             "--{boundary}\r\nContent-Type: {}; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
             attachment.content_type,
@@ -486,6 +523,71 @@ pub fn build(message: &Outgoing) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_goes_under_the_type_its_name_says() {
+        assert_eq!(content_type_for("plan.PDF"), "application/pdf");
+        assert_eq!(content_type_for("photo.final.jpeg"), "image/jpeg");
+        assert_eq!(content_type_for("Makefile"), "application/octet-stream");
+        assert_eq!(content_type_for("a.weird"), "application/octet-stream");
+        assert_eq!(content_type_for(".png"), "image/png");
+        // Pages and SVG can run script where they are opened: they go as opaque files.
+        for name in ["page.html", "a.HTM", "logo.svg"] {
+            assert_eq!(content_type_for(name), "application/octet-stream", "{name}");
+        }
+    }
+
+    #[test]
+    fn an_attached_file_reads_back_the_same_whatever_its_name() {
+        let attachment = Attachment {
+            name: "Señor \"Ñ\".pdf".into(),
+            content_type: "application/pdf".into(),
+            data: (0..=255u8).cycle().take(5000).collect(),
+        };
+        let text = build(&Outgoing {
+            from: Address {
+                name: String::new(),
+                email: "ada@example.com".into(),
+            },
+            to: vec![Address {
+                name: String::new(),
+                email: "sam@example.com".into(),
+            }],
+            subject: "Files".into(),
+            text: "See attached.".into(),
+            message_id: "<1.2@example.com>".into(),
+            attachments: vec![attachment.clone()],
+            ..Outgoing::default()
+        });
+        let back = parse(text.as_bytes());
+        assert_eq!(back.text.trim(), "See attached.");
+        assert_eq!(back.attachments.len(), 1);
+        assert_eq!(back.attachments[0].data, attachment.data);
+        assert_eq!(back.attachments[0].content_type, "application/pdf");
+        // The name is in an encoded word, so its quotes cannot end the header's own quotes early.
+        assert_eq!(back.attachments[0].name, attachment.name);
+        let plain = build(&Outgoing {
+            attachments: vec![Attachment {
+                name: "a\"b.txt".into(),
+                ..attachment
+            }],
+            message_id: "<3@x>".into(),
+            ..Outgoing::default()
+        });
+        assert!(plain.contains("filename=\"a'b.txt\""), "{plain}");
+        // A name ending in a backslash cannot escape the closing quote.
+        let slash = build(&Outgoing {
+            attachments: vec![Attachment {
+                name: "ends\\".into(),
+                content_type: "text/plain".into(),
+                data: b"x".to_vec(),
+            }],
+            message_id: "<4@x>".into(),
+            ..Outgoing::default()
+        });
+        assert!(slash.contains("filename=\"ends_\""), "{slash}");
+        assert!(!slash.contains('\\'), "{slash}");
+    }
 
     #[test]
     fn addresses_with_names_commas_and_encoded_words() {
@@ -583,5 +685,16 @@ mod tests {
             ..out
         });
         assert!(plain.contains("Content-Transfer-Encoding: 7bit") && !plain.contains("multipart"));
+    }
+
+    #[test]
+    fn an_html_part_keeps_its_links_through_quoted_printable() {
+        // A long address is cut with "=" and a line break, and every "=" in it is "=3D": both must come back out.
+        let raw = "From: a@x.org\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<a href=3D\"https://x.org/confirm?token=3Dabc=\r\ndef&amp;id=3D7\">Confirm</a>\r\n--b--\r\n";
+        let message = parse(raw.as_bytes());
+        assert_eq!(
+            message.html.as_deref(),
+            Some("<a href=\"https://x.org/confirm?token=abcdef&amp;id=7\">Confirm</a>")
+        );
     }
 }

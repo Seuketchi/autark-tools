@@ -3,7 +3,7 @@
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use crate::shortcuts::{self, Group};
+use crate::shortcuts::{self, Row};
 
 fn keycaps(combo: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -38,40 +38,76 @@ fn empty(text: &str) -> gtk::Box {
     empty
 }
 
-fn group(group: &Group) -> gtk::Box {
+/// One shortcut: its name (and what is wrong with it) and its keys, one set after another told apart by "or".
+fn line(row: &Row) -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    line.add_css_class("row");
+    line.add_css_class("app-row");
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    text.set_valign(gtk::Align::Center);
+    let name = gtk::Label::builder().label(&row.label).xalign(0.0).build();
+    text.append(&name);
+    for mark in row.marks() {
+        let mark = gtk::Label::builder()
+            .label(mark)
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        mark.add_css_class("mark");
+        text.append(&mark);
+    }
+    line.append(&text);
+    let keys = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    keys.set_valign(gtk::Align::Center);
+    for (n, (.., slot)) in row.slots().enumerate() {
+        if n > 0 {
+            let or = gtk::Label::new(Some("or"));
+            or.add_css_class("or");
+            keys.append(&or);
+        }
+        keys.append(&keycaps(&slot.combo));
+    }
+    line.append(&keys);
+    line
+}
+
+/// A group: its heading over a card of lines. The lines are returned with their rows, so a search can hide them.
+fn section(name: &str, rows: Vec<Row>) -> (gtk::Box, Vec<(gtk::Box, Row)>) {
     let section = gtk::Box::new(gtk::Orientation::Vertical, 0);
     section.add_css_class("group");
-    let heading = autark_common::app::section(&group.name.to_uppercase());
+    let heading = autark_common::app::section(&name.to_uppercase());
     heading.add_css_class("heading");
     section.append(&heading);
     let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
     card.add_css_class("app-group");
     section.append(&card);
-    for (label, combos) in &group.rows {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        row.add_css_class("row");
-        row.add_css_class("app-row");
-        let name = gtk::Label::builder()
-            .label(label)
-            .xalign(0.0)
-            .hexpand(true)
-            .build();
-        row.append(&name);
-        // Several ways to do it are told apart by "or".
-        let keys = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        keys.set_valign(gtk::Align::Center);
-        for (n, combo) in combos.iter().enumerate() {
-            if n > 0 {
-                let or = gtk::Label::new(Some("or"));
-                or.add_css_class("or");
-                keys.append(&or);
-            }
-            keys.append(&keycaps(combo));
-        }
-        row.append(&keys);
-        card.append(&row);
+    let mut lines = Vec::new();
+    for row in rows {
+        let line = line(&row);
+        card.append(&line);
+        lines.push((line, row));
     }
-    section
+    (section, lines)
+}
+
+/// Asks Settings for its Keyboard pane, where every one of these is changed.
+fn open_settings() {
+    use std::process::Command;
+    let wrapped = Command::new("autark-launch")
+        .args([
+            "--app",
+            "autark-settings",
+            "--",
+            "autark-settings",
+            "keyboard",
+        ])
+        .spawn();
+    if wrapped.is_err()
+        && let Err(error) = Command::new("autark-settings").arg("keyboard").spawn()
+    {
+        eprintln!("keys: couldn’t open Settings: {error}");
+    }
 }
 
 pub fn build(app: &gtk::Application) -> gtk::ApplicationWindow {
@@ -91,15 +127,23 @@ pub fn build(app: &gtk::Application) -> gtk::ApplicationWindow {
 
     let list = gtk::Box::new(gtk::Orientation::Vertical, 8);
     list.add_css_class("list");
+    // Each group with its lines, to hide what a search doesn't fit.
+    let mut shown: Vec<(gtk::Box, Vec<(gtk::Box, Row)>)> = Vec::new();
     let path = shortcuts::path();
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            let groups = shortcuts::groups(&text);
-            if groups.is_empty() {
+            // What isn't set isn't a shortcut to remember: Settings lists it, to set.
+            let rows: Vec<Row> = shortcuts::rows(&text)
+                .into_iter()
+                .filter(Row::is_set)
+                .collect();
+            if rows.is_empty() {
                 list.append(&empty("No shortcuts are set."));
             }
-            for entry in &groups {
-                list.append(&group(entry));
+            for (name, rows) in shortcuts::grouped(rows) {
+                let (section, lines) = section(&name, rows);
+                list.append(&section);
+                shown.push((section, lines));
             }
         }
         Err(error) => {
@@ -107,32 +151,77 @@ pub fn build(app: &gtk::Application) -> gtk::ApplicationWindow {
             list.append(&empty(unavailable(error.kind())));
         }
     }
+    let nothing = empty("No shortcut fits that.");
+    nothing.set_visible(false);
+    list.append(&nothing);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
         .child(&list)
         .build();
-    let foot = gtk::Label::builder()
+
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search shortcuts, or press the keys")
+        .build();
+    search.add_css_class("search");
+    search.update_property(&[gtk::accessible::Property::Label("Search shortcuts")]);
+    search.connect_search_changed({
+        let nothing = nothing.clone();
+        let search = search.clone();
+        move |_| {
+            let query = search.text();
+            let mut any = false;
+            for (section, lines) in &shown {
+                let mut here = false;
+                for (line, row) in lines {
+                    let fits = row.matches(&query);
+                    line.set_visible(fits);
+                    here |= fits;
+                }
+                section.set_visible(here);
+                any |= here;
+            }
+            nothing.set_visible(!any && !query.is_empty());
+        }
+    });
+
+    let foot = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    foot.add_css_class("foot");
+    let note = gtk::Label::builder()
         .label("Change them in Settings › Keyboard. Esc closes this.")
         .xalign(0.0)
+        .hexpand(true)
         .build();
-    foot.add_css_class("foot");
+    foot.append(&note);
+    let settings = gtk::Button::with_label("Change in Settings");
+    settings.add_css_class("flat");
+    settings.connect_clicked(|_| open_settings());
+    foot.append(&settings);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("app-content");
+    content.append(&search);
     content.append(&scroller);
     content.append(&foot);
     window.set_child(Some(&content));
+    // Typing anywhere in the window searches.
+    search.set_key_capture_widget(Some(&content));
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
         let window = window.downgrade();
+        let search = search.clone();
         move |_, key, _, _| {
             if key == gdk::Key::Escape
                 && let Some(window) = window.upgrade()
             {
-                window.close();
+                // The first Esc clears a search, the next closes.
+                if search.text().is_empty() {
+                    window.close();
+                } else {
+                    search.set_text("");
+                }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed

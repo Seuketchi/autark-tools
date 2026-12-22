@@ -159,4 +159,159 @@ mod tests {
         // The bar's bottom is 2 px under the 20 px button's, so the panel is pushed 4 px to hang 6 under the bar.
         assert_eq!(panel_offset(true) + (BAR - FROST_ITEM) / 2, 6);
     }
+
+    /// A token or `alpha(@token, a)` as colour and alpha; `None` for `none` and `transparent`.
+    fn paint(value: &str, palette: &theme::Palette) -> Option<(String, f64)> {
+        let token = |name: &str| {
+            let found = palette
+                .tokens()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|t| t.1.to_owned());
+            found.unwrap_or_else(|| panic!("no token {name}"))
+        };
+        if value == "none" || value == "transparent" {
+            return None;
+        }
+        if let Some(rest) = value.strip_prefix("alpha(@") {
+            let (name, alpha) = rest.trim_end_matches(')').split_once(',').unwrap();
+            let (hex, was) = paint(&format!("@{name}"), palette)?;
+            return Some((hex, was * alpha.trim().parse::<f64>().unwrap()));
+        }
+        let value = token(
+            value
+                .strip_prefix('@')
+                .unwrap_or_else(|| panic!("colour {value}")),
+        );
+        if value == "transparent" {
+            return None;
+        }
+        let Some(rest) = value.strip_prefix("rgba(") else {
+            return Some((value, 1.0));
+        };
+        let p: Vec<f64> = rest
+            .trim_end_matches(')')
+            .split(',')
+            .map(|p| p.trim().parse().unwrap())
+            .collect();
+        Some((
+            format!("#{:02X}{:02X}{:02X}", p[0] as u8, p[1] as u8, p[2] as u8),
+            p[3],
+        ))
+    }
+
+    /// What `property` is for an element matched by `selectors` (weakest first): the last rule that says it.
+    fn value(rules: &[(String, String)], selectors: &[String], property: &str) -> Option<String> {
+        selectors.iter().rev().find_map(|wanted| {
+            rules
+                .iter()
+                .rev()
+                .filter(|(list, _)| list.split(',').any(|s| s.trim() == wanted))
+                .find_map(|(_, body)| {
+                    body.split(';').rev().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        (name.trim() == property).then(|| value.trim().to_owned())
+                    })
+                })
+        })
+    }
+
+    /// Every look, mode, accent and contrast setting.
+    fn themes() -> Vec<theme::Theme> {
+        let accents = theme::ACCENTS
+            .iter()
+            .map(|a| a.0)
+            .chain(theme::FROST_ACCENTS.iter().map(|a| a.0));
+        let mut themes = Vec::new();
+        for accent in accents {
+            for design in [Design::Linen, Design::Frost] {
+                for mode in [theme::Mode::Light, theme::Mode::Dark] {
+                    for contrast in [false, true] {
+                        themes.push(theme::Theme {
+                            design,
+                            theme: mode,
+                            accent: accent.into(),
+                            contrast,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+        themes
+    }
+
+    /// #78 V4: the bar's text reads at 4.5:1 whatever is behind the bar, a black photo or a white one included.
+    #[test]
+    fn bar_text_reads_on_a_black_and_a_white_wallpaper() {
+        // Each element is the selectors that match it; the first is the bar, the rest sit on it.
+        let cases: [(&str, &[&[&str]]); 6] = [
+            ("text", &[]),
+            // Frost's only: Linen's logo is a mark in the accent, not text, and is left so.
+            ("logo", &[&[".logo", ".bar.frost .logo"]]),
+            ("hovered item", &[&["button.item:hover"]]),
+            ("open menu", &[&["menubutton.item > button:checked"]]),
+            ("recording", &[&[".bar button.item.recording"]]),
+            (
+                "recording label",
+                &[
+                    &[".bar button.item.recording"],
+                    &[".bar button.item.recording label"],
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for look in themes() {
+            let palette = look.palette();
+            let rules = rules(&theme::adjust(include_str!("bar.css"), &look));
+            let mut bar = vec![".bar".to_owned()];
+            if look.design == Design::Frost {
+                bar.push(".bar.frost".to_owned());
+            }
+            for (what, above) in cases {
+                if what == "logo" && look.design == Design::Linen {
+                    continue;
+                }
+                let mut stack = vec![bar.clone()];
+                stack.extend(
+                    above
+                        .iter()
+                        .map(|e| e.iter().map(|s| s.to_string()).collect()),
+                );
+                for wallpaper in ["#000000", "#FFFFFF"] {
+                    let mut under = wallpaper.to_owned();
+                    let mut ink = None;
+                    for element in &stack {
+                        if let Some(value) = value(&rules, element, "background-color")
+                            && let Some((hex, alpha)) = paint(&value, &palette)
+                        {
+                            under = theme::mix(&hex, &under, alpha);
+                        }
+                        ink = value(&rules, element, "color")
+                            .filter(|c| c != "inherit")
+                            .or(ink);
+                    }
+                    let (ink, _) = paint(&ink.expect("a text colour"), &palette).unwrap();
+                    let ratio = theme::contrast_ratio(&ink, &under);
+                    if ratio < 4.5 {
+                        failures.push(format!(
+                            "{:?} {:?} {} contrast={} over {wallpaper}: {what} {ink} on {under} is {ratio:.2}",
+                            look.design, look.theme, look.accent, look.contrast
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Text on an accent fill is `on_accent`, which reads on it; `surface` does not on every accent.
+    #[test]
+    fn the_join_button_is_written_in_on_accent() {
+        let rules = rules(include_str!("bar.css"));
+        assert_eq!(
+            value(&rules, &["popover.panel .join".to_owned()], "color").as_deref(),
+            Some("@on_accent")
+        );
+    }
 }

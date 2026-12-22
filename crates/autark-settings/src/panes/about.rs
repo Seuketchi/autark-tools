@@ -1,12 +1,25 @@
 //! About: the system's name from `/etc/os-release` under the Loop logo, then what it runs on, read from
-//! `/proc` and `/sys` (the GPU named from `pci.ids` when it's installed).
+//! `/proc` and `/sys` (the GPU named from `pci.ids` when it's installed). The computer's name is the one field
+//! that changes something: systemd-hostnamed sets it, and polkit asks for the password.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use autark_common::theme;
+use gtk::glib;
 use gtk::prelude::*;
 
-use crate::{icon, ui};
+use crate::{bus, icon, ui};
+
+#[zbus::proxy(
+    interface = "org.freedesktop.hostname1",
+    default_service = "org.freedesktop.hostname1",
+    default_path = "/org/freedesktop/hostname1"
+)]
+trait Hostname {
+    fn set_static_hostname(&self, hostname: &str, interactive: bool) -> zbus::Result<()>;
+}
 
 /// The Loop, as the design draws it here.
 const LOGO: &str = "M5.5 19.5L12 4.5l6.5 15C14.5 16 9.5 16 5.5 19.5z";
@@ -46,6 +59,58 @@ pub fn build() -> gtk::Widget {
         top.append(&note);
     }
     column.append(&top);
+
+    let status = ui::note("");
+    status.add_css_class("error");
+    status.set_visible(false);
+    let name_group = ui::group();
+    let entry_slot = ui::Slot::<gtk::Entry>::default();
+    let current = Rc::new(RefCell::new(hostname()));
+    let entry = ui::field(&current.borrow(), 22, {
+        let (status, current, entry_slot) = (status.clone(), current.clone(), entry_slot.clone());
+        move |text| {
+            let text = text.trim();
+            if *current.borrow() == text {
+                status.set_visible(false);
+                return true;
+            }
+            if !valid_hostname(text) {
+                status.set_label(
+                    "A computer name uses letters, numbers and hyphens, up to 63, and doesn’t start or end with a hyphen.",
+                );
+                status.set_visible(true);
+                return false;
+            }
+            status.set_visible(false);
+            let (text, status, current, entry_slot) = (
+                text.to_owned(),
+                status.clone(),
+                current.clone(),
+                entry_slot.clone(),
+            );
+            glib::spawn_future_local(async move {
+                match set_hostname(&text).await {
+                    Ok(()) => *current.borrow_mut() = text,
+                    Err(error) => {
+                        status.set_label(&error);
+                        status.set_visible(true);
+                        let old = current.borrow().clone();
+                        entry_slot.put_back(|entry| entry.set_text(&old));
+                    }
+                }
+            });
+            true
+        }
+    });
+    entry_slot.set(&entry);
+    ui::name(&entry, "Computer name");
+    name_group.append(&ui::row(
+        "Computer name",
+        Some("How it appears on the network"),
+        &entry,
+    ));
+    column.append(&name_group);
+    ui::status_at_top(&column, &status);
 
     let group = ui::group();
     let rows = [
@@ -88,6 +153,49 @@ pub fn build() -> gtk::Widget {
     }
     column.append(&group);
     page.upcast()
+}
+
+/// The computer's name as the kernel has it now.
+fn hostname() -> String {
+    read_trimmed(Path::new("/proc/sys/kernel/hostname")).unwrap_or_default()
+}
+
+/// Whether `name` is a host name as one label: letters, digits and hyphens, 1 to 63 of them, not starting or ending
+/// with a hyphen (dots would make it a domain, and hostnamed takes those, but this field is for the name).
+fn valid_hostname(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || letter == '-')
+}
+
+/// Sets the static host name through hostnamed, which has polkit ask for the password.
+async fn set_hostname(name: &str) -> Result<(), String> {
+    let connection = bus::system()
+        .await
+        .map_err(|error| bus::message(error, "The system bus"))?;
+    let proxy = HostnameProxy::new(&connection)
+        .await
+        .map_err(|error| bus::message(error, "systemd-hostnamed"))?;
+    proxy
+        .set_static_hostname(name, true)
+        .await
+        .map_err(|error| {
+            let denied = match &error {
+                zbus::Error::MethodError(name, ..) => name.as_str().ends_with("AccessDenied"),
+                zbus::Error::FDO(error) => zbus::DBusError::name(&**error)
+                    .as_str()
+                    .ends_with("AccessDenied"),
+                _ => false,
+            };
+            if denied {
+                "The name wasn’t changed: it needs your password.".to_owned()
+            } else {
+                bus::message(error, "systemd-hostnamed")
+            }
+        })
 }
 
 /// A value from os-release, quotes taken off.
@@ -348,6 +456,25 @@ fn compositor() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_computer_name_is_one_label() {
+        for good in ["autark", "tan-laptop", "Desk2", "a", &"x".repeat(63)] {
+            assert!(valid_hostname(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-lead",
+            "trail-",
+            "has space",
+            "Tan’s laptop",
+            "dotted.name",
+            "under_score",
+            &"x".repeat(64),
+        ] {
+            assert!(!valid_hostname(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn processors_lose_marks_and_clocks() {

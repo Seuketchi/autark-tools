@@ -65,12 +65,12 @@ Measured from the Vorssaint screenshots **(M)**. All of these are dark mode; the
 |---|---|
 | Panel (drop-down) fill | `#181818` |
 | Card on the panel | `#292929` |
-| Control (pop-up button) | `#434343` |
+| Control (pop-up button) | `#434343`; Frost uses the neutral `#3A3A3C` |
 | Slider fill (accent) | `#007AFF` |
 | Slider track | `#484847` |
 | Warning fill ("boost" slider) | `#FF9E33` |
-| Settings sidebar | `#2C2A28` |
-| Settings content / title bar | `#2A2928` |
+| Settings sidebar | `#2C2A28`, a warm tint; Frost uses the neutral `#2C2C2E` |
+| Settings content / title bar | `#2A2928`, the same tint; Frost uses the neutral `#2A2A2C` |
 | Settings list row | `#3D3C3B`, separator `#333232` |
 | Selected sidebar row | `#3478F6` |
 | Window dots (close, minimise, zoom) | `#EC6765`, `#F7CE46`, `#65C466` (anti-aliased centre samples) |
@@ -101,18 +101,18 @@ Frost has five fills. The fills are colour tokens; the blur itself comes from Wa
 
 | Material | Used for | Light | Dark |
 |---|---|---|---|
-| `glass_thin` | menu bar, dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
-| `glass` | the shell's drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
-| `glass_thick` | lock-screen cards, OSD, notification cards, the polkit dialog | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,42,40,0.84)` **(E)**, from the measured `#2C2A28` |
-| `glass_app` | app sidebars, popovers, alerts and tooltips | `rgba(236,236,236,0.95)` **(E)** | `rgba(44,42,40,0.95)` **(E)** |
+| `glass_thin` | dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
+| `glass` | menu bar, the shell's drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
+| `glass_thick` | lock-screen cards, OSD, notification cards, the polkit dialog | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,44,46,0.84)` **(E)**, the `sidebar` token |
+| `glass_app` | app sidebars, popovers, alerts and tooltips | `rgba(236,236,236,0.95)` **(E)** | `rgba(43,43,45,0.95)` **(E)**, a step under the `sidebar` token, which would show 1.201:1 (limit below) |
 | `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` **(E)** | `rgba(255,255,255,0.07)` **(E)**: `#292929` over `#181818` |
 
 **Text on an app's glass must read with nothing blurred behind it** (app windows aren't blurred, see §4.1).
 `frost_app_text_reads_over_unblurred_content` in `theme.rs` holds `glass_app` to this
 over solid black and solid white: text, headings and section labels at 4.5:1 or more, and what is behind showing at no
 more than 1.20:1 against itself in dark and 1.15:1 in light. 4.5:1 alone would allow about 0.7, where a terminal behind
-a sidebar is still easy to read. Dark needs 0.95 for `text2`; in light a headless render at 0.92 (1.21:1) still let the
-terminal be read, so it is 0.95 too. Light `text2` is under 4.5:1 even on the opaque colour, so sidebar section labels
+a sidebar is still easy to read. Dark needs 0.95 to stay within 1.20:1; in light a headless render at 0.92 (1.21:1)
+still let the terminal be read, so it is 0.95 too. `text2` holds 4.5:1 on it in both modes, and sidebar section labels
 are `alpha(@text, 0.8)`.
 
 Every glass surface also has a 1 px inner highlight (`glass_edge`) and a 1 px outer hairline (`glass_line`). That is
@@ -248,24 +248,25 @@ accent = "blue"    # Existing key. Frost's default is blue
 | Token | Frost light | Frost dark | Note |
 |---|---|---|---|
 | `ground` | `#ECECEC` | `#1E1E1E` | window background |
-| `surface` | `#FFFFFF` | `#2A2928` **(M)** | |
-| `sidebar` | `#E8E8E8` | `#2C2A28` **(M)** | opaque fallback; translucent sidebars use `glass_app` |
+| `surface` | `#FFFFFF` | `#2A2A2C` | the measured `#2A2928` without its tint |
+| `sidebar` | `#E8E8E8` | `#2C2C2E` | the measured `#2C2A28` without its tint; opaque fallback, translucent sidebars use `glass_app` |
 | `border` | `#D8D8D8` | `#3D3C3B` **(M)** | |
 | `text` | `#1D1D1F` | `#F5F5F7` | |
-| `text2` | `#6E6E73` | `#A1A1A6` | |
-| `text3` | `#8E8E93` | `#8E8E93` | HIG gray **(H)** |
+| `text2` | `#4F4F54` | `#B3B3B7` | 4.5:1 on every ground and button fill |
+| `text3` | `#5F5F63` | `#A5A5AA` | 4.5:1 on every ground; the HIG gray `#8E8E93` is not |
 | `heading` | `#1D1D1F` | `#E5E5EA` | |
 | `faint` | `#C7C7CC` | `#48484A` | |
-| `accent` | `#007AFF` | `#0A84FF` | **(M)**, see §2.1 |
-| `on_accent` | `#FFFFFF` | `#FFFFFF` | |
+| `accent` | `#007AFF` | `#0A84FF` | **(M)**, see §2.1; drawn up to a fifth darker where that lets white read on it (`readable_fill`) |
+| `on_accent` | `#FFFFFF` | `#FFFFFF` | `#1D1D1F` on a light accent (yellow, green, teal, orange). Only for text on `accent`: it is not "white" |
 | `accent_soft` | `mix(accent, surface, 0.16)` | `mix(accent, surface, 0.22)` | as Linen does it |
-| `accent_text` | `#0062CC` | `#4DA3FF` | |
+| `accent_text` | `#0062CC` | `#4DA3FF` | a start: moved towards black or white until it reads at 4.5:1 on every ground and on `accent_soft`. Links, marks and the focus ring |
 | `wall` | `#D9DEE6` | `#1C1C1E` | fallback behind the wallpaper |
 | `bar` | `glass_thin` | `glass_thin` | |
 | `raised` | `#F5F5F7` | `#292929` **(M)** | |
-| `danger` | `#FF383C` | `#FF4245` | **(H)** |
-| `warning` | `#C76E00` | `#FF9230` | Light is darkened for text on white; dark **(H)** |
-| `good` | `#248A3D` | `#30D158` | Light is darkened for text on white; dark **(H)** |
+| `danger` | `#AB2528` | `#FF9597` | the HIG red **(H)**, deeper or lighter so it reads as text; the pure red is `sys_red` |
+| `on_danger` | `#FFFFFF` | `#1D1D1F` | text and symbols on `danger` |
+| `warning` | `#9B5600` | `#FF9230` | Light is darkened for text on white; dark **(H)** |
+| `good` | `#1F7734` | `#30D158` | Light is darkened for text on white; dark **(H)** |
 | `shadow` | `#000000` | `#000000` | |
 
 For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise every glass alpha to ≥ 0.92.
@@ -278,13 +279,13 @@ For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise e
 |---|---|---|---|
 | `glass_thin` | `rgba(255,255,255,0.28)` | `rgba(30,30,30,0.34)` | Linen `bar` |
 | `glass` | `rgba(246,246,246,0.72)` | `rgba(24,24,24,0.74)` | `alpha(surface, 0.94)` |
-| `glass_thick` | `rgba(236,236,236,0.84)` | `rgba(44,42,40,0.84)` | `alpha(sidebar, 0.94)` |
-| `glass_app` | `rgba(236,236,236,0.95)` | `rgba(44,42,40,0.95)` | `alpha(sidebar, 0.94)` |
+| `glass_thick` | `rgba(236,236,236,0.84)` | `rgba(44,44,46,0.84)` | `alpha(sidebar, 0.94)` |
+| `glass_app` | `rgba(236,236,236,0.95)` | `rgba(43,43,45,0.95)` | `alpha(sidebar, 0.94)` |
 | `card_on_glass` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.07)` | `raised` |
 | `glass_edge` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.10)` | `transparent` |
 | `glass_line` | `rgba(0,0,0,0.12)` | `rgba(0,0,0,0.55)` | `alpha(text, 0.10)` |
-| `control` | `rgba(0,0,0,0.05)` | `#434343` **(M)** | `alpha(text, 0.06)` |
-| `control_hover` | `rgba(0,0,0,0.09)` | `#4D4D4D` | `alpha(text, 0.12)` |
+| `control` | `rgba(0,0,0,0.05)` | `#3A3A3C` | `alpha(text, 0.06)` |
+| `control_hover` | `rgba(0,0,0,0.09)` | `#444446` | `alpha(text, 0.12)` |
 | `track` | `#D1D1D6` | `#484847` **(M)** | `alpha(text, 0.12)` |
 | `selection_inactive` | `#DCDCDC` | `#464646` | `alpha(text, 0.08)` |
 | `dot_close` / `dot_minimize` / `dot_zoom` | `#EC6765` / `#F7CE46` / `#65C466` **(M)** | same | unused |
@@ -330,7 +331,7 @@ put it on large labels, and `adjust()` maps it to `font-family: "Inter Display",
 
 | Crate | File(s) | Changes beyond swapping tokens |
 |---|---|---|
-| `autark-bar` (bar) | `bar.css`, `main.rs`, `logo.rs`, `clock.rs` | `min-height` 31→24 (`--bar-height`); `glass_thin` fill with no bottom border (Tahoe's bar is borderless). Item padding 10 px; status glyphs 16 px Phosphor. App name in bold right after the logo, as macOS shows the app menu. The clock keeps today's "Mon 2 Nov 13:41" format. Add a Control Center button (two-toggle glyph) before the clock to open notifyd's quick toggles |
+| `autark-bar` (bar) | `bar.css`, `main.rs`, `logo.rs`, `clock.rs` | `min-height` 31→24 (`--bar-height`); `glass` fill with no bottom border (Tahoe's bar is borderless; `glass_thin` leaves the text under 2:1 over a picture of the other shade). Item padding 10 px; status glyphs 16 px Phosphor. App name in bold right after the logo, as macOS shows the app menu. The clock keeps today's "Mon 2 Nov 13:41" format. Add a Control Center button (two-toggle glyph) before the clock to open notifyd's quick toggles |
 | `autark-bar` (drop-downs) | `bar.css` (`popover.panel`), `wifi/`, `volume.rs`, `battery.rs`, `menu.rs` | Rebuild each panel the Vorssaint way: `glass` panel, 18 px radius, 12 px padding, an uppercase section label, rows grouped in `card_on_glass` cards, sliders with a 6 px `track` and a white round knob. Remove the GTK popover arrow (`has-arrow = false`). Panels hang 6 px under the bar |
 | `autark-bar` (Island) | `island/island.css`, `island/mod.rs` | At rest: a near-black capsule (`#000`/`#0A0A0A` in both modes, as on a Mac) 8 px under the bar, with no 0.55-opacity grey. Strip and expanded states grow with `--ease-spring`. Expanded content is white on black, buttons use `rgba(255,255,255,0.12)`. Give the surface a transparent margin for its shadow (it's clipped now) |
 | `autark-dock` | `dock.css`, `main.rs` | `glass_thin` shelf, 24 px radius, `glass_edge` inset, no border. Icons on squircle tiles. 4 px dots in `text` under running apps. A 1 px divider before running/recent apps exists already. Tooltip becomes a small `glass` capsule above the icon |

@@ -1,11 +1,12 @@
 //! Accessibility: bigger text and pointer, more contrast, less motion, and the screen magnifier. Text size, contrast and
-//! motion are `theme.toml`, the same keys as Appearance (every app restyles live); the pointer is Wayfire's `cursor_size`.
+//! motion are Appearance's own controls and writer (`theme.toml`); the pointer is Wayfire's `cursor_size`.
 
 use std::rc::Rc;
 use std::time::Duration;
 
 use gtk::prelude::*;
 
+use super::appearance;
 use crate::wayfire::{self, Ini};
 use crate::{config, ui};
 
@@ -33,8 +34,6 @@ const GRID_KEYS: [(&str, &str); 6] = [
     ("restore", "Back to the size it was"),
 ];
 
-const TEXT_SIZES: [(&str, &str); 3] = [("100", "Normal"), ("115", "Large"), ("130", "Larger")];
-
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Accessibility", None));
@@ -54,36 +53,20 @@ pub fn build() -> gtk::Widget {
 
     let theme = config::read("theme");
     let seeing = ui::group();
-    let size = config::get_int(&theme, "text_size")
-        .unwrap_or(100)
-        .to_string();
-    seeing.append(&ui::row(
-        "Text size",
-        Some("For every Autark app"),
-        &ui::segmented(&TEXT_SIZES, &size, {
-            let report = report.clone();
-            move |size| {
-                report(config::edit("theme", |document| {
-                    config::set_in(document, "text_size", size.parse::<i64>().unwrap_or(100))
-                }))
-            }
-        }),
-    ));
-    for (key, label, note) in [
-        (
-            "contrast",
-            "Increase contrast",
-            "Darker text and firmer borders",
-        ),
-        ("reduce_motion", "Reduce motion", "No sliding or fading"),
-    ] {
+    let size = config::get_int(&theme, "text_size").unwrap_or(100);
+    let sizes = appearance::text_size_choice(size, {
+        let report = report.clone();
+        move |size| {
+            appearance::write_theme("text_size", size.into(), &*report);
+        }
+    });
+    seeing.append(&ui::row("Text size", Some(appearance::SIZE_NOTE), &sizes));
+    for (key, label, note) in appearance::SWITCHES {
         let report = report.clone();
         let switch = ui::switch(config::get_bool(&theme, key).unwrap_or(false), move |on| {
-            ui::kept(
-                config::edit("theme", |document| config::set_in(document, key, on)),
-                &*report,
-            )
+            appearance::write_theme(key, on.into(), &*report)
         });
+        ui::name(&switch, label);
         seeing.append(&ui::row(label, Some(note), &switch));
     }
 
@@ -157,14 +140,14 @@ fn magnifier(
         let report = report.clone();
         move |value| report(wayfire::set(&[("zoom/modifier", value.to_owned())]))
     });
-    keys.update_property(&[gtk::accessible::Property::Label("Key held to zoom")]);
+    ui::name(&keys, "Key held to zoom");
 
     let speed = option("zoom", "speed").unwrap_or_else(|| "0.01".into());
     let speeds = word_choice(&ZOOM_SPEEDS, &speed, same_number, {
         let report = report.clone();
         move |value| report(wayfire::set(&[("zoom/speed", value.to_owned())]))
     });
-    speeds.update_property(&[gtk::accessible::Property::Label("Zoom speed")]);
+    ui::name(&speeds, "Zoom speed");
 
     let switch = ui::switch(on, {
         let (keys, speeds) = (keys.clone(), speeds.clone());
@@ -177,7 +160,7 @@ fn magnifier(
             kept
         }
     });
-    switch.update_property(&[gtk::accessible::Property::Label("Zoom the screen")]);
+    ui::name(&switch, "Zoom the screen");
     keys.set_sensitive(on);
     speeds.set_sensitive(on);
     group.append(&ui::row(

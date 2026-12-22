@@ -561,6 +561,7 @@ impl Page {
         activity.add_css_class("island-quick");
         activity.add_css_class("island-sys-button");
         activity.set_tooltip_text(Some("Open Activity"));
+        crate::island::speak::name(&activity, "Open Activity");
         activity.set_focusable(false);
         top.append(&activity);
 
@@ -592,6 +593,7 @@ impl Page {
             let detail = label("", &["island-caption", "island-small"]);
             let meter = gtk::ProgressBar::new();
             meter.add_css_class("island-sys-meter");
+            crate::island::speak::name(&meter, &format!("{} usage", kind.title()));
             for l in [&figure, &detail] {
                 l.set_ellipsize(gtk::pango::EllipsizeMode::End);
             }
@@ -601,6 +603,7 @@ impl Page {
             inside.append(&meter);
             let root = gtk::FlowBoxChild::new();
             root.set_child(Some(&inside));
+            crate::island::speak::name(&root, &format!("{} details", kind.title()));
             root.set_focusable(false);
             root.set_visible(false);
             flow.append(&root);
@@ -621,6 +624,7 @@ impl Page {
         back.add_css_class("island-quick");
         back.add_css_class("island-sys-button");
         back.set_tooltip_text(Some("Back"));
+        crate::island::speak::name(&back, "Back to all meters");
         back.set_focusable(false);
         let back_title = label("", &["island-title"]);
         back_title.set_hexpand(true);
@@ -995,6 +999,18 @@ impl ModulePage for Page {
         }
         false
     }
+}
+
+/// The page with its cards, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let page = page().expect("the system page");
+    root.append(&page.widget());
+    if let Some(extra) = page.title_extra() {
+        root.append(&extra);
+    }
+    root.upcast()
 }
 
 #[cfg(test)]

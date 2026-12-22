@@ -16,6 +16,8 @@ mod tile;
 mod vpn;
 
 pub use vpn::lock as vpn_lock;
+#[cfg(test)]
+pub use vpn::sample_prompt as sample_vpn_prompt;
 
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -35,7 +37,7 @@ use crate::island::pages::tiles::Throttle;
 use crate::menu;
 use crate::mpris;
 use crate::shared::Shared;
-use crate::{volume, wifi};
+use crate::{speak, volume, wifi};
 
 /// After the listener moves a slider, PipeWire's own report of the level is set aside for this long, so the knob does
 /// not jump back under the pointer.
@@ -62,6 +64,7 @@ pub fn view(wifi: &wifi::Source, volume: &Shared<Snapshot>) -> gtk::MenuButton {
     let panel = Panel::new(wifi, volume);
     let button = menu::button(&glyph(), &panel.stack, &["icon"]);
     button.set_tooltip_text(Some("Control Center"));
+    speak::name(&button, "Control Center");
     if let Some(popover) = button.popover() {
         popover.add_css_class("control-center");
         popover.connect_show({
@@ -255,6 +258,9 @@ impl Panel {
         let outputs = gtk::Button::from_icon_name("lucide-chevron-right-symbolic");
         outputs.add_css_class("control-level-button");
         outputs.set_tooltip_text(Some("Choose the output"));
+        speak::name(&outputs, "Choose the output");
+        speak::name(&brightness.scale, "Brightness");
+        speak::name(&volume.scale, "Volume");
         sound.append(&outputs);
 
         let strip = strip::Strip::new();
@@ -301,6 +307,7 @@ impl Panel {
             let button = gtk::Button::from_icon_name("lucide-chevron-left-symbolic");
             button.add_css_class("control-level-button");
             button.set_tooltip_text(Some("Back"));
+            speak::name(&button, "Back to the Control Center");
             let stack = stack.downgrade();
             button.connect_clicked(move |_| {
                 if let Some(stack) = stack.upgrade() {
@@ -513,8 +520,9 @@ impl Panel {
         self.muted.set(level.muted);
         self.mute
             .set_icon_name(state::sound_icon(level.volume, level.muted));
-        self.mute
-            .set_tooltip_text(Some(if level.muted { "Unmute" } else { "Mute" }));
+        let mute = if level.muted { "Unmute" } else { "Mute" };
+        self.mute.set_tooltip_text(Some(mute));
+        speak::name(&self.mute, mute);
     }
 
     fn show_bluetooth(&self, reading: Reading) {

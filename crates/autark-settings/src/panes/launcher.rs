@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
-use crate::{config, ui};
+use crate::{config, privileged, ui};
 
 const MODES: [(&str, &str); 3] = [("auto", "Clean"), ("ask", "Ask"), ("off", "Leave")];
 
@@ -50,6 +50,7 @@ pub fn build() -> gtk::Widget {
     // ---- Tracking parameters ------------------------------------------------------------------------------------
     let params = params_path();
     let (area, _) = text_area(
+        "Your tracking parameters, one name a line",
         &std::fs::read_to_string(&params).unwrap_or_default(),
         110,
         {
@@ -193,7 +194,12 @@ type Flush = Rc<dyn Fn()>;
 
 /// A multi-line text box; `changed` gets its whole text a moment after typing stops, or when the flush is called. The wait
 /// ends with the box: a change that is still pending when it goes is not made.
-fn text_area(text: &str, height: i32, changed: impl Fn(String) + 'static) -> (gtk::Frame, Flush) {
+fn text_area(
+    called: &str,
+    text: &str,
+    height: i32,
+    changed: impl Fn(String) + 'static,
+) -> (gtk::Frame, Flush) {
     let view = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
         .top_margin(6)
@@ -201,6 +207,7 @@ fn text_area(text: &str, height: i32, changed: impl Fn(String) + 'static) -> (gt
         .left_margin(8)
         .right_margin(8)
         .build();
+    ui::name(&view, called);
     view.buffer().set_text(text);
     let changed = Rc::new(changed);
     let waiting: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
@@ -463,7 +470,12 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
             &keyword_field,
         ));
         let change = set("text");
-        let (area, flush) = text_area(&snippet.2, 80, move |text| {
+        let called = if snippet.0.is_empty() {
+            "Snippet text".to_owned()
+        } else {
+            format!("Text of the snippet {}", snippet.0)
+        };
+        let (area, flush) = text_area(&called, &snippet.2, 80, move |text| {
             change(&text);
         });
         flushes.borrow_mut().push(flush);
@@ -474,14 +486,23 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
         group.append(&body);
         let remove = ui::button("Remove", {
             let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
-            move |_| {
-                flush_all(&flushes);
-                let result = change_snippets(|document| remove_snippet(document, index));
-                let failed = result.is_err();
-                report(&status, result);
-                if !failed {
-                    fill(&list, &status, &flushes);
-                }
+            move |button| {
+                let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
+                privileged::confirm(
+                    button,
+                    "Remove this snippet?",
+                    "Its name, keyword and text are deleted. This can't be undone.",
+                    "Remove",
+                    move || {
+                        flush_all(&flushes);
+                        let result = change_snippets(|document| remove_snippet(document, index));
+                        let failed = result.is_err();
+                        report(&status, result);
+                        if !failed {
+                            fill(&list, &status, &flushes);
+                        }
+                    },
+                );
             }
         });
         group.append(&ui::row("Remove this snippet", None, &remove));
