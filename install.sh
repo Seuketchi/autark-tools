@@ -423,10 +423,12 @@ do_root_apply() {
   # The build folder is kept between installs, and cargo rebuilds only what is newer than it. git archive dates every file with the
   # commit, which can be older than the last build (another branch, an older commit), so the tree is dated now.
   find "$HERE" -exec touch {} +
+  # ExecPaths: systemd mounts a DynamicUser's cache folder noexec (it is an ID-mapped mount), and cargo and meson run programs they
+  # compile there (build scripts, proc macros). The output folder stays noexec.
   systemd-run --wait --pipe --quiet \
     --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
     --property=PrivateTmp=yes --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
-    --property=CacheDirectory=autark-tools-build \
+    --property=CacheDirectory=autark-tools-build --property=ExecPaths=/var/cache/autark-tools-build \
     --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
     --property=MemoryMax=70% --property=MemorySwapMax=0 --property=OOMPolicy=kill --property=Nice=10 --property=IOSchedulingClass=idle \
