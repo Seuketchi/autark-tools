@@ -737,7 +737,7 @@ mod tests {
         homes.sort_unstable();
         homes.dedup();
         for pair in homes.windows(2) {
-            // "Text size" is in Appearance and Accessibility by design until S26 shares the control.
+            // "Text size" is in Appearance and Accessibility by design: both show the one control (S26).
             if pair[0].0 == pair[1].0 && pair[0].0 != "Text size" {
                 panic!(
                     "{} has two homes: {} and {}",

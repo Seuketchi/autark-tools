@@ -208,8 +208,9 @@ pub fn is_night() -> bool {
 const GTK_FONT_POINTS: f64 = 11.0;
 
 /// Passes the theme on to other GTK apps through `gtk-3.0` and `gtk-4.0`'s `settings.ini`: dark or not, the
-/// font and its size. Other keys and lines in those files stay. GTK reads them as an app starts, so it's
-/// apps opened afterwards that follow.
+/// font and its size, animations or none. Other keys and lines in those files stay. GTK reads them as an app
+/// starts, so it's apps opened afterwards that follow. GNOME's own settings, which GTK 3 on Wayland reads over
+/// those files, are told about dark and animations.
 pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -234,6 +235,10 @@ pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
         ("gtk-font-name", format!("{font} {points}")),
         // Where the window buttons go: Frost's dots at the left, Autark's quiet ones at the right.
         ("gtk-decoration-layout", gtk_decoration_layout(theme).into()),
+        (
+            "gtk-enable-animations",
+            u8::from(!theme.reduce_motion).to_string(),
+        ),
     ];
     for version in ["gtk-3.0", "gtk-4.0"] {
         let path = config.join(version).join("settings.ini");
@@ -256,6 +261,14 @@ pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
             } else {
                 "default"
             },
+        ])
+        .output();
+    let _ = std::process::Command::new("gsettings")
+        .args([
+            "set",
+            "org.gnome.desktop.interface",
+            "enable-animations",
+            if theme.reduce_motion { "false" } else { "true" },
         ])
         .output();
     write_gtk_css(&config.join("gtk-4.0"), theme)
