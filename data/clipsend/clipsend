@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# clipsend: send this laptop's clipboard to another of your Tailscale machines, over Taildrop.
+#
+#   clipsend [host]     send the clipboard (text or PNG) to host (the hotkey runs this)
+#   cmd | clipsend host send what is piped in instead (works with no desktop, over ssh)
+#   clipsend --receive  wait for Taildrop files and put clipboard ones on the clipboard
+#                       (run by clipsend-receive.service on every laptop)
+#   clipsend --watch    Universal Clipboard: every copy here also goes to the peers in
+#                       ~/.config/clipsend/peers that are online (clipsend-watch.service)
+#
+# Like Apple's: only your own machines; never anything a password manager marks secret
+# (x-kde-passwordManagerHint, x-autark-secret, the same rule as autark's clipboard history);
+# what arrives from a peer is cleared again after 2 minutes unless you copied something since.
+#
+# Host: first argument, else $CLIPSEND_HOST, else ~/.config/clipsend/host.
+# Nothing syncs by itself: the clipboard often holds secrets, so it moves only when
+# the hotkey is pressed, and only over Tailscale, to your own machines.
+# Received files stay in ~/Downloads/Taildrop; a machine with no desktop just keeps them.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+MAX_BYTES=$((20 * 1024 * 1024))
+INBOX="$HOME/Downloads/Taildrop"
+LOG="$HOME/.cache/clipsend.log"
+mkdir -p "$(dirname "$LOG")"
+
+say() {
+  printf '%s %s\n' "$(date '+%F %T')" "$1" >>"$LOG"
+  echo "clipsend: $1" >&2
+  command -v notify-send >/dev/null && [[ -n "${WAYLAND_DISPLAY:-}" ]] &&
+    notify-send -a clipsend -t 4000 "clipsend" "$1" 2>/dev/null || true
+}
+
+# Under ssh or systemd there is no desktop session in the environment: find it.
+find_wayland() {
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+    local socket
+    socket=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'wayland-[0-9]*' -type s 2>/dev/null | sort | head -1)
+    [[ -n "$socket" ]] && export WAYLAND_DISPLAY="${socket##*/}"
+  fi
+  [[ -n "${WAYLAND_DISPLAY:-}" ]]
+}
+
+send() {
+  local host="${1:-${CLIPSEND_HOST:-}}"
+  if [[ -z "$host" && -r "$HOME/.config/clipsend/host" ]]; then
+    host=$(head -1 "$HOME/.config/clipsend/host")
+  fi
+  [[ -n "$host" ]] || { say "No host: set ~/.config/clipsend/host"; exit 2; }
+  local types ext piped=0 file size start
+  CLIPSEND_DIR=$(mktemp -d)
+  trap 'rm -rf "$CLIPSEND_DIR"' EXIT
+  if [[ ! -t 0 ]] && ! find_wayland; then piped=1; fi
+  [[ ! -t 0 && -n "${CLIPSEND_PIPE:-}" ]] && piped=1
+  if ((piped)); then
+    cat >"$CLIPSEND_DIR/in"
+    if [[ "$(head -c 8 "$CLIPSEND_DIR/in" | od -An -tx1 | tr -d ' \n')" == 89504e470d0a1a0a ]]; then ext=png; else ext=txt; fi
+    file="$CLIPSEND_DIR/clip-$(hostname)-$(date +%Y%m%d-%H%M%S).$ext"
+    mv "$CLIPSEND_DIR/in" "$file"
+  else
+    find_wayland || { say "No desktop here: pipe something in, e.g. echo hi | clipsend $host"; exit 3; }
+    types=$(wl-paste --list-types 2>/dev/null) || { say "Clipboard is empty"; exit 1; }
+    if grep -qx 'image/png' <<<"$types"; then ext=png
+    elif grep -q '^text/plain' <<<"$types"; then ext=txt
+    else say "Nothing sendable on the clipboard (no text or PNG)"; exit 1
+    fi
+    file="$CLIPSEND_DIR/clip-$(hostname)-$(date +%Y%m%d-%H%M%S).$ext"
+    if [[ $ext == png ]]; then wl-paste --type image/png >"$file"; else wl-paste --no-newline >"$file"; fi
+  fi
+  size=$(stat -c %s "$file")
+  ((size <= MAX_BYTES)) || { say "Clipboard is $((size / 1024 / 1024)) MB; limit is 20 MB"; exit 1; }
+
+  start=$(date +%s)
+  if timeout 300 tailscale file cp "$file" "$host:" 2>>"$LOG"; then
+    say "Sent to $host ($ext, $((size / 1024)) KB, $(( $(date +%s) - start )) s)"
+  else
+    say "Could not send to $host (is it online in Tailscale?)"
+    exit 1
+  fi
+}
+
+# Put one received clipboard file on this machine's clipboard, if it has a desktop.
+to_clipboard() {
+  local f="$1" from
+  from=$(basename "$f" | sed -E 's/^clip-(.*)-[0-9]{8}-[0-9]{6}.*$/\1/')
+  [[ $(basename "$f") == clip-* ]] || from="another device ($(basename "$f"))"
+  if ! find_wayland; then
+    say "Received from $from: no desktop here, kept $f"
+    return
+  fi
+  # Remember it first, so the watcher does not send it straight back.
+  local sum
+  sum=$(sha256sum <"$f" | cut -c1-64)
+  printf '%s' "$sum" >"$LAST_IN"
+  systemctl --user stop clipsend-serve.service >/dev/null 2>&1 || true
+  local type='text/plain;charset=utf-8'
+  case "${f,,}" in *.png) type=image/png ;; *.jpg|*.jpeg) type=image/jpeg ;; esac
+  # wl-copy stays behind to serve the clipboard; run it under the user manager so it outlives us.
+  systemd-run --user --quiet --collect --unit=clipsend-serve \
+    -E WAYLAND_DISPLAY="$WAYLAND_DISPLAY" -E XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    "$(command -v sh)" -c 'exec "$2" --foreground --type "$1" <"$3"' sh "$type" "$(command -v wl-copy)" "$f" \
+    >/dev/null 2>&1 || wl-copy --type "$type" <"$f"
+  say "Clipboard received from $from"
+  # Apple-style: a received clipboard lasts 2 minutes unless you copy something else.
+  ( sleep "$EXPIRE_SECS"
+    if systemctl --user is-active --quiet clipsend-serve.service &&
+       [[ "$(cat "$LAST_IN" 2>/dev/null)" == "$sum" ]]; then
+      systemctl --user stop clipsend-serve.service >/dev/null 2>&1 || true
+    fi
+    # A clipboard file has done its job once it was on the clipboard.
+    case "$(basename "$f")" in clip-*) rm -f "$f" ;; esac ) &
+}
+
+SECRET_TYPES='^(x-kde-passwordManagerHint|x-autark-secret)$'
+LAST_IN="$HOME/.cache/clipsend.last-received"
+EXPIRE_SECS=120
+
+# Called by wl-paste --watch on every clipboard change.
+on_change() {
+  local types ext sum peer file size
+  types=$(wl-paste --list-types 2>/dev/null) || return 0
+  grep -Eq "$SECRET_TYPES" <<<"$types" && return 0
+  if grep -qx 'image/png' <<<"$types"; then ext=png
+  elif grep -q '^text/plain' <<<"$types"; then ext=txt
+  else return 0
+  fi
+  CLIPSEND_DIR=$(mktemp -d)
+  trap 'rm -rf "$CLIPSEND_DIR"' EXIT
+  file="$CLIPSEND_DIR/clip-$(hostname)-$(date +%Y%m%d-%H%M%S).$ext"
+  if [[ $ext == png ]]; then wl-paste --type image/png >"$file"; else wl-paste --no-newline >"$file"; fi
+  size=$(stat -c %s "$file")
+  ((size > 0 && size <= 2 * 1024 * 1024)) || return 0
+  sum=$(sha256sum <"$file" | cut -c1-64)
+  # What a peer just sent us is not sent back.
+  [[ -r "$LAST_IN" && "$(cat "$LAST_IN")" == "$sum" ]] && return 0
+  [[ -r "$HOME/.config/clipsend/peers" ]] || return 0
+  while IFS= read -r peer; do
+    [[ -n "$peer" && "$peer" != \#* ]] || continue
+    tailscale status 2>/dev/null | awk -v p="$peer" '$2 == p && $0 !~ /offline/ {f=1} END {exit !f}' || continue
+    timeout 120 tailscale file cp "$file" "$peer:" 2>>"$LOG" &&
+      printf '%s auto-sent to %s (%s, %s KB)\n' "$(date '+%F %T')" "$peer" "$ext" "$((size / 1024))" >>"$LOG"
+  done <"$HOME/.config/clipsend/peers"
+}
+
+watch() {
+  find_wayland || { echo "clipsend: no desktop; nothing to watch" >&2; sleep 300; exit 1; }
+  exec wl-paste --watch "$0" --on-change
+}
+
+receive() {
+  mkdir -p "$INBOX"
+  while true; do
+    local before after f
+    before=$(ls -1 "$INBOX" 2>/dev/null | sort)
+    tailscale file get --wait --conflict=rename "$INBOX" 2>>"$LOG" || sleep 10
+    after=$(ls -1 "$INBOX" 2>/dev/null | sort)
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      case "$f" in
+        *.dropdir.tar)
+          tar -x --no-same-owner --no-same-permissions -C "$INBOX" -f "$INBOX/$f" && rm -f "$INBOX/$f" &&
+            say "Folder received: $INBOX/${f%.dropdir.tar}" ;;
+        clip-*|*.png|*.jpg|*.jpeg|*.PNG|*.JPG|*.JPEG|*.txt) to_clipboard "$INBOX/$f" ;;
+        *) say "File received: $INBOX/$f" ;;
+      esac
+    done < <(comm -13 <(echo "$before") <(echo "$after"))
+  done
+}
+
+case "${1:-}" in
+  --receive) receive ;;
+  --watch) watch ;;
+  --on-change) on_change ;;
+  -h|--help) sed -n '2,10p' "$0" ;;
+  *) send "$@" ;;
+esac

@@ -1,0 +1,11 @@
+[Unit]
+Description=clipsend: put clipboards sent over Taildrop on this machine's clipboard
+After=tailscaled.service
+
+[Service]
+ExecStart=%h/.local/bin/clipsend --receive
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
