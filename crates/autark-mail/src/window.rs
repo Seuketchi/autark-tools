@@ -54,7 +54,11 @@ pub struct Mail {
     gone: RefCell<HashSet<String>>,
     /// Whether the accounts are being read, and whether they changed meanwhile.
     reading: Cell<bool>,
+    /// Counts the reads of the accounts: only the latest one's answer is taken.
+    reads: Cell<u32>,
     again: Cell<bool>,
+    /// Why the last read of the accounts failed, to clear it from the status line once one succeeds.
+    unread: RefCell<Option<String>>,
     entries: RefCell<Vec<Entry>>,
     sidebar: gtk::ListBox,
     list: gtk::ListBox,
@@ -248,7 +252,9 @@ impl Mail {
             accounts: RefCell::default(),
             gone: RefCell::default(),
             reading: Cell::new(false),
+            reads: Cell::new(0),
             again: Cell::new(false),
+            unread: RefCell::default(),
             entries: RefCell::default(),
             sidebar,
             list,
@@ -632,7 +638,7 @@ impl Mail {
 
     /// Signs in to every account for its folders.
     fn load_accounts(self: &Rc<Self>) {
-        self.reading.set(true);
+        let read = self.begin_read();
         self.say("Signing in…", false);
         self.retry.set_visible(false);
         let weak = Rc::downgrade(self);
@@ -644,12 +650,12 @@ impl Mail {
             })
             .await;
             let Some(me) = weak.upgrade() else { return };
+            if me.reads.get() != read {
+                return;
+            }
             match loaded {
                 Ok((accounts, folders)) => me.fill_sidebar(accounts, folders),
-                Err(why) => {
-                    me.retry.set_visible(true);
-                    me.say(&why, true);
-                }
+                Err(why) => me.cannot_read(why),
             }
             me.read_done();
         });
@@ -666,7 +672,7 @@ impl Mail {
         if known.is_empty() {
             return self.load_accounts();
         }
-        self.reading.set(true);
+        let read = self.begin_read();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let loaded = blocking::unblock(move || {
@@ -676,15 +682,41 @@ impl Mail {
             })
             .await;
             let Some(me) = weak.upgrade() else { return };
+            // A full load started meanwhile has it all, and newer.
+            if me.reads.get() != read {
+                return;
+            }
             match loaded {
-                Ok((accounts, new)) => me.change_sidebar(accounts, new),
-                Err(why) => {
-                    me.retry.set_visible(true);
-                    me.say(&why, true);
+                Ok((accounts, new)) => {
+                    me.clear_unread();
+                    me.change_sidebar(accounts, new);
                 }
+                Err(why) => me.cannot_read(why),
             }
             me.read_done();
         });
+    }
+
+    fn begin_read(&self) -> u32 {
+        self.reading.set(true);
+        self.reads.set(self.reads.get() + 1);
+        self.reads.get()
+    }
+
+    fn cannot_read(&self, why: String) {
+        self.retry.set_visible(true);
+        self.say(&why, true);
+        *self.unread.borrow_mut() = Some(why);
+    }
+
+    /// Takes a failed read off the status line, unless something newer is said there.
+    fn clear_unread(&self) {
+        if let Some(why) = self.unread.take()
+            && self.status.tooltip_text().is_some_and(|said| said == why)
+        {
+            self.retry.set_visible(false);
+            self.say("", false);
+        }
     }
 
     fn read_done(self: &Rc<Self>) {
@@ -731,7 +763,10 @@ impl Mail {
         let open = self.listing.borrow().open().map(|(account, _)| account);
         for (index, account) in had.iter().enumerate() {
             match listed.iter().find(|a| a.id == account.id) {
-                Some(now) => self.accounts.borrow_mut()[index] = now.clone(),
+                Some(now) => {
+                    self.accounts.borrow_mut()[index] = now.clone();
+                    self.name_heading(index, &now.name);
+                }
                 None => {
                     self.remove_rows(index);
                     self.gone.borrow_mut().insert(account.id.clone());
@@ -806,6 +841,19 @@ impl Mail {
             }
         }
         problems
+    }
+
+    /// Puts account `index`'s name, as it is now, on its heading.
+    fn name_heading(&self, index: usize, name: &str) {
+        let at = self
+            .entries
+            .borrow()
+            .iter()
+            .position(|entry| matches!(entry, Entry::Heading { account } if *account == index));
+        let row = at.and_then(|at| self.sidebar.row_at_index(at as i32));
+        if let Some(label) = row.and_then(|row| row.child()).and_downcast::<gtk::Label>() {
+            label.set_label(name);
+        }
     }
 
     /// Takes account `index`'s lines out of the sidebar.
@@ -1284,8 +1332,14 @@ impl Mail {
                     2 => Draft::forward(account, &message),
                     all => Draft::reply(account, &message, &mine, all == 1),
                 };
-                // Compose lists only the accounts there are, so the sender is found by address.
                 draft.from = mine.clone();
+                // Compose lists only the accounts there are: this one's place among them, by its id.
+                let id = me.accounts.borrow().get(account).map(|a| a.id.clone());
+                let at = me
+                    .accounts()
+                    .iter()
+                    .position(|a| Some(&a.id) == id.as_ref());
+                draft.account = at.unwrap_or_default();
                 compose::open(&me, draft);
             });
             buttons.append(&button);

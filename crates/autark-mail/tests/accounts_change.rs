@@ -33,8 +33,8 @@ mod backend {
     static ACCOUNTS: Mutex<Vec<Account>> = Mutex::new(Vec::new());
     /// The accounts service is not answering.
     pub static DOWN: AtomicBool = AtomicBool::new(false);
-    /// Keeps a list that has been read from being answered.
-    pub static HOLD: AtomicBool = AtomicBool::new(false);
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    static GO: AtomicBool = AtomicBool::new(false);
     /// How often the list was read, and a folder's messages.
     pub static LISTS: AtomicUsize = AtomicUsize::new(0);
     pub static PAGES: AtomicUsize = AtomicUsize::new(0);
@@ -43,10 +43,31 @@ mod backend {
         static CHANGED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     }
 
-    pub fn add(name: &str) {
-        let mut account = model::preset("fastmail", &format!("{name}@x.org")).unwrap();
-        account.id = name.to_owned();
+    pub fn add(id: &str) {
+        add_at(id, &format!("{id}@x.org"));
+    }
+
+    /// An account called `<id>@x.org` whose address is `email`.
+    pub fn add_at(id: &str, email: &str) {
+        let mut account = model::preset("fastmail", email).unwrap();
+        account.id = id.to_owned();
+        account.name = format!("{id}@x.org");
         ACCOUNTS.lock().unwrap().push(account);
+    }
+
+    pub fn rename(id: &str, name: &str) {
+        let mut accounts = ACCOUNTS.lock().unwrap();
+        let account = accounts.iter_mut().find(|account| account.id == id);
+        account.expect("the account").name = name.to_owned();
+    }
+
+    /// The next read of the list is not answered until `let_go`; later ones are.
+    pub fn hold_next() {
+        HOLD.store(true, Ordering::SeqCst);
+    }
+
+    pub fn let_go() {
+        GO.store(true, Ordering::SeqCst);
     }
 
     pub fn remove(name: &str) {
@@ -67,8 +88,9 @@ mod backend {
 
     pub fn accounts() -> Result<Vec<Account>, String> {
         let list = ACCOUNTS.lock().unwrap().clone();
+        let held = HOLD.swap(false, Ordering::SeqCst);
         LISTS.fetch_add(1, Ordering::SeqCst);
-        while HOLD.load(Ordering::SeqCst) {
+        while held && !GO.swap(false, Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         if DOWN.load(Ordering::SeqCst) {
@@ -222,7 +244,7 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
 
     // One added while the first load is under way.
     backend::add("ada");
-    backend::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+    backend::hold_next();
     let mail = window::Mail::new(&app);
     mail.window.present();
     let reads = || backend::LISTS.load(std::sync::atomic::Ordering::SeqCst);
@@ -231,7 +253,7 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     backend::add("bob");
     backend::changed();
     spin();
-    backend::HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+    backend::let_go();
 
     let lists: Vec<gtk::ListBox> = all(&mail.window);
     let (sidebar, list) = (lists[0].clone(), lists[1].clone());
@@ -268,7 +290,7 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     };
 
     // Added, with another while the first of them is being read.
-    backend::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+    backend::hold_next();
     let before = reads();
     backend::add("carol");
     backend::changed();
@@ -276,7 +298,7 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     backend::add("dave");
     backend::changed();
     spin();
-    backend::HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+    backend::let_go();
     until("carol and dave", || has("carol") && has("dave"));
     spin();
     untouched();
@@ -288,7 +310,15 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     until("why not", || words(&mail.window).contains("it stopped"));
     untouched();
     assert!(has("ada") && has("carol"));
+    let retry = button(&mail.window, "Try again").expect("Try again");
+    assert!(retry.is_visible());
+    // And no longer said once it has been read.
     backend::DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+    backend::changed();
+    until("the error to go", || {
+        !words(&mail.window).contains("it stopped")
+    });
+    assert!(!retry.is_visible());
 
     // Another account removed.
     backend::remove("ada");
@@ -311,23 +341,51 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
         ]
     );
     // A reply still goes from the account the message is in.
-    button(&mail.window, "Reply").expect("Reply").emit_clicked();
-    let compose = || {
-        gtk::Window::list_toplevels()
-            .into_iter()
-            .filter_map(|top| top.downcast::<gtk::Window>().ok())
-            .find(|top| top.is_visible() && top.title().is_some_and(|title| title == "New message"))
+    let sender = || {
+        let compose = || {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|top| top.downcast::<gtk::Window>().ok())
+                .find(|top| {
+                    top.is_visible() && top.title().is_some_and(|title| title == "New message")
+                })
+        };
+        until("the compose window", || compose().is_some());
+        let window = compose().unwrap();
+        let from = all::<gtk::DropDown>(&window)[0]
+            .selected_item()
+            .and_downcast::<gtk::StringObject>()
+            .expect("a sender")
+            .string();
+        window.close();
+        spin();
+        from.to_string()
     };
-    until("the reply", || compose().is_some());
-    let reply = compose().unwrap();
-    let from = all::<gtk::DropDown>(&reply)[0]
-        .selected_item()
-        .and_downcast::<gtk::StringObject>()
-        .expect("a sender")
-        .string();
-    assert!(from.contains("bob@x.org"), "from {from}");
-    reply.close();
-    spin();
+    button(&mail.window, "Reply").expect("Reply").emit_clicked();
+    assert_eq!(sender(), "bob@x.org <bob@x.org>");
+    // With two accounts at one address, from the one the message is in, not the first at that address.
+    backend::add_at("twin", "carol@x.org");
+    backend::changed();
+    until("the twin", || has("twin"));
+    let read = |account: &str| {
+        sidebar.select_row(Some(&folder_row(&sidebar, account, "Archive")));
+        until("its folder", || {
+            words(&list).contains(&format!("{account} Archive 2"))
+        });
+        list.select_row(list.row_at_index(1).as_ref());
+        until("its message", || open(&format!("{account} Archive 2")));
+    };
+    read("twin");
+    button(&mail.window, "Reply").expect("Reply").emit_clicked();
+    assert_eq!(sender(), "twin@x.org <carol@x.org>");
+    // A kept draft knows only the address it was from.
+    let kept = drafts::Draft {
+        from: "carol@x.org".to_owned(),
+        ..Default::default()
+    };
+    compose::open(&mail, kept);
+    assert_eq!(sender(), "carol@x.org <carol@x.org>");
+    read("bob");
 
     // The open one removed.
     backend::remove("bob");
@@ -369,8 +427,29 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     );
     folder_row(&sidebar, "ada", "Archive");
 
+    // A new name shows in its heading.
+    backend::rename("twin", "Work");
+    backend::changed();
+    until("the new name", || {
+        lines(&sidebar).contains(&"Work".to_owned())
+    });
+
+    // A status that has moved on from a failed read is left alone by the next good one.
+    backend::DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    backend::changed();
+    until("why not", || words(&mail.window).contains("it stopped"));
+    backend::DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+    sidebar.select_row(Some(&folder_row(&sidebar, "carol", "Archive")));
+    let counted = logic::count_line(3, false, "");
+    until("the count", || words(&mail.window).contains(&counted));
+    let before = reads();
+    backend::changed();
+    until("the read", || reads() > before);
+    spin();
+    assert!(words(&mail.window).contains(&counted), "the count stays");
+
     // The last ones removed, and one added to none.
-    for name in ["carol", "bad", "ada"] {
+    for name in ["carol", "bad", "ada", "twin"] {
         backend::remove(name);
     }
     backend::changed();
@@ -382,4 +461,27 @@ fn accounts_added_and_removed_elsewhere_leave_what_is_open_alone() {
     backend::add("eve");
     backend::changed();
     until("eve", || has("eve"));
+
+    // An older read that answers late, a look at a change or a full load, doesn't undo a newer full load.
+    let retry = button(&mail.window, "Try again").expect("Try again");
+    let older: [(&str, &dyn Fn()); 2] = [
+        ("zed", &backend::changed),
+        ("yan", &|| retry.emit_clicked()),
+    ];
+    for (name, start) in older {
+        backend::hold_next();
+        let before = reads();
+        start();
+        until("the older read", || reads() > before);
+        backend::add(name);
+        retry.emit_clicked();
+        until("the newer one", || has(name));
+        backend::let_go();
+        spin();
+        assert!(has(name), "{name} stays");
+    }
+    // And a change after it is still taken.
+    backend::remove("zed");
+    backend::changed();
+    until("zed gone", || !has("zed"));
 }
