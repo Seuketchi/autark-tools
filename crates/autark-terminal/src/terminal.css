@@ -126,8 +126,8 @@ window.terminal-window .find-bar button:hover {
 }
 
 window.terminal-window .find-bar button:checked {
-  background-color: alpha(@text, 0.14);
-  color: @text;
+  background-color: @accent_text;
+  color: @raised;
 }
 
 .find-bar .find-count {

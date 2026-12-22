@@ -4,10 +4,11 @@
 
 use std::cell::{Cell as Flag, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use autark_common::theme::{self, Palette};
 use gtk::glib::Unichar;
+use gtk::glib::translate::{FromGlibPtrFull, ToGlibPtr};
 use gtk::prelude::*;
 use gtk::{accessible, cairo, gdk, glib, graphene};
 use vte::{Terminal, TerminalExt};
@@ -19,6 +20,8 @@ use crate::{colors, config};
 pub const MAX_MATCHES: usize = 1000;
 /// The most rows searched, up from the cursor.
 const MAX_ROWS: i64 = 50_000;
+/// How long one search may match for before it is given up on: the window waits for it.
+const BUDGET: Duration = Duration::from_millis(500);
 /// How long output and typing are left to settle before the text is searched again.
 const SETTLE: Duration = Duration::from_millis(150);
 /// How strongly a match is tinted, the current one and the others.
@@ -47,6 +50,8 @@ pub struct Found {
     pub matches: Vec<Match>,
     /// There are older ones than these.
     pub more: bool,
+    /// The search was given up on: the pattern costs more than the window can wait for.
+    pub slow: bool,
 }
 
 /// What to look for: None when nothing was typed, and what is wrong with it when it is a bad regex.
@@ -108,28 +113,46 @@ fn rows_of(line: &str, columns: i64) -> i64 {
     }
 }
 
-/// The bytes of each match in a line; a match of nothing is none.
-fn spans(line: &str, regex: &glib::Regex) -> Vec<(usize, usize)> {
-    // A cell never written to can come out as a NUL, which would end the text.
+/// The bytes of each match in a line, a match of nothing left out, and whether the pattern proved too slow for it:
+/// GLib gave up on the line, or `until` passed between two matches. Matched through GLib's C call: the binding's
+/// `match_full` asserts that an error comes with no match info, and GLib always gives one.
+fn spans(line: &str, regex: &glib::Regex, until: Instant) -> (Vec<(usize, usize)>, bool) {
+    // A cell never written to can come out as a NUL: a blank. And a GString, for GLib reads the NUL after the text.
     let line = glib::GString::from(line.replace('\0', " "));
+    let (mut info, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: the text is NUL-terminated, given with its length, and outlives the match info, which is freed as it
+    // drops; both out-pointers start null, and GLib sets the match info whether or not it sets the error.
+    let (info, mut error): (glib::MatchInfo, Option<glib::Error>) = unsafe {
+        glib::ffi::g_regex_match_full(
+            regex.to_glib_none().0,
+            line.as_ptr(),
+            line.len() as isize,
+            0,
+            glib::ffi::G_REGEX_MATCH_DEFAULT,
+            &mut info,
+            &mut error,
+        );
+        (
+            FromGlibPtrFull::from_glib_full(info),
+            FromGlibPtrFull::from_glib_full(error),
+        )
+    };
     let mut spans = Vec::new();
-    let searched = regex
-        .match_full(line.as_gstr(), 0, glib::RegexMatchFlags::empty())
-        .and_then(|info| {
-            while info.matches() {
-                if let Some((from, to)) = info.fetch_pos(0)
-                    && to > from
-                {
-                    spans.push((from as usize, to as usize));
-                }
-                info.next()?;
-            }
-            Ok(())
-        });
-    if let Err(error) = searched {
+    while error.is_none() && info.matches() {
+        if let Some((from, to)) = info.fetch_pos(0)
+            && to > from
+        {
+            spans.push((from as usize, to as usize));
+        }
+        if Instant::now() >= until {
+            return (spans, true);
+        }
+        error = info.next().err();
+    }
+    if let Some(error) = &error {
         eprintln!("autark-terminal: search: {error}");
     }
-    spans
+    (spans, error.is_some())
 }
 
 /// The matches in `text`, as VTE writes it: a newline where a line ends and nothing where it only wraps. `first` is the
@@ -145,10 +168,17 @@ pub fn search(text: &str, first: i64, columns: i64, regex: &glib::Regex) -> Foun
             (at, line)
         })
         .collect();
-    // From the newest line back, so that the cap leaves out the oldest.
+    // From the newest line back, so that the cap, or a pattern too slow, leaves out the oldest.
     let mut newest = Vec::new();
+    let until = Instant::now() + BUDGET;
+    let mut slow = false;
     for &(row, line) in lines.iter().rev() {
-        let spans = spans(line, regex);
+        if slow || Instant::now() >= until {
+            slow = true;
+            break;
+        }
+        let (spans, gave_up) = spans(line, regex, until);
+        slow = gave_up;
         if spans.is_empty() {
             continue;
         }
@@ -179,17 +209,20 @@ pub fn search(text: &str, first: i64, columns: i64, regex: &glib::Regex) -> Foun
             break;
         }
     }
-    let more = newest.len() > MAX_MATCHES;
+    let more = slow || newest.len() > MAX_MATCHES;
     newest.truncate(MAX_MATCHES);
     newest.reverse();
     Found {
         matches: newest,
         more,
+        slow,
     }
 }
 
-/// The text the terminal holds, and the row it starts on.
-fn text_of(terminal: &Terminal) -> (String, i64) {
+/// The text the pane's terminal holds, up to `MAX_ROWS` above the cursor, the row it starts on, and whether rows it
+/// holds above that were left out.
+fn text_of(pane: &Pane) -> (String, i64, bool) {
+    let terminal = &pane.terminal;
     let cursor = terminal.cursor_position().1;
     let held = terminal
         .vadjustment()
@@ -198,7 +231,19 @@ fn text_of(terminal: &Terminal) -> (String, i64) {
     // Surely no later than the oldest row held; the rows before that one come out empty.
     let from = (cursor - held - screen).max(cursor - MAX_ROWS).max(0);
     let (text, _) = terminal.text_range_format(vte::Format::Text, from, 0, cursor + screen, 0);
-    (text.map(|text| text.to_string()).unwrap_or_default(), from)
+    let left_out = oldest_row(pane).is_some_and(|oldest| oldest < from);
+    (
+        text.map(|text| text.to_string()).unwrap_or_default(),
+        from,
+        left_out,
+    )
+}
+
+/// The oldest row the pane's terminal holds, counted as `cursor_position` counts.
+fn oldest_row(pane: &Pane) -> Option<i64> {
+    let adjustment = pane.terminal.vadjustment()?;
+    let end = adjustment.upper() - adjustment.page_size();
+    Some((top_row(pane)? - adjustment.value().min(end)).round() as i64)
 }
 
 /// The row at the top of the view, a fraction while it is scrolled between two, by way of a row the pane can place.
@@ -231,7 +276,9 @@ fn tints(palette: &Palette) -> [(&str, f64); 2] {
 #[derive(Clone, Copy)]
 enum Pick {
     /// The first from the top of the view on, brought into sight: something new is looked for.
-    InView,
+    Typed,
+    /// The first from the top of the view on, the view left where it is: the bar came to another pane.
+    Came,
     /// The one that was current, where it is: the text changed under it.
     Same,
 }
@@ -275,18 +322,21 @@ impl Find {
     pub fn new() -> Rc<Self> {
         let entry = gtk::SearchEntry::builder()
             .placeholder_text("Find")
-            .width_chars(18)
+            // As narrow as a narrow pane asks, and no wider than this.
+            .width_chars(2)
+            .max_width_chars(18)
             .search_delay(SETTLE.as_millis() as u32)
             .build();
         let case = toggle("Aa", "Match case");
         let regex = toggle(".*", "Regular expression");
         let count = gtk::Label::builder()
-            .width_chars(8)
+            .width_chars(4)
             .css_classes(["find-count"])
             .build();
         let error = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
             .max_width_chars(36)
             .visible(false)
             .css_classes(["find-error"])
@@ -339,11 +389,11 @@ impl Find {
                 }
             }
         };
-        let changed = with(|this| this.look(Pick::InView));
+        let changed = with(|this| this.look(Pick::Typed));
         self.entry.connect_search_changed(move |_| changed());
-        let again = with(|this| this.look(Pick::InView));
+        let again = with(|this| this.look(Pick::Typed));
         self.case.connect_toggled(move |_| again());
-        let again = with(|this| this.look(Pick::InView));
+        let again = with(|this| this.look(Pick::Typed));
         self.regex.connect_toggled(move |_| again());
         // Enter finds the next one, as Ctrl+G does.
         let next = with(|this| this.step(true));
@@ -354,6 +404,17 @@ impl Find {
         self.entry.connect_previous_match(move |_| previous());
         let close = with(|this| this.close());
         self.entry.connect_stop_search(move |_| close());
+        // Escape closes from the toggles too; in the field the entry's own `stop-search` has it first.
+        let close = with(|this| this.close());
+        let escape = gtk::EventControllerKey::new();
+        escape.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            close();
+            glib::Propagation::Stop
+        });
+        self.bar.add_controller(escape);
         // Another width puts the text on other rows.
         let resized = with(Self::look_later);
         self.marks.connect_resize(move |_, _, _| resized());
@@ -377,7 +438,7 @@ impl Find {
         self.follow(terminal);
         self.focus();
         self.entry.select_region(0, -1);
-        self.look(Pick::InView);
+        self.look(Pick::Typed);
     }
 
     /// Takes the bar away and gives the pane it was on the keys.
@@ -421,10 +482,15 @@ impl Find {
         self.lift();
         pane.overlay.add_overlay(&self.marks);
         pane.overlay.add_overlay(&self.bar);
+        // A pane narrower than the bar at its narrowest cuts it off, not its neighbour.
+        pane.overlay.set_clip_overlay(&self.bar, true);
         let changed = terminal.connect_contents_changed({
             let this = Rc::downgrade(self);
             move |_| {
-                if let Some(this) = this.upgrade() {
+                // Output is not searched with a pattern that proved too slow: the window would stall at every burst.
+                if let Some(this) = this.upgrade()
+                    && !this.found.borrow().slow
+                {
                     this.look_later();
                 }
             }
@@ -443,7 +509,7 @@ impl Find {
             changed,
             scrolled,
         }));
-        self.look(Pick::InView);
+        self.look(Pick::Came);
     }
 
     /// Takes the bar off its pane, to be put on another or back: it stays up.
@@ -481,15 +547,12 @@ impl Find {
 
     /// Searches the pane's text for what the bar says.
     fn look(self: &Rc<Self>, pick: Pick) {
-        let Some(terminal) = self.terminal() else {
+        let Some(pane) = self.terminal().as_ref().and_then(Pane::of) else {
             return;
         };
         let text = self.entry.text();
         self.looked_for.replace(text.to_string());
         let pattern = pattern(&text, self.regex.is_active(), self.case.is_active());
-        self.error.set_visible(pattern.is_err());
-        self.error
-            .set_label(pattern.as_ref().err().map_or("", String::as_str));
         let was = self
             .found
             .borrow()
@@ -498,19 +561,26 @@ impl Find {
             .map(|found| found.start);
         let found = match &pattern {
             Ok(Some(regex)) => {
-                let (held, first) = text_of(&terminal);
-                search(&held, first, terminal.column_count(), regex)
+                let (held, first, left_out) = text_of(&pane);
+                let mut found = search(&held, first, pane.terminal.column_count(), regex);
+                found.more |= left_out;
+                found
             }
             _ => Found::default(),
         };
+        let wrong = match &pattern {
+            Err(error) => error.as_str(),
+            Ok(_) if found.slow => "Pattern too slow",
+            Ok(_) => "",
+        };
+        self.error.set_label(wrong);
+        self.error.set_visible(!wrong.is_empty());
         let from = match pick {
             Pick::Same => was,
-            Pick::InView => Pane::of(&terminal)
-                .and_then(|pane| top_row(&pane))
-                .map(|top| Cell {
-                    row: top.ceil() as i64,
-                    column: 0,
-                }),
+            Pick::Typed | Pick::Came => top_row(&pane).map(|top| Cell {
+                row: top.ceil() as i64,
+                column: 0,
+            }),
         };
         let current = from.map_or(0, |from| {
             found.matches.partition_point(|found| found.start < from)
@@ -519,7 +589,7 @@ impl Find {
             .set(current.min(found.matches.len().saturating_sub(1)));
         self.found.replace(found);
         self.say(matches!(pattern, Ok(Some(_))));
-        if matches!(pick, Pick::InView) {
+        if matches!(pick, Pick::Typed) {
             self.reveal();
         }
         self.marks.queue_draw();
@@ -528,7 +598,7 @@ impl Find {
     fn step(self: &Rc<Self>, next: bool) {
         // Enter can come before the typing has settled.
         if *self.looked_for.borrow() != self.entry.text() {
-            self.look(Pick::InView);
+            self.look(Pick::Typed);
             return;
         }
         let count = self.found.borrow().matches.len();
@@ -545,14 +615,11 @@ impl Find {
     /// The count: which match is current, of how many.
     fn say(&self, looking: bool) {
         let found = self.found.borrow();
+        let more = if found.more { "+" } else { "" };
         let text = match found.matches.len() {
             _ if !looking => String::new(),
-            0 => "0/0".to_owned(),
-            count => format!(
-                "{}/{count}{}",
-                self.current.get() + 1,
-                if found.more { "+" } else { "" }
-            ),
+            0 => format!("0/0{more}"),
+            count => format!("{}/{count}{more}", self.current.get() + 1),
         };
         self.count.set_label(&text);
     }
@@ -755,6 +822,34 @@ mod tests {
         );
         assert_eq!(found.matches[0].start, at(MAX_MATCHES as i64 / 2, 0));
         assert!(!search("x x\n", 0, 80, &regex).more);
+    }
+
+    /// Some patterns cost more than a window can wait for: GLib gives up on a line, or is only slow on each of them.
+    #[test]
+    fn a_pattern_too_slow_is_given_up_on_and_what_was_found_is_kept() {
+        let prose = "the quick brown fox jumps over the lazy dog again and again.\n".repeat(10_000);
+        // Backtracks for milliseconds on each line, and never past GLib's limit.
+        let costly = format!("{}!x\n", "a".repeat(21)).repeat(2_000);
+        for (wanted, text) in [(r"(\w+\s?)+$", &prose), ("(.*a){20}x", &costly)] {
+            let regex = pattern(wanted, true, false)
+                .expect("a regex")
+                .expect("something");
+            let start = std::time::Instant::now();
+            let found = search(text, 0, 80, &regex);
+            let took = start.elapsed();
+            eprintln!("too slow, {wanted:?}: given up after {took:?}");
+            assert!(found.slow && found.more, "{wanted}");
+            assert!(
+                took < std::time::Duration::from_secs(2),
+                "{wanted}: {took:?}"
+            );
+        }
+        let regex = pattern(r"(\w+\s?)+$", true, false)
+            .expect("a regex")
+            .expect("something");
+        let found = search(&format!("{prose}ends with a word"), 0, 80, &regex);
+        assert_eq!(found.matches.len(), 1, "what the newer lines held");
+        assert!(!search("a short line", 0, 80, &regex).slow);
     }
 
     /// Recorded, and held to a bound a debounce hides.

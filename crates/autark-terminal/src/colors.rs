@@ -83,7 +83,7 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
 {w} .find-bar entry {{ background-color: {surface}; border-color: {border}; color: {text}; }}
 {w} .find-bar button {{ color: {text2}; }}
 {w} .find-bar button:hover {{ background-color: alpha({text}, 0.08); color: {text}; }}
-{w} .find-bar button:checked {{ background-color: alpha({text}, 0.14); color: {text}; }}
+{w} .find-bar button:checked {{ background-color: {accent_text}; color: {raised}; }}
 {w} .find-bar .find-count {{ color: {text2}; }}
 {w} .find-bar .find-error {{ color: {danger}; }}
 ",
@@ -95,6 +95,7 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
         border = p.border,
         raised = p.raised,
         surface = p.surface,
+        accent_text = p.accent_text,
     )
 }
 
@@ -352,6 +353,72 @@ mod tests {
                         ratio >= 4.5,
                         "{design:?} dark={dark} {selector}: {ratio:.2}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A toggle that is on shows it: its fill stands 3:1 off the bar's, in the desktop's scheme and in one of the
+    /// terminal's own.
+    #[test]
+    fn a_checked_toggle_stands_off_the_find_bar() {
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                let p = look(design, dark).palette;
+                let token = |name: &str| {
+                    p.tokens()
+                        .iter()
+                        .find(|(token, _)| *token == name)
+                        .unwrap_or_else(|| panic!("no token {name}"))
+                        .1
+                        .to_owned()
+                };
+                let colour = |value: &str, under: &str| {
+                    let plain = |value: &str| match value.strip_prefix('@') {
+                        Some(name) => token(name),
+                        None => value.to_owned(),
+                    };
+                    match value
+                        .strip_prefix("alpha(")
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .and_then(|rest| rest.split_once(", "))
+                    {
+                        Some((hex, alpha)) => {
+                            mix(&plain(hex), under, alpha.parse().expect("an alpha"))
+                        }
+                        None => plain(value),
+                    }
+                };
+                let sheets = [
+                    (
+                        "window.terminal-window",
+                        include_str!("terminal.css").to_owned(),
+                    ),
+                    (
+                        "window.terminal-window.scheme-override",
+                        chrome_css(&p, false),
+                    ),
+                ];
+                for (window, css) in sheets {
+                    let fill = |selector: &str| {
+                        let (_, rule) = css
+                            .split_once(&format!("{window} {selector} {{"))
+                            .unwrap_or_else(|| panic!("no rule for {selector}"));
+                        rule.split_once('}')
+                            .expect("a rule's end")
+                            .0
+                            .split(';')
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(property, _)| property.trim() == "background-color")
+                            .expect("a fill")
+                            .1
+                            .trim()
+                            .to_owned()
+                    };
+                    let bar = colour(&fill(".find-bar"), &p.surface);
+                    let checked = colour(&fill(".find-bar button:checked"), &bar);
+                    let ratio = contrast_ratio(&checked, &bar);
+                    assert!(ratio >= 3.0, "{design:?} dark={dark} {window}: {ratio:.2}");
                 }
             }
         }

@@ -479,6 +479,12 @@ impl Window {
     }
 
     pub fn new_tab(self: &Rc<Self>, folder: Option<&Path>, command: Option<&[String]>) {
+        // A tab asked for from the find bar is to type in: with the keys out of the bar, they don't follow it there.
+        if self.find.holds_keys()
+            && let Some(terminal) = self.current()
+        {
+            terminal.grab_focus();
+        }
         let pane = self.new_pane(folder, command);
         let terminal = pane.terminal.clone();
         let splits = Splits::new(pane);
@@ -1395,6 +1401,135 @@ mod tests {
             window.find.count.label().ends_with("/1000+"),
             "{}",
             window.find.count.label()
+        );
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    /// A window with one pane, its shell up.
+    fn one_pane() -> (Rc<Window>, Terminal) {
+        let window = Window::new(&app(), None, None);
+        window.window.present();
+        let terminal = window.current().expect("a pane");
+        until("a shell starts", || tab::groups(&terminal).is_some());
+        settled();
+        (window, terminal)
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_pattern_too_slow_is_said_and_not_searched_again_as_output_arrives() {
+        let (window, terminal) = one_pane();
+        let line = "the quick brown fox jumps over the lazy dog again and again.\r\n";
+        terminal.feed(line.repeat(400).as_bytes());
+        settled();
+        window.act(Action::Search);
+        window.find.regex.set_active(true);
+        window.find.entry.set_text(r"(\w+\s?)+$");
+        let start = Instant::now();
+        window.find.entry.emit_activate();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        // The entry says the typing has settled, too.
+        settled();
+        assert!(window.find.error.is_visible());
+        assert_eq!(window.find.error.label(), "Pattern too slow");
+        let said = window.find.count.label();
+        terminal.feed(b"\r\nends with a word");
+        settled();
+        assert_eq!(window.find.count.label(), said, "searched again");
+        window.find.regex.set_active(false);
+        settled();
+        assert!(!window.find.error.is_visible(), "plain text is never slow");
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_pane_the_find_bar_follows_keeps_its_view() {
+        let (window, first, second) = two_panes(&app());
+        let filler = "filler\r\n".repeat(200);
+        first.feed(format!("needle\r\n{filler}").as_bytes());
+        second.feed(b"needle\r\n");
+        second.grab_focus();
+        look_for(&window, "needle");
+        let view = || first.vadjustment().expect("a scroll position").value();
+        let before = view();
+        first.grab_focus();
+        settled();
+        assert_eq!(window.find.terminal().as_ref(), Some(&first));
+        assert_eq!(window.find.count.label(), "1/1");
+        assert_eq!(view(), before, "coming to a pane scrolled it");
+        // Asked for, the match is brought into sight.
+        window.find.entry.emit_activate();
+        settled();
+        assert!(view() < before);
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_tab_asked_for_from_the_find_bar_gets_the_keys() {
+        let (window, first) = one_pane();
+        window.act(Action::Search);
+        settled();
+        assert!(keys_in(&window, &window.find.bar));
+        window.act(Action::NewTab);
+        settled();
+        let new = window.current().expect("a pane");
+        assert_ne!(new, first);
+        assert!(keys_in(&window, &new), "the keys stayed in the bar");
+        assert_eq!(window.find.terminal(), Some(new), "the bar came along");
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn rows_too_far_up_to_be_searched_are_owned_to() {
+        let (window, terminal) = one_pane();
+        terminal.set_scrollback_lines(60_000);
+        terminal.feed(format!("{}needle\r\n", "x\r\n".repeat(1_000)).as_bytes());
+        settled();
+        look_for(&window, "needle");
+        assert_eq!(window.find.count.label(), "1/1", "all of it was searched");
+        terminal.feed(format!("{}needle\r\n", "x\r\n".repeat(52_000)).as_bytes());
+        settled();
+        window.find.entry.set_text("needl");
+        window.find.entry.emit_activate();
+        assert!(!window.find.error.is_visible(), "not slow, only long");
+        assert_eq!(window.find.count.label(), "1/1+");
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_find_bar_stays_inside_a_narrow_pane() {
+        autark_common::app::install(include_str!("terminal.css"));
+        let (window, _, _) = two_panes(&app());
+        window.act(Action::Split(Axis::Across));
+        let narrow = window.current().expect("a pane");
+        until("a shell starts", || tab::groups(&narrow).is_some());
+        settled();
+        look_for(&window, "needle");
+        let overlay = Pane::of(&narrow).expect("a pane").overlay;
+        let bar = window
+            .find
+            .bar
+            .compute_bounds(&overlay)
+            .expect("on the pane");
+        assert!(
+            bar.x() >= 0.0 && bar.x() + bar.width() <= overlay.width() as f32,
+            "a bar from {} and {} wide in a pane {} wide",
+            bar.x(),
+            bar.width(),
+            overlay.width()
+        );
+        assert!(
+            overlay.is_clip_overlay(&window.find.bar),
+            "narrower still, it is cut off"
         );
         window.closing.set(true);
         window.window.close();

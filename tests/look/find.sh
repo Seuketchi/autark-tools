@@ -87,6 +87,8 @@ keys '<ctrl> KEY_A'
 wf type needle
 keys '<shift> KEY_9' # "(", which wf.py cannot type
 shot find-bad
+# Escape closes the bar from its toggles as it does from the field.
+keys KEY_TAB
 keys KEY_ESC
 # The keys are the shell's again, and nothing typed in the bar reached it.
 wf type "tty "
