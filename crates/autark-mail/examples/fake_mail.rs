@@ -41,9 +41,7 @@ mod backend {
         std::env::var("AUTARK_MAIL_FIXTURE").unwrap_or_default()
     }
 
-    pub fn add_account() -> Result<(), String> {
-        Err("the accounts service: the browser sign-in was closed".to_owned())
-    }
+    pub async fn follow_accounts(_changed: impl FnMut()) {}
 
     pub fn unlock() -> Result<(), String> {
         Ok(())

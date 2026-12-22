@@ -1,6 +1,7 @@
 //! The mail window: folders on the left, the messages in the open folder, and the open message.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
 use autark_accounts::model::Account;
@@ -25,7 +26,9 @@ const REFRESH_SECONDS: u32 = 60;
 /// What a sidebar row stands for: an account's heading, or one of its folders.
 #[derive(Clone)]
 enum Entry {
-    Heading,
+    Heading {
+        account: usize,
+    },
     /// The drafts kept on this computer.
     Drafts,
     Folder {
@@ -34,9 +37,28 @@ enum Entry {
     },
 }
 
+impl Entry {
+    fn account(&self) -> Option<usize> {
+        match self {
+            Entry::Heading { account } | Entry::Folder { account, .. } => Some(*account),
+            Entry::Drafts => None,
+        }
+    }
+}
+
 pub struct Mail {
     pub window: gtk::ApplicationWindow,
     accounts: RefCell<Vec<Account>>,
+    /// The ids of the accounts removed since the last load. They stay in `accounts`, so that the places the sidebar,
+    /// the list and the reader hold still point at their own.
+    gone: RefCell<HashSet<String>>,
+    /// Whether the accounts are being read, and whether they changed meanwhile.
+    reading: Cell<bool>,
+    /// Counts the reads of the accounts: only the latest one's answer is taken.
+    reads: Cell<u32>,
+    again: Cell<bool>,
+    /// Why the last read of the accounts failed, to clear it from the status line once one succeeds.
+    unread: RefCell<Option<String>>,
     entries: RefCell<Vec<Entry>>,
     sidebar: gtk::ListBox,
     list: gtk::ListBox,
@@ -79,6 +101,15 @@ pub struct Mail {
     loads: Cell<u32>,
     /// Set while the list is redrawn by a refresh, so reselecting the open message does not open it again.
     quiet: Cell<bool>,
+}
+
+/// An account with its folders, or why they could not be listed.
+type WithFolders = (Account, Result<Vec<Folder>, String>);
+
+fn with_folders<'a>(accounts: impl Iterator<Item = &'a Account>) -> Vec<WithFolders> {
+    accounts
+        .map(|account| (account.clone(), backend::folders(account)))
+        .collect()
 }
 
 /// Whether the window is drawn in Frost: its header and empty states.
@@ -219,6 +250,11 @@ impl Mail {
         let me = Rc::new(Self {
             window,
             accounts: RefCell::default(),
+            gone: RefCell::default(),
+            reading: Cell::new(false),
+            reads: Cell::new(0),
+            again: Cell::new(false),
+            unread: RefCell::default(),
             entries: RefCell::default(),
             sidebar,
             list,
@@ -417,6 +453,12 @@ impl Mail {
                 }
             }
         });
+        let weak = Rc::downgrade(&me);
+        glib::spawn_future_local(backend::follow_accounts(move || {
+            if let Some(me) = weak.upgrade() {
+                me.accounts_changed();
+            }
+        }));
         me.draw_reader();
         me.load_accounts();
         me
@@ -439,8 +481,15 @@ impl Mail {
         self.list_state(icon, caption, None);
     }
 
+    /// The accounts there are now.
     pub fn accounts(&self) -> Vec<Account> {
-        self.accounts.borrow().clone()
+        let gone = self.gone.borrow();
+        self.accounts
+            .borrow()
+            .iter()
+            .filter(|account| !gone.contains(&account.id))
+            .cloned()
+            .collect()
     }
 
     /// The compose window open on draft `id`, if any.
@@ -572,20 +621,9 @@ impl Mail {
         self.list.remove_all();
         let add = gtk::Button::with_label("Add account");
         add.add_css_class("primary");
-        let weak = Rc::downgrade(self);
-        add.connect_clicked(move |button| {
-            let Some(me) = weak.upgrade() else { return };
-            button.set_sensitive(false);
-            me.say("Waiting for you to sign in in the browser…", false);
-            glib::spawn_future_local(async move {
-                match blocking::unblock(backend::add_account).await {
-                    Ok(()) => me.load_accounts(),
-                    Err(why) => {
-                        me.say(&why, true);
-                        me.no_accounts();
-                    }
-                }
-            });
+        // Accounts are added in Settings; `follow_accounts` brings the new one here.
+        add.connect_clicked(|_| {
+            autark_common::launch::run_later("mail", &["autark-settings", "accounts"]);
         });
         self.list_state(
             "mail-unread-symbolic",
@@ -600,98 +638,259 @@ impl Mail {
 
     /// Signs in to every account for its folders.
     fn load_accounts(self: &Rc<Self>) {
+        let read = self.begin_read();
         self.say("Signing in…", false);
         self.retry.set_visible(false);
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let loaded = blocking::unblock(|| {
                 let accounts = backend::accounts()?;
-                let folders: Vec<Result<Vec<Folder>, String>> =
-                    accounts.iter().map(backend::folders).collect();
+                let folders = with_folders(accounts.iter());
                 Ok::<_, String>((accounts, folders))
             })
             .await;
             let Some(me) = weak.upgrade() else { return };
-            let (accounts, folders) = match loaded {
-                Ok(loaded) => loaded,
-                Err(why) => {
-                    me.retry.set_visible(true);
-                    return me.say(&why, true);
-                }
-            };
-            if accounts.is_empty() {
-                // The list says it, once, with the button; the status line has nothing to add.
-                me.sidebar.remove_all();
-                me.entries.borrow_mut().clear();
-                me.no_accounts();
-                return me.say("", false);
+            if me.reads.get() != read {
+                return;
             }
-            for button in &me.new_buttons {
-                button.set_sensitive(true);
+            match loaded {
+                Ok((accounts, folders)) => me.fill_sidebar(accounts, folders),
+                Err(why) => me.cannot_read(why),
             }
-            let mut problems = Vec::new();
-            let mut entries = Vec::new();
-            me.sidebar.remove_all();
-            me.sidebar.append(&me.drafts_row);
-            entries.push(Entry::Drafts);
-            let mut first_inbox = None;
-            for (index, (account, folders)) in accounts.iter().zip(folders).enumerate() {
-                let heading = gtk::Label::builder()
-                    .label(&account.name)
-                    .xalign(0.0)
-                    .build();
-                heading.add_css_class("account");
-                heading.add_css_class("app-section");
-                me.sidebar.append(
-                    &gtk::ListBoxRow::builder()
-                        .child(&heading)
-                        .selectable(false)
-                        .activatable(false)
-                        .css_classes(["heading"])
-                        .build(),
-                );
-                entries.push(Entry::Heading);
-                match folders {
-                    Ok(folders) => {
-                        for folder in folders {
-                            let row = gtk::ListBoxRow::builder()
-                                .child(
-                                    &gtk::Label::builder()
-                                        .label(logic::folder_title(&folder))
-                                        .xalign(0.0)
-                                        .build(),
-                                )
-                                .build();
-                            me.sidebar.append(&row);
-                            if first_inbox.is_none() && folder.name.eq_ignore_ascii_case("inbox") {
-                                first_inbox = Some(row);
-                            }
-                            entries.push(Entry::Folder {
-                                account: index,
-                                folder,
-                            });
-                        }
-                    }
-                    Err(why) => problems.push(why),
-                }
-            }
-            *me.accounts.borrow_mut() = accounts;
-            *me.entries.borrow_mut() = entries;
-            me.drafts_changed();
-            if problems.is_empty() {
-                me.say("", false);
-            } else {
-                me.retry.set_visible(true);
-                me.say_errors(&problems);
-            }
-            // What the list showed before (the no-accounts line, say) is not a folder's list.
-            if me.listing.borrow().open().is_none() && !me.showing_drafts.get() {
-                me.list.remove_all();
-            }
-            if let Some(row) = first_inbox {
-                me.sidebar.select_row(Some(&row));
-            }
+            me.read_done();
         });
+    }
+
+    /// The accounts service says its accounts changed: brings the new ones into the sidebar and takes the removed ones
+    /// out, leaving what is open in the others alone.
+    fn accounts_changed(self: &Rc<Self>) {
+        if self.reading.get() {
+            return self.again.set(true);
+        }
+        let known: Vec<String> = self.accounts().into_iter().map(|a| a.id).collect();
+        // With none here there is nothing to leave alone.
+        if known.is_empty() {
+            return self.load_accounts();
+        }
+        let read = self.begin_read();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let loaded = blocking::unblock(move || {
+                let accounts = backend::accounts()?;
+                let new = with_folders(accounts.iter().filter(|a| !known.contains(&a.id)));
+                Ok::<_, String>((accounts, new))
+            })
+            .await;
+            let Some(me) = weak.upgrade() else { return };
+            // A full load started meanwhile has it all, and newer.
+            if me.reads.get() != read {
+                return;
+            }
+            match loaded {
+                Ok((accounts, new)) => {
+                    me.clear_unread();
+                    me.change_sidebar(accounts, new);
+                }
+                Err(why) => me.cannot_read(why),
+            }
+            me.read_done();
+        });
+    }
+
+    fn begin_read(&self) -> u32 {
+        self.reading.set(true);
+        self.reads.set(self.reads.get() + 1);
+        self.reads.get()
+    }
+
+    fn cannot_read(&self, why: String) {
+        self.retry.set_visible(true);
+        self.say(&why, true);
+        *self.unread.borrow_mut() = Some(why);
+    }
+
+    /// Takes a failed read off the status line, unless something newer is said there.
+    fn clear_unread(&self) {
+        if let Some(why) = self.unread.take()
+            && self.status.tooltip_text().is_some_and(|said| said == why)
+        {
+            self.retry.set_visible(false);
+            self.say("", false);
+        }
+    }
+
+    fn read_done(self: &Rc<Self>) {
+        self.reading.set(false);
+        if self.again.replace(false) {
+            self.accounts_changed();
+        }
+    }
+
+    /// Fills the sidebar afresh and opens the first inbox.
+    fn fill_sidebar(self: &Rc<Self>, accounts: Vec<Account>, folders: Vec<WithFolders>) {
+        self.close_folder();
+        self.gone.borrow_mut().clear();
+        self.sidebar.remove_all();
+        self.entries.borrow_mut().clear();
+        *self.accounts.borrow_mut() = accounts;
+        if folders.is_empty() {
+            // The list says it, once, with the button; the status line has nothing to add.
+            self.no_accounts();
+            return self.say("", false);
+        }
+        for button in &self.new_buttons {
+            button.set_sensitive(true);
+        }
+        self.sidebar.append(&self.drafts_row);
+        self.entries.borrow_mut().push(Entry::Drafts);
+        let problems = self.add_accounts(folders);
+        self.drafts_changed();
+        if problems.is_empty() {
+            self.say("", false);
+        } else {
+            self.retry.set_visible(true);
+            self.say_errors(&problems);
+        }
+        self.open_inbox();
+    }
+
+    /// Takes the accounts not in `listed` out of the sidebar and puts the `new` ones at its end.
+    fn change_sidebar(self: &Rc<Self>, listed: Vec<Account>, new: Vec<WithFolders>) {
+        if listed.is_empty() {
+            return self.fill_sidebar(listed, new);
+        }
+        let had = self.accounts.borrow().clone();
+        let open = self.listing.borrow().open().map(|(account, _)| account);
+        for (index, account) in had.iter().enumerate() {
+            match listed.iter().find(|a| a.id == account.id) {
+                Some(now) => {
+                    self.accounts.borrow_mut()[index] = now.clone();
+                    self.name_heading(index, &now.name);
+                }
+                None => {
+                    self.remove_rows(index);
+                    self.gone.borrow_mut().insert(account.id.clone());
+                    if open == Some(index) {
+                        self.close_folder();
+                    }
+                }
+            }
+        }
+        let problems = self.add_accounts(new);
+        if !problems.is_empty() {
+            self.retry.set_visible(true);
+            self.say_errors(&problems);
+        }
+        if self.listing.borrow().open().is_none() && !self.showing_drafts.get() {
+            self.open_inbox();
+        }
+    }
+
+    /// Puts each account's heading and folders at the end of the sidebar; what could not be listed.
+    fn add_accounts(&self, accounts: Vec<WithFolders>) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (account, folders) in accounts {
+            let at = self
+                .accounts
+                .borrow()
+                .iter()
+                .position(|a| a.id == account.id);
+            let index = at.unwrap_or_else(|| {
+                self.accounts.borrow_mut().push(account.clone());
+                self.accounts.borrow().len() - 1
+            });
+            self.gone.borrow_mut().remove(&account.id);
+            // Never twice, if a full load got here first.
+            self.remove_rows(index);
+            let heading = gtk::Label::builder()
+                .label(&account.name)
+                .xalign(0.0)
+                .build();
+            heading.add_css_class("account");
+            heading.add_css_class("app-section");
+            self.sidebar.append(
+                &gtk::ListBoxRow::builder()
+                    .child(&heading)
+                    .selectable(false)
+                    .activatable(false)
+                    .css_classes(["heading"])
+                    .build(),
+            );
+            self.entries
+                .borrow_mut()
+                .push(Entry::Heading { account: index });
+            match folders {
+                Ok(folders) => {
+                    for folder in folders {
+                        let row = gtk::ListBoxRow::builder()
+                            .child(
+                                &gtk::Label::builder()
+                                    .label(logic::folder_title(&folder))
+                                    .xalign(0.0)
+                                    .build(),
+                            )
+                            .build();
+                        self.sidebar.append(&row);
+                        self.entries.borrow_mut().push(Entry::Folder {
+                            account: index,
+                            folder,
+                        });
+                    }
+                }
+                Err(why) => problems.push(why),
+            }
+        }
+        problems
+    }
+
+    /// Puts account `index`'s name, as it is now, on its heading.
+    fn name_heading(&self, index: usize, name: &str) {
+        let at = self
+            .entries
+            .borrow()
+            .iter()
+            .position(|entry| matches!(entry, Entry::Heading { account } if *account == index));
+        let row = at.and_then(|at| self.sidebar.row_at_index(at as i32));
+        if let Some(label) = row.and_then(|row| row.child()).and_downcast::<gtk::Label>() {
+            label.set_label(name);
+        }
+    }
+
+    /// Takes account `index`'s lines out of the sidebar.
+    fn remove_rows(&self, index: usize) {
+        let theirs: Vec<usize> = (self.entries.borrow().iter().enumerate())
+            .filter(|(_, entry)| entry.account() == Some(index))
+            .map(|(at, _)| at)
+            .collect();
+        for at in theirs.into_iter().rev() {
+            if let Some(row) = self.sidebar.row_at_index(at as i32) {
+                self.sidebar.remove(&row);
+            }
+            self.entries.borrow_mut().remove(at);
+        }
+    }
+
+    /// Selects the first inbox in the sidebar, which lists it.
+    fn open_inbox(&self) {
+        let at = self.entries.borrow().iter().position(|entry| {
+            matches!(entry, Entry::Folder { folder, .. } if folder.name.eq_ignore_ascii_case("inbox"))
+        });
+        if let Some(row) = at.and_then(|at| self.sidebar.row_at_index(at as i32)) {
+            self.sidebar.select_row(Some(&row));
+        }
+    }
+
+    /// Shows no folder and no message, and drops what is on its way for them.
+    fn close_folder(self: &Rc<Self>) {
+        self.listing.borrow_mut().close();
+        self.loads.set(self.loads.get() + 1);
+        self.list.remove_all();
+        *self.more_row.borrow_mut() = None;
+        *self.open_message.borrow_mut() = None;
+        self.clear_search();
+        self.search.set_sensitive(false);
+        self.say("", false);
+        self.draw_reader();
     }
 
     /// Opens `folder` of account `account`, listing its newest page, or the newest page of the messages that hold
@@ -1129,10 +1328,18 @@ impl Mail {
             button.connect_clicked(move |_| {
                 let Some(me) = weak.upgrade() else { return };
                 // A forward takes the message's attachments along.
-                let draft = match mode {
+                let mut draft = match mode {
                     2 => Draft::forward(account, &message),
                     all => Draft::reply(account, &message, &mine, all == 1),
                 };
+                draft.from = mine.clone();
+                // Compose lists only the accounts there are: this one's place among them, by its id.
+                let id = me.accounts.borrow().get(account).map(|a| a.id.clone());
+                let at = me
+                    .accounts()
+                    .iter()
+                    .position(|a| Some(&a.id) == id.as_ref());
+                draft.account = at.unwrap_or_default();
                 compose::open(&me, draft);
             });
             buttons.append(&button);
