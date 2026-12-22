@@ -289,7 +289,7 @@ impl Launcher {
             frost: Cell::new(false),
             pointer: RefCell::default(),
             copies: RefCell::default(),
-            held: RefCell::default(),
+            held: RefCell::new(clipboard::Held::open(clipboard::held_file())),
             paused: paused.clone(),
             expiry: RefCell::default(),
             veil,
@@ -463,8 +463,9 @@ impl Launcher {
     }
 
     /// Takes what the clipboard thread handed over: a batch, of which only the latest copy is cleaned (an older one
-    /// is no longer on the clipboard). A copy the clipboard is cleared of soon after is forgotten; one held when the
-    /// clipboard empties later, most likely because its app closed, is put back on it from the history.
+    /// is no longer on the clipboard). A copy the clipboard is cleared of soon after is forgotten; one held when its app
+    /// closes is put back on it from the history, as is one that goes later without a word on why. One that is cleared
+    /// while its app is open is not.
     fn take_copies(self: &Rc<Self>) {
         let batch = self
             .copies
@@ -476,7 +477,10 @@ impl Launcher {
             .iter()
             .rposition(|change| matches!(change, clipboard::Change::Copied(..)));
         let any = !batch.is_empty();
+        let latest = batch.len().saturating_sub(1);
         for (index, change) in batch.into_iter().enumerate() {
+            // Something was copied since: that is on the clipboard, and stays.
+            let superseded = index < latest;
             let step = self.held.borrow_mut().step(change);
             match step {
                 clipboard::Step::Keep(copy) => {
@@ -488,12 +492,12 @@ impl Launcher {
                     self.forget_cleared(&id);
                 }
                 clipboard::Step::Gone(id) => {
-                    if !self.forget_cleared(&id)
-                        && let Err(err) = clipboard::copy_clip(&self.clips.borrow(), &id, false)
-                    {
-                        eprintln!("launcher: offering the last copy again: {err}");
+                    if !self.forget_cleared(&id) && !superseded {
+                        self.offer_again(&id);
                     }
                 }
+                clipboard::Step::Restore(id) if !superseded => self.offer_again(&id),
+                clipboard::Step::Restore(_) => {}
                 clipboard::Step::Nothing => {}
             }
         }
@@ -502,6 +506,13 @@ impl Launcher {
         }
         if any && self.clipping.get() && self.is_open() {
             self.search();
+        }
+    }
+
+    /// Puts `id` back on the clipboard, which has lost it.
+    fn offer_again(&self, id: &str) {
+        if let Err(err) = clipboard::offer_again(&self.clips.borrow(), id) {
+            eprintln!("launcher: offering the last copy again: {err}");
         }
     }
 
