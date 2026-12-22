@@ -206,6 +206,15 @@ const KNOWN: &[Action] = &[
         "autark-launcher --clipboard",
         "<super> KEY_V",
     ),
+    // Ahead of Terminal, whose command this one's holds.
+    Action::command(
+        "Apps",
+        "Drop-down terminal",
+        Runs("autark-terminal --drop-down"),
+        "autark_dropdown",
+        "autark-launch --app autark-terminal -- autark-terminal --drop-down",
+        "<super> KEY_GRAVE",
+    ),
     Action::command(
         "Apps",
         "Terminal",
