@@ -20,6 +20,8 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
 MAX_BYTES=$((20 * 1024 * 1024))
+AUTO_MAX_BYTES=$((2 * 1024 * 1024))
+READ_SECS=10
 INBOX="$HOME/Downloads/Taildrop"
 LOG="$HOME/.cache/clipsend.log"
 mkdir -p "$(dirname "$LOG")"
@@ -29,6 +31,17 @@ say() {
   echo "clipsend: $1" >&2
   command -v notify-send >/dev/null && [[ -n "${WAYLAND_DISPLAY:-}" ]] &&
     notify-send -a clipsend -t 4000 "clipsend" "$1" 2>/dev/null || true
+}
+
+# Every read of the clipboard goes through these two. The app that was copied from has to answer it, and may never do so
+# (it is frozen, say), so a read ends after READ_SECS, and at one byte over the limit given.
+clipboard_types() { timeout -k 1 "$READ_SECS" wl-paste --list-types 2>/dev/null; }
+clipboard_to() { # file, png|txt, limit in bytes; fails when the app did not answer
+  local args=(--no-newline --type text)
+  [[ $2 == png ]] && args=(--type image/png)
+  timeout -k 1 "$READ_SECS" wl-paste "${args[@]}" 2>/dev/null | head -c $(($3 + 1)) >"$1" && return 0
+  # Over the limit, head stopped reading: that is for the caller to see from the size.
+  (($(stat -c %s "$1") > $3))
 }
 
 # Under ssh or systemd there is no desktop session in the environment: find it.
@@ -60,16 +73,16 @@ send() {
     mv "$CLIPSEND_DIR/in" "$file"
   else
     find_wayland || { say "No desktop here: pipe something in, e.g. echo hi | clipsend $host"; exit 3; }
-    types=$(wl-paste --list-types 2>/dev/null) || { say "Clipboard is empty"; exit 1; }
+    types=$(clipboard_types) || { say "Clipboard is empty"; exit 1; }
     if grep -qx 'image/png' <<<"$types"; then ext=png
     elif grep -q '^text/plain' <<<"$types"; then ext=txt
     else say "Nothing sendable on the clipboard (no text or PNG)"; exit 1
     fi
     file="$CLIPSEND_DIR/clip-$(hostname)-$(date +%Y%m%d-%H%M%S).$ext"
-    if [[ $ext == png ]]; then wl-paste --type image/png >"$file"; else wl-paste --no-newline >"$file"; fi
+    clipboard_to "$file" "$ext" "$MAX_BYTES" || { say "The app the clipboard came from did not answer"; exit 1; }
   fi
   size=$(stat -c %s "$file")
-  ((size <= MAX_BYTES)) || { say "Clipboard is $((size / 1024 / 1024)) MB; limit is 20 MB"; exit 1; }
+  ((size <= MAX_BYTES)) || { say "Clipboard is over the limit of 20 MB"; exit 1; }
 
   start=$(date +%s)
   if timeout 300 tailscale file cp "$file" "$host:" 2>>"$LOG"; then
@@ -113,14 +126,22 @@ to_clipboard() {
 }
 
 SECRET_TYPES='^(x-kde-passwordManagerHint|x-autark-secret)$'
+# On a copy that autark-launcher put back after its app closed: it was sent when it was made.
+KEPT_TYPE='application/x-autark-kept'
 LAST_IN="$HOME/.cache/clipsend.last-received"
 EXPIRE_SECS=120
 
 # Called by wl-paste --watch on every clipboard change.
 on_change() {
+  # wl-paste --watch gives us the copy on stdin too. Unread, a picture fills that pipe (64 KB), the app it comes from
+  # waits for us to read on, and may answer no one else until we do, our own read below included. So it is read, and dropped.
+  exec 3<&0 </dev/null
+  timeout "$READ_SECS" cat <&3 >/dev/null 2>&1 3<&- &
+  exec 3<&-
   local types ext sum peer file size
-  types=$(wl-paste --list-types 2>/dev/null) || return 0
+  types=$(clipboard_types) || return 0
   grep -Eq "$SECRET_TYPES" <<<"$types" && return 0
+  grep -qxF "$KEPT_TYPE" <<<"$types" && return 0
   if grep -qx 'image/png' <<<"$types"; then ext=png
   elif grep -q '^text/plain' <<<"$types"; then ext=txt
   else return 0
@@ -128,16 +149,16 @@ on_change() {
   CLIPSEND_DIR=$(mktemp -d)
   trap 'rm -rf "$CLIPSEND_DIR"' EXIT
   file="$CLIPSEND_DIR/clip-$(hostname)-$(date +%Y%m%d-%H%M%S).$ext"
-  if [[ $ext == png ]]; then wl-paste --type image/png >"$file"; else wl-paste --no-newline >"$file"; fi
+  clipboard_to "$file" "$ext" "$AUTO_MAX_BYTES" || return 0
   size=$(stat -c %s "$file")
-  ((size > 0 && size <= 2 * 1024 * 1024)) || return 0
+  ((size > 0 && size <= AUTO_MAX_BYTES)) || return 0
   sum=$(sha256sum <"$file" | cut -c1-64)
   # What a peer just sent us is not sent back.
   [[ -r "$LAST_IN" && "$(cat "$LAST_IN")" == "$sum" ]] && return 0
   [[ -r "$HOME/.config/clipsend/peers" ]] || return 0
   while IFS= read -r peer; do
     [[ -n "$peer" && "$peer" != \#* ]] || continue
-    tailscale status 2>/dev/null | awk -v p="$peer" '$2 == p && $0 !~ /offline/ {f=1} END {exit !f}' || continue
+    timeout 10 tailscale status 2>/dev/null | awk -v p="$peer" '$2 == p && $0 !~ /offline/ {f=1} END {exit !f}' || continue
     timeout 120 tailscale file cp "$file" "$peer:" 2>>"$LOG" &&
       printf '%s auto-sent to %s (%s, %s KB)\n' "$(date '+%F %T')" "$peer" "$ext" "$((size / 1024))" >>"$LOG"
   done <"$HOME/.config/clipsend/peers"
