@@ -546,6 +546,107 @@ check "fonts: a failing fc-cache is a warning, the install stands" 0 "$rc"
 has "fonts: and the warning says how to refresh" "$out" "fc-cache did not refresh ~/.local/share/fonts/autark"
 exists "fonts: the font is installed" "$HOME/.local/share/fonts/autark/Figtree-Variable.ttf"
 
+# ---- clipsend: a script in ~/.local/bin and its two units; a copy that differs is replaced, and is in the backup -------------------------
+R0=$R; mkrepo "$TMP/repo.clip"; mkdir "$R/data/clipsend"; cp "$ROOT"/data/clipsend/* "$R/data/clipsend/"
+newhome clip; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
+out=$(inst --dry-run)
+has "clipsend: dry-run plans the script" "$out" "install  script   ~/.local/bin/clipsend"
+has "clipsend: and its units" "$out" "install  unit     ~/.config/systemd/user/clipsend-watch.service"
+has "clipsend: --enable would enable them" "$out" "clipsend-receive.service clipsend-watch.service"
+out=$(inst); rc=$?
+check "clipsend: exits 0" 0 "$rc"
+check "clipsend: the script is the repo's" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+check "clipsend: and can be run" 755 "$(stat -c %a "$C")"
+for u in clipsend-watch.service clipsend-receive.service; do
+  check "clipsend: $u is the repo's, under a line that says who installed it" "$(cat "$ROOT/data/clipsend/$u")" "$(tail -n +2 "$HOME/.config/systemd/user/$u")"
+  check "clipsend: $u does not claim to run from /usr/bin" "# Installed by autark-tools install.sh (commit $(git -C "$R" rev-parse HEAD))." "$(head -n 1 "$HOME/.config/systemd/user/$u")"
+done
+out=$(inst --rollback)
+absent "clipsend: rollback removes the script it created" "$C"
+absent "clipsend: and the units" "$HOME/.config/systemd/user/clipsend-watch.service"
+# the watcher needs the desktop: it starts with it, not at login before there is one, and stops with it
+W=$ROOT/data/clipsend/clipsend-watch.service
+for line in After=graphical-session.target PartOf=graphical-session.target WantedBy=graphical-session.target; do
+  check "clipsend: the watcher's unit has $line" 1 "$(grep -cx "$line" "$W")"
+done
+lacks "clipsend: and nothing starts it at login" "$(cat "$W")" "default.target"
+# --enable turns them on for everyone who has this script: each does nothing where there is nothing for it to do
+check "clipsend: the watcher only runs with machines to send to" 1 "$(grep -cx 'ConditionPathExists=%h/.config/clipsend/peers' "$W")"
+cond=$(sed -n "s/^ExecCondition=\/bin\/sh -c '\(.*\)'$/\1/p" "$ROOT/data/clipsend/clipsend-receive.service")
+mkdir -p "$TMP/has.tailscale" "$TMP/no.tailscale"; printf '#!/bin/sh\n' > "$TMP/has.tailscale/tailscale"; chmod 755 "$TMP/has.tailscale/tailscale"
+check "clipsend: the receiver runs with Tailscale" 0 "$([ -n "$cond" ] && PATH=$TMP/has.tailscale /bin/sh -c "$cond"; echo $?)"
+r=$([ -n "$cond" ] && PATH=$TMP/no.tailscale /bin/sh -c "$cond"; echo $?)
+check "clipsend: and is skipped, not failed, without (exit 1 to 254)" yes "$([ "$r" -ge 1 ] && [ "$r" -le 254 ] && echo yes || echo no)"
+SD=; for f in /usr/lib/systemd/systemd /lib/systemd/systemd; do [ -x "$f" ] && { SD=$f; break; }; done
+# what a user manager would start for <target>, from a HOME and a runtime folder of its own (--test starts nothing, and needs no bus)
+starts() { env -i PATH=/usr/bin:/bin HOME="$UH" XDG_CONFIG_HOME="$UH/.config" XDG_RUNTIME_DIR="$UH/run" timeout 20 "$SD" --user --test --unit="$1" 2> /dev/null | tr -d '\0'; }
+UH=$TMP/home.manager; mkdir -p "$UH/.config/systemd/user/graphical-session.target.wants" "$UH/run"; chmod 700 "$UH/run"
+cp "$W" "$UH/.config/systemd/user/"; ln -s ../clipsend-watch.service "$UH/.config/systemd/user/graphical-session.target.wants/"
+if [ -n "$SD" ] && desktop=$(starts graphical-session.target) && grep -q "Action: graphical-session.target -> start" <<< "$desktop"; then
+  has "clipsend: systemd starts the watcher with the desktop" "$desktop" "Action: clipsend-watch.service -> start"
+  has "clipsend: after it" "$(awk '/ Unit [^ ]*:$/ { mine = / clipsend-watch.service:$/ } mine' <<< "$desktop")" "After: graphical-session.target"
+  lacks "clipsend: and not at login" "$(starts default.target)" "Action: clipsend-watch.service"
+else ok "clipsend: no systemd user manager to ask here, so what it would start is not checked"; fi
+# the owner's units from before that: the watcher's is updated, and what enabled it moves with it
+OLDW=$TMP/old-watch.service
+printf '%s\n' '[Unit]' 'Description=clipsend: Universal Clipboard, every copy also goes to your online peers' 'After=graphical-session.target' '' \
+  '[Service]' 'ExecStart=%h/.local/bin/clipsend --watch' 'Restart=always' 'RestartSec=30' '' '[Install]' 'WantedBy=default.target' > "$OLDW"
+for by in owner install.sh; do   # as the owner wrote it, and as an earlier install.sh put it there
+  newhome "clip.$by"; U=$HOME/.config/systemd/user/clipsend-watch.service; mkdir -p "$(dirname "$U")"
+  if [ "$by" = owner ]; then cp "$OLDW" "$U"; else { echo "# Installed by autark-tools install.sh (commit old)."; cat "$OLDW"; } > "$U"; fi
+  was=$(cat "$U")
+  mkdir -p "$STUB_LOG/enabled"; : > "$STUB_LOG/enabled/clipsend-watch.service"; : > "$STUB_LOG/systemctl.log"
+  has "clipsend: dry-run says the old unit ($by's) would be updated" "$(inst --dry-run)" "update   unit     ~/.config/systemd/user/clipsend-watch.service"
+  out=$(inst)
+  has "clipsend: the old unit ($by's) is updated, and it says so" "$out" "updated   ~/.config/systemd/user/clipsend-watch.service"
+  check "clipsend: it is the repo's now ($by's)" "$(cat "$W")" "$(tail -n +2 "$U")"
+  has "clipsend: enabled, it is enabled anew: with the desktop, not at login ($by's)" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user reenable clipsend-watch.service"
+  : > "$STUB_LOG/systemctl.log"
+  inst --rollback > /dev/null
+  check "clipsend: rollback brings the old unit back ($by's)" "$was" "$(cat "$U")"
+  has "clipsend: and enables that one as it was ($by's)" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user reenable clipsend-watch.service"
+  rm -f "$STUB_LOG/enabled/clipsend-watch.service"; : > "$STUB_LOG/systemctl.log"
+  out=$(inst)
+  lacks "clipsend: a watcher that was not enabled stays so ($by's)" "$(cat "$STUB_LOG/systemctl.log")" "enable clipsend-watch.service"
+done
+# the owner's copy from before it was in the repository, and a unit they changed
+newhome clip2; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
+mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+# a stand-in for the old script, which the copy of install.sh here is told to know; the real one's sha256 is in install.sh
+echo 'old clipsend' > "$C"; chmod 755 "$C"
+sed -i "s/^SUPERSEDED=\"/&clipsend:$(sha256sum < "$C" | cut -d' ' -f1) /" "$R/install.sh"
+echo 'my unit' > "$HOME/.config/systemd/user/clipsend-watch.service"
+has "clipsend: dry-run says it would replace the owner's" "$(inst --dry-run)" "replace  script   ~/.local/bin/clipsend"
+out=$(inst); rc=$?
+check "clipsend: exits 0 over the owner's copy" 0 "$rc"
+has "clipsend: says the owner's copy was replaced, and where it is" "$out" "replaced  ~/.local/bin/clipsend (yours is in ~/.local/share/autark-tools/backup/"
+check "clipsend: the owner's copy is in the backup" "old clipsend" "$(cat "$T"/backup/*/bin/clipsend)"
+check "clipsend: the script is the repo's now" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+check "clipsend: the owner's unit is kept" "my unit" "$(cat "$HOME/.config/systemd/user/clipsend-watch.service")"
+has "clipsend: list counts it" "$(inst --list)" "0 moved aside, 0 pointed at /usr/bin, 1 replaced, 0 new; can be rolled back"
+sleep 1
+out=$(inst)
+has "clipsend: a second install leaves it" "$out" "kept      ~/.local/bin/clipsend (already there)"
+inst --rollback > /dev/null
+# a later version of ours replaces ours; one the owner changed stays
+echo '# next version' >> "$R/data/clipsend/clipsend"; sleep 1
+out=$(inst)
+has "clipsend: a later version replaces the one a run put there" "$out" "replaced  ~/.local/bin/clipsend"
+check "clipsend: with the new one" "$(sha256sum < "$R/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+inst --rollback > /dev/null; sleep 1
+echo '# my change' >> "$C"; mine=$(sha256sum < "$C")
+has "clipsend: dry-run would keep one the owner changed" "$(inst --dry-run)" "keep     script   ~/.local/bin/clipsend"
+out=$(inst)
+check "clipsend: one the owner changed is left alone" "$mine" "$(sha256sum < "$C")"
+has "clipsend: and it says how to get this one" "$out" "kept      ~/.local/bin/clipsend (yours, and not the one here: move it away"
+inst --rollback > /dev/null
+cp "$ROOT/data/clipsend/clipsend" "$R/data/clipsend/clipsend"; cp "$ROOT/data/clipsend/clipsend" "$C"
+check "clipsend: undoing the second install changes nothing" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+inst --rollback > /dev/null
+check "clipsend: undoing the first brings the owner's back" "old clipsend" "$(cat "$C")"
+check "clipsend: and it can still be run" 755 "$(stat -c %a "$C")"
+R=$R0
+
 # ---- failures leave things as they were ------------------------------------------------------------------------------------------
 newhome fail
 mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
@@ -920,6 +1021,7 @@ check "this repo: the D-Bus file names the unit" autark-files-picker.service "$(
 has "this repo: and the program serves it" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"$name\""
 has "this repo: the .desktop file is named for the dialogs' app id" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"org.autark.FilePicker\""
 check "this repo: no root unit is planned for the user's folders" "" "$bad_units"
+has "this repo: clipsend is planned for the user" "$out" "~/.local/bin/clipsend"
 
 echo
 if [ "$fail" = 0 ]; then echo "all passed"; else echo "FAILED"; fi

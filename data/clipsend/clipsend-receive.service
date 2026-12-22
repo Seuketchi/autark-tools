@@ -1,0 +1,13 @@
+[Unit]
+Description=clipsend: put clipboards sent over Taildrop on this machine's clipboard
+After=tailscaled.service
+
+[Service]
+# Only where there is Tailscale to receive from; otherwise the unit is skipped, which is no failure.
+ExecCondition=/bin/sh -c 'command -v tailscale > /dev/null'
+ExecStart=%h/.local/bin/clipsend --receive
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
