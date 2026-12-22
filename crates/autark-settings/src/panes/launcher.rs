@@ -11,7 +11,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
-use crate::{config, ui};
+use crate::{config, privileged, ui};
 
 const MODES: [(&str, &str); 3] = [("auto", "Clean"), ("ask", "Ask"), ("off", "Leave")];
 
@@ -474,14 +474,23 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
         group.append(&body);
         let remove = ui::button("Remove", {
             let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
-            move |_| {
-                flush_all(&flushes);
-                let result = change_snippets(|document| remove_snippet(document, index));
-                let failed = result.is_err();
-                report(&status, result);
-                if !failed {
-                    fill(&list, &status, &flushes);
-                }
+            move |button| {
+                let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
+                privileged::confirm(
+                    button,
+                    "Remove this snippet?",
+                    "Its name, keyword and text are deleted. This can't be undone.",
+                    "Remove",
+                    move || {
+                        flush_all(&flushes);
+                        let result = change_snippets(|document| remove_snippet(document, index));
+                        let failed = result.is_err();
+                        report(&status, result);
+                        if !failed {
+                            fill(&list, &status, &flushes);
+                        }
+                    },
+                );
             }
         });
         group.append(&ui::row("Remove this snippet", None, &remove));

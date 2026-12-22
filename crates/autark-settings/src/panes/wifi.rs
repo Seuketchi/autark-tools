@@ -10,10 +10,11 @@ use std::time::Duration;
 use autark_common::theme;
 use gtk::glib;
 use gtk::prelude::*;
+use zbus::OwnedObjectPath;
 use zeroize::Zeroizing;
 
 use crate::iwd::{self, Snapshot};
-use crate::{bus, icon, ui};
+use crate::{bus, icon, privileged, ui};
 
 const ARCS: [&str; 3] = [
     "M8.5 15.5a5 5 0 0 1 7 0",
@@ -364,37 +365,7 @@ impl Wifi {
                 ))]);
                 auto.set_widget_name(&format!("wifi:auto:{}", known.path));
                 line.append(&auto);
-                let wifi = self.clone();
-                let path = known.path.clone();
-                let forget = ui::button("Forget", move |_| {
-                    let (wifi, path) = (wifi.clone(), path.clone());
-                    glib::spawn_future_local(async move {
-                        let Some(connection) = wifi.connection() else {
-                            return;
-                        };
-                        let result = async {
-                            iwd::KnownNetworkProxy::builder(&connection)
-                                .path(path)
-                                .build()
-                                .await?
-                                .forget()
-                                .await
-                        };
-                        wifi.report(
-                            result
-                                .await
-                                .err()
-                                .map(|error| bus::message(error, iwd::DAEMON)),
-                        );
-                    });
-                });
-                forget.add_css_class("danger");
-                forget.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Forget {}",
-                    known.name
-                ))]);
-                forget.set_widget_name(&format!("wifi:forget:{}", known.path));
-                line.append(&forget);
+                line.append(&self.forget_button(known.path.clone(), &known.name));
                 group.append(&line);
             }
             self.lists.append(&ui::section(
@@ -470,6 +441,50 @@ impl Wifi {
         hidden.set_halign(gtk::Align::Start);
         hidden.set_widget_name("wifi:hidden");
         self.lists.append(&hidden);
+    }
+
+    /// Forget, for a known network.
+    fn forget_button(self: &Rc<Self>, path: OwnedObjectPath, name: &str) -> gtk::Button {
+        let wifi = self.clone();
+        let widget_name = format!("wifi:forget:{path}");
+        let network = name.to_owned();
+        let forget = ui::button("Forget", move |button| {
+            let (wifi, path) = (wifi.clone(), path.clone());
+            privileged::confirm(
+                button,
+                &format!("Forget {network}?"),
+                "It won't be joined automatically any more, and joining it again may need its password. If you're on it now, you're disconnected.",
+                "Forget",
+                move || wifi.forget(path),
+            );
+        });
+        forget.add_css_class("danger");
+        forget.update_property(&[gtk::accessible::Property::Label(&format!("Forget {name}"))]);
+        forget.set_widget_name(&widget_name);
+        forget
+    }
+
+    fn forget(self: &Rc<Self>, path: OwnedObjectPath) {
+        let wifi = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(connection) = wifi.connection() else {
+                return;
+            };
+            let result = async {
+                iwd::KnownNetworkProxy::builder(&connection)
+                    .path(path)
+                    .build()
+                    .await?
+                    .forget()
+                    .await
+            };
+            wifi.report(
+                result
+                    .await
+                    .err()
+                    .map(|error| bus::message(error, iwd::DAEMON)),
+            );
+        });
     }
 
     /// Join: a secured network not known yet asks for its password in the row first.
@@ -848,4 +863,32 @@ fn texts(title: &str, note: &str) -> gtk::Box {
     note.set_xalign(0.0);
     column.append(&note);
     column
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn forgetting_a_network_asks_first() {
+        gtk::init().expect("a display");
+        let wifi = Rc::new(Wifi {
+            connection: RefCell::default(),
+            passphrase: RefCell::default(),
+            snapshot: RefCell::default(),
+            security: RefCell::default(),
+            top: ui::group(),
+            lists: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            status: ui::note(""),
+            asking: RefCell::default(),
+            joining: RefCell::default(),
+            later: ui::Debounce::default(),
+            shown: Cell::new(false),
+        });
+        let path = OwnedObjectPath::try_from("/net/connman/iwd/home_psk").unwrap();
+        wifi.forget_button(path, "Home").emit_clicked();
+        let (title, ..) = crate::privileged::take_question().expect("a question");
+        assert_eq!(title, "Forget Home?");
+    }
 }

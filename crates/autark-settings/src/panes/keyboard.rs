@@ -8,8 +8,8 @@ use autark_common::shortcuts::{self, Row, Style};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use crate::ui;
 use crate::wayfire::{self, Ini};
+use crate::{privileged, ui};
 
 /// The xkb options Caps Lock can take here; any other options are left alone.
 const CAPS: [(&str, &str); 3] = [
@@ -556,15 +556,25 @@ impl Keyboard {
             label.set_hexpand(true);
             line.append(&label);
             let keyboard = self.clone();
-            let remove = ui::button("Remove", move |_| {
-                let mut rest = layouts_of(
-                    &keyboard.input("xkb_layout"),
-                    &keyboard.input("xkb_variant"),
+            let called = name.clone();
+            let remove = ui::button("Remove", move |button| {
+                let keyboard = keyboard.clone();
+                privileged::confirm(
+                    button,
+                    &format!("Remove {called}?"),
+                    "It leaves the layouts you switch between. You can add it again.",
+                    "Remove",
+                    move || {
+                        let mut rest = layouts_of(
+                            &keyboard.input("xkb_layout"),
+                            &keyboard.input("xkb_variant"),
+                        );
+                        if index < rest.len() {
+                            rest.remove(index);
+                        }
+                        keyboard.set_layouts(&rest);
+                    },
                 );
-                if index < rest.len() {
-                    rest.remove(index);
-                }
-                keyboard.set_layouts(&rest);
             });
             remove.add_css_class("danger");
             remove.set_sensitive(layouts.len() > 1);
@@ -1028,6 +1038,9 @@ impl Keyboard {
         buttons.set_halign(gtk::Align::End);
         if let Some(at) = slot {
             let many = chosen_way.slots.len() > 1;
+            let combo =
+                shortcuts::caps(&chosen_way.slots[at.min(chosen_way.slots.len() - 1)].combo)
+                    .join("+");
             let off = ui::button(
                 if many {
                     "Remove these keys"
@@ -1035,16 +1048,24 @@ impl Keyboard {
                     "Turn off"
                 },
                 {
-                    let save = save.clone();
-                    move |_| save(None)
+                    let (save, combo, label) = (save.clone(), combo.clone(), label.clone());
+                    move |button| {
+                        let save = save.clone();
+                        let verb = if many { "Remove" } else { "Turn off" };
+                        privileged::confirm(
+                            button,
+                            &format!("{verb} {combo}?"),
+                            &format!("These keys stop working for “{label}”."),
+                            verb,
+                            move || save(None),
+                        );
+                    }
                 },
             );
             off.add_css_class("danger");
             off.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} {}",
+                "{} {combo}",
                 if many { "Remove" } else { "Turn off" },
-                shortcuts::caps(&chosen_way.slots[at.min(chosen_way.slots.len() - 1)].combo)
-                    .join("+")
             ))]);
             buttons.append(&off);
         }
