@@ -93,6 +93,12 @@ echo "su $*" >> "$STUB_LOG/su.log"
 if [ "$1" = -s ]; then exec bash -c "$5"; fi
 exit 0
 EOS
+cat > "$S/fc-cache" << 'EOS'
+#!/bin/bash
+# fc-cache -f DIR: logs its arguments; fails when STUB_FC_FAIL is set
+echo "fc-cache $*" >> "$STUB_LOG/fc-cache.log"
+[ -z "${STUB_FC_FAIL:-}" ] || { echo "fc-cache: failed" >&2; exit 1; }
+EOS
 chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
@@ -113,6 +119,8 @@ mkrepo() { # dir
   mkdir -p "$R/data/environment.d"; cp "$ROOT/data/environment.d/10-autark-path.conf" "$R/data/environment.d/"
   mkdir -p "$R/data/xdg-desktop-portal"; cp "$ROOT/data/xdg-desktop-portal/wayfire-portals.conf" "$R/data/xdg-desktop-portal/"
   cp "$ROOT/data/autark.portal" "$R/data/"
+  mkdir -p "$R/data/fonts"   # stand-ins of the same names: the real files are checked by sha256 in "this repo" below
+  echo 'fake figtree' > "$R/data/fonts/Figtree-Variable.ttf"; echo 'fake licence' > "$R/data/fonts/OFL.txt"; echo 'readme' > "$R/data/fonts/README.md"
   mkcrate autark-alpha; mkcrate autark-beta autark-beta-helper; mkcrate autark-init autark-init-test-payload
   mkcrate autark-hw-helper; mkcrate autark-vpn-helper; mkcrate autark-stats autark-stats-power; mkcrate autark-settings autark-settings-helper autark-fingerprint-sudo
   mkcrate autark-splash-font; mkcrate autark-netpolicy; mkcrate autark-files autark-files-picker
@@ -473,6 +481,50 @@ out=$(inst --rollback)
 has "enable: rollback disables what it enabled" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user disable autark-alpha.service"
 absent "enable: rollback leaves it disabled" "$STUB_LOG/enabled/autark-alpha.service"
 
+# ---- fonts: installed to ~/.local/share/fonts/autark, the cache refreshed, and rolled back with the rest ------------------------------
+F=$HOME/.local/share/fonts/autark
+newhome font
+out=$(inst --dry-run)
+has "fonts dry-run: the font would be installed" "$out" "~/.local/share/fonts/autark/Figtree-Variable.ttf"
+has "fonts dry-run: the licence would be installed" "$out" "~/.local/share/fonts/autark/OFL.txt"
+lacks "fonts dry-run: the README stays in the repository" "$out" "README.md"
+absent "fonts dry-run: no font folder" "$HOME/.local/share/fonts/autark"
+: > "$STUB_LOG/fc-cache.log"
+out=$(inst); rc=$?
+check "fonts install: exits 0" 0 "$rc"
+F=$HOME/.local/share/fonts/autark
+check "fonts install: the font is the repo's file" "$(cat "$R/data/fonts/Figtree-Variable.ttf")" "$(cat "$F/Figtree-Variable.ttf")"
+check "fonts install: the licence is the repo's file" "$(cat "$R/data/fonts/OFL.txt")" "$(cat "$F/OFL.txt")"
+absent "fonts install: the README is not installed" "$F/README.md"
+check "fonts install: fc-cache -f ran on the folder, once" "fc-cache -f $F" "$(cat "$STUB_LOG/fc-cache.log")"
+has "fonts install: says the cache was refreshed" "$out" "fc-cache -f ~/.local/share/fonts/autark: done"
+RUNF=$(ls "$HOME/.local/share/autark-tools/backup")
+has "fonts install: the manifest has the font" "$(cat "$HOME/.local/share/autark-tools/backup/$RUNF/manifest")" "data	$F/Figtree-Variable.ttf	"
+out=$(inst)
+has "fonts second install: keeps the font that is there" "$out" "kept      ~/.local/share/fonts/autark/Figtree-Variable.ttf"
+out=$(inst --rollback "$RUNF"); rc=$?   # the newest run is the second install, which changed nothing: name the one that put the font there
+check "fonts rollback: exits 0" 0 "$rc"
+has "fonts rollback: removes the font" "$out" "removed    ~/.local/share/fonts/autark/Figtree-Variable.ttf"
+absent "fonts rollback: the font is gone" "$F/Figtree-Variable.ttf"
+absent "fonts rollback: the licence is gone" "$F/OFL.txt"
+absent "fonts rollback: the empty folder is gone" "$F"
+
+newhome fontkeep
+F=$HOME/.local/share/fonts/autark
+inst > /dev/null
+echo 'my own font' > "$F/Mine.ttf"
+out=$(inst --rollback) ; rc=$?
+check "fonts rollback with the owner's font: exits 0" 0 "$rc"
+absent "fonts rollback: the font the run installed is removed" "$F/Figtree-Variable.ttf"
+check "fonts rollback: the owner's font is kept" "my own font" "$(cat "$F/Mine.ttf")"
+exists "fonts rollback: the folder stays while it holds the owner's font" "$F"
+
+newhome fontfail
+out=$(export STUB_FC_FAIL=1; inst); rc=$?
+check "fonts: a failing fc-cache is a warning, the install stands" 0 "$rc"
+has "fonts: and the warning says how to refresh" "$out" "fc-cache did not refresh ~/.local/share/fonts/autark"
+exists "fonts: the font is installed" "$HOME/.local/share/fonts/autark/Figtree-Variable.ttf"
+
 # ---- failures leave things as they were ------------------------------------------------------------------------------------------
 newhome fail
 mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
@@ -748,6 +800,14 @@ for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-h
   lacks "this repo: $b stays out of ~/.local/bin" "$(grep -E '^  (new|replace) ' <<< "$out")" " $b"
 done
 has "this repo: a known binary is planned" "$out" " autark-files"
+has "this repo: the font is planned for the user" "$out" "~/.local/share/fonts/autark/Figtree-Variable.ttf"
+has "this repo: its licence is planned too" "$out" "~/.local/share/fonts/autark/OFL.txt"
+lacks "this repo: the font README is not planned" "$out" "fonts/autark/README.md"
+recorded=$(grep -o '`[0-9a-f]\{64\}`' "$ROOT/data/fonts/README.md" | tr -d '`')
+check "this repo: the font's sha256 is the one data/fonts/README records" "$(sed -n 1p <<< "$recorded")" "$(sha256sum < "$ROOT/data/fonts/Figtree-Variable.ttf" | cut -d' ' -f1)"
+check "this repo: the licence's sha256 is the one data/fonts/README records" "$(sed -n 2p <<< "$recorded")" "$(sha256sum < "$ROOT/data/fonts/OFL.txt" | cut -d' ' -f1)"
+has "this repo: the manor service is a program to install" "$(grep -v org.autark <<< "$out")" " autark-manor"
+has "this repo: and D-Bus starts it" "$out" "~/.local/share/dbus-1/services/org.autark.Manor1.service"
 for b in autark-launcher autark-dock autark-notifyd autark-bar; do
   lacks "this repo: $b stays out of ~/.local/bin (root installs it in /usr/bin)" "$(grep -E '^  (new|replace) ' <<< "$out")" " $b"
   has "this repo: $b is listed as coming from /usr/bin" "$out" "/usr/bin  $b"
