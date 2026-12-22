@@ -139,11 +139,16 @@ impl Live {
     }
 
     /// The lines of the live things, in the order of their signs, so that the first one is the lead's. `say` gives what
-    /// a live thing has to say; one with nothing to say has no line.
+    /// a live thing has to say; one with nothing to say has no line, except the lead, whose words go beside its sign: it
+    /// is then called by what it is, so that another's words never take its place.
     pub fn lines(&self, mut say: impl FnMut(Kind) -> Option<Say>) -> Vec<Line> {
         self.kinds()
             .into_iter()
-            .filter_map(|kind| say(kind).map(|say| Line { kind, say }))
+            .enumerate()
+            .filter_map(|(at, kind)| {
+                let say = say(kind).or_else(|| (at == 0).then(|| kind.unnamed()))?;
+                Some(Line { kind, say })
+            })
             .collect()
     }
 }
@@ -187,6 +192,21 @@ impl Kind {
     /// A page's words may end in a number that has to stay in sight ("name · 12.4 MB"), so they are cut in the middle.
     pub fn cut_in_the_middle(self) -> bool {
         matches!(self, Kind::Page | Kind::OtherPage)
+    }
+
+    /// What a live thing is called when its source has no words for it.
+    fn unnamed(self) -> Say {
+        let words = match self {
+            Kind::Recording => "Recording",
+            Kind::Page | Kind::OtherPage => "Running",
+            Kind::Media => "Playing",
+            Kind::Agents => "Agent working",
+            Kind::KeepAwake => "Keeping awake",
+        };
+        Say {
+            words: words.to_owned(),
+            act: None,
+        }
     }
 }
 
@@ -399,6 +419,25 @@ mod tests {
         assert_eq!(strip.act, Some(Act::PauseTimer));
         assert_eq!(words(&strip.rows), ["Band – Song", "2 agents working"]);
         assert_eq!(strip.rows[0].say.act, Some(Act::Skip));
+    }
+
+    #[test]
+    fn a_lead_with_no_words_of_its_own_is_still_the_one_the_strip_names() {
+        let live = Live {
+            media: true,
+            agents: true,
+            keep_awake: true,
+            ..Live::default()
+        };
+        let silent = |kind| match kind {
+            Kind::Media | Kind::KeepAwake => None,
+            other => everything(other),
+        };
+        let strip = strip(live.lines(silent), None, true);
+        assert_eq!(strip.words, "Playing");
+        assert_eq!(strip.act, None);
+        // One that is not the lead just has no line.
+        assert_eq!(words(&strip.rows), ["2 agents working"]);
     }
 
     #[test]

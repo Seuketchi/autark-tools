@@ -284,10 +284,14 @@ pub fn act_args(act: Act) -> Option<[&'static str; 2]> {
     }
 }
 
-/// [`act`] for the clock's state as it is now.
+thread_local! {
+    /// [`act`] as the page last read the clock's state: the strip asks on every render, which reads no file.
+    static STRIP_ACT: Cell<Option<Act>> = const { Cell::new(None) };
+}
+
+/// What the strip's button does now.
 pub fn strip_act() -> Option<Act> {
-    let text = std::fs::read_to_string(state_file()).unwrap_or_default();
-    act(&parse_state(&text), now_ms())
+    STRIP_ACT.get()
 }
 
 /// Asks the clock to do what a button of the strip says.
@@ -1070,6 +1074,7 @@ impl Page {
             self.send(PageEvent::Notice(format!("{label}: time’s up")));
         }
         self.arm();
+        STRIP_ACT.set(act(&status, now_ms));
         let sign = sign(&status, now_ms);
         let changed = *self.told.borrow() != sign;
         if changed {

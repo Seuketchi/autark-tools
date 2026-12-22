@@ -1097,6 +1097,8 @@ fn render(ui: &Rc<Ui>) {
     for (at, (_, sign)) in page_signs.iter().enumerate() {
         ui.signs.set_page(at, sign);
     }
+    // Buttons and lines are the strip's: the open card has its own controls, and a covered notch takes no click.
+    let in_strip = view.mode == Mode::Strip && !covered;
     // At rest the notch says nothing in words, only with its signs.
     let strip = if view.mode == Mode::Rest {
         live::Strip::default()
@@ -1105,17 +1107,15 @@ fn render(ui: &Rc<Ui>) {
         // would go unseen); the rest of the strip's words wait for the banner to leave.
         live::strip(Vec::new(), view.notice.as_deref(), false)
     } else {
-        let lines = live.lines(|kind| say(&core, &page_signs, kind, now));
+        let lines = live.lines(|kind| say(&core, &page_signs, kind, in_strip, now));
         live::strip(lines, view.notice.as_deref(), ui.pointer_in.get())
     };
-    // Buttons and lines are the strip's: the open card has its own controls, and a covered notch takes no click.
-    let in_strip = view.mode == Mode::Strip && !covered;
     cut(&ui.text, strip.middle);
     set_words(ui, &strip.words);
     ui.head_act.set(strip.act.filter(|_| in_strip));
     ui.strip_rows.show(if in_strip { &strip.rows } else { &[] });
     let acting = in_strip && (strip.act.is_some() || !strip.rows.is_empty());
-    set_record_timer(ui, live.recording && view.mode != Mode::Rest && !covered);
+    set_record_timer(ui, live.recording && in_strip);
     ui.root.set_class("live", live.any());
     ui.signs.apply(&live.slots());
     if live.media {
@@ -1164,11 +1164,13 @@ fn render(ui: &Rc<Ui>) {
     set_hold_timer(ui, state::hold_timer_needed(holding, view.mode));
 }
 
-/// What a live thing says in the strip, and its action.
+/// What a live thing says in the strip, and its action. A recording's time is said only in the strip (`timed`), where it
+/// is kept up to date.
 fn say(
     core: &Core,
     page_signs: &[(&'static str, LiveSign)],
     kind: Kind,
+    timed: bool,
     now: Instant,
 ) -> Option<Say> {
     let page = |at: usize| {
@@ -1182,7 +1184,11 @@ fn say(
     let plain = |words: Option<String>| words.map(|words| Say { words, act: None });
     match kind {
         Kind::Recording => Some(Say {
-            words: pages::captures::recording_words(),
+            words: if timed {
+                pages::captures::recording_words()
+            } else {
+                "Recording".to_owned()
+            },
             act: Some(Act::StopRecording),
         }),
         Kind::Page => page(0),
@@ -1200,7 +1206,7 @@ fn say(
     }
 }
 
-/// The time of a recording changes each second under words that are shown: a timer then, and none otherwise.
+/// The time of a recording changes each second in the strip: a timer then, and none otherwise.
 fn set_record_timer(ui: &Rc<Ui>, needed: bool) {
     let mut timer = ui.record_timer.borrow_mut();
     match pulse::transition(timer.is_some(), needed) {
