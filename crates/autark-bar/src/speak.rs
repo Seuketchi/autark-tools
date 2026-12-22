@@ -8,6 +8,8 @@ use gtk::prelude::*;
 /// the name too.
 pub fn name<W: IsA<gtk::Accessible> + IsA<glib::Object>>(widget: &W, label: &str) {
     widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    // GTK ties a button with a text label to that label, which would be said instead. Call this after any `set_label`.
+    widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
     #[cfg(test)]
     tree::named(widget.upcast_ref::<glib::Object>(), label);
     if let Some(menu) = widget
@@ -51,6 +53,28 @@ pub mod tree {
                 .rev()
                 .find(|(weak, _)| weak.upgrade().as_ref() == Some(object))
                 .map(|(_, label)| label.clone())
+        })
+    }
+
+    /// The names given with `name` that a screen reader would not say: GTK ties a button with a text label to that
+    /// label (`LABELLED_BY`), which wins over the name.
+    pub fn overruled() -> Vec<String> {
+        NAMED.with(|named| {
+            named
+                .borrow()
+                .iter()
+                .filter(|(weak, _)| {
+                    weak.upgrade()
+                        .and_downcast::<gtk::Widget>()
+                        .is_some_and(|widget| {
+                            gtk::test_accessible_has_relation(
+                                &widget,
+                                gtk::AccessibleRelation::LabelledBy,
+                            )
+                        })
+                })
+                .map(|(_, label)| label.clone())
+                .collect()
         })
     }
 
@@ -229,6 +253,14 @@ mod tests {
 
         let missing = tree::unnamed(root);
         assert!(missing.is_empty(), "controls with no name: {missing:#?}");
+        // A button that shows words is tied to them by GTK: a name given to it must still be the one said.
+        let worded = gtk::Button::with_label("Left");
+        super::name(&worded, "Move left");
+        let overruled = tree::overruled();
+        assert!(
+            overruled.is_empty(),
+            "names GTK says something else for: {overruled:#?}"
+        );
         // Rows whose strength, lock and check mark are only drawn say them in words.
         let name_of = |text: &str| tree::name_of(&button_showing(root, text));
         assert_eq!(
