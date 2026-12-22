@@ -357,7 +357,7 @@ Wayfire's `blur` plugin blurs any view matching `blur_by_default`. The default, 
 layer-shell surfaces out**. Layer-shell maps to types as follows: TOP is `panel`, OVERLAY is `overlay`, and
 BACKGROUND/BOTTOM are `background`.
 
-I ran it headless (`WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128`) with the
+I ran it headless (`WLR_BACKENDS=headless WLR_RENDERER=gles2`, `WLR_RENDER_DRM_DEVICE` set to the Intel GPU's node) with the
 real `autark-wallpaper`, `autark-bar` and `autark-dock` over a high-contrast striped wallpaper:
 - `blur_by_default = all`: the bar and the dock's shelf are frosted, and the stripes outside the dock's rounded
   corners stay sharp.
@@ -478,7 +478,7 @@ This is what worked on this machine on 2026-11-02:
 # real session's copies and exit
 dbus-run-session -- sh -c '
   export HOME=$tmp/home XDG_CONFIG_HOME=$tmp/home/.config        # isolated theme.toml, screenshot folder
-  export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+  export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=$node   # picked by driver, see the notes
   unset WAYLAND_DISPLAY DISPLAY
   wayfire -c $tmp/wayfire.ini &          # plugins = blur ipc ipc-rules (+ stipc for input); output 1280x800
   # read the socket name from Wayfire's log ("Using socket name wayland-N"), export WAYLAND_DISPLAY
@@ -488,7 +488,8 @@ dbus-run-session -- sh -c '
 ```
 
 Notes:
-- `renderD129` fails EGL init here; `renderD128` works.
+- The render node is picked by driver, not by number: NVIDIA's fails EGL init here, and the numbers can swap at a boot.
+  `tests/look/session.sh` takes the first `i915`, `xe` or `amdgpu` node unless `WLR_RENDER_DRM_DEVICE` is set.
 - `XDG_RUNTIME_DIR` must be a short path, because a Wayland socket path over 108 bytes fails.
 - `grim` isn't installed; `autark-shot screen` works as the capture tool.
 - Wayfire's `stipc` plugin (installed) gives scripted pointer and keyboard input for opening popovers and typing in
