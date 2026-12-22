@@ -1740,6 +1740,30 @@ mod tests {
         until("the folder and its branch", || {
             window.status.bar.is_visible() && reads(&["~/status-repository", "work"])
         });
+        settled();
+        let high = window.status.bar.height();
+
+        // Nothing in HEAD or in a folder's name gives the bar a second line.
+        std::fs::write(
+            repository.join(".git/HEAD"),
+            "ref: refs/heads/many\n".repeat(1500),
+        )
+        .expect("written");
+        let broken = repository.join("a\n\n\n\n\n\nb/c\u{2028}\u{2028}\u{2028}d");
+        std::fs::create_dir_all(&broken).expect("made");
+        first.feed_child(b"cd */*\r");
+        until("the folder with the line breaks", || {
+            reads(&["~/status-repository/a", "many", "exit 0 · "])
+        });
+        settled();
+        let now = window.status.bar.height();
+        assert!(now < high * 3 / 2, "{now} pixels high, one line is {high}");
+        std::fs::write(repository.join(".git/HEAD"), "ref: refs/heads/work\n").expect("written");
+        first.feed_child(b"cd ~/status-repository\r");
+        until("back", || {
+            reads(&["~/status-repository", "work", "exit 0 · "])
+        });
+
         first.feed_child(b"false\r");
         until("how it ended", || {
             reads(&["~/status-repository", "work", "exit 1 · "])

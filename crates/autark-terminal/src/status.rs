@@ -52,8 +52,22 @@ fn start_of(path: &Path) -> Option<String> {
     Some(text)
 }
 
+/// Whether `character` would start a line in a label, or is one that can't be seen.
+fn breaks(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+}
+
+/// `text` to be shown on the one line: what would break it stands as the replacement character.
+fn one_line(text: &str) -> String {
+    text.replace(breaks, "\u{fffd}")
+}
+
 fn parse(head: &str) -> Option<Head> {
-    let head = head.trim();
+    // Git writes one line, and allows no control character in a ref's name.
+    let head = head.lines().next()?.trim();
+    if head.chars().any(char::is_control) {
+        return None;
+    }
     if let Some(name) = head.strip_prefix("ref: ") {
         let name = name.strip_prefix("refs/heads/").unwrap_or(name);
         // ".invalid" stands there where the refs are kept as reftables, which say the branch elsewhere.
@@ -63,13 +77,13 @@ fn parse(head: &str) -> Option<Head> {
     commit.then(|| Head::Detached(head[..7].to_owned()))
 }
 
-/// `folder` with the home folder written `~`.
+/// `folder` with the home folder written `~`, on one line whatever its name holds.
 fn shorten(folder: &Path, home: &Path) -> String {
-    match folder.strip_prefix(home) {
+    one_line(&match folder.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => folder.display().to_string(),
-    }
+    })
 }
 
 /// How a command ended and how long it took.
@@ -101,6 +115,7 @@ impl Status {
         let label = |ellipsize| {
             gtk::Label::builder()
                 .ellipsize(ellipsize)
+                .single_line_mode(true)
                 .visible(false)
                 .build()
         };
@@ -214,7 +229,7 @@ impl Status {
     fn show(&self, head: Option<Head>) {
         self.branch.set_visible(head.is_some());
         match head {
-            Some(Head::Branch(name)) => self.branch.set_label(&name),
+            Some(Head::Branch(name)) => self.branch.set_label(&one_line(&name)),
             Some(Head::Detached(commit)) => self.branch.set_label(&format!("detached at {commit}")),
             None => {}
         }
@@ -289,6 +304,22 @@ mod tests {
         put(&root.join("main/lib/.git"), "gitdir: ../.git/modules/lib\n");
         assert_eq!(head(&root.join("main/lib")), branch("pinned"));
         std::fs::remove_dir_all(root).expect("tidied");
+    }
+
+    #[test]
+    fn only_the_first_line_of_head_is_read_and_nothing_shown_breaks_it() {
+        assert_eq!(
+            parse(&"ref: refs/heads/main\n".repeat(1500)),
+            branch("main")
+        );
+        assert_eq!(parse("ref: refs/heads/main\r\nmore"), branch("main"));
+        assert_eq!(parse("\nref: refs/heads/main"), None);
+        assert_eq!(parse("ref: refs/heads/a\rb"), None);
+        assert_eq!(parse("ref: refs/heads/a\u{1b}[31m"), None);
+        assert_eq!(
+            shorten(Path::new("/a/b\n\nc\u{2028}d\te"), Path::new("/home/x")),
+            "/a/b\u{fffd}\u{fffd}c\u{fffd}d\u{fffd}e"
+        );
     }
 
     #[test]
