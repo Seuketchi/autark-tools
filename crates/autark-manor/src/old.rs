@@ -14,10 +14,13 @@ const RUNNING_W: f64 = 20.0;
 /// A reading this old says nothing of whether it runs now.
 const FRESH: i64 = 180;
 
+/// The board the wall's own page draws its calendar, chores and groceries from. Making it anew takes the wall a
+/// while.
+pub(crate) const BOARD: &str = "/alfred";
+
 /// The pages asked for, in the order `summary` takes their replies.
 pub(crate) const PAGES: [&str; 5] = [
-    // The board the wall's own page draws its calendar, chores and groceries from.
-    "/alfred",
+    BOARD,
     // The week's menu.
     "/kitchen/plan",
     // How hard the fridge works, from the plug's log.
@@ -41,9 +44,44 @@ pub(crate) fn summary(pages: [Option<Value>; 5], now: DateTime<FixedOffset>) -> 
         meal: plan.and_then(|plan| meal(&plan, now)),
         fridge: fridge.and_then(|page| fridge_tile(&page, power.as_ref(), now.timestamp())),
         power,
-        // The board says it is old, or that there is none.
-        stale: board.is_some_and(|board| yes(&board["stale"]) || !board["error"].is_null()),
+        // The board says it is old.
+        stale: board.is_some_and(|board| yes(&board["stale"])),
     }
+}
+
+/// A page that failed (`failed`, in the order of `PAGES`) leaves what it gave last time, and the summary says that is
+/// old.
+pub(crate) fn keep(read: &mut Summary, last: &Summary, failed: [bool; 5]) {
+    let [board, plan, fridge, hour, day] = failed;
+    let before = read.clone();
+    if board {
+        read.calendar.clone_from(&last.calendar);
+        read.chores.clone_from(&last.chores);
+        read.groceries.clone_from(&last.groceries);
+    }
+    if plan {
+        read.meal.clone_from(&last.meal);
+    }
+    if fridge {
+        read.fridge.clone_from(&last.fridge);
+    }
+    if (hour || day)
+        && let Some(last) = &last.power
+    {
+        let power = read.power.get_or_insert_default();
+        if hour {
+            (power.watts, power.at) = (last.watts, last.at);
+        }
+        if day {
+            (power.peak_w, power.peak_at) = (last.peak_w, last.peak_at);
+            power.hourly_w.clone_from(&last.hourly_w);
+        }
+    }
+    // Whether the fridge runs comes from the last hour of the log.
+    if hour && let (Some(fridge), Some(last)) = (&mut read.fridge, &last.fridge) {
+        fridge.running = last.running;
+    }
+    read.stale |= *read != before;
 }
 
 /// The next events: today's that are still to come or last all day, and later ones.
@@ -276,11 +314,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_page_keeps_what_it_gave_last() {
+        let last = summary(pages(), nine());
+        // What is read when the pages in `failed` are gone, with `last` to fall back on.
+        let without = |failed: [bool; 5], last: &Summary| {
+            let mut pages = pages();
+            for (page, failed) in pages.iter_mut().zip(failed) {
+                if failed {
+                    *page = None;
+                }
+            }
+            let mut read = summary(pages, nine());
+            keep(&mut read, last, failed);
+            read
+        };
+        let stale = Summary {
+            stale: true,
+            ..last.clone()
+        };
+        for page in 0..5 {
+            let mut failed = [false; 5];
+            failed[page] = true;
+            assert_eq!(without(failed, &last), stale, "{}", PAGES[page]);
+        }
+        assert_eq!(without([false, false, false, true, true], &last), stale);
+        assert_eq!(without([false; 5], &last), last);
+        // With nothing from before, the tiles are missing and nothing is called old.
+        let none = without([true, true, true, false, false], &Summary::default());
+        assert!(!none.stale && none.calendar.is_none() && none.meal.is_none());
+        assert_eq!(none.fridge, None);
+    }
+
+    #[test]
     fn what_a_page_does_not_say_is_missing() {
         assert_eq!(summary(Default::default(), nine()), Summary::default());
-        // The wall could not reach its board: stale, and nothing of the board is made up.
+        // An old board with nothing in it: stale, and nothing is made up.
         let mut bare = pages();
-        bare[0] = Some(json!({"error": "ssh timed out"}));
+        bare[0] = Some(json!({"db_error": "locked", "stale": true}));
         bare[2] = Some(json!({"days": 0}));
         bare[3] = Some(json!({"points": []}));
         bare[4] = Some(json!({"points": []}));

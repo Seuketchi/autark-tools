@@ -47,13 +47,14 @@ pub struct Reading {
 }
 
 /// The wall's summary. A wall that has no `/manor/summary` yet (404) has it made from its old pages, as has one not
-/// asked for it (`ask_summary` off). No redirect is followed: the token goes to the manor's address and nowhere else.
+/// asked for it (`ask_summary` off): there a page that fails keeps what it gave in `last`. No redirect is followed: the token goes to the manor's address and nowhere else.
 pub fn fetch(
     address: &str,
     token: Option<&str>,
     timeout: Duration,
     https_only: bool,
     ask_summary: bool,
+    last: Option<&Summary>,
 ) -> Result<Reading, Failure> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -68,6 +69,7 @@ pub fn fetch(
         agent,
         address,
         token,
+        timeout,
     };
     if ask_summary && let Some(body) = wall.get("/manor/summary")? {
         let summary = Summary::from_wall(&body).map_err(Failure::Bad)?;
@@ -76,7 +78,7 @@ pub fn fetch(
             old: false,
         });
     }
-    let summary = wall.old_pages()?;
+    let summary = wall.old_pages(last)?;
     Ok(Reading { summary, old: true })
 }
 
@@ -84,6 +86,7 @@ struct Wall<'a> {
     agent: ureq::Agent,
     address: &'a str,
     token: Option<&'a str>,
+    timeout: Duration,
 }
 
 impl Wall<'_> {
@@ -95,6 +98,11 @@ impl Wall<'_> {
             .header("Accept", "application/json");
         if let Some(token) = self.token {
             request = request.header("X-Wall-Token", token);
+        }
+        // A board nobody asked for lately takes seconds; the wall itself gives its read of it 25 s.
+        if path == old::BOARD {
+            let longer = self.timeout * 3;
+            request = request.config().timeout_global(Some(longer)).build();
         }
         let no_answer =
             |err: ureq::Error| Failure::Offline(format!("the manor didn't answer: {err}"));
@@ -126,12 +134,20 @@ impl Wall<'_> {
         let body = self
             .get(path)?
             .ok_or_else(|| Failure::Bad(NEEDS_UPDATING.to_owned()))?;
-        serde_json::from_str(&body).map_err(|_| Failure::Bad("the reply isn't JSON".to_owned()))
+        let page: Value = serde_json::from_str(&body)
+            .map_err(|_| Failure::Bad("the reply isn't JSON".to_owned()))?;
+        // The wall couldn't make it: its board, when alfred doesn't answer.
+        if !page["error"].is_null() {
+            return Err(Failure::Offline(
+                "the manor answered with an error".to_owned(),
+            ));
+        }
+        Ok(page)
     }
 
-    /// The summary made from the old pages. A page that fails leaves its tiles missing; only when all of them fail
-    /// is it the read that failed.
-    fn old_pages(&self) -> Result<Summary, Failure> {
+    /// The summary made from the old pages. A page that fails leaves its tiles as `last` had them, marked stale; only
+    /// when all of them fail is it the read that failed.
+    fn old_pages(&self, last: Option<&Summary>) -> Result<Summary, Failure> {
         // Together, so a slow or silent wall costs one timeout and not one for each page.
         let replies = std::thread::scope(|scope| {
             old::PAGES
@@ -143,10 +159,13 @@ impl Wall<'_> {
         {
             return Err(failure);
         }
-        // A failed page isn't logged: its missing tile says so, and this is read every minute.
-        Ok(old::summary(
-            replies.map(Result::ok),
-            chrono::Local::now().fixed_offset(),
-        ))
+        // A failed page isn't logged: the stale or missing tile says so, and this is read every minute.
+        let failed = replies.each_ref().map(Result::is_err);
+        let now = chrono::Local::now().fixed_offset();
+        let mut summary = old::summary(replies.map(Result::ok), now);
+        if let Some(last) = last {
+            old::keep(&mut summary, last, failed);
+        }
+        Ok(summary)
     }
 }

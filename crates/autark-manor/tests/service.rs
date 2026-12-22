@@ -53,6 +53,8 @@ struct Wall {
     answer: Arc<Mutex<Answer>>,
     /// The head of every request.
     requests: Arc<Mutex<Vec<String>>>,
+    /// A path whose reply comes only after a while.
+    slow: Arc<Mutex<Option<(&'static str, Duration)>>>,
 }
 
 impl Wall {
@@ -62,6 +64,7 @@ impl Wall {
             address: format!("http://{}", listener.local_addr().unwrap()),
             answer: Arc::new(Mutex::new(Answer::Reply(200, SUMMARY.to_owned()))),
             requests: Arc::default(),
+            slow: Arc::default(),
         };
         let serving = wall.clone();
         std::thread::spawn(move || {
@@ -89,7 +92,10 @@ impl Wall {
             let asked = path(&head);
             answer = pages.into_iter().find(|(path, ..)| *path == asked).map_or(
                 Answer::Reply(404, "not found".to_owned()),
-                |(_, status, body)| Answer::Reply(status, body),
+                |(_, status, body)| match status {
+                    0 => Answer::Silence,
+                    _ => Answer::Reply(status, body),
+                },
             );
         }
         if let Answer::Only(token) = answer {
@@ -101,12 +107,24 @@ impl Wall {
         }
         match answer {
             Answer::Reply(status, body) => {
-                let _ = write!(
-                    stream,
+                let reply = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
                      Location: http://127.0.0.1:1/\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                let slow = *self.slow.lock().unwrap();
+                let wait = slow
+                    .filter(|(slow, _)| path(&String::from_utf8_lossy(&head)) == *slow)
+                    .map(|(_, wait)| wait);
+                // On a thread of its own when late, so the other requests are served meanwhile.
+                let mut send = move || {
+                    std::thread::sleep(wait.unwrap_or_default());
+                    let _ = stream.write_all(reply.as_bytes());
+                };
+                match wait {
+                    Some(_) => drop(std::thread::spawn(send)),
+                    None => send(),
+                }
             }
             Answer::Only(_) | Answer::Pages(_) | Answer::HangUp => {}
             Answer::Silence => held.push(stream),
@@ -562,17 +580,36 @@ fn a_page_that_fails_costs_only_its_own_tiles() {
         assert!(summary.calendar.is_some() && summary.chores.is_some());
         assert!(summary.groceries.is_some() && summary.fridge.is_some() && summary.power.is_some());
 
-        world
-            .wall
-            .says(old_pages_but("/alfred", 200, "<html>not json"));
-        until("the board's tiles go", async || {
-            snapshot(&manor).await.summary.unwrap().calendar.is_none()
+        // A page that fails after it was read, says it failed, or never answers: its tiles stay, marked old.
+        world.wall.says(Answer::Pages(old_pages()));
+        until("the dinner is read", async || {
+            snapshot(&manor).await.summary.unwrap().meal.is_some()
         })
         .await;
-        let shown = snapshot(&manor).await;
-        let summary = shown.summary.unwrap();
-        assert_eq!(shown.state, State::Ok);
-        assert!(summary.chores.is_none() && summary.groceries.is_none() && summary.meal.is_some());
+        let good = snapshot(&manor).await.summary.unwrap();
+        for (page, status, body) in [
+            ("/alfred", 200, "<html>not json"),
+            ("/alfred", 200, r#"{"error":"ssh timed out"}"#),
+            ("/kitchen/plan", 0, ""),
+            ("/fridge/summary", 500, "{}"),
+        ] {
+            world.wall.says(Answer::Pages(old_pages()));
+            reaches(&manor, State::Ok).await;
+            world.wall.says(old_pages_but(page, status, body));
+            let kept = reaches(&manor, State::Stale).await.summary.unwrap();
+            assert!(kept.stale, "{page}");
+            assert_eq!(kept.calendar, good.calendar, "{page}");
+            assert_eq!(kept.chores, good.chores, "{page}");
+            assert_eq!(kept.groceries, good.groceries, "{page}");
+            assert_eq!(kept.meal, good.meal, "{page}");
+            assert_eq!(kept.fridge, good.fridge, "{page}");
+        }
+        // And so it stays on disk.
+        let file = std::fs::read_to_string(world.state_file()).unwrap();
+        assert!(
+            file.contains("Dentist") && file.contains("\"stale\":true"),
+            "{file}"
+        );
 
         // Not one page: that is a wall that can't be read, and what was last read stays.
         for (answer, state) in [
@@ -585,6 +622,24 @@ fn a_page_that_fails_costs_only_its_own_tiles() {
             world.wall.says(answer);
             assert_eq!(reaches(&manor, state).await.summary, read.summary);
         }
+    });
+    service.stop();
+}
+
+#[test]
+fn the_board_is_waited_for_longer_than_other_pages() {
+    let world = world!("slow-board");
+    world.wall.says(Answer::Pages(old_pages()));
+    let config = world.config();
+    // More than the other pages are given, and less than three times that.
+    *world.wall.slow.lock().unwrap() = Some(("/alfred", config.timeout * 8 / 5));
+    let service = world.serve(config);
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        let summary = reaches(&manor, State::Ok).await.summary.unwrap();
+        assert!(summary.calendar.is_some() && summary.chores.is_some());
     });
     service.stop();
 }

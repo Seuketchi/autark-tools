@@ -234,7 +234,13 @@ impl Link {
         }
     }
 
-    async fn read(&mut self, config: &Config, address: &str) -> Result<Summary, Failure> {
+    /// One read of `address`. `last` is what was read from it before, if anything.
+    async fn read(
+        &mut self,
+        config: &Config,
+        address: &str,
+        last: Option<Summary>,
+    ) -> Result<Summary, Failure> {
         let (address, token) = (address.to_owned(), self.token.clone());
         let (timeout, https_only) = (config.timeout, config.https_only);
         // A wall that had no summary is asked for one again now and then, for when its server is updated.
@@ -243,7 +249,14 @@ impl Link {
             .is_none_or(|found| found.elapsed() >= config.recheck);
         let reading = blocking::unblock(move || {
             let token = token.as_deref();
-            wall::fetch(&address, token, timeout, https_only, ask_summary)
+            wall::fetch(
+                &address,
+                token,
+                timeout,
+                https_only,
+                ask_summary,
+                last.as_ref(),
+            )
         })
         .await?;
         if reading.old && ask_summary {
@@ -286,7 +299,8 @@ impl Link {
         if !held && let Err(wait) = self.ask(shared, &account).await {
             return wait;
         }
-        let mut read = self.read(config, &account.url).await;
+        let last = shared.lock().snapshot.summary.clone();
+        let mut read = self.read(config, &account.url, last.clone()).await;
         // The account may have another token by now: ask once more before calling it refused.
         if held && matches!(read, Err(Failure::Refused)) {
             let old = self.token.take();
@@ -294,7 +308,7 @@ impl Link {
                 return wait;
             }
             if self.token != old {
-                read = self.read(config, &account.url).await;
+                read = self.read(config, &account.url, last).await;
             }
         }
         match read {
@@ -479,7 +493,8 @@ impl Manor {
         let token = manor_token(&token).map_err(invalid)?.map(str::to_owned);
         let (timeout, https_only) = (config.timeout, config.https_only);
         let read = blocking::unblock(move || {
-            wall::fetch(&address, token.as_deref(), timeout, https_only, true)
+            let token = token.as_deref();
+            wall::fetch(&address, token, timeout, https_only, true, None)
         })
         .await;
         Ok(match read {

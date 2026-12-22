@@ -4,6 +4,7 @@
 //! It asks for `/manor/summary`. A wall whose server has none yet (404) is read from pages it does have (`/alfred`,
 //! `/kitchen/plan`, `/fridge/summary` and `/plug/history`), and asked for its summary again every half hour. Of those
 //! replies only what a tile shows is taken: the board also carries money and logs, which are dropped as they are read.
+//! A page that fails leaves its tiles as they were last read, and the summary says it is stale.
 //!
 //! The wall's address and token are a `manor` account of `autark-accounts`, which hands the token to the program
 //! called `autark-manor` and no other. The wall is asked only while somebody is watching. What it last said is
