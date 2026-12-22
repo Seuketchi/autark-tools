@@ -2,6 +2,8 @@
 //! `autark-accounts`. While it runs it also serves `org.autark.Mail1` for the Island and scripts. `autark-mail daemon` serves it
 //! without a window, which is how the session bus starts it when something asks and the app isn't open.
 
+#[cfg(test)]
+mod add_account_test;
 mod backend;
 mod compose;
 mod drafts;

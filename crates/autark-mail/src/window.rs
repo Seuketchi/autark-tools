@@ -417,6 +417,15 @@ impl Mail {
                 }
             }
         });
+        let weak = Rc::downgrade(&me);
+        glib::spawn_future_local(backend::follow_accounts(move || {
+            // With accounts already here, reloading would take you away from what you are reading.
+            if let Some(me) = weak.upgrade()
+                && me.accounts.borrow().is_empty()
+            {
+                me.load_accounts();
+            }
+        }));
         me.draw_reader();
         me.load_accounts();
         me
@@ -572,20 +581,9 @@ impl Mail {
         self.list.remove_all();
         let add = gtk::Button::with_label("Add account");
         add.add_css_class("primary");
-        let weak = Rc::downgrade(self);
-        add.connect_clicked(move |button| {
-            let Some(me) = weak.upgrade() else { return };
-            button.set_sensitive(false);
-            me.say("Waiting for you to sign in in the browser…", false);
-            glib::spawn_future_local(async move {
-                match blocking::unblock(backend::add_account).await {
-                    Ok(()) => me.load_accounts(),
-                    Err(why) => {
-                        me.say(&why, true);
-                        me.no_accounts();
-                    }
-                }
-            });
+        // Accounts are added in Settings; `follow_accounts` brings the new one here.
+        add.connect_clicked(|_| {
+            autark_common::launch::run_later("mail", &["autark-settings", "accounts"]);
         });
         self.list_state(
             "mail-unread-symbolic",
