@@ -232,6 +232,7 @@ impl Tabs {
     /// An ordinary wheel, which turns one way only, scrolls the strip sideways.
     fn wheel(&self) {
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_name(Some("strip-wheel"));
         let across = self.scroller.hadjustment();
         wheel.connect_scroll(move |wheel, _, by| {
             let step = if wheel.unit() == gdk::ScrollUnit::Surface {

@@ -1157,6 +1157,21 @@ mod tests {
                 label.label()
             );
         }
+        // An ordinary wheel's notch moves the strip sideways.
+        let scroller = window.tabs.strip.first_child().expect("the scroller");
+        let controllers = scroller.observe_controllers();
+        let wheel = (0..controllers.n_items())
+            .filter_map(|at| controllers.item(at).and_downcast::<gtk::EventController>())
+            .find(|controller| controller.name().as_deref() == Some("strip-wheel"))
+            .expect("the strip's wheel");
+        let before = across.value();
+        wheel.emit_by_name::<bool>("scroll", &[&0.0f64, &-1.0f64]);
+        assert_eq!(across.value(), before - 40.0, "one notch back");
+        // A narrower window still shows the current tab.
+        window.window.set_default_size(420, 560);
+        settled();
+        assert!(window.window.width() < 500, "the window did not narrow");
+        assert!(in_sight(8), "the ninth tab, in a narrow window");
         // Moved in the notebook, as a drag moves it, the strip follows.
         let page = window.tabs()[0].clone();
         window.notebook.reorder_child(&page, Some(5));
