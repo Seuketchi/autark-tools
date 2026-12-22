@@ -1,7 +1,8 @@
 //! The island: a solid black notch in the bar's row, at the middle of the top edge. It rests as a small tab; with something
 //! live (music playing, an agent at work, a recording, a keep-awake hold) it is wider and shows a sign at
-//! each end (see [`live`] and [`signs`]); it widens into a strip for a notice or a glance when the pointer is on it, and a
-//! click opens it into a card with pages and quick buttons.
+//! each end (see [`live`] and [`signs`]); it widens into a strip for a notice or a glance when the pointer is on it, with
+//! a line for each live thing and the buttons to pause, stop or skip it, and a click opens it into a card with pages and
+//! quick buttons.
 //!
 //! The decisions are in [`state`] (the three states and the notices), [`live`] (what is live and where its signs go),
 //! [`registry`] (the pages) and [`quick`] (the buttons and Keep awake); [`agents`] is the first page. They hold no
@@ -48,9 +49,9 @@ use crate::mpris::Summary;
 use crate::shared::Shared;
 use autark_common::motion as shared;
 use fader::Fader;
-use live::Live;
+use live::{Act, Kind, Line, Live, Say};
 use pages::grid::Grid;
-use pages::{ModulePage, PageEvent, music};
+use pages::{LiveSign, ModulePage, PageEvent, music};
 use quick::{Action, KeepAwake, Quick};
 use registry::{Page, Registry};
 use signs::Signs;
@@ -73,15 +74,142 @@ struct Core {
 }
 
 impl Core {
-    /// `page`: some page has a sign of its own to show (see `ModulePage::live`).
-    fn live(&self, page: bool) -> Live {
+    /// `pages`: how many pages have a sign of their own to show (see `ModulePage::live`).
+    fn live(&self, pages: usize) -> Live {
         Live {
             recording: self.recording,
-            page,
+            page: pages > 0,
+            other_page: pages > 1,
             media: self.media.present && self.media.playing,
             agents: self.agents.working > 0,
             keep_awake: self.keep.active(),
         }
+    }
+}
+
+/// A button of the strip: hidden with nothing to do, else it does what it says. Made once; what it does follows its line.
+struct ActButton {
+    button: gtk::Button,
+    act: Rc<Cell<Option<Act>>>,
+}
+
+impl ActButton {
+    fn new() -> ActButton {
+        let button = gtk::Button::new();
+        button.add_css_class("island-step");
+        button.set_valign(gtk::Align::Center);
+        button.set_focusable(false);
+        button.set_visible(false);
+        let act: Rc<Cell<Option<Act>>> = Rc::default();
+        button.connect_clicked({
+            let act = act.clone();
+            move |_| {
+                if let Some(act) = act.get() {
+                    perform(act);
+                }
+            }
+        });
+        ActButton { button, act }
+    }
+
+    fn set(&self, act: Option<Act>) {
+        self.act.set(act);
+        if let Some(act) = act
+            && self.button.label().as_deref() != Some(act.label())
+        {
+            self.button.set_label(act.label());
+        }
+        if self.button.is_visible() != act.is_some() {
+            self.button.set_visible(act.is_some());
+        }
+    }
+}
+
+/// A line under the notch's own in the strip: a live thing's words and its button.
+struct StripRow {
+    root: gtk::Box,
+    words: gtk::Label,
+    act: ActButton,
+}
+
+/// The lines under the notch's own, one place for each thing that can be live besides the lead (and one for the lead,
+/// while a notice has its line).
+struct StripRows {
+    root: gtk::Box,
+    rows: [StripRow; 6],
+}
+
+impl StripRows {
+    fn new() -> StripRows {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        root.set_margin_bottom(8);
+        root.set_visible(false);
+        let rows = std::array::from_fn(|_| {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let words = gtk::Label::new(None);
+            words.add_css_class("island-text");
+            words.set_xalign(0.0);
+            words.set_hexpand(true);
+            words.set_max_width_chars(48);
+            words.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            hover_when_cut(&words);
+            let act = ActButton::new();
+            row.append(&words);
+            row.append(&act.button);
+            row.set_visible(false);
+            root.append(&row);
+            StripRow {
+                root: row,
+                words,
+                act,
+            }
+        });
+        StripRows { root, rows }
+    }
+
+    fn show(&self, lines: &[Line]) {
+        for (at, row) in self.rows.iter().enumerate() {
+            let line = lines.get(at);
+            if let Some(line) = line {
+                cut(&row.words, line.kind.cut_in_the_middle());
+                set_label(&row.words, &line.say.words);
+            }
+            row.act.set(line.and_then(|line| line.say.act));
+            row.root.set_visible(line.is_some());
+        }
+        self.root.set_visible(!lines.is_empty());
+    }
+}
+
+/// Words that do not fit on their line are on hover, whole; words that do fit get no tooltip over the line below.
+fn hover_when_cut(label: &gtk::Label) {
+    label.set_has_tooltip(true);
+    label.connect_query_tooltip(|label, _, _, _, tooltip| {
+        let cut = label.layout().is_ellipsized();
+        if cut {
+            tooltip.set_text(Some(&label.label()));
+        }
+        cut
+    });
+}
+
+fn cut(label: &gtk::Label, middle: bool) {
+    let mode = if middle {
+        gtk::pango::EllipsizeMode::Middle
+    } else {
+        gtk::pango::EllipsizeMode::End
+    };
+    if label.ellipsize() != mode {
+        label.set_ellipsize(mode);
+    }
+}
+
+/// What a button of the strip does.
+fn perform(act: Act) {
+    match act {
+        Act::PauseTimer | Act::ResumeTimer | Act::StopStopwatch => pages::timer::perform(act),
+        Act::StopRecording => pages::captures::stop_recording(),
+        Act::Skip => crate::mpris::hub().command(crate::mpris::Command::Next),
     }
 }
 
@@ -137,6 +265,11 @@ struct Ui {
     placed: Cell<bool>,
     signs: Signs,
     text: gtk::Label,
+    /// The button of the notch's own line, and the lines under it (the strip only).
+    head_act: ActButton,
+    strip_rows: StripRows,
+    /// Ticks the time of a recording while its words are shown.
+    record_timer: RefCell<Option<glib::SourceId>>,
     card: Card,
     /// The timer that steps the dot, present only while an agent works.
     pulse: RefCell<pulse::Pulse>,
@@ -268,6 +401,7 @@ fn teardown(ui: &Rc<Ui>) {
         }
     }
     for timer in [
+        &ui.record_timer,
         &ui.hold_timer,
         &ui.pulse_timer,
         &ui.beat_timer,
@@ -336,10 +470,15 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     text.set_max_width_chars(48);
     text.set_hexpand(true);
+    hover_when_cut(&text);
+    let head_act = ActButton::new();
     head.append(&signs.lead);
     head.append(&text);
+    head.append(&head_act.button);
     head.append(&signs.trail);
     content.append(&head);
+    let strip_rows = StripRows::new();
+    content.append(&strip_rows.root);
     // The banner's handlers reach the Island through this, which is filled in once the Island exists.
     let me: Rc<RefCell<std::rc::Weak<Ui>>> = Rc::default();
     let banner = banner::Banners::new(banner::Handlers {
@@ -431,6 +570,9 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
         placed: Cell::new(false),
         signs,
         text,
+        head_act,
+        strip_rows,
+        record_timer: RefCell::new(None),
         card,
         pulse: RefCell::default(),
         pulse_timer: RefCell::new(None),
@@ -943,30 +1085,37 @@ fn render(ui: &Rc<Ui>) {
     // A banner that went keeps its padding until the notch has shrunk round it (see `connect_settled`).
     ui.root
         .set_class("banner", banner.is_some() || ui.banner.leaving());
-    let sign = ui.card.pages.iter().find_map(|(_, page)| page.live());
-    let live = core.live(sign.is_some());
-    if let Some(sign) = &sign {
-        ui.signs.set_page(sign);
+    // Two pages may have a sign at once (a timer and a download).
+    let page_signs: Vec<(&'static str, LiveSign)> = ui
+        .card
+        .pages
+        .iter()
+        .filter_map(|(id, page)| Some((*id, page.live()?)))
+        .take(2)
+        .collect();
+    let live = core.live(page_signs.len());
+    for (at, (_, sign)) in page_signs.iter().enumerate() {
+        ui.signs.set_page(at, sign);
     }
-    let hold = core
-        .keep
-        .text(now)
-        .map(|left| format!("Keeping awake · {left}"));
-    let line = view
-        .notice
-        .clone()
-        .or_else(|| live.text(core.registry.strip_text(), hold));
+    // Buttons and lines are the strip's: the open card has its own controls, and a covered notch takes no click.
+    let in_strip = view.mode == Mode::Strip && !covered;
     // At rest the notch says nothing in words, only with its signs.
-    // While a banner hangs under the head, the strip's own notice still shows there (it expires on its own clock and would
-    // go unseen); the rest of the strip's words wait for the banner to leave.
-    let words = if view.mode == Mode::Rest {
-        None
+    let strip = if view.mode == Mode::Rest {
+        live::Strip::default()
     } else if banner.is_some() {
-        view.notice.as_deref()
+        // While a banner hangs under the head, the strip's own notice still shows there (it expires on its own clock and
+        // would go unseen); the rest of the strip's words wait for the banner to leave.
+        live::strip(Vec::new(), view.notice.as_deref(), false)
     } else {
-        line.as_deref()
+        let lines = live.lines(|kind| say(&core, &page_signs, kind, in_strip, now));
+        live::strip(lines, view.notice.as_deref(), ui.pointer_in.get())
     };
-    set_words(ui, words.unwrap_or(""));
+    cut(&ui.text, strip.middle);
+    set_words(ui, &strip.words);
+    ui.head_act.set(strip.act.filter(|_| in_strip));
+    ui.strip_rows.show(if in_strip { &strip.rows } else { &[] });
+    let acting = in_strip && (strip.act.is_some() || !strip.rows.is_empty());
+    set_record_timer(ui, live.recording && in_strip);
     ui.root.set_class("live", live.any());
     ui.signs.apply(&live.slots());
     if live.media {
@@ -1003,9 +1152,9 @@ fn render(ui: &Rc<Ui>) {
     drop(core);
     // Covered, the notch stays small and unseen, so that the strip at the top is all that listens.
     if covered {
-        place(ui, Mode::Rest, false);
+        place(ui, Mode::Rest, false, false);
     } else {
-        place(ui, view.mode, banner.is_some());
+        place(ui, view.mode, banner.is_some(), acting);
     }
     if ui.hold_told.replace(Some(holding)) != Some(holding) {
         for (_, page) in &ui.card.pages {
@@ -1013,6 +1162,71 @@ fn render(ui: &Rc<Ui>) {
         }
     }
     set_hold_timer(ui, state::hold_timer_needed(holding, view.mode));
+}
+
+/// What a live thing says in the strip, and its action. A recording's time is said only in the strip (`timed`), where it
+/// is kept up to date.
+fn say(
+    core: &Core,
+    page_signs: &[(&'static str, LiveSign)],
+    kind: Kind,
+    timed: bool,
+    now: Instant,
+) -> Option<Say> {
+    let page = |at: usize| {
+        page_signs.get(at).map(|(id, sign)| Say {
+            words: sign.text.clone(),
+            act: (*id == pages::timer::PAGE)
+                .then(pages::timer::strip_act)
+                .flatten(),
+        })
+    };
+    let plain = |words: Option<String>| words.map(|words| Say { words, act: None });
+    match kind {
+        Kind::Recording => Some(Say {
+            words: if timed {
+                pages::captures::recording_words()
+            } else {
+                "Recording".to_owned()
+            },
+            act: Some(Act::StopRecording),
+        }),
+        Kind::Page => page(0),
+        Kind::OtherPage => page(1),
+        Kind::Media => core.registry.glance(music::PAGE).map(|words| Say {
+            words,
+            act: (core.media.can_control && core.media.can_next).then_some(Act::Skip),
+        }),
+        Kind::Agents => plain(core.registry.glance(agents::PAGE)),
+        Kind::KeepAwake => plain(
+            core.keep
+                .text(now)
+                .map(|left| format!("Keeping awake · {left}")),
+        ),
+    }
+}
+
+/// The time of a recording changes each second in the strip: a timer then, and none otherwise.
+fn set_record_timer(ui: &Rc<Ui>, needed: bool) {
+    let mut timer = ui.record_timer.borrow_mut();
+    match pulse::transition(timer.is_some(), needed) {
+        Some(pulse::Change::Start) => {
+            let weak = Rc::downgrade(ui);
+            *timer = Some(glib::timeout_add_local(Duration::from_secs(1), move || {
+                let Some(ui) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                render(&ui);
+                glib::ControlFlow::Continue
+            }));
+        }
+        Some(pulse::Change::Stop) => {
+            if let Some(id) = timer.take() {
+                id.remove();
+            }
+        }
+        None => {}
+    }
 }
 
 /// Puts the surface that catches a click outside over the screen while a card is open, and takes it away when it has closed.
@@ -1175,13 +1389,25 @@ fn set_words(ui: &Rc<Ui>, words: &str) {
 
 /// The padding of the notch's content while it shows a banner (island.css: `.island-stage.banner .island-content`).
 const BANNER_PAD: i32 = 14;
+/// The strip's padding at each side (island.css: `.island-stage.strip .island-content`); the notch at rest has less.
+const STRIP_PAD: i32 = 12;
+/// The strip's width while it has a button or lines under it: words and a button do not fit in [`motion::STRIP_WIDTH`].
+const ACTING_WIDTH: f64 = 380.0;
 
 /// Sends the stage to the size of `mode`, with the satellites out for the open card. The first call only places it.
-fn place(ui: &Ui, mode: Mode, banner: bool) {
+fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool) {
     let width = if banner {
         banner::WIDTH
     } else {
-        motion::width_of(mode)
+        let usual = if acting {
+            ACTING_WIDTH
+        } else {
+            motion::width_of(mode)
+        };
+        // Never narrower than the signs: the head's two gaps and the content's padding go with them.
+        usual.max(f64::from(
+            ui.signs.width() + 2 * ui.head.spacing() + 2 * STRIP_PAD,
+        ))
     };
     let height = if mode == Mode::Expanded {
         // The card at the width it opens to (the padding is the content's own).
@@ -1189,14 +1415,19 @@ fn place(ui: &Ui, mode: Mode, banner: bool) {
         f64::from(natural.max(ui.floor.get()))
     } else {
         let (_, natural, _, _) = ui.head.measure(gtk::Orientation::Vertical, -1);
-        // A banner hangs under the head, at the width it takes (the padding is the content's own).
+        // The strip's lines and a banner hang under the head, at the width they take (the padding is the content's own).
+        let lines = ui
+            .strip_rows
+            .root
+            .measure(gtk::Orientation::Vertical, width as i32 - 2 * STRIP_PAD)
+            .1;
         let under = if banner {
             let inner = width as i32 - 2 * BANNER_PAD;
             ui.banner.root.measure(gtk::Orientation::Vertical, inner).1 + BANNER_PAD
         } else {
             0
         };
-        f64::from(natural + under)
+        f64::from(natural + lines + under)
     };
     let size = motion::Size::new(width, height);
     if !ui.placed.replace(true) {
