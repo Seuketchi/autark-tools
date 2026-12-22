@@ -32,6 +32,8 @@ pub struct Config {
     /// After a failure the wait starts here and doubles up to `longest_retry`.
     pub first_retry: Duration,
     pub longest_retry: Duration,
+    /// How long a wall without `/manor/summary` is read from its old pages before it is asked for again.
+    pub recheck: Duration,
     pub state_file: PathBuf,
     /// Off only in tests, whose wall is plain HTTP on this computer.
     pub https_only: bool,
@@ -44,6 +46,7 @@ impl Default for Config {
             timeout: Duration::from_secs(10),
             first_retry: Duration::from_secs(1),
             longest_retry: Duration::from_secs(15 * 60),
+            recheck: Duration::from_secs(30 * 60),
             state_file: cache::path(),
             https_only: true,
         }
@@ -151,6 +154,8 @@ struct Link {
     asked: Option<(String, String, Auth)>,
     token: Option<String>,
     failures: u32,
+    /// When the wall was last found to have no `/manor/summary`.
+    no_summary: Option<Instant>,
 }
 
 /// Why the token wasn't given: what to show, and how long to wait.
@@ -188,9 +193,11 @@ impl Link {
         wait
     }
 
+    /// Forgets the token, and with it what was learnt of the wall it was for.
     fn forget_token(&mut self) {
         self.asked = None;
         self.token = None;
+        self.no_summary = None;
     }
 
     /// Asks for `account`'s token. When none is given, says why in the snapshot and returns the wait.
@@ -227,11 +234,22 @@ impl Link {
         }
     }
 
-    async fn read(&self, config: &Config, address: &str) -> Result<Summary, Failure> {
+    async fn read(&mut self, config: &Config, address: &str) -> Result<Summary, Failure> {
         let (address, token) = (address.to_owned(), self.token.clone());
         let (timeout, https_only) = (config.timeout, config.https_only);
-        blocking::unblock(move || wall::fetch(&address, token.as_deref(), timeout, https_only))
-            .await
+        // A wall that had no summary is asked for one again now and then, for when its server is updated.
+        let ask_summary = self
+            .no_summary
+            .is_none_or(|found| found.elapsed() >= config.recheck);
+        let reading = blocking::unblock(move || {
+            let token = token.as_deref();
+            wall::fetch(&address, token, timeout, https_only, ask_summary)
+        })
+        .await?;
+        if reading.old && ask_summary {
+            self.no_summary = Some(Instant::now());
+        }
+        Ok(reading.summary)
     }
 
     /// One read of the wall. Returns how long to wait before the next.
@@ -460,9 +478,10 @@ impl Manor {
         let address = tested_address(&address, config.https_only).map_err(invalid)?;
         let token = manor_token(&token).map_err(invalid)?.map(str::to_owned);
         let (timeout, https_only) = (config.timeout, config.https_only);
-        let read =
-            blocking::unblock(move || wall::fetch(&address, token.as_deref(), timeout, https_only))
-                .await;
+        let read = blocking::unblock(move || {
+            wall::fetch(&address, token.as_deref(), timeout, https_only, true)
+        })
+        .await;
         Ok(match read {
             Ok(_) => "reachable",
             Err(Failure::Refused) => "refused",

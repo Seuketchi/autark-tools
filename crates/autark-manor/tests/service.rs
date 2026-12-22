@@ -43,6 +43,8 @@ enum Answer {
     HangUp,
     /// Keeps the connection open and says nothing.
     Silence,
+    /// Each path its own status and body; 404 for any other.
+    Pages(Vec<(&'static str, u16, String)>),
 }
 
 #[derive(Clone)]
@@ -82,6 +84,14 @@ impl Wall {
             .unwrap()
             .push(String::from_utf8_lossy(&head).into_owned());
         let mut answer = self.answer.lock().unwrap().clone();
+        if let Answer::Pages(pages) = answer {
+            let head = String::from_utf8_lossy(&head);
+            let asked = path(&head);
+            answer = pages.into_iter().find(|(path, ..)| *path == asked).map_or(
+                Answer::Reply(404, "not found".to_owned()),
+                |(_, status, body)| Answer::Reply(status, body),
+            );
+        }
         if let Answer::Only(token) = answer {
             answer = if sent(&head, token) {
                 Answer::Reply(200, SUMMARY.to_owned())
@@ -98,7 +108,7 @@ impl Wall {
                     body.len()
                 );
             }
-            Answer::Only(_) | Answer::HangUp => {}
+            Answer::Only(_) | Answer::Pages(_) | Answer::HangUp => {}
             Answer::Silence => held.push(stream),
         }
     }
@@ -110,6 +120,58 @@ impl Wall {
     fn asked(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
+
+    /// How often `wanted` has been asked for.
+    fn asked_for(&self, wanted: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|head| path(head) == wanted).count()
+    }
+}
+
+/// The path, with its query, of the request with this head.
+fn path(head: &str) -> &str {
+    head.split(' ').nth(1).unwrap_or_default()
+}
+
+/// What a wall without `/manor/summary` is asked for.
+const PAGES: [&str; 5] = [
+    "/alfred",
+    "/kitchen/plan",
+    "/fridge/summary",
+    "/plug/history?h=1",
+    "/plug/history?h=24",
+];
+
+/// The recorded pages of such a wall, with its events still to come and its plug's log ending now.
+fn old_pages() -> Vec<(&'static str, u16, String)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let log = format!(r#"{{"points":[[{now},61.5]]}}"#);
+    let board = include_str!("fixtures/alfred.json")
+        .replace("\"2026-", "\"2099-")
+        // The one that is over stays over.
+        .replace("2099-12-21", "2000-12-21");
+    [
+        board,
+        include_str!("fixtures/kitchen-plan.json").to_owned(),
+        include_str!("fixtures/fridge-summary.json").to_owned(),
+        log.clone(),
+        log,
+    ]
+    .into_iter()
+    .zip(PAGES)
+    .map(|(body, path)| (path, 200, body))
+    .collect()
+}
+
+/// `old_pages` with the reply at `path` changed.
+fn old_pages_but(path: &str, status: u16, body: &str) -> Answer {
+    let mut pages = old_pages();
+    let page = pages.iter_mut().find(|page| page.0 == path).unwrap();
+    (page.1, page.2) = (status, body.to_owned());
+    Answer::Pages(pages)
 }
 
 /// Whether the request with this head carried `token`.
@@ -261,6 +323,7 @@ impl World {
             timeout: Duration::from_millis(500),
             first_retry: Duration::from_millis(50),
             longest_retry: Duration::from_millis(300),
+            recheck: Duration::from_secs(60),
             state_file: self.state_file(),
             https_only: false,
         }
@@ -420,6 +483,160 @@ fn a_watched_manor_gives_a_trimmed_snapshot_and_money_is_never_on_disk() {
                 "{request}"
             );
         }
+    });
+    service.stop();
+}
+
+#[test]
+fn a_wall_without_a_summary_is_read_from_its_old_pages() {
+    let world = world!("old-wall");
+    world.wall.says(Answer::Pages(old_pages()));
+    let service = world.serve(world.config());
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        let mut changes = manor.receive_changed().await.unwrap();
+        manor.watch().await.unwrap();
+        let shown = reaches(&manor, State::Ok).await;
+        assert!(shown.problem.is_empty());
+        let summary = shown.summary.unwrap();
+        let calendar = summary.calendar.unwrap();
+        assert_eq!(calendar.len(), 3);
+        assert_eq!(calendar[0].title, "Holiday");
+        let chores = summary.chores.unwrap();
+        assert_eq!(chores.list.unwrap()[1].title, "Laundry");
+        assert!(chores.done.is_some() && chores.total.is_some());
+        assert_eq!(summary.groceries.unwrap()[0].title, "Rice");
+        assert!(summary.meal.unwrap().dinner.unwrap().starts_with("Soup "));
+        let fridge = summary.fridge.unwrap();
+        assert_eq!((fridge.duty, fridge.running), (Some(40.0), Some(true)));
+        assert_eq!(summary.power.unwrap().watts, Some(61.5));
+
+        // The board's money and logs are nowhere: not signalled, not handed out, not on disk.
+        let signal = changes.next().await.unwrap();
+        let said = manor.snapshot().await.unwrap();
+        until("it is on disk", async || world.state_file().exists()).await;
+        let file = std::fs::read_to_string(world.state_file()).unwrap();
+        for text in [signal.args().unwrap().snapshot, &said, &file] {
+            for dropped in [
+                "private", "987654", "ledger", "finances", "logs", "peso", TOKEN,
+            ] {
+                assert!(!text.contains(dropped), "{dropped} in {text}");
+            }
+        }
+
+        // Read again and again, and the summary is not asked for each time. Only these are asked, to read.
+        until("it reads again", async || {
+            world.wall.asked_for("/alfred") >= 3
+        })
+        .await;
+        assert_eq!(world.wall.asked_for("/manor/summary"), 1);
+        for request in world.wall.requests.lock().unwrap().iter() {
+            assert!(request.starts_with("GET "), "{request}");
+            let asked = path(request);
+            assert!(
+                asked == "/manor/summary" || PAGES.contains(&asked),
+                "{request}"
+            );
+            assert!(sent(request, TOKEN), "{request}");
+        }
+
+        // Test tries it the same way, and no token is fine.
+        let wall = world.wall.address.clone();
+        assert_eq!(manor.test(&wall, "").await.unwrap(), "reachable");
+    });
+    service.stop();
+}
+
+#[test]
+fn a_page_that_fails_costs_only_its_own_tiles() {
+    let world = world!("one-page");
+    world.wall.says(old_pages_but("/kitchen/plan", 500, "{}"));
+    let service = world.serve(world.config());
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        let summary = reaches(&manor, State::Ok).await.summary.unwrap();
+        assert_eq!(summary.meal, None);
+        assert!(summary.calendar.is_some() && summary.chores.is_some());
+        assert!(summary.groceries.is_some() && summary.fridge.is_some() && summary.power.is_some());
+
+        world
+            .wall
+            .says(old_pages_but("/alfred", 200, "<html>not json"));
+        until("the board's tiles go", async || {
+            snapshot(&manor).await.summary.unwrap().calendar.is_none()
+        })
+        .await;
+        let shown = snapshot(&manor).await;
+        let summary = shown.summary.unwrap();
+        assert_eq!(shown.state, State::Ok);
+        assert!(summary.chores.is_none() && summary.groceries.is_none() && summary.meal.is_some());
+
+        // Not one page: that is a wall that can't be read, and what was last read stays.
+        for (answer, state) in [
+            (Answer::HangUp, State::Offline),
+            (Answer::Reply(401, "{}".to_owned()), State::Refused),
+        ] {
+            world.wall.says(Answer::Pages(old_pages()));
+            world.accounts_changed().await;
+            let read = reaches(&manor, State::Ok).await;
+            world.wall.says(answer);
+            assert_eq!(reaches(&manor, state).await.summary, read.summary);
+        }
+    });
+    service.stop();
+}
+
+#[test]
+fn a_summary_that_appears_later_is_used() {
+    let world = world!("deployed");
+    world.wall.says(Answer::Pages(old_pages()));
+    let mut config = world.config();
+    config.recheck = Duration::from_millis(500);
+    let service = world.serve(config);
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        reaches(&manor, State::Ok).await;
+
+        let mut pages = old_pages();
+        pages.push(("/manor/summary", 200, SUMMARY.to_owned()));
+        world.wall.says(Answer::Pages(pages));
+        until("the summary is read", async || {
+            let summary = snapshot(&manor).await.summary.unwrap();
+            summary.meal.unwrap().dinner.as_deref() == Some("Adobo")
+        })
+        .await;
+        let old = world.wall.asked_for("/alfred");
+        let asked = world.wall.asked_for("/manor/summary");
+        until("it reads again", async || {
+            world.wall.asked_for("/manor/summary") >= asked + 2
+        })
+        .await;
+        assert_eq!(world.wall.asked_for("/alfred"), old);
+    });
+    service.stop();
+}
+
+#[test]
+fn another_address_is_asked_for_its_summary_at_once() {
+    let world = world!("moved");
+    world.wall.says(Answer::Pages(old_pages()));
+    let service = world.serve(world.config());
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        reaches(&manor, State::Ok).await;
+
+        // The account's address changes, and no signal says so.
+        let other = Wall::start();
+        *world.accounts.address.lock().unwrap() = Some(other.address.clone());
+        until("the other wall is read", async || other.asked() > 0).await;
+        assert_eq!(path(&other.requests.lock().unwrap()[0]), "/manor/summary");
     });
     service.stop();
 }
@@ -767,7 +984,6 @@ fn test_tries_an_address_and_token_once_and_keeps_nothing() {
             (Answer::Reply(401, "{}".to_owned()), "refused"),
             (Answer::Reply(403, "{}".to_owned()), "refused"),
             (Answer::Reply(500, "{}".to_owned()), "offline"),
-            (Answer::Reply(404, "{}".to_owned()), "offline"),
             (Answer::Reply(200, "not json".to_owned()), "offline"),
             (Answer::HangUp, "offline"),
         ] {
@@ -776,6 +992,12 @@ fn test_tries_an_address_and_token_once_and_keeps_nothing() {
             assert_eq!(tried(TOKEN).await, word);
             assert_eq!(world.wall.asked(), asked + 1);
         }
+
+        // No summary, and none of the old pages either.
+        world.wall.says(Answer::Reply(404, "{}".to_owned()));
+        let asked = world.wall.asked();
+        assert_eq!(tried(TOKEN).await, "offline");
+        assert_eq!(world.wall.asked(), asked + 1 + PAGES.len());
 
         // A wall that never answers is given up on, and the service answers others meanwhile.
         world.wall.says(Answer::Silence);

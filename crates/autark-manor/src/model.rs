@@ -117,13 +117,13 @@ pub struct Power {
     pub hourly_w: Option<Vec<Option<f64>>>,
 }
 
-const EVENTS: usize = 3;
+pub(crate) const EVENTS: usize = 3;
 /// The most chores or groceries kept, and the longest text.
-const ITEMS: usize = 100;
+pub(crate) const ITEMS: usize = 100;
 const LETTERS: usize = 200;
 
 /// Words from the wall, or a number as words: short, on one line, with nothing that reorders the text around it.
-fn words(value: &Value) -> Option<String> {
+pub(crate) fn words(value: &Value) -> Option<String> {
     let text = match value {
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
@@ -140,7 +140,7 @@ fn words(value: &Value) -> Option<String> {
 }
 
 /// The first `most` entries of an array that `read` makes something of; none if it isn't an array.
-fn list<T>(value: &Value, read: fn(&Value) -> Option<T>, most: usize) -> Option<Vec<T>> {
+pub(crate) fn list<T>(value: &Value, read: fn(&Value) -> Option<T>, most: usize) -> Option<Vec<T>> {
     Some(
         value
             .as_array()?
@@ -151,19 +151,19 @@ fn list<T>(value: &Value, read: fn(&Value) -> Option<T>, most: usize) -> Option<
     )
 }
 
-fn yes(value: &Value) -> bool {
+pub(crate) fn yes(value: &Value) -> bool {
     value.as_bool().unwrap_or(false)
 }
 
 /// Unix seconds, whole or not.
-fn seconds(value: &Value) -> Option<i64> {
+pub(crate) fn seconds(value: &Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_f64().map(|seconds| seconds as i64))
 }
 
 /// A chore or grocery from a bare string or an object; none without a title.
-fn item(value: &Value) -> Option<Item> {
+pub(crate) fn item(value: &Value) -> Option<Item> {
     let title = words(value).or_else(|| {
         ["title", "name", "text"]
             .iter()
@@ -179,7 +179,7 @@ fn item(value: &Value) -> Option<Item> {
     })
 }
 
-fn event(value: &Value) -> Option<Event> {
+pub(crate) fn event(value: &Value) -> Option<Event> {
     Some(Event {
         date: words(&value["date"])?,
         time: words(&value["time"]),
