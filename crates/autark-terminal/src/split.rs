@@ -383,7 +383,10 @@ impl Splits {
         if self.read(|state| state.tree.leaves().len() < 2 || !state.tree.contains(terminal)) {
             return false;
         }
-        self.unzoom();
+        // A hidden pane can go and leave a zoomed one as it is, while there is still a pane for it to be zoomed over.
+        if self.read(|state| state.current == *terminal || state.tree.leaves().len() == 2) {
+            self.unzoom();
+        }
         let line = self.change(|state| {
             if let Some(next) = state.tree.remove(terminal)
                 && state.current == *terminal

@@ -207,11 +207,8 @@ impl Window {
                 // Once the page is up, its own pane gets the keys, not the first one GTK finds, nor the tab's label.
                 let this = this.clone();
                 glib::idle_add_local_once(move || {
-                    if this.current().as_ref() == Some(&terminal)
-                        && gtk::prelude::GtkWindowExt::focus(&this.window)
-                            .is_none_or(|focus| !focus.is_ancestor(&this.search_bar))
-                    {
-                        terminal.grab_focus();
+                    if this.current().as_ref() == Some(&terminal) {
+                        this.hand_keys(&terminal);
                     }
                 });
             }
@@ -226,7 +223,11 @@ impl Window {
         });
         this.search.connect_search_changed({
             let this = this.clone();
-            move |entry| this.search_for(&entry.text())
+            move |_| {
+                if let Some(terminal) = this.set_search() {
+                    terminal.search_find_next();
+                }
+            }
         });
         // Enter finds the next one, as Ctrl+G does.
         this.search.connect_activate({
@@ -580,7 +581,7 @@ impl Window {
         }
         self.retitle(&splits);
         if self.current_tab().as_ref() == Some(&splits) {
-            splits.current().grab_focus();
+            self.hand_keys(&splits.current());
         }
     }
 
@@ -594,6 +595,16 @@ impl Window {
         if self.notebook.n_pages() == 0 {
             self.window.close();
         } else if let Some(terminal) = self.current() {
+            self.hand_keys(&terminal);
+        }
+    }
+
+    /// Gives a pane the keys that nobody asked to move: not while they are in the search bar, or what is being typed
+    /// there would go on into a shell.
+    fn hand_keys(&self, terminal: &Terminal) {
+        if gtk::prelude::GtkWindowExt::focus(&self.window)
+            .is_none_or(|focus| !focus.is_ancestor(&self.search_bar))
+        {
             terminal.grab_focus();
         }
     }
@@ -606,22 +617,24 @@ impl Window {
         }
     }
 
-    fn search_for(&self, text: &str) {
-        let Some(terminal) = self.current() else {
-            return;
-        };
-        if text.is_empty() {
+    /// Gives the current pane the entry's text to look for, and returns it. The other panes drop theirs, so that none
+    /// keeps a text the entry no longer says.
+    fn set_search(&self) -> Option<Terminal> {
+        for terminal in self.terminals() {
             terminal.search_set_regex(None, 0);
-            return;
         }
-        match vte::Regex::for_search(&glib::Regex::escape_string(text), SEARCH_FLAGS) {
-            Ok(regex) => {
-                terminal.search_set_regex(Some(&regex), 0);
-                terminal.search_set_wrap_around(true);
-                terminal.search_find_next();
+        let terminal = self.current()?;
+        let text = self.search.text();
+        if !text.is_empty() {
+            match vte::Regex::for_search(&glib::Regex::escape_string(&text), SEARCH_FLAGS) {
+                Ok(regex) => {
+                    terminal.search_set_regex(Some(&regex), 0);
+                    terminal.search_set_wrap_around(true);
+                }
+                Err(error) => eprintln!("autark-terminal: search: {error}"),
             }
-            Err(error) => eprintln!("autark-terminal: search: {error}"),
         }
+        Some(terminal)
     }
 
     /// The next match, or the one before, in the current pane.
@@ -631,7 +644,7 @@ impl Window {
         };
         // The keys may have moved to a pane the search hasn't reached.
         if terminal.search_get_regex().is_none() {
-            self.search_for(&self.search.text());
+            self.set_search();
         }
         if next {
             terminal.search_find_next();
@@ -837,6 +850,15 @@ mod tests {
         }
     }
 
+    /// Lets GTK and the shells get on with what they were given.
+    fn settled() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400) {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The one application of the display tests, which all run on one thread: a second would claim the same path on the bus.
     fn app() -> gtk::Application {
         thread_local!(static APP: std::cell::OnceCell<gtk::Application> = const { std::cell::OnceCell::new() });
@@ -929,14 +951,6 @@ mod tests {
             let number = |text: &str| text.parse::<i64>().expect("a number");
             (number(rows), number(columns))
         };
-        let settled = || {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(400) {
-                glib::MainContext::default().iteration(false);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-
         let first = window.current().expect("a pane");
         ready(&first);
         settled();
@@ -1004,5 +1018,123 @@ mod tests {
             tab::groups(&third).is_none()
         });
         std::fs::remove_dir_all(out).expect("tidied");
+    }
+
+    /// A window with two panes side by side, their shells up.
+    fn two_panes(app: &gtk::Application) -> (Rc<Window>, Terminal, Terminal) {
+        let window = Window::new(app, None, None);
+        window.window.present();
+        let first = window.current().expect("a pane");
+        settled();
+        window.act(Action::Split(Axis::Across));
+        let second = window.current().expect("a pane");
+        until("both shells start", || {
+            tab::groups(&first).is_some() && tab::groups(&second).is_some()
+        });
+        settled();
+        (window, first, second)
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_shell_that_ends_leaves_the_keys_in_the_search_bar() {
+        let (window, _, second) = two_panes(&app());
+        window.act(Action::Split(Axis::Down));
+        let third = window.current().expect("a pane");
+        window.new_tab(None, None);
+        let other = window.current().expect("a pane");
+        until("the shells start", || {
+            tab::groups(&third).is_some() && tab::groups(&other).is_some()
+        });
+        window.notebook.set_current_page(Some(0));
+        settled();
+        window.act(Action::Search);
+        settled();
+        let searching = || {
+            gtk::prelude::GtkWindowExt::focus(&window.window)
+                .is_some_and(|focus| focus.is_ancestor(&window.search_bar))
+        };
+        assert!(searching());
+
+        second.feed_child(b"exit\n");
+        until("another pane goes", || window.terminals().len() == 3);
+        settled();
+        assert!(searching(), "another pane of the tab ended");
+        other.feed_child(b"exit\n");
+        until("another tab goes", || window.notebook.n_pages() == 1);
+        settled();
+        assert!(searching(), "another tab ended");
+        third.feed_child(b"exit\n");
+        until("the current pane goes", || window.terminals().len() == 1);
+        settled();
+        assert!(searching(), "the current pane ended");
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_pane_searched_before_looks_for_what_the_entry_says_now() {
+        let (window, first, second) = two_panes(&app());
+        for terminal in [&first, &second] {
+            terminal.feed(b"\r\nneedle haystack\r\nHayStack\r\n");
+        }
+        let selected = |terminal: &Terminal| terminal.text_selected(vte::Format::Text);
+        let type_in_search = |pane: &Terminal, text: &str| {
+            pane.grab_focus();
+            window.act(Action::Search);
+            window.search.set_text(text);
+            settled();
+        };
+        type_in_search(&first, "needle");
+        assert_eq!(selected(&first).as_deref(), Some("needle"));
+        type_in_search(&second, "haystack");
+        // One of the two, the search not minding the case: which of them shows how far it went.
+        let reached = selected(&second).expect("a match");
+        assert!(reached.eq_ignore_ascii_case("haystack"), "{reached}");
+        first.grab_focus();
+        first.unselect_all();
+        window.find(true);
+        assert_eq!(
+            selected(&first).as_deref(),
+            Some(reached.as_str()),
+            "the new text, and one step"
+        );
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_shell_that_ends_in_a_hidden_pane_leaves_the_zoom() {
+        let (window, first, second) = two_panes(&app());
+        window.act(Action::Split(Axis::Down));
+        let third = window.current().expect("a pane");
+        until("a shell starts", || tab::groups(&third).is_some());
+        window.act(Action::ZoomPane);
+        settled();
+        let whole = third.column_count();
+
+        first.feed_child(b"exit\n");
+        until("the hidden pane goes", || window.terminals().len() == 2);
+        settled();
+        let hidden = |terminal: &Terminal| {
+            !Pane::of(terminal)
+                .expect("a pane")
+                .overlay
+                .is_child_visible()
+        };
+        assert!(hidden(&second), "the zoom was dropped");
+        assert_eq!(third.column_count(), whole);
+        // With no other pane left there is nothing to be zoomed over.
+        second.feed_child(b"exit\n");
+        until("the last hidden pane goes", || {
+            window.terminals().len() == 1
+        });
+        window.act(Action::Split(Axis::Across));
+        settled();
+        assert!(!hidden(&third));
+        window.closing.set(true);
+        window.window.close();
     }
 }
