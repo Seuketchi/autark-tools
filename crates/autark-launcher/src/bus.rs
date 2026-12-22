@@ -6,6 +6,9 @@
 //! - `Pin(s id, b pinned)`, `Delete(s id)`: change one entry.
 //! - `Clear()`: deletes every entry that is not pinned.
 //! - `Paused() -> b`, `SetPaused(b paused)`: whether new copies are left out of the history. It lasts past a restart.
+//! - `Selection() -> (t number, b private)`: which copy is on the clipboard, counted since the launcher started, and
+//!   whether it was made in a password manager's window. The history leaves such a copy out though it carries no mark;
+//!   this is for a program that sees only the marks (clipsend). It fails when the clipboard is not watched.
 //! - signal `Changed()`: the history changed (a copy, a pin, a delete, a pause); call `List` again.
 //!
 //! The history lives on the launcher's main thread, while zbus answers calls on a thread of its own. A call is
@@ -92,6 +95,8 @@ pub enum Request {
     /// Answered `true` or `false`.
     Paused(Reply),
     SetPaused(bool, Reply),
+    /// Answered with the selection's number, a space, and `true` or `false`.
+    Selection(Reply),
 }
 
 /// What answers a [`Request`], on the main thread.
@@ -153,6 +158,14 @@ impl Clipboard1 {
             .map(drop)
     }
 
+    async fn selection(&self) -> zbus::fdo::Result<(u64, bool)> {
+        let answer = self.ask(Request::Selection).await?;
+        answer
+            .split_once(' ')
+            .and_then(|(number, private)| Some((number.parse().ok()?, private.parse().ok()?)))
+            .ok_or_else(|| zbus::fdo::Error::Failed(format!("not an answer: {answer}")))
+    }
+
     /// The history changed; call `List` again.
     #[zbus(signal)]
     async fn changed(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
@@ -190,12 +203,18 @@ impl Notifier {
 
 /// Takes the name and serves the calls on the main context, answering them with `handle` (on the main thread). A failure
 /// to get the name is only printed, since the launcher works without it.
+///
+/// A limit: nobody can take the name from a running launcher, but a program that takes it while none runs (during a
+/// restart, say) keeps it, and answers in the launcher's place.
 pub fn serve(notifier: &Notifier, handle: impl Fn(Request) + 'static) {
     HANDLER.with_borrow_mut(|handler| *handler = Some(Rc::new(handle)));
     let link = notifier.0.clone();
     glib::spawn_future_local(async move {
         let connection = zbus::connection::Builder::session()
             .name(NAME)
+            // Nobody else gets to say that a password is none.
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
             .serve_at(PATH, Clipboard1)
             .build()
             .await;

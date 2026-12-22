@@ -162,6 +162,8 @@ struct Launcher {
     pointer: RefCell<Pointer>,
     /// What the clipboard thread has handed over and the main loop has not taken yet.
     copies: RefCell<Option<Arc<clipboard::Inbox<clipboard::Change>>>>,
+    /// Asks the clipboard thread what is on the clipboard.
+    selection: clipboard::Selection,
     /// Which history entry is on the clipboard, for when it is cleared.
     held: RefCell<clipboard::Held>,
     /// Shared with the clipboard thread: while set, copies are not read.
@@ -289,6 +291,7 @@ impl Launcher {
             frost: Cell::new(false),
             pointer: RefCell::default(),
             copies: RefCell::default(),
+            selection: clipboard::Selection::default(),
             held: RefCell::new(clipboard::Held::open(clipboard::held_file())),
             paused: paused.clone(),
             expiry: RefCell::default(),
@@ -339,7 +342,7 @@ impl Launcher {
         });
         // What's copied arrives from a thread of its own, which wakes the main loop when there is something: no
         // timer looks for it meanwhile.
-        let copies = clipboard::watch_clips(paused, || {
+        let copies = clipboard::watch_clips(paused, launcher.selection.clone(), || {
             glib::MainContext::default().invoke(|| {
                 if let Some(launcher) = CLIPPED.with(|clipped| clipped.borrow().upgrade()) {
                     launcher.take_copies();
@@ -462,8 +465,8 @@ impl Launcher {
         launcher
     }
 
-    /// Takes what the clipboard thread handed over: a batch, of which only the latest copy is cleaned (an older one
-    /// is no longer on the clipboard). A copy the clipboard is cleared of soon after is forgotten; one held when its app
+    /// Takes what the clipboard thread handed over: a batch, of which only the latest copy is cleaned (an older one is
+    /// no longer on the clipboard). A copy the clipboard is cleared of soon after is forgotten; one held when its app
     /// closes is put back on it from the history, as is one that goes later without a word on why. One that is cleared
     /// while its app is open is not.
     fn take_copies(self: &Rc<Self>) {
@@ -865,6 +868,12 @@ impl Launcher {
         use bus::Request;
         let nothing = |done: Result<(), String>| done.map(|()| String::new());
         let (reply, answer, changes) = match request {
+            // The clipboard thread answers this one.
+            Request::Selection(reply) => {
+                return self
+                    .selection
+                    .ask(|number, private| reply.send(Ok(format!("{number} {private}"))));
+            }
             Request::List(reply) => (reply, Ok(self.clips.borrow().listing()), false),
             Request::Paused(reply) => (reply, Ok(self.clips.borrow().paused().to_string()), false),
             Request::SetPaused(paused, reply) => (reply, nothing(self.set_paused(paused)), true),
