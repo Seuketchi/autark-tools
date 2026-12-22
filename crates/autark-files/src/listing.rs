@@ -26,7 +26,7 @@ use gtk::{gio, glib};
 use crate::entry::{self, Entry};
 use crate::menus::Ctx;
 use crate::nav::Location;
-use crate::window::Window;
+use crate::window::{Mode, Window};
 use crate::{drives, inbox, recents, search, tidy, views};
 
 /// What Undo in the status bar does.
@@ -962,6 +962,16 @@ pub fn show_counts(win: &Window) {
     win.part::<Part>().undo.take();
     win.empty
         .show(&win.location.borrow(), !win.search.text().is_empty(), total);
+    if let Mode::Pick(pick) = &win.mode {
+        // An empty folder's hint is to drop or paste files in it, which a window that picks can't.
+        if win.folder().is_some()
+            && win.search.text().is_empty()
+            && let Some(hint) = win.empty.root.last_child()
+        {
+            hint.set_visible(false);
+        }
+        pick.counted(win, total);
+    }
     // Nothing to empty, nothing to press.
     if win.in_trash()
         && let Some(action) = win

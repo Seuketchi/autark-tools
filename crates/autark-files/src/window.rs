@@ -15,12 +15,38 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 use crate::entry::Entry;
+use crate::features::Feature;
 use crate::info::Info;
 use crate::nav::{self, Location};
+use crate::picker::Pick;
 use crate::views::{self, Hooks};
-use crate::{App, edit, features, listing, menus, speak};
+use crate::{App, edit, features, listing, menus, picker, speak};
+
+/// What a window is for.
+#[derive(Clone)]
+pub enum Mode {
+    /// Files itself.
+    Browse,
+    /// Choosing a file for another app: only `features::PICK`, and what is chosen goes to the `Pick`.
+    Pick(Rc<Pick>),
+}
+
+impl Mode {
+    /// The modules a window like this has.
+    pub(crate) fn features(&self) -> &'static [Feature] {
+        match self {
+            Mode::Browse => features::ALL,
+            Mode::Pick(_) => features::PICK,
+        }
+    }
+
+    pub fn picks(&self) -> bool {
+        matches!(self, Mode::Pick(_))
+    }
+}
 
 pub struct Window {
+    pub mode: Mode,
     pub window: gtk::ApplicationWindow,
     pub app: Rc<App>,
     pub location: RefCell<Location>,
@@ -50,6 +76,8 @@ pub struct Window {
     /// Over the views when they list nothing.
     pub empty: views::Empty,
     pub status: gtk::Label,
+    /// Everything beside the sidebar, top to bottom: the toolbar, the views and the status bar.
+    pub main: gtk::Box,
     pub undo: gtk::Button,
     /// What sits in the toolbar beside the path: stretched to its height in Linen, centred at its own in Frost.
     header_items: Vec<gtk::Widget>,
@@ -69,11 +97,28 @@ pub struct Window {
 }
 
 impl Window {
+    /// A Files window on `start`.
     pub fn new(app: &gtk::Application, shared: &Rc<App>, start: Location) -> Rc<Self> {
-        let this = Rc::new_cyclic(|me: &Weak<Window>| Self::build(app, shared, me.clone()));
+        Self::with_mode(app, shared, start, Mode::Browse)
+    }
+
+    /// A window on `start` for `mode`. One that picks needs an app of its own (`App::for_picking`): the views save
+    /// how they are set, and a pick must leave that as Files has it.
+    pub fn with_mode(
+        app: &gtk::Application,
+        shared: &Rc<App>,
+        start: Location,
+        mode: Mode,
+    ) -> Rc<Self> {
+        assert_eq!(
+            mode.picks(),
+            shared.state.borrow().read_only,
+            "a window that picks goes with App::for_picking, and no other window does"
+        );
+        let this = Rc::new_cyclic(|me: &Weak<Window>| Self::build(app, shared, mode, me.clone()));
         this.connect();
         this.watch_width();
-        for feature in features::ALL {
+        for feature in this.mode.features() {
             (feature.install)(&this);
         }
         features::check(&this);
@@ -92,7 +137,7 @@ impl Window {
         this
     }
 
-    fn build(app: &gtk::Application, shared: &Rc<App>, me: Weak<Window>) -> Self {
+    fn build(app: &gtk::Application, shared: &Rc<App>, mode: Mode, me: Weak<Window>) -> Self {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
             .default_width(1200)
@@ -109,7 +154,11 @@ impl Window {
                 let me = me.clone();
                 move |position, widget, x, y| {
                     if let Some(this) = me.upgrade() {
-                        menus::context_menu(&this, position, widget, x, y);
+                        if this.mode.picks() {
+                            picker::context_menu(&this, position, widget, x, y);
+                        } else {
+                            menus::context_menu(&this, position, widget, x, y);
+                        }
                     }
                 }
             }),
@@ -120,10 +169,13 @@ impl Window {
                         .is_some_and(|this| edit::drop_on(&this, paths, folder, target))
                 }
             }),
+            takes_drops: !mode.picks(),
             drag_files: Rc::new({
                 let me = me.clone();
                 move |position| {
+                    // Not out of a window that picks: where they land, they may be moved.
                     me.upgrade()
+                        .filter(|this| !this.mode.picks())
                         .map(|this| edit::drag_files(&this, position))
                         .unwrap_or_default()
                 }
@@ -250,6 +302,8 @@ impl Window {
                 .hscrollbar_policy(gtk::PolicyType::External)
                 .propagate_natural_width(true)
                 .child(&info.root)
+                // `info` shows it as it was last left; a window that picks goes without.
+                .visible(!mode.picks())
                 .build(),
         );
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -279,6 +333,7 @@ impl Window {
         grid_button.set_active(!list_view);
 
         Self {
+            mode,
             window,
             app: shared.clone(),
             location: RefCell::new(Location::Folder(glib::home_dir())),
@@ -301,6 +356,7 @@ impl Window {
             info,
             empty,
             status,
+            main,
             undo,
             header_items,
             controls,
@@ -409,7 +465,7 @@ impl Window {
     fn connect(&self) {
         // Keys that would steal from text fields stay on the views.
         let keys = gtk::ShortcutController::new();
-        for (trigger, action) in features::ALL.iter().flat_map(|feature| feature.keys) {
+        for (trigger, action) in self.mode.features().iter().flat_map(|f| f.keys) {
             keys.add_shortcut(gtk::Shortcut::new(
                 gtk::ShortcutTrigger::parse_string(trigger),
                 Some(gtk::NamedAction::new(&format!("win.{action}"))),
@@ -424,6 +480,9 @@ impl Window {
                     .windows
                     .borrow_mut()
                     .retain(|window| !Rc::ptr_eq(window, &this));
+                if let Mode::Pick(pick) = &this.mode {
+                    pick.closed(&this);
+                }
             }
             glib::Propagation::Proceed
         });
@@ -505,6 +564,16 @@ impl Window {
             self.list.grab_focus();
         } else {
             self.grid.grab_focus();
+        }
+    }
+
+    /// `focus_view` in a dialog, once the folder it shows is listed: with no row to be on, the keyboard goes to the view's
+    /// own frame. Left to GTK it moves on to the next button, Cancel, and Enter then ends the dialog.
+    pub(crate) fn focus_empty_view(&self) {
+        if self.selection.n_items() == 0
+            && let Some(page) = self.views.visible_child()
+        {
+            page.grab_focus();
         }
     }
 }

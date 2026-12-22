@@ -9,7 +9,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::menus::{self, Ctx, Section};
-use crate::window::Window;
+use crate::window::{Mode, Window};
 use crate::{drives, edit, entry, inbox, listing, sidebar, speak};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -293,6 +293,10 @@ fn arrive(win: &Window, location: Location) {
     sidebar::refresh(win);
     listing::reload(win);
     win.focus_view();
+    if let Mode::Pick(pick) = &win.mode {
+        pick.moved(win);
+        listing::when_listed(win, Window::focus_empty_view);
+    }
 }
 
 /// Whether the window is on its way somewhere (the search box is being cleared for it).
@@ -468,8 +472,13 @@ fn refresh_toolbar(win: &Window) {
     }
     let location = win.location.borrow().clone();
     let all = crumbs(&location, &glib::home_dir(), &drives::system_name());
+    // A dialog keeps the title it was asked for.
+    let own = match &win.mode {
+        Mode::Pick(pick) => pick.title(),
+        Mode::Browse => None,
+    };
     win.window.set_title(Some(
-        all.last().map_or("Files", |crumb| crumb.name.as_str()),
+        own.unwrap_or_else(|| all.last().map_or("Files", |crumb| crumb.name.as_str())),
     ));
     let last = all.len().saturating_sub(1);
     for (n, shown) in collapse(all.len()).into_iter().enumerate() {

@@ -62,6 +62,9 @@ fn place(win: &Window, shown: bool) {
 
 /// The window's width changed what there is room for: puts the pane as the user left it, if it fits.
 pub fn fit(win: &Window) {
+    if win.mode.picks() {
+        return;
+    }
     let shown = !win.app.state.borrow().hide_info;
     place(win, shown);
     if shown && win.room.get().info {

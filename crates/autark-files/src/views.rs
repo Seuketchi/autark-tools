@@ -393,7 +393,9 @@ pub fn stack(
         });
         page.add_controller(click);
     }
-    views.add_controller(drop_target(hooks, folder));
+    if hooks.takes_drops {
+        views.add_controller(drop_target(hooks, folder));
+    }
     // Scrolling brings other icons on screen: tell the thumbnails to look again. Nothing runs while it is still.
     for page in [views.child_by_name("grid"), views.child_by_name("list")]
         .into_iter()
@@ -471,6 +473,11 @@ impl Empty {
             title,
             hint,
         }
+    }
+
+    /// Says something else than `show` chose, when more is known about why nothing is listed.
+    pub fn retitle(&self, title: &str) {
+        self.title.set_label(title);
     }
 
     /// Shows what an empty `location` means, or nothing when `count` rows are listed.
@@ -568,6 +575,8 @@ pub type DragFiles = Rc<dyn Fn(u32) -> Vec<gio::File>>;
 pub struct Hooks {
     pub on_menu: OnMenu,
     pub on_drop: OnDrop,
+    /// Whether files can be dropped at all: without it no folder lights up under them either.
+    pub takes_drops: bool,
     pub drag_files: DragFiles,
     pub thumbnails: Thumbnails,
 }
@@ -657,6 +666,9 @@ fn attach(widget: &gtk::Widget, list_item: &gtk::ListItem, hooks: &Rc<Hooks>) {
     });
     widget.add_controller(drag);
 
+    if !hooks.takes_drops {
+        return;
+    }
     let item = list_item.downgrade();
     let target = drop_target(hooks, move || {
         let entry = item.upgrade()?.item().as_ref().and_then(entry_of)?;

@@ -113,7 +113,8 @@ impl Default for Part {
     }
 }
 
-pub fn install(win: &Rc<Window>) {
+/// The popover a name is typed in when its item isn't on screen.
+fn install_rename(win: &Window) {
     let part = win.part::<Part>();
     // On the window, below the toolbar: not in the info pane, which can be hidden, not in the
     // views, whose keys would see what is typed in the box, and not in the path bar, which is
@@ -142,15 +143,29 @@ pub fn install(win: &Rc<Window>) {
             }
         });
     });
-    // The popover itself, not the window: the window's own close handler may already have let go of it.
+    // However the window goes, closed or destroyed. The popover itself, not the window: its own close handler may
+    // already have let go of it.
     let rename = part.rename.clone();
-    win.window.connect_close_request(move |_| {
+    win.window.connect_destroy(move |_| {
         if rename.parent().is_some() {
             rename.unparent();
         }
-        glib::Propagation::Proceed
     });
+}
 
+/// For a window that picks: New Folder, which names the folder it makes, and no other change.
+pub fn install_pick(win: &Rc<Window>) {
+    install_rename(win);
+    win.add_action("new-folder", new_folder);
+}
+
+pub fn menu_pick(_win: &Window, ctx: &Ctx) -> Option<gio::Menu> {
+    (ctx.section == Section::New && ctx.selected.is_empty())
+        .then(|| menus::section(&[("New Folder", "win.new-folder")]))
+}
+
+pub fn install(win: &Rc<Window>) {
+    install_rename(win);
     win.add_action("new-folder", new_folder);
     win.add_action("rename", begin_rename);
     win.add_action("copy", |this| copy(this, false));
@@ -694,7 +709,13 @@ fn new_folder(win: &Window) {
     }
     listing::reload(win);
     listing::select_paths(win, std::slice::from_ref(&path));
-    listing::when_listed(win, begin_rename);
+    // During a search the rows are still the ones found before, and the selection one of those: only the new folder
+    // is named here.
+    listing::when_listed(win, move |win| {
+        if matches!(win.selected().as_slice(), [one] if one.path == path) {
+            begin_rename(win);
+        }
+    });
 }
 
 fn begin_rename(win: &Window) {

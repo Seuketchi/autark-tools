@@ -7,9 +7,17 @@ license.workspace = true
 publish = false
 
 [dependencies]
+async-channel = "2.5.0"
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["style", "launch"] }
+# `parent`: a dialog over the window of the app that asked for it, which is another process's.
+gdk-wayland = { version = "0.11.5", package = "gdk4-wayland" }
 gio-unix = "0.22"
-gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
+glib-unix = "0.22"
+# 4.18 for `disable_portals`, which the portal's backend (`picker::service`) can't start without.
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_18"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.8"
 zbus = "6.0.0"
+
+[dev-dependencies]
+tempfile = "3"

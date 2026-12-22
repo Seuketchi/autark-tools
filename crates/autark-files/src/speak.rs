@@ -129,6 +129,13 @@ pub mod tree {
             if widget.is::<gtk::WindowControls>() {
                 continue;
             }
+            // A DropDown's parts are its own too: its search box is hidden unless search is turned on.
+            if widget
+                .downcast_ref::<gtk::DropDown>()
+                .is_some_and(|it| !it.enables_search())
+            {
+                continue;
+            }
             let mut child = widget.last_child();
             while let Some(it) = child {
                 child = it.prev_sibling();
