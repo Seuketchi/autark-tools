@@ -136,13 +136,15 @@ impl Contact {
     pub fn carry_over(&mut self, old: &Contact) {
         self.uid = old.uid.clone();
         self.extra = old.extra.clone();
-        // A rename keeps the head (its SORT-AS and the rest) and rewrites only the value.
-        self.n_head = old.n_head.clone();
-        self.structured_name = if self.name == old.name {
-            old.structured_name.clone()
+        if self.name == old.name {
+            self.structured_name = old.structured_name.clone();
+            self.n_head = old.n_head.clone();
         } else {
-            derive_n(&self.name, &old.structured_name)
-        };
+            self.structured_name = derive_n(&self.name, &old.structured_name);
+            let family = |n: &str| unescape(split_unescaped(n)[0]);
+            let same_family = family(&self.structured_name) == family(&old.structured_name);
+            self.n_head = renamed_head(&old.n_head, same_family);
+        }
         self.email_heads = carried_heads(&self.emails, &old.emails, &old.email_heads);
         self.phone_heads = carried_heads(&self.phones, &old.phones, &old.phone_heads);
         self.drop_orphaned_labels();
@@ -200,56 +202,67 @@ fn split_unescaped(value: &str) -> Vec<&str> {
     parts
 }
 
+/// `N`'s head for a value `derive_n` wrote, which is plain UTF-8: without the parameters that said how the old
+/// value was encoded, and without `SORT-AS` unless the family name it sorts by is the `same_family`.
+fn renamed_head(head: &str, same_family: bool) -> String {
+    let mut quoted = false;
+    let params = head.split(|c| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    });
+    let kept: Vec<&str> = params
+        .filter(|param| {
+            let (key, value) = param.split_once('=').unwrap_or((param, ""));
+            match key.to_ascii_uppercase().as_str() {
+                // vCard 2.1 also writes the encoding bare: `N;QUOTED-PRINTABLE`.
+                "ENCODING" | "QUOTED-PRINTABLE" | "BASE64" => false,
+                "CHARSET" => value.trim_matches('"').eq_ignore_ascii_case("UTF-8"),
+                "SORT-AS" => same_family,
+                _ => true,
+            }
+        })
+        .collect();
+    kept.join(";")
+}
+
 /// The `N` value for display name `name`: family;given;additional;prefix;suffix. A display name split at its
 /// last word is the best guess; of what `old` (the value it had) held for middle names, prefix and suffix,
-/// whatever still has all its words in `name` stays.
+/// whatever `name` still has in its place stays, and its words go to no other part.
 fn derive_n(name: &str, old: &str) -> String {
     let old: Vec<&str> = split_unescaped(old);
+    let old = |at: usize| old.get(at).copied().unwrap_or_default();
     let mut words: Vec<&str> = name.split_whitespace().collect();
-    let kept = |at: usize| -> (String, Vec<String>) {
-        let raw = old.get(at).copied().unwrap_or_default();
-        let own: Vec<String> = unescape(raw)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        if !own.is_empty() && own.iter().all(|word| words.contains(&word.as_str())) {
-            (raw.to_owned(), own)
-        } else {
-            (String::new(), Vec::new())
-        }
-    };
-    let ((add, add_words), (prefix, prefix_words), (suffix, suffix_words)) =
-        (kept(2), kept(3), kept(4));
-    if !prefix_words.is_empty()
-        && words.len() > prefix_words.len()
-        && words.starts_with(&prefix_words.iter().map(String::as_str).collect::<Vec<_>>())
-    {
-        words.drain(..prefix_words.len());
-    }
-    let suffix_at = words.len().saturating_sub(suffix_words.len());
-    if !suffix_words.is_empty()
-        && suffix_at > 0
-        && words[suffix_at..] == suffix_words.iter().map(String::as_str).collect::<Vec<_>>()[..]
-    {
-        words.truncate(suffix_at);
-    }
+    let prefix = take_part(&mut words, old(3), true);
+    let suffix = take_part(&mut words, old(4), false);
     let family = if words.len() > 1 {
         words.pop().unwrap_or_default()
     } else {
         ""
     };
-    let add_at = words.len().saturating_sub(add_words.len());
-    if !add_words.is_empty()
-        && add_at > 0
-        && words[add_at..] == add_words.iter().map(String::as_str).collect::<Vec<_>>()[..]
-    {
-        words.truncate(add_at);
-    }
+    let add = take_part(&mut words, old(2), false);
     format!(
         "{};{};{add};{prefix};{suffix}",
         escape(family),
         escape(&words.join(" "))
     )
+}
+
+/// Takes the words of `raw`, a part of an `N` value, off the start or the end of `words` and returns `raw`; if
+/// they aren't there, or are all there is, returns an empty part and leaves `words` alone.
+fn take_part<'a>(words: &mut Vec<&str>, raw: &'a str, at_start: bool) -> &'a str {
+    let text = unescape(raw);
+    let own: Vec<&str> = text.split_whitespace().collect();
+    if own.is_empty() || own.len() >= words.len() {
+        return "";
+    }
+    if at_start && words.starts_with(&own) {
+        words.drain(..own.len());
+    } else if !at_start && words.ends_with(&own) {
+        words.truncate(words.len() - own.len());
+    } else {
+        return "";
+    }
+    raw
 }
 
 fn escape(value: &str) -> String {
@@ -423,14 +436,15 @@ mod tests {
             write(&old)
                 .contains("\r\nN;CHARSET=UTF-8;SORT-AS=\"obrien\":O\\;Brien;Pat;Q;Dr.;Jr.\r\n")
         );
-        // Renamed: the head stays, the prefix and middle name (still in the name) stay, the suffix (gone) goes.
+        // Renamed: the prefix and middle name (still in the name) stay, the suffix (gone) goes, and so does the
+        // SORT-AS of the old family name.
         let mut renamed = Contact {
             name: "Dr. Pat Q Smith".into(),
             ..Default::default()
         };
         renamed.carry_over(&old);
         let back = &parse(&write(&renamed))[0];
-        assert_eq!(back.n_head, "N;CHARSET=UTF-8;SORT-AS=\"obrien\"");
+        assert_eq!(back.n_head, "N;CHARSET=UTF-8");
         assert_eq!(back.structured_name, "Smith;Pat;Q;Dr.;");
         // Renamed to something with none of those words: only family and given are left.
         let mut other = Contact {
@@ -439,6 +453,59 @@ mod tests {
         };
         other.carry_over(&old);
         assert_eq!(other.structured_name, "Lee;Sam;;;");
+        // The same family name still sorts the same.
+        let mut given = Contact {
+            name: "Dr. Patricia O;Brien Jr.".into(),
+            ..Default::default()
+        };
+        given.carry_over(&old);
+        assert_eq!(given.n_head, "N;CHARSET=UTF-8;SORT-AS=\"obrien\"");
+        assert_eq!(given.structured_name, "O\\;Brien;Patricia;;Dr.;Jr.");
+    }
+
+    #[test]
+    fn a_rename_never_puts_a_word_in_two_parts_of_n() {
+        // The old middle name, prefix or suffix is in the new name, but not in its place.
+        assert_eq!(derive_n("Q Sam Lee", "Lee;Sam;Q;;"), "Lee;Q Sam;;;");
+        assert_eq!(derive_n("Sam Dr. Lee", "Lee;Sam;;Dr.;"), "Lee;Sam Dr.;;;");
+        assert_eq!(derive_n("Jr. Sam Lee", "Lee;Sam;;;Jr."), "Lee;Jr. Sam;;;");
+        // A middle name that is all that's left before the family name is the given name.
+        assert_eq!(derive_n("Q Lee", "Lee;Sam;Q;;"), "Lee;Q;;;");
+        // In its place, each stays.
+        assert_eq!(
+            derive_n("Dr. Sam Q Lee Jr.", "Ray;Sam;Q;Dr.;Jr."),
+            "Lee;Sam;Q;Dr.;Jr."
+        );
+    }
+
+    #[test]
+    fn a_rename_drops_the_encoding_of_the_old_n() {
+        for (head, after) in [
+            (
+                "N;ENCODING=QUOTED-PRINTABLE;CHARSET=UTF-8",
+                "N;CHARSET=UTF-8",
+            ),
+            ("N;charset=iso-8859-1;encoding=quoted-printable", "N"),
+            ("N;QUOTED-PRINTABLE;LANGUAGE=de", "N;LANGUAGE=de"),
+        ] {
+            let old = parse(&format!(
+                "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Jo Muller\r\n{head}:M=C3=BCller;Jo;;;\r\nEND:VCARD\r\n"
+            ))
+            .remove(0);
+            // Untouched: the value is still encoded, so its head still says so.
+            assert!(write(&old).contains(&format!("\r\n{head}:M=C3=BCller;Jo;;;\r\n")));
+            let mut renamed = Contact {
+                name: "Jo A=42 Käse".into(),
+                ..Default::default()
+            };
+            renamed.carry_over(&old);
+            assert!(write(&renamed).contains(&format!("\r\n{after}:Käse;Jo A=42;;;\r\n")));
+        }
+        // A `;` inside a quoted parameter doesn't split it.
+        assert_eq!(
+            renamed_head("item1.N;X-A=\"b;ENCODING=c\";SORT-AS=\"d;e\"", false),
+            "item1.N;X-A=\"b;ENCODING=c\""
+        );
     }
 
     #[test]
