@@ -10,8 +10,10 @@
 mod check;
 mod colors;
 mod config;
+mod find;
 mod keys;
 mod pane;
+mod presets;
 mod split;
 mod tab;
 mod tabs;
