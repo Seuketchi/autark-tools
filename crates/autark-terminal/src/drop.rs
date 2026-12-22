@@ -1,6 +1,6 @@
 //! The drop-down window: `autark-terminal --drop-down` brings it down below the bar, and the same again puts it away,
-//! which the compositor has on Super+`. It is a layer-shell surface on the Top layer, the screen's width
-//! and 45% of its height. A click outside puts it away too. Put away, its shells run on; closing it (its last shell
+//! which the compositor has on Super+`. It is a layer-shell surface on the Overlay layer, over a
+//! full-screen window too, the screen's width and 45% of its height. A click outside puts it away too. Put away, its shells run on; closing it (its last shell
 //! exiting, or its panes closed) ends it, and the next time makes another.
 
 use std::cell::RefCell;
@@ -57,10 +57,17 @@ impl DropDown {
         folder: Option<&Path>,
         command: Option<&[String]>,
     ) {
-        match self.window() {
-            Some(window) if window.is_visible() => window.set_visible(false),
-            Some(window) => window.present(),
-            None => self.open(app, folder, command),
+        let Some(window) = self.window() else {
+            return self.open(app, folder, command);
+        };
+        match question(&window) {
+            // A question waits for its answer: the drop-down is not put away from under it.
+            Some(question) => {
+                window.present();
+                forward(&question);
+            }
+            None if window.is_visible() => window.set_visible(false),
+            None => window.present(),
         }
     }
 
@@ -75,7 +82,7 @@ impl DropDown {
         window.add_css_class("terminal-drop");
         window.init_layer_shell();
         window.set_namespace(Some(NAMESPACE));
-        window.set_layer(Layer::Top);
+        window.set_layer(Layer::Overlay);
         for edge in [Edge::Top, Edge::Left, Edge::Right] {
             window.set_anchor(edge, true);
         }
@@ -176,18 +183,25 @@ impl State {
             .map(|open| open.window.window.clone())
     }
 
-    /// Puts the surface, and what catches a click outside it, as they belong now. A question of the drop-down's is a
-    /// window under the Top layer, so while one is up the drop-down goes to the Bottom one and takes no clicks. A menu
+    /// Puts the surface, and what catches a click outside it, as they belong now. A question of the drop-down's is an
+    /// ordinary window, so while one is up the drop-down goes to the Bottom layer and takes no clicks. A menu
     /// may hang below the drop-down, where the catcher is over it: there is none while one is up (the menu's own grab
     /// closes it on a click elsewhere).
     fn settle(self: &Rc<Self>) {
         let Some(window) = self.window() else {
             return;
         };
-        let asking = asking(&window);
-        let layer = if asking { Layer::Bottom } else { Layer::Top };
+        let asking = question(&window).is_some();
+        // The keys go with the layer: held on to from underneath, what is typed into the question, or into any other
+        // window, would run in the drop-down's shell.
+        let (layer, keys) = if asking {
+            (Layer::Bottom, KeyboardMode::OnDemand)
+        } else {
+            (Layer::Overlay, KeyboardMode::Exclusive)
+        };
         if window.layer() != layer {
             window.set_layer(layer);
+            window.set_keyboard_mode(keys);
         }
         if asking || !window.is_mapped() || menu_up(&window) {
             self.catcher.take();
@@ -229,14 +243,21 @@ fn later(state: &Weak<State>) {
     });
 }
 
-/// Whether a window of `window`'s own is up.
-fn asking(window: &gtk::ApplicationWindow) -> bool {
+/// The question `window` has up: a window of its own.
+fn question(window: &gtk::ApplicationWindow) -> Option<gtk::Window> {
     let windows: gio::ListModel = gtk::Window::toplevels();
     (0..windows.n_items())
         .filter_map(|at| windows.item(at).and_downcast::<gtk::Window>())
-        .any(|other| {
+        .find(|other| {
             other.is_visible() && other.transient_for().as_ref() == Some(window.upcast_ref())
         })
+}
+
+/// Brings a question out on top with the keys. Hidden first: presenting a window that is up is only a wish, which
+/// nothing but a new window is sure to get.
+fn forward(question: &gtk::Window) {
+    question.set_visible(false);
+    question.present();
 }
 
 /// Whether a popover of `window`'s is up: an open one has the keys.
@@ -319,7 +340,7 @@ fn install_css() {
 
 #[cfg(test)]
 mod tests {
-    use gtk4_layer_shell::{Edge, Layer, LayerShell};
+    use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
     use vte::Terminal;
 
     use super::*;
@@ -368,7 +389,12 @@ mod tests {
         let (_drop_down, window) = down(&app);
         assert!(window.is_layer_window());
         assert_eq!(window.namespace().as_deref(), Some("autark-terminal-drop"));
-        assert_eq!(window.layer(), Layer::Top);
+        assert_eq!(
+            window.layer(),
+            Layer::Overlay,
+            "over a full-screen window too"
+        );
+        assert_eq!(window.keyboard_mode(), KeyboardMode::Exclusive);
         assert!(window.is_anchor(Edge::Top) && window.is_anchor(Edge::Left));
         assert!(window.is_anchor(Edge::Right) && !window.is_anchor(Edge::Bottom));
         assert_eq!(window.exclusive_zone(), 0, "below the bar, not over it");
@@ -439,10 +465,17 @@ mod tests {
         until("out of its way", || {
             window.layer() == Layer::Bottom && !drop_down.catches()
         });
+        // Nor does it hold on to the keys, or what is typed elsewhere would run in its shell.
+        assert_eq!(window.keyboard_mode(), KeyboardMode::OnDemand);
+        // The same again brings the question forward; it doesn't put the drop-down away from under it.
+        drop_down.toggle(&app, None, None);
+        settled();
+        assert!(window.is_visible() && question.is_visible());
         question.destroy();
         until("back on top", || {
-            window.layer() == Layer::Top && drop_down.catches()
+            window.layer() == Layer::Overlay && drop_down.catches()
         });
+        assert_eq!(window.keyboard_mode(), KeyboardMode::Exclusive);
         window.destroy();
     }
 
@@ -468,10 +501,15 @@ mod tests {
     #[ignore = "needs a Wayland display with layer-shell (tests/look/session.sh)"]
     fn another_window_of_the_terminal_puts_the_drop_down_away() {
         let app = app();
-        let (_drop_down, window) = down(&app);
+        let (drop_down, window) = down(&app);
+        until("catching clicks", || drop_down.catches());
         let other = gtk::ApplicationWindow::new(&app);
         other.present();
         until("away", || !window.is_visible());
+        assert!(
+            !drop_down.catches(),
+            "nothing is left to take clicks unseen"
+        );
         other.destroy();
         window.destroy();
     }

@@ -30,7 +30,7 @@ done
 ini=$(mktemp /tmp/lk-dropdown.XXXXXX)
 cat >"$ini" <<EOF
 [core]
-plugins = place ipc ipc-rules stipc animate session-lock foreign-toplevel blur command
+plugins = place ipc ipc-rules stipc animate session-lock foreign-toplevel blur command wm-actions
 preferred_decoration_mode = client
 
 [output:HEADLESS-1]
@@ -89,6 +89,25 @@ is_down() { wf views | grep -q '^autark-terminal-drop'; }
 # geometry APP: the top and the height of that app's view.
 geometry() {
   wf view "$1" | python3 -I -c 'import json, sys; g = json.load(sys.stdin)["geometry"]; print(int(g["y"]), int(g["height"]))'
+}
+
+# view APP KEY: one thing Wayfire says of that app's view.
+view() {
+  wf view "$1" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$2"
+}
+
+# fullscreen true|false: the window to come back to, over the whole screen or not.
+fullscreen() {
+  wf call wm-actions/set-fullscreen "{\"view_id\": $(view org.autark.Terminal id), \"state\": $1}" >/dev/null
+  sleep 1
+}
+
+# The bottom of the menu that is up, shadow and all.
+popup_bottom() {
+  wf call window-rules/list-views | python3 -I -c 'import json, sys
+views = json.load(sys.stdin)
+views = views if isinstance(views, list) else views["views"]
+print(max(int(v["geometry"]["y"] + v["geometry"]["height"]) for v in views if v["type"] == "unmanaged"))'
 }
 
 # Waits for the drop-down to be down or away, then for the keys to have gone with it.
@@ -160,22 +179,56 @@ await away "after a click outside"
 who window
 [ "$(count window)" = 5 ] || fail "after the click outside the keys did not go back to the window"
 
-# A question about a running program is up where it can be read and answered, and the drop-down comes back over it all.
+# ask_to_close: a program running in the drop-down, and Ctrl+Shift+W on it.
+ask_to_close() {
+  wf type "sleep 600"
+  wf key KEY_ENTER
+  sleep 1
+  keys '<ctrl> <shift> KEY_W'
+  sleep 1
+}
+
+# answered WHAT LINES: Escape said no to the question, and the drop-down is back on top with the keys.
+answered() {
+  keys KEY_ESC
+  sleep 1
+  [ "$(view autark-terminal-drop layer)" = overlay ] || fail "$1: the drop-down is not back on top"
+  keys '<ctrl> KEY_C'
+  who drop
+  [ "$(count drop)" = "$2" ] && [ "$(pids drop | wc -l)" = 1 ] ||
+    fail "$1: the drop-down did not get the keys back"
+}
+
+# Over a full-screen window it comes down on top of it, and Super+` brings its question forward there too.
+fullscreen true
+keys '<super> KEY_GRAVE'
+await down "over a full screen"
+[ "$(view autark-terminal-drop layer)" = overlay ] || fail "under a full-screen window"
+shot fullscreen
+ask_to_close
+keys '<super> KEY_GRAVE'
+shot question-fullscreen
+answered "over a full screen" 4
+keys '<super> KEY_GRAVE'
+await away "from over a full screen"
+fullscreen false
+
+# A question about a running program is up where it can be read and answered. While it is, another program's window
+# gets what is typed into it, none of it the drop-down's shell; and Super+` brings the question forward.
 keys '<super> KEY_GRAVE'
 await down "for the question"
-wf type "sleep 600"
-wf key KEY_ENTER
-sleep 1
-keys '<ctrl> <shift> KEY_W'
-sleep 1
+ask_to_close
 shot question
-keys KEY_ESC
-is_down || fail "cancelling the question put the drop-down away"
-keys '<ctrl> KEY_C'
-who drop
-[ "$(count drop)" = 4 ] && [ "$(pids drop | wc -l)" = 1 ] ||
-  fail "after the question the drop-down did not get the keys back"
-wf click 640 700
+is_down || fail "asking put the drop-down away"
+session_run dbus-run-session -- "$AUTARK_BIN/autark-terminal"
+sleep 5
+who other
+[ "$(count other)" = 1 ] || fail "what was typed into another window did not reach its shell"
+[ "$(pids other)" != "$(pids drop)" ] || fail "another window's typing ran in the drop-down's shell"
+keys '<super> KEY_GRAVE'
+shot question-forward
+answered "after another window" 5
+wf click 640 $((bar + 360 + 5))
 await away "after the question"
 
 # Its right-click menu hangs below the drop-down's edge and still answers there: New tab, which has a shell of its own.
@@ -183,7 +236,11 @@ keys '<super> KEY_GRAVE'
 await down "for the menu"
 wf click 640 300 BTN_RIGHT
 sleep 1
-wf click 683 496
+# New tab is in the menu's last section, so this far up from its bottom (the shadow under it is the look's).
+case ${LOOK:-linen} in frost) up=111 ;; *) up=56 ;; esac
+y=$(($(popup_bottom) - up))
+[ "$y" -gt $((bar + 360)) ] || fail "New tab is not below the drop-down's edge: $y"
+wf click 683 "$y"
 sleep 2
 who menu
 [ -n "$(pids menu)" ] && [ "$(pids menu)" != "$(pids drop)" ] || fail "the menu below the drop-down's edge did not answer"
