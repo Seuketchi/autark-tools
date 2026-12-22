@@ -196,6 +196,9 @@ pub struct Layout {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Saved {
+    /// Run the laptop's panel at 60 Hz while on battery (see `battery`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub battery_60hz: bool,
     #[serde(rename = "layout")]
     pub layouts: Vec<Layout>,
 }
@@ -320,12 +323,7 @@ impl Store {
 /// stays at the top, and a layout that didn't change is written as it was, with its comments. New and changed
 /// layouts are written fresh.
 fn render(old: &str, saved: &Saved) -> Result<String, String> {
-    let fresh = |layouts: &[Layout]| {
-        toml::to_string(&Saved {
-            layouts: layouts.to_vec(),
-        })
-        .map_err(|error| error.to_string())
-    };
+    let write = |saved: &Saved| toml::to_string(saved).map_err(|error| error.to_string());
     // The old file in pieces: the top, then one piece per `[[layout]]`, each with its outputs.
     let mut top = String::new();
     let mut pieces: Vec<String> = Vec::new();
@@ -342,7 +340,7 @@ fn render(old: &str, saved: &Saved) -> Result<String, String> {
             Ok(mut one) if one.layouts.len() == 1 => {
                 known.push(Some((one.layouts.remove(0), piece)))
             }
-            _ => return fresh(&saved.layouts),
+            _ => return write(saved),
         }
     }
     let mut text = top;
@@ -353,7 +351,10 @@ fn render(old: &str, saved: &Saved) -> Result<String, String> {
             .and_then(Option::take);
         let piece = match kept {
             Some((_, piece)) => piece,
-            None => fresh(std::slice::from_ref(layout))?,
+            None => write(&Saved {
+                layouts: vec![layout.clone()],
+                ..Saved::default()
+            })?,
         };
         if !text.is_empty() && !text.ends_with("\n\n") {
             if !text.ends_with('\n') {
@@ -367,7 +368,7 @@ fn render(old: &str, saved: &Saved) -> Result<String, String> {
     // Whatever went wrong in the piecing, the file must say exactly what is saved.
     match toml::from_str::<Saved>(&text) {
         Ok(back) if back == *saved => Ok(text),
-        _ => fresh(&saved.layouts),
+        _ => write(saved),
     }
 }
 
@@ -379,7 +380,7 @@ impl Saved {
     }
 
     /// How a monitor was last set on, in any layout, the latest first.
-    fn last_known(&self, id: &str) -> Option<&Output> {
+    pub fn last_known(&self, id: &str) -> Option<&Output> {
         self.layouts
             .iter()
             .rev()
@@ -897,6 +898,28 @@ mod tests {
         assert!(text.starts_with("# arranged by hand\n"), "{text}");
         assert!(!text.contains("# big text"), "{text}");
         assert!(text.contains("scale = 1.25 # sharp enough\n"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_battery_option_survives_the_daemon_saving() {
+        let dir = folder("battery-option");
+        let file = dir.join("displays.toml");
+        std::fs::write(&file, "battery_60hz = true # saves power\n").unwrap();
+        let mut store = Store::at(file.clone());
+        assert!(store.saved.battery_60hz);
+        for scale in [2.0, 1.0] {
+            assert!(store.remember(&[rescaled(scale)], false).unwrap());
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                text.starts_with("battery_60hz = true # saves power\n"),
+                "{text}"
+            );
+        }
+        // Also when the file has to be written afresh.
+        std::fs::remove_file(&file).unwrap();
+        assert!(store.remember(&[rescaled(1.5)], false).unwrap());
+        assert!(Store::at(file).saved.battery_60hz);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

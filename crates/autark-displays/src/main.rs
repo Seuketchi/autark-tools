@@ -1,8 +1,9 @@
 //! Displays: remembers how each set of monitors was arranged (modes, scale, position, rotation) and puts it
 //! back when that set is plugged in again; closing the lid with another monitor connected turns the laptop
-//! panel off. `autark-displays daemon` runs it, started with the session; `list` and `set` talk to it over
-//! `org.autark.Displays1`, as Settings › Display will.
+//! panel off; if asked, the panel runs at 60 Hz on battery. `autark-displays daemon` runs it, started with
+//! the session; `list` and `set` talk to it over `org.autark.Displays1`, as Settings › Display will.
 
+mod battery;
 mod heads;
 mod layout;
 mod lid;
@@ -189,7 +190,7 @@ enum Event {
     Wayland(Result<(), String>),
     /// A while passed: time to look at the file again.
     Tick,
-    Lid(bool),
+    Power(lid::Change),
     Request((server::Request, server::Reply)),
     /// A try was not kept in time.
     TrialOver,
@@ -200,7 +201,7 @@ async fn daemon() -> Result<(), String> {
     let mut store = Store::open();
     let shared = Arc::new(Mutex::new(String::from("[]")));
     // Both senders are kept here too, so neither channel closes when the lid watcher or the bus lets go.
-    let (lid_changes, lid_changed) = async_channel::unbounded();
+    let (power_changes, power_changed) = async_channel::unbounded();
     let (requests, requested) = async_channel::unbounded();
     let connection = zbus::connection::Builder::session()
         .name("org.autark.Displays1")
@@ -219,16 +220,19 @@ async fn daemon() -> Result<(), String> {
     let emitter = zbus::object_server::SignalEmitter::new(&connection, server::PATH)
         .map_err(|error| error.to_string())?
         .into_owned();
-    let watcher = lid_changes.clone();
-    let lid = async move {
+    let watcher = power_changes.clone();
+    let power = async move {
         lid::watch(watcher).await;
         futures_util::future::pending::<()>().await;
     };
 
     let main = async move {
-        let _keep = (lid_changes, requests);
+        let _keep = (power_changes, requests);
         let mut lid_closed = false;
-        let mut last_key: Option<Vec<String>> = None;
+        let mut on_battery = false;
+        // The panel may be at 60 Hz because of the battery, so what it reports isn't the rate to keep.
+        let mut held = false;
+        let mut last_key: Option<(Vec<String>, bool)> = None;
         let mut react = true;
         // Tries at putting a set's layout back, so a compositor that won't take it isn't asked forever.
         let mut tries = 0;
@@ -239,8 +243,10 @@ async fn daemon() -> Result<(), String> {
                 react = false;
                 let heads = outputs.heads();
                 let key = layout::key(&heads, lid_closed);
-                if last_key.as_ref() != Some(&key) {
-                    last_key = Some(key.clone());
+                let slow = on_battery && store.saved.battery_60hz;
+                held |= slow;
+                if last_key != Some((key.clone(), slow)) {
+                    last_key = Some((key.clone(), slow));
                     tries = 0;
                 }
                 if trial
@@ -249,11 +255,16 @@ async fn daemon() -> Result<(), String> {
                 {
                     trial = None;
                 }
+                let mains = if held {
+                    battery::on_mains(&store.saved, &heads, lid_closed)
+                } else {
+                    heads.clone()
+                };
                 // While a try waits to be kept, the remembered layout is not put back over it.
                 let planned = if trial.is_some() {
                     Ok(Vec::new())
                 } else {
-                    layout::plan(&store.saved, &heads, lid_closed)
+                    battery::plan(&store.saved, &mains, lid_closed, slow)
                 };
                 match planned {
                     Ok(plan) if layout::differs(&heads, &plan) => {
@@ -267,7 +278,11 @@ async fn daemon() -> Result<(), String> {
                     Ok(_) => {
                         tries = 0;
                         if store.saved.find(&key).is_none() {
-                            remember(&mut store, &heads, lid_closed);
+                            remember(&mut store, &mains, lid_closed);
+                        }
+                        // Back at the full rate, once the plan for it (not a try's) is in place.
+                        if trial.is_none() {
+                            held = slow;
                         }
                     }
                     Err(error) => eprintln!("displays: {error}"),
@@ -278,7 +293,7 @@ async fn daemon() -> Result<(), String> {
             }
             let event = {
                 let wayland = pin!(outputs.dispatch());
-                let lid = pin!(lid_changed.recv());
+                let power = pin!(power_changed.recv());
                 let request = pin!(requested.recv());
                 let tick = pin!(async_io::Timer::after(FILE_CHECK));
                 let until = trial.as_ref().map(|trial| trial.until);
@@ -289,7 +304,7 @@ async fn daemon() -> Result<(), String> {
                     }
                 });
                 match select(
-                    select(select(wayland, lid), request),
+                    select(select(wayland, power), request),
                     select(tick, trial_over),
                 )
                 .await
@@ -297,8 +312,11 @@ async fn daemon() -> Result<(), String> {
                     Either::Left((Either::Left((Either::Left((result, _)), _)), _)) => {
                         Event::Wayland(result)
                     }
-                    Either::Left((Either::Left((Either::Right((closed, _)), _)), _)) => {
-                        Event::Lid(closed.unwrap_or(false))
+                    Either::Left((Either::Left((Either::Right((change, _)), _)), _)) => {
+                        match change {
+                            Ok(change) => Event::Power(change),
+                            Err(_) => continue,
+                        }
                     }
                     Either::Left((Either::Right((request, _)), _)) => match request {
                         Ok(request) => Event::Request(request),
@@ -319,9 +337,13 @@ async fn daemon() -> Result<(), String> {
                     react = true;
                 }
                 Event::Wayland(result) => result?,
-                Event::Lid(closed) => {
-                    react = closed != lid_closed;
+                Event::Power(lid::Change::Lid(closed)) => {
+                    react |= closed != lid_closed;
                     lid_closed = closed;
+                }
+                Event::Power(lid::Change::OnBattery(on)) => {
+                    react |= on != on_battery;
+                    on_battery = on;
                 }
                 Event::Request((request, reply)) => {
                     let heads = outputs.heads();
@@ -366,7 +388,10 @@ async fn daemon() -> Result<(), String> {
                             Ok(settings) => match outputs.apply(&settings).await {
                                 Ok(true) => {
                                     // Remembered as asked for, not as next reported: Wayfire may reset it first.
-                                    let set = layout::applied(&heads, &settings);
+                                    let mut set = layout::applied(&heads, &settings);
+                                    if held {
+                                        set = battery::on_mains(&store.saved, &set, lid_closed);
+                                    }
                                     if trying {
                                         trial = Some(trial::Trial::new(
                                             set,
@@ -397,7 +422,7 @@ async fn daemon() -> Result<(), String> {
         #[allow(unreachable_code)]
         Ok::<(), String>(())
     };
-    match select(pin!(main), pin!(lid)).await {
+    match select(pin!(main), pin!(power)).await {
         Either::Left((result, _)) => result,
         Either::Right(_) => Ok(()),
     }
