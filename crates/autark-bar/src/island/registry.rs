@@ -18,7 +18,7 @@ pub struct Module {
 }
 
 /// Every module, in the order the grid shows them by default.
-pub static MODULES: [Module; 14] = [
+pub static MODULES: [Module; 15] = [
     Module {
         id: "controls",
         title: "Controls",
@@ -116,6 +116,15 @@ pub static MODULES: [Module; 14] = [
         icon: "lucide-terminal-symbolic",
         key: 'g',
         words: &["ai", "claude", "codex", "usage", "tokens", "limits"],
+    },
+    Module {
+        id: "manor",
+        title: "Manor",
+        icon: "lucide-house-symbolic",
+        key: 'h',
+        words: &[
+            "home", "wall", "calendar", "chores", "groceries", "fridge", "power", "money", "alfred",
+        ],
     },
 ];
 
@@ -272,14 +281,14 @@ mod tests {
 
     #[test]
     fn the_modules_have_one_id_and_one_letter_each_and_the_two_built_pages_are_among_them() {
-        assert_eq!(MODULES.len(), 14);
+        assert_eq!(MODULES.len(), 15);
         let mut ids: Vec<_> = MODULES.iter().map(|m| m.id).collect();
         let mut keys: Vec<_> = MODULES.iter().map(|m| m.key).collect();
         ids.sort_unstable();
         ids.dedup();
         keys.sort_unstable();
         keys.dedup();
-        assert_eq!((ids.len(), keys.len()), (14, 14));
+        assert_eq!((ids.len(), keys.len()), (15, 15));
         assert!(MODULES.iter().all(|m| m.key.is_ascii_lowercase()));
         // The ids of the pages that exist are the ones the registry knows them by.
         assert_eq!(module(crate::island::agents::PAGE).unwrap().key, 'g');
@@ -287,6 +296,7 @@ mod tests {
         // The letters of the owner's list, either case.
         assert_eq!(module_by_key('M').map(|m| m.title), Some("Now Playing"));
         assert_eq!(module_by_key('b').map(|m| m.id), Some("clipboard"));
+        assert_eq!(module_by_key('h').map(|m| m.id), Some("manor"));
         assert_eq!(module_by_key('o'), None);
         assert_eq!(module("nothing"), None);
     }
