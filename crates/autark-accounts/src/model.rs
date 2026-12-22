@@ -1,4 +1,11 @@
 //! The accounts file, and what each kind of provider needs filled in.
+//!
+//! `~/.config/autark/accounts.toml` also holds the OAuth clients the apps signed in with. Google's is a
+//! "Desktop app" client with a `client_id` and `client_secret`. Outlook's goes in `[microsoft]`: register a
+//! *public client* (mobile and desktop) in the Microsoft Entra admin centre with the redirect
+//! `http://localhost`, delegated API permissions `IMAP.AccessAsUser.All` and `SMTP.Send` (Office 365 Exchange
+//! Online), and put only its application (client) ID in `client_id`: `client_secret` stays empty, and
+//! PKCE takes its place.
 
 use std::path::PathBuf;
 
@@ -63,6 +70,7 @@ pub struct Client {
 pub struct File {
     pub account: Vec<Account>,
     pub google: Client,
+    /// Outlook: a public client, so `client_id` only (see the module's notes).
     pub microsoft: Client,
 }
 
@@ -118,9 +126,17 @@ pub fn make_id(file: &File, provider: &str, email: &str) -> String {
     id
 }
 
+/// Whether `email` can be an address to sign in as: an `@` in it, no whitespace or control characters, and no
+/// longer than the 254 characters an address can be. A provider's reply is not trusted to be one.
+pub fn valid_email(email: &str) -> bool {
+    email.contains('@')
+        && email.len() <= 254
+        && !email.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
 /// A new account for `provider` with its servers filled in. `generic` leaves them for the caller.
 pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
-    if !email.contains('@') || email.contains(char::is_whitespace) {
+    if !valid_email(email) {
         return Err(format!("“{email}” isn't an email address"));
     }
     let (auth, imap, smtp, carddav) = match provider {
@@ -142,6 +158,14 @@ pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
             "imap.fastmail.com:993",
             "smtp.fastmail.com:465",
             "https://carddav.fastmail.com/",
+        ),
+        // Outlook.com, Hotmail and Microsoft 365: IMAP over TLS and SMTP with STARTTLS, both signed in with an
+        // OAuth token (XOAUTH2). There is no CardDAV for contacts.
+        "outlook" => (
+            Auth::OAuth,
+            "outlook.office365.com:993",
+            "smtp.office365.com:587",
+            "",
         ),
         "generic" => (Auth::Password, "", "", ""),
         other => return Err(format!("no provider called “{other}”")),
@@ -183,6 +207,29 @@ mod tests {
             (Auth::OAuth, "imap.gmail.com:993")
         );
         assert!(google.carddav.contains("carddav"));
+        let outlook = preset("outlook", "ada@outlook.com").unwrap();
+        assert_eq!(
+            (
+                outlook.auth,
+                outlook.imap.as_str(),
+                outlook.smtp.as_str(),
+                outlook.carddav.as_str()
+            ),
+            (
+                Auth::OAuth,
+                "outlook.office365.com:993",
+                "smtp.office365.com:587",
+                ""
+            )
+        );
+        assert!(outlook.has_mail());
+        // What an address may be.
+        assert!(preset("outlook", "ada\x00@outlook.com").is_err());
+        assert!(preset("outlook", "ada\x1b[2J@outlook.com").is_err());
+        assert!(preset("outlook", &format!("{}@x.org", "a".repeat(250))).is_err());
+        assert!(preset("outlook", &format!("{}@x.org", "a".repeat(254 - 6))).is_ok());
+        assert!(valid_email("ada@x.org") && !valid_email("ada") && !valid_email("a da@x.org"));
+        assert_eq!(host_port(&outlook.smtp, 587).unwrap().1, 587);
         let icloud = preset("icloud", "ada@icloud.com").unwrap();
         assert_eq!(icloud.auth, Auth::Password);
         assert!(preset("generic", "ada@x.org").unwrap().imap.is_empty());

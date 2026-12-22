@@ -52,8 +52,15 @@ Island's card, button and caption styles, and the Clipboard page's relative time
 
 ## 5. Where we differ on purpose
 
-- **No mirroring into the closed Island** (owner decision 4). `autark-notifyd` already draws its own banners, so mirroring
-  them would show each one twice. Nothing is shown in the closed Island for a notification.
+- **Banners are the Island's, not copies of the system's.** While the Island is on the bus (`org.autark.Island1`),
+  `autark-notifyd` sends each banner with the `Banner` signal and draws nothing in the corner, so a notification is never
+  shown twice. With no Island (the bar is off, or its Island is) notifyd draws its own banner in the corner as it always
+  has. In the Island a banner is a wide strip that grows out of the notch with the app's icon, the summary, two lines of
+  the body and the action buttons; a click on the words opens the notification, a button runs its action, Escape or a
+  swipe puts it away (it stays in the centre) and the pointer on it holds it. Banners that arrive together wait their
+  turn and the one shown says how many ("+2"); one with the id of a banner already there replaces it; a critical one, or
+  one that asked for no expiry, stays until it is dismissed. While the card is open, or a full-screen window has the
+  screen, nothing shows and nothing counts down (see `crates/autark-bar/src/island/banner.rs`).
 - **One column, not a grid.** The card is 360 px wide on this page, which fits one card across.
 - **No cap of 50 and no "this session only" here:** the page shows what notifyd keeps, which is notifyd's own list (in
   memory, newest first).

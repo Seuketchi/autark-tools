@@ -48,6 +48,7 @@ impl Default for Strip {
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let bar = gtk::ProgressBar::new();
         bar.set_valign(gtk::Align::Center);
+        crate::speak::name(&bar, "Progress");
         let cancel = gtk::Button::with_label("Cancel");
         cancel.add_css_class("cancel");
         cancel.add_css_class("flat");
@@ -160,11 +161,14 @@ impl Job {
         }
         let cancelling = self.cancel.load(Ordering::Relaxed);
         strip.cancel.set_sensitive(!cancelling);
-        strip.label.set_label(&if cancelling {
+        let said = if cancelling {
             "Cancelling…".to_owned()
         } else {
             describe(verb, &progress, elapsed)
-        });
+        };
+        strip.label.set_label(&said);
+        // The bar says which job it measures: "Copying 3 of 10…", not just "Progress".
+        crate::speak::name(&strip.bar, &said);
         strip.bar.set_fraction(fraction(&progress));
     }
 

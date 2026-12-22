@@ -10,10 +10,11 @@ use std::time::Duration;
 use autark_common::theme;
 use gtk::glib;
 use gtk::prelude::*;
+use zbus::OwnedObjectPath;
 use zeroize::Zeroizing;
 
 use crate::iwd::{self, Snapshot};
-use crate::{bus, icon, ui};
+use crate::{bus, icon, privileged, ui};
 
 const ARCS: [&str; 3] = [
     "M8.5 15.5a5 5 0 0 1 7 0",
@@ -248,7 +249,7 @@ impl Wifi {
                 );
             });
         });
-        power.update_property(&[gtk::accessible::Property::Label("Wi-Fi")]);
+        ui::name(&power, "Wi-Fi");
         power.set_widget_name("wifi:power");
         self.top.append(&ui::row("Wi-Fi", None, &power));
         if !device.powered {
@@ -300,6 +301,7 @@ impl Wifi {
                     });
                 });
                 disconnect.set_widget_name("wifi:disconnect");
+                ui::name(&disconnect, &format!("Disconnect from {}", network.name));
                 line.append(&disconnect);
                 self.top.append(&line);
             }
@@ -358,43 +360,10 @@ impl Wifi {
                         );
                     });
                 });
-                auto.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Join {} automatically",
-                    known.name
-                ))]);
+                ui::name(&auto, &format!("Join {} automatically", known.name));
                 auto.set_widget_name(&format!("wifi:auto:{}", known.path));
                 line.append(&auto);
-                let wifi = self.clone();
-                let path = known.path.clone();
-                let forget = ui::button("Forget", move |_| {
-                    let (wifi, path) = (wifi.clone(), path.clone());
-                    glib::spawn_future_local(async move {
-                        let Some(connection) = wifi.connection() else {
-                            return;
-                        };
-                        let result = async {
-                            iwd::KnownNetworkProxy::builder(&connection)
-                                .path(path)
-                                .build()
-                                .await?
-                                .forget()
-                                .await
-                        };
-                        wifi.report(
-                            result
-                                .await
-                                .err()
-                                .map(|error| bus::message(error, iwd::DAEMON)),
-                        );
-                    });
-                });
-                forget.add_css_class("danger");
-                forget.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Forget {}",
-                    known.name
-                ))]);
-                forget.set_widget_name(&format!("wifi:forget:{}", known.path));
-                line.append(&forget);
+                line.append(&self.forget_button(known.path.clone(), &known.name));
                 group.append(&line);
             }
             self.lists.append(&ui::section(
@@ -442,6 +411,7 @@ impl Wifi {
                     wifi.render();
                 });
                 cancel.set_widget_name(&format!("wifi:cancel:{path}"));
+                ui::name(&cancel, &format!("Cancel joining {}", network.name));
                 line.append(&cancel);
             }
             let join = self.join_button(path, &network.name, network.kind == "psk");
@@ -472,6 +442,50 @@ impl Wifi {
         self.lists.append(&hidden);
     }
 
+    /// Forget, for a known network.
+    fn forget_button(self: &Rc<Self>, path: OwnedObjectPath, name: &str) -> gtk::Button {
+        let wifi = self.clone();
+        let widget_name = format!("wifi:forget:{path}");
+        let network = name.to_owned();
+        let forget = ui::button("Forget", move |button| {
+            let (wifi, path) = (wifi.clone(), path.clone());
+            privileged::confirm(
+                button,
+                &format!("Forget {network}?"),
+                "It won't be joined automatically any more, and joining it again may need its password. If you're on it now, you're disconnected.",
+                "Forget",
+                move || wifi.forget(path),
+            );
+        });
+        forget.add_css_class("danger");
+        ui::name(&forget, &format!("Forget {name}"));
+        forget.set_widget_name(&widget_name);
+        forget
+    }
+
+    fn forget(self: &Rc<Self>, path: OwnedObjectPath) {
+        let wifi = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(connection) = wifi.connection() else {
+                return;
+            };
+            let result = async {
+                iwd::KnownNetworkProxy::builder(&connection)
+                    .path(path)
+                    .build()
+                    .await?
+                    .forget()
+                    .await
+            };
+            wifi.report(
+                result
+                    .await
+                    .err()
+                    .map(|error| bus::message(error, iwd::DAEMON)),
+            );
+        });
+    }
+
     /// Join: a secured network not known yet asks for its password in the row first.
     fn join_button(self: &Rc<Self>, path: String, name: &str, needs_password: bool) -> gtk::Button {
         let wifi = self.clone();
@@ -499,9 +513,7 @@ impl Wifi {
                             .valign(gtk::Align::Center)
                             .build();
                         entry.add_css_class("field");
-                        entry.update_property(&[gtk::accessible::Property::Label(&format!(
-                            "Password for {label}"
-                        ))]);
+                        ui::name(&entry, &format!("Password for {label}"));
                         entry.set_widget_name(&format!("wifi:password:{path}"));
                         let (again, asked, label) = (wifi.clone(), path.clone(), label.clone());
                         entry.connect_activate(move |entry| {
@@ -519,7 +531,7 @@ impl Wifi {
                 }
             },
         );
-        button.update_property(&[gtk::accessible::Property::Label(&format!("Join {name}"))]);
+        ui::name(&button, &format!("Join {name}"));
         button.set_widget_name(&widget_name);
         button
     }
@@ -589,14 +601,14 @@ impl Wifi {
             .placeholder_text("Network name")
             .build();
         name.add_css_class("field");
-        name.update_property(&[gtk::accessible::Property::Label("Network name")]);
+        ui::name(&name, "Network name");
         column.append(&name);
         let password = gtk::PasswordEntry::builder()
             .placeholder_text("Password, if it has one")
             .show_peek_icon(true)
             .build();
         password.add_css_class("field");
-        password.update_property(&[gtk::accessible::Property::Label("Password")]);
+        ui::name(&password, "Password");
         column.append(&password);
         let problem = ui::note("");
         problem.add_css_class("error");
@@ -796,10 +808,13 @@ fn fan(bars: Option<u8>) -> gtk::DrawingArea {
         icon::stroke(cr, DOT, 18.0);
     });
     theme::redraw_on_change(&area);
-    area.update_property(&[gtk::accessible::Property::Label(&match bars {
-        Some(bars) => format!("Signal {bars} of 3"),
-        None => "Not in range".to_owned(),
-    })]);
+    ui::name(
+        &area,
+        &match bars {
+            Some(bars) => format!("Signal {bars} of 3"),
+            None => "Not in range".to_owned(),
+        },
+    );
     area
 }
 
@@ -825,7 +840,7 @@ fn name(text: &str, secured: bool, note: Option<&str>) -> gtk::Box {
             icon::stroke(cr, LOCK, 12.0);
         });
         theme::redraw_on_change(&lock);
-        lock.update_property(&[gtk::accessible::Property::Label("Secured")]);
+        ui::name(&lock, "Secured");
         line.append(&lock);
     }
     column.append(&line);
@@ -848,4 +863,32 @@ fn texts(title: &str, note: &str) -> gtk::Box {
     note.set_xalign(0.0);
     column.append(&note);
     column
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn forgetting_a_network_asks_first() {
+        gtk::init().expect("a display");
+        let wifi = Rc::new(Wifi {
+            connection: RefCell::default(),
+            passphrase: RefCell::default(),
+            snapshot: RefCell::default(),
+            security: RefCell::default(),
+            top: ui::group(),
+            lists: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            status: ui::note(""),
+            asking: RefCell::default(),
+            joining: RefCell::default(),
+            later: ui::Debounce::default(),
+            shown: Cell::new(false),
+        });
+        let path = OwnedObjectPath::try_from("/net/connman/iwd/home_psk").unwrap();
+        wifi.forget_button(path, "Home").emit_clicked();
+        let (title, ..) = crate::privileged::take_question().expect("a question");
+        assert_eq!(title, "Forget Home?");
+    }
 }

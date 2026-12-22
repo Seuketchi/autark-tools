@@ -622,8 +622,14 @@ fn tool(icon: &str, tip: &str) -> gtk::Button {
     b.add_css_class("island-quick");
     b.add_css_class("island-pad-tool");
     b.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&b, without_keys(tip));
     b.set_focusable(false);
     b
+}
+
+/// A tip without its keys: "Find (Ctrl+F)" is named "Find".
+fn without_keys(tip: &str) -> &str {
+    tip.split_once(" (").map_or(tip, |(name, _)| name)
 }
 
 fn mark(markup: &str, tip: &str) -> gtk::Button {
@@ -634,6 +640,7 @@ fn mark(markup: &str, tip: &str) -> gtk::Button {
     b.add_css_class("island-quick");
     b.add_css_class("island-pad-tool");
     b.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&b, tip);
     b.set_focusable(false);
     b
 }
@@ -719,6 +726,7 @@ impl Page {
         preview_button.add_css_class("island-quick");
         preview_button.add_css_class("island-pad-tool");
         preview_button.set_tooltip_text(Some("Preview (Ctrl+Return)"));
+        crate::island::speak::name(&preview_button, "Preview");
         preview_button.set_focusable(false);
         let copy = tool("lucide-copy-symbolic", "Copy all");
         let export = tool("lucide-save-symbolic", "Export…");
@@ -737,6 +745,7 @@ impl Page {
         // The row that is a find bar, a name, a question or an undo, one at a time.
         let find_entry = gtk::Entry::new();
         find_entry.set_placeholder_text(Some("Find"));
+        crate::island::speak::name(&find_entry, "Find in the pad");
         find_entry.set_hexpand(true);
         let (previous, next, find_close) = (
             tool("lucide-chevron-up-symbolic", "Previous (Shift+Ctrl+G)"),
@@ -754,6 +763,7 @@ impl Page {
         }
         let rename_entry = gtk::Entry::new();
         rename_entry.set_hexpand(true);
+        crate::island::speak::name(&rename_entry, "Pad name");
         rename_entry.set_max_length(MAX_NAME as i32);
         let rename_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         rename_row.append(&label("Name", &["island-caption"]));
@@ -789,6 +799,7 @@ impl Page {
         let view = gtk::TextView::with_buffer(&buffer);
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.add_css_class("island-pad-text");
+        crate::island::speak::name(&view, "Pad text");
         view.set_left_margin(8);
         view.set_right_margin(8);
         view.set_top_margin(6);
@@ -1079,12 +1090,14 @@ impl Page {
             tab.set_child(Some(&text));
             tab.set_focusable(false);
             tab.set_tooltip_text(Some("Double-click to rename"));
+            crate::island::speak::name(&tab, &format!("Pad {name}"));
             group.append(&tab);
             if i == active {
                 group.add_css_class("on");
                 let x = gtk::Button::from_icon_name("lucide-x-symbolic");
                 x.set_focusable(false);
                 x.set_tooltip_text(Some("Close pad (Ctrl+W)"));
+                crate::island::speak::name(&x, &format!("Close pad {name}"));
                 x.connect_clicked({
                     let weak = self.me.clone();
                     move |_| {
@@ -1511,7 +1524,9 @@ impl Page {
                 } else {
                     "island-pad-p"
                 };
-                row.append(&line(markup, &[class]));
+                let words = line(markup, &[class]);
+                crate::island::speak::name(&check, &crate::island::speak::short(&words.text()));
+                row.append(&words);
                 row.upcast()
             }
         }
@@ -1634,6 +1649,16 @@ impl Page {
             }
         }
     }
+}
+
+/// The page with a pad whose preview has a task, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample(dir: &std::path::Path) -> gtk::Widget {
+    let page = Page::new(dir.join("pads.json"));
+    page.buffer.set_text("- [ ] buy bread\n");
+    page.render_tabs();
+    page.render_preview();
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

@@ -59,11 +59,12 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
         format!(
             "{w} windowcontrols button {{ color: {text2}; }}
 {w} windowcontrols button:hover {{ background-color: alpha({text}, 0.08); color: {text}; }}
-{w} windowcontrols button.close:hover {{ background-color: {danger}; color: #FFFFFF; }}
+{w} windowcontrols button.close:hover {{ background-color: {danger}; color: {on_danger}; }}
 ",
             text = p.text,
             text2 = p.text2,
             danger = p.danger,
+            on_danger = p.on_danger,
         )
     };
     format!(
@@ -255,6 +256,13 @@ mod tests {
         let palette = Palette::frost(true, "blue", false, true);
         let quiet = chrome_css(&palette, false);
         assert!(quiet.contains("windowcontrols button.close:hover"));
+        assert!(
+            quiet.contains(&format!(
+                "background-color: {}; color: {};",
+                palette.danger, palette.on_danger
+            )),
+            "the close hover's text is the palette's on_danger, not white"
+        );
         let dots = chrome_css(&palette, true);
         assert!(!dots.contains("windowcontrols"));
         // The rest of the window is still in the palette.

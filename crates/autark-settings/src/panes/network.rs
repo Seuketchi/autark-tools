@@ -118,16 +118,47 @@ fn heading(link: &Value) -> String {
     format!("{kind} · {}", link["Name"].as_str().unwrap_or(""))
 }
 
-fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
-    let group = ui::group();
-    let state = match link["OperationalState"].as_str().unwrap_or("") {
+/// A link's state in words.
+fn status_word<'a>(kind: Option<&str>, operational: &'a str) -> &'a str {
+    match operational {
         "routable" | "enslaved" => "Connected",
         "degraded" => "Connected, limited",
-        "no-carrier" => "Cable unplugged",
+        // Only a wired port has a cable: Wi-Fi that hasn't joined a network has no carrier either.
+        "no-carrier" if kind == Some("ether") => "Cable unplugged",
+        "no-carrier" => "Not connected",
         "off" | "dormant" => "Not connected",
         other if !other.is_empty() => other,
         _ => "Unknown",
-    };
+    }
+}
+
+/// The gateway of the link's IPv4 default route, which needn't be whoever handed out the address (the DHCP server).
+fn router(detail: &Value) -> Option<String> {
+    detail["Routes"]
+        .as_array()?
+        .iter()
+        .filter(|route| {
+            route["Family"] == 2
+                && route["DestinationPrefixLength"] == 0
+                // The main table: a VPN's own tables are not where this link sends by default.
+                && route["Table"].as_u64().is_none_or(|table| table == 254)
+        })
+        .find_map(|route| {
+            let bytes: Vec<u8> = route["Gateway"]
+                .as_array()?
+                .iter()
+                .filter_map(|byte| u8::try_from(byte.as_u64()?).ok())
+                .collect();
+            Some(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(bytes).ok()?).to_string())
+        })
+}
+
+fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
+    let group = ui::group();
+    let state = status_word(
+        link["Type"].as_str(),
+        link["OperationalState"].as_str().unwrap_or(""),
+    );
     let state = match detail["SSID"].as_str() {
         Some(ssid) if state.starts_with("Connected") => format!("{state} to {ssid}"),
         _ => state.to_owned(),
@@ -142,10 +173,10 @@ fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
     }
     group.append(&ui::row("Status", None, &end));
     if let Some(address) = first_ipv4(detail) {
-        group.append(&ui::row("IP address", None, &value(&address.0)));
-        if let Some(router) = address.1 {
-            group.append(&ui::row("Router", None, &value(&router)));
-        }
+        group.append(&ui::row("IP address", None, &value(&address)));
+    }
+    if let Some(router) = router(detail) {
+        group.append(&ui::row("Router", None, &value(&router)));
     }
     let dns: Vec<&str> = detail["DNS"]
         .as_array()
@@ -189,18 +220,14 @@ fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
     group
 }
 
-/// The first IPv4 address with its prefix, and who handed it out.
-fn first_ipv4(detail: &Value) -> Option<(String, Option<String>)> {
+/// The first IPv4 address with its prefix.
+fn first_ipv4(detail: &Value) -> Option<String> {
     let addresses = detail["Addresses"].as_array()?;
     let address = addresses.iter().find(|address| address["Family"] == 2)?;
-    let text = format!(
+    Some(format!(
         "{}/{}",
         address["AddressString"].as_str()?,
         address["PrefixLength"].as_u64().unwrap_or(0)
-    );
-    Some((
-        text,
-        address["ConfigProviderString"].as_str().map(str::to_owned),
     ))
 }
 
@@ -1098,10 +1125,19 @@ fn installed_apps() -> Vec<App> {
 /// Fills `body` with a drop-down for each app. A change that the daemon refuses (a password not given, an owner's own
 /// file that wins) shows why and draws the list again with what is really saved.
 fn app_access_section(body: &gtk::Box, store: Rc<dyn AppAccess>, status: &gtk::Label) {
+    app_access_list(body, Rc::new(installed_apps()), store, status);
+}
+
+fn app_access_list(
+    body: &gtk::Box,
+    apps: Rc<Vec<App>>,
+    store: Rc<dyn AppAccess>,
+    status: &gtk::Label,
+) {
     ui::clear(body);
     let group = ui::group();
     let policies = merge_policies(&store.files());
-    let rows = app_rows(&installed_apps(), &policies);
+    let rows = app_rows(&apps, &policies);
     if rows.is_empty() {
         group.append(&ui::note("No apps found."));
     }
@@ -1117,30 +1153,42 @@ fn app_access_section(body: &gtk::Box, store: Rc<dyn AppAccess>, status: &gtk::L
         );
         let current = row.access.policy().unwrap_or("ask");
         let dropdown = ui::choice(&options, current, {
-            let (body, store, status, id) =
-                (body.clone(), store.clone(), status.clone(), row.id.clone());
+            let (body, apps, store, status, id) = (
+                body.clone(),
+                apps.clone(),
+                store.clone(),
+                status.clone(),
+                row.id.clone(),
+            );
             move |choice| {
                 let Some(access) = Access::from_policy(choice) else {
                     return;
                 };
                 let (body, status) = (body.clone(), status.clone());
-                let again = store.clone();
+                let (apps, again) = (apps.clone(), store.clone());
+                // Once answered, "Asks first" can't be chosen again, so it stops being offered.
+                let first_answer = row.access == Access::Ask;
                 store.set(
                     &id,
                     access,
-                    Box::new(move |result| match result {
-                        Ok(()) => status.set_visible(false),
-                        Err(why) => {
-                            status.set_label(&why);
-                            status.set_visible(true);
+                    Box::new(move |result| {
+                        status.set_visible(result.is_err());
+                        if let Err(why) = &result {
+                            status.set_label(why);
+                        }
+                        if result.is_err() || first_answer {
                             glib::idle_add_local_once(move || {
-                                app_access_section(&body, again, &status)
+                                ui::rebuild_keeping_focus(&[&body], || {
+                                    app_access_list(&body, apps, again, &status)
+                                });
                             });
                         }
                     }),
                 );
             }
         });
+        dropdown.set_widget_name(&format!("net:app:{}", row.id));
+        ui::name(&dropdown, &format!("Network access for {}", row.name));
         let note = (!row.installed).then_some("Not installed");
         group.append(&ui::row(&row.name, note, &dropdown));
     }
@@ -1238,6 +1286,7 @@ fn private_address_section(body: &gtk::Box, backend: Rc<dyn PrivateAddress>, sta
                 }
             });
             switch.set_sensitive(usable);
+            ui::name(&switch, &format!("New random address for {}", row.ssid));
             group.append(&ui::row(&row.ssid, note, &switch));
         }
         body.append(&group);
@@ -1360,6 +1409,8 @@ mod tests {
             gtk::Box::new(gtk::Orientation::Vertical, 0),
             gtk::Label::new(None),
         );
+        // A widget starts visible; the pane's error line starts hidden.
+        status.set_visible(false);
         let rows = dns_rows_for(&body, &status, &state);
         let own = named(rows.upcast_ref(), "dns-own").expect("the box");
         let choice = named(rows.upcast_ref(), "dns-servers")
@@ -1615,5 +1666,83 @@ mod tests {
         let rows = network_rows(&known(), &fake);
         assert_eq!(rows[0].switch, Switch::On);
         assert_eq!(rows[1].switch, Switch::Disabled("root only".into()));
+    }
+
+    #[test]
+    fn only_a_wired_link_has_a_cable_to_unplug() {
+        assert_eq!(status_word(Some("wlan"), "no-carrier"), "Not connected");
+        assert_eq!(status_word(Some("ether"), "no-carrier"), "Cable unplugged");
+        assert_eq!(status_word(Some("wwan"), "no-carrier"), "Not connected");
+    }
+
+    #[test]
+    fn the_router_is_the_gateway_not_the_dhcp_server() {
+        let detail: Value = serde_json::from_str(
+            r#"{"Addresses":[{"Family":2,"AddressString":"192.168.1.20","PrefixLength":24,"ConfigProviderString":"192.168.1.2"}],
+                "Routes":[{"Family":2,"Destination":[192,168,1,0],"DestinationPrefixLength":24},
+                          {"Family":10,"DestinationPrefixLength":0,"Gateway":[254,128,0,0,0,0,0,0,0,0,0,0,0,0,0,1]},
+                          {"Family":2,"Destination":[0,0,0,0],"DestinationPrefixLength":0,"Gateway":[192,168,1,1]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(router(&detail).as_deref(), Some("192.168.1.1"));
+        // No default route: no router to name, whoever gave the address.
+        let detail: Value = serde_json::from_str(
+            r#"{"Addresses":[{"Family":2,"AddressString":"10.0.0.5","PrefixLength":24,"ConfigProviderString":"10.0.0.2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(router(&detail), None);
+    }
+
+    /// Answers that stay in memory.
+    struct Answers(RefCell<Vec<(String, Access)>>);
+
+    impl AppAccess for Answers {
+        fn files(&self) -> Vec<(String, String)> {
+            let lines: String = self
+                .0
+                .borrow()
+                .iter()
+                .map(|(app, access)| format!("\"{app}\" = \"{}\"\n", access.policy().unwrap()))
+                .collect();
+            vec![("00.toml".to_owned(), format!("[apps]\n{lines}"))]
+        }
+
+        fn set(&self, app: &str, access: Access, done: Done) {
+            self.0.borrow_mut().push((app.to_owned(), access));
+            done(Ok(()));
+        }
+    }
+
+    fn dropdown(root: &gtk::Widget) -> Option<gtk::DropDown> {
+        root.clone().downcast().ok().or_else(|| {
+            std::iter::successors(root.first_child(), |child| child.next_sibling())
+                .find_map(|child| dropdown(&child))
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn an_answered_app_is_no_longer_offered_asks_first() {
+        gtk::init().expect("a display");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let apps = Rc::new(vec![App {
+            id: "kate".into(),
+            name: "Kate".into(),
+        }]);
+        let store = Rc::new(Answers(RefCell::default()));
+        app_access_list(&body, apps, store.clone(), &gtk::Label::new(None));
+        let choices = |body: &gtk::Box| {
+            dropdown(body.upcast_ref())
+                .expect("a drop-down")
+                .model()
+                .unwrap()
+                .n_items()
+        };
+        assert_eq!(choices(&body), 5);
+        dropdown(body.upcast_ref()).unwrap().set_selected(1);
+        while gtk::glib::MainContext::default().iteration(false) {}
+        assert_eq!(*store.0.borrow(), [("kate".to_owned(), Access::Allow)]);
+        assert_eq!(choices(&body), 4, "what would be ignored is not offered");
+        assert_eq!(dropdown(body.upcast_ref()).unwrap().selected(), 0);
     }
 }

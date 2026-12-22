@@ -15,7 +15,7 @@ pub enum Action {
     Grid,
     /// Opens the card on this page.
     Page(&'static str),
-    /// Closes the Island and starts the Settings.
+    /// Closes the Island and starts the Settings on the Island's pane.
     Settings,
 }
 
@@ -27,8 +27,8 @@ pub struct Quick {
     pub action: Action,
 }
 
-/// The program the settings satellite starts. Settings has no pane for the Island, so it opens on its first.
-pub const SETTINGS: &str = "autark-settings";
+/// What the settings satellite (the gear) runs: Settings, on the pane for the Island.
+pub const SETTINGS: &[&str] = &["autark-settings", "island"];
 
 /// An executable called `name` in one of the folders of `path` (a `PATH` string).
 pub fn find_in_path(name: &str, path: &str) -> Option<PathBuf> {
@@ -193,6 +193,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_gear_opens_settings_on_the_island_pane() {
+        assert_eq!(SETTINGS, ["autark-settings", "island"]);
+        // Settings refuses a pane it does not have, so the name is one of its own.
+        let panes = include_str!("../../../autark-settings/src/panes/mod.rs");
+        assert!(panes.contains(&format!("id: \"{}\"", SETTINGS[1])));
     }
 
     #[test]

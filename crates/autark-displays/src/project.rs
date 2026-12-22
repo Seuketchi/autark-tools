@@ -179,6 +179,7 @@ mod tests {
                 monitors: vec![big.id()],
                 outputs: vec![remembered],
             }],
+            ..Saved::default()
         };
         let (_, outputs) = next(&[panel(true), big], &saved).unwrap();
         assert_eq!(put(&outputs, "Acme DP-1").scale, 2.0);

@@ -5,6 +5,7 @@
 //! `window.rs` is the layout; what a window does comes from the modules `features.rs` lists, and
 //! the context menu from their items (`menus.rs`).
 
+mod clash;
 mod code;
 mod drives;
 mod edit;
@@ -26,6 +27,7 @@ mod quicklook;
 mod recents;
 mod search;
 mod sidebar;
+mod speak;
 mod state;
 mod templates;
 mod thumbnails;

@@ -59,6 +59,23 @@ impl Slot<gtk::DropDown> {
     }
 }
 
+/// Gives `widget` the name a screen reader speaks. A button that shows words already has them as its name, and
+/// [`row`] names the control at its end after the row, so this is for what neither covers.
+pub fn name(widget: &(impl IsA<gtk::Accessible> + IsA<gtk::Widget>), label: &str) {
+    widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    // GTK labels a button by its words, and a dropdown by its choice, and reads that before the name.
+    widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
+    widget.add_css_class(NAMED);
+}
+
+/// Says more than the name does, spoken after it.
+pub fn describe(widget: &impl IsA<gtk::Accessible>, text: &str) {
+    widget.update_property(&[gtk::accessible::Property::Description(text)]);
+}
+
+/// Marks a widget [`name`] was given, so its row leaves that name alone.
+const NAMED: &str = "spoken";
+
 pub fn title(text: &str, note: Option<&str>) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let label = gtk::Label::new(Some(text));
@@ -69,7 +86,7 @@ pub fn title(text: &str, note: Option<&str>) -> gtk::Box {
         let label = gtk::Label::new(Some(note));
         label.add_css_class("pane-note");
         label.set_xalign(0.0);
-        label.set_wrap(true);
+        wrapping(&label);
         column.append(&label);
     }
     column
@@ -81,6 +98,11 @@ pub fn section(
     aside: Option<&gtk::Label>,
     body: &impl IsA<gtk::Widget>,
 ) -> gtk::Box {
+    // Said before what is in it, so the touchpad's "Pointer speed" isn't taken for the mouse's.
+    if let Some(body) = body.upcast_ref().downcast_ref::<gtk::Box>() {
+        body.set_accessible_role(gtk::AccessibleRole::Group);
+        body.update_property(&[gtk::accessible::Property::Label(heading)]);
+    }
     let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let label = gtk::Label::new(Some(heading));
@@ -113,7 +135,34 @@ pub fn row(label: &str, note: Option<&str>, end: &impl IsA<gtk::Widget>) -> gtk:
     row.append(&row_label(label, note));
     end.set_valign(gtk::Align::Center);
     row.append(end);
+    name_for_row(end.upcast_ref(), label);
     row
+}
+
+/// Speaks for what is at a row's end with the row's words: a control that shows none is named after the row, and a
+/// button's own words ("Clear…") are followed by the row's, to say what they are about. One [`name`] was given keeps it.
+fn name_for_row(end: &gtk::Widget, label: &str) {
+    if end.has_css_class(NAMED) {
+        return;
+    }
+    if end.is::<gtk::Switch>()
+        || end.is::<gtk::DropDown>()
+        || end.is::<gtk::Scale>()
+        || end.is::<gtk::Entry>()
+        || end.is::<gtk::LevelBar>()
+        // A segmented pill is a group: its name is said before its buttons.
+        || end.has_css_class("segmented")
+    {
+        name(end, label);
+    } else if end.is::<gtk::Button>() {
+        describe(end, label);
+    } else {
+        let mut child = end.first_child();
+        while let Some(it) = child {
+            name_for_row(&it, label);
+            child = it.next_sibling();
+        }
+    }
 }
 
 /// Makes `widget` a row of a group, in Settings' name and the shared sheet's.
@@ -134,17 +183,27 @@ pub fn row_label(label: &str, note: Option<&str>) -> gtk::Box {
         let label = gtk::Label::new(Some(note));
         label.add_css_class("note");
         label.set_xalign(0.0);
-        label.set_wrap(true);
+        wrapping(&label);
         text.append(&label);
     }
     text
 }
 
+/// A small grey line. It wraps, so a long one is a taller row and never a wider window (V2).
 pub fn note(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("note");
     label.set_xalign(0.0);
+    wrapping(&label);
     label
+}
+
+/// Lets `label` wrap, and keeps it on one line while there is room: its natural width is the whole text, and only a
+/// squeeze (by the window, not by a neighbour's long note) breaks it, at a word or, for a path, anywhere (V10).
+fn wrapping(label: &gtk::Label) {
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_natural_wrap_mode(gtk::NaturalWrapMode::None);
 }
 
 /// A value shown at a row's end, right-aligned and selectable.
@@ -153,7 +212,7 @@ pub fn value(text: &str) -> gtk::Label {
     label.add_css_class("value");
     label.set_xalign(1.0);
     label.set_selectable(true);
-    label.set_wrap(true);
+    wrapping(&label);
     label.set_justify(gtk::Justification::Right);
     label
 }
@@ -276,7 +335,10 @@ pub fn segmented<T>(
     current: &str,
     changed: impl Fn(&str) -> T + 'static,
 ) -> gtk::Box {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
     bar.add_css_class("segmented");
     bar.add_css_class("app-segmented");
     let changed = Rc::new(changed);
@@ -309,18 +371,74 @@ pub fn slider(
 ) -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     if !left.is_empty() {
-        line.append(&note(left));
+        line.append(&slider_end(left, 1.0));
     }
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
     scale.set_value(value);
     scale.set_width_request(220);
     scale.set_draw_value(false);
+    wheel_needs_focus(&scale);
     scale.connect_value_changed(move |scale| changed(scale.value()));
     line.append(&scale);
     if !right.is_empty() {
-        line.append(&note(right));
+        line.append(&slider_end(right, 0.0));
     }
     line
+}
+
+/// How many characters wide the words at a slider's ends are, so every slider's track starts and ends at the same
+/// place whatever its words (V30).
+const SLIDER_END_CHARS: i32 = 7;
+
+/// A word at one end of a slider: one width for all, set against the track.
+fn slider_end(text: &str, xalign: f32) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("note");
+    label.set_xalign(xalign);
+    label.set_width_chars(SLIDER_END_CHARS);
+    label.set_valign(gtk::Align::Center);
+    label
+}
+
+/// Makes the mouse wheel over `scale` scroll the page behind it, unless the slider has the keyboard focus (a click or
+/// a Tab put it there): GTK sliders take the wheel, so scrolling a pane with the pointer over one would change it (S49).
+pub fn wheel_needs_focus(scale: &gtk::Scale) {
+    // Not `DISCRETE`: a touchpad's smooth scrolling comes with fractions of a step, and moves the page the same way
+    // (a scrolled window scales the delta alike for both).
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    wheel.connect_scroll({
+        let scale = scale.downgrade();
+        move |_, _, dy| {
+            let Some(scale) = scale.upgrade() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            if scale.is_focus() {
+                return gtk::glib::Propagation::Proceed;
+            }
+            scroll_page_by(&scale, dy);
+            gtk::glib::Propagation::Stop
+        }
+    });
+    scale.add_controller(wheel);
+}
+
+/// Moves the scrolled window around `widget` by `steps` wheel clicks, as much as it would for a wheel over plain text.
+fn scroll_page_by(widget: &impl IsA<gtk::Widget>, steps: f64) {
+    let Some(scrolled) = widget
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>()
+    else {
+        return;
+    };
+    let page = scrolled.vadjustment();
+    // GTK's own step for one click: the page size to the two thirds.
+    let distance = steps * page.page_size().powf(2.0 / 3.0);
+    let top = (page.value() + distance).clamp(
+        page.lower(),
+        (page.upper() - page.page_size()).max(page.lower()),
+    );
+    page.set_value(top);
 }
 
 pub fn button(label: &str, clicked: impl Fn(&gtk::Button) + 'static) -> gtk::Button {
@@ -338,12 +456,20 @@ pub fn clear(container: &gtk::Box) {
     }
 }
 
+/// The least width a pane asks of the window, in px: with the sidebar's 252, a window of 640 (half a 1.5-scaled screen).
+const PANE_MIN_WIDTH: i32 = 380;
+
 /// The pane's content in a scrolled column, as every pane is laid out.
 pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
     column.add_css_class("page");
+    // The pane's width is the window's, never its own: with `Never` the stack asks for the widest pane built so far,
+    // and the window grows to it and stays (V2). Wrapped text gives way; whatever can't (a wide control) scrolls
+    // sideways, over the content, instead of pushing the window out. Small enough for half a screen (V16).
     let scrolled = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .min_content_width(PANE_MIN_WIDTH)
+        .propagate_natural_width(false)
         .child(&column)
         .vexpand(true)
         .build();
@@ -368,6 +494,14 @@ pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) ->
         .valign(gtk::Align::Center)
         .build();
     entry.add_css_class("field");
+    // A placeholder is shown whole ("Longitude" in a box of 7), whatever width the caller asked for.
+    entry.connect_placeholder_text_notify(move |entry| {
+        let wanted = entry
+            .placeholder_text()
+            .map_or(0, |text| text.chars().count() as i32 + 2);
+        entry.set_width_chars(width.max(wanted));
+        entry.set_max_width_chars(width.max(wanted));
+    });
     let edited = Rc::new(Cell::new(false));
     entry.connect_changed({
         let edited = edited.clone();
@@ -685,6 +819,439 @@ mod tests {
         slot.put_back(|entry: &gtk::Entry| entry.set_text("9.9.9.9"));
         entry.emit_activate();
         assert_eq!(commits.get(), 1);
+    }
+
+    /// V2: a pane asks the window for the same width whatever it holds, and a long note wraps instead of widening it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_pane_asks_for_the_same_width_whatever_it_holds() {
+        gtk::init().expect("a display");
+        let width = |build: &dyn Fn(&gtk::Box)| {
+            let (scrolled, column) = page();
+            build(&column);
+            scrolled.measure(gtk::Orientation::Horizontal, -1).0
+        };
+        let empty = width(&|_| {});
+        let long =
+            "A long sentence that says a great deal about what this does and why. ".repeat(6);
+        let wide = width(&|column| {
+            let group = group();
+            group.append(&row(
+                "A label",
+                Some(&long),
+                &value("/home/someone/a/very/long/path/to/a/file"),
+            ));
+            column.append(&group);
+            column.append(&note(&long));
+            // A control that cannot shrink, like a wide row of cards, scrolls; it does not widen the window.
+            let wide = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            wide.set_size_request(1500, 10);
+            column.append(&wide);
+        });
+        assert_eq!(
+            empty, wide,
+            "the pane's minimum width is its own, not its content's"
+        );
+        assert!(
+            wide + 252 <= 640,
+            "{wide} + the sidebar fits half of a 1.5-scaled screen"
+        );
+    }
+
+    /// V10: a short value stays on one line beside a long note.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_short_value_is_not_broken_over_two_lines_beside_a_long_note() {
+        gtk::init().expect("a display");
+        let long =
+            "A long sentence that says a great deal about what this does and why. ".repeat(6);
+        let end = value("Autark 0.1");
+        let row = row("Version", Some(&long), &end);
+        let holder = gtk::Window::new();
+        holder.set_default_size(708, 300);
+        holder.set_child(Some(&row));
+        holder.present();
+        let context = gtk::glib::MainContext::default();
+        while context.iteration(false) {}
+        let one_line = end.layout().line_count() == 1;
+        let whole = end.measure(gtk::Orientation::Horizontal, -1).1;
+        assert!(one_line, "'Autark 0.1' is on one line");
+        assert!(
+            end.width() >= whole,
+            "it got its whole width ({} of {whole})",
+            end.width()
+        );
+        holder.close();
+    }
+
+    /// V30: a placeholder is shown whole, whatever width the caller asked for.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_placeholder_is_not_cut() {
+        gtk::init().expect("a display");
+        let entry = field("", 7, |_| true);
+        entry.set_placeholder_text(Some("Längdgrad"));
+        let wanted = entry.placeholder_text().unwrap().chars().count() as i32;
+        assert!(
+            entry.width_chars() >= wanted,
+            "room for all {wanted} letters"
+        );
+    }
+
+    /// Every control under `root` a screen reader would have no name for, as "Type .css .classes in "words"", in
+    /// tree order. Hidden ones count: they will be shown.
+    mod tree {
+        use gtk::prelude::*;
+
+        /// Whether anything inside `widget` shows words, which a button takes as its name.
+        fn has_words(widget: &gtk::Widget) -> bool {
+            std::iter::successors(widget.first_child(), |child| child.next_sibling()).any(|child| {
+                child
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.label().chars().any(char::is_alphanumeric))
+                    || has_words(&child)
+            })
+        }
+
+        /// Whether a screen reader has a name for this control: one it was given, or the words it shows.
+        fn spoken(widget: &gtk::Widget) -> bool {
+            // What GTK holds for the screen reader, however it was set.
+            if gtk::test_accessible_has_property(widget, gtk::AccessibleProperty::Label) {
+                return true;
+            }
+            let words = |label: Option<gtk::glib::GString>| {
+                label.is_some_and(|label| label.chars().any(char::is_alphanumeric))
+                    || has_words(widget)
+            };
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                return words(button.label());
+            }
+            if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
+                return words(check.label());
+            }
+            widget.is::<gtk::ListBoxRow>() && has_words(widget)
+        }
+
+        fn is_control(widget: &gtk::Widget) -> bool {
+            // A drawing that answers the pointer or the keys is a control too.
+            let drawn = widget.is::<gtk::DrawingArea>() && widget.is_focusable();
+            drawn
+                || widget.is::<gtk::Button>()
+                || widget.is::<gtk::MenuButton>()
+                || widget.is::<gtk::CheckButton>()
+                || widget.is::<gtk::SearchEntry>()
+                || widget.is::<gtk::Entry>()
+                || widget.is::<gtk::PasswordEntry>()
+                || widget.is::<gtk::TextView>()
+                || widget.is::<gtk::SpinButton>()
+                || widget.is::<gtk::Scale>()
+                || widget.is::<gtk::ProgressBar>()
+                || widget.is::<gtk::LevelBar>()
+                || widget.is::<gtk::Switch>()
+                || widget.is::<gtk::DropDown>()
+                || widget.is::<gtk::ListBoxRow>()
+        }
+
+        /// Controls whose children are GTK's own parts, which it names itself.
+        fn is_whole(widget: &gtk::Widget) -> bool {
+            widget.is::<gtk::WindowControls>()
+                || widget.is::<gtk::DropDown>()
+                || widget.is::<gtk::SearchEntry>()
+                || widget.is::<gtk::PasswordEntry>()
+                || widget.is::<gtk::SpinButton>()
+                || widget.is::<gtk::MenuButton>()
+        }
+
+        pub fn unnamed(root: &gtk::Widget) -> Vec<String> {
+            let mut found = Vec::new();
+            let mut walk = vec![root.clone()];
+            while let Some(widget) = walk.pop() {
+                if is_control(&widget) && !spoken(&widget) {
+                    found.push(format!(
+                        "{} .{} after {:?}",
+                        widget.type_().name(),
+                        widget.css_classes().join("."),
+                        words_before(&widget)
+                    ));
+                }
+                // GTK reads LABELLED_BY before the name, so a named widget must have none.
+                if widget.has_css_class(super::super::NAMED)
+                    && gtk::test_accessible_has_relation(
+                        &widget,
+                        gtk::AccessibleRelation::LabelledBy,
+                    )
+                {
+                    found.push(format!(
+                        "{} keeps LABELLED_BY over its name, .{} after {:?}",
+                        widget.type_().name(),
+                        widget.css_classes().join("."),
+                        words_before(&widget)
+                    ));
+                }
+                if is_whole(&widget) {
+                    continue;
+                }
+                let mut child = widget.last_child();
+                while let Some(it) = child {
+                    child = it.prev_sibling();
+                    walk.push(it);
+                }
+            }
+            found
+        }
+
+        /// The nearest words above `widget`, to tell which one a failure means.
+        fn words_before(widget: &gtk::Widget) -> Option<String> {
+            fn first(widget: &gtk::Widget) -> Option<String> {
+                if let Some(label) = widget.downcast_ref::<gtk::Label>()
+                    && !label.label().is_empty()
+                {
+                    return Some(label.label().to_string());
+                }
+                std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .find_map(|child| first(&child))
+            }
+            std::iter::successors(widget.parent(), |parent| parent.parent())
+                .find_map(|it| first(&it))
+        }
+    }
+
+    fn settle(ms: u64) {
+        let context = gtk::glib::MainContext::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// #82 G32. Opens the real window on every pane, so it only runs on a private Broadway display and refuses
+    /// anything else, the desktop you are sitting at included. It needs a throwaway HOME, a private session bus and
+    /// no system bus: `gtk4-broadwayd :7 &`, then `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config
+    /// DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 dbus-run-session --
+    /// cargo test -p autark-settings every_control -- --ignored`.
+    #[test]
+    #[ignore = "needs GDK_BACKEND=broadway"]
+    fn every_control_in_every_pane_has_a_name() {
+        assert_eq!(
+            std::env::var("GDK_BACKEND").as_deref(),
+            Ok("broadway"),
+            "this test opens windows: run it on a private Broadway display (see its doc comment)"
+        );
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
+        crate::load_css();
+        // A button's words are its LABELLED_BY, which would be read instead of the name.
+        let worded = gtk::Button::with_label("Forget");
+        super::name(&worded, "Forget Home");
+        assert!(
+            !gtk::test_accessible_has_relation(&worded, gtk::AccessibleRelation::LabelledBy),
+            "a named button is still labelled by its own words"
+        );
+        let app = gtk::Application::builder()
+            .application_id("org.autark.SettingsTreeTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).expect("register");
+        let shell = crate::window::Shell::new(&app);
+        shell.window.present();
+        let mut missing = Vec::new();
+        for pane in crate::panes::PANES {
+            shell.show(pane.id);
+            settle(400);
+            let found = tree::unnamed(shell.window.upcast_ref());
+            missing.extend(found.into_iter().map(|it| format!("{}: {it}", pane.id)));
+        }
+        // What is built later: the dialogs a button opens, and a new snippet's fields.
+        for (pane, button) in [
+            ("keyboard", "Add a layout…"),
+            ("keyboard", "Add a shortcut…"),
+            ("keyboard", "Set"),
+            ("users", "Add an account…"),
+            ("lock", "Change password…"),
+            ("launcher", "Add a snippet"),
+        ] {
+            shell.show(pane);
+            settle(400);
+            all_under(shell.window.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|it| it.label().is_some_and(|label| label == button))
+                .unwrap_or_else(|| panic!("no {button:?} button in {pane}"))
+                .emit_clicked();
+            settle(400);
+            let dialogs: Vec<gtk::Window> = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|top| top.downcast::<gtk::Window>().ok())
+                .filter(|top| top.is_visible() && top != shell.window.upcast_ref::<gtk::Window>())
+                .collect();
+            // The snippet is added to the pane; every other one opens a dialog.
+            assert_eq!(dialogs.len(), usize::from(pane != "launcher"), "{button}");
+            let root = dialogs.first().unwrap_or(shell.window.upcast_ref());
+            let found = tree::unnamed(root.upcast_ref());
+            missing.extend(
+                found
+                    .into_iter()
+                    .map(|it| format!("{pane}, {button}: {it}")),
+            );
+            for dialog in dialogs {
+                dialog.destroy();
+            }
+        }
+        // A kept pane stays in the window, so it is found again on each later pane: each once.
+        let mut seen = std::collections::HashSet::new();
+        missing.retain(|it| seen.insert(it.split_once(": ").map(|(_, what)| what.to_owned())));
+        assert!(missing.is_empty(), "controls with no name: {missing:#?}");
+        shell.window.close();
+    }
+
+    /// The widgets under `root`, depth first.
+    fn all_under(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(all_under(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    /// V30: in the real Users pane, "Add an account…" is not touching the card above it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_add_account_button_in_users_is_clear_of_the_card_above() {
+        gtk::init().expect("a display");
+        let users = crate::panes::build("users");
+        let add = all_under(&users)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| {
+                button
+                    .label()
+                    .is_some_and(|label| label.starts_with("Add an account"))
+            })
+            .expect("the Add an account button");
+        assert!(add.margin_top() >= 14, "a gap of {} px", add.margin_top());
+        assert!(
+            add.prev_sibling().is_some(),
+            "and it is under something, the card"
+        );
+    }
+
+    /// V2 / V16: every pane, built, asks for no more than the window leaves it, at text 1.0 and 1.3.
+    /// It builds the real panes, so it needs a throwaway HOME, a private session bus and no system bus, for example
+    /// `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config XDG_RUNTIME_DIR=... DBUS_SESSION_BUS_ADDRESS=<a private
+    /// dbus-daemon> DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 cargo test
+    /// -p autark-settings every_pane_fits -- --ignored --nocapture`. Services are not there, so what is measured is each
+    /// pane's own layout and its "unavailable" state, not a populated list.
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn every_pane_fits_the_window_at_both_text_sizes() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        crate::load_css();
+        // The window opens at 960 (window.rs) and the sidebar is 252 of it.
+        let budget = 960 - 252;
+        let settings = gtk::Settings::default().expect("settings");
+        let context = gtk::glib::MainContext::default();
+        let mut too_wide = Vec::new();
+        let mut over_half = Vec::new();
+        for scale in [1.0, 1.3] {
+            settings.set_gtk_xft_dpi((96.0 * scale * 1024.0) as i32);
+            for pane in crate::panes::PANES {
+                let page = crate::panes::build(pane.id);
+                let holder = gtk::Window::new();
+                holder.set_default_size(budget, 700);
+                holder.set_child(Some(&page));
+                holder.present();
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                while std::time::Instant::now() < until {
+                    context.iteration(false);
+                }
+                // What the content asks for, under the scrolled window that holds it.
+                let content = page
+                    .downcast_ref::<gtk::ScrolledWindow>()
+                    .and_then(|scrolled| scrolled.child())
+                    .and_then(|viewport| viewport.downcast::<gtk::Viewport>().ok())
+                    .and_then(|viewport| viewport.child())
+                    .unwrap_or_else(|| page.clone());
+                let width = content.measure(gtk::Orientation::Horizontal, -1).0;
+                println!("{scale:.1}  {width:4}  {}", pane.id);
+                if width > budget {
+                    too_wide.push(format!("{} at {scale} wants {width}", pane.id));
+                }
+                if width > PANE_MIN_WIDTH {
+                    over_half.push(format!("{}@{scale}={width}", pane.id));
+                }
+                holder.close();
+            }
+        }
+        println!("scrolls sideways in a half-screen window (over {PANE_MIN_WIDTH}): {over_half:?}");
+        assert!(too_wide.is_empty(), "wider than the window: {too_wide:?}");
+    }
+
+    /// S49: the wheel over a slider without focus scrolls the page and leaves the value; with focus the slider takes it.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_wheel_over_a_slider_without_focus_scrolls_the_page_and_keeps_the_value() {
+        gtk::init().expect("a display");
+        let (scrolled, column) = page();
+        let slider = slider(0.0, 100.0, 1.0, 50.0, "Slow", "Fast", |_| {});
+        let first = gtk::Button::with_label("first");
+        column.append(&first);
+        column.append(&slider);
+        let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        filler.set_size_request(10, 3000);
+        column.append(&filler);
+        let holder = gtk::Window::new();
+        holder.set_default_size(700, 400);
+        holder.set_child(Some(&scrolled));
+        holder.present();
+        let context = gtk::glib::MainContext::default();
+        while context.iteration(false) {}
+        let scale = slider
+            .first_child()
+            .and_then(|first| first.next_sibling())
+            .and_downcast::<gtk::Scale>()
+            .expect("the scale");
+        // Sends the wheel (a click is 1.0) or a touchpad's fraction to the slider's own controller; whether it took it.
+        let wheel = |amount: f64| {
+            let controllers = scale.observe_controllers();
+            (0..controllers.n_items())
+                .filter_map(|index| {
+                    controllers
+                        .item(index)
+                        .and_downcast::<gtk::EventControllerScroll>()
+                })
+                .find(|controller| controller.propagation_phase() == gtk::PropagationPhase::Capture)
+                .expect("the wheel guard")
+                .emit_by_name::<bool>("scroll", &[&0.0f64, &amount])
+        };
+        first.grab_focus();
+        assert!(!scale.is_focus());
+        let page = scrolled.vadjustment();
+        let before = page.value();
+        assert!(wheel(1.0), "the click is taken by the guard");
+        assert_eq!(scale.value(), 50.0, "the slider kept its value");
+        assert!(page.value() > before, "the page moved");
+        let before = page.value();
+        assert!(wheel(0.25), "a touchpad's fraction too");
+        assert!(page.value() > before, "the page moved by a fraction");
+
+        scale.grab_focus();
+        assert!(scale.is_focus(), "the slider has the focus");
+        let before = page.value();
+        assert!(!wheel(1.0), "a focused slider is left to take the wheel");
+        assert_eq!(page.value(), before, "and the page stays");
+        holder.close();
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //!
 //! ```toml
 //! low_battery = 10    # percent; 0 never warns
+//! critical_action = "nothing"  # when the charge falls to 5%, after a notice and 60 s: "nothing", "sleep", "hibernate" or "power-off"
 //! lock_after = 0      # seconds after the screens go off until it locks; -1 never
 //! lock_idle = 10      # minutes idle until it locks, whatever the screens do; 0 never
 //!
@@ -44,6 +45,21 @@ pub enum EfficientCores {
     Never,
 }
 
+/// The charge, in percent, at or below which `critical_action` happens.
+pub const CRITICAL: u32 = 5;
+
+/// What to do when the battery runs down to [`CRITICAL`], a minute after saying so. The warning at `low_battery`
+/// comes first and stays the only thing that happens unless this says more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CriticalAction {
+    #[default]
+    Nothing,
+    Sleep,
+    Hibernate,
+    PowerOff,
+}
+
 /// A power-profiles-daemon profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -68,6 +84,7 @@ impl Profile {
 #[serde(default, deny_unknown_fields)]
 pub struct Power {
     pub low_battery: u32,
+    pub critical_action: CriticalAction,
     pub lock_after: i64,
     pub lock_idle: u32,
     pub battery: Timers,
@@ -83,6 +100,7 @@ impl Default for Power {
     fn default() -> Self {
         Self {
             low_battery: 10,
+            critical_action: CriticalAction::default(),
             lock_after: 0,
             lock_idle: 10,
             battery: Timers::default(),
@@ -145,6 +163,21 @@ mod tests {
         assert_eq!(power.efficient_cores, EfficientCores::Always);
         assert_eq!(power.plugged_in_profile, Profile::Performance);
         assert!(!power.focus_boost);
+    }
+
+    #[test]
+    fn the_critical_action_defaults_to_nothing_and_reads_its_words() {
+        assert_eq!(Power::default().critical_action, CriticalAction::Nothing);
+        for (word, action) in [
+            ("nothing", CriticalAction::Nothing),
+            ("sleep", CriticalAction::Sleep),
+            ("hibernate", CriticalAction::Hibernate),
+            ("power-off", CriticalAction::PowerOff),
+        ] {
+            let power: Power = toml::from_str(&format!("critical_action = \"{word}\"")).unwrap();
+            assert_eq!(power.critical_action, action);
+        }
+        assert!(toml::from_str::<Power>("critical_action = \"explode\"").is_err());
     }
 
     #[test]

@@ -57,6 +57,20 @@ pub fn icon_names(desktop: &str, identity: &str) -> Vec<String> {
     names
 }
 
+/// What a page's sign shows in the notch, and what hovering it says. A line made as "what · number" ("ubuntu-26.04.iso ·
+/// 12.4 MB", "Standup · 14:30") shows the number only: the notch is too narrow for the name, and the name is what gets cut.
+/// The whole line is the hover text whenever the notch shows less than it.
+pub fn page_words(text: &str) -> (&str, Option<&str>) {
+    let shown = text
+        .rsplit_once(" · ")
+        .map_or(text, |(_, number)| number.trim());
+    let shown = if shown.is_empty() { text } else { shown };
+    (shown, (shown != text).then_some(text))
+}
+
+/// How many characters of a page's sign fit in the notch.
+const PAGE_TEXT_CHARS: i32 = 10;
+
 const WAVE_W: i32 = 18;
 const WAVE_H: i32 = 14;
 
@@ -70,6 +84,45 @@ fn drawing(width: i32, height: i32, class: &str) -> gtk::DrawingArea {
     area
 }
 
+/// A page's sign: its icon and a few words.
+struct PageSign {
+    root: gtk::Box,
+    icon: gtk::Image,
+    text: gtk::Label,
+}
+
+impl PageSign {
+    fn new() -> PageSign {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        root.add_css_class("island-page-sign");
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(14);
+        let text = gtk::Label::new(None);
+        text.add_css_class("island-page-text");
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.set_max_width_chars(PAGE_TEXT_CHARS);
+        root.append(&icon);
+        root.append(&text);
+        PageSign { root, icon, text }
+    }
+
+    fn set(&self, sign: &LiveSign) {
+        if self.icon.icon_name().as_deref() != Some(sign.icon) {
+            self.icon.set_icon_name(Some(sign.icon));
+        }
+        let (shown, full) = page_words(&sign.text);
+        if self.text.label() != shown {
+            self.text.set_label(shown);
+        }
+        // Whatever the notch cuts or leaves out is on hover, on the whole sign.
+        let hover =
+            full.or_else(|| (shown.chars().count() > PAGE_TEXT_CHARS as usize).then_some(shown));
+        if self.root.tooltip_text().as_deref() != hover {
+            self.root.set_tooltip_text(hover);
+        }
+    }
+}
+
 /// The signs of one notch.
 pub struct Signs {
     /// The two ends the signs go in.
@@ -81,10 +134,8 @@ pub struct Signs {
     wave: gtk::DrawingArea,
     rec: gtk::DrawingArea,
     cup: gtk::Image,
-    /// A page's sign: its icon and a few words.
-    page: gtk::Box,
-    page_icon: gtk::Image,
-    page_text: gtk::Label,
+    /// The signs of the pages that have one, two at most.
+    pages: [PageSign; 2],
     phase: Rc<Cell<u32>>,
     app_of: RefCell<(String, String)>,
     placed: RefCell<Option<Slots>>,
@@ -130,16 +181,6 @@ impl Signs {
         let cup = gtk::Image::from_icon_name("lucide-coffee-symbolic");
         cup.set_pixel_size(14);
         cup.add_css_class("island-cup");
-        let page = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        page.add_css_class("island-page-sign");
-        let page_icon = gtk::Image::new();
-        page_icon.set_pixel_size(14);
-        let page_text = gtk::Label::new(None);
-        page_text.add_css_class("island-page-text");
-        page_text.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        page_text.set_max_width_chars(10);
-        page.append(&page_icon);
-        page.append(&page_text);
         let agent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         agent.add_css_class("island-dot");
         agent.set_valign(gtk::Align::Center);
@@ -155,9 +196,7 @@ impl Signs {
             wave: wave_area,
             rec,
             cup,
-            page,
-            page_icon,
-            page_text,
+            pages: [PageSign::new(), PageSign::new()],
             phase,
             app_of: RefCell::default(),
             placed: RefCell::default(),
@@ -172,18 +211,24 @@ impl Signs {
             Glyph::Wave => self.wave.clone().upcast(),
             Glyph::Agent => self.agent.clone().upcast(),
             Glyph::Cup => self.cup.clone().upcast(),
-            Glyph::Page => self.page.clone().upcast(),
+            Glyph::Page => self.pages[0].root.clone().upcast(),
+            Glyph::OtherPage => self.pages[1].root.clone().upcast(),
         }
     }
 
-    /// What a page says in the closed Island. Nothing is touched when it is as it was.
-    pub fn set_page(&self, sign: &LiveSign) {
-        if self.page_icon.icon_name().as_deref() != Some(sign.icon) {
-            self.page_icon.set_icon_name(Some(sign.icon));
+    /// What the `at`th page with a sign says in the closed Island. Nothing is touched when it is as it was.
+    pub fn set_page(&self, at: usize, sign: &LiveSign) {
+        if let Some(page) = self.pages.get(at) {
+            page.set(sign);
         }
-        if self.page_text.label() != sign.text {
-            self.page_text.set_label(&sign.text);
-        }
+    }
+
+    /// How wide the signs at the two ends are together, as they are now: the notch is never narrower than what it shows.
+    pub fn width(&self) -> i32 {
+        [&self.lead, &self.trail]
+            .iter()
+            .map(|end| end.measure(gtk::Orientation::Horizontal, -1).1)
+            .sum()
     }
 
     /// Puts the signs at their ends. Nothing is touched when the slots are as they were.
@@ -277,6 +322,29 @@ mod tests {
                 (0..FRAMES as u32).map(|p| wave(p)[bar]).collect();
             assert!(heights.len() >= 3, "bar {bar} hardly moves: {heights:?}");
         }
+    }
+
+    #[test]
+    fn a_sign_with_a_name_shows_the_number_and_hovers_the_whole_line() {
+        assert_eq!(
+            page_words("ubuntu-26.04-desktop-amd64.iso · 12.4 MB"),
+            ("12.4 MB", Some("ubuntu-26.04-desktop-amd64.iso · 12.4 MB"))
+        );
+        assert_eq!(
+            page_words("2 downloads · 13.0 MB"),
+            ("13.0 MB", Some("2 downloads · 13.0 MB"))
+        );
+        // Only the last " · " splits.
+        assert_eq!(page_words("a · b · 5 s"), ("5 s", Some("a · b · 5 s")));
+    }
+
+    #[test]
+    fn a_sign_that_is_only_a_number_is_shown_as_it_is() {
+        assert_eq!(page_words("12m"), ("12m", None));
+        assert_eq!(page_words("1h 05m"), ("1h 05m", None));
+        assert_eq!(page_words(""), ("", None));
+        // Nothing after the dot: keep the line rather than an empty sign.
+        assert_eq!(page_words("name · "), ("name · ", None));
     }
 
     #[test]

@@ -382,6 +382,7 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     button.add_css_class("island-quick");
     button.add_css_class("island-clip-button");
     button.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&button, tip);
     button.set_focusable(false);
     button
 }
@@ -396,12 +397,15 @@ impl Page {
         let pinned_only = gtk::ToggleButton::new();
         pinned_only.set_icon_name("lucide-pin-symbolic");
         pinned_only.set_tooltip_text(Some("Only pinned copies"));
+        crate::island::speak::name(&pinned_only, "Only pinned copies");
         pinned_only.add_css_class("island-quick");
         pinned_only.add_css_class("island-clip-button");
         pinned_only.set_focusable(false);
         let pause = gtk::ToggleButton::new();
         pause.set_icon_name("lucide-pause-symbolic");
         pause.set_tooltip_text(Some(pause_tip(false)));
+        // A toggle: the name stays, and whether it is pressed is said with it.
+        crate::island::speak::name(&pause, "Pause the history");
         pause.add_css_class("island-quick");
         pause.add_css_class("island-clip-button");
         pause.set_focusable(false);
@@ -418,6 +422,7 @@ impl Page {
 
         let search = gtk::Entry::new();
         search.set_placeholder_text(Some("Search the history"));
+        crate::island::speak::name(&search, "Search the history");
         search.add_css_class("island-clip-search");
         search.set_visible(false);
         widget.append(&search);
@@ -768,6 +773,12 @@ impl Page {
             pin.add_css_class("on");
         }
         let delete = icon_button("lucide-trash-2-symbolic", "Delete");
+        let what = crate::island::speak::short(&entry.preview(80));
+        let verb = if entry.pinned { "Unpin" } else { "Pin" };
+        crate::island::speak::name(&pin, &format!("{verb} copy: {what}"));
+        crate::island::speak::name(&delete, &format!("Delete copy: {what}"));
+        crate::island::speak::group(&row, &format!("Copy {}: {what}", position + 1));
+        crate::island::speak::describe(&row, "Click to copy it again");
         for button in [&pin, &delete] {
             button.add_css_class("island-clip-action");
             button.set_valign(gtk::Align::Center);
@@ -1103,6 +1114,18 @@ impl ModulePage for Page {
         }
         false
     }
+}
+
+/// The page with a pinned copy and another, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = Page::new(Config::default());
+    page.show(Ok(r#"[
+        {"id":"1","kind":"text","text":"hello there","pinned":true,"at":1},
+        {"id":"2","kind":"files","files":["/tmp/a.txt"],"file_count":1,"at":2}
+    ]"#
+    .to_owned()));
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

@@ -683,6 +683,7 @@ impl Page {
             b.add_css_class("island-quick");
             b.add_css_class("island-shelf-tool");
             b.set_tooltip_text(Some(tip));
+            crate::island::speak::name(&b, tip);
             b.set_focusable(false);
             b
         };
@@ -690,6 +691,7 @@ impl Page {
         back.add_css_class("island-shelf-tool");
         back.set_focusable(false);
         back.set_visible(false);
+        crate::island::speak::name(&back, "Back to the shelf");
         let zip = button("lucide-package-symbolic", "Zip the selected files");
         zip.set_visible(false);
         let add = button("lucide-plus-symbolic", "Add files…");
@@ -872,6 +874,10 @@ impl Page {
         let tile = gtk::Box::new(gtk::Orientation::Vertical, 3);
         tile.add_css_class("island-shelf-tile");
         tile.set_size_request(TILE_W, -1);
+        // A tile is as wide as TILE_W and no wider: the picture inside asks to expand, and that would carry up to the tile
+        // and share the rail's free width among the few tiles there are (I23).
+        tile.set_hexpand(false);
+        tile.set_halign(gtk::Align::Start);
         tile.set_valign(gtk::Align::Start);
         if selected {
             tile.add_css_class("selected");
@@ -948,6 +954,7 @@ impl Page {
         remove.set_focusable(false);
         remove.set_opacity(0.0);
         remove.set_tooltip_text(Some("Remove"));
+        crate::island::speak::name(&remove, &format!("Remove {} from the shelf", title(item)));
         overlay.add_overlay(&remove);
         tile.append(&overlay);
         let name = label(&title(item), &["island-shelf-title"]);
@@ -1049,6 +1056,8 @@ impl Page {
             tile.add_controller(target);
         }
         tile.set_tooltip_text(Some(&title(item)));
+        crate::island::speak::group(&tile, &format!("{}, {kind}", title(item)));
+        crate::island::speak::describe(&tile, "Click to select, double click to open");
         tile.upcast()
     }
 
@@ -1563,6 +1572,26 @@ impl ModulePage for Page {
     fn drop_value(&self, value: &glib::Value) -> bool {
         self.take(contents_of(value))
     }
+}
+
+/// The page with a file and a note on the shelf, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample(dir: &std::path::Path) -> gtk::Widget {
+    let page = Page::new(dir.join("shelf.json"));
+    page.store.borrow_mut().add(
+        Content::File {
+            path: dir.join("a.txt").to_string_lossy().into_owned(),
+        },
+        1,
+    );
+    page.store.borrow_mut().add(
+        Content::Text {
+            text: "a note".into(),
+        },
+        2,
+    );
+    page.render();
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

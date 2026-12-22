@@ -107,6 +107,16 @@ pub enum Ended {
     Failed { name: String },
 }
 
+impl Ended {
+    /// What the strip says when it ends: the file is there, or the download was cut off.
+    pub fn notice(&self) -> String {
+        match self {
+            Ended::Finished { name, .. } => format!("Downloaded {name}"),
+            Ended::Failed { name } => format!("Download interrupted: {name}"),
+        }
+    }
+}
+
 /// The partial files being followed.
 #[derive(Default)]
 pub struct Tracker {
@@ -452,6 +462,10 @@ impl Page {
             |n| n.to_string_lossy().into_owned(),
         );
         self.folder_button.set_label(&name);
+        crate::island::speak::name(
+            &self.folder_button,
+            &format!("Change the folder, now {name}"),
+        );
         self.folder_button
             .set_tooltip_text(Some(&format!("{} (click to change)", folder.display())));
         if let Some(old) = self.monitor.borrow_mut().take() {
@@ -575,15 +589,13 @@ impl Page {
 
     fn ended(&self, ended: Option<Ended>) {
         let Some(ended) = ended else { return };
-        match ended {
-            Ended::Finished { name, .. } => {
-                self.tell(PageEvent::Notice(format!("Downloaded {name}")));
-            }
-            Ended::Failed { name } => {
-                let mut failed = self.failed.borrow_mut();
-                failed.insert(0, name);
-                failed.truncate(3);
-            }
+        // Both are told in the strip, whether or not the page is open; a failure also stays in the page's list, which only
+        // goes when the page closes (see `set_active`).
+        self.tell(PageEvent::Notice(ended.notice()));
+        if let Ended::Failed { name } = ended {
+            let mut failed = self.failed.borrow_mut();
+            failed.insert(0, name);
+            failed.truncate(3);
         }
         self.arm_stale();
         self.changed_list();
@@ -715,6 +727,7 @@ impl Page {
         reveal.add_css_class("island-dl-reveal");
         reveal.set_focusable(false);
         reveal.set_tooltip_text(Some("Show in Files"));
+        crate::island::speak::name(&reveal, &format!("Show {} in Files", entry.name));
         reveal.set_valign(gtk::Align::Center);
         reveal.connect_clicked({
             let weak = self.me.clone();
@@ -730,6 +743,7 @@ impl Page {
         shelve.add_css_class("island-dl-reveal");
         shelve.set_focusable(false);
         shelve.set_tooltip_text(Some("Add to the shelf"));
+        crate::island::speak::name(&shelve, &format!("Add {} to the shelf", entry.name));
         shelve.set_valign(gtk::Align::Center);
         shelve.connect_clicked({
             let weak = self.me.clone();
@@ -753,6 +767,8 @@ impl Page {
             }
         });
         card.add_controller(click);
+        crate::island::speak::group(&card, &entry.name);
+        crate::island::speak::describe(&card, "Click to open");
         card.set_tooltip_text(Some(&entry.name));
         card
     }
@@ -868,6 +884,19 @@ impl ModulePage for Page {
     }
 }
 
+/// The page with one file's card, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample(dir: &Path) -> gtk::Widget {
+    let page = Page::new(dir.to_owned());
+    let entry = Entry {
+        name: "report.pdf".into(),
+        size: 10,
+        modified: 1,
+    };
+    page.files.append(&page.card(&entry, dir, 2));
+    page.widget.clone().upcast()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,6 +986,22 @@ mod tests {
         );
         assert_eq!(t.gone(&part, false), None);
         assert!(t.all().is_empty());
+    }
+
+    #[test]
+    fn a_download_that_is_cut_off_is_told_in_the_strip_as_one_that_finished_is() {
+        let base = Instant::now();
+        let mut t = Tracker::default();
+        t.seen(&dir().join("ubuntu.iso.part"), 5_000_000, base);
+        let failed = t
+            .gone(&dir().join("ubuntu.iso.part"), false)
+            .expect("it was followed");
+        assert_eq!(failed.notice(), "Download interrupted: ubuntu.iso");
+        t.seen(&dir().join("b.zip.part"), 1, base);
+        let done = t
+            .gone(&dir().join("b.zip.part"), true)
+            .expect("it was followed");
+        assert_eq!(done.notice(), "Downloaded b.zip");
     }
 
     #[test]

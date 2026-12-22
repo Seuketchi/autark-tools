@@ -101,7 +101,8 @@ pub fn open(contacts: &Rc<Contacts>, existing: Option<Stored>) {
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let which = gtk::DropDown::from_strings(&refs);
     which.set_sensitive(existing.is_none());
-    let error = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let error = gtk::Label::builder().xalign(0.0).build();
+    crate::window::tame(&error, 44);
     error.add_css_class("status");
     error.add_css_class("error");
     let save = gtk::Button::with_label("Save");
@@ -134,6 +135,7 @@ pub fn open(contacts: &Rc<Contacts>, existing: Option<Stored>) {
     let (weak, window_for_save) = (Rc::downgrade(contacts), window.clone());
     save.connect_clicked(move |button| {
         let Some(me) = weak.upgrade() else { return };
+        error.set_tooltip_text(None);
         let (email_text, phone_text) = (text_of(&emails), text_of(&phones));
         let uid = existing
             .as_ref()
@@ -156,13 +158,16 @@ pub fn open(contacts: &Rc<Contacts>, existing: Option<Stored>) {
             return;
         }
         let backend = me.backend.clone();
-        let resource = existing.as_ref().map(|stored| stored.url.clone());
+        // The URL and the version the editor was opened on: the update writes over that version or not at all.
+        let resource = existing
+            .as_ref()
+            .map(|stored| (stored.url.clone(), stored.etag.clone()));
         let book = books[which.selected() as usize].clone();
         button.set_sensitive(false);
         let (window, error, button) = (window_for_save.clone(), error.clone(), button.clone());
         glib::spawn_future_local(async move {
             let result = blocking::unblock(move || match resource {
-                Some(resource) => backend.update(&resource, made),
+                Some((resource, etag)) => backend.update(&resource, &etag, made),
                 None => backend.create(&book.account, &book.url, made),
             })
             .await;
@@ -172,7 +177,7 @@ pub fn open(contacts: &Rc<Contacts>, existing: Option<Stored>) {
                     me.draw();
                 }
                 Err(why) => {
-                    error.set_text(&why);
+                    crate::window::say(&error, &[why]);
                     button.set_sensitive(true);
                 }
             }
