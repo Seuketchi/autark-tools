@@ -648,6 +648,16 @@ impl Window {
                 .expect("a shortcut in keys.rs that GTK can read");
             let this = self.clone();
             let run = gtk::CallbackAction::new(move |_, _| {
+                // Where no prompts are to jump between, Ctrl+Shift+Up and Down stay VTE's, which scrolls a line.
+                if matches!(
+                    action,
+                    Action::Shell("shell.previous-prompt" | "shell.next-prompt")
+                ) && !this
+                    .current()
+                    .is_some_and(|terminal| crate::integration::jumps(&terminal))
+                {
+                    return glib::Propagation::Proceed;
+                }
                 this.act(action);
                 glib::Propagation::Stop
             });

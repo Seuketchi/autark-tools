@@ -6,10 +6,14 @@
 # go out too, for VTE's own use.
 # VTE drops an OSC 666 that ends in BEL, so those end in ESC \ (the standard string terminator).
 
+# What the terminal itself put in PROMPT_COMMAND (the window title), before your ~/.bashrc adds to it or replaces it.
+__autark_given=${PROMPT_COMMAND-}
+
 [ -r ~/.bashrc ] && . ~/.bashrc
 
-# PS0 is bash 4.4's.
-if [[ -z ${__autark_n-} ]] && ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404)); then
+# Bash 5.1 runs a PROMPT_COMMAND that is an array, and hands each entry the status and PIPESTATUS of your command, which
+# no line after another in one string can have.
+if [[ -z ${__autark_n-} ]] && ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501)); then
     __autark_n=0
     __autark_ps0=
 
@@ -37,13 +41,28 @@ if [[ -z ${__autark_n-} ]] && ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404
         return "$status"
     }
 
+    # What you put after the title gets an entry of its own, or it would see the title's status for your command's.
+    __autark_rest=${PROMPT_COMMAND-}
+    if [[ -n $__autark_given && $__autark_rest == "$__autark_given"[\;$'\n']* ]]; then
+        __autark_rest=${__autark_rest#"$__autark_given"}
+        while [[ $__autark_rest == [\;$' \t\n']* ]]; do __autark_rest=${__autark_rest:1}; done
+    else
+        __autark_given=
+    fi
+
     if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
         PROMPT_COMMAND=(__autark_pre "${PROMPT_COMMAND[@]}" __autark_post)
-    else
-        # An exported PROMPT_COMMAND goes on to the shells started from this one, which have no such functions: there
-        # these two names stand for nothing.
+    elif [[ ${PROMPT_COMMAND-} == "$__autark_given" ]]; then
+        # Nothing of yours in it, so it can stay a string, which reaches the shells started from this one (an array
+        # doesn't). Those have no such functions: there these two names stand for nothing, also under `set -u`.
         __autark_first=__autark_pre
         __autark_last=__autark_post
-        PROMPT_COMMAND=$'$__autark_first\n'${PROMPT_COMMAND-}$'\n$__autark_last'
+        PROMPT_COMMAND=$'${__autark_first-}\n'${PROMPT_COMMAND-}$'\n${__autark_last-}'
+    elif [[ -n $__autark_given ]]; then
+        PROMPT_COMMAND=(__autark_pre "$__autark_given" "$__autark_rest" __autark_post)
+    else
+        PROMPT_COMMAND=(__autark_pre "$__autark_rest" __autark_post)
     fi
+    unset __autark_rest
 fi
+unset __autark_given

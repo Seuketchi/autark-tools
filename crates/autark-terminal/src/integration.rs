@@ -145,6 +145,10 @@ pub fn attach(terminal: &Terminal) {
             }
         }
     });
+    terminal.connect_contents_changed({
+        let marks = marks.clone();
+        move |terminal| marks.borrow_mut().width(terminal.column_count())
+    });
     terminal.connect_local("termprops-changed", false, move |values| {
         if let Ok(terminal) = values[0].get::<Terminal>() {
             let read = |name: &CStr| terminal.termprop_uint(name.to_str().ok()?);
@@ -260,6 +264,15 @@ fn copy_output(terminal: &Terminal) {
     if let Some(output) = output.filter(|output| !output.is_empty()) {
         terminal.clipboard().set_text(&output);
     }
+}
+
+/// Whether there are prompts here to jump between: a shell with the integration has shown one, and there is something to
+/// scroll. Elsewhere, and in a full-screen program, the keys are the terminal's.
+pub fn jumps(terminal: &Terminal) -> bool {
+    marks_of(terminal).is_some_and(|marks| marks.borrow().heard())
+        && terminal
+            .vadjustment()
+            .is_some_and(|adjustment| adjustment.upper() > adjustment.page_size())
 }
 
 /// Whether there is a shell to hear from here.
@@ -477,26 +490,104 @@ mod tests {
     #[gtk::test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn a_real_bash_reports_how_commands_ended_whatever_its_prompt_command_is() {
+        // A hook of the user's that notes what it is handed.
+        const HOOK: &str = r#"'seen="${PIPESTATUS[*]} $?"'"#;
         for rc in [
-            "PS1='$ '\nPROMPT_COMMAND='seen=$?'\n",
+            format!("PS1='$ '\nPROMPT_COMMAND={HOOK}\n"),
+            // Added after what the terminal put there, and before it.
+            format!("PS1='$ '\nPROMPT_COMMAND=\"$PROMPT_COMMAND; \"{HOOK}\n"),
+            format!("PS1='$ '\nPROMPT_COMMAND={HOOK}\";$PROMPT_COMMAND\"\n"),
             // An array whose own entry fails: the status is still the command's.
-            "PS1='$ '\nPROMPT_COMMAND=('seen=$?' false)\n",
+            format!("PS1='$ '\nPROMPT_COMMAND=({HOOK} false)\n"),
         ] {
-            let (window, terminal) = shell(rc);
-            for command in ["true", "false", "(exit 7)"] {
+            let (window, terminal) = shell(&rc);
+            for command in ["true", "false", "(exit 7)", "false | true"] {
                 run(&terminal, command);
             }
             let statuses: Vec<Option<u8>> = all(&terminal).iter().map(|m| m.status).collect();
-            assert_eq!(statuses, [Some(0), Some(1), Some(7)], "{rc}");
-            // The user's own hook still runs, and still sees it.
+            assert_eq!(statuses, [Some(0), Some(1), Some(7), Some(0)], "{rc}");
+            // The hook still runs, and is handed what the command left.
             run(&terminal, "echo \"seen $seen\"");
             assert!(
-                text(&terminal).contains("\nseen 7\n"),
+                text(&terminal).contains("\nseen 1 0 0\n"),
                 "{rc}: {}",
                 text(&terminal)
             );
             window.destroy();
         }
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_shell_started_from_an_integrated_one_has_no_complaints_even_under_set_u() {
+        let (window, terminal) = shell("PS1='$ '\n");
+        terminal.feed_child(b"PS1='in> ' bash --norc -u\r");
+        until("the inner shell", || text(&terminal).contains("\nin> "));
+        settled();
+        terminal.feed_child(b"echo inner-$((1 + 1))\r");
+        until("its answer", || text(&terminal).contains("\ninner-2\n"));
+        settled();
+        assert!(!text(&terminal).contains("unbound"), "{}", text(&terminal));
+        terminal.feed_child(b"exit\r");
+        until("back", || all(&terminal).iter().any(|m| m.took.is_some()));
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_command_found_with_ctrl_r_has_its_own_output_copied_and_no_more() {
+        let (window, terminal) = shell("PS1='$ '\n");
+        // Long enough that the search's line wraps and the command's own doesn't.
+        let long = "z".repeat(usize::try_from(terminal.column_count() - 10).expect("columns"));
+        run(&terminal, "echo SECRET");
+        run(&terminal, "seq 3");
+        run(&terminal, &format!("echo {long}"));
+        run(&terminal, "false");
+        for (search, wanted) in [
+            ("seq 3", "1\n2\n3\n".to_owned()),
+            ("echo zz", format!("{long}\n")),
+        ] {
+            let ended = all(&terminal).len();
+            terminal.feed_child(format!("\x12{search}").as_bytes());
+            until("the search", || {
+                text(&terminal).contains(&format!("`{search}':"))
+            });
+            settled();
+            terminal.feed_child(b"\r");
+            until(search, || {
+                all(&terminal).iter().filter(|m| m.took.is_some()).count() > ended
+            });
+            settled();
+            terminal
+                .activate_action("shell.copy-output", None)
+                .expect("an action");
+            assert_eq!(clipboard(&terminal), wanted, "{}", text(&terminal));
+        }
+        let statuses: Vec<Option<u8>> = all(&terminal).iter().map(|m| m.status).collect();
+        assert_eq!(
+            statuses,
+            [0, 0, 0, 1, 0, 0].map(Some),
+            "{}",
+            text(&terminal)
+        );
+
+        // A command that writes over its own line: nothing is copied, rather than what came before, and the marks stay.
+        terminal.clipboard().set_text("as it was");
+        run(&terminal, "printf '\\e[1A\\e[2Kgone\\n'");
+        terminal
+            .activate_action("shell.copy-output", None)
+            .expect("an action");
+        assert_eq!(clipboard(&terminal), "as it was", "{}", text(&terminal));
+        run(&terminal, "echo after");
+        terminal
+            .activate_action("shell.copy-output", None)
+            .expect("an action");
+        assert_eq!(clipboard(&terminal), "after\n");
+        assert!(
+            all(&terminal).iter().any(|m| m.status == Some(1)),
+            "a mark went"
+        );
+        window.destroy();
     }
 
     #[gtk::test]
@@ -556,6 +647,20 @@ mod tests {
             back("shell.next-prompt");
         }
         assert_eq!(adjustment.value(), end);
+        // The keys are these jumps' only where there is something to jump between: not in a full-screen program, nor
+        // beside a program that shows no prompts.
+        assert!(jumps(&terminal));
+        terminal.feed(b"\x1b[?1049h");
+        until("the other screen", || !jumps(&terminal));
+        window.destroy();
+        let command = ["sh", "-c", "seq 200; exec sleep 30"].map(str::to_owned);
+        let terminal = tab::new(None, Some(&command), |_| {});
+        let window = gtk::Window::new();
+        window.set_default_size(800, 500);
+        window.set_child(Some(&terminal));
+        window.present();
+        until("the numbers", || text(&terminal).contains("\n200\n"));
+        assert!(!jumps(&terminal));
         window.destroy();
     }
 }

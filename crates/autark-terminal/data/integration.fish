@@ -15,22 +15,15 @@ if status is-interactive; and not set -q __autark_n
         printf '\e]666;vte.ext.autark.postexec=%s\e\x5c' (math "$__autark_n * 256 + $last")
     end
 
-    # Hands the last command's status on to your prompt, which may show it.
-    function __autark_return
-        return $argv[1]
-    end
-
     # Your prompt is wrapped at the first one shown, when config.fish has had its say.
     function __autark_install --on-event fish_prompt
         functions -e __autark_install
         functions -q fish_prompt; or return
         functions -c fish_prompt __autark_users_prompt
         function fish_prompt
-            set -l last $status
-            printf '\e]133;L\a\e]133;A\a'
-            __autark_return $last
+            # Before anything else, so that your prompt sees your command's $status and $pipestatus.
             set -l shown (__autark_users_prompt | string collect)
-            printf '%s\e]133;B\a' $shown
+            printf '\e]133;L\a\e]133;A\a%s\e]133;B\a' $shown
             printf '\e]666;vte.ext.autark.prompt=%s\e\x5c' (count (string split \n -- $shown))
         end
     end

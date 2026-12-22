@@ -78,6 +78,8 @@ struct Command {
     status: Option<u8>,
     started: Instant,
     took: Option<Duration>,
+    /// The width changed before its output's end was known, so its line has been looked for by what it reads.
+    moved: bool,
 }
 
 #[derive(Debug, Default)]
@@ -100,6 +102,7 @@ impl Marks {
         if self.prompt == 0 || self.running.is_some() {
             return;
         }
+        self.reread(rows);
         let row = start(rows, rows.cursor().1);
         let line = match (&self.anchor, self.line_of(rows, row)) {
             (None, _) => 0,
@@ -145,8 +148,9 @@ impl Marks {
         }
         if let Some(lines) = prompt {
             self.stop(None, now);
-            if started.is_none() {
-                self.entered = None;
+            // An Enter that started nothing (an empty line, a syntax error): its line may read otherwise by now.
+            if started.is_none() && self.entered.take().is_some() {
+                self.reread(rows);
             }
             self.prompt = lines.max(1);
             // With a command after the one that ended already under way, the cursor has gone on past this prompt.
@@ -156,6 +160,11 @@ impl Marks {
                 self.end_output(rows);
             }
         }
+    }
+
+    /// Whether the shell has shown a prompt: a shell without the integration never does.
+    pub fn heard(&self) -> bool {
+        self.prompt > 0
     }
 
     /// The output of the last command that has ended, if it is known where that is.
@@ -218,16 +227,34 @@ impl Marks {
             .collect()
     }
 
-    /// A new width moves every line to other rows.
-    fn sync(&mut self, rows: &impl Rows) {
-        if self.columns == rows.columns() {
+    /// A new width moves every line to other rows. Told of each as it comes, so that rows kept from one width are not
+    /// read at it again after others.
+    pub fn width(&mut self, columns: i64) {
+        if self.columns == columns {
             return;
         }
-        self.columns = rows.columns();
+        self.columns = columns;
+        if let Some(command) = self.commands.back_mut() {
+            command.moved |= command.end.is_none();
+        }
         let places = self.commands.iter_mut().filter_map(|c| c.at.as_mut());
         let entered = self.entered.as_mut().map(|(place, _)| place);
         for place in places.chain(&mut self.anchor).chain(entered) {
             place.row = None;
+        }
+    }
+
+    fn sync(&mut self, rows: &impl Rows) {
+        self.width(rows.columns());
+    }
+
+    /// The anchor's line may read otherwise than it did: a history search or a suggestion was on it at Enter, or a
+    /// program wrote over it. While its row is there it is the same line, and counting goes on from it.
+    fn reread(&mut self, rows: &impl Rows) {
+        if let Some(anchor) = &mut self.anchor
+            && let Some(row) = anchor.row.filter(|&row| holds(rows, row))
+        {
+            anchor.text = line_at(rows, row);
         }
     }
 
@@ -239,8 +266,10 @@ impl Marks {
         let entered = self.entered.take();
         let output = entered.as_ref().map(|(_, last)| last + 1);
         let at = entered.map(|(mut place, _)| {
-            // The echo of the whole line is in by now, which it may not have been at Enter.
-            if let Some(row) = self.find(rows, &place) {
+            // The line is as it stays by now: at Enter its echo may not have been all in, or a history search or a
+            // suggestion was still on it. So it is read where it was typed, whatever it read then.
+            let row = place.row.filter(|&row| holds(rows, row));
+            if let Some(row) = row.or_else(|| self.find(rows, &place)) {
                 place.row = Some(row);
                 place.text = line_at(rows, row);
             }
@@ -256,6 +285,7 @@ impl Marks {
             status: None,
             started: now,
             took: None,
+            moved: false,
         });
         if self.commands.len() > KEPT {
             self.commands.pop_front();
@@ -292,19 +322,33 @@ impl Marks {
         // The prompt may be on screen already, or still to come: then the cursor is at the start of its first line.
         let shown = column > 0 || row != cursor;
         let taller = if shown { i64::from(self.prompt - 1) } else { 0 };
-        if let Some(line) = self.line_of(rows, row) {
+        let missing = command.moved && !self.all_there(rows);
+        let line = self.line_of(rows, row);
+        let oldest = rows.oldest();
+        let dropped = self
+            .anchor
+            .as_ref()
+            .is_some_and(|anchor| anchor.row.is_some_and(|row| row < oldest));
+        // When the command's line can't be told for sure, where its output starts can't either: better none to copy
+        // than one with an earlier command's in it.
+        if missing || (line.is_none() && !dropped) {
+            if let Some(command) = self.commands.back_mut() {
+                command.output = None;
+            }
+            return;
+        }
+        if let Some(line) = line {
             if let Some(command) = self.commands.back_mut() {
                 command.end = Some(line - taller);
             }
             return;
         }
-        // More output than the scrollback holds (or a cleared screen): the command's own line is gone, and every one
-        // before it. What is left of its output starts at the oldest row.
+        // The scrollback dropped the command's line (more output than it holds), and so every line before it: what
+        // is held starts in this command's output.
         let Some(mut command) = self.commands.pop_back() else {
             return;
         };
         self.commands.clear();
-        let oldest = rows.oldest();
         let line = self.anchor.as_ref().map_or(0, |anchor| anchor.line + 1);
         self.anchor = Some(Place {
             line,
@@ -317,13 +361,29 @@ impl Marks {
         self.commands.push_back(command);
     }
 
+    /// Whether there are as many lines above the cursor's reading as the last command's did as there are commands
+    /// that read so. One fewer, and that command wrote over its own line.
+    fn all_there(&self, rows: &impl Rows) -> bool {
+        let Some(last) = self.commands.back().and_then(|c| c.at.as_ref()) else {
+            return false;
+        };
+        let places = self.commands.iter().filter_map(|c| c.at.as_ref());
+        let mut wanted = places.filter(|at| at.text == last.text).count();
+        let mut row = start(rows, rows.cursor().1);
+        while wanted > 0 && row > rows.oldest() {
+            row = above(rows, row, 1);
+            wanted -= usize::from(line_at(rows, row) == last.text);
+        }
+        wanted == 0
+    }
+
     /// The first row of a place's line, if it is still there.
     fn find(&self, rows: &impl Rows, place: &Place) -> Option<i64> {
         let oldest = rows.oldest();
-        match place.row {
-            Some(row) if row < oldest => return None,
-            Some(row) if reads(rows, row, &place.text) => return Some(row),
-            _ => {}
+        // A row that is known is where the line is, or it is nowhere: looking further would find an earlier command
+        // that reads the same, and what is counted from there would take in its output.
+        if let Some(row) = place.row {
+            return (row >= oldest && reads(rows, row, &place.text)).then_some(row);
         }
         let mut row = start(rows, rows.cursor().1);
         // At a prompt the cursor's own line can read the same: a command recalled and not yet entered.
@@ -428,6 +488,12 @@ fn below(rows: &impl Rows, mut row: i64) -> i64 {
         row += 1;
     }
     row + 1
+}
+
+/// Whether a line still starts at `row`, among those written.
+fn holds(rows: &impl Rows, row: i64) -> bool {
+    let oldest = rows.oldest();
+    (oldest..=rows.cursor().1).contains(&row) && (row == oldest || !wraps(rows, row - 1))
 }
 
 /// What the line that starts at `row` reads.
@@ -576,12 +642,24 @@ mod tests {
 
         fn run(&mut self, command: &str, output: &str, status: u8) {
             self.enter(command);
+            self.started();
+            self.screen.print(output);
+            self.prompt(Some(status));
+        }
+
+        fn started(&mut self) {
             self.hear(Said {
                 started: Some(self.number),
                 ..Said::default()
             });
-            self.screen.print(output);
-            self.prompt(Some(status));
+        }
+
+        /// Enter on a line that reads `then` at the key and `after` once the shell has redrawn it.
+        fn enter_redrawn(&mut self, then: &str, after: &str) {
+            then.clone_into(self.screen.lines.last_mut().expect("a line"));
+            self.marks.enter(&self.screen);
+            after.clone_into(self.screen.lines.last_mut().expect("a line"));
+            self.screen.print("\n");
         }
 
         fn statuses(&mut self) -> Vec<Option<u8>> {
@@ -822,6 +900,139 @@ mod tests {
         shell.prompt(Some(0));
         assert_eq!(shell.statuses(), []);
         shell.run("true", "", 0);
+        assert_eq!(shell.statuses(), [Some(0)]);
+    }
+
+    #[test]
+    fn a_line_that_reads_otherwise_once_the_command_starts_is_still_its_line() {
+        for (then, after) in [
+            // Ctrl+R: the search is on the line at Enter, and the command it found after.
+            ("(reverse-i-search)`se': seq 3", "$ seq 3"),
+            // A suggestion past the cursor, as fish and zsh show them, gone at Enter.
+            ("$ git commit -m 'the last message'", "$ git"),
+            // The echo of a paste still on its way.
+            ("$ se", "$ seq 3"),
+        ] {
+            let mut shell = Shell::new();
+            shell.run("cat key", "SECRET\n", 1);
+            shell.enter_redrawn(then, after);
+            shell.started();
+            shell.screen.print("1\n2\n3\n");
+            shell.prompt(Some(0));
+            assert_eq!(shell.output().as_deref(), Some("1\n2\n3\n"), "{then}");
+            assert_eq!(shell.statuses(), [Some(1), Some(0)], "{then}");
+            assert_eq!(shell.rows_marked(), [0, 2], "{then}");
+            // The same when the Enter starts nothing: the next command's lines are counted from that one.
+            shell.enter_redrawn(then, after);
+            shell.prompt(Some(0));
+            assert_eq!(shell.output().as_deref(), Some("1\n2\n3\n"), "{then}");
+            shell.run("echo x", "x\n", 0);
+            assert_eq!(shell.output().as_deref(), Some("x\n"), "{then}");
+            assert_eq!(shell.statuses(), [Some(1), Some(0), Some(0)], "{then}");
+        }
+    }
+
+    #[test]
+    fn a_line_written_over_by_its_own_command_gives_nothing_to_copy_and_costs_no_other_mark() {
+        let mut shell = Shell::new();
+        shell.run("make", "SECRET\n", 1);
+        shell.enter("make");
+        shell.started();
+        "done".clone_into(&mut shell.screen.lines[2]);
+        shell.prompt(Some(0));
+        assert_eq!(shell.output(), None);
+        // A later prompt doesn't make an end up for it.
+        shell.enter("");
+        shell.prompt(Some(0));
+        assert_eq!(shell.output(), None);
+        assert_eq!(shell.statuses(), [Some(1)]);
+        shell.run("echo x", "x\n", 2);
+        assert_eq!(shell.output().as_deref(), Some("x\n"));
+        assert_eq!(shell.statuses(), [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn copying_never_gives_more_than_the_last_commands_output() {
+        type Upset = fn(&mut Shell);
+        let over: Upset = |shell| "gone".clone_into(&mut shell.screen.lines[2]);
+        let upsets: [(&str, Upset, Upset); 7] = [
+            ("its line written over", |_| {}, over),
+            ("written over before the start is heard", over, |_| {}),
+            (
+                "written over, then another width",
+                |_| {},
+                |shell| {
+                    "gone".clone_into(&mut shell.screen.lines[2]);
+                    shell.screen.resize(7);
+                },
+            ),
+            (
+                "another width before the start is heard",
+                |shell| shell.screen.resize(7),
+                |_| {},
+            ),
+            (
+                "cleared, the rows numbered afresh",
+                |_| {},
+                |shell| {
+                    shell.screen.lines = vec![String::new()];
+                    shell.screen.first = 0;
+                },
+            ),
+            (
+                "the lines before it dropped",
+                |_| {},
+                |shell| shell.screen.trim(2),
+            ),
+            ("its own line dropped", |_| {}, |shell| shell.screen.trim(4)),
+        ];
+        for (what, before_start, running) in upsets {
+            let mut shell = Shell::new();
+            shell.run("make", "SECRET\n", 1);
+            shell.enter("make");
+            before_start(&mut shell);
+            shell.started();
+            shell.screen.print("1\n2\n");
+            running(&mut shell);
+            shell.screen.print("3\n");
+            shell.prompt(Some(0));
+            for width in [40, 3, 40] {
+                shell.screen.resize(width);
+                let copied = shell.output();
+                assert!(
+                    copied
+                        .as_ref()
+                        .is_none_or(|text| "1\n2\n3\n".ends_with(text)),
+                    "{what}, {width} wide: {copied:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_commands_output_is_still_had_when_the_width_changed_as_it_ran() {
+        let mut shell = Shell::new();
+        shell.run("make", "one\n", 0);
+        shell.enter("make");
+        shell.started();
+        shell.screen.resize(7);
+        shell.screen.print("two\n");
+        shell.prompt(Some(0));
+        assert_eq!(shell.output().as_deref(), Some("two\n"));
+    }
+
+    #[test]
+    fn rows_kept_from_one_width_are_not_read_at_it_again_after_another() {
+        let mut shell = Shell::new();
+        shell.run("a long enough command line", "1\n", 1);
+        shell.run("b", "2\n", 0);
+        shell.screen.trim(2);
+        // Narrower and back with nothing asked of the marks in between: the rows are numbered afresh both times.
+        for width in [7, 40] {
+            shell.screen.resize(width);
+            shell.marks.width(shell.screen.columns());
+        }
+        assert_eq!(shell.output().as_deref(), Some("2\n"));
         assert_eq!(shell.statuses(), [Some(0)]);
     }
 

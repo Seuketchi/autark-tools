@@ -7,6 +7,11 @@ if [[ -n ${AUTARK_ZDOTDIR+x} ]]; then
     unset AUTARK_ZDOTDIR
 else
     unset ZDOTDIR
+    # A global zshenv that gives ZDOTDIR a value only when it has none saw ours, so it is read again.
+    for __autark_global in /etc/zshenv /etc/zsh/zshenv; do
+        [[ -r $__autark_global && $(<$__autark_global) == *ZDOTDIR* ]] && source $__autark_global
+    done
+    unset __autark_global
 fi
 [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
 
