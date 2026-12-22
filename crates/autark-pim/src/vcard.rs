@@ -33,25 +33,38 @@ pub struct Contact {
 fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut soft_break = false;
+    // Of the last line: whether it has a `:` yet, and, once it has and ends in `=`, whether it is quoted-printable. Both
+    // are kept as the line grows, so that a folded line doesn't have it all looked through again.
+    let mut colon = false;
+    let mut quoted_printable = None;
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut added = "";
         // A soft break with nothing to go on to must not take the card's end with it.
         if soft_break
             && !line.eq_ignore_ascii_case("END:VCARD")
             && let Some(last) = lines.last_mut()
         {
-            last.push_str(line);
+            added = line;
+            last.push_str(added);
         } else if let Some(rest) = line.strip_prefix([' ', '\t'])
             && let Some(last) = lines.last_mut()
         {
-            last.push_str(rest);
+            added = rest;
+            last.push_str(added);
         } else if !line.is_empty() {
-            lines.push(line.to_owned());
+            added = line;
+            lines.push(added.to_owned());
+            (colon, quoted_printable) = (false, None);
         }
+        colon |= added.contains(':');
         soft_break = false;
         if let Some(last) = lines.last_mut()
+            && colon
             && last.ends_with('=')
-            && split_line(last).is_some_and(|(head, _)| is_quoted_printable(head))
+            && *quoted_printable.get_or_insert_with(|| {
+                split_line(last).is_some_and(|(head, _)| is_quoted_printable(head))
+            })
         {
             last.pop();
             soft_break = true;
@@ -80,35 +93,75 @@ fn is_quoted_printable(head: &str) -> bool {
     })
 }
 
-/// A quoted-printable property line as the 3.0 line that says the same: the value in UTF-8, from the head's `CHARSET`,
-/// and escaped; the head without the encoding.
-fn decoded_line(head: &str, value: &str) -> String {
+/// A quoted-printable property line as the 3.0 line that says the same: the value in UTF-8 and escaped, the head
+/// without the encoding. `None` when it cannot be decoded for sure (see [`decode`]), and the line is to be left as it is.
+fn decoded_line(head: &str, value: &str) -> Option<String> {
     let charset = params(head)
         .filter_map(|param| param.split_once('='))
         .find(|(key, _)| key.eq_ignore_ascii_case("CHARSET"))
         .map_or("utf-8", |(_, charset)| charset.trim_matches('"'));
-    // The mail reader already knows quoted-printable and the charsets: the value is a message body to it.
-    let decode = |encoded: &str| {
-        let message = format!(
-            "Content-Type: text/plain; charset={charset}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{encoded}"
-        );
-        let text = mime::parse(message.as_bytes()).text;
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    };
-    let name = params(head).next().unwrap_or_default();
-    let name = name.rsplit('.').next().unwrap_or_default();
+    let name = property_name(head);
     // An ID or an address is taken whole, and can't hold a line break; text is escaped part by part, so that the `;`s
     // between the parts of `N`, `ORG` and `ADR` stay what they are.
-    let value = if name.eq_ignore_ascii_case("UID") || name.eq_ignore_ascii_case("URL") {
-        decode(value).replace('\n', "")
+    let value = if name == "UID" || name == "URL" {
+        decode(value, charset)?.replace('\n', "")
     } else {
-        let parts: Vec<String> = split_unescaped(value)
+        let parts: Option<Vec<String>> = split_unescaped(value)
             .into_iter()
-            .map(|part| escape(&decode(&part.replace("\\;", ";"))))
+            .map(|part| Some(escape(&decode(&part.replace("\\;", ";"), charset)?)))
             .collect();
-        parts.join(";")
+        parts?.join(";")
     };
-    format!("{}:{value}", renamed_head(head, true))
+    Some(format!("{}:{value}", renamed_head(head, true)))
+}
+
+/// The text of the quoted-printable `encoded`, with `\n` line ends. `None` for a charset this doesn't know, or bytes
+/// that aren't of that charset: reading those as something else would lose them.
+fn decode(encoded: &str, charset: &str) -> Option<String> {
+    // The mail reader knows quoted-printable and the charsets. As an attached file the value comes back as bytes, which
+    // can be checked before they are read as text.
+    let file = format!(
+        "Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{encoded}"
+    );
+    let bytes = mime::parse(file.as_bytes()).attachments.pop()?.data;
+    let valid = match charset.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => std::str::from_utf8(&bytes).is_ok(),
+        "us-ascii" => bytes.is_ascii(),
+        "iso-8859-1" | "latin1" => true,
+        "windows-1252" | "cp1252" => !bytes
+            .iter()
+            .any(|byte| matches!(byte, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d)),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    let mut body = format!("Content-Type: text/plain; charset={charset}\r\n\r\n").into_bytes();
+    body.extend(bytes);
+    let text = mime::parse(&body).text;
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// A property head's name in upper case, without its group: `EMAIL` for `item1.email;TYPE=HOME`.
+fn property_name(head: &str) -> String {
+    let name = params(head).next().unwrap_or_default();
+    let name = name.rsplit('.').next().unwrap_or_default();
+    name.to_ascii_uppercase()
+}
+
+/// What [`parse`] puts in the field of a `UID`, `FN`, `ORG` or `NOTE` with this value. These are written from the field
+/// alone, so one that couldn't be decoded is also kept whole in `extra`.
+fn field_value(name: &str, value: &str) -> String {
+    match name {
+        "UID" => value.to_owned(),
+        "ORG" => split_unescaped(value)
+            .into_iter()
+            .map(unescape)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => unescape(value),
+    }
 }
 
 fn unescape(value: &str) -> String {
@@ -194,7 +247,8 @@ fn carried_heads(values: &[String], old: &[String], old_heads: &[String]) -> Vec
         let mut left = left.into_iter();
         for slot in heads.iter_mut().filter(|head| head.is_none()) {
             let at = left.next().unwrap_or_default();
-            *slot = Some(old_heads.get(at).cloned().unwrap_or_default());
+            // The value is new: not encoded the way the old one was.
+            *slot = old_heads.get(at).map(|head| renamed_head(head, true));
         }
     }
     heads.into_iter().map(Option::unwrap_or_default).collect()
@@ -273,7 +327,7 @@ fn split_unescaped(value: &str) -> Vec<&str> {
     parts
 }
 
-/// `N`'s head for a value `derive_n` wrote, which is plain UTF-8: without the parameters that said how the old
+/// A head (`N`'s, say) for a value written anew, which is plain UTF-8: without the parameters that said how the old
 /// value was encoded, and without `SORT-AS` unless the family name it sorts by is the `same_family`.
 fn renamed_head(head: &str, same_family: bool) -> String {
     let kept: Vec<&str> = params(head)
@@ -359,28 +413,29 @@ pub fn parse(text: &str) -> Vec<Contact> {
     let mut contacts = Vec::new();
     let mut current: Option<Contact> = None;
     for raw in unfold(text) {
-        let raw = match split_line(&raw) {
-            Some((head, value)) if is_quoted_printable(head) => decoded_line(head, value),
-            _ => raw,
+        // A quoted-printable line is read as its 3.0 form; one that can't be decoded, as it stands.
+        let decoded = split_line(&raw)
+            .filter(|(head, _)| is_quoted_printable(head))
+            .map(|(head, value)| decoded_line(head, value));
+        let (raw, kept) = match decoded {
+            Some(Some(line)) => (line, false),
+            // A `=` still at its end is a soft break with nothing after it, and would take the next line when read back.
+            Some(None) => (raw.trim_end_matches('=').to_owned(), true),
+            None => (raw, false),
         };
         let Some((head, value)) = split_line(&raw) else {
             continue;
         };
-        let name = head
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
         // Grouped properties such as "item1.EMAIL" lose their group for matching.
-        let name = name.rsplit('.').next().unwrap_or_default().to_owned();
+        let name = property_name(head);
         match (name.as_str(), &mut current) {
             ("BEGIN", _) if value.eq_ignore_ascii_case("VCARD") => {
                 current = Some(Contact::default())
             }
             ("END", _) if value.eq_ignore_ascii_case("VCARD") => contacts.extend(current.take()),
             ("VERSION", Some(_)) => {}
-            ("UID", Some(contact)) => contact.uid = value.to_owned(),
-            ("FN", Some(contact)) => contact.name = unescape(value),
+            ("UID", Some(contact)) => contact.uid = field_value(&name, value),
+            ("FN", Some(contact)) => contact.name = field_value(&name, value),
             ("N", Some(contact)) => {
                 contact.structured_name = value.to_owned();
                 contact.n_head = head.to_owned();
@@ -393,17 +448,16 @@ pub fn parse(text: &str) -> Vec<Contact> {
                 contact.phones.push(unescape(value));
                 contact.phone_heads.push(head.to_owned());
             }
-            ("ORG", Some(contact)) => {
-                contact.organisation = split_unescaped(value)
-                    .into_iter()
-                    .map(unescape)
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-            ("NOTE", Some(contact)) => contact.note = unescape(value),
+            ("ORG", Some(contact)) => contact.organisation = field_value(&name, value),
+            ("NOTE", Some(contact)) => contact.note = field_value(&name, value),
             (_, Some(contact)) => contact.extra.push(raw.clone()),
             _ => {}
+        }
+        if kept
+            && matches!(name.as_str(), "UID" | "FN" | "ORG" | "NOTE")
+            && let Some(contact) = current.as_mut()
+        {
+            contact.extra.push(raw.clone());
         }
     }
     contacts
@@ -411,12 +465,40 @@ pub fn parse(text: &str) -> Vec<Contact> {
 
 /// Writes `contact` as a vCard 3.0 with CRLF line ends, folded at 75 bytes.
 pub fn write(contact: &Contact) -> String {
-    let mut lines = vec![
-        "BEGIN:VCARD".to_owned(),
-        "VERSION:3.0".to_owned(),
-        format!("UID:{}", contact.uid),
-        format!("FN:{}", escape(&contact.name)),
-    ];
+    // A line that was left encoded stands for its field until the field is edited; after that it is dropped.
+    let mut standing = Vec::new();
+    let extra: Vec<&String> = contact
+        .extra
+        .iter()
+        .filter(|line| {
+            let Some((head, value)) =
+                split_line(line).filter(|(head, _)| is_quoted_printable(head))
+            else {
+                return true;
+            };
+            let name = property_name(head);
+            let field = match name.as_str() {
+                "UID" => &contact.uid,
+                "FN" => &contact.name,
+                "ORG" => &contact.organisation,
+                "NOTE" => &contact.note,
+                _ => return true,
+            };
+            let stands = field_value(&name, value) == *field;
+            if stands {
+                standing.push(name);
+            }
+            stands
+        })
+        .collect();
+    let stands = |name: &str| standing.iter().any(|other| other == name);
+    let mut lines = vec!["BEGIN:VCARD".to_owned(), "VERSION:3.0".to_owned()];
+    if !stands("UID") {
+        lines.push(format!("UID:{}", contact.uid));
+    }
+    if !stands("FN") {
+        lines.push(format!("FN:{}", escape(&contact.name)));
+    }
     // `N` is required by 3.0. The one read stays while the name is the one it was read with; otherwise (a new
     // contact, or a rename: see `carry_over`) a display name split at its last space is the best guess.
     if contact.structured_name.is_empty() {
@@ -443,16 +525,22 @@ pub fn write(contact: &Contact) -> String {
             escape(phone)
         )
     }));
-    if !contact.organisation.is_empty() {
+    if !contact.organisation.is_empty() && !stands("ORG") {
         lines.push(format!("ORG:{}", escape(&contact.organisation)));
     }
-    if !contact.note.is_empty() {
+    if !contact.note.is_empty() && !stands("NOTE") {
         lines.push(format!("NOTE:{}", escape(&contact.note)));
     }
-    lines.extend(contact.extra.iter().cloned());
+    lines.extend(extra.into_iter().cloned());
     lines.push("END:VCARD".to_owned());
     let mut out = String::new();
     for line in lines {
+        // A line left encoded is not folded: a fold after one of its `=`s would read back as a soft break.
+        if split_line(&line).is_some_and(|(head, _)| is_quoted_printable(head)) {
+            out.push_str(&line);
+            out.push_str("\r\n");
+            continue;
+        }
         let mut width = 0;
         for c in line.chars() {
             if width + c.len_utf8() > 75 {
@@ -823,6 +911,116 @@ mod tests {
             for card in parse(&text) {
                 parse(&write(&card));
             }
+        }
+    }
+
+    /// Cyrillic in windows-1251, which is not decoded: every line stays as it was read, soft breaks joined.
+    fn kept_lines() -> [String; 4] {
+        let word = "=CF=F0=E8=E2=E5=F2".repeat(8);
+        let head = "CHARSET=windows-1251;ENCODING=QUOTED-PRINTABLE";
+        ["N", "FN", "ORG", "NOTE"].map(|name| format!("{name};{head}:{word}"))
+    }
+
+    #[test]
+    fn quoted_printable_that_cannot_be_decoded_is_kept_as_read() {
+        let [n, fname, org, note] = kept_lines();
+        let (cut, rest) = note.split_at(note.len() - 20);
+        let card = parse(&format!(
+            "BEGIN:VCARD\r\nVERSION:2.1\r\n{n}\r\n{fname}\r\n{org}\r\n{cut}=\r\n{rest}\r\nEND:VCARD\r\n"
+        ))
+        .remove(0);
+        // The fields show what the card holds, as before it was decoded at all.
+        assert_eq!(card.name, "=CF=F0=E8=E2=E5=F2".repeat(8));
+        let text = write(&card);
+        // Written back as read and not folded: a fold after a `=` would read back as a soft break.
+        for line in kept_lines() {
+            assert!(text.contains(&format!("\r\n{line}\r\n")), "{line}\n{text}");
+        }
+        for name in ["FN", "ORG", "NOTE"] {
+            let count = text
+                .lines()
+                .filter(|line| {
+                    line.starts_with(&format!("{name};")) || line.starts_with(&format!("{name}:"))
+                })
+                .count();
+            assert_eq!(count, 1, "{name}\n{text}");
+        }
+        assert_eq!(parse(&text), [card]);
+    }
+
+    #[test]
+    fn editing_a_field_that_was_kept_encoded_replaces_its_line() {
+        let [n, fname, org, note] = kept_lines();
+        let old = parse(&format!(
+            "BEGIN:VCARD\r\n{n}\r\n{fname}\r\n{org}\r\n{note}\r\nTEL;{}:=31\r\nEND:VCARD\r\n",
+            "CHARSET=windows-1251;QUOTED-PRINTABLE"
+        ))
+        .remove(0);
+        let mut edited = Contact {
+            name: "Ivan Petrov".into(),
+            organisation: old.organisation.clone(),
+            phones: vec!["222".into()],
+            ..Default::default()
+        };
+        edited.carry_over(&old);
+        let text = write(&edited);
+        assert!(text.contains("\r\nFN:Ivan Petrov\r\n"), "{text}");
+        assert!(!text.contains(&fname), "{text}");
+        // The note was cleared, the organisation was not touched.
+        assert!(!text.contains("NOTE"), "{text}");
+        assert!(text.contains(&format!("\r\n{org}\r\n")), "{text}");
+        // A new number is plain text, whatever the old one was written as.
+        assert!(text.contains("\r\nTEL:222\r\n"), "{text}");
+    }
+
+    #[test]
+    fn only_bytes_that_are_the_charset_s_are_decoded() {
+        for (params, value) in [
+            (";CHARSET=UTF-8", "=CF=E5"),
+            ("", "=CF=E5"),
+            (";CHARSET=us-ascii", "=C3=A9"),
+            (";CHARSET=windows-1252", "a=81"),
+            (";CHARSET=x-unknown", "a"),
+        ] {
+            let line = format!("X-A;ENCODING=QUOTED-PRINTABLE{params}:{value}");
+            let card = &parse(&format!("BEGIN:VCARD\r\n{line}\r\nEND:VCARD\r\n"))[0];
+            assert_eq!(card.extra, [line]);
+        }
+        for (charset, value, decoded) in [
+            ("utf-8", "=C3=A9", "é"),
+            ("utf8", "=C3=A9", "é"),
+            ("latin1", "=81", "\u{81}"),
+            ("US-ASCII", "=41", "A"),
+            ("cp1252", "=80", "€"),
+        ] {
+            let card = &parse(&format!(
+                "BEGIN:VCARD\r\nX-A;ENCODING=QUOTED-PRINTABLE;CHARSET={charset}:{value}\r\nEND:VCARD\r\n"
+            ))[0];
+            // The head keeps a `CHARSET` only when it is the one the line is now written in.
+            let head = if charset == "utf-8" {
+                "X-A;CHARSET=utf-8"
+            } else {
+                "X-A"
+            };
+            assert_eq!(card.extra, [format!("{head}:{decoded}")], "{charset}");
+        }
+    }
+
+    /// Each line's kind is found once, not again for every folded line that ends in `=`.
+    #[test]
+    fn many_folded_lines_that_end_in_equals_are_read_quickly() {
+        for start in ["X", "NOTE;QUOTED-PRINTABLE:"] {
+            let text = format!(
+                "BEGIN:VCARD\r\n{start}\r\n{}END:VCARD\r\n",
+                " =\r\n".repeat(100_000)
+            );
+            let started = std::time::Instant::now();
+            assert_eq!(parse(&text).len(), 1);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "{start}: {took:?}"
+            );
         }
     }
 
