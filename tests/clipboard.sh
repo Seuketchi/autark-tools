@@ -6,6 +6,8 @@
 #   b  a launcher that restarts puts back what it was offering, text or picture
 #   c  neither an app that never reads its paste nor one that never answers holds up the launcher, clipsend or the next copy
 #   d  a secret is never kept: not one that is marked, nor one that is cleared
+#   e  what a peer sent is cleared when its time is up, and stays cleared (this one takes two minutes: the launcher treats
+#      a copy as cleared by its app only in the first minute, so the copies have to be older than that)
 #
 # clipsend is the repository's (CLIPSEND=<file> for another), with stand-ins for tailscale and systemd in the session's HOME.
 # Needs wayfire, foot, wl-clipboard, dbus-daemon, gdbus and python3.
@@ -59,10 +61,30 @@ cat > "$HOME/.local/bin/tailscale" << 'EOS'
 #!/bin/sh
 case $1 in
   status) echo "100.0.0.1 peerbox me linux -" ;;
-  file) sha256sum < "$3" | cut -c1-64 >> "$HOME/sent" ;;
+  file)
+    if [ "$2" = get ]; then   # waits for what a peer sends: a file in ~/peer
+      for inbox; do :; done
+      until [ -n "$(ls "$HOME/peer" 2> /dev/null)" ]; do sleep 0.2; done
+      mv "$HOME"/peer/* "$inbox/"
+    else sha256sum < "$3" | cut -c1-64 >> "$HOME/sent"; fi ;;
 esac
 EOS
-for name in systemctl systemd-run notify-send; do printf '#!/bin/sh\nexit 0\n' > "$HOME/.local/bin/$name"; done
+printf '#!/bin/sh\nexit 0\n' > "$HOME/.local/bin/notify-send"
+# clipsend serves what it received from a transient unit, clipsend-serve: here a process whose pid is in ~/serve
+cat > "$HOME/.local/bin/systemd-run" << 'EOS'
+#!/bin/sh
+while :; do case $1 in -E) shift 2 ;; -*) shift ;; *) break ;; esac; done
+"$@" > /dev/null 2>&1 &
+echo $! > "$HOME/serve"
+EOS
+cat > "$HOME/.local/bin/systemctl" << 'EOS'
+#!/bin/sh
+pid=$(cat "$HOME/serve" 2> /dev/null) || exit 3
+case $2 in
+  is-active) kill -0 "$pid" 2> /dev/null || exit 3 ;;
+  stop) kill "$pid" 2> /dev/null; while kill -0 "$pid" 2> /dev/null; do sleep 0.02; done ;;
+esac
+EOS
 cp "$CLIPSEND" "$HOME/.local/bin/clipsend"
 chmod +x "$HOME"/.local/bin/*
 # more than the 64 KB a pipe holds
@@ -154,6 +176,32 @@ wl-copy --clear
 sleep 1.5
 check "d: what an open app copied and cleared does not come back" "" "$(paste)"
 check "d: and is not kept" no "$(history_has "a passphrase")"
+
+echo "e. what a peer sent"
+peer_sends() { mkdir -p "$HOME/peer"; printf '%s' "$1" > "$HOME/peer.new"; mv "$HOME/peer.new" "$HOME/peer/clip-peerbox-20261222-$2.txt"; }
+receive() { CLIPSEND_EXPIRE_SECS=$1 "$HOME/.local/bin/clipsend" --receive > /dev/null 2>&1 & RECEIVER=$!; }
+receive 3
+peer_sends "seen for three seconds" 100000
+check "e: it is on the clipboard" "seen for three seconds" "$(until_is "seen for three seconds" paste)"
+echo -n "copied here since" | wl-copy
+sleep 5
+check "e: a copy made here since is left alone" "copied here since" "$(paste)"
+pkill -P "$RECEIVER" -f "tailscale file get"; kill "$RECEIVER"   # or the one left waiting takes the next file
+receive 64
+peer_sends "the first from a peer" 100001
+check "e: the first is on the clipboard" "the first from a peer" "$(until_is "the first from a peer" paste)"
+sleep 61
+peer_sends "the second from a peer" 100002
+check "e: the second takes its place" "the second from a peer" "$(until_is "the second from a peer" paste)"
+sleep 2
+check "e: and the launcher does not put the first back over it" "the second from a peer" "$(paste)"
+sleep 65
+check "e: its time is up: the clipboard is empty" "" "$(paste)"
+check "e: and offers nothing" 0 "$(wl-paste --list-types 2> /dev/null | wc -l)"
+stop_launcher
+launcher
+sleep 1
+check "e: a restarted launcher does not put it back" "" "$(paste)"
 
 echo
 if [ "$fail" = 0 ]; then echo "all passed"; else echo "FAILED"; grep -v -e Gdk-WARNING -e '^$' "$LK_TMP/autark-launcher.log"; fi

@@ -93,6 +93,14 @@ send() {
   fi
 }
 
+# Take what we put on the clipboard off it again, if it is still there. Only stopping what serves it would look as if an app
+# had closed, and autark-launcher puts the copy of an app that closed back. So it is replaced, by nothing, before it goes.
+let_go() {
+  systemctl --user is-active --quiet clipsend-serve.service || return 0
+  { timeout 5 wl-copy --type text/plain </dev/null && timeout 5 wl-copy --clear; } >/dev/null 2>&1 || true
+  systemctl --user stop clipsend-serve.service >/dev/null 2>&1 || true
+}
+
 # Put one received clipboard file on this machine's clipboard, if it has a desktop.
 to_clipboard() {
   local f="$1" from
@@ -106,7 +114,7 @@ to_clipboard() {
   local sum
   sum=$(sha256sum <"$f" | cut -c1-64)
   printf '%s' "$sum" >"$LAST_IN"
-  systemctl --user stop clipsend-serve.service >/dev/null 2>&1 || true
+  let_go
   local type='text/plain;charset=utf-8'
   case "${f,,}" in *.png) type=image/png ;; *.jpg|*.jpeg) type=image/jpeg ;; esac
   # wl-copy stays behind to serve the clipboard; run it under the user manager so it outlives us.
@@ -117,10 +125,7 @@ to_clipboard() {
   say "Clipboard received from $from"
   # Apple-style: a received clipboard lasts 2 minutes unless you copy something else.
   ( sleep "$EXPIRE_SECS"
-    if systemctl --user is-active --quiet clipsend-serve.service &&
-       [[ "$(cat "$LAST_IN" 2>/dev/null)" == "$sum" ]]; then
-      systemctl --user stop clipsend-serve.service >/dev/null 2>&1 || true
-    fi
+    if [[ "$(cat "$LAST_IN" 2>/dev/null)" == "$sum" ]]; then let_go; fi
     # A clipboard file has done its job once it was on the clipboard.
     case "$(basename "$f")" in clip-*) rm -f "$f" ;; esac ) &
 }
@@ -129,7 +134,7 @@ SECRET_TYPES='^(x-kde-passwordManagerHint|x-autark-secret)$'
 # On a copy that autark-launcher put back after its app closed: it was sent when it was made.
 KEPT_TYPE='application/x-autark-kept'
 LAST_IN="$HOME/.cache/clipsend.last-received"
-EXPIRE_SECS=120
+EXPIRE_SECS=${CLIPSEND_EXPIRE_SECS:-120}
 
 # Called by wl-paste --watch on every clipboard change.
 on_change() {
