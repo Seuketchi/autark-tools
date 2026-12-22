@@ -15,7 +15,7 @@ use crate::listing;
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
 use crate::state;
-use crate::window::Window;
+use crate::window::{Mode, Window};
 
 pub const ACTIONS: &[&str] = &[
     "open",
@@ -32,7 +32,8 @@ pub const ACCELS: &[(&str, &[&str])] = &[
 /// Ctrl+Down opens, as in Finder; on the views only, where the arrows are the views'.
 pub const KEYS: &[(&str, &str)] = &[("<Control>Down", "open")];
 
-pub fn install(win: &Rc<Window>) {
+/// A double click or Enter on an item opens it, or picks it where the window picks.
+pub fn install_activate(win: &Rc<Window>) {
     let me = win.me.clone();
     win.grid.connect_activate(move |_, position| {
         if let Some(this) = me.upgrade() {
@@ -45,6 +46,10 @@ pub fn install(win: &Rc<Window>) {
             activate(&this, position);
         }
     });
+}
+
+pub fn install(win: &Rc<Window>) {
+    install_activate(win);
     let me = win.me.clone();
     win.info.open.connect_clicked(move |_| {
         if let Some(this) = me.upgrade() {
@@ -266,6 +271,10 @@ fn open(win: &Window, entry: &Entry) {
     }
     if entry.is_dir {
         nav::go(win, Location::Folder(entry.path.clone()), true);
+        return;
+    }
+    if let Mode::Pick(pick) = &win.mode {
+        pick.accept(win, entry);
         return;
     }
     let context = WidgetExt::display(&win.window).app_launch_context();

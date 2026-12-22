@@ -111,7 +111,8 @@ impl Default for Part {
     }
 }
 
-pub fn install(win: &Rc<Window>) {
+/// The popover a name is typed in when its item isn't on screen.
+fn install_rename(win: &Window) {
     let part = win.part::<Part>();
     // On the window, below the toolbar: not in the info pane, which can be hidden, not in the
     // views, whose keys would see what is typed in the box, and not in the path bar, which is
@@ -148,7 +149,21 @@ pub fn install(win: &Rc<Window>) {
         }
         glib::Propagation::Proceed
     });
+}
 
+/// For a window that picks: New Folder, which names the folder it makes, and no other change.
+pub fn install_pick(win: &Rc<Window>) {
+    install_rename(win);
+    win.add_action("new-folder", new_folder);
+}
+
+pub fn menu_pick(_win: &Window, ctx: &Ctx) -> Option<gio::Menu> {
+    (ctx.section == Section::New && ctx.selected.is_empty())
+        .then(|| menus::section(&[("New Folder", "win.new-folder")]))
+}
+
+pub fn install(win: &Rc<Window>) {
+    install_rename(win);
     win.add_action("new-folder", new_folder);
     win.add_action("rename", begin_rename);
     win.add_action("copy", |this| copy(this, false));
