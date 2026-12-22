@@ -1,5 +1,5 @@
-//! The drop-down window: `autark-terminal --drop-down` brings it down over the top of the screen, and the same again
-//! puts it away, which the compositor has on Super+`. It is a layer-shell surface on the Top layer, the screen's width
+//! The drop-down window: `autark-terminal --drop-down` brings it down below the bar, and the same again puts it away,
+//! which the compositor has on Super+`. It is a layer-shell surface on the Top layer, the screen's width
 //! and 45% of its height. A click outside puts it away too. Put away, its shells run on; closing it (its last shell
 //! exiting, or its panes closed) ends it, and the next time makes another.
 
@@ -79,8 +79,8 @@ impl DropDown {
         for edge in [Edge::Top, Edge::Left, Edge::Right] {
             window.set_anchor(edge, true);
         }
-        // From the screen's own top edge, over the bar: where the catcher takes it to be.
-        window.set_exclusive_zone(-1);
+        // Below the bar, which keeps its room; so does what catches a click outside, and the two start together.
+        window.set_exclusive_zone(0);
         // The keys are its own while it is down, as for any popover: on demand, they would not come back after a question.
         window.set_keyboard_mode(KeyboardMode::Exclusive);
         size(&window);
@@ -213,6 +213,7 @@ impl State {
             vec![(0, 0, width, height(screen))],
             monitor.as_ref(),
         );
+        catcher.below_bars();
         *self.catcher.borrow_mut() = Some(catcher);
     }
 }
@@ -370,6 +371,7 @@ mod tests {
         assert_eq!(window.layer(), Layer::Top);
         assert!(window.is_anchor(Edge::Top) && window.is_anchor(Edge::Left));
         assert!(window.is_anchor(Edge::Right) && !window.is_anchor(Edge::Bottom));
+        assert_eq!(window.exclusive_zone(), 0, "below the bar, not over it");
         let screen = WidgetExt::display(&window)
             .monitors()
             .item(0)

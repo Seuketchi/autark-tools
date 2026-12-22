@@ -1,11 +1,11 @@
 #!/bin/sh
-# Drives autark-terminal's drop-down with real keys and clicks in a private headless desktop: the compositor's Super+`
-# brings it down and puts it away, its shell is the same each time, the keys go back to the window that had them, a
-# click outside puts it away, and a question it asks is not left under it.
+# Drives autark-terminal's drop-down with real keys and clicks in a private headless desktop, under the bar: the
+# compositor's Super+` brings it down below the bar and puts it away, its shell is the same each time, the keys go back
+# to the window that had them, a click outside puts it away, and a question it asks is not left under it.
 #
 #   tests/look/dropdown.sh [light|dark]      LOOK=frost for the other look
 #
-# Run `cargo build -p autark-terminal -p autark-shot` first (or set AUTARK_BIN). Same rules as session.sh: private HOME,
+# Run `cargo build -p autark-terminal -p autark-bar -p autark-shot` first (or set AUTARK_BIN). Same rules as session.sh: private HOME,
 # bus and runtime dir, nothing from the desktop this runs on. SHOTS=folder keeps the pictures there.
 set -eu
 
@@ -19,10 +19,12 @@ case $mode in light | dark) ;; *)
   exit 2
   ;;
 esac
-[ -x "$AUTARK_BIN/autark-terminal" ] || {
-  echo "dropdown.sh: no $AUTARK_BIN/autark-terminal (cargo build -p autark-terminal)" >&2
-  exit 2
-}
+for tool in autark-terminal autark-bar; do
+  [ -x "$AUTARK_BIN/$tool" ] || {
+    echo "dropdown.sh: no $AUTARK_BIN/$tool (cargo build -p $tool)" >&2
+    exit 2
+  }
+done
 
 # The harness's compositor answers no keys of its own; this one has the shipped file's Super+`.
 ini=$(mktemp /tmp/lk-dropdown.XXXXXX)
@@ -84,6 +86,11 @@ shot() {
 
 is_down() { wf views | grep -q '^autark-terminal-drop'; }
 
+# geometry APP: the top and the height of that app's view.
+geometry() {
+  wf view "$1" | python3 -I -c 'import json, sys; g = json.load(sys.stdin)["geometry"]; print(int(g["y"]), int(g["height"]))'
+}
+
 # Waits for the drop-down to be down or away, then for the keys to have gone with it.
 await() {
   i=0
@@ -111,6 +118,10 @@ who() {
 pids() { sort -u "$HOME/$1" 2>/dev/null; }
 count() { wc -l 2>/dev/null <"$HOME/$1" || echo 0; }
 
+session_run autark-bar
+session_wait_view autark-bar || fail "no bar"
+bar=$(geometry autark-bar | cut -d' ' -f2)
+
 # A window to come back to.
 session_run autark-terminal "$HOME"
 session_wait_view org.autark.Terminal || fail "no window"
@@ -123,7 +134,12 @@ for round in 1 2 3; do
   await down "round $round"
   who drop
   [ "$(count drop)" = "$round" ] || fail "round $round: the drop-down did not get the keys"
-  [ "$round" != 1 ] || shot down
+  if [ "$round" = 1 ]; then
+    shot down
+    # Below the bar, 45% of the 800 high; and what catches a click outside starts where it does.
+    [ "$(geometry autark-terminal-drop)" = "$bar 360" ] || fail "not below the bar: $(geometry autark-terminal-drop)"
+    [ "$(geometry autark-outside)" = "$bar $((800 - bar))" ] || fail "outside clicks: $(geometry autark-outside)"
+  fi
   keys '<super> KEY_GRAVE'
   await away "round $round"
   who window
@@ -133,10 +149,13 @@ done
 [ "$(pids window | wc -l)" = 1 ] || fail "typing for the window reached another shell"
 [ "$(pids window)" != "$(pids drop)" ] || fail "the window and the drop-down have one shell"
 
-# The command does what the key does; a click below the drop-down's 45% puts it away.
+# The command does what the key does; a click by its lower edge is its own, and one just below puts it away.
 session_run autark-terminal --drop-down
 await down "by command"
-wf click 640 700
+wf click 640 $((bar + 360 - 5))
+sleep 1
+is_down || fail "a click inside by the lower edge put it away"
+wf click 640 $((bar + 360 + 5))
 await away "after a click outside"
 who window
 [ "$(count window)" = 5 ] || fail "after the click outside the keys did not go back to the window"
