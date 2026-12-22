@@ -24,7 +24,11 @@ window.island {
    Frost's 24), so it reads as a notch of the bar and not as something floating under it. Its width is not here: the stage
    (stage.rs) draws it at the size motion.rs says (200 px at rest, 280 as a strip, 360 as the card) and moves it between
    them, because a size set in CSS would resize the layer surface on every frame of a move. */
-.island-pill.rest {
+/* The small radius belongs to the notch while it is small: at rest and as a strip. The class that says which size it is
+   changes on the first frame of a move, while the size is still the old one and moves by springs (stage.rs), so a radius
+   that came with the class jumped; the strip keeps the rest's radius, and only the open card has the large one (I25). */
+.island-pill.rest,
+.island-pill.strip {
   border-radius: 0 0 var(--radius-card) var(--radius-card);
 }
 
@@ -386,6 +390,19 @@ window.island {
   color: #ffffff;
 }
 
+/* The ring round the field being typed in is the green accent, not the toolkit's blue outline (I26): the outline is
+   taken off the field and its text, and a box shadow draws the ring instead. */
+.island-stage entry.island-search:focus-within,
+.island-stage searchentry.island-search:focus-within {
+  outline: none;
+  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
+}
+
+.island-stage entry.island-search text,
+.island-stage searchentry.island-search text {
+  outline: none;
+}
+
 .island-stage button.island-tile {
   padding: 6px 4px;
   border: none;
@@ -464,4 +481,28 @@ window.island {
 .island-banner-body {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.75);
+}
+
+/* The close button in a banner's head (T7): a small round cross on the black, which is black in light and in dark mode
+   alike, so the same white at a quiet strength serves both; the hover lifts it. */
+.island-stage button.island-banner-close {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 11px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-stage button.island-banner-close:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.island-stage button.island-banner-close:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
 }

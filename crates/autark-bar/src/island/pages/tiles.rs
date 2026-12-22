@@ -353,6 +353,10 @@ impl Rail {
     fn button(&self, def: TileDef, hot: bool) -> gtk::Button {
         let glyph = gtk::Image::from_icon_name(def.icon);
         glyph.set_pixel_size(18);
+        // In the middle of its circle: a lone child of a box that is wider than it sits at the start otherwise (I21).
+        glyph.set_halign(gtk::Align::Center);
+        glyph.set_valign(gtk::Align::Center);
+        glyph.set_hexpand(true);
         let disc = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         disc.set_halign(gtk::Align::Center);
         disc.set_valign(gtk::Align::Center);
