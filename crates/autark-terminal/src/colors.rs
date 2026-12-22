@@ -71,12 +71,12 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
         "{w} {{ background-color: {sidebar}; color: {heading}; }}
 {w} .terminal-titlebar {{ border-bottom-color: alpha({text}, 0.06); }}
 {w} .terminal-titlebar .window-title {{ color: {heading}; }}
-{buttons}{w} .tabs > header {{ background-color: {sidebar}; border-bottom-color: {border}; }}
-{w} .tabs > header.top > tabs > tab {{ color: {text2}; }}
-{w} .tabs > header.top > tabs > tab:hover {{ color: {text}; }}
-{w} .tabs > header.top > tabs > tab:checked {{ background-color: {surface}; color: {text}; }}
-{w} .tabs > header button.flat {{ color: {text3}; }}
-{w} .tabs > header button.flat:hover {{ background-color: {accent_soft}; color: {text}; }}
+{buttons}{w} .tabstrip .tab {{ color: {text2}; }}
+{w} .tabstrip .tab:hover {{ background-color: alpha({text}, 0.06); color: {text}; }}
+{w} .tabstrip .tab.active {{ background-color: alpha({text}, 0.12); color: {text}; }}
+{w} .tabstrip button:hover {{ background-color: alpha({text}, 0.1); }}
+{w} .tabstrip button.tab-add {{ color: {text2}; }}
+{w} .tabstrip button.tab-add:hover {{ color: {text}; }}
 {w} .paste-warning {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .paste-warning label {{ color: {danger}; }}
 {w} searchbar {{ background-color: {sidebar}; border-bottom-color: {border}; }}
@@ -85,11 +85,8 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
         heading = p.heading,
         text = p.text,
         text2 = p.text2,
-        text3 = p.text3,
         danger = p.danger,
         border = p.border,
-        surface = p.surface,
-        accent_soft = p.accent_soft,
         raised = p.raised,
     )
 }
@@ -154,7 +151,7 @@ pub fn apply(terminal: &Terminal, look: &Look, config: &Config) {
 
 #[cfg(test)]
 mod tests {
-    use autark_common::theme::Theme;
+    use autark_common::theme::{Theme, contrast_ratio, mix};
 
     use super::*;
 
@@ -247,6 +244,56 @@ mod tests {
                 let look = look(design, dark);
                 let (palette, now_dark) = scheme(&look, &forced(Scheme::Follow));
                 assert_eq!((palette, now_dark), (look.palette.clone(), dark));
+            }
+        }
+    }
+
+    /// The terminal's own scheme paints the tab strip too, where the stylesheet tests can't see it: every name on it
+    /// reads at 4.5:1 on what is under it.
+    #[test]
+    fn a_forced_schemes_tabs_read() {
+        // `alpha(#RRGGBB, a)` over `ground`, or a colour as it is.
+        let over = |value: &str, ground: &str| match value
+            .strip_prefix("alpha(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|rest| rest.split_once(", "))
+        {
+            Some((hex, alpha)) => mix(hex, ground, alpha.parse().expect("an alpha")),
+            None => value.to_owned(),
+        };
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                for more in [false, true] {
+                    let mut look = look(design, dark);
+                    look.theme.contrast = more;
+                    let scheme_of = if dark { Scheme::Dark } else { Scheme::Light };
+                    let (p, _) = scheme(&look, &forced(scheme_of));
+                    let css = chrome_css(&p, false);
+                    for selector in [".tab", ".tab:hover", ".tab.active", "button.tab-add"] {
+                        let wanted = format!(
+                            "window.terminal-window.scheme-override .tabstrip {selector} {{"
+                        );
+                        let body = css
+                            .lines()
+                            .find_map(|line| line.strip_prefix(&wanted))
+                            .unwrap_or_else(|| panic!("no rule for {selector}"));
+                        let value = |name: &str| {
+                            body.trim_end_matches('}')
+                                .split(';')
+                                .filter_map(|line| line.split_once(':'))
+                                .find(|(property, _)| property.trim() == name)
+                                .map(|(_, value)| value.trim())
+                        };
+                        let under = value("background-color")
+                            .map_or_else(|| p.sidebar.clone(), |fill| over(fill, &p.sidebar));
+                        let ink = value("color").expect("a colour");
+                        let ratio = contrast_ratio(ink, &under);
+                        assert!(
+                            ratio >= 4.5,
+                            "{design:?} dark={dark} more={more} {selector}: {ratio:.2}"
+                        );
+                    }
+                }
             }
         }
     }

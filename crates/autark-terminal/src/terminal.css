@@ -13,9 +13,10 @@ window.terminal-window:not(.frost) .titlebar {
   box-shadow: none;
 }
 
+/* 38 px with its line, as Frost's compact header is. */
 window:not(.frost) .terminal-titlebar {
-  min-height: 40px;
-  padding: 0 14px;
+  min-height: 37px;
+  padding: 0 8px 0 14px;
   border-bottom: 1px solid alpha(@text, 0.06);
 }
 
@@ -25,50 +26,52 @@ window:not(.frost) .terminal-titlebar {
   color: @heading;
 }
 
-.tabs > header {
-  background-color: @sidebar;
-  border-bottom: 1px solid @border;
-  padding: 4px 8px 0;
+/* The tabs, in the title bar: the current one a filled pill. The margin keeps some bar to drag the window by when
+   the tabs fill it. Scoped to the window, so these win over the app sheet's buttons in Frost. */
+.tabstrip {
+  margin-right: 32px;
 }
 
-.tabs > header.top > tabs > tab {
-  background: none;
-  border: none;
-  border-radius: 8px 8px 0 0;
-  box-shadow: none;
-  padding: 6px 10px;
-  margin: 0 2px;
+window.terminal-window .tabstrip .tab {
+  min-height: 26px;
+  padding: 0 3px 0 12px;
+  border-radius: 999px;
   color: @text2;
 }
 
-.tabs > header.top > tabs > tab:hover {
+window.terminal-window .tabstrip .tab:hover {
+  background-color: alpha(@text, 0.06);
   color: @text;
 }
 
-.tabs > header.top > tabs > tab:checked {
-  background-color: @surface;
+window.terminal-window .tabstrip .tab.active {
+  background-color: alpha(@text, 0.12);
   color: @text;
 }
 
-.tabs > header button.flat {
-  min-width: 22px;
-  min-height: 22px;
+window.terminal-window .tabstrip button {
+  min-width: 20px;
+  min-height: 20px;
   padding: 0;
-  border-radius: 6px;
-  color: @text3;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  box-shadow: none;
+  color: inherit;
 }
 
-.tabs > header button.flat:hover {
-  background-color: @accent_soft;
+window.terminal-window .tabstrip button:hover {
+  background-color: alpha(@text, 0.1);
+}
+
+window.terminal-window .tabstrip button.tab-add {
+  min-width: 26px;
+  min-height: 26px;
+  color: @text2;
+}
+
+window.terminal-window .tabstrip button.tab-add:hover {
   color: @text;
-}
-
-.tab-close {
-  opacity: 0.8;
-}
-
-.tab-close:hover {
-  opacity: 1;
 }
 
 vte-terminal.autark-terminal {

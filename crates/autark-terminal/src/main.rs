@@ -14,6 +14,7 @@ mod keys;
 mod pane;
 mod split;
 mod tab;
+mod tabs;
 mod window;
 
 use gtk::prelude::*;

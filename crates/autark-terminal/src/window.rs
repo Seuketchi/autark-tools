@@ -15,6 +15,7 @@ use crate::config::{self, Config, Scheme};
 use crate::keys::{self, Action};
 use crate::pane::Pane;
 use crate::split::{Axis, Splits};
+use crate::tabs::Tabs;
 use crate::{check, colors, tab};
 
 /// PCRE2_CASELESS | PCRE2_UTF | PCRE2_MULTILINE, which VTE's search wants spelled out.
@@ -29,7 +30,11 @@ enum Closing {
 
 pub struct Window {
     pub window: gtk::ApplicationWindow,
+    /// The tabs' pages; the title bar's strip shows their tabs.
     notebook: gtk::Notebook,
+    tabs: Rc<Tabs>,
+    /// The window's title in the title bar, up while there is one tab and no strip.
+    heading: gtk::Label,
     search_bar: gtk::SearchBar,
     search: gtk::SearchEntry,
     warning: gtk::Revealer,
@@ -50,16 +55,12 @@ impl Window {
         command: Option<&[String]>,
     ) -> Rc<Self> {
         let notebook = gtk::Notebook::builder()
-            .scrollable(true)
+            .show_tabs(false)
             .show_border(false)
             .hexpand(true)
             .vexpand(true)
             .build();
-        notebook.add_css_class("tabs");
-        let add = gtk::Button::from_icon_name("list-add-symbolic");
-        add.add_css_class("flat");
-        add.set_tooltip_text(Some("New tab (Ctrl+Shift+T)"));
-        notebook.set_action_widget(&add, gtk::PackType::End);
+        let tabs = Tabs::new(&notebook);
 
         let search = gtk::SearchEntry::builder()
             .hexpand(true)
@@ -141,10 +142,12 @@ impl Window {
             move |config| restyle(&theme::look(), config)
         });
 
-        // The title bar: the window's title, which the shell changes as it goes, in the app header.
+        // The title bar: the tabs, or with only one the window's title, which the shell changes as it goes.
         autark_common::app::adopt(&window);
         let top = autark_common::app::Header::new("Terminal")
+            .compact()
             .class("terminal-titlebar")
+            .start(&tabs.strip)
             .install(&window);
         top.title.add_css_class("window-title");
         window
@@ -155,6 +158,8 @@ impl Window {
         let this = Rc::new(Self {
             window,
             notebook,
+            tabs,
+            heading: top.title,
             search_bar,
             search,
             warning,
@@ -184,7 +189,7 @@ impl Window {
         });
         this.actions();
 
-        add.connect_clicked({
+        this.tabs.add.connect_clicked({
             let this = this.clone();
             move |_| this.new_tab(this.current_folder().as_deref(), None)
         });
@@ -263,6 +268,7 @@ impl Window {
             }
         });
         this.shortcuts();
+        this.show_tabs_if_several();
         this.new_tab(folder, command);
         this
     }
@@ -463,20 +469,15 @@ impl Window {
     }
 
     fn show_tabs_if_several(&self) {
-        self.notebook.set_show_tabs(self.notebook.n_pages() > 1);
+        let several = self.notebook.n_pages() > 1;
+        self.tabs.strip.set_visible(several);
+        self.heading.set_visible(!several);
     }
 
     /// The tab's name, and the window's while the tab is up, are its current pane's.
     fn retitle(&self, splits: &Splits) {
         let text = title_of(&splits.current());
-        if let Some(label) = self
-            .notebook
-            .tab_label(splits)
-            .and_then(|label| label.first_child())
-            .and_downcast::<gtk::Label>()
-        {
-            label.set_label(&text);
-        }
+        self.tabs.set_title(splits, &text);
         if self.current_tab().as_ref() == Some(splits) {
             self.window.set_title(Some(&text));
         }
@@ -526,29 +527,18 @@ impl Window {
         let terminal = pane.terminal.clone();
         let splits = Splits::new(pane);
 
-        let title = gtk::Label::builder()
-            .label("Terminal")
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(22)
-            .build();
-        let close = gtk::Button::from_icon_name("window-close-symbolic");
-        close.add_css_class("flat");
-        close.add_css_class("tab-close");
-        let label = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        label.append(&title);
-        label.append(&close);
-        close.connect_clicked({
-            let this = self.clone();
+        let page = self.notebook.append_page(&splits, None::<&gtk::Widget>);
+        self.tabs.insert(&splits, {
+            let this = Rc::downgrade(self);
             let splits = splits.downgrade();
-            move |_| {
-                if let Some(splits) = splits.upgrade() {
+            move || {
+                if let Some(this) = this.upgrade()
+                    && let Some(splits) = splits.upgrade()
+                {
                     this.ask_close_tab(&splits);
                 }
             }
         });
-
-        let page = self.notebook.append_page(&splits, Some(&label));
-        self.notebook.set_tab_reorderable(&splits, true);
         self.notebook.set_current_page(Some(page));
         terminal.grab_focus();
     }
@@ -1033,6 +1023,146 @@ mod tests {
         });
         settled();
         (window, first, second)
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_tabs_name_is_its_panes_title_and_is_read_in_full() {
+        let window = Window::new(&app(), None, None);
+        window.window.present();
+        window.new_tab(None, None);
+        let terminals = window.terminals();
+        until("both shells start", || {
+            terminals.iter().all(|t| tab::groups(t).is_some())
+        });
+        settled();
+        let names = ["vim notes.md", "cargo build"];
+        for (terminal, name) in terminals.iter().zip(names) {
+            terminal.feed(format!("\x1b]0;{name}\x07").as_bytes());
+        }
+        settled();
+        assert_eq!(strip(&window), names);
+        for (_, _, label) in window.tabs.pills() {
+            let name = label.label();
+            assert!(!label.layout().is_ellipsized(), "{name} is cut short");
+        }
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    /// The names on the strip, left to right, after checking that the pills are the notebook's pages in its order.
+    fn strip(window: &Window) -> Vec<String> {
+        let pills = window.tabs.pills();
+        let mut shown = window.tabs.strip.first_child().expect("the scroller");
+        while !shown.has_css_class("tab-list") {
+            shown = shown.first_child().expect("the list of tabs");
+        }
+        let mut next = shown.first_child();
+        for (splits, pill, _) in &pills {
+            assert_eq!(next.as_ref(), Some(pill.upcast_ref()), "out of order");
+            next = pill.next_sibling();
+            let current = window.current_tab().as_ref() == Some(splits);
+            assert_eq!(pill.has_css_class("active"), current, "the filled tab");
+        }
+        assert!(next.is_none(), "a pill with no tab");
+        assert_eq!(
+            window.tabs(),
+            pills
+                .iter()
+                .map(|(splits, ..)| splits.clone())
+                .collect::<Vec<_>>()
+        );
+        pills
+            .iter()
+            .map(|(_, _, label)| label.label().into())
+            .collect()
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_title_bar_shows_tabs_only_when_there_are_several() {
+        let window = Window::new(&app(), None, None);
+        window.window.present();
+        assert!(!window.tabs.strip.is_visible() && window.heading.is_visible());
+        assert!(
+            window
+                .tabs
+                .strip
+                .ancestor(gtk::WindowHandle::static_type())
+                .is_some()
+        );
+        window.tabs.add.emit_clicked();
+        assert!(window.tabs.strip.is_visible() && !window.heading.is_visible());
+        assert_eq!(strip(&window).len(), 2);
+        let first = window.tabs.pills().remove(0).1;
+        let close = first
+            .last_child()
+            .and_downcast::<gtk::Button>()
+            .expect("a close button");
+        close.emit_clicked();
+        assert_eq!(strip(&window).len(), 1);
+        assert!(!window.tabs.strip.is_visible() && window.heading.is_visible());
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn twelve_tabs_scroll_and_the_current_one_stays_in_sight() {
+        let window = Window::new(&app(), None, None);
+        window.window.present();
+        for _ in 1..12 {
+            window.new_tab(None, None);
+        }
+        until("the shells start", || {
+            window.terminals().iter().all(|t| tab::groups(t).is_some())
+        });
+        settled();
+        for (at, terminal) in window.terminals().iter().enumerate() {
+            terminal.feed(format!("\x1b]0;a long enough name {at}\x07").as_bytes());
+        }
+        settled();
+        let across = window
+            .tabs
+            .strip
+            .first_child()
+            .and_downcast::<gtk::ScrolledWindow>()
+            .expect("the scroller")
+            .hadjustment();
+        assert!(across.upper() > across.page_size(), "nothing to scroll");
+        let list = window.tabs.pills()[0].1.parent().expect("the list");
+        let in_sight = |at: usize| {
+            let bounds = window.tabs.pills()[at]
+                .1
+                .compute_bounds(&list)
+                .expect("laid out");
+            let (left, right) = (
+                f64::from(bounds.x()),
+                f64::from(bounds.x() + bounds.width()),
+            );
+            left >= across.value() - 1.0 && right <= across.value() + across.page_size() + 1.0
+        };
+        assert!(in_sight(11), "the last tab, just opened");
+        window.act(Action::Tab(0));
+        settled();
+        assert!(in_sight(0), "the first tab");
+        window.act(Action::PreviousTab);
+        window.act(Action::Tab(8));
+        settled();
+        assert!(in_sight(8), "the ninth tab");
+        for (_, _, label) in window.tabs.pills() {
+            assert!(
+                !label.layout().is_ellipsized(),
+                "{} is cut short",
+                label.label()
+            );
+        }
+        // Moved in the notebook, as a drag moves it, the strip follows.
+        let page = window.tabs()[0].clone();
+        window.notebook.reorder_child(&page, Some(5));
+        assert_eq!(strip(&window)[5], "a long enough name 0");
+        window.closing.set(true);
+        window.window.close();
     }
 
     #[gtk::test]
