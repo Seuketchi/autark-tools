@@ -1010,6 +1010,14 @@ fn options(text: &str) -> Vec<Opt> {
     found
 }
 
+/// The plugins `text` has Wayfire load (`[core] plugins`), or `None` when it doesn't say.
+pub fn plugins(text: &str) -> Option<Vec<String>> {
+    entries(text)
+        .into_iter()
+        .find(|(section, key, _)| section == "core" && key == "plugins")
+        .map(|(.., value)| value.split_whitespace().map(str::to_owned).collect())
+}
+
 /// Every binding in `text`: the `[command]` ones paired with their commands, and any other option whose value is keys.
 pub fn parse(text: &str) -> Vec<Binding> {
     options(text)
@@ -1340,10 +1348,7 @@ pub fn rows(text: &str) -> Vec<Row> {
 /// `rows`, with `installed` saying whether a program is there.
 pub fn rows_with(text: &str, installed: &dyn Fn(&str) -> bool) -> Vec<Row> {
     let opts = options(text);
-    let plugins: Option<Vec<String>> = entries(text)
-        .into_iter()
-        .find(|(section, key, _)| section == "core" && key == "plugins")
-        .map(|(.., value)| value.split_whitespace().map(str::to_owned).collect());
+    let plugins = plugins(text);
 
     // Which action each option is for. First by its own name (the shipped names), so two ways to one thing keep their
     // own keys, then by what it is.

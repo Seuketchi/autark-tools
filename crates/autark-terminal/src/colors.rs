@@ -1,6 +1,7 @@
 //! The terminal's colours: the theme's own tokens for the background, the text, the cursor and the selection, and for
 //! what programs paint the sixteen of the preset asked for (presets.rs). The background can let the desktop through.
 
+use autark_common::shortcuts;
 use autark_common::theme::{Design, Look, Palette};
 use gtk::gdk;
 use gtk::prelude::*;
@@ -119,10 +120,26 @@ pub fn body(look: &Look, config: &Config, shade: &dyn Fn(&str) -> String) -> Bod
     }
 }
 
-/// How opaque the terminal's body is: as `terminal.toml` asks, but whole when the desktop has blur off (text over a sharp
-/// desktop is hard to read) or asks for more contrast.
+/// Whether a `wayfire.ini` has Wayfire load its blur plugin. With none to read, or no list of plugins in it, it is
+/// taken to.
+fn blurs(ini: Option<&str>) -> bool {
+    ini.and_then(shortcuts::plugins)
+        .is_none_or(|plugins| plugins.iter().any(|plugin| plugin == "blur"))
+}
+
+/// [`blurs`] of the desktop's own `wayfire.ini`, read once.
+fn wayfire_blurs() -> bool {
+    thread_local!(static BLURS: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() });
+    BLURS.with(|read| {
+        *read.get_or_init(|| blurs(std::fs::read_to_string(shortcuts::path()).ok().as_deref()))
+    })
+}
+
+/// How opaque the terminal's body is: as `terminal.toml` asks, but whole when nothing blurs the desktop behind it (text
+/// over a sharp desktop is hard to read), by the theme's choice or with Wayfire's plugin not loaded, or when more
+/// contrast is asked for.
 pub fn opacity(look: &Look, config: &Config) -> f64 {
-    if look.theme.blur && !look.theme.contrast {
+    if look.theme.blur && !look.theme.contrast && wayfire_blurs() {
         config.opacity
     } else {
         1.0
@@ -449,6 +466,15 @@ mod tests {
 
     #[test]
     fn the_body_is_whole_with_blur_off_or_more_contrast_asked() {
+        // Nor with Wayfire not set to blur: its ini is where that is read.
+        let ini =
+            |plugins: &str| format!("[core]\nplugins = {plugins}\n\n[blur]\nmethod = kawase\n");
+        assert!(blurs(Some(&ini("animate blur command"))));
+        assert!(blurs(Some(&ini("animate \\\n  blur \\\n  command"))));
+        assert!(!blurs(Some(&ini("animate command"))));
+        // With nothing to read, or nothing said of plugins, it is taken to blur.
+        assert!(blurs(None));
+        assert!(blurs(Some("[command]\n")));
         let config = Config {
             opacity: 0.6,
             ..Config::default()

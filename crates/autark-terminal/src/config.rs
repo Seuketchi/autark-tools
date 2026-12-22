@@ -3,7 +3,8 @@
 //! ```toml
 //! scheme = "follow"      # "follow" the desktop's light or dark, or force "light" or "dark" for the terminal's body
 //! preset = "warm"        # the sixteen colours: "warm", "vivid" or "cool", each with a light and a dark set
-//! opacity = 1.0          # 0.5 to 1.0; below 1.0 the desktop shows through the body, unless blur is off or contrast on
+//! opacity = 1.0          # 0.5 to 1.0; below 1.0 the desktop shows through the body, unless blur is off (in theme.toml, or
+//!                        # Wayfire's plugin not on) or contrast on
 //! font = "Geist Mono"
 //! font_size = 13         # pixels
 //! line_height = 1.0      # 1.0 to 2.0; above 1.0 stretches block and box-drawing characters (VTE draws them to fill the cell)
