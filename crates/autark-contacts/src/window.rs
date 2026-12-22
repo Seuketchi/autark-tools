@@ -33,6 +33,8 @@ pub struct Contacts {
     rows: RefCell<Vec<Option<Stored>>>,
     selected: RefCell<Option<String>>,
     syncing: std::cell::Cell<bool>,
+    /// The accounts changed while a fetch was under way, which may have missed it: fetch once more.
+    again: std::cell::Cell<bool>,
     /// Linen's title bar, or Frost's header with its own "New contact": whichever the look asks for is the window's.
     linen_header: gtk::HeaderBar,
     frost_header: HeaderRow,
@@ -208,6 +210,7 @@ impl Contacts {
             rows: RefCell::default(),
             selected: RefCell::default(),
             syncing: std::cell::Cell::new(false),
+            again: std::cell::Cell::new(false),
             linen_header,
             frost_header,
             dressed: std::cell::Cell::new(None),
@@ -312,6 +315,16 @@ impl Contacts {
                 me.draw();
             }
         });
+        let weak = Rc::downgrade(&me);
+        glib::spawn_future_local(backend::follow_accounts(move || {
+            if let Some(me) = weak.upgrade() {
+                if me.syncing.get() {
+                    me.again.set(true);
+                } else {
+                    me.sync();
+                }
+            }
+        }));
         // Fetch before the first draw, so a list that is only empty because nothing has loaded yet says nothing.
         me.sync();
         me.draw();
@@ -377,6 +390,9 @@ impl Contacts {
                 me.show_error(&problems);
             }
             me.draw();
+            if me.again.replace(false) {
+                me.sync();
+            }
         });
     }
 
@@ -481,20 +497,9 @@ impl Contacts {
                 let add = gtk::Button::with_label("Add account");
                 add.add_css_class("primary");
                 add.set_halign(gtk::Align::Center);
-                let weak = Rc::downgrade(self);
-                add.connect_clicked(move |button| {
-                    let Some(me) = weak.upgrade() else { return };
-                    button.set_sensitive(false);
-                    me.show_status("Waiting for you to sign in in the browser…");
-                    glib::spawn_future_local(async move {
-                        match blocking::unblock(backend::add_account).await {
-                            Ok(()) => me.sync(),
-                            Err(why) => {
-                                me.show_error(&[why]);
-                                me.draw();
-                            }
-                        }
-                    });
+                // Accounts are added in Settings; `follow_accounts` brings the new one here.
+                add.connect_clicked(|_| {
+                    autark_common::launch::run_later("contacts", &["autark-settings", "accounts"]);
                 });
                 empty.append(&add);
                 empty

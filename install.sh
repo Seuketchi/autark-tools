@@ -46,8 +46,13 @@
 #   2. unpacks `git archive` of that commit into a root-owned folder under /var/lib/autark-tools, refusing a tree with .cargo/,
 #      rust-toolchain*, or any link;
 #   3. runs THAT copy of this script with --root-apply, which builds every program but autark-init from that tree in a systemd-run sandbox
-#      (a throwaway user, no capabilities, only /tmp writable; the network stays on for crates.io, and Cargo.lock with --locked pins
-#      every crate by checksum), checks that the sandbox's output is ELF, and installs:
+#      (a throwaway user, no capabilities, only /tmp, its output folder and its build folder writable; the network stays on for
+#      crates.io, and Cargo.lock with --locked pins every crate by checksum). So that the build cannot freeze the machine, it runs one cargo job for each 3 GB of memory available
+#      (at most one per CPU, at least one, and counting no more than 60% of the machine's memory), is killed as a whole if it goes
+#      above 70% of RAM, may not swap, and runs at low CPU and disk priority. cargo's home and build folder are on disk and kept
+#      for the next install (/var/cache/private/autark-tools-build; delete it to build from nothing, which is also the thing to do
+#      if you stop trusting a crate or commit that was ever built there).
+#      It then checks that the sandbox's output is ELF, and installs:
 #        /usr/libexec/autark-hw-helper, /usr/libexec/autark-vpn-helper, /usr/libexec/autark-stats-power, /usr/libexec/autark/autark-settings-helper
 #        /usr/bin/autark-*, every other program         (root:root 0755; a copy with the same bytes but another owner, group or mode,
 #                                                       or a link, is replaced; a path that is not a file or a link stops the run)
@@ -73,7 +78,7 @@
 # Not installed by either side: autark-fingerprint-sudo and the other configs and examples under crates/*/data.
 #
 # Test settings (tests/install.sh; AUTARK_INSTALL_TEST=1, refused as root): AUTARK_INSTALL_ROOT=<dir> is put in front of every
-# system path that --root-apply writes, and the build output folder is under it. Nothing else is configurable.
+# system path that --root-apply writes and of the /proc/meminfo it reads, and the build output folder is under it. Nothing else is configurable.
 set -euo pipefail
 umask 022
 
@@ -290,7 +295,8 @@ do_root() {
   say "As root, the command below will:"
   say "  - bundle HEAD as $owner, fetch it with fsck into its own repository, and stop unless it is $sha;"
   say "  - unpack git archive of it under /var/lib/autark-tools, and build every program but autark-init there in a systemd-run"
-  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked);"
+  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked). cargo's downloads and build folder are kept in"
+  say "    /var/cache/private/autark-tools-build: delete it if you stop trusting a crate or commit that was built there;"
   say "  - install these (the programs root:root 0755 in /usr/bin, the one place they live; the Gate wants the UI there), copying any that differ"
   say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing enabled or restarted):"
   while IFS= read -r line; do
@@ -373,6 +379,24 @@ EOS
   } > "$1"
 }
 
+mem_kb() { sed -n "s/^$1:[[:space:]]*\([0-9]*\).*/\1/p" "$ROOT_FS/proc/meminfo" 2> /dev/null; } # <a /proc/meminfo key>
+
+# How many cargo jobs: one for each 3 GB of memory now available, no more than the CPUs, at least 1. With fat LTO and one codegen
+# unit (Cargo.toml) a job can take that much, and one per CPU has filled a 23 GB laptop and frozen it. No more than 60% of the
+# machine's memory counts: the build is killed above 70% of it.
+build_jobs() {
+  local kb total n cpus
+  kb=$(mem_kb MemAvailable) || kb=
+  total=$(mem_kb MemTotal) || total=
+  total=$((${total:-0} * 6 / 10))
+  [ "${kb:-0}" -le "$total" ] || kb=$total
+  cpus=$(nproc)
+  n=$((${kb:-0} / (3 * 1024 * 1024)))
+  [ "$n" -le "$cpus" ] || n=$cpus
+  [ "$n" -ge 1 ] || n=1
+  printf '%s\n' "$n"
+}
+
 do_root_apply() {
   local sha=$APPLY_SHA line kind src dest f p ts dir n idx tmp new old built path mode ui_swapped=0 bin_swapped=0
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "--root-apply needs the commit sha"
@@ -392,20 +416,32 @@ do_root_apply() {
 
   # Build in a sandbox. Its output folder (the unit's StateDirectory) is the only thing root reads back.
   rm -rf "$BUILD_OUT"
-  local bins; bins=$(root_bins)
+  local bins jobs; bins=$(root_bins); jobs=$(build_jobs)
   say "building every program but autark-init from $sha in a sandbox (this takes a while)"
+  say "building with CARGO_BUILD_JOBS=$jobs; the sandbox is held to 70% of RAM with no swap, and runs at low CPU and disk priority"
   chmod -R go+rX "$HERE" 2> /dev/null || true
+  # The build folder is kept between installs, and cargo rebuilds only what is newer than it. git archive dates every file with the
+  # commit, which can be older than the last build (another branch, an older commit), so the tree is dated now.
+  find "$HERE" -exec touch {} +
   systemd-run --wait --pipe --quiet \
     --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
     --property=PrivateTmp=yes --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
+    --property=CacheDirectory=autark-tools-build \
     --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
-    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
+    --property=MemoryMax=70% --property=MemorySwapMax=0 --property=OOMPolicy=kill --property=Nice=10 --property=IOSchedulingClass=idle \
+    --setenv=CARGO_BUILD_JOBS="$jobs" \
+    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp \
     --setenv=AUTARK_BINS="$bins" \
-    /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+    /bin/sh -c 'set -eu; export CARGO_TARGET_DIR="$CACHE_DIRECTORY/target"   # on disk and kept (/tmp is memory)
+      export CARGO_HOME="$CACHE_DIRECTORY/cargo-home"
+      rm -f "$CARGO_HOME/config" "$CARGO_HOME/config.toml"   # nothing an earlier build left may change what cargo runs
+      for b in $AUTARK_BINS; do rm -f "$CARGO_TARGET_DIR/release/$b"; done   # never hand back a program an earlier run built
+      cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+      rm -rf "$CARGO_TARGET_DIR/autark-decor"   # meson remembers the source folder, and each run unpacks a new one
       meson setup --buildtype=release "$CARGO_TARGET_DIR/autark-decor" plugins/autark-decor >/dev/null; ninja -C "$CARGO_TARGET_DIR/autark-decor" >/dev/null
       cp "$CARGO_TARGET_DIR/autark-decor/libautark-decor.so" "$STATE_DIRECTORY/libautark-decor.so"' ||
-    die "the sandboxed build failed; nothing was installed"
+    die "the sandboxed build failed; nothing was installed. It may have run out of memory: it ran $jobs cargo job(s), and is killed above 70% of RAM, without swap (journalctl -k tells)"
   for n in $bins libautark-decor.so; do
     f=$BUILD_OUT/$n
     [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && head -c 4 "$f" | cmp -s - <(printf '\177ELF') || die "the build left no ELF file for $n; nothing was installed"

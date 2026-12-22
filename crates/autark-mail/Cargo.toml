@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-io = "2.6.0"
 autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["style"] }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["style", "launch"] }
 autark-pim = { version = "0.0.0", path = "../autark-pim" }
 base64 = "0.22.1"
 blocking = "1.7.0"

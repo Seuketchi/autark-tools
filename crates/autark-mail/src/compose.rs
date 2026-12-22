@@ -222,10 +222,15 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let from = gtk::DropDown::from_strings(&refs);
-    let account = accounts
-        .iter()
-        .position(|account| account.email.eq_ignore_ascii_case(&draft.from))
-        .unwrap_or(draft.account.min(accounts.len() - 1));
+    // The account asked for while it is at the draft's address (two can share one), else the first that is. A kept
+    // draft only knows the address.
+    let at_address = |account: &Account| account.email.eq_ignore_ascii_case(&draft.from);
+    let account = match accounts.get(draft.account) {
+        Some(asked) if at_address(asked) => draft.account,
+        _ => {
+            (accounts.iter().position(at_address)).unwrap_or(draft.account.min(accounts.len() - 1))
+        }
+    };
     from.set_selected(account as u32);
     let to = gtk::Entry::builder().text(&draft.to).build();
     let cc = gtk::Entry::builder().text(&draft.cc).build();

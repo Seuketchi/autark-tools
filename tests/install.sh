@@ -26,16 +26,20 @@ S=$TMP/stubs; mkdir -p "$S"
 cat > "$S/cargo" << 'EOS'
 #!/bin/bash
 # Logs its arguments and where it ran. Builds the --bin names it is given, else $STUB_BINS, into $CARGO_TARGET_DIR/release (default ./target).
-echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target})" >> "$STUB_LOG/cargo.log"
+echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target}), jobs ${CARGO_BUILD_JOBS:-unset}, home ${CARGO_HOME:-unset}" >> "$STUB_LOG/cargo.log"
 [ -z "${STUB_CARGO_FAIL:-}" ] || { echo "error: could not compile" >&2; exit 101; }
 bins=()
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --bin ] && bins+=("${args[i + 1]}"); done
 [ ${#bins[@]} -gt 0 ] || read -r -a bins <<< "$STUB_BINS"
-out=${CARGO_TARGET_DIR:-./target}/release; mkdir -p "$out"
+out=${CARGO_TARGET_DIR:-./target}/release; mkdir -p "$out/deps"
 for b in "${bins[@]}"; do
   [ "$b" = "${STUB_SKIP:-}" ] && continue
-  printf '\177ELF %s v%s\n' "$b" "${STUB_VER:-1}" > "$out/$b"; chmod +x "$out/$b"
+  # like cargo: rebuilt only when a source is newer than the last artifact, and copied out to release/ every time
+  if [ ! -e "$out/deps/$b" ] || [ -n "$(find . -type f -newer "$out/deps/$b" -print -quit)" ]; then
+    printf '\177ELF %s v%s\n' "$b" "${STUB_VER:-1}" > "$out/deps/$b"; chmod +x "$out/deps/$b"
+  fi
+  cp -p "$out/deps/$b" "$out/$b"
 done
 EOS
 cat > "$S/systemctl" << 'EOS'
@@ -66,6 +70,8 @@ while [ $# -gt 0 ]; do
     --property=WorkingDirectory=*) wd=${1#--property=WorkingDirectory=}; shift ;;
     --setenv=PATH=* | --setenv=HOME=*) shift ;;   # the stand-ins live on the caller's PATH
     --setenv=*) export "${1#--setenv=}"; shift ;;
+    --property=CacheDirectory=*)   # kept from run to run, under the temp root
+      export CACHE_DIRECTORY=$AUTARK_INSTALL_ROOT/var/cache/private/${1#--property=CacheDirectory=}; mkdir -p "$CACHE_DIRECTORY"; shift ;;
     -*) shift ;;
     *) break ;;
   esac
@@ -76,15 +82,21 @@ cd "$wd" && "$@"
 EOS
 cat > "$S/meson" << 'EOS'
 #!/bin/bash
-# meson setup [--options] BUILDDIR SOURCEDIR: logs, and makes the build folder.
+# meson setup [--options] BUILDDIR SOURCEDIR: logs, and makes the build folder. Like meson, a folder already set up stays as it is.
 echo "meson $*" >> "$STUB_LOG/meson.log"
-for a in "$@"; do case $a in -*) ;; setup) ;; *) mkdir -p "$a"; break ;; esac; done
+dirs=(); for a in "$@"; do case $a in -* | setup) ;; *) dirs+=("$a") ;; esac; done
+[ -e "${dirs[0]}/source" ] || { mkdir -p "${dirs[0]}"; printf '%s\n' "$PWD/${dirs[1]}" > "${dirs[0]}/source"; }
 EOS
 cat > "$S/ninja" << 'EOS'
 #!/bin/bash
 # ninja -C BUILDDIR: "builds" the Wayfire plugin there.
 echo "ninja $*" >> "$STUB_LOG/meson.log"
-[ "$1" = -C ] && printf '\177ELF libautark-decor.so v%s\n' "${STUB_VER:-1}" > "$2/libautark-decor.so"
+[ "$1" = -C ] && [ -d "$(cat "$2/source")" ] || { echo "ninja: error: the source folder is gone" >&2; exit 1; }
+printf '\177ELF libautark-decor.so v%s\n' "${STUB_VER:-1}" > "$2/libautark-decor.so"
+EOS
+cat > "$S/nproc" << 'EOS'
+#!/bin/bash
+echo "${STUB_NPROC:-12}"
 EOS
 cat > "$S/su" << 'EOS'
 #!/bin/bash
@@ -102,7 +114,7 @@ EOS
 chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE CARGO_BUILD_JOBS STUB_NPROC CACHE_DIRECTORY
 export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy autark-files autark-files-picker"
 
 # ---- the repository ------------------------------------------------------------------------------------------------------------
@@ -569,6 +581,9 @@ bash -n <<< "$inner" && ok "root: the command parses as bash" || bad "root: the 
 sh -n <<< "$inner" && ok "root: the command parses as sh" || bad "root: the command does not parse as sh"
 has "root: the list says which files are replaced or new" "$out" "/usr/libexec/autark/autark-settings-helper"
 has "root: the undo is printed" "$out" "su - -c 'sh /var/lib/autark-tools/rollback.sh'"
+has "root: says where the build cache is" "$out" "/var/cache/private/autark-tools-build"
+has "root: and when to delete it" "$out" "stop trusting a crate or commit"
+has "help: says when to delete the build cache too" "$(cd "$R" && ./install.sh --help | tr '\n' ' ' | tr -s ' ')" "stop trusting a crate or commit"
 for b in $SHELLUI; do has "root: the file list has /usr/bin/$b" "$out" "  /usr/bin/$b"; done
 has "root: it says the UI must be restarted after an upgrade" "$out" "log out and back in"
 lacks "root: the file list names nothing in ~/.local/bin" "$(grep -E '^      (new|replace) ' <<< "$out")" ".local"
@@ -585,6 +600,7 @@ runroot() { # a --root command, with the real system folders moved into $RFS and
   AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT=$RFS timeout 120 bash -c "$i" 2>&1
 }
 : > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"; : > "$STUB_LOG/systemd-run.log"
+mkdir -p "$RFS/var/cache/private/autark-tools-build/cargo-home"; echo '[build]' > "$RFS/var/cache/private/autark-tools-build/cargo-home/config.toml"
 export STUB_VER=7
 out=$(runroot); rc=$?
 check "root run: exits 0" 0 "$rc"
@@ -642,6 +658,19 @@ sr=$(cat "$STUB_LOG/systemd-run.log")
 for prop in DynamicUser=yes NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes CapabilityBoundingSet= StateDirectory=autark-tools-build; do
   has "root run: the sandbox has $prop" "$sr" "--property=$prop"
 done
+# the build can't eat the machine: it is capped, and runs behind everything else
+for prop in MemoryMax=70% MemorySwapMax=0 OOMPolicy=kill Nice=10 IOSchedulingClass=idle CacheDirectory=autark-tools-build; do
+  has "root run: the build unit has $prop" "$sr" "--property=$prop"
+done
+# past MemoryHigh a build with no swap is only slowed, for good: it must be killed instead
+lacks "root run: the build unit is never only throttled" "$sr" "MemoryHigh"
+has "root run: cargo's home is in the cache folder too" "$cl" ", home $RFS/var/cache/private/autark-tools-build/cargo-home"
+lacks "root run: nothing of cargo's is under /tmp" "$sr" "/tmp/cargo-home"
+absent "root run: a config left in cargo's kept home is not obeyed" "$RFS/var/cache/private/autark-tools-build/cargo-home/config.toml"
+# cargo's build folder is on disk, not in the sandbox's /tmp (that is memory), and is kept for the next install
+has "root run: cargo builds in the cache folder" "$cl" "target $RFS/var/cache/private/autark-tools-build/target)"
+lacks "root run: nothing is built under /tmp/target" "$sr" "/tmp/target"
+exists "root run: the build folder is kept" "$RFS/var/cache/private/autark-tools-build/target/release"
 check "root run: the unpacked source is cleaned up" "" "$(ls -d "$RFS"/var/lib/autark-tools/src.* 2> /dev/null)"
 absent "root run: the build output is cleaned up" "$RFS/var/lib/private/autark-tools-build"
 RS=$RFS/var/lib/autark-tools
@@ -668,7 +697,11 @@ lacks "second root run: no restart line when nothing was swapped" "$out" "log ou
 check "second root run: no new backup folder" 1 "$(ls "$RS/backup" | wc -l)"
 # undo the first run: the helper that was there comes back, the new files go
 sleep 1
-export STUB_VER=8; out=$(runroot)
+export STUB_VER=8; out=$(runroot); rc=$?
+# over the kept build folder: the tree is dated anew (git archive dates it with the commit, older than the last build)
+check "root run over the kept build folder: exits 0" 0 "$rc"
+check "root run over the kept build folder: installs this build, not the last one" "$(printf '\177ELF autark-settings-helper v8')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
+check "root run over the kept build folder: the plugin too" "$(printf '\177ELF libautark-decor.so v8')" "$(cat "$RFS/usr/lib/wayfire/libautark-decor.so")"
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" 2>&1); rc=$?
 check "root rollback: exits 0" 0 "$rc"
 has "root rollback: names the run" "$out" "rolled back"
@@ -688,6 +721,28 @@ for p in usr/share/xdg-desktop-portal/portals/autark.portal usr/share/dbus-1/ser
 done
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
 check "root rollback: a run is undone once" 1 "$rc"
+
+# cargo's jobs: min(CPUs, min(MemAvailable, 60% of MemTotal) / 3 GB), at least 1. meminfo "-" is a system where it cannot be read.
+jobs_case() { # <cpus> <MemAvailable kB | -> <jobs> <what> [MemTotal kB]
+  rm -rf "$RFS"; mkdir -p "$RFS/proc"
+  [ "$2" = - ] || printf 'MemTotal:       %s kB\nMemFree:        1 kB\nMemAvailable:   %s kB\n' "${5:-99999999}" "$2" > "$RFS/proc/meminfo"
+  : > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemd-run.log"
+  out=$(export STUB_NPROC=$1; runroot); rc=$?
+  check "jobs ($4): the root run exits 0" 0 "$rc"
+  has "jobs ($4): cargo gets $3" "$(cat "$STUB_LOG/cargo.log")" ", jobs $3"
+  has "jobs ($4): the systemd-run line sets it" "$(cat "$STUB_LOG/systemd-run.log")" "--setenv=CARGO_BUILD_JOBS=$3 "
+  has "jobs ($4): and it is printed" "$out" "building with CARGO_BUILD_JOBS=$3"
+}
+RFS=$TMP/rootfs-jobs
+jobs_case 12 12421428 3 "memory is the limit"
+jobs_case 12 9437184 3 "exactly 9 GB"
+jobs_case 12 9437183 2 "just under 9 GB"
+jobs_case 4 67108864 4 "CPUs are the limit"
+jobs_case 12 2097152 1 "less than 3 GB"
+jobs_case 12 - 1 "no meminfo"
+jobs_case 12 23000000 4 "60% of a 23 GB laptop is the limit" 24297940
+jobs_case 12 23000000 3 "60% of the machine is exactly 9 GB" 15728640
+jobs_case 12 23000000 2 "60% of the machine is just under 9 GB" 15728630
 
 # /usr/bin: a copy that a user could write is replaced even when its bytes match, an old build is backed up and comes back on rollback
 RFS=$TMP/rootfs2; rm -rf "$RFS"; mkdir -p "$RFS/usr/bin"
@@ -786,9 +841,15 @@ out=$(runroot); rc=$?
 check "root run: a link in the archive is refused" 1 "$rc"
 has "root run: and says so" "$out" "holds a link"
 R=$R_SAVE
+out=$(export STUB_SKIP=autark-beta; runroot); rc=$?
+check "root run: a program this build did not make is not taken from the last one" 1 "$rc"
+has "root run: and nothing is installed" "$out" "nothing was installed"
 out=$(export STUB_SANDBOX_FAIL=1; runroot); rc=$?
 check "root run: a failed sandbox build installs nothing" 1 "$rc"
 has "root run: and says so" "$out" "nothing was installed"
+why=$(grep 'nothing was installed' <<< "$out")
+has "root run: the failure names memory" "$why" "out of memory"
+has "root run: and how many jobs ran" "$why" "cargo job(s)"
 
 # ---- this repository --------------------------------------------------------------------------------------------------------------
 newhome real

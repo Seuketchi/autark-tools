@@ -8,6 +8,7 @@ use autark_accounts::client::AccountsProxy;
 use autark_accounts::model::Account;
 use autark_pim::dav::{Auth, Collection, Dav};
 use autark_pim::vcard::{self, Contact};
+use zbus::export::ordered_stream::OrderedStreamExt;
 
 /// One contact as the server has it.
 #[derive(Clone, Debug)]
@@ -69,21 +70,23 @@ pub fn unlock() -> Result<(), String> {
     })
 }
 
-/// Signs in to Google in the browser (the one OAuth provider with address books); returns when it is done, which
-/// waits for the person, so callers run it off the main thread.
-pub fn add_account() -> Result<(), String> {
-    async_io::block_on(async {
-        let connection = zbus::Connection::session()
-            .await
-            .map_err(|err| format!("the session bus: {err}"))?;
+/// Calls `changed` each time the accounts service says its accounts changed: one added in Settings shows here.
+pub async fn follow_accounts(mut changed: impl FnMut()) {
+    let listen = async {
+        let connection = zbus::Connection::session().await?;
         AccountsProxy::new(&connection)
+            .await?
+            .receive_accounts_changed()
             .await
-            .map_err(|err| format!("the accounts service: {err}"))?
-            .add_oauth("google")
-            .await
-            .map(|_| ())
-            .map_err(|err| format!("the accounts service: {err}"))
-    })
+    };
+    match listen.await {
+        Ok(mut changes) => {
+            while changes.next().await.is_some() {
+                changed();
+            }
+        }
+        Err(err) => eprintln!("contacts: not following the accounts: {err}"),
+    }
 }
 
 fn accounts() -> Result<Vec<Account>, String> {
