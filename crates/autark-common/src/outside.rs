@@ -277,10 +277,9 @@ mod tests {
 
     /// Below the bars the surface is the output less the room they keep, so it starts where a panel that leaves them
     /// that room does.
-    #[test]
+    #[gtk::test]
     #[ignore = "needs a Wayland display with layer-shell (tests/look/session.sh)"]
     fn outside_below_the_bars_leaves_them_their_room() {
-        gtk::init().expect("a display");
         let bar = gtk::Window::new();
         bar.init_layer_shell();
         for edge in [Edge::Top, Edge::Left, Edge::Right] {
@@ -310,10 +309,9 @@ mod tests {
     }
 
     /// The region changes at most twice a move however often the layout reports, and not at all while it holds.
-    #[test]
+    #[gtk::test]
     #[ignore = "needs a Wayland display with layer-shell (tests/look/session.sh)"]
     fn outside_a_move_sends_the_region_twice_at_most() {
-        gtk::init().expect("a display");
         let catcher = Catcher::new(|| {}, PANEL, holes(), None);
         let context = glib::MainContext::default();
         for _ in 0..200 {
