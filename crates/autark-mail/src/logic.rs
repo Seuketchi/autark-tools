@@ -48,6 +48,13 @@ pub struct Listing {
     rows: Vec<Row>,
     folder_loads: u32,
     message_loads: u32,
+    /// What the list is searched for ("" for the whole folder).
+    query: String,
+    /// Whether the folder (or the search) holds older messages than the ones listed.
+    more: bool,
+    /// Whether the list for this folder and search could not be fetched: nothing is listed, and the same search
+    /// is not "already done".
+    failed: bool,
 }
 
 impl Listing {
@@ -55,6 +62,9 @@ impl Listing {
     pub fn open_folder(&mut self, account: usize, folder: &str) -> u32 {
         self.open = Some((account, folder.to_owned()));
         self.rows.clear();
+        self.query.clear();
+        self.more = false;
+        self.failed = false;
         self.folder_loads += 1;
         self.message_loads += 1;
         self.folder_loads
@@ -64,6 +74,9 @@ impl Listing {
     pub fn close(&mut self) {
         self.open = None;
         self.rows.clear();
+        self.query.clear();
+        self.more = false;
+        self.failed = false;
         self.folder_loads += 1;
         self.message_loads += 1;
     }
@@ -83,6 +96,138 @@ impl Listing {
             })
             .collect();
         true
+    }
+
+    /// Takes a page of a folder's list: `fill`, and whether older messages wait.
+    pub fn fill_page(&mut self, ticket: u32, page: Page) -> bool {
+        let taken = self.fill(ticket, page.summaries);
+        if taken {
+            self.more = page.more;
+        }
+        taken
+    }
+
+    /// Adds the next older page below the lines already listed; false if the answer is stale (another folder or
+    /// search was opened meanwhile, or the list is not the one this page followed) and was dropped.
+    pub fn extend(&mut self, ticket: u32, below: u32, page: Page) -> bool {
+        let Some((account, folder)) = self.open.clone().filter(|_| ticket == self.folder_loads)
+        else {
+            return false;
+        };
+        if self.oldest() != Some(below) {
+            return false;
+        }
+        self.rows.extend(
+            page.summaries
+                .into_iter()
+                .filter(|summary| summary.uid < below)
+                .map(|summary| Row {
+                    account,
+                    folder: folder.clone(),
+                    summary,
+                }),
+        );
+        self.more = page.more;
+        true
+    }
+
+    /// The newest page asked for again, to show what changed: a message came or went, or was read elsewhere. The
+    /// older lines already listed (below this page) stay as they are. `None` when nothing changed, else how many
+    /// of the page's messages were not listed before.
+    pub fn refresh(&mut self, page: Page) -> Option<usize> {
+        let (account, folder) = self.open.clone()?;
+        // A list that could not be fetched is mended by this one, even when it is as empty as that was.
+        let was_failed = std::mem::take(&mut self.failed);
+        let fresh = page.summaries;
+        // A page that is not the whole folder reaches down to its last message; what is listed below is kept.
+        let edge = if page.more {
+            fresh.last().map(|summary| summary.uid)
+        } else {
+            None
+        };
+        let below = |row: &Row| edge.is_some_and(|edge| row.summary.uid < edge);
+        let top: Vec<&Row> = self.rows.iter().filter(|row| !below(row)).collect();
+        // The older lines are only kept when the page reaches down to the lines listed; if it does not (so many
+        // came that there is a gap), they are not next to it and the list starts again from the page.
+        let kept: Vec<Row> = if top.is_empty() {
+            Vec::new()
+        } else {
+            self.rows.iter().filter(|row| below(row)).cloned().collect()
+        };
+        let more = if kept.is_empty() {
+            page.more
+        } else {
+            self.more
+        };
+        let same = top.len() == fresh.len()
+            && top.iter().zip(&fresh).all(|(old, new)| {
+                old.summary.uid == new.uid && old.summary.is_seen() == new.is_seen()
+            });
+        if same && more == self.more && !was_failed {
+            return None;
+        }
+        let arrived = fresh
+            .iter()
+            .filter(|new| top.iter().all(|old| old.summary.uid != new.uid))
+            .count();
+        self.rows = fresh
+            .into_iter()
+            .map(|summary| Row {
+                account,
+                folder: folder.clone(),
+                summary,
+            })
+            .chain(kept)
+            .collect();
+        self.more = more;
+        Some(arrived)
+    }
+
+    /// Which folder is open, and the number of the list it is: an answer for another is stale.
+    pub fn open(&self) -> Option<(usize, &str)> {
+        self.open
+            .as_ref()
+            .map(|(account, folder)| (*account, folder.as_str()))
+    }
+
+    pub fn ticket(&self) -> u32 {
+        self.folder_loads
+    }
+
+    /// The number of the oldest message listed: the next page is the ones below it.
+    pub fn oldest(&self) -> Option<u32> {
+        self.rows.last().map(|row| row.summary.uid)
+    }
+
+    /// Whether older messages than those listed can be loaded.
+    pub fn more(&self) -> bool {
+        self.more
+    }
+
+    /// What the list is searched for now ("" when it is the whole folder).
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        self.query = query.to_owned();
+    }
+
+    /// Notes that the list could not be fetched (if `ticket` is still the latest), so the same search can be asked again.
+    pub fn mark_failed(&mut self, ticket: u32) {
+        if ticket == self.folder_loads {
+            self.failed = true;
+        }
+    }
+
+    /// Whether the last fetch of this list failed.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether the list on show is the answer to `query`: a search that failed is not an answer to anything.
+    pub fn shows(&self, query: &str) -> bool {
+        !self.failed && self.query == query
     }
 
     /// The row at `index` to open, with the ticket its message must bring; none while the folder loads.
@@ -123,6 +268,85 @@ impl Listing {
             summary.flags.push("\\Seen".to_owned());
         }
         Some(index)
+    }
+}
+
+/// One page of a folder's (or a search's) messages, newest first, and whether older ones are left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    pub summaries: Vec<Summary>,
+    pub more: bool,
+}
+
+/// The newest `count` of `uids` (oldest first, as a server lists them) that are below `below` (all of them when
+/// `None`), and whether older ones remain. Sorted and de-duplicated first: the order is the server's word only.
+pub fn page_of(uids: &[u32], below: Option<u32>, count: usize) -> (Vec<u32>, bool) {
+    let mut older: Vec<u32> = uids
+        .iter()
+        .copied()
+        .filter(|uid| below.is_none_or(|below| *uid < below))
+        .collect();
+    older.sort_unstable();
+    older.dedup();
+    let more = older.len() > count;
+    let skip = older.len().saturating_sub(count);
+    (older.split_off(skip), more)
+}
+
+/// What the status line says about the list: how many are shown, and that it is the newest when more wait.
+pub fn count_line(shown: usize, more: bool, query: &str) -> String {
+    let query = query.trim();
+    let noun = if query.is_empty() { "message" } else { "match" };
+    let plural = |n: usize| match (n, noun) {
+        (1, _) => noun.to_owned(),
+        (_, "match") => "matches".to_owned(),
+        _ => "messages".to_owned(),
+    };
+    let found = if more {
+        format!("The newest {shown} {}", plural(shown))
+    } else if shown == 0 {
+        return if query.is_empty() {
+            "No messages".to_owned()
+        } else {
+            format!("No messages match “{query}”")
+        };
+    } else {
+        format!("{shown} {}", plural(shown))
+    };
+    if query.is_empty() {
+        found
+    } else {
+        format!("{found} for “{query}”")
+    }
+}
+
+/// A file's size in words: `900 B`, `12 KB`, `3.5 MB`.
+pub fn size_text(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1 << 20 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20))
+    }
+}
+
+/// An error from the backend in plain words, for a label that must stay small; the original goes in a tooltip.
+pub fn plain_error(why: &str) -> String {
+    if autark_accounts::secrets::is_locked(why) {
+        "The keyring is locked.".to_owned()
+    } else if why.contains("ServiceUnknown") || why.contains("NameHasNoOwner") {
+        "Accounts isn't running. Try again.".to_owned()
+    } else if why.contains("the session bus") {
+        "Can't reach the desktop's message bus.".to_owned()
+    } else {
+        // Whatever else it says, one short line.
+        let line = why.lines().next().unwrap_or_default().trim();
+        let mut short: String = line.chars().take(80).collect();
+        if short.len() < line.len() {
+            short.push('…');
+        }
+        short
     }
 }
 
@@ -377,6 +601,127 @@ pub fn safe_url(raw: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Characters that draw nothing and only hide what a link's words say: zero-width and joiner marks, directional
+/// controls, the soft hyphen, the byte-order mark.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// The host of an address as a browser would take it, whatever it looks like: lower case, without `www.`, port,
+/// userinfo or a closing dot, and an IPv6 address in its brackets. A `\` counts as a `/` (a browser reads
+/// `https://evil.example\@paypal.com` as a link to evil.example), and the marks that draw nothing are dropped.
+fn raw_host(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .filter(|c| !is_invisible(*c))
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect::<String>()
+        .to_lowercase();
+    let text = text.trim();
+    let rest = text
+        .strip_prefix("https://")
+        .or_else(|| text.strip_prefix("http://"))
+        .unwrap_or(text);
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // What stands before the last `@` is a login, not the place the link goes (`https://shop.com@evil.example`).
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = if host_port.starts_with('[') {
+        // `[::1]` or `[::1]:8080`
+        &host_port[..host_port.find(']').map_or(host_port.len(), |end| end + 1)]
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+            _ => host_port,
+        }
+    };
+    let host = host.trim_end_matches('.');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// The host in words a person typed or an address as written, if it reads as a web address: a name with dots whose
+/// last part is letters (so not `v1.2`, an IP or `localhost`). Punctuation around it (`(`, `“`, `…`, `[`, `.`) is
+/// not part of it.
+fn web_host(text: &str) -> Option<String> {
+    let text: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let text = text.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '<' | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '…'
+                | '«'
+                | '»'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '‹'
+                | '›'
+                | '„'
+        )
+    });
+    let host = raw_host(text)?;
+    let last = host.rsplit('.').next()?;
+    let fine = host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        })
+        && (2..=24).contains(&last.chars().count())
+        && last.chars().all(char::is_alphabetic);
+    fine.then_some(host)
+}
+
+/// A hint for a link whose words look like one web address while it goes to another: `Some(what to say)` when
+/// `shown` (the link's visible words) is a single address on a site other than where `url` leads, including a
+/// link to a bare IP address, a name with no dot or `[::1]`. A link to the same site, or to a subdomain of it
+/// either way round (`paypal.com` and `www.paypal.com`, `mail.example.org` and `example.org`), is fine, as is any
+/// link whose words are no address at all.
+pub fn link_warning(shown: &str, url: &str) -> Option<String> {
+    let shown: String = shown.chars().filter(|c| !is_invisible(*c)).collect();
+    let shown = shown.trim();
+    // Words with a space in them are a sentence, not an address (the break is checked on the words as they stand).
+    if shown.is_empty() || shown.chars().any(char::is_whitespace) {
+        return None;
+    }
+    // Only a web link is compared: `mailto:` and the rest have no site to differ.
+    let lower = url.trim().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let said = web_host(shown)?;
+    let goes = raw_host(url)?;
+    let same =
+        said == goes || goes.ends_with(&format!(".{said}")) || said.ends_with(&format!(".{goes}"));
+    (!same).then(|| format!("Careful: the words say {said}, but this link goes to {goes}."))
 }
 
 /// `%61ttach` as `attach` (what is not valid is left as it is).
@@ -931,6 +1276,257 @@ mod tests {
             subject: String::new(),
             date: String::new(),
             message_id: String::new(),
+        }
+    }
+
+    fn page(uids: &[u32], more: bool) -> Page {
+        Page {
+            summaries: uids.iter().rev().map(|uid| summary(*uid)).collect(),
+            more,
+        }
+    }
+
+    #[test]
+    fn pages_walk_back_through_a_folder_of_250() {
+        let all: Vec<u32> = (1..=250).collect();
+        let (first, more) = page_of(&all, None, 100);
+        assert_eq!(
+            (first.first(), first.last(), first.len(), more),
+            (Some(&151), Some(&250), 100, true)
+        );
+        let (second, more) = page_of(&all, Some(151), 100);
+        assert_eq!(
+            (second.first(), second.last(), more),
+            (Some(&51), Some(&150), true)
+        );
+        let (third, more) = page_of(&all, Some(51), 100);
+        assert_eq!(
+            (third.first(), third.last(), third.len(), more),
+            (Some(&1), Some(&50), 50, false)
+        );
+        // Exactly one page is no "more"; none below is empty; a server's odd order and repeats do not matter.
+        assert!(!page_of(&all[..100], None, 100).1);
+        assert_eq!(page_of(&all, Some(1), 100), (Vec::new(), false));
+        assert_eq!(page_of(&[5, 3, 5, 9], None, 2), (vec![5, 9], true));
+    }
+
+    #[test]
+    fn an_older_page_joins_the_list_and_a_stale_one_does_not() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_folder(0, "INBOX");
+        listing.set_query("invoice");
+        assert!(listing.fill_page(ticket, page(&[4, 5, 6], true)));
+        assert!(listing.more());
+        assert_eq!(listing.oldest(), Some(4));
+        // The page under 4 is taken, whatever it repeats of what is shown.
+        assert!(listing.extend(ticket, 4, page(&[1, 2, 4], false)));
+        let uids: Vec<u32> = listing.rows().iter().map(|row| row.summary.uid).collect();
+        assert_eq!(uids, vec![6, 5, 4, 2, 1]);
+        assert!(!listing.more());
+        assert_eq!(listing.rows()[4].folder, "INBOX");
+        // A page that followed an older state of the list, or another folder's, is dropped.
+        assert!(!listing.extend(ticket, 4, page(&[0], false)));
+        let other = listing.open_folder(0, "Sent");
+        assert!(!listing.extend(ticket, 1, page(&[0], false)));
+        assert!(listing.fill_page(other, page(&[8], false)));
+        assert_eq!(listing.query(), "", "a new folder is not searched");
+    }
+
+    fn uids_of(listing: &Listing) -> Vec<u32> {
+        listing.rows().iter().map(|row| row.summary.uid).collect()
+    }
+
+    #[test]
+    fn a_refresh_adds_new_mail_on_top_and_keeps_the_older_pages() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_folder(0, "INBOX");
+        listing.fill_page(ticket, page(&[6, 7, 8], true));
+        assert!(listing.extend(ticket, 6, page(&[1, 2, 3, 4, 5], false)));
+        assert_eq!(uids_of(&listing), vec![8, 7, 6, 5, 4, 3, 2, 1]);
+        // Nothing new: nothing to redraw.
+        assert_eq!(listing.refresh(page(&[6, 7, 8], true)), None);
+        // Two arrived: they go on top, and the older lines stay under them.
+        assert_eq!(listing.refresh(page(&[7, 8, 9, 10], true)), Some(2));
+        assert_eq!(uids_of(&listing), vec![10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        assert!(!listing.more(), "everything older is listed already");
+        // Read elsewhere is a change too.
+        let mut read = page(&[7, 8, 9, 10], true);
+        read.summaries[0].flags.push("\\Seen".to_owned());
+        assert_eq!(listing.refresh(read), Some(0));
+        assert!(listing.rows()[0].summary.is_seen());
+        assert_eq!(listing.rows().len(), 10);
+        // A folder that fits one page is the whole list: a message that went is gone.
+        let ticket = listing.open_folder(0, "Sent");
+        listing.fill_page(ticket, page(&[1, 2, 3], false));
+        assert_eq!(listing.refresh(page(&[1, 3], false)), Some(0));
+        assert_eq!(uids_of(&listing), vec![3, 1]);
+        // And one that grew past the page now has older mail to load.
+        let big: Vec<u32> = (10..110).collect();
+        assert_eq!(listing.refresh(page(&big, true)), Some(100));
+        assert_eq!(
+            listing.rows().len(),
+            100,
+            "the page did not reach the old lines, so they are not next to it"
+        );
+        assert!(listing.more());
+    }
+
+    #[test]
+    fn a_search_that_failed_can_be_asked_again() {
+        let mut listing = Listing::default();
+        let ticket = listing.open_folder(0, "INBOX");
+        listing.fill_page(ticket, page(&[3, 2, 1], false));
+        assert!(listing.shows(""));
+        // The search is asked for and the server cannot answer.
+        let search = listing.open_folder(0, "INBOX");
+        listing.set_query("tax");
+        assert!(
+            listing.shows("tax"),
+            "while it is on its way it is what is asked"
+        );
+        listing.mark_failed(search);
+        assert!(listing.failed() && listing.rows().is_empty());
+        assert!(!listing.shows("tax"), "the same words must go out again");
+        assert!(
+            !listing.shows(""),
+            "and emptying the box must list the folder"
+        );
+        // A late failure of an older ask says nothing about the newer one.
+        let again = listing.open_folder(0, "INBOX");
+        listing.mark_failed(search);
+        assert!(!listing.failed());
+        assert!(listing.fill_page(again, page(&[2], false)));
+        assert!(listing.shows(""));
+    }
+
+    #[test]
+    fn a_size_is_said_in_the_unit_that_fits() {
+        assert_eq!(size_text(0), "0 B");
+        assert_eq!(size_text(1023), "1023 B");
+        assert_eq!(size_text(1024), "1 KB");
+        assert_eq!(size_text(1025), "2 KB");
+        assert_eq!(size_text(3 << 19), "1.5 MB");
+    }
+
+    #[test]
+    fn the_count_says_newest_when_more_wait_and_matches_for_a_search() {
+        assert_eq!(count_line(0, false, ""), "No messages");
+        assert_eq!(count_line(1, false, ""), "1 message");
+        assert_eq!(count_line(100, true, ""), "The newest 100 messages");
+        assert_eq!(count_line(3, false, " tax "), "3 matches for “tax”");
+        assert_eq!(count_line(1, false, "tax"), "1 match for “tax”");
+        assert_eq!(
+            count_line(100, true, "tax"),
+            "The newest 100 matches for “tax”"
+        );
+        assert_eq!(count_line(0, false, "tax"), "No messages match “tax”");
+    }
+
+    #[test]
+    fn errors_are_said_in_plain_words() {
+        let raw = "the accounts service: org.freedesktop.DBus.Error.ServiceUnknown: The name org.autark.Accounts1 was not provided by any .service files";
+        assert_eq!(plain_error(raw), "Accounts isn't running. Try again.");
+        assert_eq!(
+            plain_error("Ada: the keyring is locked"),
+            "The keyring is locked."
+        );
+        let long = format!("{}\nsecond line", "x".repeat(300));
+        let said = plain_error(&long);
+        assert!(said.chars().count() <= 81 && said.ends_with('…') && !said.contains('\n'));
+        assert_eq!(plain_error("Fastmail: 401"), "Fastmail: 401");
+    }
+
+    #[test]
+    fn a_link_whose_words_name_another_site_is_flagged() {
+        // The words say one site, the link goes to another.
+        let said = link_warning(
+            "https://www.paypal.com/login",
+            "https://paypal.com.secure-login.example/x",
+        );
+        assert!(
+            said.as_deref().is_some_and(
+                |text| text.contains("paypal.com") && text.contains("secure-login.example")
+            ),
+            "{said:?}"
+        );
+        assert!(link_warning("paypal.com", "http://evil.example/p").is_some());
+        // A login in front of the host is not the host.
+        assert!(link_warning("https://paypal.com", "https://paypal.com@evil.example/").is_some());
+        assert!(
+            link_warning("https://paypal.com@evil.example/", "https://evil.example/").is_none()
+        );
+        // The same site, written another way, is fine.
+        for (shown, url) in [
+            ("paypal.com", "https://www.paypal.com/signin"),
+            ("www.Paypal.com/signin", "https://paypal.com/signin?x=1"),
+            ("example.org", "https://mail.example.org/"),
+            ("mail.example.org", "https://example.org:8443/"),
+            ("https://example.org.", "https://example.org/"),
+        ] {
+            assert_eq!(link_warning(shown, url), None, "{shown} {url}");
+        }
+        // A link to an IP address, a name with no dot or a loopback address is not the site the words name.
+        for url in [
+            "http://192.0.2.7/login",
+            "https://203.0.113.5:8443/",
+            "http://intranet/paypal",
+            "http://localhost:8080/",
+            "http://[::1]/",
+            "http://[2001:db8::1]:8080/x",
+        ] {
+            let said = link_warning("https://paypal.com/login", url);
+            assert!(said.is_some(), "{url}");
+        }
+        let said = link_warning("paypal.com", "http://[::1]:8080/x").unwrap();
+        assert!(said.contains("[::1]"), "{said}");
+        // A backslash is a slash to a browser: this goes to evil.example, whatever stands after it.
+        for url in [
+            "https://evil.example\\@paypal.com/",
+            "https://evil.example\\.paypal.com/",
+            "http://evil.example\\login@paypal.com",
+        ] {
+            let said = link_warning("paypal.com", url);
+            assert!(
+                said.as_deref()
+                    .is_some_and(|text| text.contains("evil.example")),
+                "{url} {said:?}"
+            );
+        }
+        // Marks that draw nothing in the words do not hide the address, and neither does punctuation around it.
+        for shown in [
+            "pay\u{200B}pal.com",
+            "paypal\u{2060}.\u{FEFF}com",
+            "\u{202E}paypal.com",
+            "paypal.com\u{00AD}",
+            "…paypal.com…",
+            "«paypal.com»",
+            "[paypal.com]",
+            "(https://www.paypal.com/login)",
+            "“paypal.com”",
+            "paypal.com:",
+        ] {
+            let said = link_warning(shown, "https://evil.example/");
+            assert!(
+                said.as_deref()
+                    .is_some_and(|text| text.contains("paypal.com")),
+                "{shown:?} {said:?}"
+            );
+            assert_eq!(
+                link_warning(shown, "https://www.paypal.com/x"),
+                None,
+                "{shown:?}"
+            );
+        }
+        // Words that are no address, or a link that is no web link, say nothing.
+        for (shown, url) in [
+            ("Confirm my account", "https://evil.example/"),
+            ("Click here to visit paypal.com", "https://evil.example/"),
+            ("v1.2", "https://evil.example/"),
+            ("ada@example.com", "mailto:ada@example.com"),
+            ("paypal.com", "mailto:ada@example.com"),
+            ("", "https://evil.example/"),
+        ] {
+            assert_eq!(link_warning(shown, url), None, "{shown} {url}");
         }
     }
 
