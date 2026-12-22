@@ -20,10 +20,10 @@ To check the copies here against upstream, run `sha256sum -c` on the table above
 
 ## CSS
 
-Use this stack for text in the Manor design (notifyd, bar):
+Figtree is for the Manor cards and the Island Manor page (design D) only. The shell stays on Geist. Use this stack there:
 
 ```css
-font-family: "Figtree", "Inter", sans-serif;
+font-family: "Figtree", "Geist", "Inter", sans-serif;
 ```
 
 Weights 400 to 700 are available through the one variable file, so `font-weight` can be any value in that range.
