@@ -142,6 +142,18 @@ window.terminal-window .find-bar button:checked {
   color: @danger;
 }
 
+/* The status bar, under the terminals (`status_bar` in terminal.toml). */
+window.terminal-window .status-bar {
+  padding: 3px 14px 4px;
+  border-top: 1px solid alpha(@text, 0.06);
+  font-size: 12px;
+  color: @text2;
+}
+
+window.terminal-window .status-bar .failed {
+  color: @danger;
+}
+
 /* Frost: the header is the app sheet's, on the terminal's own window colour (so a scheme of its own shows in it). */
 window.terminal-window.frost .app-header {
   background-color: transparent;
@@ -154,5 +166,9 @@ window.terminal-window.translucent {
 }
 
 window.terminal-window.translucent .terminal-titlebar {
+  background-color: @sidebar;
+}
+
+window.terminal-window.translucent .status-bar {
   background-color: @sidebar;
 }

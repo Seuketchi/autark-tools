@@ -16,6 +16,7 @@ use crate::find::Find;
 use crate::keys::{self, Action};
 use crate::pane::Pane;
 use crate::split::{Axis, Splits};
+use crate::status::Status;
 use crate::tabs::Tabs;
 use crate::{check, colors, tab};
 
@@ -34,6 +35,7 @@ pub struct Window {
     /// The window's title in the title bar, up while there is one tab and no strip.
     heading: gtk::Label,
     find: Rc<Find>,
+    status: Rc<Status>,
     warning: gtk::Revealer,
     warning_text: gtk::Label,
     /// The paste waiting for a yes, with the terminal it was meant for.
@@ -82,6 +84,8 @@ impl Window {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         column.append(&warning);
         column.append(&notebook);
+        let status = Status::new();
+        column.append(&status.bar);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -152,6 +156,7 @@ impl Window {
             tabs,
             heading: top.title,
             find: Find::new(),
+            status,
             warning,
             warning_text,
             held: RefCell::default(),
@@ -437,6 +442,7 @@ impl Window {
         self.tabs.set_title(splits, &text);
         if self.current_tab().as_ref() == Some(splits) {
             self.window.set_title(Some(&text));
+            self.status.follow(&splits.current());
         }
     }
 
@@ -1695,5 +1701,69 @@ mod tests {
         assert!(!hidden(&third));
         window.closing.set(true);
         window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_status_bar_reads_the_current_panes_folder_branch_and_last_exit() {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "this writes terminal.toml, so it runs only in the sealed session, not with HOME={home:?}"
+        );
+        let repository = home.join("status-repository");
+        std::fs::create_dir_all(repository.join(".git")).expect("made");
+        std::fs::write(repository.join(".git/HEAD"), "ref: refs/heads/work\n").expect("written");
+        let settings = glib::user_config_dir().join("autark/terminal.toml");
+        let _ = std::fs::remove_file(&settings);
+
+        let app = app();
+        let window = Window::new(&app, Some(&repository), None);
+        window.window.present();
+        let first = window.current().expect("a tab");
+        until("the shell starts", || shell(&window).is_some());
+        settled();
+        assert!(
+            !window.status.bar.is_visible(),
+            "it is off unless asked for"
+        );
+
+        std::fs::write(&settings, "status_bar = true\n").expect("written");
+        let reads = |wanted: &[&str]| {
+            let read = window.status.reads_out();
+            read.len() == wanted.len()
+                && read
+                    .iter()
+                    .zip(wanted)
+                    .all(|(one, start)| one.starts_with(start))
+        };
+        until("the folder and its branch", || {
+            window.status.bar.is_visible() && reads(&["~/status-repository", "work"])
+        });
+        first.feed_child(b"false\r");
+        until("how it ended", || {
+            reads(&["~/status-repository", "work", "exit 1 · "])
+        });
+        std::fs::write(repository.join(".git/HEAD"), "ref: refs/heads/next\n").expect("written");
+        first.feed_child(b"cd .git\r");
+        until("a new folder, and the branch read again", || {
+            reads(&["~/status-repository/.git", "next", "exit 0 · "])
+        });
+        first.feed_child(b"cd /\r");
+        until("outside a repository", || reads(&["/", "exit 0 · "]));
+
+        // The bar goes with the current pane.
+        window.act(Action::Split(Axis::Across));
+        let second = window.current().expect("a pane");
+        until("the new pane", || reads(&["/"]));
+        second.feed_child(b"cd\r");
+        until("its own folder", || reads(&["~", "exit 0 · "]));
+        first.grab_focus();
+        until("back to the first", || reads(&["/", "exit 0 · "]));
+
+        std::fs::remove_file(&settings).expect("removed");
+        until("off again", || !window.status.bar.is_visible());
+        window.window.destroy();
+        std::fs::remove_dir_all(repository).expect("tidied");
     }
 }

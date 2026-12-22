@@ -11,7 +11,7 @@ use std::ffi::{CStr, c_char, c_int, c_uint};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::prelude::*;
@@ -277,6 +277,11 @@ pub fn jumps(terminal: &Terminal) -> bool {
             .is_some_and(|adjustment| adjustment.upper() > adjustment.page_size())
 }
 
+/// How the last command ended and how long it took, when the shell has told.
+pub fn last(terminal: &Terminal) -> Option<(u8, Duration)> {
+    marks_of(terminal)?.borrow().last()
+}
+
 /// Whether there is a shell to hear from here.
 pub fn attached(terminal: &Terminal) -> bool {
     marks_of(terminal).is_some()
@@ -308,7 +313,6 @@ mod tests {
     use crate::tab;
     use gtk::glib;
     use std::process::Command;
-    use std::time::Duration;
 
     #[test]
     fn a_commands_end_is_read_with_its_number() {

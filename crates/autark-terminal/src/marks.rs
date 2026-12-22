@@ -100,6 +100,8 @@ pub struct Marks {
     drawn: Option<u64>,
     /// The line breaks the app has pasted at it, which the shell holds until Enter.
     pasted: i64,
+    /// How the last command ended and how long it took; kept when its mark is gone, as after `clear`.
+    last: Option<(u8, Duration)>,
     columns: i64,
 }
 
@@ -223,6 +225,10 @@ impl Marks {
     /// Whether the shell has shown a prompt: a shell without the integration never does.
     pub fn heard(&self) -> bool {
         self.prompt > 0
+    }
+
+    pub fn last(&self) -> Option<(u8, Duration)> {
+        self.last
     }
 
     /// The output of the last command that has ended, if it is known where that is.
@@ -381,8 +387,10 @@ impl Marks {
         if self.running.take().is_some()
             && let Some(command) = self.commands.back_mut()
         {
+            let took = now.duration_since(command.started);
             command.status = status;
-            command.took = Some(now.duration_since(command.started));
+            command.took = Some(took);
+            self.last = status.map(|status| (status, took));
         }
     }
 
@@ -1008,6 +1016,21 @@ mod tests {
                 "{copied:?}"
             );
         }
+    }
+
+    #[test]
+    fn how_the_last_command_ended_outlives_its_mark() {
+        let mut shell = Shell::new();
+        assert_eq!(shell.marks.last(), None);
+        shell.run("false", "", 1);
+        assert_eq!(shell.marks.last().map(|(status, _)| status), Some(1));
+        shell.enter("clear");
+        shell.started();
+        shell.screen.lines = vec![String::new()];
+        shell.screen.first = 0;
+        shell.prompt(Some(0));
+        assert_eq!(shell.statuses(), []);
+        assert_eq!(shell.marks.last().map(|(status, _)| status), Some(0));
     }
 
     #[test]

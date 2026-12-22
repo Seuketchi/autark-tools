@@ -19,6 +19,7 @@ mod marks;
 mod pane;
 mod presets;
 mod split;
+mod status;
 mod tab;
 mod tabs;
 mod window;

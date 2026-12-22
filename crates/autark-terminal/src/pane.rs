@@ -166,7 +166,7 @@ fn describe(mark: &Mark) -> String {
     }
 }
 
-fn spell(time: Duration) -> String {
+pub(crate) fn spell(time: Duration) -> String {
     let seconds = time.as_secs();
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
         (0, 0, seconds) => format!("{seconds} s"),
