@@ -165,17 +165,16 @@ on_change() {
   types=$(clipboard_types) || return 0
   grep -Eq "$SECRET_TYPES" <<<"$types" && return 0
   grep -qxF "$KEPT_TYPE" <<<"$types" && return 0
-  # Where the launcher is installed it has to say that the copy is no password manager's. Elsewhere the marks have to
-  # do.
-  if command -v autark-launcher >/dev/null; then
-    copy=$(launcher_says) || true
-    case "$copy" in
-      *' false') ;;
-      *' true') return 0 ;;
-      *) printf '%s not auto-sent: autark-launcher did not say if it is a password\n' "$(date '+%F %T')" >>"$LOG"
-         return 0 ;;
-    esac
-  fi
+  # The launcher has to say that the copy is no password manager's. Only where there is none do the marks have to do.
+  copy=$(launcher_says) || copy=
+  case "$copy" in
+    *' false') ;;
+    *' true') return 0 ;;
+    *) if [[ -n "$copy" ]] || command -v autark-launcher >/dev/null; then
+         printf '%s not auto-sent: autark-launcher did not say if it is a password\n' "$(date '+%F %T')" >>"$LOG"
+         return 0
+       fi ;;
+  esac
   if grep -qx 'image/png' <<<"$types"; then ext=png
   elif grep -q '^text/plain' <<<"$types"; then ext=txt
   else return 0

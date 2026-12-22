@@ -21,10 +21,11 @@ It also shows the source app. A compact card opens in place when the pointer res
 
 The history is kept by the resident launcher (`autark-launcher`), in `$XDG_STATE_HOME/autark/clipboard/history.json`
 with images beside it (50 unpinned and 20 pinned copies; copies that a password manager flags are never read, let alone
-stored, nor is what is copied in a password manager's window, or text that looks like a password; an unpinned copy goes after an hour, or at once when the clipboard is
-cleared of it within a minute; nothing is kept while the history is paused). When the app that copied closes,
-the launcher puts the copy back on the clipboard from the history; one that is cleared while its app is open stays
-cleared. The Island does not read those files. It asks the launcher over the session bus:
+stored, nor is what is copied in a password manager's window, or text that looks like a password; an unpinned copy goes
+after an hour, or at once when the clipboard is cleared of it within a minute; nothing is kept while the history is
+paused). When the app that copied closes, the launcher puts the copy back on the clipboard from the history; one that is
+cleared while its app is open stays cleared. The Island does not read those files. It asks the launcher over the session
+bus:
 
 `org.autark.Clipboard1` at `/org/autark/Clipboard`
 

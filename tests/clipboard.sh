@@ -201,7 +201,20 @@ sleep 2
 check "d: nor put back when the password manager closes" "" "$(paste)"
 echo -n "ordinary again" | wl-copy
 check "d: the next copy is kept as ever" yes "$(until_is yes history_has "ordinary again")"
-kill "$OTHER"
+stop_launcher
+app_copies bitwarden3 "a secret nobody saw being copied"
+foot --app-id another sleep 100 2> /dev/null &
+ANOTHER=$!
+session_wait_view another > /dev/null
+sleep 1.5
+launcher
+sleep 1
+check "d: nor is one that was copied while no launcher ran" no "$(history_has "a secret nobody saw")"
+"$HOME/.local/bin/clipsend" --on-change < /dev/null
+check "d: nor is that sent" 0 "$(sent | grep -c "$(printf 'a secret nobody saw being copied' | sum)")"
+echo -n "ordinary once more" | wl-copy
+check "d: the next copy is kept, though the password manager is still open" yes "$(until_is yes history_has "ordinary once more")"
+kill "$APP" "$ANOTHER" "$OTHER"
 wl-copy --foreground --type x-autark-secret <<< "marked secret" & MARKED=$!
 sleep 1
 kill "$MARKED"
@@ -245,13 +258,19 @@ for type in x-kde-passwordManagerHint text/x-kde-passwordManagerHint x-autark-se
   check "d: clipsend does not send a copy marked $type" 0 "$(marked "$type")"
 done
 check "d: nor one that was replaced while it was read" 0 "$(marked text/html x-autark-secret)"
-stop_launcher
-check "d: nor any that the launcher cannot be asked about" 0 "$(marked text/html)"
-check "d: and says so in its log" 1 "$(tail -n 1 "$marks/.cache/clipsend.log" | grep -c "did not say")"
-# a machine that has everything but autark-launcher
+# a PATH that has everything but autark-launcher
 mkdir "$HOME/without"
 ln -s /usr/bin/* "$(dirname "$(command -v wl-copy)")"/wl-* "$HOME/without/" 2> /dev/null
 rm -f "$HOME/without/autark-launcher"
+app_copies bitwarden4 "a secret and a short PATH"
+check "d: a launcher that answers is believed, also when it is not on the PATH" 0 "$(PATH=$HOME/without marked text/html)"
+kill "$APP"
+# 2: replace the owner of the name; 4: do not wait for it. The answer 3 is that it has an owner, which keeps it.
+check "d: no other program can answer in the launcher's place" "(uint32 3,)" "$(gdbus call --session --dest org.freedesktop.DBus \
+  --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.RequestName org.autark.Clipboard1 6)"
+stop_launcher
+check "d: nor any that the launcher cannot be asked about" 0 "$(marked text/html)"
+check "d: and says so in its log" 1 "$(tail -n 1 "$marks/.cache/clipsend.log" | grep -c "did not say")"
 check "d: with no launcher installed, clipsend goes by the marks alone" 1 "$(PATH=$HOME/without marked text/html)"
 check "d: which still hold" 0 "$(PATH=$HOME/without marked x-autark-secret)"
 launcher

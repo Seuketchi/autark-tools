@@ -126,11 +126,12 @@ const LOOKS: usize = 10;
 /// while a window of one is active is private as if it were marked (see [`flagged`]), since not all of them mark what
 /// they copy. A password manager that lives in the browser cannot be told from the browser: what it copies is private
 /// only if it marks it or it looks like a password.
-const PASSWORD_MANAGERS: [&str; 15] = [
+const PASSWORD_MANAGERS: [&str; 16] = [
     "bitwarden",
     "keepass",
     "1password",
     "protonpass",
+    "proton.pass",
     "proton-pass",
     "proton pass",
     "enpass",
@@ -1171,6 +1172,11 @@ impl<K: Clone + Eq + Hash> WindowList<K> {
             || self.manager_left.is_some_and(|at| at.elapsed() <= JUST_LEFT)
     }
 
+    /// Whether a password manager's window is open, active or not.
+    fn any_manager(&self) -> bool {
+        self.open.values().any(Window::manager)
+    }
+
     fn set_active(&mut self, id: K, active: bool) {
         let window = self.open.entry(id).or_default();
         if std::mem::replace(&mut window.active, active) && !active && window.manager() {
@@ -1841,7 +1847,10 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
                     .unwrap_or_default();
                 let own = types.iter().any(|offered| offered == OWN_TYPE);
                 // What the launcher offers is from the history, whatever window is active.
-                let private = (state.windows.copied() || first && state.private.now) && !own;
+                // Which window the one that is there at the start was made in, nobody saw: any password manager's that
+                // is open will do.
+                let unseen = first && (state.private.now || state.windows.any_manager());
+                let private = (state.windows.copied() || unseen) && !own;
                 state.private.set(private);
                 let generation = state.generation.clone();
                 let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -3097,6 +3106,7 @@ mod tests {
             }
             windows.copied()
         };
+        assert!(!WindowList::<u32>::default().any_manager());
         for other in ["foot", "org.gnome.Bookkeeper", "timekeeper"] {
             assert!(!copied_in(other), "{other}, with one open but not active");
         }
@@ -3106,6 +3116,7 @@ mod tests {
             "1Password",
             "org.gnome.seahorse.Application",
             "Keeper Password Manager",
+            "me.proton.Pass",
             "keepersecurity",
         ] {
             assert!(copied_in(manager), "{manager}");

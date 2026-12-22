@@ -209,6 +209,9 @@ pub fn serve(notifier: &Notifier, handle: impl Fn(Request) + 'static) {
     glib::spawn_future_local(async move {
         let connection = zbus::connection::Builder::session()
             .name(NAME)
+            // Nobody else gets to say that a password is none.
+            .allow_name_replacements(false)
+            .replace_existing_names(false)
             .serve_at(PATH, Clipboard1)
             .build()
             .await;
