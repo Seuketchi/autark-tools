@@ -11,6 +11,8 @@ use vte::{Terminal, TerminalExt};
 use autark_common::theme::{self, Look};
 
 use crate::config::{self, Config, Scheme};
+use crate::keys::{self, Action};
+use crate::pane::Pane;
 use crate::{check, colors, tab};
 
 /// PCRE2_CASELESS | PCRE2_UTF | PCRE2_MULTILINE, which VTE's search wants spelled out.
@@ -188,8 +190,8 @@ impl Window {
         this.notebook.connect_switch_page({
             let this = this.clone();
             move |_, page, _| {
-                if let Some(terminal) = page.downcast_ref::<Terminal>() {
-                    this.window.set_title(Some(&title_of(terminal)));
+                if let Some(pane) = Pane::of(page) {
+                    this.window.set_title(Some(&title_of(&pane.terminal)));
                 }
             }
         });
@@ -262,12 +264,13 @@ impl Window {
 
     fn terminals(&self) -> Vec<Terminal> {
         (0..self.notebook.n_pages())
-            .filter_map(|page| {
-                self.notebook
-                    .nth_page(Some(page))
-                    .and_downcast::<Terminal>()
-            })
+            .filter_map(|page| self.pane(Some(page)))
+            .map(|pane| pane.terminal)
             .collect()
+    }
+
+    fn pane(&self, page: Option<u32>) -> Option<Pane> {
+        Pane::of(&self.notebook.nth_page(page)?)
     }
 
     /// Ends every tab's programs and lets go of the tabs, so nothing goes on running without a window.
@@ -413,9 +416,8 @@ impl Window {
     }
 
     fn current(&self) -> Option<Terminal> {
-        self.notebook
-            .nth_page(self.notebook.current_page())
-            .and_downcast::<Terminal>()
+        self.pane(self.notebook.current_page())
+            .map(|pane| pane.terminal)
     }
 
     fn current_folder(&self) -> Option<std::path::PathBuf> {
@@ -450,6 +452,8 @@ impl Window {
             let terminal = terminal.clone();
             move |_| this.ask_close_tab(&terminal)
         });
+        // VTE 0.78 wants this read as a "termprop"; the old way still works.
+        #[allow(deprecated)]
         terminal.connect_window_title_notify({
             let this = self.clone();
             let title = title.clone();
@@ -462,15 +466,20 @@ impl Window {
             }
         });
 
-        let page = self.notebook.append_page(&terminal, Some(&label));
-        self.notebook.set_tab_reorderable(&terminal, true);
+        let pane = Pane::new(terminal.clone());
+        let page = self.notebook.append_page(&pane.overlay, Some(&label));
+        self.notebook.set_tab_reorderable(&pane.overlay, true);
         self.notebook.set_current_page(Some(page));
         terminal.grab_focus();
     }
 
     fn close_tab(&self, terminal: &Terminal) {
         tab::hang_up(terminal);
-        if let Some(page) = self.notebook.page_num(terminal) {
+        // Its pane is the page.
+        if let Some(page) = terminal
+            .parent()
+            .and_then(|overlay| self.notebook.page_num(&overlay))
+        {
             self.notebook.remove_page(Some(page));
         }
         if self.notebook.n_pages() == 0 {
@@ -483,14 +492,8 @@ impl Window {
     fn zoom_by(&self, factor: Option<f64>) {
         let zoom = factor.map_or(1.0, |factor| (self.zoom.get() * factor).clamp(0.5, 4.0));
         self.zoom.set(zoom);
-        for page in 0..self.notebook.n_pages() {
-            if let Some(terminal) = self
-                .notebook
-                .nth_page(Some(page))
-                .and_downcast::<Terminal>()
-            {
-                terminal.set_font_scale(zoom);
-            }
+        for terminal in self.terminals() {
+            terminal.set_font_scale(zoom);
         }
     }
 
@@ -565,137 +568,57 @@ impl Window {
         let controller = gtk::ShortcutController::new();
         // Capture, so VTE doesn't take the keys first.
         controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let add = |keys: &str, action: Box<dyn Fn() + 'static>| {
-            if let Some(trigger) = gtk::ShortcutTrigger::parse_string(keys) {
-                let action = gtk::CallbackAction::new(move |_, _| {
-                    action();
-                    glib::Propagation::Stop
-                });
-                controller.add_shortcut(gtk::Shortcut::new(Some(trigger), Some(action)));
-            }
-        };
-        let this = self.clone();
-        add(
-            "<Control><Shift>t",
-            Box::new({
-                let this = this.clone();
-                move || this.new_tab(this.current_folder().as_deref(), None)
-            }),
-        );
-        add(
-            "<Control><Shift>w",
-            Box::new({
-                let this = this.clone();
-                move || {
-                    if let Some(terminal) = this.current() {
-                        this.ask_close_tab(&terminal);
-                    }
-                }
-            }),
-        );
-        add(
-            "<Control><Shift>n",
-            Box::new({
-                let this = this.clone();
-                move || {
-                    if let Some(app) = this.window.application() {
-                        Window::new(&app, this.current_folder().as_deref(), None)
-                            .window
-                            .present();
-                    }
-                }
-            }),
-        );
-        add(
-            "<Control><Shift>c",
-            Box::new({
-                let this = this.clone();
-                move || {
-                    if let Some(terminal) = this.current() {
-                        terminal.copy_clipboard_format(vte::Format::Text);
-                    }
-                }
-            }),
-        );
-        add(
-            "<Control><Shift>v",
-            Box::new({
-                let this = this.clone();
-                move || this.paste(false)
-            }),
-        );
-        add(
-            "<Shift>Insert",
-            Box::new({
-                let this = this.clone();
-                move || this.paste(true)
-            }),
-        );
-        add(
-            "<Control><Shift>f",
-            Box::new({
-                let this = this.clone();
-                move || {
-                    this.search_bar.set_search_mode(true);
-                    this.search.grab_focus();
-                }
-            }),
-        );
-        for keys in ["<Control>plus", "<Control>equal", "<Control>KP_Add"] {
-            add(
-                keys,
-                Box::new({
-                    let this = this.clone();
-                    move || this.zoom_by(Some(1.1))
-                }),
-            );
-        }
-        for keys in ["<Control>minus", "<Control>KP_Subtract"] {
-            add(
-                keys,
-                Box::new({
-                    let this = this.clone();
-                    move || this.zoom_by(Some(1.0 / 1.1))
-                }),
-            );
-        }
-        for keys in ["<Control>0", "<Control>KP_0"] {
-            add(
-                keys,
-                Box::new({
-                    let this = this.clone();
-                    move || this.zoom_by(None)
-                }),
-            );
-        }
-        add(
-            "<Control>Page_Down",
-            Box::new({
-                let this = this.clone();
-                move || this.notebook.next_page()
-            }),
-        );
-        add(
-            "<Control>Page_Up",
-            Box::new({
-                let this = this.clone();
-                move || this.notebook.prev_page()
-            }),
-        );
-        for page in 1..=9u32 {
-            add(
-                &format!("<Alt>{page}"),
-                Box::new({
-                    let this = this.clone();
-                    move || {
-                        if page - 1 < this.notebook.n_pages() {
-                            this.notebook.set_current_page(Some(page - 1));
-                        }
-                    }
-                }),
-            );
+        for &(keys, action) in keys::SHORTCUTS {
+            let trigger = gtk::ShortcutTrigger::parse_string(keys)
+                .expect("a shortcut in keys.rs that GTK can read");
+            let this = self.clone();
+            let run = gtk::CallbackAction::new(move |_, _| {
+                this.act(action);
+                glib::Propagation::Stop
+            });
+            controller.add_shortcut(gtk::Shortcut::new(Some(trigger), Some(run)));
         }
         self.window.add_controller(controller);
+    }
+
+    /// What a shortcut does.
+    fn act(self: &Rc<Self>, action: Action) {
+        match action {
+            Action::NewTab => self.new_tab(self.current_folder().as_deref(), None),
+            Action::CloseTab => {
+                if let Some(terminal) = self.current() {
+                    self.ask_close_tab(&terminal);
+                }
+            }
+            Action::NewWindow => {
+                if let Some(app) = self.window.application() {
+                    Window::new(&app, self.current_folder().as_deref(), None)
+                        .window
+                        .present();
+                }
+            }
+            Action::Copy => {
+                if let Some(terminal) = self.current() {
+                    terminal.copy_clipboard_format(vte::Format::Text);
+                }
+            }
+            Action::Paste => self.paste(false),
+            Action::PasteSelection => self.paste(true),
+            Action::Search => {
+                self.search_bar.set_search_mode(true);
+                self.search.grab_focus();
+            }
+            Action::ZoomIn => self.zoom_by(Some(1.1)),
+            Action::ZoomOut => self.zoom_by(Some(1.0 / 1.1)),
+            Action::ZoomReset => self.zoom_by(None),
+            Action::NextTab => self.notebook.next_page(),
+            Action::PreviousTab => self.notebook.prev_page(),
+            Action::Tab(page) => {
+                if page < self.notebook.n_pages() {
+                    self.notebook.set_current_page(Some(page));
+                }
+            }
+        }
     }
 }
 
@@ -716,8 +639,9 @@ fn question(running: &[String], window: bool) -> (String, String) {
 
 /// What a terminal's title is for the tab: the program's, or "Terminal".
 fn title_of(terminal: &Terminal) -> String {
-    terminal
-        .window_title()
+    #[allow(deprecated)]
+    let title = terminal.window_title();
+    title
         .map(|title| title.to_string())
         .filter(|title| !title.is_empty())
         .unwrap_or_else(|| "Terminal".to_owned())
@@ -771,10 +695,9 @@ mod tests {
             .map(|(session, _)| session)
     }
 
-    #[test]
+    #[gtk::test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn closing_one_of_two_windows_ends_its_shell_and_asks_first_when_a_program_runs() {
-        gtk::init().expect("a display");
         let app = gtk::Application::new(None::<&str>, Default::default());
         app.register(None::<&gio::Cancellable>)
             .expect("an application with no ID registers without a bus");
