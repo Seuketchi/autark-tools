@@ -19,8 +19,10 @@ use gtk::{gdk, gio, glib};
 
 use super::tiles::Events;
 use super::{LiveSign, ModulePage, PageEvent};
+use crate::island::live::Act;
 use crate::island::quick;
 
+pub const PAGE: &str = "timer";
 const PROGRAM: &str = "autark-clock";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -221,25 +223,78 @@ pub fn sign_text(seconds: u64) -> String {
 }
 
 /// What the sign says while the Island is closed, with its icon: a timer (running or paused) first, else a stopwatch that
-/// runs. A timer that has run out says nothing.
+/// runs. A timer that has run out says nothing. The line is "what · how long": the notch shows how long, and the strip
+/// the whole line, which names a stopwatch that runs beside a timer.
 pub fn sign(status: &Status, now_ms: u64) -> Option<(&'static str, String)> {
     let now = now_ms / 1000;
+    let watch = status
+        .stopwatch
+        .as_ref()
+        .filter(|watch| watch.running)
+        .map(|watch| sign_text(watch.elapsed(now_ms) / 1000));
     if let Some(timer) = &status.timer
         && !timer.finished(now)
     {
         let seconds = timer.left_ms(now_ms).div_ceil(1000);
+        let mut what = if timer.label.is_empty() {
+            "Timer".to_owned()
+        } else {
+            timer.label.clone()
+        };
         let icon = if timer.paused() {
+            what.push_str(" paused");
             "lucide-pause-symbolic"
         } else {
             "lucide-alarm-clock-symbolic"
         };
-        return Some((icon, sign_text(seconds)));
+        if let Some(watch) = watch {
+            what.push_str(&format!(" · stopwatch {watch}"));
+        }
+        return Some((icon, format!("{what} · {}", sign_text(seconds))));
     }
-    let watch = status.stopwatch.as_ref().filter(|watch| watch.running)?;
     Some((
         "lucide-alarm-clock-symbolic",
-        sign_text(watch.elapsed(now_ms) / 1000),
+        format!("Stopwatch · {}", watch?),
     ))
+}
+
+/// What the strip's button does to what the sign says: pauses or resumes the timer, else stops the stopwatch.
+pub fn act(status: &Status, now_ms: u64) -> Option<Act> {
+    match &status.timer {
+        Some(timer) if !timer.finished(now_ms / 1000) => Some(if timer.paused() {
+            Act::ResumeTimer
+        } else {
+            Act::PauseTimer
+        }),
+        _ => status
+            .stopwatch
+            .as_ref()
+            .filter(|watch| watch.running)
+            .map(|_| Act::StopStopwatch),
+    }
+}
+
+/// The words after `autark-clock` that do it; none for an action that is not the clock's.
+pub fn act_args(act: Act) -> Option<[&'static str; 2]> {
+    match act {
+        Act::PauseTimer => Some(["timer", "pause"]),
+        Act::ResumeTimer => Some(["timer", "resume"]),
+        Act::StopStopwatch => Some(["stopwatch", "stop"]),
+        Act::StopRecording | Act::Skip => None,
+    }
+}
+
+/// [`act`] for the clock's state as it is now.
+pub fn strip_act() -> Option<Act> {
+    let text = std::fs::read_to_string(state_file()).unwrap_or_default();
+    act(&parse_state(&text), now_ms())
+}
+
+/// Asks the clock to do what a button of the strip says.
+pub fn perform(act: Act) {
+    if let Some(args) = act_args(act) {
+        clock(args.map(str::to_owned).to_vec());
+    }
 }
 
 /// How long until the sign of a countdown with `left_ms` left says something else: each second under one minute, else when
@@ -1247,15 +1302,15 @@ mod tests {
         let status = running(1_000_000 + 730, None);
         assert_eq!(
             sign(&status, 1_000_000_000),
-            Some(("lucide-alarm-clock-symbolic", "12m".to_owned()))
+            Some(("lucide-alarm-clock-symbolic", "Tea · 12m".to_owned()))
         );
         assert_eq!(
             sign(&running(1_000_000 + 45, None), 1_000_000_000),
-            Some(("lucide-alarm-clock-symbolic", "45s".to_owned()))
+            Some(("lucide-alarm-clock-symbolic", "Tea · 45s".to_owned()))
         );
         assert_eq!(
             sign(&running(0, Some(300)), 1_000_000_000),
-            Some(("lucide-pause-symbolic", "5m".to_owned()))
+            Some(("lucide-pause-symbolic", "Tea paused · 5m".to_owned()))
         );
         assert_eq!(sign(&running(1_000_000, None), 1_000_000_000), None);
         let watch = Status {
@@ -1268,7 +1323,7 @@ mod tests {
         };
         assert_eq!(
             sign(&watch, 1_000_000_000),
-            Some(("lucide-alarm-clock-symbolic", "2m".to_owned()))
+            Some(("lucide-alarm-clock-symbolic", "Stopwatch · 2m".to_owned()))
         );
         let stopped = Status {
             stopwatch: Some(WatchView::default()),
@@ -1276,6 +1331,44 @@ mod tests {
         };
         assert_eq!(sign(&stopped, 1_000_000_000), None);
         assert_eq!(sign(&Status::default(), 1_000_000_000), None);
+    }
+
+    #[test]
+    fn a_stopwatch_beside_a_timer_is_named_in_the_line_and_the_button_is_the_timers() {
+        let watch = WatchView {
+            running: true,
+            started: 1_000_000_000 - 125_000,
+            before: 0,
+        };
+        let mut both = running(1_000_000 + 730, None);
+        both.stopwatch = Some(watch.clone());
+        assert_eq!(
+            sign(&both, 1_000_000_000).map(|(_, text)| text),
+            Some("Tea · stopwatch 2m · 12m".to_owned())
+        );
+        // The notch still shows the timer's time only.
+        assert_eq!(
+            crate::island::signs::page_words("Tea · stopwatch 2m · 12m").0,
+            "12m"
+        );
+        assert_eq!(act(&both, 1_000_000_000), Some(Act::PauseTimer));
+        assert_eq!(
+            act(&running(0, Some(300)), 1_000_000_000),
+            Some(Act::ResumeTimer)
+        );
+        // A timer that has rung leaves the button to the stopwatch.
+        let rung = Status {
+            stopwatch: Some(watch),
+            ..running(1_000_000, None)
+        };
+        assert_eq!(act(&rung, 1_000_000_000), Some(Act::StopStopwatch));
+        assert_eq!(act(&running(1_000_000, None), 1_000_000_000), None);
+        assert_eq!(act(&Status::default(), 1_000_000_000), None);
+        assert_eq!(act_args(Act::PauseTimer), Some(["timer", "pause"]));
+        assert_eq!(act_args(Act::ResumeTimer), Some(["timer", "resume"]));
+        assert_eq!(act_args(Act::StopStopwatch), Some(["stopwatch", "stop"]));
+        assert_eq!(act_args(Act::Skip), None);
+        assert_eq!(act_args(Act::StopRecording), None);
     }
 
     #[test]
