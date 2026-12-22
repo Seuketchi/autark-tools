@@ -234,6 +234,8 @@ pub const IDLE: Duration = Duration::from_secs(60);
 /// How long, after giving the name up, a call the bus had passed on before that has to come through.
 const GRACE: Duration = Duration::from_millis(500);
 
+const SIGTERM: i32 = 15;
+
 /// Runs the program until nothing has been asked for `idle`. The bus starts it again for the next call.
 pub fn run(idle: Duration) -> glib::ExitCode {
     // Both before anything of GTK: see the top of this file.
@@ -302,6 +304,9 @@ async fn answer_all(
             continue;
         }
         // The name goes first: a call made from now on starts a new process instead of being lost with this one.
+        // systemd takes a `Type=dbus` service that let go of its name for one that is over, and ends it: not before
+        // the calls that are here already have been looked at.
+        let hold = glib_unix::unix_signal_add_local(SIGTERM, || glib::ControlFlow::Continue);
         if let Err(err) = connection.release_name(NAME).await {
             eprintln!("files-picker: giving {NAME} up: {err}");
         }
@@ -312,6 +317,7 @@ async fn answer_all(
                     .request_name_with_flags(NAME, RequestNameFlags::DO_NOT_QUEUE)
                     .await;
                 show(app, &shared, call, &open);
+                hold.remove();
             }
             _ => return,
         }

@@ -294,6 +294,7 @@ dependencies = [
  "autark-common",
  "gdk4-wayland",
  "gio-unix",
+ "glib-unix",
  "gtk4",
  "serde",
  "tempfile",

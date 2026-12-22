@@ -295,6 +295,7 @@ fn arrive(win: &Window, location: Location) {
     win.focus_view();
     if let Mode::Pick(pick) = &win.mode {
         pick.moved(win);
+        listing::when_listed(win, Window::focus_empty_view);
     }
 }
 

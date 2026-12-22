@@ -535,6 +535,10 @@ fn the_program_shows_dialogs_side_by_side_and_ends_when_idle() {
     // The wait is counted from the end of the last dialog.
     std::thread::sleep(Duration::from_millis(600).saturating_sub(last.elapsed()));
     assert!(owned(&frontend));
+    // systemd ends a service of its type that let go of its name. The program takes its leave all the same.
+    soon("the name to go", || (!owned(&frontend)).then_some(()));
+    let pid = running.0.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
     let status = soon("the program to end", || running.0.try_wait().unwrap());
     assert!(status.success(), "{status}");
     assert!(!owned(&frontend));

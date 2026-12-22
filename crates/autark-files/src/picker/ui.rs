@@ -138,7 +138,12 @@ pub(crate) struct Dialog {
 fn one_line(name: &OsStr) -> String {
     name.to_string_lossy()
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| match c {
+            // They break a line in a label just as a newline does.
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
         .collect()
 }
 
@@ -462,6 +467,7 @@ impl Dialog {
         win.selection.connect_items_changed(move |_, _, _, _| {
             if let Some(win) = me.upgrade() {
                 with(&win, Dialog::update);
+                forget_unselected(&win);
             }
         });
 
@@ -524,7 +530,10 @@ impl Dialog {
             name.select_region(0, i32::try_from(stem.chars().count()).unwrap_or(-1));
         } else if matches!(self.kind, Kind::Files { .. } | Kind::Folders { .. }) {
             // The keyboard starts on the first of what is listed.
-            listing::when_listed(win, Window::focus_view);
+            listing::when_listed(win, |win| {
+                win.focus_view();
+                win.focus_empty_view();
+            });
         }
     }
 
@@ -732,6 +741,30 @@ impl Dialog {
             writable,
         }
     }
+}
+
+/// Forgets the file whose name was put in the field once it is no longer selected (a search run again, or typed on),
+/// so that choosing it again offers its name again. Not at once: a folder read again lets go of its rows and selects
+/// them anew, and the name may have been changed since.
+fn forget_unselected(win: &Window) {
+    let forgettable = |dialog: &Dialog, win: &Window| {
+        dialog.copied.borrow().is_some() && win.selection.selection().is_empty()
+    };
+    let mut due = false;
+    with(win, |dialog, win| due = forgettable(dialog, win));
+    if !due {
+        return;
+    }
+    let me = win.me.clone();
+    glib::idle_add_local_once(move || {
+        if let Some(win) = me.upgrade() {
+            with(&win, |dialog, win| {
+                if forgettable(dialog, win) {
+                    dialog.copied.take();
+                }
+            });
+        }
+    });
 }
 
 /// Runs `run` on `win`'s dialog, if it has one.
@@ -1517,6 +1550,70 @@ mod tests {
         escape(&win);
         assert_eq!(chosen(), None);
 
+        // One found and picked, and then no longer highlighted as the search runs again: its name stays in the field,
+        // and is saved in the folder shown.
+        let name = |win: &Window| dialog(win).name.as_ref().unwrap().text().to_string();
+        let again = |win: &Window| {
+            gio::prelude::ActionGroupExt::activate_action(&win.window, "reload", None);
+            until("the search to run again", || {
+                win.selection.n_items() > 0 && win.selection.selection().is_empty()
+            });
+            let since = Instant::now();
+            until("it to settle", || {
+                since.elapsed() > Duration::from_millis(100)
+            });
+        };
+        let pick = |win: &Window, path: &Path| {
+            let at = (0..win.selection.n_items())
+                .find(|&at| win.entry_at(at).unwrap().path == path)
+                .expect("the file");
+            win.selection.select_item(at, true);
+        };
+        let win = show("Save As", save(Some(&dir), "new.txt"));
+        win.search.set_text("deep");
+        until("the search", || rows(&win) == ["deep.txt"]);
+        listed(&win);
+        pick(&win, &dir.join("sub/deep.txt"));
+        assert_eq!(name(&win), "deep.txt");
+        again(&win);
+        // Picked again, it gives its name again, whatever was typed in between.
+        dialog(&win).name.as_ref().unwrap().set_text("typed.txt");
+        pick(&win, &dir.join("sub/deep.txt"));
+        assert_eq!(name(&win), "deep.txt");
+        again(&win);
+        dialog(&win).accept.emit_clicked();
+        assert_eq!(paths(), [dir.join("deep.txt")]);
+        // And if the folder shown has one of that name, that is the one asked about.
+        let win = show("Save As", save(Some(&dir), "new.txt"));
+        win.search.set_text("a.txt");
+        until("the search", || rows(&win).len() == 2);
+        listed(&win);
+        pick(&win, &dir.join("sub/a.txt"));
+        again(&win);
+        dialog(&win).accept.emit_clicked();
+        assert!(
+            question_text()
+                .iter()
+                .any(|text| text.contains("dialog-test” already has")),
+            "the question names the folder shown"
+        );
+        answer_question("Replace");
+        assert_eq!(paths(), [dir.join("a.txt")]);
+        // A folder read again keeps what is selected, and a name typed since.
+        let win = show("Save As", save(Some(&dir), "new.txt"));
+        pick(&win, &dir.join("a.txt"));
+        dialog(&win).name.as_ref().unwrap().set_text("mine.txt");
+        gio::prelude::ActionGroupExt::activate_action(&win.window, "reload", None);
+        listed(&win);
+        let since = Instant::now();
+        until("it to settle", || {
+            since.elapsed() > Duration::from_millis(200)
+        });
+        assert_eq!(win.selected()[0].path, dir.join("a.txt"));
+        assert_eq!(name(&win), "mine.txt");
+        win.window.close();
+        assert_eq!(chosen(), None);
+
         // Only a file is saved over: not a FIFO, nor a link to a device.
         let fifo = dir.join("pipe");
         assert!(
@@ -1605,6 +1702,29 @@ mod tests {
         // Destroyed, not closed: a no all the same, once.
         win.window.destroy();
         assert_eq!(chosen(), None);
+        // In an empty folder, gone into or begun in, it stays with the view: on Cancel, Enter would end the dialog.
+        let empty = dir.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        for start in [&dir, &empty] {
+            let win = show("Open", open(Some(start), false, false));
+            if start != &empty {
+                until("the focus", || in_view(&win));
+                activate(&win, "empty");
+                listed(&win);
+            }
+            assert_eq!(win.folder(), Some(empty.clone()));
+            let since = Instant::now();
+            until("some frames", || {
+                since.elapsed() > Duration::from_millis(300)
+            });
+            let at = gtk::prelude::GtkWindowExt::focus(&win.window);
+            assert!(
+                at.as_ref().is_some_and(|at| at.is_ancestor(&win.views)),
+                "the keyboard is on {at:?}"
+            );
+            win.window.close();
+            assert_eq!(chosen(), None);
+        }
         // And one that was never shown, either way.
         for end in [
             |win: &Window| win.window.destroy(),
@@ -1622,6 +1742,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&files_toml).unwrap(), text);
         mode(&ro, 0o755);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_in_a_name_breaks_the_line() {
+        let name = "a\nb\u{2028}c\u{2029}d\u{85}e\tf";
+        assert_eq!(one_line(OsStr::new(name)), "a b c d e f");
     }
 
     #[test]
