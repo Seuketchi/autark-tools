@@ -5,9 +5,12 @@
 #   a  text copied in an app is still there once the app has closed, be it right after the copy
 #   b  a launcher that restarts puts back what it was offering, text or picture
 #   c  neither an app that never reads its paste nor one that never answers holds up the launcher, clipsend or the next copy
-#   d  a secret is never kept: not one that is marked, nor one that is cleared
-#   e  what a peer sent is cleared when its time is up, and stays cleared (this one takes two minutes: the launcher treats
-#      a copy as cleared by its app only in the first minute, so the copies have to be older than that)
+#   d  a secret is never kept: not one that is marked, nor one from a password manager, nor one that is cleared; clipsend
+#      sends none that is marked
+#   e  what a peer sent is cleared when its time is up, and stays cleared
+#
+# It takes about five minutes: the launcher forgets a copy that is cleared in its first minute, so what must not come back
+# after that has to be older.
 #
 # clipsend is the repository's (CLIPSEND=<file> for another), with stand-ins for tailscale and systemd in the session's HOME.
 # Needs wayfire, foot, wl-clipboard, dbus-daemon, gdbus and python3.
@@ -87,9 +90,11 @@ esac
 EOS
 cp "$CLIPSEND" "$HOME/.local/bin/clipsend"
 chmod +x "$HOME"/.local/bin/*
-# more than the 64 KB a pipe holds
+# more than the 64 KB a pipe holds; and more than the pipes and buffers between an app and one that reads it for it hold
 python3 -c 'import os, sys; sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + os.urandom(300000))' > "$HOME/big.png"
 BIG=$(sum < "$HOME/big.png")
+python3 -c 'import os, sys; sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + os.urandom(6 << 20))' > "$HOME/huge.png"
+HUGE=$(sum < "$HOME/huge.png")
 
 launcher
 # its stdout a pipe, as under systemd: wl-paste guesses the type from the name of a file
@@ -119,16 +124,31 @@ stop_launcher
 launcher
 check "b: a picture is, too" "$BIG" "$(until_is "$BIG" eval 'timeout 3 wl-paste --type image/png 2> /dev/null | sum')"
 
+wl-copy "from an app that stays open"
+sleep 1
+stop_launcher
+wl-copy --clear
+launcher
+sleep 1
+check "b: what was cleared while the launcher was down does not come back" "" "$(paste)"
+
 echo "c. nothing holds up the clipboard"
 : > "$HOME/sent"
 echo "in between" | wl-copy
 sleep 1
 clipboard Copy "$picture" > /dev/null
 check "c: a picture the launcher offers is sent (clipsend does not block itself)" "$BIG" "$(until_is "$BIG" eval 'sent | tail -n 1')"
-# an app that asks for the picture and never reads it
+# an app that asks for a picture and never reads it
+wl-copy --type image/png < "$HOME/huge.png"
+sleep 1.5
+huge=$(newest)
+wl-copy "in between again"
+sleep 1
+clipboard Copy "$huge" > /dev/null
+sleep 0.5
 wl-paste --type image/png 2> /dev/null | sleep 60 &
 sleep 0.5
-check "c: another app pastes the picture meanwhile" "$BIG" "$(timeout 3 wl-paste --type image/png 2> /dev/null | sum)"
+check "c: another app pastes the picture meanwhile" "$HUGE" "$(timeout 5 wl-paste --type image/png 2> /dev/null | sum)"
 # an app that owns the clipboard and never answers
 printf 'never comes' > "$HOME/frozen"
 wl-copy --foreground < "$HOME/frozen" &
@@ -156,10 +176,11 @@ kill -KILL "$FROZEN"
 echo "d. secrets"
 : > "$HOME/sent"
 app_copies bitwarden "correct horse battery staple"
+check "d: a password manager's copy is not kept" no "$(history_has "correct horse")"
+sleep 61
 kill "$APP"
-sleep 1.5
-check "d: a password manager's copy goes with it" "" "$(paste)"
-check "d: and is not kept" no "$(history_has "correct horse")"
+sleep 2
+check "d: and goes with it, however old" "" "$(paste)"
 wl-copy --foreground --type x-autark-secret <<< "marked secret" & MARKED=$!
 sleep 1
 kill "$MARKED"
@@ -173,9 +194,36 @@ sleep 1
 check "d: a restart brings back nothing from before the secret" "" "$(paste)"
 app_copies vault "a passphrase with spaces"
 wl-copy --clear
-sleep 1.5
+sleep 2
 check "d: what an open app copied and cleared does not come back" "" "$(paste)"
 check "d: and is not kept" no "$(history_has "a passphrase")"
+kill "$APP"
+app_copies vault2 "cleared after a while"
+sleep 61
+wl-copy --clear
+sleep 2
+check "d: nor does it when it is cleared later" "" "$(paste)"
+kill "$APP"
+# clipsend's own rule. wl-copy offers one type at a time, so what a marked copy looks like comes from a stand-in for wl-paste.
+marks=$HOME/marks
+mkdir -p "$marks/.local/bin" "$marks/.config/clipsend"
+cp "$HOME/.local/bin/clipsend" "$HOME/.local/bin/tailscale" "$marks/.local/bin/"
+echo peerbox > "$marks/.config/clipsend/peers"
+cat > "$marks/.local/bin/wl-paste" << 'EOS'
+#!/bin/sh
+case $1 in --list-types) printf 'text/plain\n%s\n' "$MARK"; [ ! -e "$HOME/read" ] || [ -z "$LATER" ] || echo "$LATER" ;; *) : > "$HOME/read"; printf 'some text' ;; esac
+EOS
+chmod +x "$marks/.local/bin/wl-paste"
+marked() { # type, one more type once the copy has been read: how many copies clipsend sent
+  rm -f "$marks/sent" "$marks/read"
+  HOME=$marks MARK=$1 LATER=${2:-} "$marks/.local/bin/clipsend" --on-change < /dev/null
+  if [ -e "$marks/sent" ]; then wc -l < "$marks/sent"; else echo 0; fi
+}
+check "d: clipsend sends a copy that is not marked" 1 "$(marked text/html)"
+for type in x-kde-passwordManagerHint text/x-kde-passwordManagerHint x-autark-secret org.nspasteboard.ConcealedType org.nspasteboard.TransientType; do
+  check "d: clipsend does not send a copy marked $type" 0 "$(marked "$type")"
+done
+check "d: nor one that was replaced while it was read" 0 "$(marked text/html x-autark-secret)"
 
 echo "e. what a peer sent"
 peer_sends() { mkdir -p "$HOME/peer"; printf '%s' "$1" > "$HOME/peer.new"; mv "$HOME/peer.new" "$HOME/peer/clip-peerbox-20261222-$2.txt"; }

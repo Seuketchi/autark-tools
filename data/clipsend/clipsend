@@ -9,7 +9,7 @@
 #                       ~/.config/clipsend/peers that are online (clipsend-watch.service)
 #
 # Like Apple's: only your own machines; never anything a password manager marks secret
-# (x-kde-passwordManagerHint, x-autark-secret, the same rule as autark's clipboard history);
+# (the types in SECRET_TYPES below, the same as autark's clipboard history);
 # what arrives from a peer is cleared again after 2 minutes unless you copied something since.
 #
 # Host: first argument, else $CLIPSEND_HOST, else ~/.config/clipsend/host.
@@ -93,12 +93,22 @@ send() {
   fi
 }
 
-# Take what we put on the clipboard off it again, if it is still there. Only stopping what serves it would look as if an app
-# had closed, and autark-launcher puts the copy of an app that closed back. So it is replaced, by nothing, before it goes.
+# Take what we put on the clipboard off it again, if it is still there. Only stopping what serves it could look as if an app had
+# closed, and autark-launcher puts the copy of an app that closed back. So an empty one takes its place first, and then goes.
+# (wl-copy --clear would do, but also clear what someone copied in between.)
 let_go() {
+  local blank _
   systemctl --user is-active --quiet clipsend-serve.service || return 0
-  { timeout 5 wl-copy --type text/plain </dev/null && timeout 5 wl-copy --clear; } >/dev/null 2>&1 || true
+  wl-copy --foreground --type text/plain </dev/null >/dev/null 2>&1 &
+  blank=$!
+  # The one that served ends by itself once its place is taken.
+  for _ in {1..20}; do
+    systemctl --user is-active --quiet clipsend-serve.service || break
+    sleep 0.1
+  done
   systemctl --user stop clipsend-serve.service >/dev/null 2>&1 || true
+  kill "$blank" 2>/dev/null || true
+  wait "$blank" 2>/dev/null || true
 }
 
 # Put one received clipboard file on this machine's clipboard, if it has a desktop.
@@ -130,7 +140,8 @@ to_clipboard() {
     case "$(basename "$f")" in clip-*) rm -f "$f" ;; esac ) &
 }
 
-SECRET_TYPES='^(x-kde-passwordManagerHint|x-autark-secret)$'
+# The marks autark-launcher goes by too (SECRET_TYPES and HINT_TYPES in its clipboard.rs).
+SECRET_TYPES='^((text/)?x-kde-passwordManagerHint|x-autark-secret|org\.nspasteboard\.(Concealed|Transient)Type)$'
 # On a copy that autark-launcher put back after its app closed: it was sent when it was made.
 KEPT_TYPE='application/x-autark-kept'
 LAST_IN="$HOME/.cache/clipsend.last-received"
@@ -155,6 +166,8 @@ on_change() {
   trap 'rm -rf "$CLIPSEND_DIR"' EXIT
   file="$CLIPSEND_DIR/clip-$(hostname)-$(date +%Y%m%d-%H%M%S).$ext"
   clipboard_to "$file" "$ext" "$AUTO_MAX_BYTES" || return 0
+  # Something else may have been copied before that was read, a secret even: it gets a run of its own.
+  [[ "$(clipboard_types)" == "$types" ]] || return 0
   size=$(stat -c %s "$file")
   ((size > 0 && size <= AUTO_MAX_BYTES)) || return 0
   sum=$(sha256sum <"$file" | cut -c1-64)
