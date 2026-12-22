@@ -360,4 +360,53 @@ mod tests {
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
+
+    /// Which half of the Notifications / Widgets switch is pressed can be seen: its fill or its ring stands 3:1 off
+    /// the track, over a black or a white wallpaper (WCAG's floor for a state that is not text).
+    #[test]
+    fn the_pressed_half_of_the_switch_stands_off_its_track() {
+        let mut failures = Vec::new();
+        for look in themes() {
+            let palette = look.palette();
+            let rules = rules(&theme::adjust(include_str!("notifyd.css"), &look));
+            let element = |selector: &str| {
+                let mut selectors = vec![selector.to_owned()];
+                if look.design == Design::Frost {
+                    selectors.push(format!(".frost {selector}"));
+                }
+                selectors
+            };
+            let checked = element(".switch button:checked");
+            for wallpaper in ["#000000", "#FFFFFF"] {
+                let over = |value: Option<String>, under: &str| {
+                    value
+                        .and_then(|value| paint(&value, &palette))
+                        .map_or(under.to_owned(), |(hex, alpha)| {
+                            theme::mix(&hex, under, alpha)
+                        })
+                };
+                let track = over(
+                    value(&rules, &element(".switch"), "background-color"),
+                    wallpaper,
+                );
+                let fill = over(value(&rules, &checked, "background-color"), &track);
+                // A ring is an `inset 0 0 0 <width> <colour>` among the shadows.
+                let ring = value(&rules, &checked, "box-shadow").and_then(|shadows| {
+                    let (_, after) = shadows.split_once("inset 0 0 0 ")?;
+                    let (_, colour) = after.split_once(' ')?;
+                    Some(colour.split(", ").next()?.to_owned())
+                });
+                let ring = over(ring, &track);
+                let ratio =
+                    theme::contrast_ratio(&fill, &track).max(theme::contrast_ratio(&ring, &track));
+                if ratio < 3.0 {
+                    failures.push(format!(
+                        "{:?} {:?} {} contrast={} over {wallpaper}: pressed {fill} (ring {ring}) on {track} is {ratio:.2}",
+                        look.design, look.theme, look.accent, look.contrast
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
