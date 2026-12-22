@@ -234,6 +234,14 @@ window.island {
   box-shadow: none;
 }
 
+/* The seek slider takes the place of the thin progress bar: no more padding than its knob needs, so the card does not
+   grow by the theme's. */
+.island-stage scale.island-seek {
+  min-height: 0;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
 /* A slider that moves nothing (a player with no volume, or one that keeps its own and has no stream) is dimmed, so it does
    not pretend. */
 .island-stage scale:disabled {
