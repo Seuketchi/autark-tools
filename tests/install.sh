@@ -737,6 +737,8 @@ lacks "this repo: the font README is not planned" "$out" "fonts/autark/README.md
 recorded=$(grep -o '`[0-9a-f]\{64\}`' "$ROOT/data/fonts/README.md" | tr -d '`')
 check "this repo: the font's sha256 is the one data/fonts/README records" "$(sed -n 1p <<< "$recorded")" "$(sha256sum < "$ROOT/data/fonts/Figtree-Variable.ttf" | cut -d' ' -f1)"
 check "this repo: the licence's sha256 is the one data/fonts/README records" "$(sed -n 2p <<< "$recorded")" "$(sha256sum < "$ROOT/data/fonts/OFL.txt" | cut -d' ' -f1)"
+has "this repo: the manor service is a program to install" "$(grep -v org.autark <<< "$out")" " autark-manor"
+has "this repo: and D-Bus starts it" "$out" "~/.local/share/dbus-1/services/org.autark.Manor1.service"
 for b in autark-launcher autark-dock autark-notifyd autark-bar; do
   lacks "this repo: $b stays out of ~/.local/bin (root installs it in /usr/bin)" "$(grep -E '^  (new|replace) ' <<< "$out")" " $b"
   has "this repo: $b is listed as coming from /usr/bin" "$out" "/usr/bin  $b"
