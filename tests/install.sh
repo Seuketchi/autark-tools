@@ -548,6 +548,9 @@ for p in usr/libexec/autark-hw-helper usr/libexec/autark-stats-power usr/libexec
   usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service; do
   exists "root run: installed /$p" "$RFS/$p"
 done
+order=$(grep -nE '(new|replaced) +/usr/(bin/autark-files-picker|lib/systemd/user/autark-files-picker\.service|share/dbus-1/services/org\.freedesktop\.impl\.portal\.desktop\.autark\.service|share/xdg-desktop-portal/portals/autark\.portal)$' <<< "$out" | sed 's#.*/##' | tr '\n' ' ')
+check "root run: the file chooser's program goes in before what starts it, the .portal last" \
+  "autark-files-picker autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service autark.portal " "$order"
 for b in $SHELLUI; do
   check "root run: /usr/bin/$b is the sandbox's build" "$(printf '\177ELF %s v7' "$b")" "$(cat "$RFS/usr/bin/$b")"
   check "root run: /usr/bin/$b is mode 755" 755 "$(stat -c %a "$RFS/usr/bin/$b")"
@@ -780,6 +783,7 @@ done
 fc=$ROOT/crates/autark-files/data; name=$(sed -n 's/^DBusName=//p' "$ROOT/data/autark.portal")
 check "this repo: the D-Bus file starts the .portal's name" "$name" "$(sed -n 's/^Name=//p' "$fc/$name.service")"
 check "this repo: the unit owns it" "$name" "$(sed -n 's/^BusName=//p' "$fc/autark-files-picker.service")"
+has "this repo: the unit never kills a dialog that is still open" "$(cat "$fc/autark-files-picker.service")" "TimeoutStopSec=infinity"
 check "this repo: the D-Bus file names the unit" autark-files-picker.service "$(sed -n 's/^SystemdService=//p' "$fc/$name.service")"
 has "this repo: and the program serves it" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"$name\""
 has "this repo: the .desktop file is named for the dialogs' app id" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"org.autark.FilePicker\""

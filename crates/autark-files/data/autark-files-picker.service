@@ -10,3 +10,6 @@ After=graphical-session.target
 Type=dbus
 BusName=org.freedesktop.impl.portal.desktop.autark
 ExecStart=/usr/bin/autark-files-picker
+# It gives its name up before it ends, which systemd answers with SIGTERM. A dialog asked for in that moment is still shown,
+# and must not be killed under the person's hands when the usual 90 seconds are over.
+TimeoutStopSec=infinity

@@ -233,13 +233,17 @@ data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/syst
 data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
 data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
-data:crates/autark-files/data/autark-files-picker.service:/usr/lib/systemd/user/autark-files-picker.service
-data:crates/autark-files/data/org.freedesktop.impl.portal.desktop.autark.service:/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service
-data:data/autark.portal:/usr/share/xdg-desktop-portal/portals/autark.portal
 bin:autark-netpolicy:/usr/bin/autark-netpolicy
 data:crates/autark-netpolicy/data/autark-netpolicy.service:/usr/lib/systemd/system/autark-netpolicy.service
 data:crates/autark-netpolicy/data/org.autark.NetPolicy1.conf:/usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf
 data:crates/autark-netpolicy/data/org.autark.netpolicy.policy:/usr/share/polkit-1/actions/org.autark.netpolicy.policy
+"
+
+# Installed after every program: these start one of them, the .portal last, since xdg-desktop-portal may use it as soon as it is there.
+ROOT_FILES_LAST="
+data:crates/autark-files/data/autark-files-picker.service:/usr/lib/systemd/user/autark-files-picker.service
+data:crates/autark-files/data/org.freedesktop.impl.portal.desktop.autark.service:/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service
+data:data/autark.portal:/usr/share/xdg-desktop-portal/portals/autark.portal
 "
 
 UI_NAMES="autark-launcher, autark-dock, autark-notifyd and autark-bar"
@@ -256,6 +260,7 @@ root_files() {
   local line n
   while IFS= read -r line; do if [ -n "$line" ]; then printf '%s\n' "$line"; fi; done <<< "$ROOT_FILES"
   while IFS= read -r n; do printf 'bin:%s:/usr/bin/%s\n' "$n" "$n"; done < <(user_bins)
+  while IFS= read -r line; do if [ -n "$line" ]; then printf '%s\n' "$line"; fi; done <<< "$ROOT_FILES_LAST"
 }
 root_bins() { root_files | awk -F: '$1 == "bin" { print $2 }' | tr '\n' ' '; }
 
