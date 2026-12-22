@@ -76,6 +76,8 @@ pub struct Window {
     /// Over the views when they list nothing.
     pub empty: views::Empty,
     pub status: gtk::Label,
+    /// Everything beside the sidebar, top to bottom: the toolbar, the views and the status bar.
+    pub main: gtk::Box,
     pub undo: gtk::Button,
     /// What sits in the toolbar beside the path: stretched to its height in Linen, centred at its own in Frost.
     header_items: Vec<gtk::Widget>,
@@ -326,6 +328,7 @@ impl Window {
             info,
             empty,
             status,
+            main,
             undo,
             header_items,
             controls,
@@ -375,7 +378,7 @@ impl Window {
                     .borrow_mut()
                     .retain(|window| !Rc::ptr_eq(window, &this));
                 if let Mode::Pick(pick) = &this.mode {
-                    pick.closed();
+                    pick.closed(&this);
                 }
             }
             glib::Propagation::Proceed

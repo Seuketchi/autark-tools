@@ -167,11 +167,16 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
-fn file() -> PathBuf {
+/// `$XDG_STATE_HOME/autark`, where Files and its dialogs keep what they remember.
+pub fn folder() -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| glib::home_dir().join(".local/state"));
-    state.join("autark/files.toml")
+    state.join("autark")
+}
+
+fn file() -> PathBuf {
+    folder().join("files.toml")
 }
 
 impl State {
