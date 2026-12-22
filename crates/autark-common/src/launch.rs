@@ -557,7 +557,10 @@ fn exec_word(request: &Request) -> OsString {
         return program;
     }
     let runs = |file: &Metadata| file.is_file() && file.permissions().mode() & 0o111 != 0;
-    let found = locate(request, runs).map_or(program, PathBuf::into_os_string);
+    // One that cannot be executed is still the file meant, and fails as itself: `./` and the bare name is another file.
+    let found = locate(request, runs)
+        .or_else(|| locate(request, Metadata::is_file))
+        .map_or(program, PathBuf::into_os_string);
     if !found.as_encoded_bytes().starts_with(b"-") {
         return found;
     }
@@ -1765,6 +1768,38 @@ mod tests {
         .unwrap();
         runs_programs_unchanged("strict", &["bash".into()], &[("BASH_ENV", &strict)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file of that name on the app's `PATH` is what runs, or fails to: never a `./-name` in the app's folder.
+    #[test]
+    fn a_dash_name_that_cannot_be_executed_does_not_run_the_apps_folders_file() {
+        let rig = futures_lite::future::block_on(rig("noexec", None, "done", false));
+        let bin = rig.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("-tool"), "#!/bin/sh\n").unwrap();
+        let planted = rig.dir.join("-tool");
+        std::fs::write(
+            &planted,
+            format!("#!/bin/sh\necho hi > '{}'\n", rig.mark.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &planted,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let mut request = writes_mark(&rig);
+        request.argv = vec!["-tool".into()];
+        request.env = Some(vec![(
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", bin.display()).into(),
+        )]);
+        request.cwd = Some(rig.dir.clone());
+        let mut stopped = Stopped::spawn(&request).unwrap();
+        std::io::Write::write_all(&mut stopped.gate.take().unwrap(), b"run\n").unwrap();
+        let status = stopped.child.as_mut().unwrap().wait().unwrap();
+        assert!(!rig.mark.exists(), "the file in the app's folder ran");
+        assert!(!status.success(), "{status}");
     }
 
     #[test]
