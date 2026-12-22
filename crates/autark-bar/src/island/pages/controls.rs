@@ -246,6 +246,7 @@ impl Level {
         scale.set_draw_value(false);
         scale.set_hexpand(true);
         scale.set_tooltip_text(Some(tip));
+        crate::island::speak::name(&scale, tip);
         Level {
             row,
             icon,
@@ -293,13 +294,36 @@ impl Level {
     }
 }
 
+/// The visible name at the end of a level's row, the same width as the output's name in the group.
+fn trailing_word(group: &gtk::SizeGroup, text: &str) -> gtk::Label {
+    let word = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(14)
+        .build();
+    group.add_widget(&word);
+    word
+}
+
 /// The card of the music that plays.
 struct MusicCard {
     card: gtk::Box,
     title: gtk::Label,
     detail: gtk::Label,
     transport: gtk::Box,
+    /// The middle button: Play, or Pause while the music plays (`play_icon`).
+    play: gtk::Button,
     present: Cell<bool>,
+}
+
+/// The middle button of the music card: what a press does now, as on the Music page.
+fn play_icon(playing: bool) -> (&'static str, &'static str) {
+    if playing {
+        ("lucide-pause-symbolic", "Pause")
+    } else {
+        ("lucide-play-symbolic", "Play")
+    }
 }
 
 pub struct Controls {
@@ -337,13 +361,18 @@ impl Controls {
         mute.set_child(Some(&volume.icon));
         mute.add_css_class("island-flat");
         mute.set_tooltip_text(Some("Mute"));
+        crate::island::speak::name(&mute, "Mute");
+        // The word at the end of each level's row (the output's name, the light's name) shares one width, so they line up.
+        let trailing = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
         let output = gtk::Button::with_label("Output");
         output.add_css_class("island-flat");
         output.set_tooltip_text(Some("Choose the output"));
+        crate::island::speak::name(&output, "Choose the output");
         if let Some(label) = output.child().and_downcast::<gtk::Label>() {
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_max_width_chars(14);
         }
+        trailing.add_widget(&output);
         volume.row.append(&mute);
         volume.row.append(&volume.scale);
         volume.row.append(&output);
@@ -354,26 +383,36 @@ impl Controls {
         let screens = screens();
         let display = gtk::Button::new();
         display.add_css_class("island-flat");
+        crate::island::speak::name(&display, "Switch to the next display");
         display.set_visible(screens.len() > 1);
         let brightness = (!screens.is_empty()).then(|| {
             let level = Rc::new(Level::new("lucide-sun-symbolic", "Brightness"));
             level.row.append(&level.icon);
             level.row.append(&level.scale);
             level.row.append(&display);
+            level.row.append(&trailing_word(&trailing, "Brightness"));
             level
         });
         let keys = keyboard_light().map(|light| {
             let level = Rc::new(Level::new("lucide-keyboard-symbolic", "Keyboard light"));
             level.row.append(&level.icon);
             level.row.append(&level.scale);
+            level
+                .row
+                .append(&trailing_word(&trailing, "Keyboard light"));
             (light, level)
         });
 
         // The music card.
         let glyph = gtk::Image::from_icon_name("lucide-music-symbolic");
         glyph.set_pixel_size(18);
+        // In the middle of its circle (I21).
+        glyph.set_halign(gtk::Align::Center);
+        glyph.set_valign(gtk::Align::Center);
+        glyph.set_hexpand(true);
         let disc = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         disc.add_css_class("island-glyph");
+        disc.set_halign(gtk::Align::Center);
         disc.set_valign(gtk::Align::Center);
         disc.append(&glyph);
         let title = gtk::Label::builder()
@@ -392,6 +431,7 @@ impl Controls {
         lines.append(&title);
         lines.append(&detail);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let mut play = None;
         for (icon, tip, command) in [
             ("lucide-skip-back-symbolic", "Previous", Command::Previous),
             ("lucide-play-symbolic", "Play or pause", Command::PlayPause),
@@ -400,7 +440,11 @@ impl Controls {
             let button = gtk::Button::from_icon_name(icon);
             button.add_css_class("island-flat");
             button.set_tooltip_text(Some(tip));
+            crate::island::speak::name(&button, tip);
             button.connect_clicked(move |_| mpris::hub().command(command));
+            if command == Command::PlayPause {
+                play = Some(button.clone());
+            }
             transport.append(&button);
         }
         // The card is on the right of the levels, so it is tall and narrow: the song on top, the buttons under it.
@@ -408,6 +452,8 @@ impl Controls {
         card.add_css_class("island-music-card");
         card.set_hexpand(true);
         card.set_valign(gtk::Align::Fill);
+        crate::island::speak::group(&card, "Now playing");
+        crate::island::speak::describe(&card, "Click to open Now Playing");
         let song = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         song.append(&disc);
         song.append(&lines);
@@ -468,6 +514,7 @@ impl Controls {
                 title,
                 detail,
                 transport,
+                play: play.expect("the transport has a play button"),
                 present: Cell::new(false),
             },
             rail,
@@ -650,12 +697,14 @@ impl Controls {
         self.volume
             .icon
             .set_icon_name(Some(volume_icon(level.volume, level.muted)));
+        crate::island::speak::name(&self.mute, if level.muted { "Unmute" } else { "Mute" });
         self.volume.follow(f64::from(level.volume * 100.0));
         let name = output.map_or("Output".to_owned(), |d| d.nick.clone());
         if let Some(label) = self.output.child().and_downcast::<gtk::Label>()
             && label.label() != name
         {
             label.set_label(&name);
+            crate::island::speak::name(&self.output, &format!("Output: {name}, choose another"));
         }
         drop(snapshot);
         self.show_outputs();
@@ -722,8 +771,12 @@ impl Controls {
         {
             level.follow((light.fraction() * 100.0).clamp(5.0, 100.0));
             if self.screens.len() > 1 {
-                self.display
-                    .set_label(&format!("Display {}", self.screen.get() + 1));
+                let shown = self.screen.get() + 1;
+                self.display.set_label(&format!("Display {shown}"));
+                crate::island::speak::name(
+                    &self.display,
+                    &format!("Display {shown}, switch to the next"),
+                );
             }
         }
         if let Some((light, level)) = &self.keys {
@@ -752,6 +805,12 @@ impl Controls {
         }
         self.music.detail.set_visible(!detail.is_empty());
         self.music.transport.set_visible(present);
+        let (icon, tip) = play_icon(summary.present && summary.playing);
+        if self.music.play.icon_name().as_deref() != Some(icon) {
+            self.music.play.set_icon_name(icon);
+            self.music.play.set_tooltip_text(Some(tip));
+            crate::island::speak::name(&self.music.play, tip);
+        }
     }
 }
 
@@ -831,9 +890,27 @@ impl ModulePage for Controls {
     }
 }
 
+/// The page with its list of outputs open, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = Rc::new_cyclic(|me| Controls::new(me.clone()));
+    page.outputs.set_visible(true);
+    page.show_outputs();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&page.widget);
+    root.upcast()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_music_card_shows_pause_while_the_music_plays() {
+        // I18: the middle button always said Play.
+        assert_eq!(play_icon(true), ("lucide-pause-symbolic", "Pause"));
+        assert_eq!(play_icon(false), ("lucide-play-symbolic", "Play"));
+    }
 
     #[test]
     fn the_volume_icon_follows_the_level_and_the_mute() {

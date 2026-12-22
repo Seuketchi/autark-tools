@@ -63,6 +63,27 @@ impl Accounts {
     }
 }
 
+/// The OAuth client registered for `provider`, or why there is none. Google and Outlook (Microsoft) sign in with
+/// OAuth; the provider's name is the one an account carries (`Account::provider`).
+fn oauth_client(file: &model::File, provider: &str) -> Result<model::Client, String> {
+    let (client, name) = match provider {
+        "google" => (&file.google, "Google"),
+        "outlook" => (&file.microsoft, "Microsoft"),
+        other => return Err(format!("OAuth sign-in isn't set up for “{other}”")),
+    };
+    if client.client_id.trim().is_empty() {
+        return Err(format!(
+            "no {name} sign-in client is set in accounts.toml (`[{}]`)",
+            if name == "Google" {
+                "google"
+            } else {
+                "microsoft"
+            }
+        ));
+    }
+    Ok(client.clone())
+}
+
 fn failed(why: String) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(why)
 }
@@ -121,19 +142,22 @@ impl Accounts {
         provider: String,
     ) -> zbus::fdo::Result<String> {
         let file = model::load();
-        let client = match provider.as_str() {
-            "google" => file.google.clone(),
-            other => return Err(failed(format!("OAuth sign-in isn't set up for “{other}”"))),
-        };
+        let client = oauth_client(&file, &provider).map_err(failed)?;
         let spec = oauth::provider(&provider).map_err(failed)?;
         let (access, refresh) =
             blocking::unblock(move || oauth::sign_in(spec, &client, open_in_browser))
                 .await
                 .map_err(failed)?;
-        let token = access.token.clone();
-        let email = blocking::unblock(move || oauth::email_of(spec, &token))
-            .await
-            .map_err(failed)?;
+        // Some providers name the address in the sign-in reply itself; the rest are asked.
+        let email = match access.email.clone() {
+            Some(email) => email,
+            None => {
+                let token = access.token.clone();
+                blocking::unblock(move || oauth::email_of(spec, &token))
+                    .await
+                    .map_err(failed)?
+            }
+        };
         // Read the file again: it may have changed while the browser was open.
         let mut file = model::load();
         if let Some(existing) = file.account.iter().find(|account| {
@@ -238,6 +262,20 @@ impl Accounts {
         secrets::remove(connection, &id).await.map_err(failed)
     }
 
+    async fn unlock(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let program = program_of(connection, &header).await.map_err(failed)?;
+        if !may_ask(&program) {
+            return Err(zbus::fdo::Error::AccessDenied(format!(
+                "{program} may not unlock the keyring"
+            )));
+        }
+        secrets::unlock(connection).await.map_err(failed)
+    }
+
     async fn credentials(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
@@ -259,7 +297,7 @@ impl Accounts {
             .ok_or_else(|| failed(format!("no account called “{id}”")))?;
         match account.auth {
             Auth::Password => {
-                let password = secrets::read(connection, &id, "password")
+                let password = secrets::read_or_unlock(connection, &id, "password")
                     .await
                     .map_err(failed)?;
                 Ok(("password".to_owned(), account.user().to_owned(), password))
@@ -268,18 +306,25 @@ impl Accounts {
                 if let Some(token) = self.cached(&id) {
                     return Ok(("oauth".to_owned(), account.user().to_owned(), token));
                 }
-                let refresh = secrets::read(connection, &id, "refresh_token")
+                let refresh = secrets::read_or_unlock(connection, &id, "refresh_token")
                     .await
                     .map_err(failed)?;
                 let spec = oauth::provider(&account.provider).map_err(failed)?;
-                let client = if account.provider == "google" {
-                    file.google
-                } else {
-                    file.microsoft
-                };
-                let access = blocking::unblock(move || oauth::refresh(spec, &client, &refresh))
-                    .await
-                    .map_err(failed)?;
+                let client = oauth_client(&file, &account.provider).map_err(failed)?;
+                let (access, rotated) =
+                    blocking::unblock(move || oauth::refresh(spec, &client, &refresh))
+                        .await
+                        .map_err(failed)?;
+                // Microsoft hands out a new refresh token and drops the old one: keep it, or the account
+                // stops working. The access token is good either way, so a failure here is only reported.
+                if let Some(rotated) = rotated {
+                    let label = format!("{} (Autark)", account.email);
+                    if let Err(err) =
+                        secrets::store(connection, &id, "refresh_token", &label, &rotated).await
+                    {
+                        eprintln!("accounts: could not keep the new refresh token for {id}: {err}");
+                    }
+                }
                 self.keep(&id, &access);
                 Ok(("oauth".to_owned(), account.user().to_owned(), access.token))
             }
@@ -299,5 +344,22 @@ mod tests {
         for program in ["autark-ai", "autark-calendar", "python3", "curl", ""] {
             assert!(!may_ask(program), "{program}");
         }
+    }
+
+    #[test]
+    fn outlook_gets_past_the_gate_with_its_own_client() {
+        let mut file = model::File::default();
+        file.google.client_id = "g".into();
+        assert_eq!(oauth_client(&file, "google").unwrap().client_id, "g");
+        // Signed in with no client set up: says which one is missing.
+        let err = oauth_client(&file, "outlook").unwrap_err();
+        assert!(
+            err.contains("Microsoft") && err.contains("accounts.toml"),
+            "{err}"
+        );
+        file.microsoft.client_id = "m".into();
+        assert_eq!(oauth_client(&file, "outlook").unwrap().client_id, "m");
+        assert!(oauth_client(&file, "icloud").is_err());
+        assert!(oauth_client(&file, "").is_err());
     }
 }

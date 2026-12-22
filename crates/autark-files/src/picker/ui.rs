@@ -22,6 +22,7 @@ use crate::listing;
 use crate::nav::{self, Location};
 use crate::picker::proto::{self, Answer, Choice, Filter, Rule};
 use crate::picker::{self, Pick, readable};
+use crate::speak;
 use crate::state::{self, State};
 use crate::window::{Mode, Window};
 
@@ -37,7 +38,7 @@ pub enum Request {
 }
 
 impl Request {
-    fn common(&self) -> &proto::Common {
+    pub(crate) fn common(&self) -> &proto::Common {
         match self {
             Request::Open(open) => &open.common,
             Request::Save(save) => &save.common,
@@ -127,13 +128,6 @@ pub(crate) struct Dialog {
     asking: gio::Cancellable,
 }
 
-/// Gives `widget` the name a screen reader speaks.
-fn speak(widget: &impl IsA<gtk::Accessible>, label: &str) {
-    widget.update_property(&[gtk::accessible::Property::Label(label)]);
-    #[cfg(test)]
-    tests::named(widget.upcast_ref());
-}
-
 /// `name` on one line, whatever is in it.
 fn one_line(name: &OsStr) -> String {
     name.to_string_lossy()
@@ -217,9 +211,9 @@ impl Dialog {
                 if let Some(name) = &save.name {
                     entry.set_text(&name.to_string_lossy());
                 }
-                speak(&entry, "Name");
                 let label = gtk::Label::with_mnemonic("_Name");
                 label.set_mnemonic_widget(Some(&entry));
+                speak::name(&entry, "Name");
                 row(&label, entry.upcast_ref());
                 Some(entry)
             }
@@ -260,7 +254,7 @@ impl Dialog {
                 list.set_halign(gtk::Align::Start);
                 let at = options.iter().position(|(id, _)| id == selected);
                 list.set_selected(at.and_then(|at| u32::try_from(at).ok()).unwrap_or(0));
-                speak(&list, label);
+                speak::name(&list, label);
                 row(&gtk::Label::new(Some(label)), list.upcast_ref());
                 Chooser::List(list, options.iter().map(|(id, _)| id.clone()).collect())
             };
@@ -290,9 +284,9 @@ impl Dialog {
             let list = gtk::DropDown::from_strings(&names);
             list.set_halign(gtk::Align::Start);
             list.set_selected(u32::try_from(on).unwrap_or(0));
-            speak(&list, "File type");
             let label = gtk::Label::with_mnemonic("File _type");
             label.set_mnemonic_widget(Some(&list));
+            speak::name(&list, "File type");
             row(&label, list.upcast_ref());
             list
         });
@@ -382,14 +376,9 @@ impl Dialog {
         win.main.append(&self.bar);
         win.window.set_title(Some(&self.title));
 
-        // The window's own controls that show no words.
-        speak(&win.back, "Back");
-        speak(&win.forward, "Forward");
-        speak(&win.grid_button, "Icons");
-        speak(&win.list_button, "List");
-        speak(&win.search, "Search");
-        speak(&win.grid, "Files");
-        speak(&win.list, "Files");
+        // The window names its own controls; the views are what a dialog is about.
+        speak::name(&win.grid, "Files");
+        speak::name(&win.list, "Files");
 
         self.filter_rows(win);
         if !self.kind.several() {
@@ -460,7 +449,7 @@ impl Dialog {
         });
         win.search.add_controller(keys);
 
-        self.moved(win);
+        self.update(win);
         if let Some(name) = &self.name {
             // The name without its extension, ready to type over.
             name.grab_focus();
@@ -526,21 +515,6 @@ impl Dialog {
                 "No files of this type here"
             });
         }
-    }
-
-    /// The window shows another place.
-    pub(crate) fn moved(&self, win: &Window) {
-        // A long path folds its middle behind a button that only shows "…".
-        let mut child = win.crumbs.first_child();
-        while let Some(widget) = child {
-            if let Some(button) = widget.downcast_ref::<gtk::Button>()
-                && button.label().is_some_and(|label| label == "…")
-            {
-                speak(button, "More folders");
-            }
-            child = widget.next_sibling();
-        }
-        self.update(win);
     }
 
     /// The selection changed: holds it to one where one is asked for, and offers a chosen file's name to save as.
@@ -628,7 +602,7 @@ impl Dialog {
         }
     }
 
-    fn update(&self, win: &Window) {
+    pub(crate) fn update(&self, win: &Window) {
         let (ready, why) = self.state(win);
         self.accept.set_sensitive(ready);
         self.note.set_label(why);
@@ -967,15 +941,7 @@ mod tests {
 
     use super::*;
     use crate::picker::proto::{Common, Filters, OpenFile, SaveFile, SaveFiles};
-
-    thread_local! {
-        /// The widgets given a name with `speak`, since GTK has no call that reads one back.
-        static NAMED: RefCell<Vec<glib::WeakRef<gtk::Accessible>>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub fn named(widget: &gtk::Accessible) {
-        NAMED.with(|named| named.borrow_mut().push(widget.downgrade()));
-    }
+    use crate::speak::tree::unnamed;
 
     fn all(root: &gtk::Widget) -> Vec<gtk::Widget> {
         let mut found = vec![root.clone()];
@@ -985,56 +951,6 @@ mod tests {
             child = widget.next_sibling();
         }
         found
-    }
-
-    /// The controls on screen that a screen reader would have no name for: neither words on them nor a name given
-    /// with `speak` (or in place, by the window's own code, which the list below names).
-    fn unnamed(root: &gtk::Widget) -> Vec<String> {
-        let given = NAMED.with(|named| {
-            named
-                .borrow()
-                .iter()
-                .filter_map(glib::WeakRef::upgrade)
-                .collect::<Vec<_>>()
-        });
-        let words = |widget: &gtk::Widget| {
-            all(widget).iter().any(|inner| {
-                inner
-                    .downcast_ref::<gtk::Label>()
-                    .is_some_and(|label| !label.text().trim().is_empty() && label.text() != "…")
-            })
-        };
-        let shown = |widget: &gtk::Widget| {
-            std::iter::successors(Some(widget.clone()), gtk::Widget::parent)
-                .all(|widget| widget.is_visible())
-        };
-        // A drop-down's and the window buttons' own insides are GTK's to name.
-        let inside = |widget: &gtk::Widget| {
-            std::iter::successors(widget.parent(), gtk::Widget::parent)
-                .any(|parent| parent.is::<gtk::DropDown>() || parent.is::<gtk::WindowControls>())
-        };
-        all(root)
-            .into_iter()
-            .filter(|widget| {
-                widget.is::<gtk::Button>()
-                    || widget.is::<gtk::CheckButton>()
-                    || widget.is::<gtk::Entry>()
-                    || widget.is::<gtk::SearchEntry>()
-                    || widget.is::<gtk::DropDown>()
-                    || widget.is::<gtk::GridView>()
-                    || widget.is::<gtk::ColumnView>()
-            })
-            .filter(|widget| shown(widget) && !inside(widget))
-            .filter(|widget| {
-                !given
-                    .iter()
-                    .any(|name| name == widget.upcast_ref::<gtk::Accessible>())
-            })
-            .filter(|widget| {
-                !((widget.is::<gtk::Button>() || widget.is::<gtk::CheckButton>()) && words(widget))
-            })
-            .map(|widget| format!("{} {:?}", widget.type_().name(), widget.css_classes()))
-            .collect()
     }
 
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -1197,6 +1113,22 @@ mod tests {
         let paths = || chosen().expect("an answer").paths;
 
         // Several files, with file types and the app's own questions.
+        let win = show("Open", open(Some(&dir), false, false));
+        let pane = win
+            .info
+            .root
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .expect("the pane's holder");
+        for width in [700, 1270] {
+            win.window.set_default_size(width, 640);
+            until("the new width", || {
+                win.window.width() == width && win.room.get().info == (width > 1000)
+            });
+            assert!(!pane.is_visible(), "the info pane at {width} px");
+        }
+        win.window.close();
+        assert_eq!(chosen(), None);
+
         let images = Filter {
             name: "Images".into(),
             rules: vec![Rule::Glob("*.[pP][nN][gG]".into())],

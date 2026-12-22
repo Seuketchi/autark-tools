@@ -9,9 +9,10 @@ use std::time::Duration;
 use autark_common::theme;
 use gtk::glib;
 use gtk::prelude::*;
+use zbus::OwnedObjectPath;
 
 use crate::bluez::{self, Ask, Snapshot};
-use crate::{bus, icon, ui};
+use crate::{bus, icon, privileged, ui};
 
 /// A pairing under way, started here.
 struct Pairing {
@@ -249,7 +250,7 @@ impl Bluetooth {
             let this = self.clone();
             move |button| {
                 let again = this.clone();
-                crate::privileged::apply(
+                privileged::apply(
                     button,
                     "turn Bluetooth on",
                     &["service", "enable", "bluetooth"],
@@ -313,7 +314,7 @@ impl Bluetooth {
                 );
             });
         });
-        power.update_property(&[gtk::accessible::Property::Label("Bluetooth")]);
+        ui::name(&power, "Bluetooth");
         power.set_widget_name("bt:power");
         let name = if adapter.alias.is_empty() {
             "this laptop".to_owned()
@@ -360,39 +361,20 @@ impl Bluetooth {
             );
             action.set_sensitive(!busy);
             action.set_widget_name(&format!("bt:connect:{}", device.path));
+            ui::name(
+                &action,
+                &format!(
+                    "{} {}",
+                    if connected { "Disconnect" } else { "Connect" },
+                    device.name
+                ),
+            );
             line.append(&action);
-            let bluetooth = self.clone();
-            let (path, adapter_path) = (device.path.clone(), adapter.path.clone());
-            let forget = ui::button("Forget", move |_| {
-                let (bluetooth, path, adapter_path) =
-                    (bluetooth.clone(), path.clone(), adapter_path.clone());
-                glib::spawn_future_local(async move {
-                    let Some(connection) = bluetooth.connection() else {
-                        return;
-                    };
-                    let result = async {
-                        bluez::AdapterProxy::builder(&connection)
-                            .path(adapter_path)
-                            .build()
-                            .await?
-                            .remove_device(&path)
-                            .await
-                    };
-                    bluetooth.report(
-                        result
-                            .await
-                            .err()
-                            .map(|error| bus::message(error, bluez::DAEMON)),
-                    );
-                });
-            });
-            forget.add_css_class("danger");
-            forget.set_widget_name(&format!("bt:forget:{}", device.path));
-            forget.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Forget {}",
-                device.name
-            ))]);
-            line.append(&forget);
+            line.append(&self.forget_button(
+                adapter.path.clone(),
+                device.path.clone(),
+                &device.name,
+            ));
             group.append(&line);
         }
         if snapshot.mine.is_empty() {
@@ -429,15 +411,13 @@ impl Bluetooth {
             });
             action.set_sensitive(!waiting);
             action.set_widget_name(&format!("bt:pair:{}", device.path));
-            action.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{label} {}",
-                device.name
-            ))]);
+            ui::name(&action, &format!("{label} {}", device.name));
             if this.is_some() {
                 let bluetooth = self.clone();
                 let path = device.path.to_string();
                 let cancel = ui::button("Cancel", move |_| bluetooth.cancel_pairing(path.clone()));
                 cancel.set_widget_name(&format!("bt:cancel:{}", device.path));
+                ui::name(&cancel, &format!("Cancel pairing {}", device.name));
                 line.append(&cancel);
             }
             line.append(&action);
@@ -458,6 +438,55 @@ impl Bluetooth {
         });
         self.lists
             .append(&ui::section("Nearby", Some(&aside), &group));
+    }
+
+    /// Forget, for a paired device.
+    fn forget_button(
+        self: &Rc<Self>,
+        adapter: OwnedObjectPath,
+        device: OwnedObjectPath,
+        name: &str,
+    ) -> gtk::Button {
+        let bluetooth = self.clone();
+        let widget_name = format!("bt:forget:{device}");
+        let called = name.to_owned();
+        let forget = ui::button("Forget", move |button| {
+            let (bluetooth, adapter, device) = (bluetooth.clone(), adapter.clone(), device.clone());
+            privileged::confirm(
+                button,
+                &format!("Forget {called}?"),
+                "It is disconnected and unpaired. To use it again you have to pair it again.",
+                "Forget",
+                move || bluetooth.forget(adapter, device),
+            );
+        });
+        forget.add_css_class("danger");
+        forget.set_widget_name(&widget_name);
+        ui::name(&forget, &format!("Forget {name}"));
+        forget
+    }
+
+    fn forget(self: &Rc<Self>, adapter: OwnedObjectPath, device: OwnedObjectPath) {
+        let bluetooth = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(connection) = bluetooth.connection() else {
+                return;
+            };
+            let result = async {
+                bluez::AdapterProxy::builder(&connection)
+                    .path(adapter)
+                    .build()
+                    .await?
+                    .remove_device(&device)
+                    .await
+            };
+            bluetooth.report(
+                result
+                    .await
+                    .err()
+                    .map(|error| bus::message(error, bluez::DAEMON)),
+            );
+        });
     }
 
     fn connect(self: &Rc<Self>, path: String, on: bool) {
@@ -662,4 +691,38 @@ fn texts(title: &str, note: &str) -> gtk::Box {
     note.set_wrap(true);
     column.append(&note);
     column
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn forgetting_a_device_asks_first() {
+        gtk::init().expect("a display");
+        let bluetooth = Rc::new(Bluetooth {
+            connection: RefCell::default(),
+            snapshot: RefCell::default(),
+            agent: Cell::new(false),
+            top: ui::group(),
+            lists: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            status: ui::note(""),
+            pairing: RefCell::default(),
+            busy: RefCell::default(),
+            later: ui::Debounce::default(),
+            shown: Cell::new(false),
+            drawn: Cell::new(false),
+        });
+        let path = |path: &str| OwnedObjectPath::try_from(path).unwrap();
+        bluetooth
+            .forget_button(
+                path("/org/bluez/hci0"),
+                path("/org/bluez/hci0/dev_1"),
+                "Buds",
+            )
+            .emit_clicked();
+        let (title, ..) = crate::privileged::take_question().expect("a question");
+        assert_eq!(title, "Forget Buds?");
+    }
 }

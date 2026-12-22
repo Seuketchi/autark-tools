@@ -10,6 +10,7 @@ use gtk::prelude::*;
 use super::state::play_icon;
 use crate::island::pages::music::{cover_path, load_cover};
 use crate::mpris::{self, Command, Summary};
+use crate::speak;
 
 pub struct Strip {
     pub widget: gtk::Box,
@@ -56,7 +57,9 @@ impl Strip {
         text.append(&title);
         text.append(&artist);
         let play = round(play_icon(false), "Play");
+        speak::name(&play, "Play");
         let next = round("lucide-skip-forward-symbolic", "Next");
+        speak::name(&next, "Next track");
 
         let widget = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         widget.add_css_class("control-strip");
@@ -107,8 +110,9 @@ impl Strip {
         self.artist.set_label(&summary.artist);
         self.artist.set_visible(!summary.artist.is_empty());
         self.play.set_icon_name(play_icon(summary.playing));
-        self.play
-            .set_tooltip_text(Some(if summary.playing { "Pause" } else { "Play" }));
+        let play = if summary.playing { "Pause" } else { "Play" };
+        self.play.set_tooltip_text(Some(play));
+        speak::name(&self.play, play);
         self.play.set_sensitive(summary.can_control);
         self.next.set_sensitive(summary.can_next);
         if self.open.get() {

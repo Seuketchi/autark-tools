@@ -184,6 +184,218 @@ pub fn describe_binding(binding: &str) -> String {
         .join(", ")
 }
 
+/// A binding's keys in one canonical form, so two spellings of the same keys compare equal: modifiers under one name
+/// each (`<win>` and `<logo>` are `<super>`, `<control>` is `<ctrl>`), keys in capitals, and the order ignored
+/// (`<shift> <super> KEY_3` is `<super> <shift> KEY_3`).
+pub fn canonical_binding(binding: &str) -> String {
+    let mut parts: Vec<String> = binding
+        .split_whitespace()
+        .map(
+            |part| match part.strip_prefix('<').and_then(|p| p.strip_suffix('>')) {
+                Some(modifier) => match modifier.to_lowercase().as_str() {
+                    "win" | "logo" | "super" => "<super>".to_owned(),
+                    "control" | "ctrl" => "<ctrl>".to_owned(),
+                    other => format!("<{other}>"),
+                },
+                None => part.to_uppercase(),
+            },
+        )
+        .collect();
+    parts.sort();
+    parts.join(" ")
+}
+
+/// The binding options a `[command]` section's key can be: `binding_x`, `repeatable_binding_x`, `always_binding_x`.
+fn command_binding_name(key: &str) -> Option<&str> {
+    ["binding_", "repeatable_binding_", "always_binding_"]
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+}
+
+/// Something that already uses a set of keys.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Clash {
+    /// `section/key` of the option that holds the keys.
+    pub option: String,
+    /// What the option is set to now, every alternative.
+    pub keys: String,
+    /// What has the keys, as a name: "Files".
+    pub owner: String,
+    /// What the keys do, as a phrase after "already": "opens Files".
+    pub does: String,
+    /// For a `[command]` binding, the command it runs. `None` is one of Wayfire's own.
+    pub command: Option<String>,
+}
+
+impl Clash {
+    /// What the option is set to once these keys are taken out of it: the other alternatives, or `none`.
+    pub fn without(&self, binding: &str) -> String {
+        let taken = canonical_binding(binding);
+        let rest: Vec<&str> = self
+            .keys
+            .split('|')
+            .map(str::trim)
+            .filter(|alternative| {
+                !alternative.is_empty() && canonical_binding(alternative) != taken
+            })
+            .collect();
+        if rest.is_empty() {
+            "none".to_owned()
+        } else {
+            rest.join(" | ")
+        }
+    }
+}
+
+/// The first binding in `ini` that has `binding`'s keys, whatever order their modifiers are written in. `own` is the
+/// `[command]` name being set (`autark_files` for `binding_autark_files`), which is not a clash with itself.
+pub fn find_clash(ini: &Ini, binding: &str, own: Option<&str>) -> Option<Clash> {
+    let wanted = canonical_binding(binding);
+    let entries = ini.entries();
+    for (section, key, value) in &entries {
+        let command_name = if section == "command" {
+            command_binding_name(key)
+        } else {
+            None
+        };
+        let is_binding = value != "none"
+            && (value.contains("KEY_") || value.contains("BTN_") || value.starts_with('<'));
+        if !is_binding || (section == "command" && command_name.is_none()) {
+            continue;
+        }
+        if command_name.is_some() && command_name == own {
+            continue;
+        }
+        if !value.split('|').any(|alt| canonical_binding(alt) == wanted) {
+            continue;
+        }
+        let (owner, does, command) = match command_name {
+            Some(name) => {
+                let command = entries
+                    .iter()
+                    .find(|(s, k, _)| s == "command" && k.strip_prefix("command_") == Some(name))
+                    .map(|(.., command)| command.clone());
+                match command {
+                    Some(command) => {
+                        let (owner, does) = describe_use(&command);
+                        (owner, does, Some(command))
+                    }
+                    None => (
+                        name.to_owned(),
+                        format!("is set in wayfire.ini as {name}"),
+                        None,
+                    ),
+                }
+            }
+            None => {
+                let what = key.replace('_', " ");
+                (
+                    format!("Wayfire's “{what}”"),
+                    format!("belongs to Wayfire's “{what}” ({section})"),
+                    None,
+                )
+            }
+        };
+        return Some(Clash {
+            option: format!("{section}/{key}"),
+            keys: value.clone(),
+            owner,
+            does,
+            command,
+        });
+    }
+    None
+}
+
+/// What a `[command]` command is, as a name ("Files"), and what it does, as a phrase ("opens Files").
+pub fn describe_use(command: &str) -> (String, String) {
+    let mut words: Vec<&str> = command.split_whitespace().collect();
+    let base = |word: &str| word.rsplit('/').next().unwrap_or(word).to_owned();
+    // `autark-launch --app <id> -- <program> ...` is the program. Without the `--` there is no program to name.
+    if words.first().is_some_and(|w| base(w) == "autark-launch") {
+        match words.iter().position(|w| *w == "--") {
+            Some(dashes) => {
+                words.drain(..=dashes);
+            }
+            None => return ("A command".to_owned(), "runs a command".to_owned()),
+        }
+    }
+    let Some(program) = words.first() else {
+        return ("A command".to_owned(), "runs a command".to_owned());
+    };
+    let program = base(program);
+    let args = &words[1..];
+    let opens = |name: &str, what: &str| (name.to_owned(), format!("opens {what}"));
+    let does = |name: &str, what: &str| (name.to_owned(), what.to_owned());
+    match (program.as_str(), args) {
+        ("autark-launcher", []) | ("autark-launcher", ["--daemon"]) => {
+            opens("The launcher", "the launcher")
+        }
+        ("autark-launcher", ["--apps"]) => opens("All apps", "all apps"),
+        ("autark-launcher", ["--clipboard"]) => opens("Clipboard history", "clipboard history"),
+        ("autark-shot", ["screen"]) => does("Screenshot", "takes a screenshot of the screen"),
+        ("autark-shot", ["area"]) => does(
+            "Screenshot of an area",
+            "takes a screenshot of an area or window",
+        ),
+        ("autark-shot", ["options"]) => opens("Screenshot options", "screenshot options"),
+        ("autark-shot", ["record", "area", ..]) => does("Area recording", "records an area"),
+        ("autark-shot", ["record", ..]) => does("Screen recording", "records the screen"),
+        ("autark-lock", _) => does("Lock screen", "locks the screen"),
+        ("wlogout", _) => does("Log out", "logs out"),
+        ("autark-monitor", ["--force-quit"]) => does("Force quit", "force quits"),
+        ("autark-monitor", _) => opens("Activity", "Activity"),
+        ("autark-showdesktop", _) => does("Show desktop", "shows the desktop"),
+        ("autark-switcher", _) => does("The window switcher", "switches windows"),
+        ("autark-osd", rest) if !rest.is_empty() => {
+            let phrase = match rest {
+                ["volume", "up"] => "raises the volume".to_owned(),
+                ["volume", "down"] => "lowers the volume".to_owned(),
+                ["volume", "mute"] => "mutes the sound".to_owned(),
+                ["brightness", "up"] => "raises the screen brightness".to_owned(),
+                ["brightness", "down"] => "lowers the screen brightness".to_owned(),
+                ["mic", "mute"] => "mutes the microphone".to_owned(),
+                ["screens"] => "switches between screens".to_owned(),
+                ["touchpad"] => "turns the touchpad on or off".to_owned(),
+                ["bluetooth"] => "turns Bluetooth on or off".to_owned(),
+                other => format!("shows {} on screen", other.join(" ")),
+            };
+            (capitalised_first(&phrase), phrase)
+        }
+        ("gdbus", rest) if rest.iter().any(|w| w.ends_with("Island1.Open")) => match rest.last() {
+            Some(page) => {
+                let page = page.trim_matches('\'');
+                opens(
+                    &format!("The Island's {page} page"),
+                    &format!("the Island's {page} page"),
+                )
+            }
+            None => opens("The Island", "the Island"),
+        },
+        ("gdbus", rest) if rest.iter().any(|w| w.ends_with("Notifications1.Toggle")) => {
+            opens("The notification centre", "the notification centre")
+        }
+        ("autark-calc", _) => opens("Calculator", "Calculator"),
+        ("autark-keys", _) => opens("Shortcuts", "Shortcuts"),
+        ("autark-hw", _) => opens("Hardware", "Hardware"),
+        (other, _) => match other.strip_prefix("autark-") {
+            Some(app) if !app.is_empty() => {
+                let app = capitalised(app);
+                opens(&app, &app)
+            }
+            _ => (other.to_owned(), format!("runs {other}")),
+        },
+    }
+}
+
+fn capitalised_first(text: &str) -> String {
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
 fn describe_key(token: &str) -> String {
     if let Some(modifier) = token.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
         return match modifier {
@@ -256,18 +468,42 @@ impl Ini {
         line.split_once('=').map(|(key, _)| key.trim())
     }
 
-    /// The keys set in a section, in order.
-    pub fn keys(&self, section: &str) -> Vec<String> {
-        let mut inside = false;
-        let mut keys = Vec::new();
-        for line in &self.lines {
+    /// Every option as (section, key, value), in file order. A value that runs over several lines (a trailing `\`) is
+    /// joined into one, and comments are cut off, as `list` reads them.
+    pub fn entries(&self) -> Vec<(String, String, String)> {
+        let mut section = "";
+        let mut entries = Vec::new();
+        let mut index = 0;
+        while index < self.lines.len() {
+            let line = &self.lines[index];
+            index += 1;
             if let Some(name) = Self::section_of(line) {
-                inside = name == section;
-            } else if inside && let Some(key) = Self::key_of(line) {
-                keys.push(key.to_owned());
+                section = name;
+                continue;
             }
+            let Some(key) = Self::key_of(line) else {
+                continue;
+            };
+            let mut value = Self::code(line)
+                .split_once('=')
+                .map_or("", |(_, v)| v)
+                .to_owned();
+            let mut last = Self::code(line);
+            while last.trim_end().ends_with('\\') && index < self.lines.len() {
+                last = Self::code(&self.lines[index]);
+                value.push(' ');
+                value.push_str(last);
+                index += 1;
+            }
+            let words: Vec<&str> = value
+                .split_whitespace()
+                .filter(|word| *word != "\\")
+                .map(|word| word.trim_end_matches('\\'))
+                .filter(|word| !word.is_empty())
+                .collect();
+            entries.push((section.to_owned(), key.to_owned(), words.join(" ")));
         }
-        keys
+        entries
     }
 
     pub fn get(&self, section: &str, key: &str) -> Option<String> {
@@ -638,6 +874,250 @@ mod tests {
         assert_eq!(describe_binding("<alt> KEY_ESC"), "Alt + Esc");
         assert_eq!(describe_binding("none"), "Not set");
         assert_eq!(describe_binding(""), "Not set");
+    }
+
+    fn describe_command(command: &str) -> String {
+        describe_use(command).1
+    }
+
+    const KEYS: &str = "[command]
+binding_autark_files = <super> KEY_E
+command_autark_files = autark-launch --app autark-files -- /home/ada/autark-tools/target/release/autark-files
+binding_launcher = <super> KEY_SPACE
+command_launcher = autark-launcher
+binding_autark_shot_screen = <super> <shift> KEY_3 # screenshot
+command_autark_shot_screen = autark-shot screen
+binding_off = none
+command_off = autark-lock
+[grid]
+slot_l = <super> KEY_LEFT | <super> KEY_KP4
+[wm-actions]
+toggle_fullscreen = <win> KEY_F
+";
+
+    #[test]
+    fn a_taken_binding_names_what_it_does() {
+        let ini = Ini::parse(KEYS);
+        let clash = find_clash(&ini, "<super> KEY_E", Some("launcher")).unwrap();
+        assert_eq!(clash.does, "opens Files");
+        assert_eq!(clash.option, "command/binding_autark_files");
+        assert_eq!(clash.owner, "Files");
+        assert!(clash.command.is_some());
+        assert_eq!(
+            find_clash(&ini, "<super> KEY_F", None).unwrap().does,
+            "belongs to Wayfire's “toggle fullscreen” (wm-actions)",
+            "<win> is <super>"
+        );
+        assert_eq!(
+            find_clash(&ini, "<super> KEY_F", None).unwrap().command,
+            None
+        );
+        assert_eq!(find_clash(&ini, "<super> KEY_J", None), None);
+        assert_eq!(
+            find_clash(&ini, "<super> KEY_SPACE", Some("launcher")),
+            None,
+            "a shortcut doesn't clash with itself"
+        );
+    }
+
+    #[test]
+    fn the_order_of_modifiers_is_ignored() {
+        let ini = Ini::parse(KEYS);
+        for binding in [
+            "<shift> <super> KEY_3",
+            "<super> <shift> KEY_3",
+            "<SHIFT> <Win> KEY_3",
+        ] {
+            let clash = find_clash(&ini, binding, None).unwrap();
+            assert_eq!(clash.does, "takes a screenshot of the screen", "{binding}");
+        }
+        assert_eq!(
+            canonical_binding("<ctrl> <alt> <super> KEY_T"),
+            canonical_binding("<super> <control> <alt> KEY_t")
+        );
+        assert_ne!(
+            canonical_binding("<alt> KEY_T"),
+            canonical_binding("<ctrl> KEY_T")
+        );
+    }
+
+    #[test]
+    fn one_alternative_of_a_list_clashes_and_is_the_one_taken_out() {
+        let ini = Ini::parse(KEYS);
+        let clash = find_clash(&ini, "<super> KEY_KP4", None).unwrap();
+        assert_eq!(clash.option, "grid/slot_l");
+        assert_eq!(clash.without("<super> KEY_KP4"), "<super> KEY_LEFT");
+        let only = find_clash(&ini, "<super> KEY_E", None).unwrap();
+        assert_eq!(only.without("<super> KEY_E"), "none");
+    }
+
+    const CONTINUED: &str = "[command]
+binding_autark_files = <super> KEY_E \\
+    | <alt> KEY_F # Files
+command_autark_files = autark-launch --app autark-files -- autark-files
+[grid]
+slot_l = <super> KEY_LEFT | \\
+  <super> KEY_KP4 \\
+  | <ctrl> KEY_KP4
+restore = <super> KEY_DOWN
+";
+
+    #[test]
+    fn a_binding_over_several_lines_is_one_value() {
+        let ini = Ini::parse(CONTINUED);
+        let entries = ini.entries();
+        assert!(entries.contains(&(
+            "command".to_owned(),
+            "binding_autark_files".to_owned(),
+            "<super> KEY_E | <alt> KEY_F".to_owned()
+        )));
+        assert!(entries.contains(&(
+            "grid".to_owned(),
+            "slot_l".to_owned(),
+            "<super> KEY_LEFT | <super> KEY_KP4 | <ctrl> KEY_KP4".to_owned()
+        )));
+        assert!(
+            entries
+                .iter()
+                .any(|(_, key, value)| key == "restore" && value == "<super> KEY_DOWN")
+        );
+        // An alternative on a continuation line clashes, and is the one taken out.
+        let clash = find_clash(&ini, "<alt> KEY_F", None).unwrap();
+        assert_eq!(clash.does, "opens Files");
+        assert_eq!(clash.without("<alt> KEY_F"), "<super> KEY_E");
+        let clash = find_clash(&ini, "<ctrl> KEY_KP4", None).unwrap();
+        assert_eq!(
+            clash.without("<ctrl> KEY_KP4"),
+            "<super> KEY_LEFT | <super> KEY_KP4"
+        );
+    }
+
+    /// The whole of what Replace writes: the other option without these keys, then the new binding.
+    fn replace_in(path: &std::path::Path, own: &str, command: &str, binding: &str) -> Clash {
+        let ini = Ini::parse(&std::fs::read_to_string(path).unwrap());
+        let clash = find_clash(&ini, binding, Some(own)).unwrap();
+        write_in(
+            path,
+            &[
+                (clash.option.as_str(), clash.without(binding)),
+                (&format!("command/binding_{own}"), binding.to_owned()),
+                (&format!("command/command_{own}"), command.to_owned()),
+            ],
+        )
+        .unwrap();
+        clash
+    }
+
+    #[test]
+    fn replacing_a_continued_binding_leaves_a_whole_file() {
+        let dir =
+            std::env::temp_dir().join(format!("autark-wayfire-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("wayfire.ini");
+        let launcher = "binding_launcher = <super> KEY_SPACE\ncommand_launcher = autark-launcher\n";
+        std::fs::write(&file, format!("{CONTINUED}{launcher}")).unwrap();
+
+        // Taking one alternative of a list over three lines leaves the others, on one line, no `\\`.
+        replace_in(&file, "launcher", "autark-launcher", "<super> KEY_KP4");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("slot_l = <super> KEY_LEFT | <ctrl> KEY_KP4\nrestore"),
+            "{text}"
+        );
+        assert!(
+            text.contains("binding_launcher = <super> KEY_KP4\n"),
+            "{text}"
+        );
+        assert!(!text.contains("KEY_KP4 \\"), "{text}");
+
+        // Taking the first alternative of a command binding that continues leaves the second, and no stray line.
+        replace_in(&file, "launcher", "autark-launcher", "<super> KEY_E");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("binding_autark_files = <alt> KEY_F # Files\ncommand_autark_files"),
+            "{text}"
+        );
+        assert!(!text.contains("\\\n    |"), "{text}");
+
+        // Taking the last one turns the option off.
+        replace_in(&file, "launcher", "autark-launcher", "<alt> KEY_F");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("binding_autark_files = none # Files\ncommand_autark_files"),
+            "{text}"
+        );
+        assert!(text.contains("binding_launcher = <alt> KEY_F\n"), "{text}");
+
+        // Every line of the file is still a section, a key, a comment or blank.
+        for line in text.lines() {
+            assert!(
+                !line.trim_end().ends_with('\\'),
+                "dangling continuation: {line:?} in {text}"
+            );
+        }
+        let ini = Ini::parse(&text);
+        assert_eq!(
+            ini.get("command", "binding_launcher").as_deref(),
+            Some("<alt> KEY_F")
+        );
+        assert_eq!(
+            ini.get("grid", "restore").as_deref(),
+            Some("<super> KEY_DOWN")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_read_as_what_they_do() {
+        let use_of = |command: &str| describe_use(command);
+        assert_eq!(
+            use_of("autark-osd volume up"),
+            ("Raises the volume".into(), "raises the volume".into())
+        );
+        assert_eq!(
+            describe_command("autark-osd volume down"),
+            "lowers the volume"
+        );
+        assert_eq!(
+            describe_command("autark-osd mic mute"),
+            "mutes the microphone"
+        );
+        assert_eq!(
+            describe_command("autark-shot record area"),
+            "records an area"
+        );
+        assert_eq!(
+            describe_command("/home/ada/autark-tools/target/release/autark-shot record"),
+            "records the screen"
+        );
+        assert_eq!(
+            use_of("autark-launch --app autark-files -- autark-files").0,
+            "Files"
+        );
+        // No program after the launch wrapper: nothing to call by name.
+        assert_eq!(
+            describe_command("autark-launch --app autark-files"),
+            "runs a command"
+        );
+        assert_eq!(describe_command("autark-launch"), "runs a command");
+    }
+
+    #[test]
+    fn an_unset_binding_takes_nothing() {
+        let ini = Ini::parse(KEYS);
+        assert_eq!(find_clash(&ini, "none", None), None);
+        assert_eq!(describe_command("autark-lock"), "locks the screen");
+        assert_eq!(
+            describe_command(
+                "gdbus call --session --dest org.autark.Island1 --object-path /org/autark/Island --method org.autark.Island1.Open 'music'"
+            ),
+            "opens the Island's music page"
+        );
+        assert_eq!(
+            describe_command("autark-launch --app autark-notes -- autark-notes"),
+            "opens Notes"
+        );
     }
 
     #[test]

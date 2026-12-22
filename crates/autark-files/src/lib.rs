@@ -5,6 +5,7 @@
 //! the context menu from their items (`menus.rs`). Another app can open the same window to have a file
 //! chosen: see `picker`.
 
+mod clash;
 mod code;
 mod drives;
 mod edit;
@@ -27,6 +28,7 @@ mod quicklook;
 mod recents;
 mod search;
 mod sidebar;
+mod speak;
 mod state;
 mod templates;
 mod thumbnails;

@@ -86,6 +86,7 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
             }
         });
         name_field.set_placeholder_text(Some(&account.name));
+        ui::name(&name_field, &format!("Full name of {}", account.name));
         group.append(&ui::row(
             "Full name",
             Some(&format!("Login name: {}", account.name)),
@@ -114,6 +115,7 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
             }
         });
         admin_slot.set(&admin);
+        ui::name(&admin, &format!("{} is an administrator", account.name));
         admin.set_sensitive(!yours);
         group.append(&ui::row(
             "Administrator",
@@ -161,6 +163,7 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
             }
         });
         shell_slot.set(&shell);
+        ui::name(&shell, &format!("Shell for {}", account.name));
         group.append(&ui::row("Shell", None, &shell));
 
         group.append(&ui::row("Home folder", None, &ui::value(&account.home)));
@@ -171,7 +174,7 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
                 let _ = button.activate_action("win.show-pane", Some(&"lock".to_variant()));
             }));
         } else {
-            actions.append(&ui::button("Set a new password…", {
+            let password = ui::button("Set a new password…", {
                 let (name, status) = (account.name.clone(), status.clone());
                 move |button| {
                     let (name, status) = (name.clone(), status.clone());
@@ -202,19 +205,50 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
                         },
                     );
                 }
-            }));
-            actions.append(&ui::button("Remove account…", {
-                let (name, status, refresh) = (account.name.clone(), status.clone(), refresh.clone());
+            });
+            ui::name(
+                &password,
+                &format!("Set a new password for {}", account.name),
+            );
+            actions.append(&password);
+            let remove = ui::button("Remove account…", {
+                let (name, status, refresh) =
+                    (account.name.clone(), status.clone(), refresh.clone());
                 move |button| {
                     let (name, status, refresh) = (name.clone(), status.clone(), refresh.clone());
                     let parent = button.root().and_downcast::<gtk::Window>();
-                    form(parent.as_ref(), &format!("Remove {name}?"), "Their login stops working at once. This can't be undone if you also delete their files.", &[], Some(("Also delete their home folder and files", false)), "Remove", move |_, remove_home| {
-                        let refresh = refresh.clone();
-                        privileged::apply(&status.clone(), "remove the account", &["user-remove", &name, if remove_home { "remove-home" } else { "keep-home" }], None, &status, move |_| refresh());
-                        Ok(())
-                    });
+                    form(
+                        parent.as_ref(),
+                        &format!("Remove {name}?"),
+                        "Their login stops working at once. This can't be undone if you also delete their files.",
+                        &[],
+                        Some(("Also delete their home folder and files", false)),
+                        "Remove",
+                        move |_, remove_home| {
+                            let refresh = refresh.clone();
+                            privileged::apply(
+                                &status.clone(),
+                                "remove the account",
+                                &[
+                                    "user-remove",
+                                    &name,
+                                    if remove_home {
+                                        "remove-home"
+                                    } else {
+                                        "keep-home"
+                                    },
+                                ],
+                                None,
+                                &status,
+                                move |_| refresh(),
+                            );
+                            Ok(())
+                        },
+                    );
                 }
-            }));
+            });
+            ui::name(&remove, &format!("Remove the account {}", account.name));
+            actions.append(&remove);
         }
         group.append(&ui::row("Password and account", None, &actions));
         body.append(&ui::section(
@@ -299,6 +333,8 @@ fn fill(body: &gtk::Box, status: &gtk::Label) {
         }
     });
     add.set_halign(gtk::Align::Start);
+    // The page's gap, not the card's edge: it sits under the account cards in `body`, which has no spacing (V30).
+    add.set_margin_top(18);
     body.append(&add);
 }
 
@@ -353,11 +389,13 @@ fn form(
         if *hidden {
             let entry = gtk::PasswordEntry::builder().show_peek_icon(true).build();
             entry.add_css_class("field");
+            ui::name(&entry, label);
             line.append(&entry);
             entries.push(entry.upcast());
         } else {
             let entry = gtk::Entry::new();
             entry.add_css_class("field");
+            ui::name(&entry, label);
             line.append(&entry);
             entries.push(entry.upcast());
         }

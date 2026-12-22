@@ -211,9 +211,14 @@ pub fn require_rules(entries: &[Entry], folders: &[PathBuf]) -> Result<(), Strin
 
 /// Where the contract is read from.
 pub fn folders(home: &Path) -> Vec<PathBuf> {
+    folders_under(Path::new("/"), home)
+}
+
+/// [`folders`] with the system's two folders looked for under `root`, so a test reads none of the machine's own rules.
+pub(crate) fn folders_under(root: &Path, home: &Path) -> Vec<PathBuf> {
     vec![
-        PathBuf::from("/usr/share/autark/reclaim.d"),
-        PathBuf::from("/etc/autark/reclaim.d"),
+        root.join("usr/share/autark/reclaim.d"),
+        root.join("etc/autark/reclaim.d"),
         home.join(".config/autark/reclaim.d"),
     ]
 }

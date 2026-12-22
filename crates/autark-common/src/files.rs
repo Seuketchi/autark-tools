@@ -379,6 +379,9 @@ fn copy_node(from: &Path, to: &Path, tracker: &mut Tracker, made: &mut bool) -> 
             std::fs::Permissions::from_mode(metadata.mode() & 0o7777),
         ))?;
         if let Ok(folder) = std::fs::File::open(to) {
+            if let Ok(origin) = std::fs::File::open(from) {
+                copy_attributes(&origin, &folder);
+            }
             copy_time(&metadata, &folder);
             let _ = folder.sync_all();
         }
@@ -405,7 +408,6 @@ fn copy_file(
     tracker: &mut Tracker,
     made: &mut bool,
 ) -> io::Result<()> {
-    use std::io::{Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
 
     // Linux's O_NONBLOCK and O_NOFOLLOW (the second differs between architectures). A file that
@@ -416,7 +418,7 @@ fn copy_file(
     #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
     const O_NOFOLLOW: i32 = 0o400000;
 
-    let mut source = std::fs::OpenOptions::new()
+    let source = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NONBLOCK | O_NOFOLLOW)
         .open(from)?;
@@ -428,25 +430,16 @@ fn copy_file(
         tracker.skipped.push(from.to_owned());
         return Ok(());
     }
-    let mut target = std::fs::OpenOptions::new()
+    let target = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(to)?;
     *made = true;
     let result = (|| {
-        let mut buffer = vec![0; 256 * 1024];
-        loop {
-            tracker.check()?;
-            let read = match source.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            target.write_all(&buffer[..read])?;
-            tracker.advance(read as u64);
-        }
+        copy_data(&source, &target, metadata.len(), true, tracker)?;
+        // Before the permissions: a file that isn't ours to write may lose the right to set these.
+        copy_attributes(&source, &target);
         ignore_unsupported(
             target.set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o7777)),
         )?;
@@ -464,6 +457,162 @@ fn copy_file(
             let _ = std::fs::remove_file(to);
             Err(error)
         }
+    }
+}
+
+/// The biggest piece copied between two checks for a cancel (and two progress reports).
+const CHUNK: usize = 256 * 1024;
+
+/// Writes the contents of `source`, `length` bytes long, into the empty `target`. Only the parts that hold data are
+/// copied, so a sparse file (a disk image, a database with room kept) stays as small as it was and is copied at the
+/// speed of what it holds; the holes are left in the copy, which is made the same length, and count as done in the
+/// progress at once (the totals are the sizes the files say). The kernel moves the bytes itself (`copy_file_range`,
+/// a reflink on a disk that has them); where it can't (another kind of disk, a file it won't take, or `kernel`
+/// unset), a plain read and write does it, from the same place.
+///
+/// A file that says it is empty and isn't (`/proc` and `/sys` files) is read to its end. One that got shorter while
+/// it was copied makes a copy of the length it has now, not one padded with zeros.
+fn copy_data(
+    source: &std::fs::File,
+    target: &std::fs::File,
+    length: u64,
+    mut kernel: bool,
+    tracker: &mut Tracker,
+) -> io::Result<()> {
+    use rustix::fs::{SeekFrom, seek};
+
+    if length == 0 {
+        let mut at = 0;
+        loop {
+            tracker.check()?;
+            let copied = copy_by_hand(source, target, at, CHUNK)?;
+            if copied == 0 {
+                return Ok(());
+            }
+            at += copied as u64;
+            tracker.advance(copied as u64);
+        }
+    }
+    let mut at = 0;
+    'pieces: while at < length {
+        tracker.check()?;
+        // The next piece with data in it, and where its hole starts. A disk that can't tell (EINVAL) is treated as
+        // one piece with everything in it; no more data (ENXIO) means the rest is one hole.
+        let (start, end) = match seek(source, SeekFrom::Data(at)) {
+            Ok(start) => match seek(source, SeekFrom::Hole(start)) {
+                Ok(end) => (start.min(length), end.min(length)),
+                Err(_) => (start.min(length), length),
+            },
+            Err(rustix::io::Errno::NXIO) => break,
+            Err(_) => (at, length),
+        };
+        if start > at {
+            tracker.advance(start - at);
+        }
+        let mut done = start;
+        while done < end {
+            tracker.check()?;
+            let want = (end - done).min(CHUNK as u64) as usize;
+            let copied = if kernel {
+                match copy_range(source, target, done, want) {
+                    Ok(copied) => Some(copied),
+                    // Not something the kernel will do here: do it by hand, from here on.
+                    Err(_) => {
+                        kernel = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let copied = match copied {
+                Some(copied) => copied,
+                None => copy_by_hand(source, target, done, want)?,
+            };
+            if copied == 0 {
+                // The source got shorter while it was copied.
+                break 'pieces;
+            }
+            done += copied as u64;
+            tracker.advance(copied as u64);
+        }
+        at = end;
+    }
+    // What is left after the last piece is a hole, as long as the file still reaches that far.
+    let now = source
+        .metadata()
+        .map_or(length, |metadata| metadata.len().min(length));
+    if length > at {
+        tracker.advance(length - at);
+    }
+    target.set_len(now)
+}
+
+/// One `copy_file_range` of up to `want` bytes at `at` in both files; how many it moved.
+fn copy_range(
+    source: &std::fs::File,
+    target: &std::fs::File,
+    at: u64,
+    want: usize,
+) -> io::Result<usize> {
+    let (mut from, mut to) = (at, at);
+    loop {
+        match rustix::fs::copy_file_range(source, Some(&mut from), target, Some(&mut to), want) {
+            Err(rustix::io::Errno::INTR) => (from, to) = (at, at),
+            result => return result.map_err(io::Error::from),
+        }
+    }
+}
+
+/// The same with a read and a write.
+fn copy_by_hand(
+    source: &std::fs::File,
+    target: &std::fs::File,
+    at: u64,
+    want: usize,
+) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+
+    let mut buffer = vec![0; want.min(256 * 1024)];
+    loop {
+        match source.read_at(&mut buffer, at) {
+            Ok(0) => return Ok(0),
+            Ok(read) => {
+                target.write_all_at(&buffer[..read], at)?;
+                return Ok(read);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Gives `to` the extended attributes of `from` (where a download came from, tags, ACLs, capabilities…). One that
+/// the disk or the user can't set (a disk with no attributes, `security.*` and `trusted.*` for another user) is
+/// left out: the copy is still a copy.
+fn copy_attributes(from: &impl std::os::fd::AsFd, to: &impl std::os::fd::AsFd) {
+    let Ok(size) = rustix::fs::flistxattr_query(from) else {
+        return;
+    };
+    if size == 0 {
+        return;
+    }
+    let mut names = vec![0u8; size + 4096];
+    let Ok(size) = rustix::fs::flistxattr(from, &mut names[..]) else {
+        return;
+    };
+    for name in names[..size]
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        let mut value = vec![0u8; rustix::fs::fgetxattr_query(from, &name).unwrap_or(0) + 256];
+        let Ok(length) = rustix::fs::fgetxattr(from, &name, &mut value[..]) else {
+            continue;
+        };
+        let _ = rustix::fs::fsetxattr(to, &name, &value[..length], rustix::fs::XattrFlags::empty());
     }
 }
 
@@ -1014,6 +1163,135 @@ mod tests {
         dir
     }
 
+    fn attribute(path: &Path, name: &str) -> Option<Vec<u8>> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut value = [0u8; 256];
+        let length = rustix::fs::fgetxattr(&file, name, &mut value[..]).ok()?;
+        Some(value[..length].to_vec())
+    }
+
+    /// Sets an attribute, or says the disk the tests run on can't hold one (the test is then no test).
+    fn set_attribute(path: &Path, name: &str, value: &[u8]) -> bool {
+        let file = std::fs::File::open(path).unwrap();
+        rustix::fs::fsetxattr(&file, name, value, rustix::fs::XattrFlags::empty()).is_ok()
+    }
+
+    #[test]
+    fn a_copy_keeps_extended_attributes() {
+        let dir = scratch("xattr");
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder/download.pdf"), "data").unwrap();
+        let origin = b"https://example.org/download.pdf";
+        if !set_attribute(
+            &dir.join("folder/download.pdf"),
+            "user.xdg.origin.url",
+            origin,
+        ) || !set_attribute(&dir.join("folder"), "user.tag", b"blue")
+        {
+            eprintln!("this disk keeps no extended attributes: nothing to check");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        copy_tree(&dir.join("folder"), &dir.join("copy")).unwrap();
+        assert_eq!(
+            attribute(&dir.join("copy/download.pdf"), "user.xdg.origin.url").as_deref(),
+            Some(&origin[..]),
+            "a file keeps where it came from"
+        );
+        assert_eq!(
+            attribute(&dir.join("copy"), "user.tag").as_deref(),
+            Some(&b"blue"[..]),
+            "a folder keeps its attributes too"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("copy/download.pdf")).unwrap(),
+            b"data"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file of `megabytes` with data only in its first and its middle megabyte, and a hole at the end.
+    fn sparse_file(path: &Path, megabytes: u64) {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::create(path).unwrap();
+        file.write_all_at(&[1; 1 << 20], 0).unwrap();
+        file.write_all_at(&[2; 1 << 20], (megabytes / 2) << 20)
+            .unwrap();
+        file.set_len(megabytes << 20).unwrap();
+    }
+
+    fn allocated(path: &Path) -> u64 {
+        path.metadata().unwrap().blocks() * 512
+    }
+
+    #[test]
+    fn a_copy_keeps_the_holes_of_a_sparse_file() {
+        let dir = scratch("sparse");
+        sparse_file(&dir.join("disk.img"), 256);
+        if allocated(&dir.join("disk.img")) > 16 << 20 {
+            eprintln!("this disk has no holes: nothing to check");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        copy_tree(&dir.join("disk.img"), &dir.join("copy.img")).unwrap();
+        let (a, b) = (dir.join("disk.img"), dir.join("copy.img"));
+        assert_eq!(b.metadata().unwrap().len(), 256 << 20);
+        assert!(
+            allocated(&b) < 16 << 20,
+            "the copy grew to {}",
+            allocated(&b)
+        );
+        assert!(std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_goes_on_by_hand_where_the_kernel_will_not_copy() {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        let dir = scratch("by-hand");
+        sparse_file(&dir.join("disk.img"), 64);
+        let source = std::fs::File::open(dir.join("disk.img")).unwrap();
+        let length = source.metadata().unwrap().len();
+        let hole_free = allocated(&dir.join("disk.img")) < 16 << 20;
+
+        // Told not to use it, and with a target the kernel refuses (opened to append: EBADF).
+        let plain = std::fs::File::create(dir.join("plain.img")).unwrap();
+        copy_data(&source, &plain, length, false, &mut Tracker::quiet()).unwrap();
+        let refused = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .custom_flags(0)
+            .open(dir.join("refused.img"))
+            .unwrap();
+        assert!(
+            rustix::fs::copy_file_range(&source, None, &refused, None, 4096).is_err(),
+            "the kernel takes no append-only target"
+        );
+        // The failure of the kernel's copy is what switches to the read and write: a file from the start.
+        std::fs::write(dir.join("dense.bin"), vec![7u8; 3 << 20]).unwrap();
+        let dense = std::fs::File::open(dir.join("dense.bin")).unwrap();
+        copy_data(&dense, &refused, 3 << 20, true, &mut Tracker::quiet()).unwrap();
+
+        let want = std::fs::read(dir.join("disk.img")).unwrap();
+        assert!(std::fs::read(dir.join("plain.img")).unwrap() == want);
+        if hole_free {
+            assert!(
+                allocated(&dir.join("plain.img")) < 16 << 20,
+                "holes stay holes by hand too"
+            );
+        }
+        assert!(std::fs::read(dir.join("refused.img")).unwrap() == vec![7u8; 3 << 20]);
+        let mut first = [0u8; 4];
+        std::fs::File::open(dir.join("plain.img"))
+            .unwrap()
+            .read_exact_at(&mut first, 0)
+            .unwrap();
+        assert_eq!(first, [1; 4]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_atomic_write_follows_a_link_and_keeps_the_mode() {
         let dir = scratch("link-mode");
@@ -1422,6 +1700,52 @@ mod tests {
         drop(tracker);
         assert_eq!((last.bytes, last.items), (bytes, items));
         assert_eq!((last.total_bytes, last.total_items), (bytes, items));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sparse_file_counts_its_holes_as_done() {
+        let dir = scratch("sparse-progress");
+        sparse_file(&dir.join("disk.img"), 128);
+        let (bytes, items) = measure(&[dir.join("disk.img")]);
+        assert_eq!((bytes, items), (128 << 20, 1));
+        let mut last = Progress::default();
+        let mut watch = |progress: &Progress| last = progress.clone();
+        let mut tracker = Tracker::new(None, Some(&mut watch));
+        tracker.set_totals(bytes, items);
+        copy_item(&dir.join("disk.img"), &dir.join("copy.img"), &mut tracker).unwrap();
+        tracker.finish();
+        drop(tracker);
+        assert_eq!(
+            (last.bytes, last.total_bytes),
+            (128 << 20, 128 << 20),
+            "the strip ends full, not at the {} MB of data",
+            last.bytes >> 20
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_got_shorter_is_not_padded() {
+        let dir = scratch("shrunk");
+        std::fs::write(dir.join("a"), vec![5u8; 1000]).unwrap();
+        let source = std::fs::File::open(dir.join("a")).unwrap();
+        let target = std::fs::File::create(dir.join("b")).unwrap();
+        // Told it is 5000 long, as it was when the copy began.
+        copy_data(&source, &target, 5000, true, &mut Tracker::quiet()).unwrap();
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), vec![5u8; 1000]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_says_it_is_empty_is_read_to_its_end() {
+        let dir = scratch("pseudo");
+        let Ok(text) = std::fs::read("/proc/version") else {
+            return;
+        };
+        assert_eq!(Path::new("/proc/version").metadata().unwrap().len(), 0);
+        copy_tree(Path::new("/proc/version"), &dir.join("version")).unwrap();
+        assert_eq!(std::fs::read(dir.join("version")).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 
 use gtk::glib;
 use gtk::graphene;
+use gtk::gsk;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 
@@ -38,6 +39,22 @@ pub const SATELLITE_TOP: i32 = 52;
 pub const HOT_ZONE: i32 = 6;
 /// The opacity of the notch while it is out of sight: not seen, but still there for the pointer.
 const COVERED_OPACITY: f64 = 0.01;
+
+/// The radius of the notch's bottom corners, small for the notch and large for the open card, by how far open it is (0 to
+/// 1, see [`Motion::openness`]). They are Linen's and Frost's `--radius-card` and `--radius-panel`, in numbers: a radius in
+/// the stylesheet would change at once, on the first frame of a move, while the size is still the old one, and a CSS
+/// transition is a run of frames of its own.
+pub fn corner_radius(openness: f64, frost: bool) -> f64 {
+    let (small, large) = if frost { (10.0, 18.0) } else { (12.0, 16.0) };
+    small + (large - small) * openness.clamp(0.0, 1.0)
+}
+
+/// The notch's outline: square at the top, where it joins the screen's edge, and round at the bottom.
+pub fn outline(rect: &graphene::Rect, radius: f32) -> gsk::RoundedRect {
+    let square = graphene::Size::zero();
+    let round = graphene::Size::new(radius, radius);
+    gsk::RoundedRect::new(*rect, square, square, round, round)
+}
 
 /// A rectangle of the window: x, y, width, height.
 pub type InputRect = (i32, i32, i32, i32);
@@ -599,10 +616,18 @@ mod imp {
             for widget in self.satellites() {
                 obj.snapshot_child(&widget, snapshot);
             }
-            let size = self.motion.borrow().size();
+            let (size, openness) = {
+                let motion = self.motion.borrow();
+                (motion.size(), motion.openness())
+            };
             let x = (f64::from(obj.width()) - size.width) / 2.0;
-            if let Some(shape) = self.shape.get() {
+            if let Some(shape) = self.shape.get()
+                && let Some(bounds) = shape.compute_bounds(&*obj)
+            {
+                let radius = corner_radius(openness, obj.has_css_class("frost")) as f32;
+                snapshot.push_rounded_clip(&outline(&bounds, radius));
                 obj.snapshot_child(shape, snapshot);
+                snapshot.pop();
             }
             if let Some(content) = &*self.content.borrow() {
                 snapshot.push_clip(&graphene::Rect::new(
@@ -677,6 +702,36 @@ mod tests {
             KeyboardMode::None,
             "the dialog has the keys"
         );
+    }
+
+    #[test]
+    fn the_corners_grow_from_the_small_radius_to_the_large_as_the_card_opens() {
+        use autark_common::theme::{Design, lengths};
+        for (frost, design) in [(false, Design::Linen), (true, Design::Frost)] {
+            let css = lengths(design);
+            let px = |name: &str| -> f64 {
+                let after = css.split(&format!("{name}: ")).nth(1).expect("a length");
+                after.split("px").next().unwrap().parse().unwrap()
+            };
+            let (small, large) = (px("--radius-card"), px("--radius-panel"));
+            assert_eq!(corner_radius(0.0, frost), small);
+            assert_eq!(corner_radius(1.0, frost), large);
+            assert_eq!(corner_radius(0.5, frost), (small + large) / 2.0);
+            // A spring that runs past its end does not round them more.
+            assert_eq!(corner_radius(1.2, frost), large);
+        }
+    }
+
+    #[test]
+    fn the_notch_is_round_at_the_bottom_only() {
+        let rect = graphene::Rect::new(0.0, 0.0, 200.0, 36.0);
+        let corners: Vec<f32> = outline(&rect, 12.0)
+            .corner()
+            .iter()
+            .map(|size| size.width())
+            .collect();
+        // Top left, top right, bottom right, bottom left.
+        assert_eq!(corners, [0.0, 0.0, 12.0, 12.0]);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::shared::Shared;
+use crate::speak;
 
 /// The file the recorder keeps its pid in, and the one that stops it.
 const PID_FILE: &str = "record.pid";
@@ -124,6 +125,7 @@ pub fn view(source: &Shared<bool>) -> gtk::Button {
         .build();
     button.add_css_class("item");
     button.add_css_class("recording");
+    speak::name(&button, "Stop recording");
     button.connect_clicked(|_| {
         let stop = std::fs::create_dir_all(folder())
             .and_then(|()| std::fs::write(folder().join("record.stop"), b""));
