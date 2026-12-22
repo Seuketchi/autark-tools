@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::{bus, privileged, ui};
 
-/// Whether autark-manor has `Test` yet. Until it does, the Manor form's Test button is off and says so.
-const MANOR_CAN_TEST: bool = false;
+/// Whether the Manor form's Test button is on: it asks autark-manor's `Test`. Off, the form says it can't test.
+const MANOR_CAN_TEST: bool = true;
 
 struct Accounts {
     /// The session bus, once it is reached; a test hands in a private one.
@@ -1479,20 +1479,19 @@ mod tests {
         until("unlocked", || !listed("The keyring is locked"));
         assert!(fake.called("unlock"));
 
-        // A manor: Test is off until autark-manor has it; the token is sent once and not shown.
+        // A manor: Test asks autark-manor, and the token is sent once and not shown.
         let form = open(&holder, "manor");
         assert_eq!(unnamed(form.upcast_ref()), Vec::<String>::new());
         fits(&form, 960);
         let test: gtk::Button = named(&form, "accounts:test");
-        assert_eq!(test.is_sensitive(), MANOR_CAN_TEST);
-        assert!(words(&form).contains("isn't available yet"));
+        assert!(test.is_sensitive() && !words(&form).contains("isn't available yet"));
         let address: gtk::Entry = named(&form, "accounts:address");
         address.set_text("https://wall.example.org");
         let token: gtk::PasswordEntry = named(&form, "accounts:token");
         assert!(!token.shows_peek_icon());
         token.set_text("s3cret");
 
-        // What the Test button will do once it is on (`emit_clicked` reaches it while off).
+        // With no manor service, and then with one that refuses the token.
         let answer: gtk::Label = named(&form, "accounts:answer");
         test.emit_clicked();
         until("no manor service", || {
