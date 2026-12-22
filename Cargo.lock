@@ -598,6 +598,7 @@ name = "autark-settings"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "autark-accounts",
  "autark-common",
  "autark-pkg",
  "autark-reclaim",

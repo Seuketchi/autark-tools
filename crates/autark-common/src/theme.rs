@@ -540,7 +540,6 @@ const FROST_ALIASES: [(&str, &str); 4] = [
     ("stone", "graphite"),
 ];
 
-/// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// The Manor's colours (`docs/design/manor-widgets.md`, section 4): the token, its name in the Island, and the
 /// values in Frost light, Frost dark, Linen light and Linen dark, where eight digits end in the alpha. A stylesheet
 /// says `@manor_card` or `@cat_food`. The Island is black in every theme, so it says `@island_cat_food`, which is
@@ -651,6 +650,7 @@ pub const MANOR: [(&str, &str, [&str; 4]); 20] = [
 /// The tokens before the Manor's.
 const SHARED: usize = 46;
 
+/// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
 /// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.

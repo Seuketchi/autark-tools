@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
 autark-pkg = { version = "0.0.0", path = "../autark-pkg", default-features = false }
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "style"] }
 autark-vpn-helper = { version = "0.0.0", path = "../autark-vpn-helper" }

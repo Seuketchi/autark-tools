@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 pub struct Settings {
     /// Widgets switched off, by key (see `KINDS`).
     pub hidden: Vec<String>,
-    /// Shows the clock and the pinned note on the desktop too.
+    /// Shows the clock, the pinned note and the Manor's cards on the desktop too. With a Manor card on, that
+    /// has the wall read every minute for as long as the desktop is up, the centre open or not.
     pub desktop: bool,
     pub weather: bool,
 }
