@@ -4,7 +4,8 @@
 //! ```no_run
 //! # use gtk::prelude::*;
 //! # fn ask(app: &gtk::Application) {
-//! autark_files::picker::start(app); // once, in the app's startup
+//! // Both once, in the app's startup.
+//! autark_files::picker::start(app);
 //! let shared = autark_files::App::for_picking();
 //! let pick = autark_files::picker::Pick::new(|chosen| println!("{chosen:?}"));
 //! autark_files::picker::open(app, &shared, None, pick).window.present();
@@ -14,7 +15,7 @@
 //! Nothing a pick does is remembered: `files.toml` stays as Files left it.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -49,9 +50,9 @@ impl Pick {
         }
     }
 
-    /// `entry`, a file, is the one: answers and closes the window. One no app could read is refused.
+    /// `entry`, a file, is the one: answers and closes the window. One that can't be read is refused.
     pub(crate) fn accept(&self, win: &Window, entry: &Entry) {
-        if entry.broken || entry.special {
+        if entry.broken || entry.special || !readable(&entry.path) {
             listing::say(
                 win,
                 &format!("“{}” isn't a file that can be read", entry.display_name()),
@@ -67,6 +68,17 @@ impl Pick {
     pub(crate) fn closed(&self) {
         self.answer(None);
     }
+}
+
+/// Whether the user may read `path`, as `access(2)` says.
+fn readable(path: &Path) -> bool {
+    gio::File::for_path(path)
+        .query_info(
+            gio::FILE_ATTRIBUTE_ACCESS_CAN_READ,
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
+        .is_ok_and(|info| info.boolean(gio::FILE_ATTRIBUTE_ACCESS_CAN_READ))
 }
 
 /// Readies `app` for windows that pick: Files' look, and the keys these windows have.
@@ -151,6 +163,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::edit;
 
     /// Runs the main loop until `done`, for at most five seconds.
     fn until(what: &str, done: impl Fn() -> bool) {
@@ -233,6 +246,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/b.txt"), "b").unwrap();
+        std::fs::write(dir.join("keep.txt"), "k").unwrap();
+        std::fs::write(dir.join("locked.txt"), "l").unwrap();
+        std::fs::set_permissions(
+            dir.join("locked.txt"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(dir.join("gone"), dir.join("broken")).unwrap();
 
         gtk::init().unwrap();
@@ -293,8 +313,10 @@ mod tests {
             );
         }
 
-        // A link to nothing is no answer; a folder is entered; a file is the answer, and the window goes.
+        // A link to nothing and a file that can't be read are no answer; a folder is entered; a file is the answer,
+        // and the window goes.
         double_click(&win, "broken");
+        double_click(&win, "locked.txt");
         assert!(answers.borrow().is_empty());
         double_click(&win, "sub");
         assert_eq!(win.folder(), Some(dir.join("sub")));
@@ -308,12 +330,52 @@ mod tests {
         );
         until("the window to close", || shared.windows.borrow().is_empty());
 
-        // Closed without choosing.
+        // New Folder during a search names nothing: what is selected there is a file the search found.
         let win = open(&app, &shared, Some(dir.clone()), ask());
         win.window.present();
+        listed(&win);
+        let run = |action| {
+            gio::prelude::ActionGroupExt::activate_action(&win.window, action, None);
+        };
+        win.search.set_text("keep");
+        until("the search", || {
+            win.selection.n_items() == 1
+                && win
+                    .entry_at(0)
+                    .is_some_and(|entry| entry.name == "keep.txt")
+        });
+        win.selection.select_item(0, true);
+        run("new-folder");
+        assert!(dir.join("untitled folder").is_dir());
+        let since = Instant::now();
+        until("the search to run again", || {
+            assert!(!edit::renaming(&win), "a name box on the file selected");
+            since.elapsed() > Duration::from_millis(400)
+        });
+        // In the folder itself the new one is named.
+        win.search.set_text("");
+        until("the folder", || win.selection.n_items() > 1);
+        listed(&win);
+        run("new-folder");
+        until("the name box", || edit::renaming(&win));
+        assert_eq!(win.selected()[0].path, dir.join("untitled folder 2"));
+        edit::cancel_rename(&win);
+
+        // Closed without choosing: Quick Look goes with it, and nothing keeps the window.
+        let looking = || {
+            gtk::Window::list_toplevels()
+                .iter()
+                .any(|window| window.has_css_class("quicklook"))
+        };
+        run("quick-look");
+        assert!(looking());
         win.window.close();
         until("the no", || !answers.borrow().is_empty());
         assert_eq!(answers.take(), [None]);
+        let gone = Rc::downgrade(&win);
+        drop(win);
+        until("Quick Look to close", || !looking());
+        until("the window to be let go of", || gone.upgrade().is_none());
 
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), text);
 

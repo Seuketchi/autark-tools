@@ -707,7 +707,13 @@ fn new_folder(win: &Window) {
     }
     listing::reload(win);
     listing::select_paths(win, std::slice::from_ref(&path));
-    listing::when_listed(win, begin_rename);
+    // During a search the rows are still the ones found before, and the selection one of those: only the new folder
+    // is named here.
+    listing::when_listed(win, move |win| {
+        if matches!(win.selected().as_slice(), [one] if one.path == path) {
+            begin_rename(win);
+        }
+    });
 }
 
 fn begin_rename(win: &Window) {

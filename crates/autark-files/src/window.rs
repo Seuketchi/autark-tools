@@ -157,10 +157,10 @@ impl Window {
                 let me = me.clone();
                 move |paths, folder, target| {
                     me.upgrade()
-                        .filter(|this| !this.mode.picks())
                         .is_some_and(|this| edit::drop_on(&this, paths, folder, target))
                 }
             }),
+            takes_drops: !mode.picks(),
             drag_files: Rc::new({
                 let me = me.clone();
                 move |position| {
@@ -180,10 +180,7 @@ impl Window {
         let grid = views::grid(&selection, &hooks);
         let drop_me = me.clone();
         let views = views::stack(&grid, &list, &hooks, move || {
-            drop_me
-                .upgrade()
-                .filter(|this| !this.mode.picks())
-                .and_then(|this| this.folder())
+            drop_me.upgrade().and_then(|this| this.folder())
         });
 
         // Sidebar.

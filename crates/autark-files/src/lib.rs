@@ -81,6 +81,8 @@ impl App {
     }
 
     /// For windows that pick: Files' own favourites, view and sort to start from, and nothing written back.
+    /// Made once in a process and shared by all its windows: only the first `App` a window opens with hears of drives
+    /// being plugged in and mounted (`mount::start`).
     pub fn for_picking() -> Rc<Self> {
         Self::new(state::State::load_read_only())
     }
