@@ -20,6 +20,7 @@ pub mod controls;
 pub mod downloads;
 pub mod files;
 pub mod grid;
+pub mod manor;
 pub mod mixer;
 pub mod music;
 pub mod notifications;
@@ -135,6 +136,7 @@ pub fn built() -> Vec<(&'static str, Rc<dyn ModulePage>)> {
         ("camera", camera::page()),
         ("downloads", downloads::page()),
         ("scratchpad", scratchpad::page()),
+        ("manor", manor::page()),
     ]
     .into_iter()
     .filter_map(|(id, page)| Some((id, page?)))
