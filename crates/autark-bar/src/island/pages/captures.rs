@@ -271,6 +271,7 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     button.add_css_class("island-quick");
     button.add_css_class("island-cap-button");
     button.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&button, tip);
     button.set_focusable(false);
     button
 }
@@ -578,6 +579,12 @@ impl Page {
             }
         });
         thumb.add_controller(click);
+        let file = capture.path.file_name().map_or_else(
+            || capture.path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        crate::island::speak::group(&thumb, &format!("Preview of {file}"));
+        crate::island::speak::describe(&thumb, "Click to open");
         card.append(&thumb);
 
         let kind = gtk::Label::new(Some(match capture.kind {
@@ -607,6 +614,7 @@ impl Page {
 
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let open = icon_button("lucide-folder-open-symbolic", "Open");
+        crate::island::speak::name(&open, &format!("Open {file}"));
         buttons.append(&open);
         open.connect_clicked({
             let (page, path) = (Rc::downgrade(self), capture.path.clone());
@@ -618,6 +626,7 @@ impl Page {
         });
         if capture.kind == Kind::Screenshot {
             let copy = icon_button("lucide-copy-symbolic", "Copy the picture");
+            crate::island::speak::name(&copy, &format!("Copy the picture {file}"));
             copy.connect_clicked({
                 let (page, path) = (Rc::downgrade(self), capture.path.clone());
                 move |_| {
@@ -629,6 +638,7 @@ impl Page {
             buttons.append(&copy);
         }
         let delete = icon_button("lucide-trash-2-symbolic", "Move to the trash");
+        crate::island::speak::name(&delete, &format!("Move {file} to the trash"));
         delete.connect_clicked({
             let (page, path) = (Rc::downgrade(self), capture.path.clone());
             move |_| {
@@ -741,6 +751,25 @@ impl ModulePage for Page {
         }
         false
     }
+}
+
+/// The page with a screenshot and a recording (which need not exist), for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample(dir: &Path) -> gtk::Widget {
+    let page = Page::new();
+    page.show(vec![
+        Found {
+            path: dir.join("shot.png"),
+            kind: Kind::Screenshot,
+            at: 1,
+        },
+        Found {
+            path: dir.join("film.mp4"),
+            kind: Kind::Recording,
+            at: 2,
+        },
+    ]);
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

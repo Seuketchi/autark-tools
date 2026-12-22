@@ -510,6 +510,7 @@ struct Ruler {
 
 /// One of the Pomodoro's menus: a button with the value, and a pop-up of the choices.
 struct Picker {
+    title: &'static str,
     button: gtk::MenuButton,
     popover: gtk::Popover,
     values: &'static [u32],
@@ -526,7 +527,12 @@ fn choice_text(value: u32, unit: &str) -> String {
 }
 
 impl Picker {
-    fn new(values: &'static [u32], unit: &'static str, default: u32) -> Rc<Picker> {
+    fn new(
+        title: &'static str,
+        values: &'static [u32],
+        unit: &'static str,
+        default: u32,
+    ) -> Rc<Picker> {
         let selected = values.iter().position(|v| *v == default).unwrap_or(0);
         let popover = gtk::Popover::new();
         popover.add_css_class("island-menu");
@@ -539,6 +545,7 @@ impl Picker {
         button.set_always_show_arrow(true);
         button.add_css_class("island-menu-drop");
         let picker = Rc::new(Picker {
+            title,
             button,
             popover: popover.clone(),
             values,
@@ -547,6 +554,7 @@ impl Picker {
         });
         for (at, value) in values.iter().enumerate() {
             let choice = choice_button(&choice_text(*value, unit));
+            crate::island::speak::name(&choice, &picker.spoken(*value));
             let weak = Rc::downgrade(&picker);
             choice.connect_clicked(move |_| {
                 if let Some(picker) = weak.upgrade() {
@@ -562,12 +570,18 @@ impl Picker {
         picker
     }
 
+    /// A value with the menu's title: "4" alone says nothing.
+    fn spoken(&self, value: u32) -> String {
+        format!("{}: {}", self.title, choice_text(value, self.unit))
+    }
+
     fn value(&self) -> u32 {
         self.values[self.selected.get().min(self.values.len() - 1)]
     }
 
     fn show(&self) {
         self.button.set_label(&choice_text(self.value(), self.unit));
+        crate::island::speak::name(&self.button, &self.spoken(self.value()));
     }
 }
 
@@ -659,6 +673,14 @@ impl Page {
         area.set_focusable(true);
         area.add_css_class("island-ruler");
         area.set_tooltip_text(Some("Drag, scroll or use the arrow keys"));
+        area.set_accessible_role(gtk::AccessibleRole::Slider);
+        area.update_property(&[
+            gtk::accessible::Property::ValueMin(f64::from(RULER_MIN)),
+            gtk::accessible::Property::ValueMax(f64::from(RULER_MAX)),
+            gtk::accessible::Property::ValueNow(f64::from(DEFAULTS[0])),
+            gtk::accessible::Property::ValueText(&minutes_text(DEFAULTS[0])),
+        ]);
+        crate::island::speak::name(&area, "Timer length");
         let ruler = Rc::new(Ruler {
             area,
             minutes: Cell::new(DEFAULTS[0]),
@@ -680,7 +702,7 @@ impl Page {
         ];
         let mut menus = Vec::new();
         for (title, values, unit, default) in specs {
-            let picker = Picker::new(values, unit, default);
+            let picker = Picker::new(title, values, unit, default);
             let column = gtk::Box::new(gtk::Orientation::Vertical, 3);
             column.append(&caption(title));
             column.append(&picker.button);
@@ -946,6 +968,11 @@ impl Page {
         self.amount
             .set_text(&minutes_text(self.ruler.minutes.get()));
         self.ruler.area.queue_draw();
+        let now = self.ruler.minutes.get();
+        self.ruler.area.update_property(&[
+            gtk::accessible::Property::ValueNow(f64::from(now)),
+            gtk::accessible::Property::ValueText(&minutes_text(now)),
+        ]);
     }
 
     fn start_timer(&self) {
@@ -1236,6 +1263,15 @@ impl ModulePage for Page {
         }
         false
     }
+}
+
+/// The page with its setups, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    Rc::new_cyclic(|me| Page::new(me.clone()))
+        .widget
+        .clone()
+        .upcast()
 }
 
 #[cfg(test)]

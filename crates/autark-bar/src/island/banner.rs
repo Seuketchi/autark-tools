@@ -568,6 +568,8 @@ impl Banners {
             }
         });
         top.add_controller(click);
+        super::speak::group(&top, &super::speak::short(&banner.summary));
+        super::speak::describe(&top, "Click to open");
         self.root.append(&top);
 
         let buttons = banner.buttons();
@@ -595,7 +597,7 @@ pub fn close_button(on_close: impl Fn() + 'static) -> gtk::Button {
     button.set_valign(gtk::Align::Center);
     button.set_focus_on_click(false);
     button.set_tooltip_text(Some("Dismiss"));
-    button.update_property(&[gtk::accessible::Property::Label("Dismiss banner")]);
+    super::speak::name(&button, "Dismiss banner");
     button.connect_clicked(move |_| on_close());
     button
 }
@@ -605,6 +607,31 @@ pub fn close_button(on_close: impl Fn() + 'static) -> gtk::Button {
 pub fn swiped_away(vx: f64, vy: f64) -> bool {
     const FAST: f64 = 400.0;
     (vx.abs() >= FAST && vx.abs() > vy.abs()) || (vy <= -FAST && vy.abs() > vx.abs())
+}
+
+/// A banner with an action, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let banners = Banners::new(Handlers {
+        open: Box::new(|_| {}),
+        action: Box::new(|_, _| {}),
+        dismiss: Box::new(|| {}),
+        hover: Box::new(|_| {}),
+    });
+    banners.show(Some(&View {
+        banner: Notice {
+            id: 1,
+            app: "Mail".into(),
+            icon: String::new(),
+            summary: "Lunch?".into(),
+            body: "At noon".into(),
+            actions: vec![("reply".into(), "Reply".into())],
+            urgency: 1,
+            timeout: None,
+        },
+        more: 0,
+    }));
+    banners.root.clone().upcast()
 }
 
 #[cfg(test)]
@@ -796,7 +823,11 @@ mod tests {
         assert_eq!(q.deadline(), Some(later + AFTER_HOVER));
         q.tick(later + AFTER_HOVER);
         let view = q.view().unwrap();
-        assert_eq!((view.banner.id, view.more), (2, 1), "the critical one waits behind");
+        assert_eq!(
+            (view.banner.id, view.more),
+            (2, 1),
+            "the critical one waits behind"
+        );
         // The news goes after its time and the critical one is back, for good this time.
         q.tick(later + AFTER_HOVER + secs(5));
         assert_eq!(shown(&q), Some(1));
@@ -947,7 +978,11 @@ mod tests {
         }
         assert_eq!(q.view().unwrap().more, QUEUE);
         q.dismiss(t);
-        assert_eq!(shown(&q), Some(500), "the critical one kept its place at the front");
+        assert_eq!(
+            shown(&q),
+            Some(500),
+            "the critical one kept its place at the front"
+        );
         q.dismiss(t);
         assert_eq!(shown(&q), Some(12), "the oldest normal ones went");
     }
@@ -969,7 +1004,8 @@ mod tests {
     }
 
     #[test]
-    fn criticals_among_a_flood_of_normal_banners_all_stay_and_only_all_critical_lines_lose_the_oldest() {
+    fn criticals_among_a_flood_of_normal_banners_all_stay_and_only_all_critical_lines_lose_the_oldest()
+     {
         let (mut q, t) = (Queue::default(), Instant::now());
         q.push(normal(0), t);
         for id in 100..110 {
@@ -984,7 +1020,10 @@ mod tests {
             }
             q.dismiss(t);
         }
-        assert!((100..110).all(|id| seen.contains(&id)), "every critical one was shown: {seen:?}");
+        assert!(
+            (100..110).all(|id| seen.contains(&id)),
+            "every critical one was shown: {seen:?}"
+        );
         // Nothing but critical ones: the oldest goes at last.
         let mut q = Queue::default();
         for id in 1..=25 {
@@ -997,7 +1036,8 @@ mod tests {
     }
 
     #[test]
-    fn a_banner_shown_that_is_replaced_by_a_critical_one_takes_its_turn_from_then_and_by_a_normal_one_none() {
+    fn a_banner_shown_that_is_replaced_by_a_critical_one_takes_its_turn_from_then_and_by_a_normal_one_none()
+     {
         let (mut q, t) = (Queue::default(), Instant::now());
         q.push(normal(1), t);
         let later = t + secs(100);
@@ -1025,7 +1065,11 @@ mod tests {
         q.push(banner(3, CRITICAL, None), t + secs(1));
         q.set_blocked(false, t + secs(60));
         let view = q.view().unwrap();
-        assert_eq!((view.banner.id, view.more), (1, 2), "two are too few to fold");
+        assert_eq!(
+            (view.banner.id, view.more),
+            (1, 2),
+            "two are too few to fold"
+        );
     }
 
     /// Needs a display, so it is left out of the plain run: `cargo test -p autark-bar -- --ignored close_button` on a private

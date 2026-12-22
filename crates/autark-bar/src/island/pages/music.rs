@@ -167,6 +167,7 @@ fn source_choices(summary: &Summary, chosen: Option<&str>) -> Vec<SourceChoice> 
 fn round_button(icon: &str, tip: &str, big: bool) -> gtk::Button {
     let button = gtk::Button::from_icon_name(icon);
     button.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&button, tip);
     button.set_valign(gtk::Align::Center);
     button.add_css_class("island-round");
     if big {
@@ -474,6 +475,7 @@ impl Page {
         source.set_valign(gtk::Align::Center);
         source.set_sensitive(false);
         source.add_css_class("island-source");
+        crate::island::speak::name(&source, "Choose the player");
         title.set_hexpand(true);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         head.append(&title);
@@ -485,11 +487,13 @@ impl Page {
         lines.append(&detail);
 
         let progress = gtk::ProgressBar::new();
+        crate::island::speak::name(&progress, "Track position");
         progress.set_valign(gtk::Align::Center);
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, SEEK_STEP.0);
         seek.set_draw_value(false);
         seek.set_increments(SEEK_STEP.0, SEEK_STEP.1);
         seek.set_tooltip_text(Some("Seek"));
+        crate::island::speak::name(&seek, "Seek");
         seek.add_css_class("island-seek");
         // Both are as tall as the slider, so the card does not jump between a player that seeks and one that does not.
         let line = gtk::Stack::new();
@@ -522,6 +526,7 @@ impl Page {
         volume.set_draw_value(false);
         volume.set_hexpand(true);
         volume.set_tooltip_text(Some("Volume"));
+        crate::island::speak::name(&volume, "Player volume");
         let low = gtk::Image::from_icon_name("lucide-volume-symbolic");
         low.add_css_class("island-vol");
         // The output to play on, next to the volume; there only when there is more than one to choose from.
@@ -537,6 +542,7 @@ impl Page {
         output.set_always_show_arrow(true);
         output.set_focusable(false);
         output.set_tooltip_text(Some("Output"));
+        crate::island::speak::name(&output, "Choose the output");
         output.add_css_class("island-source");
         output.set_visible(false);
         // Lyrics and what is up next: there when the player has them.
@@ -951,6 +957,10 @@ impl Page {
     /// The list of the players, and the name of the one shown.
     fn show_source(self: &Rc<Self>, summary: &Summary) {
         set_label(&self.source_name, source_text(summary));
+        crate::island::speak::name(
+            &self.source,
+            &format!("Player: {}, choose another", source_text(summary)),
+        );
         let choices = source_choices(summary, self.chosen.borrow().as_deref());
         let several = !choices.is_empty();
         self.source.set_sensitive(several);
@@ -1086,6 +1096,7 @@ impl Page {
             };
             self.play.set_icon_name(icon);
             self.play.set_tooltip_text(Some(tip));
+            crate::island::speak::name(&self.play, tip);
             if before.art_url != summary.art_url {
                 self.set_cover(&summary.art_url);
             }
@@ -1226,6 +1237,18 @@ impl Page {
         self.progress
             .set_fraction(fraction(position, self.shown.borrow().length_us).unwrap_or(0.0));
     }
+}
+
+/// The page with an output to choose, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = Page::new(crate::mpris::hub());
+    page.show_outputs(&[OutputChoice {
+        id: 1,
+        name: "Speaker".into(),
+        current: true,
+    }]);
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

@@ -462,6 +462,10 @@ impl Page {
             |n| n.to_string_lossy().into_owned(),
         );
         self.folder_button.set_label(&name);
+        crate::island::speak::name(
+            &self.folder_button,
+            &format!("Change the folder, now {name}"),
+        );
         self.folder_button
             .set_tooltip_text(Some(&format!("{} (click to change)", folder.display())));
         if let Some(old) = self.monitor.borrow_mut().take() {
@@ -723,6 +727,7 @@ impl Page {
         reveal.add_css_class("island-dl-reveal");
         reveal.set_focusable(false);
         reveal.set_tooltip_text(Some("Show in Files"));
+        crate::island::speak::name(&reveal, &format!("Show {} in Files", entry.name));
         reveal.set_valign(gtk::Align::Center);
         reveal.connect_clicked({
             let weak = self.me.clone();
@@ -738,6 +743,7 @@ impl Page {
         shelve.add_css_class("island-dl-reveal");
         shelve.set_focusable(false);
         shelve.set_tooltip_text(Some("Add to the shelf"));
+        crate::island::speak::name(&shelve, &format!("Add {} to the shelf", entry.name));
         shelve.set_valign(gtk::Align::Center);
         shelve.connect_clicked({
             let weak = self.me.clone();
@@ -761,6 +767,8 @@ impl Page {
             }
         });
         card.add_controller(click);
+        crate::island::speak::group(&card, &entry.name);
+        crate::island::speak::describe(&card, "Click to open");
         card.set_tooltip_text(Some(&entry.name));
         card
     }
@@ -874,6 +882,19 @@ impl ModulePage for Page {
             text,
         })
     }
+}
+
+/// The page with one file's card, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample(dir: &Path) -> gtk::Widget {
+    let page = Page::new(dir.to_owned());
+    let entry = Entry {
+        name: "report.pdf".into(),
+        size: 10,
+        modified: 1,
+    };
+    page.files.append(&page.card(&entry, dir, 2));
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]
