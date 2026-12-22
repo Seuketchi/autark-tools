@@ -6,6 +6,9 @@
 //! - `Pin(s id, b pinned)`, `Delete(s id)`: change one entry.
 //! - `Clear()`: deletes every entry that is not pinned.
 //! - `Paused() -> b`, `SetPaused(b paused)`: whether new copies are left out of the history. It lasts past a restart.
+//! - `Selection() -> (t number, b private)`: which copy is on the clipboard, counted since the launcher started, and
+//!   whether it was made in a password manager's window. The history leaves such a copy out though it carries no mark;
+//!   this is for a program that sees only the marks (clipsend). It fails when the clipboard is not watched.
 //! - signal `Changed()`: the history changed (a copy, a pin, a delete, a pause); call `List` again.
 //!
 //! The history lives on the launcher's main thread, while zbus answers calls on a thread of its own. A call is
@@ -92,6 +95,8 @@ pub enum Request {
     /// Answered `true` or `false`.
     Paused(Reply),
     SetPaused(bool, Reply),
+    /// Answered with the selection's number, a space, and `true` or `false`.
+    Selection(Reply),
 }
 
 /// What answers a [`Request`], on the main thread.
@@ -151,6 +156,14 @@ impl Clipboard1 {
         self.ask(|reply| Request::SetPaused(paused, reply))
             .await
             .map(drop)
+    }
+
+    async fn selection(&self) -> zbus::fdo::Result<(u64, bool)> {
+        let answer = self.ask(Request::Selection).await?;
+        answer
+            .split_once(' ')
+            .and_then(|(number, private)| Some((number.parse().ok()?, private.parse().ok()?)))
+            .ok_or_else(|| zbus::fdo::Error::Failed(format!("not an answer: {answer}")))
     }
 
     /// The history changed; call `List` again.

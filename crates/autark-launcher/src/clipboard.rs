@@ -35,7 +35,7 @@ use autark_common::paste::{MAX_PASTES, STALLED, write_within};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wayland_client::backend::ObjectId;
-use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
 };
@@ -1052,6 +1052,8 @@ struct State {
     windows: Windows,
     /// Whether the compositor has said yet what is on the clipboard.
     seen: bool,
+    /// Whether the selection was made in a password manager's window.
+    private: bool,
     /// The number of a selection that emptied, until the main loop is told (see `State::tell_emptied`).
     emptied: Option<u64>,
 }
@@ -1353,12 +1355,64 @@ impl Handoff {
     }
 }
 
-/// Watches the clipboard until the process ends; each change is put in the returned inbox. A copy a password manager
-/// flags is not even read, nor is any while `paused` is set. `wake` is called (from the thread that saw the change)
-/// when the inbox has something to take after being empty: the main loop takes it then, and has no timer looking
-/// meanwhile.
+/// A question about the selection, answered with its number and whether it was made in a password manager's window.
+type Question = Box<dyn FnOnce(u64, bool) + Send>;
+
+/// Asks the clipboard thread about the selection.
+#[derive(Clone, Default)]
+pub struct Selection(Arc<Mutex<Option<Watched>>>);
+
+/// The clipboard thread's connection, and the queue its events come by.
+type Watched = (Connection, QueueHandle<State>);
+
+impl Selection {
+    /// Has `answer` called from the clipboard thread, once that has heard of every selection made before this call: the
+    /// question goes by way of the compositor, which answers in order. It is dropped uncalled if the clipboard is not
+    /// watched.
+    pub fn ask(&self, answer: impl FnOnce(u64, bool) + Send + 'static) {
+        let watched = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((connection, handle)) = &*watched {
+            let question: Question = Box::new(answer);
+            connection
+                .display()
+                .sync(handle, Mutex::new(Some(question)));
+            let _ = connection.flush();
+        }
+    }
+
+    fn set(&self, watched: Option<Watched>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = watched;
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Mutex<Option<Question>>> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        question: &Mutex<Option<Question>>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(answer) = question.lock().ok().and_then(|mut question| question.take()) {
+            answer(state.generation.load(Ordering::SeqCst), state.private);
+        }
+    }
+}
+
+/// Watches the clipboard until the process ends; each change is put in the returned inbox, and `selection` can be
+/// asked. A copy a password manager flags is not even read, nor is any while `paused` is set. `wake` is called (from
+/// the thread that saw the change) when the inbox has something to take after being empty: the main loop takes it then,
+/// and has no timer looking meanwhile.
 pub fn watch_clips(
     paused: Arc<AtomicBool>,
+    selection: Selection,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Arc<Inbox<Change>> {
     let inbox = Arc::new(Inbox::default());
@@ -1367,14 +1421,16 @@ pub fn watch_clips(
         wake: Arc::new(wake),
     };
     std::thread::spawn(move || {
-        if let Err(error) = run(handoff, paused) {
+        let ended = run(handoff, paused, &selection);
+        selection.set(None);
+        if let Err(error) = ended {
             eprintln!("launcher: clipboard history is off: {error}");
         }
     });
     inbox
 }
 
-fn run(sender: Handoff, paused: Arc<AtomicBool>) -> Result<(), String> {
+fn run(sender: Handoff, paused: Arc<AtomicBool>, selection: &Selection) -> Result<(), String> {
     let connection =
         Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
     let mut queue = connection.new_event_queue();
@@ -1394,6 +1450,7 @@ fn run(sender: Handoff, paused: Arc<AtomicBool>) -> Result<(), String> {
         .clone()
         .ok_or("the compositor doesn't offer wlr-data-control")?;
     let _device = manager.get_data_device(&seat, &handle, ());
+    selection.set(Some((connection.clone(), handle)));
     loop {
         queue
             .blocking_dispatch(&mut state)
@@ -1733,6 +1790,7 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
                 let own = types.iter().any(|offered| offered == OWN_TYPE);
                 // What the launcher offers is from the history, whatever window is active.
                 let private = state.windows.copied() && !own;
+                state.private = private;
                 let generation = state.generation.clone();
                 let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
                 let started = if own {
@@ -1758,6 +1816,7 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
             // The clipboard was emptied: reads of the copy before it are out of date.
             zwlr_data_control_device_v1::Event::Selection { id: None } => {
                 state.tell_emptied();
+                state.private = false;
                 state.emptied = Some(state.generation.fetch_add(1, Ordering::SeqCst) + 1);
             }
             // A primary-selection offer (what's selected, not copied) isn't history.

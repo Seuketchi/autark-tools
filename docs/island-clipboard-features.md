@@ -21,9 +21,10 @@ It also shows the source app. A compact card opens in place when the pointer res
 
 The history is kept by the resident launcher (`autark-launcher`), in `$XDG_STATE_HOME/autark/clipboard/history.json`
 with images beside it (50 unpinned and 20 pinned copies; copies that a password manager flags are never read, let alone
-stored, nor is text that looks like a password; an unpinned copy goes after an hour, or at once when the clipboard is
-cleared of it within a minute; nothing is kept while the history is paused). When the clipboard empties later than that,
-most likely because the app that copied closed, the launcher puts the copy back on it from the history. The Island does not read those files. It asks the launcher over the session bus:
+stored, nor is what is copied in a password manager's window, or text that looks like a password; an unpinned copy goes after an hour, or at once when the clipboard is
+cleared of it within a minute; nothing is kept while the history is paused). When the app that copied closes,
+the launcher puts the copy back on the clipboard from the history; one that is cleared while its app is open stays
+cleared. The Island does not read those files. It asks the launcher over the session bus:
 
 `org.autark.Clipboard1` at `/org/autark/Clipboard`
 
@@ -35,6 +36,7 @@ most likely because the app that copied closed, the launcher puts the copy back 
 | `Delete(s id)` | Takes one entry out. |
 | `Clear()` | Takes out every entry that is not pinned. |
 | `Paused() -> b`, `SetPaused(b)` | Whether new copies are left out of the history; it lasts past a restart. The page's pause button. |
+| `Selection() -> (t number, b private)` | Which copy is on the clipboard, and whether it was made in a password manager's window. For clipsend; the page does not use it. |
 | `Changed()` signal | The history changed. Call `List` again. |
 
 The page lists the history when it opens and again at each `Changed` (and when the service appears on the bus). When

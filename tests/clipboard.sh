@@ -89,6 +89,8 @@ case $2 in
 esac
 EOS
 cp "$CLIPSEND" "$HOME/.local/bin/clipsend"
+# clipsend asks the launcher where there is one
+ln -s "$AUTARK_BIN/autark-launcher" "$HOME/.local/bin/autark-launcher"
 chmod +x "$HOME"/.local/bin/*
 # more than the 64 KB a pipe holds; and more than the pipes and buffers between an app and one that reads it for it hold
 python3 -c 'import os, sys; sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + os.urandom(300000))' > "$HOME/big.png"
@@ -177,6 +179,8 @@ echo "d. secrets"
 : > "$HOME/sent"
 app_copies bitwarden "correct horse battery staple"
 check "d: a password manager's copy is not kept" no "$(history_has "correct horse")"
+sleep 1
+check "d: nor sent, though nothing marks it" 0 "$(sent | grep -c "$(printf 'correct horse battery staple' | sum)")"
 sleep 61
 kill "$APP"
 sleep 2
@@ -224,6 +228,16 @@ for type in x-kde-passwordManagerHint text/x-kde-passwordManagerHint x-autark-se
   check "d: clipsend does not send a copy marked $type" 0 "$(marked "$type")"
 done
 check "d: nor one that was replaced while it was read" 0 "$(marked text/html x-autark-secret)"
+stop_launcher
+check "d: nor any that the launcher cannot be asked about" 0 "$(marked text/html)"
+check "d: and says so in its log" 1 "$(tail -n 1 "$marks/.cache/clipsend.log" | grep -c "did not say")"
+# a machine that has everything but autark-launcher
+mkdir "$HOME/without"
+ln -s /usr/bin/* "$(dirname "$(command -v wl-copy)")"/wl-* "$HOME/without/" 2> /dev/null
+rm -f "$HOME/without/autark-launcher"
+check "d: with no launcher installed, clipsend goes by the marks alone" 1 "$(PATH=$HOME/without marked text/html)"
+check "d: which still hold" 0 "$(PATH=$HOME/without marked x-autark-secret)"
+launcher
 
 echo "e. what a peer sent"
 peer_sends() { mkdir -p "$HOME/peer"; printf '%s' "$1" > "$HOME/peer.new"; mv "$HOME/peer.new" "$HOME/peer/clip-peerbox-20261222-$2.txt"; }
