@@ -10,41 +10,36 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use gtk::prelude::*;
 use gtk::{gio, glib};
+use zbus::fdo::RequestNameFlags;
 use zbus::message::Header;
 use zbus::names::OwnedUniqueName;
 use zbus::{Connection, OwnedObjectPath, connection};
 
+use super::parent;
 use super::proto::{Answer, OpenFile, Options, Response, SaveFile, SaveFiles};
-use super::{Pick, parent};
+use super::ui::{self, Request};
 use crate::App;
 
 pub const NAME: &str = "org.freedesktop.impl.portal.desktop.autark";
 pub const PATH: &str = "/org/freedesktop/portal/desktop";
 
-/// What an app wants.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Ask {
-    Open(OpenFile),
-    Save(SaveFile),
-    SaveMany(SaveFiles),
-}
-
 /// A call waiting for its answer.
 #[derive(Debug)]
-pub struct Request {
-    pub ask: Ask,
+pub struct Call {
+    /// What the app wants.
+    pub request: Request,
     pub title: String,
     /// The window asked from, for `parent::attach`; empty for none.
     pub parent: String,
     reply: Sender<(Response, Answer)>,
 }
 
-impl Request {
+impl Call {
     /// Answers the call: with the files chosen, or `None` for a no. Only the first answer counts, and one to a call that
     /// is over already goes nowhere.
     pub fn answer(&self, answer: Option<Answer>) {
@@ -59,6 +54,11 @@ impl Request {
         let _ = self.reply.try_send((Response::Other, Answer::default()));
     }
 
+    /// Whether the call is over already.
+    pub fn is_over(&self) -> bool {
+        self.reply.is_closed()
+    }
+
     /// Done once the call is over: answered, or closed by the frontend. The window has no use after that.
     pub fn over(&self) -> impl Future<Output = ()> + use<> {
         let reply = self.reply.clone();
@@ -67,7 +67,7 @@ impl Request {
 }
 
 /// One let go of unanswered would leave the app waiting for ever.
-impl Drop for Request {
+impl Drop for Call {
     fn drop(&mut self) {
         self.refuse();
     }
@@ -99,7 +99,7 @@ fn caller(header: &Header<'_>) -> Option<OwnedUniqueName> {
 }
 
 struct FileChooser {
-    requests: Sender<Request>,
+    calls: Sender<Call>,
 }
 
 impl FileChooser {
@@ -109,28 +109,28 @@ impl FileChooser {
         connection: &Connection,
         header: &Header<'_>,
         handle: OwnedObjectPath,
-        ask: Option<Ask>,
+        request: Option<Request>,
         title: String,
         parent: String,
     ) -> zbus::fdo::Result<(u32, Options)> {
-        let Some(ask) = ask else {
+        let Some(request) = request else {
             return Ok((Response::Other as u32, Options::new()));
         };
         let (reply, answer) = async_channel::bounded(1);
-        let request = Handle {
+        let closer = Handle {
             caller: caller(header),
             reply: reply.clone(),
         };
         let server = connection.object_server();
-        if server.at(&handle, request).await?.is_some() {
+        if server.at(&handle, closer).await?.is_some() {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "{handle} is in use by another request"
             )));
         }
         let asked = self
-            .requests
-            .send(Request {
-                ask,
+            .calls
+            .send(Call {
+                request,
                 title,
                 parent,
                 reply,
@@ -172,8 +172,8 @@ impl FileChooser {
         title: String,
         options: Options,
     ) -> zbus::fdo::Result<(u32, Options)> {
-        let ask = Some(Ask::Open(OpenFile::parse(&options)));
-        self.ask(connection, &header, handle, ask, title, parent_window)
+        let request = Some(Request::Open(OpenFile::parse(&options)));
+        self.ask(connection, &header, handle, request, title, parent_window)
             .await
     }
 
@@ -189,8 +189,8 @@ impl FileChooser {
         title: String,
         options: Options,
     ) -> zbus::fdo::Result<(u32, Options)> {
-        let ask = Some(Ask::Save(SaveFile::parse(&options)));
-        self.ask(connection, &header, handle, ask, title, parent_window)
+        let request = Some(Request::Save(SaveFile::parse(&options)));
+        self.ask(connection, &header, handle, request, title, parent_window)
             .await
     }
 
@@ -206,21 +206,21 @@ impl FileChooser {
         title: String,
         options: Options,
     ) -> zbus::fdo::Result<(u32, Options)> {
-        let ask = SaveFiles::parse(&options).map(Ask::SaveMany);
-        self.ask(connection, &header, handle, ask, title, parent_window)
+        let request = SaveFiles::parse(&options).map(Request::SaveFiles);
+        self.ask(connection, &header, handle, request, title, parent_window)
             .await
     }
 }
 
 /// Serves the portal on the bus `builder` connects to, and takes its name. Each call comes out of the receiver as a
-/// `Request`; any number may wait at once.
-pub async fn serve(
-    builder: connection::Builder<'_>,
-) -> zbus::Result<(Connection, Receiver<Request>)> {
-    let (requests, received) = async_channel::unbounded();
+/// `Call`; any number may wait at once.
+pub async fn serve(builder: connection::Builder<'_>) -> zbus::Result<(Connection, Receiver<Call>)> {
+    let (calls, received) = async_channel::unbounded();
     let connection = builder
-        .serve_at(PATH, FileChooser { requests })
+        .serve_at(PATH, FileChooser { calls })
         .name(NAME)
+        // Nobody else gets to answer for the files an app is given.
+        .allow_name_replacements(false)
         .replace_existing_names(false)
         .build()
         .await?;
@@ -238,7 +238,7 @@ const GRACE: Duration = Duration::from_millis(500);
 pub fn run(idle: Duration) -> glib::ExitCode {
     // Both before anything of GTK: see the top of this file.
     gtk::disable_portals();
-    let (connection, requests) = match zbus::block_on(serve(connection::Builder::session())) {
+    let (connection, calls) = match zbus::block_on(serve(connection::Builder::session())) {
         Ok(served) => served,
         Err(err) => {
             eprintln!("files-picker: can't serve {NAME}: {err}");
@@ -252,72 +252,90 @@ pub fn run(idle: Duration) -> glib::ExitCode {
         .build();
     app.connect_startup(super::start);
     app.connect_activate(move |app| {
-        let (app, connection, requests) = (app.clone(), connection.clone(), requests.clone());
+        let (app, connection, calls) = (app.clone(), connection.clone(), calls.clone());
         let hold = app.hold();
         glib::spawn_future_local(async move {
             let _hold = hold;
-            answer_all(&app, &connection, &requests, idle).await;
+            answer_all(&app, &connection, &calls, idle).await;
             app.quit();
         });
     });
     app.run_with_args::<&str>(&[])
 }
 
-/// Opens a window for each request, until there has been none for `idle`.
+/// The dialogs that are up.
+struct Open {
+    count: Cell<u32>,
+    /// When the last one ended, or the program began.
+    since: Cell<Instant>,
+}
+
+impl Open {
+    /// How long until nothing has been asked for `idle`; `None` when that is so now.
+    fn left(&self, idle: Duration) -> Option<Duration> {
+        if self.count.get() > 0 {
+            return Some(idle);
+        }
+        idle.checked_sub(self.since.get().elapsed())
+            .filter(|left| !left.is_zero())
+    }
+}
+
+/// Opens a dialog for each call, until there has been none for `idle` since the last one ended.
 async fn answer_all(
     app: &gtk::Application,
     connection: &Connection,
-    requests: &Receiver<Request>,
+    calls: &Receiver<Call>,
     idle: Duration,
 ) {
     let shared = App::for_picking();
-    let open = Rc::new(Cell::new(0));
+    let open = Rc::new(Open {
+        count: Cell::new(0),
+        since: Cell::new(Instant::now()),
+    });
     loop {
-        if let Ok(request) = glib::future_with_timeout(idle, requests.recv()).await {
-            let Ok(request) = request else { return };
-            show(app, &shared, request, &open);
-            continue;
-        }
-        if open.get() > 0 {
+        if let Some(left) = open.left(idle) {
+            if let Ok(call) = glib::future_with_timeout(left, calls.recv()).await {
+                let Ok(call) = call else { return };
+                show(app, &shared, call, &open);
+            }
             continue;
         }
         // The name goes first: a call made from now on starts a new process instead of being lost with this one.
         if let Err(err) = connection.release_name(NAME).await {
             eprintln!("files-picker: giving {NAME} up: {err}");
         }
-        match glib::future_with_timeout(GRACE, requests.recv()).await {
-            Ok(Ok(request)) => {
+        match glib::future_with_timeout(GRACE, calls.recv()).await {
+            Ok(Ok(call)) => {
                 // Answered all the same. If the name has gone to a new process meanwhile, that one takes the rest.
-                let _ = connection.request_name(NAME).await;
-                show(app, &shared, request, &open);
+                let _ = connection
+                    .request_name_with_flags(NAME, RequestNameFlags::DO_NOT_QUEUE)
+                    .await;
+                show(app, &shared, call, &open);
             }
             _ => return,
         }
     }
 }
 
-/// Puts one request to the user.
-fn show(app: &gtk::Application, shared: &Rc<App>, request: Request, open: &Rc<Cell<u32>>) {
-    let ask = match &request.ask {
-        Ask::Open(ask) if !ask.directory => ask,
-        // Saving and choosing folders wait for the window that can (FP-3).
-        _ => return request.refuse(),
-    };
-    let (folder, modal) = (ask.common.folder.clone(), ask.common.modal);
-    let (title, over) = (request.title.clone(), request.over());
-    let parent = request.parent.clone();
-    open.set(open.get() + 1);
-    let count = open.clone();
-    let pick = Pick::new(move |chosen| {
-        count.set(count.get() - 1);
-        request.answer(chosen.map(|paths| Answer {
-            paths,
-            writable: true,
-            ..Answer::default()
-        }));
-    });
-    let window = super::open(app, shared, folder, pick).window.clone();
-    window.set_title(Some(&title));
+/// Puts one call to the user.
+fn show(app: &gtk::Application, shared: &Rc<App>, call: Call, open: &Rc<Open>) {
+    // Closed while it waited for GTK, or for the dialog before it.
+    if call.is_over() {
+        return;
+    }
+    let modal = call.request.common().modal;
+    let (title, request, over) = (call.title.clone(), call.request.clone(), call.over());
+    let parent = call.parent.clone();
+    open.count.set(open.count.get() + 1);
+    let ended = open.clone();
+    let window = ui::ask(app, shared, &title, request, move |answer| {
+        ended.count.set(ended.count.get() - 1);
+        ended.since.set(Instant::now());
+        call.answer(answer);
+    })
+    .window
+    .clone();
     // A group of its own, so that a modal dialog doesn't take the clicks of another app's.
     gtk::WindowGroup::new().add_window(&window);
     if parent::attach(window.upcast_ref(), &parent) {

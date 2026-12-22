@@ -37,7 +37,7 @@ pub enum Request {
 }
 
 impl Request {
-    fn common(&self) -> &proto::Common {
+    pub(crate) fn common(&self) -> &proto::Common {
         match self {
             Request::Open(open) => &open.common,
             Request::Save(save) => &save.common,

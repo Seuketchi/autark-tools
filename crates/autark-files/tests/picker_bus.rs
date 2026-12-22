@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use autark_files::picker::proto::{Answer, Options};
-use autark_files::picker::service::{self, Ask, NAME, PATH, Request};
+use autark_files::picker::service::{self, Call, NAME, PATH};
+use autark_files::picker::ui::Request;
 use zbus::connection::Builder;
+use zbus::fdo::RequestNameFlags;
 use zbus::{Connection, OwnedObjectPath, Variant, block_on};
 
 const CHOOSER: &str = "org.freedesktop.impl.portal.FileChooser";
@@ -80,7 +82,7 @@ impl Bus {
     }
 
     /// The backend, with its requests coming to the test.
-    fn serve(&self) -> (Connection, Receiver<Request>) {
+    fn serve(&self) -> (Connection, Receiver<Call>) {
         block_on(service::serve(self.builder())).unwrap()
     }
 }
@@ -96,8 +98,8 @@ fn soon<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn next(requests: &Receiver<Request>) -> Request {
-    soon("a request", || requests.try_recv().ok())
+fn next(calls: &Receiver<Call>) -> Call {
+    soon("a call", || calls.try_recv().ok())
 }
 
 fn options<const N: usize>(sent: [(&str, Variant<'static>); N]) -> Options {
@@ -113,15 +115,22 @@ fn handle(n: u32) -> OwnedObjectPath {
 type Reply = zbus::Result<(u32, Options)>;
 
 /// Calls `method` as the frontend does, on a thread: the answer comes when the person gives it.
-fn call(
+fn ask(frontend: &Connection, method: &'static str, n: u32, options: Options) -> JoinHandle<Reply> {
+    ask_over(frontend, "", "Open a file", method, n, options)
+}
+
+/// `ask`, over the window `parent` and with a title of its own.
+fn ask_over(
     frontend: &Connection,
+    parent: &str,
+    title: &str,
     method: &'static str,
     n: u32,
     options: Options,
 ) -> JoinHandle<Reply> {
-    let frontend = frontend.clone();
+    let (frontend, parent, title) = (frontend.clone(), parent.to_owned(), title.to_owned());
     std::thread::spawn(move || {
-        let body = (handle(n), "org.example.App", "", "Open a file", options);
+        let body = (handle(n), "org.example.App", parent, title, options);
         let reply = block_on(frontend.call_method(Some(NAME), PATH, Some(CHOOSER), method, &body))?;
         reply.body().deserialize()
     })
@@ -155,68 +164,68 @@ fn chosen(paths: &[&str]) -> Option<Answer> {
 #[test]
 fn each_way_a_dialog_ends_has_its_response() {
     let bus = Bus::new();
-    let (_service, requests) = bus.serve();
+    let (_service, calls) = bus.serve();
     let frontend = bus.connect();
 
-    let open = call(
+    let open = ask(
         &frontend,
         "OpenFile",
         1,
         options([("multiple", Variant::from(true))]),
     );
-    let request = next(&requests);
-    assert_eq!(request.title, "Open a file");
-    assert!(matches!(&request.ask, Ask::Open(ask) if ask.multiple));
-    request.answer(chosen(&["/a b", "/c"]));
+    let call = next(&calls);
+    assert_eq!(call.title, "Open a file");
+    assert!(matches!(&call.request, Request::Open(ask) if ask.multiple));
+    call.answer(chosen(&["/a b", "/c"]));
     let (response, results) = open.join().unwrap().unwrap();
     assert_eq!(response, 0);
     assert_eq!(uris(&results), ["file:///a%20b", "file:///c"]);
 
-    let save = call(
+    let save = ask(
         &frontend,
         "SaveFile",
         2,
         options([("current_name", Variant::from("plan.md"))]),
     );
-    let request = next(&requests);
+    let call = next(&calls);
     assert!(
-        matches!(&request.ask, Ask::Save(ask) if ask.name.as_deref() == Some("plan.md".as_ref()))
+        matches!(&call.request, Request::Save(ask) if ask.name.as_deref() == Some("plan.md".as_ref()))
     );
-    request.answer(None);
+    call.answer(None);
     let (response, results) = save.join().unwrap().unwrap();
     assert_eq!((response, results.len()), (1, 0));
 
     let names = || Variant::from(vec![b"a\0".to_vec(), b"b\0".to_vec()]);
-    let save = call(&frontend, "SaveFiles", 3, options([("files", names())]));
-    let request = next(&requests);
-    assert!(matches!(&request.ask, Ask::SaveMany(ask) if ask.files.len() == 2));
-    request.refuse();
+    let save = ask(&frontend, "SaveFiles", 3, options([("files", names())]));
+    let call = next(&calls);
+    assert!(matches!(&call.request, Request::SaveFiles(ask) if ask.files.len() == 2));
+    call.refuse();
     // The first answer is the one that counts.
-    request.answer(chosen(&["/late"]));
+    call.answer(chosen(&["/late"]));
     let (response, results) = save.join().unwrap().unwrap();
     assert_eq!((response, results.len()), (2, 0));
 
     // Paths that can't be told are no success.
-    let open = call(&frontend, "OpenFile", 4, Options::new());
-    next(&requests).answer(chosen(&["/a", "relative"]));
+    let open = ask(&frontend, "OpenFile", 4, Options::new());
+    next(&calls).answer(chosen(&["/a", "relative"]));
     let (response, results) = open.join().unwrap().unwrap();
     assert_eq!((response, results.len()), (2, 0));
 
     // A window that went away without a word.
-    let open = call(&frontend, "OpenFile", 5, Options::new());
-    drop(next(&requests));
+    let open = ask(&frontend, "OpenFile", 5, Options::new());
+    drop(next(&calls));
     assert_eq!(open.join().unwrap().unwrap().0, 2);
 }
 
 #[test]
 fn closing_a_request_ends_its_dialog_and_only_the_caller_can() {
     let bus = Bus::new();
-    let (_service, requests) = bus.serve();
+    let (_service, calls) = bus.serve();
     let frontend = bus.connect();
-    let open = call(&frontend, "OpenFile", 1, Options::new());
-    let request = next(&requests);
+    let open = ask(&frontend, "OpenFile", 1, Options::new());
+    let call = next(&calls);
     let window = std::thread::spawn({
-        let over = request.over();
+        let over = call.over();
         move || block_on(over)
     });
 
@@ -234,36 +243,36 @@ fn closing_a_request_ends_its_dialog_and_only_the_caller_can() {
         window.is_finished().then_some(())
     });
     // The window closing now says no, to nobody.
-    request.answer(None);
+    call.answer(None);
     // The handle is gone with the request, and can be used again.
     assert!(error(close(&frontend, 1)).starts_with("org.freedesktop.DBus.Error.Unknown"));
-    let open = call(&frontend, "OpenFile", 1, Options::new());
-    next(&requests).answer(None);
+    let open = ask(&frontend, "OpenFile", 1, Options::new());
+    next(&calls).answer(None);
     assert_eq!(open.join().unwrap().unwrap().0, 1);
 }
 
 #[test]
 fn several_dialogs_wait_side_by_side() {
     let bus = Bus::new();
-    let (_service, requests) = bus.serve();
+    let (_service, calls) = bus.serve();
     let (one, two) = (bus.connect(), bus.connect());
-    let mut calls = Vec::new();
+    let mut asked = Vec::new();
     let mut waiting = Vec::new();
     for (n, frontend) in [(1, &one), (2, &two), (3, &one)] {
-        calls.push(call(frontend, "OpenFile", n, Options::new()));
-        waiting.push(next(&requests));
+        asked.push(ask(frontend, "OpenFile", n, Options::new()));
+        waiting.push(next(&calls));
     }
     // A handle in use isn't given to a second request, and the first keeps it.
     assert_eq!(
-        error(call(&two, "OpenFile", 1, Options::new()).join().unwrap()),
+        error(ask(&two, "OpenFile", 1, Options::new()).join().unwrap()),
         "org.freedesktop.DBus.Error.InvalidArgs"
     );
-    assert!(calls.iter().all(|call| !call.is_finished()));
+    assert!(asked.iter().all(|call| !call.is_finished()));
     // Answered in another order than asked, each gets its own.
     waiting[2].answer(chosen(&["/3"]));
     waiting[0].answer(chosen(&["/1"]));
     close(&two, 2).unwrap();
-    let replies: Vec<(u32, Options)> = calls
+    let replies: Vec<(u32, Options)> = asked
         .into_iter()
         .map(|call| call.join().unwrap().unwrap())
         .collect();
@@ -275,7 +284,7 @@ fn several_dialogs_wait_side_by_side() {
 #[test]
 fn arguments_that_make_no_sense_are_an_error_and_the_next_call_is_served() {
     let bus = Bus::new();
-    let (_service, requests) = bus.serve();
+    let (_service, calls) = bus.serve();
     let frontend = bus.connect();
     for method in ["OpenFile", "SaveFile", "SaveFiles"] {
         let short =
@@ -293,28 +302,44 @@ fn arguments_that_make_no_sense_are_an_error_and_the_next_call_is_served() {
     // Names that lead elsewhere, and none: refused with nothing shown.
     for files in [vec![b"../a\0".to_vec()], vec![]] {
         let sent = options([("files", Variant::from(files))]);
-        let reply = call(&frontend, "SaveFiles", 1, sent).join().unwrap();
+        let reply = ask(&frontend, "SaveFiles", 1, sent).join().unwrap();
         assert_eq!(reply.unwrap().0, 2);
     }
-    assert!(requests.is_empty());
+    assert!(calls.is_empty());
     // Options of the wrong type, a struct cut short among them, are as if they weren't sent.
     let sent = options([
         ("multiple", Variant::from("yes")),
         ("filters", Variant::from(vec![("short".to_owned(),)])),
         ("current_folder", Variant::from("/tmp")),
     ]);
-    let open = call(&frontend, "OpenFile", 1, sent);
-    let request = next(&requests);
-    assert!(matches!(&request.ask, Ask::Open(ask)
+    let open = ask(&frontend, "OpenFile", 1, sent);
+    let call = next(&calls);
+    assert!(matches!(&call.request, Request::Open(ask)
         if !ask.multiple && ask.filters.list.is_empty() && ask.common.folder.is_none()));
-    request.answer(None);
+    call.answer(None);
+    assert_eq!(open.join().unwrap().unwrap().0, 1);
+}
+
+#[test]
+fn nobody_can_take_the_name_while_it_is_served() {
+    let bus = Bus::new();
+    let (_service, calls) = bus.serve();
+    let thief = bus.connect();
+    let flags = RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE;
+    let taken = block_on(thief.request_name_with_flags(NAME, flags));
+    assert!(matches!(taken, Err(zbus::Error::NameTaken)), "{taken:?}");
+    // Nor does a second backend get in its way.
+    let second = block_on(service::serve(bus.builder()));
+    assert!(matches!(second, Err(zbus::Error::NameTaken)));
+    let open = ask(&bus.connect(), "OpenFile", 1, Options::new());
+    next(&calls).answer(None);
     assert_eq!(open.join().unwrap().unwrap().0, 1);
 }
 
 #[test]
 fn the_methods_have_the_portals_signatures() {
     let bus = Bus::new();
-    let (_service, _requests) = bus.serve();
+    let (_service, _calls) = bus.serve();
     let frontend = bus.connect();
     let reply = block_on(frontend.call_method(
         Some(NAME),
@@ -390,8 +415,8 @@ fn the_name_is_taken_before_gtk_starts() {
     );
     soon("the name", || owned(&frontend).then_some(()));
     // A call made now is taken and can be closed again, though no window can be shown.
-    let open = call(&frontend, "OpenFile", 1, Options::new());
-    soon("the request", || close(&frontend, 1).ok());
+    let open = ask(&frontend, "OpenFile", 1, Options::new());
+    soon("the call", || close(&frontend, 1).ok());
     assert_eq!(open.join().unwrap().unwrap().0, 2);
     assert!(running.0.try_wait().unwrap().is_none());
 }
@@ -433,19 +458,55 @@ fn the_program_shows_dialogs_side_by_side_and_ends_when_idle() {
         bytes.push(0);
         options([("current_folder", Variant::from(bytes))])
     };
-    let one = call(&frontend, "OpenFile", 1, sent(&folder));
-    let two = call(&frontend, "OpenFile", 2, Options::new());
+    let one = ask(&frontend, "OpenFile", 1, sent(&folder));
+    let two = ask(&frontend, "OpenFile", 2, Options::new());
+    // One of each kind there is.
+    let name = ("current_name", Variant::from("plan.md"));
+    let files = (
+        "files",
+        Variant::from(vec![b"a\0".to_vec(), b"b\0".to_vec()]),
+    );
+    // Longer than a Wayland message can carry: sent on as it is, either would end every dialog.
+    let long = "a".repeat(10_000);
+    let others = [
+        ask_over(
+            &frontend,
+            &format!("wayland:{long}"),
+            &long,
+            "OpenFile",
+            6,
+            Options::new(),
+        ),
+        ask(&frontend, "SaveFile", 3, options([name])),
+        ask(&frontend, "SaveFiles", 4, options([files])),
+        ask(
+            &frontend,
+            "OpenFile",
+            5,
+            options([("directory", Variant::from(true))]),
+        ),
+    ];
     // Longer than the wait: an open dialog keeps the program.
     std::thread::sleep(Duration::from_millis(2500));
     assert!(running.0.try_wait().unwrap().is_none());
+    assert!(!one.is_finished() && !two.is_finished());
+    assert!(others.iter().all(|call| !call.is_finished()));
+    for (n, call) in [6, 3, 4, 5].into_iter().zip(others) {
+        close(&frontend, n).unwrap();
+        assert_eq!(call.join().unwrap().unwrap().0, 2);
+    }
     assert!(!one.is_finished() && !two.is_finished());
     close(&frontend, 1).unwrap();
     assert_eq!(one.join().unwrap().unwrap().0, 2);
     std::thread::sleep(Duration::from_millis(300));
     assert!(!two.is_finished(), "the other dialog stays");
+    let last = Instant::now();
     close(&frontend, 2).unwrap();
     assert_eq!(two.join().unwrap().unwrap().0, 2);
 
+    // The wait is counted from the end of the last dialog.
+    std::thread::sleep(Duration::from_millis(600).saturating_sub(last.elapsed()));
+    assert!(owned(&frontend));
     let status = soon("the program to end", || running.0.try_wait().unwrap());
     assert!(status.success(), "{status}");
     assert!(!owned(&frontend));
