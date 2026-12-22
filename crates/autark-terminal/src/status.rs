@@ -58,7 +58,7 @@ fn breaks(character: char) -> bool {
 }
 
 /// `text` to be shown on the one line: what would break it stands as the replacement character.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.replace(breaks, "\u{fffd}")
 }
 

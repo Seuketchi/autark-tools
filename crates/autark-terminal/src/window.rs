@@ -16,7 +16,7 @@ use crate::find::Find;
 use crate::keys::{self, Action};
 use crate::pane::Pane;
 use crate::split::{Axis, Splits};
-use crate::status::Status;
+use crate::status::{self, Status};
 use crate::tabs::Tabs;
 use crate::{check, colors, tab};
 
@@ -755,12 +755,13 @@ fn question(running: &[String], what: &str) -> (String, String) {
     )
 }
 
-/// What a terminal's title is for the tab: the program's, or "Terminal".
+/// What a terminal's title is for the tab: the program's, or "Terminal". On one line: VTE keeps line breaks out of a
+/// title but for Unicode's two separators, which a folder's name can hold.
 fn title_of(terminal: &Terminal) -> String {
     #[allow(deprecated)]
     let title = terminal.window_title();
     title
-        .map(|title| title.to_string())
+        .map(|title| status::one_line(&title))
         .filter(|title| !title.is_empty())
         .unwrap_or_else(|| "Terminal".to_owned())
 }
@@ -1789,5 +1790,60 @@ mod tests {
         until("off again", || !window.status.bar.is_visible());
         window.window.destroy();
         std::fs::remove_dir_all(repository).expect("tidied");
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_folder_named_with_line_separators_keeps_the_titles_one_line_high() {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "this writes ~/.bashrc, so it runs only in the sealed session, not with HOME={home:?}"
+        );
+        std::fs::write(home.join(".bashrc"), "PS1='$ '\n").expect("written");
+        let folder = home.join("lines\u{2028}\u{2028}\u{2029}end");
+        std::fs::create_dir_all(&folder).expect("made");
+
+        let app = app();
+        let window = Window::new(&app, None, None);
+        window.window.present();
+        let first = window.current().expect("a tab");
+        until("the shell starts", || shell(&window).is_some());
+        settled();
+        let high = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Vertical, -1).1;
+        // The heading names the one tab, the strip several: each is measured while it is up.
+        let heading = high(window.heading.upcast_ref());
+        window.new_tab(None, None);
+        let second = window.current().expect("a tab");
+        until("the shell starts", || shell(&window).is_some());
+        settled();
+        let strip = high(window.tabs.strip.upcast_ref());
+
+        // The shell puts its folder in the title, which names the window and the tabs.
+        for terminal in [&first, &second] {
+            terminal.feed_child(b"cd ~/lines*end\r");
+        }
+        let named = |terminal: &Terminal| title_of(terminal).contains("end");
+        until("both titles", || named(&first) && named(&second));
+        settled();
+        // A replacement character can come from a taller font, but not a line taller.
+        let now = high(window.tabs.strip.upcast_ref());
+        assert!(now < strip * 3 / 2, "the tabs: {now} high, were {strip}");
+        // The heading is the one tab's, up when the other has gone.
+        window.close_tab(&window.current_tab().expect("a tab"));
+        settled();
+        let now = high(window.heading.upcast_ref());
+        assert!(
+            now < heading * 3 / 2,
+            "the title bar: {now} high, was {heading}"
+        );
+        let title = window.window.title().expect("a title");
+        assert!(
+            title.contains("lines\u{fffd}\u{fffd}\u{fffd}end"),
+            "{title:?}"
+        );
+        window.closing.set(true);
+        window.window.close();
+        std::fs::remove_dir_all(folder).expect("tidied");
     }
 }
