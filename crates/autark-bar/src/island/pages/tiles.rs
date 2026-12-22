@@ -459,6 +459,10 @@ impl Rail {
         badge.set_halign(gtk::Align::Start);
         badge.set_valign(gtk::Align::Start);
         badge.set_tooltip_text(Some(if on_rail { "Hide" } else { "Show" }));
+        crate::island::speak::name(
+            &badge,
+            &format!("{} {}", if on_rail { "Hide" } else { "Show" }, def.title),
+        );
         let weak = Rc::downgrade(self);
         badge.connect_clicked(move |_| {
             let weak = weak.clone();
@@ -613,6 +617,15 @@ pub fn mic_muted(snapshot: &Snapshot) -> bool {
         .input()
         .and_then(|device| device.level)
         .is_some_and(|level| level.muted)
+}
+
+/// A rail in edit mode, with a badge on each tile, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let defs = super::tools::TOOLS.to_vec();
+    let rail = Rail::new(defs, "speak-test", &[], Shape::Round);
+    rail.set_editing(true);
+    rail.widget.clone().upcast()
 }
 
 #[cfg(test)]

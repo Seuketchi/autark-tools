@@ -328,9 +328,11 @@ impl Page {
         chooser.set_focusable(false);
         chooser.set_halign(gtk::Align::Start);
         chooser.add_css_class("island-source");
+        crate::island::speak::name(&chooser, "Choose the camera");
         chooser.set_visible(false);
         let toggle = gtk::Button::with_label("Turn on");
         toggle.add_css_class("island-quick");
+        crate::island::speak::name(&toggle, "Turn the mirror on");
         toggle.set_halign(gtk::Align::Start);
 
         let side = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -432,6 +434,10 @@ impl Page {
         self.chooser.set_visible(list.len() > 1);
         if let Some(camera) = list.get(chosen) {
             self.chooser_name.set_label(&camera.name);
+            crate::island::speak::name(
+                &self.chooser,
+                &format!("Camera: {}, choose another", camera.name),
+            );
         }
         while let Some(child) = self.chooser_list.first_child() {
             self.chooser_list.remove(&child);
@@ -485,6 +491,14 @@ impl Page {
         self.status.set_visible(!state.problem().is_empty());
         let live = state == State::Live;
         self.picture.set_visible(live);
+        crate::island::speak::name(
+            &self.toggle,
+            if state.running() {
+                "Turn the mirror off"
+            } else {
+                "Turn the mirror on"
+            },
+        );
         self.toggle.set_label(if state.running() {
             "Turn off"
         } else {
@@ -662,6 +676,20 @@ impl ModulePage for Page {
     fn on_event(&self, f: Rc<dyn Fn(PageEvent)>) {
         *self.events.borrow_mut() = Some(f);
     }
+}
+
+/// The page with two cameras to choose from, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = Page::new(String::new());
+    *page.cameras.borrow_mut() = ["One", "Two"]
+        .map(|name| Camera {
+            path: String::new(),
+            name: name.to_owned(),
+        })
+        .to_vec();
+    page.show_chooser();
+    page.widget.clone().upcast()
 }
 
 #[cfg(test)]

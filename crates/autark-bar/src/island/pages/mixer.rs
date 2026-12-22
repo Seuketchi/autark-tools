@@ -227,6 +227,8 @@ enum Kind {
 
 /// One fader with what goes under it.
 struct Column {
+    /// The device or app, as the mute button's name says it.
+    name: String,
     kind: Kind,
     id: u32,
     root: gtk::Box,
@@ -272,6 +274,7 @@ impl Column {
         };
         if self.mute.icon_name().as_deref() != Some(icon) {
             self.mute.set_icon_name(icon);
+            crate::island::speak::name(&self.mute, &mute_name(&self.name, level.muted));
         }
         set_class(&self.root, "muted", level.muted);
     }
@@ -284,6 +287,10 @@ impl Column {
         }
         open
     }
+}
+
+fn mute_name(of: &str, muted: bool) -> String {
+    format!("{} {of}", if muted { "Unmute" } else { "Mute" })
 }
 
 fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
@@ -338,18 +345,22 @@ fn column(kind: Kind, id: u32, name: &str, tip: &str, icon: &str) -> Column {
     scale.add_css_class("island-fader");
     scale.add_mark(100.0, gtk::PositionType::Right, None);
     scale.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&scale, &format!("{name} volume"));
     let pct = gtk::Button::with_label("0%");
     pct.add_css_class("island-flat");
     pct.set_tooltip_text(Some("Click to type a value"));
+    crate::island::speak::name(&pct, &format!("Type the {name} volume"));
     let entry = gtk::Entry::new();
     entry.set_width_chars(4);
     entry.set_max_length(5);
     entry.set_input_purpose(gtk::InputPurpose::Digits);
     entry.set_visible(false);
     entry.add_css_class("island-percent");
+    crate::island::speak::name(&entry, &format!("{name} volume in percent"));
     let mute = gtk::Button::from_icon_name("lucide-volume-2-symbolic");
     mute.add_css_class("island-flat");
     mute.set_tooltip_text(Some("Mute"));
+    crate::island::speak::name(&mute, &mute_name(name, false));
     let label = gtk::Label::builder()
         .label(name)
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -360,6 +371,7 @@ fn column(kind: Kind, id: u32, name: &str, tip: &str, icon: &str) -> Column {
     let menu = gtk::Button::from_icon_name("lucide-ellipsis-symbolic");
     menu.add_css_class("island-flat");
     menu.set_tooltip_text(Some("Actions"));
+    crate::island::speak::name(&menu, &format!("Actions for {name}"));
     menu.set_visible(kind == Kind::App);
     for child in [
         face.upcast_ref::<gtk::Widget>(),
@@ -426,6 +438,7 @@ fn column(kind: Kind, id: u32, name: &str, tip: &str, icon: &str) -> Column {
     });
     entry.add_controller(focus);
     Column {
+        name: name.to_owned(),
         kind,
         id,
         root,
@@ -522,6 +535,7 @@ impl Mixer {
         mic_level.set_draw_value(false);
         mic_level.set_hexpand(true);
         mic_level.set_tooltip_text(Some("Microphone level"));
+        crate::island::speak::name(&mic_level, "Microphone level");
         let mic_icon = gtk::Image::from_icon_name("lucide-mic-symbolic");
         mic_icon.add_css_class("island-vol");
         let mic_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -845,7 +859,19 @@ impl Mixer {
         let right = button("", Some("lucide-chevron-right-symbolic"), "Move right");
         let reset = button("Reset", None, "Back to 100 %");
         let hide = button("Hide", None, "Leave this app out of the desk");
-        for b in [&pin, &left, &right, &reset, &hide] {
+        let verb = if state.is_pinned(&app) {
+            "Unpin"
+        } else {
+            "Pin"
+        };
+        for (b, label) in [
+            (&pin, format!("{verb} {app}")),
+            (&left, format!("Move {app} left")),
+            (&right, format!("Move {app} right")),
+            (&reset, format!("Set {app} back to 100 %")),
+            (&hide, format!("Leave {app} out of the desk")),
+        ] {
+            crate::island::speak::name(b, &label);
             actions.append(b);
         }
         self.panel.append(&actions);
@@ -1142,6 +1168,47 @@ impl ModulePage for Mixer {
         }
         false
     }
+}
+
+/// The desk with an output, a microphone and an app whose actions are open, and the options, for the screen-reader
+/// name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    use autark_common::audio::Device;
+
+    let device = |id, nick: &str| Device {
+        id,
+        name: nick.to_owned(),
+        nick: nick.to_owned(),
+        kind: "",
+        level: Some(Level {
+            volume: 1.0,
+            muted: false,
+        }),
+    };
+    let page = Rc::new_cyclic(|me| Mixer::new(me.clone()));
+    page.wire();
+    *page.snapshot.borrow_mut() = Snapshot {
+        outputs: vec![device(1, "Speaker")],
+        inputs: vec![device(2, "Mic")],
+        streams: vec![Stream {
+            id: 3,
+            app: "Player".into(),
+            title: String::new(),
+            level: None,
+            running: true,
+        }],
+        default_output: Some(1),
+        default_input: Some(2),
+    };
+    page.selected.set(Some(3));
+    page.refresh();
+    let snapshot = page.snapshot.borrow().clone();
+    page.show_options(&snapshot);
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&page.widget);
+    root.append(&page.toggle);
+    root.upcast()
 }
 
 #[cfg(test)]

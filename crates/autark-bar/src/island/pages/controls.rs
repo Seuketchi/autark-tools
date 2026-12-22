@@ -246,6 +246,7 @@ impl Level {
         scale.set_draw_value(false);
         scale.set_hexpand(true);
         scale.set_tooltip_text(Some(tip));
+        crate::island::speak::name(&scale, tip);
         Level {
             row,
             icon,
@@ -348,9 +349,11 @@ impl Controls {
         mute.set_child(Some(&volume.icon));
         mute.add_css_class("island-flat");
         mute.set_tooltip_text(Some("Mute"));
+        crate::island::speak::name(&mute, "Mute");
         let output = gtk::Button::with_label("Output");
         output.add_css_class("island-flat");
         output.set_tooltip_text(Some("Choose the output"));
+        crate::island::speak::name(&output, "Choose the output");
         if let Some(label) = output.child().and_downcast::<gtk::Label>() {
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_max_width_chars(14);
@@ -365,6 +368,7 @@ impl Controls {
         let screens = screens();
         let display = gtk::Button::new();
         display.add_css_class("island-flat");
+        crate::island::speak::name(&display, "Switch to the next display");
         display.set_visible(screens.len() > 1);
         let brightness = (!screens.is_empty()).then(|| {
             let level = Rc::new(Level::new("lucide-sun-symbolic", "Brightness"));
@@ -417,6 +421,7 @@ impl Controls {
             let button = gtk::Button::from_icon_name(icon);
             button.add_css_class("island-flat");
             button.set_tooltip_text(Some(tip));
+            crate::island::speak::name(&button, tip);
             button.connect_clicked(move |_| mpris::hub().command(command));
             if command == Command::PlayPause {
                 play = Some(button.clone());
@@ -428,6 +433,8 @@ impl Controls {
         card.add_css_class("island-music-card");
         card.set_hexpand(true);
         card.set_valign(gtk::Align::Fill);
+        crate::island::speak::group(&card, "Now playing");
+        crate::island::speak::describe(&card, "Click to open Now Playing");
         let song = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         song.append(&disc);
         song.append(&lines);
@@ -671,12 +678,14 @@ impl Controls {
         self.volume
             .icon
             .set_icon_name(Some(volume_icon(level.volume, level.muted)));
+        crate::island::speak::name(&self.mute, if level.muted { "Unmute" } else { "Mute" });
         self.volume.follow(f64::from(level.volume * 100.0));
         let name = output.map_or("Output".to_owned(), |d| d.nick.clone());
         if let Some(label) = self.output.child().and_downcast::<gtk::Label>()
             && label.label() != name
         {
             label.set_label(&name);
+            crate::island::speak::name(&self.output, &format!("Output: {name}, choose another"));
         }
         drop(snapshot);
         self.show_outputs();
@@ -743,8 +752,12 @@ impl Controls {
         {
             level.follow((light.fraction() * 100.0).clamp(5.0, 100.0));
             if self.screens.len() > 1 {
-                self.display
-                    .set_label(&format!("Display {}", self.screen.get() + 1));
+                let shown = self.screen.get() + 1;
+                self.display.set_label(&format!("Display {shown}"));
+                crate::island::speak::name(
+                    &self.display,
+                    &format!("Display {shown}, switch to the next"),
+                );
             }
         }
         if let Some((light, level)) = &self.keys {
@@ -777,6 +790,7 @@ impl Controls {
         if self.music.play.icon_name().as_deref() != Some(icon) {
             self.music.play.set_icon_name(icon);
             self.music.play.set_tooltip_text(Some(tip));
+            crate::island::speak::name(&self.music.play, tip);
         }
     }
 }
@@ -855,6 +869,17 @@ impl ModulePage for Controls {
     fn keep_awake_changed(&self, on: bool) {
         self.rail.set_on("keep-awake", on);
     }
+}
+
+/// The page with its list of outputs open, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = Rc::new_cyclic(|me| Controls::new(me.clone()));
+    page.outputs.set_visible(true);
+    page.show_outputs();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&page.widget);
+    root.upcast()
 }
 
 #[cfg(test)]

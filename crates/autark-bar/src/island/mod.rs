@@ -32,6 +32,7 @@ pub mod quick;
 pub mod registry;
 pub mod screen;
 pub mod signs;
+pub mod speak;
 pub mod stage;
 pub mod state;
 pub mod usage;
@@ -114,6 +115,11 @@ impl ActButton {
     }
 
     fn set(&self, act: Option<Act>) {
+        if let Some(act) = act
+            && self.act.get() != Some(act)
+        {
+            speak::name(&self.button, act_name(act));
+        }
         self.act.set(act);
         if let Some(act) = act
             && self.button.label().as_deref() != Some(act.label())
@@ -202,6 +208,17 @@ fn cut(label: &gtk::Label, middle: bool) {
     };
     if label.ellipsize() != mode {
         label.set_ellipsize(mode);
+    }
+}
+
+/// A strip button's name: its word ("Stop", "Pause") does not say of what.
+fn act_name(act: Act) -> &'static str {
+    match act {
+        Act::PauseTimer => "Pause timer",
+        Act::ResumeTimer => "Resume timer",
+        Act::StopStopwatch => "Stop stopwatch",
+        Act::StopRecording => "Stop recording",
+        Act::Skip => "Skip to the next track",
     }
 }
 
@@ -479,6 +496,8 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     text.set_hexpand(true);
     hover_when_cut(&text);
     let head_act = ActButton::new();
+    speak::group(&head, "Island");
+    speak::describe(&head, "Click to open or close");
     head.append(&signs.lead);
     head.append(&text);
     head.append(&head_act.button);
@@ -1536,6 +1555,7 @@ fn build_card(
     // The top row: back (in the grid), the title, the grid's search and what a page puts there.
     let back = gtk::Button::from_icon_name("lucide-chevron-left-symbolic");
     back.set_tooltip_text(Some("Back"));
+    speak::name(&back, "Back to the page before");
     back.add_css_class("island-step");
     let title = gtk::Label::builder().hexpand(true).xalign(0.0).build();
     title.add_css_class("island-title");
@@ -1576,6 +1596,7 @@ fn build_card(
         button.add_css_class("island-satellite");
         button.add_css_class(&format!("island-quick-{}", quick.id));
         button.set_tooltip_text(Some(quick.label));
+        speak::name(&button, quick.label);
         button.set_size_request(stage::SATELLITE, stage::SATELLITE);
         quicks.push((quick.action, button.clone()));
         satellites.push(button.upcast::<gtk::Widget>());
@@ -1593,6 +1614,7 @@ fn build_card(
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         for seconds in quick::CHOICES {
             let button = gtk::Button::with_label(&hold_text(seconds));
+            speak::name(&button, &hold_name(seconds));
             button.add_css_class("island-choice");
             list.append(&button);
             choices.push((seconds, button));
@@ -1623,6 +1645,17 @@ fn hold_text(seconds: u64) -> String {
     } else {
         format!("{} h", seconds / 3600)
     }
+}
+
+/// A hold's length as it is spoken.
+fn hold_name(seconds: u64) -> String {
+    let (count, unit) = if seconds < 3600 {
+        (seconds / 60, "minute")
+    } else {
+        (seconds / 3600, "hour")
+    };
+    let s = if count == 1 { "" } else { "s" };
+    format!("Keep awake for {count} {unit}{s}")
 }
 
 /// Connects the card's buttons, once.
@@ -1969,6 +2002,42 @@ fn stop_keep_awake(ui: &Rc<Ui>) {
     if let Some(pid) = pid {
         quick::terminate(pid);
     }
+}
+
+/// The card as it is built, with every module in the grid: what the screen-reader name test walks.
+#[cfg(test)]
+pub(crate) fn sample_card() -> gtk::Widget {
+    let (body, card, satellites) = build_card(&quick::buttons(), true, 400);
+    let pages: std::collections::HashSet<&str> = card.pages.iter().map(|(id, _)| *id).collect();
+    card.grid.set_tiles(
+        pages.iter().filter_map(|id| registry::module(id)).collect(),
+        None,
+    );
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&body);
+    for satellite in &satellites {
+        root.append(satellite);
+    }
+    root.upcast()
+}
+
+/// The strip's buttons, one for each thing they do, and a banner with an action.
+#[cfg(test)]
+pub(crate) fn sample_strip() -> gtk::Widget {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for act in [
+        Act::PauseTimer,
+        Act::ResumeTimer,
+        Act::StopStopwatch,
+        Act::StopRecording,
+        Act::Skip,
+    ] {
+        let button = ActButton::new();
+        button.set(Some(act));
+        root.append(&button.button);
+    }
+    root.append(&banner::sample());
+    root.upcast()
 }
 
 #[cfg(test)]
