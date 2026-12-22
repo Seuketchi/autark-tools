@@ -1,7 +1,7 @@
 //! The drop-down window: `autark-terminal --drop-down` brings it down below the bar, and the same again puts it away,
-//! which the compositor has on Super+`. It is a layer-shell surface on the Overlay layer, over a
-//! full-screen window too, the screen's width and 45% of its height. A click outside puts it away too. Put away, its shells run on; closing it (its last shell
-//! exiting, or its panes closed) ends it, and the next time makes another.
+//! which the compositor has on Super+`. It is a layer-shell surface on the Top layer, under the Island's cards, the
+//! screen's width and 45% of its height. A click outside puts it away too. Put away, its shells run on; closing it (its
+//! last shell exiting, or its panes closed) ends it, and the next time makes another.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -82,7 +82,7 @@ impl DropDown {
         window.add_css_class("terminal-drop");
         window.init_layer_shell();
         window.set_namespace(Some(NAMESPACE));
-        window.set_layer(Layer::Overlay);
+        window.set_layer(Layer::Top);
         for edge in [Edge::Top, Edge::Left, Edge::Right] {
             window.set_anchor(edge, true);
         }
@@ -107,6 +107,10 @@ impl DropDown {
             }
         });
         window.connect_focus_widget_notify({
+            let state = state.clone();
+            move |_| later(&state)
+        });
+        window.connect_is_active_notify({
             let state = state.clone();
             move |_| later(&state)
         });
@@ -184,9 +188,9 @@ impl State {
     }
 
     /// Puts the surface, and what catches a click outside it, as they belong now. A question of the drop-down's is an
-    /// ordinary window, so while one is up the drop-down goes to the Bottom layer and takes no clicks. A menu
-    /// may hang below the drop-down, where the catcher is over it: there is none while one is up (the menu's own grab
-    /// closes it on a click elsewhere).
+    /// ordinary window, so while one is up the drop-down goes to the Bottom layer and takes no clicks. Clicks are
+    /// caught only while it has the keys. A menu may hang below the drop-down, where the catcher is over it: there is
+    /// none while one is up (the menu's own grab closes it on a click elsewhere).
     fn settle(self: &Rc<Self>) {
         let Some(window) = self.window() else {
             return;
@@ -197,13 +201,14 @@ impl State {
         let (layer, keys) = if asking {
             (Layer::Bottom, KeyboardMode::OnDemand)
         } else {
-            (Layer::Overlay, KeyboardMode::Exclusive)
+            (Layer::Top, KeyboardMode::Exclusive)
         };
         if window.layer() != layer {
             window.set_layer(layer);
             window.set_keyboard_mode(keys);
         }
-        if asking || !window.is_mapped() || menu_up(&window) {
+        // Without the keys it is under a full-screen window, or an Island card is over it: the clicks are not for it.
+        if asking || !window.is_mapped() || !window.is_active() || menu_up(&window) {
             self.catcher.take();
             return;
         }
@@ -389,11 +394,7 @@ mod tests {
         let (_drop_down, window) = down(&app);
         assert!(window.is_layer_window());
         assert_eq!(window.namespace().as_deref(), Some("autark-terminal-drop"));
-        assert_eq!(
-            window.layer(),
-            Layer::Overlay,
-            "over a full-screen window too"
-        );
+        assert_eq!(window.layer(), Layer::Top, "under the Island's cards");
         assert_eq!(window.keyboard_mode(), KeyboardMode::Exclusive);
         assert!(window.is_anchor(Edge::Top) && window.is_anchor(Edge::Left));
         assert!(window.is_anchor(Edge::Right) && !window.is_anchor(Edge::Bottom));
@@ -473,7 +474,7 @@ mod tests {
         assert!(window.is_visible() && question.is_visible());
         question.destroy();
         until("back on top", || {
-            window.layer() == Layer::Overlay && drop_down.catches()
+            window.layer() == Layer::Top && drop_down.catches()
         });
         assert_eq!(window.keyboard_mode(), KeyboardMode::Exclusive);
         window.destroy();

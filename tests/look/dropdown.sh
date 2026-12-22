@@ -179,6 +179,55 @@ await away "after a click outside"
 who window
 [ "$(count window)" = 5 ] || fail "after the click outside the keys did not go back to the window"
 
+# pad_opens: the Island's scratchpad, by the call its shortcut makes, over the drop-down.
+pad_opens() {
+  gdbus call --session --dest org.autark.Island1 --object-path /org/autark/Island \
+    --method org.autark.Island1.Open scratchpad >/dev/null
+  sleep 2
+}
+pad=$XDG_STATE_HOME/autark/scratchpad.json
+
+# An Island page opened with the drop-down down is on top of it: the pad gets what is typed, a click on its card stays
+# there, and Escape closes it, which gives the keys back to the drop-down.
+keys '<super> KEY_GRAVE'
+await down "for the Island"
+pad_opens
+shot island
+[ "$(wf views | grep -c '^autark-outside')" = 1 ] || fail "the drop-down still catches clicks under the Island's card"
+wf type padkeys
+sleep 1
+wf click 640 150
+sleep 1
+is_down || fail "a click on the Island's card put the drop-down away"
+wf type more
+sleep 1
+keys KEY_ESC
+grep -q 'padkeys' "$pad" || fail "the pad did not get the keys: $(cat "$pad" 2>/dev/null)"
+grep -q 'more' "$pad" || fail "after a click on it the pad lost the keys: $(cat "$pad")"
+who drop
+[ "$(count drop)" = 4 ] && [ "$(pids drop | wc -l)" = 1 ] ||
+  fail "after Escape on the pad the keys did not go back to the drop-down"
+wf views | grep -q '^autark-outside' || fail "after the Island, clicks outside the drop-down are not caught"
+keys '<super> KEY_GRAVE'
+await away "after the Island"
+
+# A full-screen window stays on top of it: the keys stay with that window, and nothing unseen takes its clicks. Once
+# it is no longer full screen, a click in the drop-down gives it both.
+fullscreen true
+keys '<super> KEY_GRAVE'
+await down "under a full screen"
+! wf views | grep -q '^autark-outside' || fail "something unseen takes a full-screen window's clicks"
+who window
+[ "$(count window)" = 6 ] && [ "$(pids window | wc -l)" = 1 ] || fail "a full-screen window lost its keys"
+fullscreen false
+wf click 640 $((bar + 200))
+sleep 1
+wf views | grep -q '^autark-outside' || fail "after the full screen, outside clicks are not caught"
+who drop
+[ "$(count drop)" = 5 ] && [ "$(pids drop | wc -l)" = 1 ] || fail "after the full screen, the drop-down has no keys"
+keys '<super> KEY_GRAVE'
+await away "after the full screen"
+
 # ask_to_close: a program running in the drop-down, and Ctrl+Shift+W on it.
 ask_to_close() {
   wf type "sleep 600"
@@ -192,26 +241,12 @@ ask_to_close() {
 answered() {
   keys KEY_ESC
   sleep 1
-  [ "$(view autark-terminal-drop layer)" = overlay ] || fail "$1: the drop-down is not back on top"
+  [ "$(view autark-terminal-drop layer)" = top ] || fail "$1: the drop-down is not back on top"
   keys '<ctrl> KEY_C'
   who drop
   [ "$(count drop)" = "$2" ] && [ "$(pids drop | wc -l)" = 1 ] ||
     fail "$1: the drop-down did not get the keys back"
 }
-
-# Over a full-screen window it comes down on top of it, and Super+` brings its question forward there too.
-fullscreen true
-keys '<super> KEY_GRAVE'
-await down "over a full screen"
-[ "$(view autark-terminal-drop layer)" = overlay ] || fail "under a full-screen window"
-shot fullscreen
-ask_to_close
-keys '<super> KEY_GRAVE'
-shot question-fullscreen
-answered "over a full screen" 4
-keys '<super> KEY_GRAVE'
-await away "from over a full screen"
-fullscreen false
 
 # A question about a running program is up where it can be read and answered. While it is, another program's window
 # gets what is typed into it, none of it the drop-down's shell; and Super+` brings the question forward.
@@ -227,7 +262,7 @@ who other
 [ "$(pids other)" != "$(pids drop)" ] || fail "another window's typing ran in the drop-down's shell"
 keys '<super> KEY_GRAVE'
 shot question-forward
-answered "after another window" 5
+answered "after another window" 6
 wf click 640 $((bar + 360 + 5))
 await away "after the question"
 
