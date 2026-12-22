@@ -101,8 +101,8 @@ Frost has four fills. The fills are colour tokens; the blur itself comes from Wa
 
 | Material | Used for | Light | Dark |
 |---|---|---|---|
-| `glass_thin` | menu bar, dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
-| `glass` | drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
+| `glass_thin` | dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
+| `glass` | menu bar, drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
 | `glass_thick` | Settings sidebar, lock-screen cards, OSD | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,42,40,0.84)` **(E)**, from the measured `#2C2A28` |
 | `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` **(E)** | `rgba(255,255,255,0.07)` **(E)**: `#292929` over `#181818` |
 
@@ -320,7 +320,7 @@ put it on large labels, and `adjust()` maps it to `font-family: "Inter Display",
 
 | Crate | File(s) | Changes beyond swapping tokens |
 |---|---|---|
-| `autark-bar` (bar) | `bar.css`, `main.rs`, `logo.rs`, `clock.rs` | `min-height` 31→24 (`--bar-height`); `glass_thin` fill with no bottom border (Tahoe's bar is borderless). Item padding 10 px; status glyphs 16 px Phosphor. App name in bold right after the logo, as macOS shows the app menu. The clock keeps today's "Mon 2 Nov 13:41" format. Add a Control Center button (two-toggle glyph) before the clock to open notifyd's quick toggles |
+| `autark-bar` (bar) | `bar.css`, `main.rs`, `logo.rs`, `clock.rs` | `min-height` 31→24 (`--bar-height`); `glass` fill with no bottom border (Tahoe's bar is borderless; `glass_thin` leaves the text under 2:1 over a picture of the other shade). Item padding 10 px; status glyphs 16 px Phosphor. App name in bold right after the logo, as macOS shows the app menu. The clock keeps today's "Mon 2 Nov 13:41" format. Add a Control Center button (two-toggle glyph) before the clock to open notifyd's quick toggles |
 | `autark-bar` (drop-downs) | `bar.css` (`popover.panel`), `wifi/`, `volume.rs`, `battery.rs`, `menu.rs` | Rebuild each panel the Vorssaint way: `glass` panel, 18 px radius, 12 px padding, an uppercase section label, rows grouped in `card_on_glass` cards, sliders with a 6 px `track` and a white round knob. Remove the GTK popover arrow (`has-arrow = false`). Panels hang 6 px under the bar |
 | `autark-bar` (Island) | `island/island.css`, `island/mod.rs` | At rest: a near-black capsule (`#000`/`#0A0A0A` in both modes, as on a Mac) 8 px under the bar, with no 0.55-opacity grey. Strip and expanded states grow with `--ease-spring`. Expanded content is white on black, buttons use `rgba(255,255,255,0.12)`. Give the surface a transparent margin for its shadow (it's clipped now) |
 | `autark-dock` | `dock.css`, `main.rs` | `glass_thin` shelf, 24 px radius, `glass_edge` inset, no border. Icons on squircle tiles. 4 px dots in `text` under running apps. A 1 px divider before running/recent apps exists already. Tooltip becomes a small `glass` capsule above the icon |

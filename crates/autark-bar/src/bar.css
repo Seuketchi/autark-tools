@@ -58,10 +58,12 @@ menubutton.icon > button {
   padding: 0 7px;
 }
 
+/* 0.07, not 0.08: more contrast strengthens it, and on a bar over a white picture the dark look's text must still
+   read at 4.5:1. */
 button.item:hover,
 menubutton.item > button:hover,
 menubutton.item > button:checked {
-  background-color: alpha(@text, 0.08);
+  background-color: alpha(@text, 0.07);
 }
 
 popover.panel > contents {
@@ -150,7 +152,7 @@ popover.panel .join {
   background-color: @accent;
   background-image: none;
   box-shadow: none;
-  color: @surface;
+  color: @on_accent;
   font-weight: 600;
 }
 
@@ -163,13 +165,22 @@ popover.panel switch:checked {
   background-color: @accent;
 }
 
-/* Shown while the screen is being recorded */
+/* Shown while the screen is being recorded: filled, since red text on the bar can't be told from a wallpaper behind
+   it. */
 
 .recording,
 .recording label,
 .recording .recording-dot {
-  color: @danger;
+  color: @on_danger;
   font-weight: 500;
+}
+
+.bar button.item.recording {
+  background-color: @danger;
+}
+
+.bar button.item.recording:hover {
+  box-shadow: inset 0 0 0 1px @on_danger;
 }
 
 /* Frost: the macOS-like look. Everything below is under `.frost`, which frost.rs puts on the bar and the panels only
@@ -178,7 +189,7 @@ popover.panel switch:checked {
 .bar.frost {
   min-height: var(--bar-height);
   padding: 0 var(--space-2);
-  background-color: @glass_thin;
+  background-color: @glass;
   border-bottom: none;
 }
 
@@ -211,6 +222,12 @@ popover.panel switch:checked {
 
 .bar.frost .app-name {
   font-weight: 700;
+}
+
+/* The text's colour, as a Mac's menu bar draws its logo: an accent blue on this bar over a white picture is under
+   2:1. */
+.bar.frost .logo {
+  color: @text;
 }
 
 popover.panel.frost > contents {
