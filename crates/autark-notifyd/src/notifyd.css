@@ -412,6 +412,202 @@ popover.edit-widgets switch slider {
   font-size: 13px;
 }
 
+/* The Manor's cards (docs/design/manor-widgets.md): warm cards, Figtree, one colour a category, none of them following
+   the accent. Heights are the design's less the padding and border, as GTK counts the content alone. */
+.manor-card {
+  padding: 16px;
+  border: 1px solid @manor_line;
+  border-radius: 20px;
+  background-color: @manor_card;
+  color: @manor_text;
+  font-family: "Figtree", "Geist", "Inter", sans-serif;
+}
+
+.manor-card.chores,
+.manor-card.fridge {
+  padding: 14px;
+}
+
+.manor-card.empty {
+  min-height: 54px;
+}
+
+.manor-card.offline {
+  min-height: 52px;
+}
+
+.manor-card.coming.filled {
+  min-height: 232px;
+  background-image: radial-gradient(ellipse farthest-side at top right, alpha(@cat_calendar, 0.25),
+    alpha(@cat_calendar, 0) 80%);
+}
+
+.manor-card.chores.filled,
+.manor-card.fridge.filled {
+  min-height: 180px;
+}
+
+.manor-card.chores.done {
+  min-height: 106px;
+}
+
+.manor-card.power.filled,
+.manor-card.groceries.filled {
+  min-height: 102px;
+}
+
+.manor-card.meal.filled {
+  min-height: 108px;
+}
+
+.manor-header {
+  min-height: 24px;
+}
+
+.manor-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: @manor_text2;
+}
+
+.manor-card.coming .manor-mark {
+  color: @cat_calendar;
+}
+
+.manor-card.chores .manor-mark {
+  color: @cat_chores;
+}
+
+.manor-card.fridge .manor-mark,
+.manor-card.meal .manor-mark,
+.manor-card.groceries .manor-mark,
+.manor-card.groceries .manor-hero {
+  color: @cat_food;
+}
+
+.manor-card.power .manor-mark,
+.manor-card.power .manor-hero,
+.manor-card.power .manor-unit {
+  color: @cat_power;
+}
+
+.manor-card.offline .manor-mark {
+  color: @manor_text2;
+}
+
+.manor-pill,
+.manor-countdown,
+.manor-chip {
+  padding: 4px 8px;
+  border-radius: 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.manor-pill {
+  background-color: @manor_chip;
+  color: @manor_text2;
+}
+
+.manor-countdown {
+  background-color: @cat_calendar;
+  color: @cat_calendar_ink;
+}
+
+.manor-chip {
+  background-color: @manor_chip;
+}
+
+.manor-chip.more {
+  background-color: alpha(@cat_food, 0.11);
+  color: @cat_food;
+}
+
+.manor-next {
+  font-size: 60px;
+  font-weight: 300;
+  line-height: 1.07;
+  color: @manor_time;
+}
+
+.manor-hero {
+  font-size: 48px;
+  font-weight: 300;
+  line-height: 1.08;
+}
+
+.manor-ring {
+  font-size: 34px;
+  font-weight: 300;
+  color: @cat_chores;
+}
+
+.manor-unit {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.manor-title {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.manor-meal-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.manor-row,
+.manor-empty {
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.manor-empty {
+  color: @manor_text2;
+}
+
+.manor-time {
+  min-width: 68px;
+  font-size: 13px;
+  font-weight: 600;
+  color: @manor_time;
+}
+
+.manor-detail,
+.manor-hour {
+  font-size: 12px;
+  font-weight: 500;
+  color: @manor_text2;
+}
+
+.manor-hour {
+  font-size: 11px;
+}
+
+.manor-picture {
+  min-width: 72px;
+  min-height: 72px;
+  border-radius: 16px;
+  background-image: linear-gradient(135deg, rgba(255, 155, 61, 0.4), rgba(47, 191, 113, 0.4));
+  color: @manor_text;
+}
+
+/* Solid means live: the one block of colour, neutral again as soon as its reading is old. */
+.manor-card.power.solid {
+  border-color: transparent;
+  background-color: @cat_power_solid;
+  color: @cat_solid_ink;
+}
+
+.manor-card.power.solid .manor-label,
+.manor-card.power.solid .manor-mark,
+.manor-card.power.solid .manor-hero,
+.manor-card.power.solid .manor-unit,
+.manor-card.power.solid .manor-detail {
+  color: @cat_solid_ink;
+}
+
 /* Frost (the macOS-like look). Every rule starts with .frost, a class frost.rs puts on the windows while the look
    is Frost, so none of it touches Linen. Glass is blurred by the compositor, which blurs a whole layer surface
    and so can't leave room for an outer shadow: cards keep their hairline and inner highlight instead. */

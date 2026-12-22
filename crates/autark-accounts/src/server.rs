@@ -4,16 +4,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use futures_util::lock::Mutex as AsyncMutex;
 use serde_json::Value;
 use zbus::message::Header;
+use zbus::object_server::SignalEmitter;
 
 use crate::model::{self, Account, Auth};
 use crate::{oauth, secrets};
 
 pub const PATH: &str = "/org/autark/Accounts1";
 
-/// The programs that may ask for credentials. Anything else running as you could read the keyring directly,
-/// so this is a fence against mistakes, not against malware.
+/// The programs that may ask for mail and contacts credentials. Anything else running as you could read the
+/// keyring directly, so this is a fence against mistakes, not against malware.
 const ASKERS: [&str; 4] = [
     "autark-contacts",
     "autark-mail",
@@ -21,13 +23,24 @@ const ASKERS: [&str; 4] = [
     "autark-accounts",
 ];
 
-pub fn may_ask(program: &str) -> bool {
-    ASKERS.contains(&program)
+/// The one program that may ask for a manor's token. It may ask for nothing else.
+const MANOR_ASKER: &str = "autark-manor";
+
+/// Whether `program` may ask for what `account` signs in with.
+pub fn may_ask(program: &str, account: &Account) -> bool {
+    if account.is_manor() {
+        program == MANOR_ASKER
+    } else {
+        ASKERS.contains(&program)
+    }
 }
 
 pub struct Accounts {
     /// Access tokens made from refresh tokens, until a minute before they stop working.
     tokens: Mutex<HashMap<String, (String, Instant)>>,
+    /// Held while the accounts file is changed. Calls run side by side and may wait on the keyring in between,
+    /// so without it two could pick one id, or one could save over the other.
+    writing: AsyncMutex<()>,
 }
 
 impl Default for Accounts {
@@ -40,6 +53,7 @@ impl Accounts {
     pub fn new() -> Self {
         Accounts {
             tokens: Mutex::new(HashMap::new()),
+            writing: AsyncMutex::new(()),
         }
     }
 
@@ -86,6 +100,13 @@ fn oauth_client(file: &model::File, provider: &str) -> Result<model::Client, Str
 
 fn failed(why: String) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(why)
+}
+
+/// Says that an account was added, removed or signed in again. The change is made either way.
+async fn say_changed(emitter: &SignalEmitter<'_>) {
+    if let Err(err) = Accounts::accounts_changed(emitter).await {
+        eprintln!("accounts: could not signal the change: {err}");
+    }
 }
 
 /// The program on the other end of the bus connection, by its executable's name.
@@ -139,6 +160,7 @@ impl Accounts {
     async fn add_oauth(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         provider: String,
     ) -> zbus::fdo::Result<String> {
         let file = model::load();
@@ -158,6 +180,7 @@ impl Accounts {
                     .map_err(failed)?
             }
         };
+        let _writing = self.writing.lock().await;
         // Read the file again: it may have changed while the browser was open.
         let mut file = model::load();
         if let Some(existing) = file.account.iter().find(|account| {
@@ -172,6 +195,7 @@ impl Accounts {
             )
             .await
             .map_err(failed)?;
+            say_changed(&emitter).await;
             return Ok(existing.id.clone());
         }
         let mut account = model::preset(&provider, &email).map_err(failed)?;
@@ -189,12 +213,14 @@ impl Accounts {
         let id = account.id.clone();
         file.account.push(account);
         model::save(&file).map_err(failed)?;
+        say_changed(&emitter).await;
         Ok(id)
     }
 
     async fn add_password(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         provider: String,
         email: String,
         password: String,
@@ -226,6 +252,7 @@ impl Accounts {
                 "an account needs a mail server or a contacts address".to_owned(),
             ));
         }
+        let _writing = self.writing.lock().await;
         let mut file = model::load();
         account.id = model::make_id(&file, &provider, &email);
         secrets::store(
@@ -240,27 +267,73 @@ impl Accounts {
         let id = account.id.clone();
         file.account.push(account);
         model::save(&file).map_err(failed)?;
+        say_changed(&emitter).await;
         Ok(id)
     }
 
+    /// An empty `token` is a manor that asks for none.
+    async fn add_manor(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        address: String,
+        token: String,
+    ) -> zbus::fdo::Result<String> {
+        let token = model::manor_token(&token).map_err(failed)?;
+        let mut account = model::manor(&address, token.is_some()).map_err(failed)?;
+        let _writing = self.writing.lock().await;
+        account.id = model::make_id(&model::load(), model::MANOR, &account.name);
+        if let Some(token) = token {
+            let label = format!("{} (Autark)", account.name);
+            secrets::store(connection, &account.id, "token", &label, token)
+                .await
+                .map_err(failed)?;
+        }
+        // Read after the keyring: the file may have been edited while it asked for its password.
+        let mut file = model::load();
+        let id = account.id.clone();
+        file.account.push(account);
+        model::save(&file).map_err(failed)?;
+        say_changed(&emitter).await;
+        Ok(id)
+    }
+
+    /// The secret goes before the account: if the keyring can't remove it (not running, or left locked), the
+    /// account stays, to be removed again. An account with nothing in the keyring needs none.
     async fn remove(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         id: String,
     ) -> zbus::fdo::Result<()> {
-        let mut file = model::load();
-        let before = file.account.len();
-        file.account.retain(|account| account.id != id);
-        if file.account.len() == before {
+        let _writing = self.writing.lock().await;
+        let Some(auth) = model::load()
+            .account
+            .iter()
+            .find(|account| account.id == id)
+            .map(|account| account.auth)
+        else {
             return Err(failed(format!("no account called “{id}”")));
+        };
+        if auth != Auth::Anonymous {
+            secrets::remove(connection, &id)
+                .await
+                .map_err(|why| failed(format!("“{id}” was not removed: {why}")))?;
         }
+        let mut file = model::load();
+        file.account.retain(|account| account.id != id);
         model::save(&file).map_err(failed)?;
         self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
-        secrets::remove(connection, &id).await.map_err(failed)
+        say_changed(&emitter).await;
+        Ok(())
     }
+
+    /// An account was added, removed or signed in again. It says nothing about which: ask `List`.
+    #[zbus(signal)]
+    async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     async fn unlock(
         &self,
@@ -268,7 +341,7 @@ impl Accounts {
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let program = program_of(connection, &header).await.map_err(failed)?;
-        if !may_ask(&program) {
+        if !ASKERS.contains(&program.as_str()) {
             return Err(zbus::fdo::Error::AccessDenied(format!(
                 "{program} may not unlock the keyring"
             )));
@@ -283,19 +356,31 @@ impl Accounts {
         id: String,
     ) -> zbus::fdo::Result<(String, String, String)> {
         let program = program_of(connection, &header).await.map_err(failed)?;
-        if !may_ask(&program) {
+        let file = model::load();
+        let found: Option<Account> = file
+            .account
+            .iter()
+            .find(|account| account.id == id)
+            .cloned();
+        // A program that may ask for nothing is not told whether the account exists.
+        let allowed = match &found {
+            Some(account) => may_ask(&program, account),
+            None => program == MANOR_ASKER || ASKERS.contains(&program.as_str()),
+        };
+        if !allowed {
             return Err(zbus::fdo::Error::AccessDenied(format!(
                 "{program} may not ask for account credentials"
             )));
         }
-        let file = model::load();
-        let account: Account = file
-            .account
-            .iter()
-            .find(|account| account.id == id)
-            .cloned()
-            .ok_or_else(|| failed(format!("no account called “{id}”")))?;
+        let account = found.ok_or_else(|| failed(format!("no account called “{id}”")))?;
         match account.auth {
+            Auth::Anonymous => Ok(("none".to_owned(), String::new(), String::new())),
+            Auth::Token => {
+                let token = secrets::read_or_unlock(connection, &id, "token")
+                    .await
+                    .map_err(failed)?;
+                Ok(("token".to_owned(), String::new(), token))
+            }
             Auth::Password => {
                 let password = secrets::read_or_unlock(connection, &id, "password")
                     .await
@@ -338,11 +423,33 @@ mod tests {
 
     #[test]
     fn only_autarks_own_apps_may_ask() {
+        let mail = model::preset("fastmail", "ada@example.org").unwrap();
         for program in ["autark-mail", "autark-contacts", "autark-settings"] {
-            assert!(may_ask(program), "{program}");
+            assert!(may_ask(program, &mail), "{program}");
         }
-        for program in ["autark-ai", "autark-calendar", "python3", "curl", ""] {
-            assert!(!may_ask(program), "{program}");
+        for program in [
+            "autark-manor",
+            "autark-ai",
+            "autark-calendar",
+            "python3",
+            "curl",
+            "",
+        ] {
+            assert!(!may_ask(program, &mail), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_manor_is_for_the_manor_alone() {
+        for has_token in [true, false] {
+            let manor = model::manor("https://wall.example.org", has_token).unwrap();
+            assert!(may_ask("autark-manor", &manor));
+            for program in ASKERS
+                .into_iter()
+                .chain(["autark-manor-x", "autark", "python3", ""])
+            {
+                assert!(!may_ask(program, &manor), "{program}");
+            }
         }
     }
 

@@ -682,7 +682,7 @@ fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
@@ -900,7 +900,7 @@ mod tests {
 
     /// Every control under `root` a screen reader would have no name for, as "Type .css .classes in "words"", in
     /// tree order. Hidden ones count: they will be shown.
-    mod tree {
+    pub(crate) mod tree {
         use gtk::prelude::*;
 
         /// Whether anything inside `widget` shows words, which a button takes as its name.
@@ -1074,6 +1074,7 @@ mod tests {
             ("users", "Add an account…"),
             ("lock", "Change password…"),
             ("launcher", "Add a snippet"),
+            ("accounts", "Add account…"),
         ] {
             shell.show(pane);
             settle(400);

@@ -540,6 +540,116 @@ const FROST_ALIASES: [(&str, &str); 4] = [
     ("stone", "graphite"),
 ];
 
+/// The Manor's colours (`docs/design/manor-widgets.md`, section 4): the token, its name in the Island, and the
+/// values in Frost light, Frost dark, Linen light and Linen dark, where eight digits end in the alpha. A stylesheet
+/// says `@manor_card` or `@cat_food`. The Island is black in every theme, so it says `@island_cat_food`, which is
+/// always the look's dark value. They don't follow the accent.
+pub const MANOR: [(&str, &str, [&str; 4]); 20] = [
+    (
+        "manor_card",
+        "island_manor_card",
+        ["#FFFDFAEB", "#1F1B18EB", "#FFFFFFF0", "#26241FF0"],
+    ),
+    (
+        "manor_line",
+        "island_manor_line",
+        ["#0000001F", "#0000008C", "#24221E1A", "#ECE8E11A"],
+    ),
+    (
+        "manor_chip",
+        "island_manor_chip",
+        ["#F1E8DC", "#2F2925", "#F1EEE7", "#35312A"],
+    ),
+    (
+        "manor_rule",
+        "island_manor_rule",
+        ["#E4D9CB", "#3A332D", "#E2DDD3", "#3F3B34"],
+    ),
+    (
+        "manor_text",
+        "island_manor_text",
+        ["#2A231D", "#F4EFEA", "#24221E", "#ECE8E1"],
+    ),
+    (
+        "manor_text2",
+        "island_manor_text2",
+        ["#5E544A", "#B5ACA3", "#5A544D", "#B6B0A7"],
+    ),
+    (
+        "manor_time",
+        "island_manor_time",
+        ["#7D4F0C", "#FFE2B8", "#71511D", "#F0DDBB"],
+    ),
+    (
+        "cat_calendar",
+        "island_cat_calendar",
+        ["#2857B8", "#8AB4FF", "#3150BC", "#A3B8FF"],
+    ),
+    (
+        "cat_calendar_ink",
+        "island_cat_calendar_ink",
+        ["#FFFFFF", "#14110F", "#FFFFFF", "#14110F"],
+    ),
+    (
+        "cat_chores",
+        "island_cat_chores",
+        ["#865206", "#F5B661", "#80550F", "#E8B762"],
+    ),
+    (
+        "cat_food",
+        "island_cat_food",
+        ["#1F6B3F", "#7ED9A0", "#2F6149", "#96CCB2"],
+    ),
+    (
+        "cat_power",
+        "island_cat_power",
+        ["#6F5600", "#FFD95A", "#6A5A10", "#E3D06A"],
+    ),
+    (
+        "cat_power_solid",
+        "island_cat_power_solid",
+        ["#FFD95A", "#FFD95A", "#EBD66B", "#E3D06A"],
+    ),
+    (
+        "cat_money",
+        "island_cat_money",
+        ["#5F3DB0", "#C2A8FF", "#6548B8", "#BFAEF5"],
+    ),
+    (
+        "cat_alert",
+        "island_cat_alert",
+        ["#A33022", "#FF9C91", "#A03F2E", "#F5A595"],
+    ),
+    (
+        "manor_switch",
+        "island_manor_switch",
+        ["#3A2F25", "#FFE2B8", "#3E3A34", "#F0DDBB"],
+    ),
+    (
+        "manor_switch_ink",
+        "island_manor_switch_ink",
+        ["#FFF6E8", "#14110F", "#FFFFFF", "#1A1916"],
+    ),
+    (
+        "cat_alert_solid",
+        "island_cat_alert_solid",
+        ["#FF6F61", "#FF6F61", "#F5A595", "#F5A595"],
+    ),
+    (
+        "manor_tile",
+        "island_manor_tile",
+        ["#1F1B18", "#1F1B18", "#211F1B", "#211F1B"],
+    ),
+    (
+        "cat_solid_ink",
+        "island_cat_solid_ink",
+        ["#14110F", "#14110F", "#14110F", "#14110F"],
+    ),
+];
+
+/// The tokens before the Manor's.
+const SHARED: usize = 47;
+
 /// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
@@ -618,6 +728,8 @@ pub struct Palette {
     pub sys_purple: String,
     pub sys_pink: String,
     pub sys_gray: String,
+    /// [`MANOR`]'s colours in this theme, then in the Island.
+    pub manor: [String; 2 * MANOR.len()],
 }
 
 /// The text on a filled accent, and the fill: `on` if it reads at 4.5:1 on `fill`, else white on a fill darkened by
@@ -716,7 +828,23 @@ impl Palette {
             sys_purple: String::new(),
             sys_pink: String::new(),
             sys_gray: String::new(),
+            manor: std::array::from_fn(|_| String::new()),
         }
+    }
+
+    fn set_manor(&mut self, design: Design, dark: bool) {
+        let look = |dark: bool| 2 * usize::from(design == Design::Linen) + usize::from(dark);
+        let css = |value: &str| match value.get(7..) {
+            Some(alpha) if !alpha.is_empty() => rgba(
+                &value[..7],
+                f64::from(u8::from_str_radix(alpha, 16).unwrap_or(u8::MAX)) / 255.0,
+            ),
+            _ => value.to_owned(),
+        };
+        self.manor = std::array::from_fn(|at| {
+            let dark = dark || at >= MANOR.len();
+            css(MANOR[at % MANOR.len()].2[look(dark)])
+        });
     }
 
     /// The tokens both looks share: the window dots and the system colours.
@@ -811,6 +939,7 @@ impl Palette {
             }
         };
         // Linen's answers to Frost's tokens, from what it draws today.
+        palette.set_manor(Design::Linen, dark);
         palette.glass_thin = palette.bar.clone();
         palette.glass = rgba(&palette.surface, 0.94);
         palette.glass_thick = rgba(&palette.sidebar, 0.94);
@@ -944,6 +1073,7 @@ impl Palette {
         };
         palette.legible_accent_text(dark);
         palette.set_on_danger();
+        palette.set_manor(Design::Frost, dark);
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#D1D1D6", "#AEAEB2", "#636366", "#7C7C80")
@@ -999,8 +1129,8 @@ impl Palette {
             .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); 47] {
-        [
+    pub fn tokens(&self) -> [(&'static str, &str); SHARED + 2 * MANOR.len()] {
+        let shared: [(&'static str, &str); SHARED] = [
             ("ground", &self.ground),
             ("surface", &self.surface),
             ("sidebar", &self.sidebar),
@@ -1048,7 +1178,15 @@ impl Palette {
             ("sys_purple", &self.sys_purple),
             ("sys_pink", &self.sys_pink),
             ("sys_gray", &self.sys_gray),
-        ]
+        ];
+        std::array::from_fn(|at| {
+            shared.get(at).copied().unwrap_or_else(|| {
+                let at = at - SHARED;
+                let (name, island, _) = MANOR[at % MANOR.len()];
+                let name = if at < MANOR.len() { name } else { island };
+                (name, self.manor[at].as_str())
+            })
+        })
     }
 }
 
@@ -2357,10 +2495,80 @@ windowcontrols:not(.autark-controls) button.close:hover {
     }
 
     #[test]
+    fn the_manor_colours_read_on_their_cards_and_the_island_keeps_the_dark_ones() {
+        let light = Palette::frost(false, "blue", false, true);
+        let dark = Palette::frost(true, "blue", false, true);
+        for (design, look) in [(Design::Linen, 2), (Design::Frost, 0)] {
+            for night in [false, true] {
+                let theme = Theme {
+                    design,
+                    theme: if night { Mode::Dark } else { Mode::Light },
+                    ..Theme::default()
+                };
+                let palette = theme.palette();
+                let tokens = palette.tokens();
+                let token = |name: &str| {
+                    tokens
+                        .iter()
+                        .find(|(token, _)| *token == name)
+                        .unwrap_or_else(|| panic!("no {name}"))
+                        .1
+                        .to_owned()
+                };
+                // The card is nearly opaque: what reads on it must read over anything behind it.
+                let written = MANOR[0].2[look + usize::from(night)];
+                let alpha = f64::from(u8::from_str_radix(&written[7..], 16).unwrap()) / 255.0;
+                let wall = if design == Design::Linen {
+                    palette.wall.clone()
+                } else {
+                    "#808080".to_owned()
+                };
+                let cards =
+                    ["#000000", "#FFFFFF", &wall].map(|under| mix(&written[..7], under, alpha));
+                let text = [
+                    "manor_text",
+                    "manor_text2",
+                    "manor_time",
+                    "cat_calendar",
+                    "cat_chores",
+                    "cat_food",
+                    "cat_power",
+                    "cat_money",
+                    "cat_alert",
+                ];
+                let mut pairs = Vec::new();
+                for name in text {
+                    pairs.extend(cards.iter().map(|card| (token(name), card.clone())));
+                    pairs.push((token(&format!("island_{name}")), token("island_manor_tile")));
+                }
+                for (on, fill) in [
+                    ("manor_text2", "manor_chip"),
+                    ("cat_calendar_ink", "cat_calendar"),
+                    ("cat_solid_ink", "cat_power_solid"),
+                    ("cat_solid_ink", "cat_alert_solid"),
+                    ("manor_switch_ink", "manor_switch"),
+                ] {
+                    pairs.push((token(on), token(fill)));
+                }
+                for (text, ground) in pairs {
+                    let ratio = contrast_ratio(&text, &ground);
+                    assert!(
+                        ratio >= 4.5,
+                        "{design:?} night {night}: {text} on {ground} is {ratio:.2}"
+                    );
+                }
+            }
+        }
+        assert_eq!(light.manor[20..], dark.manor[20..]);
+        assert_eq!(light.manor[20..], dark.manor[..20]);
+        assert_ne!(light.manor[..20], dark.manor[..20]);
+    }
+
+    #[test]
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 47);
+        assert_eq!(tokens.len(), 87);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();

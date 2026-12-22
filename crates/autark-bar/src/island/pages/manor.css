@@ -1,0 +1,198 @@
+/* The Manor page: warm tiles on the Island's black, in Figtree (design D, docs/design/manor-widgets.md). The colours
+   are the theme's `@island_*` tokens, the look's dark values in light mode too. A test (manor.rs) holds the text to
+   4.5:1. No animation and no transition. */
+
+.island-manor {
+  font-family: "Figtree", "Geist", "Inter", sans-serif;
+  color: @island_manor_text;
+}
+
+.island-manor .manor-tile {
+  padding: 8px 12px;
+  border-radius: 20px;
+  background-color: @island_manor_tile;
+}
+
+/* The glow behind Coming up. */
+.island-manor .manor-coming {
+  padding: 10px 14px 12px;
+  background-image: radial-gradient(ellipse at top right, alpha(@island_cat_calendar, 0.2), transparent 60%);
+}
+
+.island-manor .manor-power,
+.island-manor .manor-money {
+  padding: 8px 12px;
+}
+
+.island-manor .manor-asks {
+  padding: 8px 14px;
+}
+
+/* The ring and the line under it are the most a narrow tile holds. */
+.island-manor .manor-chores {
+  padding-bottom: 6px;
+}
+
+.island-manor .manor-label,
+.island-manor .manor-small,
+.island-manor .manor-pill {
+  font-size: 12px;
+  font-weight: 500;
+  color: @island_manor_text2;
+}
+
+.island-manor .manor-pill {
+  padding: 0 7px;
+  border-radius: 9px;
+  background-color: @island_manor_chip;
+}
+
+.island-manor .manor-countdown {
+  padding: 0 8px;
+  border-radius: 9px;
+  background-color: @island_cat_calendar;
+  color: @island_cat_calendar_ink;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.island-manor .manor-hero {
+  font-size: 48px;
+  font-weight: 300;
+  line-height: 1.05;
+}
+
+/* The longer figures ("2:30 PM", "All day"): 40 px, said in points so that the text size setting leaves it. It is big
+   already, and larger it would push the later events out. */
+.island-manor .long .manor-hero,
+.island-manor .manor-hero.long {
+  font-size: 30pt;
+}
+
+.island-manor .manor-figure {
+  font-size: 40px;
+  font-weight: 300;
+  line-height: 1.05;
+}
+
+.island-manor .manor-money-figure,
+.island-manor .manor-ring-number {
+  font-size: 30px;
+  font-weight: 300;
+  line-height: 1.1;
+}
+
+.island-manor .manor-title,
+.island-manor .manor-unit {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.island-manor .manor-row,
+.island-manor .manor-empty {
+  font-size: 14px;
+}
+
+.island-manor .manor-empty {
+  color: @island_manor_text2;
+}
+
+.island-manor .manor-time {
+  font-size: 13px;
+  font-weight: 600;
+  color: @island_manor_time;
+}
+
+.island-manor .manor-coming.gone {
+  background-image: none;
+}
+
+/* Colour marks the category: the icon, the big figure and the chart. */
+.island-manor .manor-coming .manor-icon,
+.island-manor .manor-day {
+  color: @island_cat_calendar;
+}
+
+/* Times are in the wall's warm time colour. */
+.island-manor .manor-coming .manor-hero,
+.island-manor .manor-coming .manor-unit {
+  color: @island_manor_time;
+}
+
+.island-manor .manor-day {
+  border-radius: 6px;
+  background-color: @island_manor_rule;
+}
+
+.island-manor .manor-chores .manor-icon,
+.island-manor .manor-ring-number,
+.island-manor .manor-ring {
+  color: @island_cat_chores;
+}
+
+.island-manor .manor-groceries .manor-icon,
+.island-manor .manor-figure,
+.island-manor .manor-fridge .manor-icon,
+.island-manor .manor-meal .manor-icon {
+  color: @island_cat_food;
+}
+
+.island-manor .manor-power .manor-icon,
+.island-manor .manor-power .manor-hero,
+.island-manor .manor-bars {
+  color: @island_cat_power;
+}
+
+.island-manor .manor-money .manor-icon,
+.island-manor .manor-money-figure,
+.island-manor .manor-meter {
+  color: @island_cat_money;
+}
+
+.island-manor .manor-asks .manor-icon {
+  color: @island_cat_alert;
+}
+
+/* A tile with nothing to show from the wall is grey. */
+.island-manor .manor-tile .manor-head.grey .manor-icon,
+.island-manor .manor-grey {
+  color: @island_manor_text2;
+}
+
+/* Alfred's questions, while they are live: the one solid block. */
+.island-manor .manor-asks.live {
+  background-color: @island_cat_alert_solid;
+  color: @island_cat_solid_ink;
+}
+
+.island-manor .manor-asks.live .manor-label,
+.island-manor .manor-asks.live .manor-icon {
+  color: @island_cat_solid_ink;
+}
+
+.island-manor .manor-badge {
+  min-width: 14px;
+  padding: 0 6px;
+  border-radius: 9px;
+  background-color: @island_cat_solid_ink;
+  color: @island_cat_alert_solid;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* The money tile is a button: the Island's own hover and focus. */
+.island-stage .island-manor button.manor-money {
+  border: none;
+  box-shadow: none;
+  background-image: none;
+  color: @island_manor_text;
+}
+
+.island-stage .island-manor button.manor-money:hover {
+  background-image: linear-gradient(rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.16));
+}
+
+.island-stage .island-manor button.manor-money:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+}

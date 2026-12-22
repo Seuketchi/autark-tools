@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 async-channel = "2.5.0"
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "toplevels", "watch", "style", "launch", "outside"] }
+autark-manor = { version = "0.0.0", path = "../autark-manor" }
 autark-vpn-helper = { version = "0.0.0", path = "../autark-vpn-helper" }
 chrono = "0.4.45"
 futures-util = "0.3.34"
