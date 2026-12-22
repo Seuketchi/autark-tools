@@ -1,4 +1,5 @@
-//! The music page: what plays, the player it comes from, a progress bar with what is left, previous / play-pause / next,
+//! The music page: what plays, the player it comes from, a progress bar (a slider where the player can seek) with what is
+//! left, previous / play-pause / next,
 //! the volume with the output to use, and Lyrics and Up next where the player has them. The widgets are made once and a new
 //! [`Summary`] only changes the labels that differ. The position comes from the local clock in [`crate::mpris`]; a
 //! one-second timer runs only while the card is open on this page and the track is playing, so nothing wakes up at
@@ -26,7 +27,17 @@ pub struct Page {
     cover: gtk::Image,
     title: gtk::Label,
     detail: gtk::Label,
+    /// The line of the track: `progress` (`bar`), or the slider that seeks (`seek`) where the player can.
+    line: gtk::Stack,
     progress: gtk::ProgressBar,
+    /// In seconds, 0 to the track's length.
+    seek: gtk::Scale,
+    /// Where the listener dragged the slider to, until the player has had time to get there.
+    seeking: RefCell<Option<Seeking>>,
+    /// Counts the moves of the slider: only the last of a drag is sent.
+    seeks: Cell<u64>,
+    /// The player chosen in the menu, by its bus name; none is "Automatic". The same choice [`Hub::pick`] was told.
+    chosen: RefCell<Option<String>>,
     position: gtk::Label,
     /// What is left of the track, `−3:09`.
     remaining: gtk::Label,
@@ -76,6 +87,61 @@ pub struct Page {
     shown: RefCell<Summary>,
     active: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
+}
+
+/// A move of the seek slider: in which track, and to where.
+#[derive(Clone, Debug)]
+struct Seeking {
+    track: String,
+    to_us: i64,
+}
+
+/// How long the slider rests before its position is sent to the player.
+const SEEK_SEND_AFTER: Duration = Duration::from_millis(150);
+/// How long after a move the slider stays where it was put, before it follows the clock again.
+const SEEK_SETTLE_AFTER: Duration = Duration::from_millis(800);
+/// What an arrow key and a page key move the slider by, in seconds.
+const SEEK_STEP: (f64, f64) = (5.0, 30.0);
+
+/// A line of the player menu: "Automatic" (no bus: the one playing is shown) or one player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceChoice {
+    bus: Option<String>,
+    name: String,
+    current: bool,
+}
+
+/// The player menu: none with fewer than two players. `chosen` marks a player only while it is on the bus, as it is shown
+/// only then; else "Automatic" is marked.
+fn source_choices(summary: &Summary, chosen: Option<&str>) -> Vec<SourceChoice> {
+    if summary.players.len() < 2 {
+        return Vec::new();
+    }
+    let chosen = chosen.filter(|bus| summary.players.iter().any(|p| p.bus == *bus));
+    let automatic = SourceChoice {
+        bus: None,
+        name: "Automatic".into(),
+        current: chosen.is_none(),
+    };
+    std::iter::once(automatic)
+        .chain(summary.players.iter().map(|player| SourceChoice {
+            bus: Some(player.bus.clone()),
+            name: player.identity.clone(),
+            current: chosen == Some(player.bus.as_str()),
+        }))
+        .collect()
+}
+
+/// A round button of the transport row: as tall as it is wide, also beside the bigger Play.
+fn round_button(icon: &str, tip: &str, big: bool) -> gtk::Button {
+    let button = gtk::Button::from_icon_name(icon);
+    button.set_tooltip_text(Some(tip));
+    button.set_valign(gtk::Align::Center);
+    button.add_css_class("island-round");
+    if big {
+        button.add_css_class("big");
+    }
+    button
 }
 
 /// What the card's main place shows.
@@ -388,6 +454,16 @@ impl Page {
         lines.append(&detail);
 
         let progress = gtk::ProgressBar::new();
+        progress.set_valign(gtk::Align::Center);
+        let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, SEEK_STEP.0);
+        seek.set_draw_value(false);
+        seek.set_increments(SEEK_STEP.0, SEEK_STEP.1);
+        seek.set_tooltip_text(Some("Seek"));
+        seek.add_css_class("island-seek");
+        // Both are as tall as the slider, so the card does not jump between a player that seeks and one that does not.
+        let line = gtk::Stack::new();
+        line.add_named(&progress, Some("bar"));
+        line.add_named(&seek, Some("seek"));
         let times = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let position = gtk::Label::new(None);
         let remaining = gtk::Label::builder().hexpand(true).xalign(1.0).build();
@@ -397,25 +473,16 @@ impl Page {
         times.append(&position);
         times.append(&remaining);
         let bar = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        bar.append(&progress);
+        bar.append(&line);
         bar.append(&times);
 
         let controls = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         controls.set_halign(gtk::Align::Center);
-        let button = |icon: &str, tip: &str, big: bool| {
-            let button = gtk::Button::from_icon_name(icon);
-            button.set_tooltip_text(Some(tip));
-            button.add_css_class("island-round");
-            if big {
-                button.add_css_class("big");
-            }
-            button
-        };
-        let shuffle = button("lucide-shuffle-symbolic", "Shuffle", false);
+        let shuffle = round_button("lucide-shuffle-symbolic", "Shuffle", false);
         shuffle.set_visible(false);
-        let previous = button("lucide-skip-back-symbolic", "Previous", false);
-        let play = button("lucide-play-symbolic", "Play", true);
-        let next = button("lucide-skip-forward-symbolic", "Next", false);
+        let previous = round_button("lucide-skip-back-symbolic", "Previous", false);
+        let play = round_button("lucide-play-symbolic", "Play", true);
+        let next = round_button("lucide-skip-forward-symbolic", "Next", false);
         for b in [&shuffle, &previous, &play, &next] {
             controls.append(b);
         }
@@ -532,7 +599,12 @@ impl Page {
             cover,
             title,
             detail,
+            line,
             progress,
+            seek,
+            seeking: RefCell::default(),
+            seeks: Cell::new(0),
+            chosen: RefCell::default(),
             position,
             remaining,
             shuffle,
@@ -593,6 +665,16 @@ impl Page {
                         }
                         VolumeSource::Off => {}
                     }
+                }
+                glib::Propagation::Proceed
+            }
+        });
+        // As for the volume: `change-value` is only ever the listener's move.
+        page.seek.connect_change_value({
+            let page = Rc::downgrade(&page);
+            move |_, _, seconds| {
+                if let Some(page) = page.upgrade() {
+                    page.drag_seek(seconds);
                 }
                 glib::Propagation::Proceed
             }
@@ -695,31 +777,89 @@ impl Page {
         }
     }
 
+    /// The listener moved the seek slider: the times follow at once, and the player is told when the slider rests.
+    fn drag_seek(self: &Rc<Self>, seconds: f64) {
+        let seeking = {
+            let shown = self.shown.borrow();
+            mpris::seek_position(&shown, &shown.track_id, (seconds * 1e6) as i64).map(|to_us| {
+                Seeking {
+                    track: shown.track_id.clone(),
+                    to_us,
+                }
+            })
+        };
+        if seeking.is_none() {
+            return;
+        }
+        *self.seeking.borrow_mut() = seeking;
+        let serial = self.seeks.get() + 1;
+        self.seeks.set(serial);
+        self.tick();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(SEEK_SEND_AFTER, move || {
+            let Some(page) = weak.upgrade() else { return };
+            let seeking = page.seeking.borrow().clone();
+            if page.seeks.get() == serial
+                && let Some(seeking) = seeking
+            {
+                page.hub.seek(&seeking.track, seeking.to_us);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(SEEK_SETTLE_AFTER, move || {
+            let Some(page) = weak.upgrade() else { return };
+            if page.seeks.get() == serial {
+                page.seeking.take();
+                page.tick();
+            }
+        });
+    }
+
+    /// The slider where the track can be moved, else the plain bar. A move meant for another track is dropped.
+    fn show_line(&self, before: &Summary, summary: &Summary) {
+        let seekable = summary.seekable();
+        if !seekable || before.bus != summary.bus || before.track_id != summary.track_id {
+            self.seeking.take();
+        }
+        if seekable && let Some(length) = summary.length_us {
+            self.seek.set_range(0.0, length as f64 / 1e6);
+        }
+        self.line
+            .set_visible_child_name(if seekable { "seek" } else { "bar" });
+    }
+
+    /// Shows the player at `bus`, or with none the one playing ("Automatic").
+    fn pick(self: &Rc<Self>, bus: Option<String>) {
+        *self.chosen.borrow_mut() = bus.clone();
+        self.hub.pick(bus);
+        // Nothing else changes when the choice is the player already shown; the mark in the menu moves all the same.
+        let shown = self.shown.borrow().clone();
+        self.show_source(&shown);
+    }
+
     /// The list of the players, and the name of the one shown.
     fn show_source(self: &Rc<Self>, summary: &Summary) {
         set_label(&self.source_name, source_text(summary));
-        let several = summary.players.len() > 1;
+        let choices = source_choices(summary, self.chosen.borrow().as_deref());
+        let several = !choices.is_empty();
         self.source.set_sensitive(several);
         self.source_arrow.set_visible(several);
         while let Some(child) = self.source_list.first_child() {
             self.source_list.remove(&child);
         }
-        if !several {
-            return;
-        }
-        for player in &summary.players {
-            let button = gtk::Button::with_label(&player.identity);
+        for choice in choices {
+            let button = gtk::Button::with_label(&choice.name);
             button.add_css_class("island-choice");
-            if player.bus == summary.bus {
+            if choice.current {
                 button.add_css_class("on");
             }
-            let (weak, bus) = (Rc::downgrade(self), player.bus.clone());
+            let (weak, bus) = (Rc::downgrade(self), choice.bus);
             button.connect_clicked(move |_| {
                 if let Some(page) = weak.upgrade() {
                     if let Some(popover) = page.source.popover() {
                         popover.popdown();
                     }
-                    page.hub.pick(Some(bus.clone()));
+                    page.pick(bus.clone());
                 }
             });
             self.source_list.append(&button);
@@ -814,6 +954,7 @@ impl Page {
             set_label(&self.detail, &subline(summary));
             self.show_source(summary);
             self.show_extras(&before, summary);
+            self.show_line(&before, summary);
             // Shuffle is a setting of the player's: no toggle for a player that has none, or that takes no commands.
             self.shuffle
                 .set_visible(summary.can_control && summary.shuffle.is_some());
@@ -958,9 +1099,14 @@ impl Page {
         }
     }
 
-    /// Reads the clock, not the player.
+    /// Reads the clock, not the player. While the slider was just moved, the times are of where it was put, and it is left
+    /// where the listener has it.
     fn tick(&self) {
-        let position = self.hub.position_us().unwrap_or(0);
+        let dragged = self.seeking.borrow().as_ref().map(|seeking| seeking.to_us);
+        let position = dragged.unwrap_or_else(|| self.hub.position_us().unwrap_or(0));
+        if dragged.is_none() {
+            self.seek.set_value(position as f64 / 1e6);
+        }
         set_label(&self.position, &mpris::clock(position));
         set_label(
             &self.remaining,
@@ -1188,6 +1334,114 @@ mod tests {
         assert_eq!(source_text(&s), "Player");
         s.identity.clear();
         assert_eq!(source_text(&s), "Music");
+    }
+
+    #[test]
+    fn mpris_automatic_in_the_player_menu_goes_back_to_the_one_playing() {
+        use crate::mpris::{Event, Model, Props, Status};
+        let now = Instant::now();
+        let mut model = Model::default();
+        for (owner, name, status) in [
+            (":1.1", "a", Status::Playing),
+            (":1.2", "b", Status::Paused),
+        ] {
+            model.apply(
+                Event::Appeared {
+                    owner: owner.into(),
+                    bus: name.into(),
+                },
+                now,
+            );
+            model.apply(
+                Event::Props {
+                    owner: owner.into(),
+                    props: Props {
+                        status: Some(status),
+                        ..Props::default()
+                    },
+                },
+                now,
+            );
+        }
+        let marked = |choices: &[SourceChoice]| {
+            choices
+                .iter()
+                .filter(|c| c.current)
+                .map(|c| c.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let choices = source_choices(&model.summary(), None);
+        assert_eq!(
+            choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["Automatic", "a", "b"]
+        );
+        assert_eq!(marked(&choices), ["Automatic"]);
+        assert_eq!(model.summary().bus, "a", "the one playing");
+
+        // The paused one is picked: it is shown and marked, and "Automatic" is how to leave it.
+        let b = choices[2].bus.clone();
+        model.pin(b.clone());
+        assert_eq!(model.summary().bus, "b");
+        assert_eq!(
+            marked(&source_choices(&model.summary(), b.as_deref())),
+            ["b"]
+        );
+        model.pin(choices[0].bus.clone());
+        assert_eq!(model.summary().bus, "a");
+
+        // A chosen player that left is not marked: the one playing is shown.
+        assert_eq!(
+            marked(&source_choices(&model.summary(), Some("gone"))),
+            ["Automatic"]
+        );
+        model.apply(
+            Event::Gone {
+                owner: ":1.2".into(),
+            },
+            now,
+        );
+        assert!(
+            source_choices(&model.summary(), None).is_empty(),
+            "one player: nothing to choose"
+        );
+    }
+
+    /// Needs GTK, so a Wayland display, but maps no window: `cargo test -p autark-bar -- --ignored music_the_buttons`.
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn music_the_buttons_are_round_and_the_seek_slider_is_thin() {
+        gtk::init().expect("a display");
+        let css = gtk::CssProvider::new();
+        css.load_from_string(include_str!("../island.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        stage.add_css_class("island-stage");
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        row.set_halign(gtk::Align::Center);
+        stage.append(&row);
+        let buttons = [false, true, false].map(|big| {
+            let button = round_button("lucide-play-symbolic", "Play", big);
+            row.append(&button);
+            button
+        });
+        let (_, width, ..) = stage.measure(gtk::Orientation::Horizontal, -1);
+        let (_, height, ..) = stage.measure(gtk::Orientation::Vertical, width);
+        stage.allocate(width, height, -1, None);
+        for button in &buttons {
+            assert_eq!(button.width(), button.height());
+        }
+        // The theme's own padding made the slider 34 px, and the card that much taller.
+        let slider = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.1);
+        slider.set_draw_value(false);
+        slider.add_css_class("island-seek");
+        stage.append(&slider);
+        let (_, height, ..) = slider.measure(gtk::Orientation::Vertical, 300);
+        assert!(height <= 16, "{height}");
     }
 
     #[test]
