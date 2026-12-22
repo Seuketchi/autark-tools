@@ -3,7 +3,10 @@
 //! connection, until something else is copied.
 
 use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop, event_created_child};
@@ -17,9 +20,31 @@ struct State {
     seat: Option<wl_seat::WlSeat>,
     manager: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
     /// What is served, and the types it is offered as.
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     types: &'static [&'static str],
     cancelled: bool,
+    /// The pastes being written (see `paste`).
+    pastes: Vec<JoinHandle<()>>,
+}
+
+/// How long pastes that are still being written may take once something else is copied, before the process may end.
+const FINISH: Duration = Duration::from_secs(5);
+
+/// Writes `data` to `fd`, the pipe of an app that pastes, on a thread of its own: a pipe holds 64 KB, so writing a
+/// picture waits for the app to read it, and one that never does must not keep the others from pasting.
+fn paste(data: Arc<Vec<u8>>, fd: OwnedFd) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        // An error is the app having closed its end: it has what it wanted.
+        let _ = std::fs::File::from(fd).write_all(&data);
+    })
+}
+
+/// Waits for `pastes` to be written, for no longer than `limit`.
+fn finish(pastes: &[JoinHandle<()>], limit: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < limit && pastes.iter().any(|paste| !paste.is_finished()) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Puts `png` on the clipboard; the thread ends when another app takes the clipboard over.
@@ -47,7 +72,7 @@ fn serve_as(data: Vec<u8>, types: &'static [&'static str]) -> Result<JoinHandle<
     let handle = queue.handle();
     connection.display().get_registry(&handle, ());
     let mut state = State {
-        data,
+        data: Arc::new(data),
         types,
         ..State::default()
     };
@@ -77,6 +102,7 @@ fn serve_as(data: Vec<u8>, types: &'static [&'static str]) -> Result<JoinHandle<
         source.destroy();
         device.destroy();
         drop(connection);
+        finish(&state.pastes, FINISH);
     }))
 }
 
@@ -122,7 +148,8 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Stat
             zwlr_data_control_source_v1::Event::Send { mime_type, fd }
                 if state.types.contains(&mime_type.as_str()) =>
             {
-                let _ = std::fs::File::from(fd).write_all(&state.data);
+                state.pastes.retain(|paste| !paste.is_finished());
+                state.pastes.push(paste(state.data.clone(), fd));
             }
             zwlr_data_control_source_v1::Event::Cancelled => state.cancelled = true,
             _ => {}
@@ -155,3 +182,29 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
 delegate_noop!(State: ignore wl_seat::WlSeat);
 delegate_noop!(State: zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
 delegate_noop!(State: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn an_app_that_never_reads_its_paste_does_not_hold_up_the_next_one() {
+        // More than a pipe holds (64 KB), so a write to a pipe nobody reads blocks.
+        let data = Arc::new(vec![7u8; 300_000]);
+        let (stuck, writer) = std::io::pipe().unwrap();
+        let first = paste(data.clone(), writer.into());
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let second = paste(data.clone(), writer.into());
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        assert!(read == *data, "the second paste is whole");
+
+        // The process ends all the same, but not before a paste that is being read is written.
+        let start = Instant::now();
+        finish(&[first, second], Duration::from_millis(200));
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(stuck);
+    }
+}
