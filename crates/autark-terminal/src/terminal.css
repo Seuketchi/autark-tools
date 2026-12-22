@@ -75,7 +75,10 @@ window.terminal-window .tabstrip button.tab-add:hover {
 }
 
 vte-terminal.autark-terminal {
-  padding: 18px 22px;
+  padding: 12px 14px;
+  /* VTE fills its own background, padding and all, at the opacity asked for: a fill of the sheet's (GTK's theme has
+     one) would hide the desktop behind it. */
+  background-color: transparent;
 }
 
 .paste-warning {
@@ -97,7 +100,7 @@ window.terminal-window .find-bar {
   background-color: @raised;
   border: 1px solid @border;
   border-radius: 10px;
-  box-shadow: 0 4px 14px alpha(black, 0.18);
+  box-shadow: 0 4px 14px alpha(@shadow, 0.18);
   color: @text;
 }
 
@@ -142,4 +145,14 @@ window.terminal-window .find-bar button:checked {
 /* Frost: the header is the app sheet's, on the terminal's own window colour (so a scheme of its own shows in it). */
 window.terminal-window.frost .app-header {
   background-color: transparent;
+}
+
+/* While the body lets the desktop through, the window has no fill of its own, and the title bar brings one. It stays
+   last: the rules that clear the bar weigh the same. */
+window.terminal-window.translucent {
+  background-color: transparent;
+}
+
+window.terminal-window.translucent .terminal-titlebar {
+  background-color: @sidebar;
 }

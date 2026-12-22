@@ -107,6 +107,7 @@ impl Window {
                 let Some(window) = window.upgrade() else {
                     return false;
                 };
+                colors::mark_translucent(&window, look, config);
                 if config.scheme == Scheme::Follow {
                     window.remove_css_class("scheme-override");
                     chrome.load_from_string("");
@@ -950,6 +951,116 @@ mod tests {
             tab::groups(&third).is_none()
         });
         std::fs::remove_dir_all(out).expect("tidied");
+    }
+
+    /// What `window` paints with no compositor under it, as premultiplied BGRA, and its width in pixels.
+    fn rendered(window: &gtk::ApplicationWindow) -> (Vec<u8>, usize) {
+        let paintable = gtk::WidgetPaintable::new(Some(window));
+        window.queue_draw();
+        settled();
+        let (width, height) = (window.width(), window.height());
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, width.into(), height.into());
+        let node = snapshot.to_node().expect("something painted");
+        let area = gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+        let renderer = window.renderer().expect("a renderer");
+        let texture = renderer.render_texture(&node, Some(&area));
+        let stride = texture.width() as usize * 4;
+        let mut pixels = vec![0; stride * texture.height() as usize];
+        texture.download(&mut pixels, stride);
+        (pixels, texture.width() as usize)
+    }
+
+    /// The desktop shows through the terminals' bodies and their padding, painted once at the opacity asked for, and
+    /// through nothing else: the title bar and the line between two panes stay whole.
+    #[gtk::test]
+    #[ignore = "needs a display"]
+    fn a_translucent_terminal_lets_the_desktop_through_its_body_only() {
+        autark_common::app::install(include_str!("terminal.css"));
+        let (window, first, second) = two_panes(&app());
+        let look = theme::look();
+        let display = gdk::Display::default().expect("a display");
+        let chrome = gtk::CssProvider::new();
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &chrome,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 10,
+        );
+        for (scheme, opacity) in [
+            (Scheme::Follow, 0.5),
+            (Scheme::Dark, 0.5),
+            (Scheme::Follow, 1.0),
+        ] {
+            let config = config::Config {
+                scheme,
+                opacity,
+                ..Default::default()
+            };
+            colors::mark_translucent(&window.window, &look, &config);
+            let palette = colors::scheme(&look, &config).0;
+            if scheme == Scheme::Follow {
+                window.window.remove_css_class("scheme-override");
+                chrome.load_from_string("");
+            } else {
+                window.window.add_css_class("scheme-override");
+                chrome.load_from_string(&colors::chrome_css(&palette, look.theme.dots()));
+            }
+            for terminal in [&first, &second] {
+                colors::apply(terminal, &look, &config);
+            }
+            let (pixels, stride) = rendered(&window.window);
+            let alpha = |x: f32, y: f32| pixels[(y as usize * stride + x as usize) * 4 + 3];
+            let bounds = |terminal: &Terminal| {
+                terminal
+                    .compute_bounds(&window.window)
+                    .expect("in the window")
+            };
+            let body = (opacity * 255.0).round() as u8;
+            for (name, terminal) in [("left", &first), ("right", &second)] {
+                let area = bounds(terminal);
+                let (x, y) = (area.x(), area.y());
+                let (width, height) = (area.width(), area.height());
+                for (spot, at) in [
+                    ("top left padding", (x + 3.0, y + 3.0)),
+                    ("bottom padding", (x + width / 2.0, y + height - 4.0)),
+                    ("right padding", (x + width - 4.0, y + height / 2.0)),
+                    ("empty cells", (x + width / 2.0, y + height / 2.0)),
+                ] {
+                    assert!(
+                        alpha(at.0, at.1).abs_diff(body) <= 1,
+                        "{scheme:?} {opacity}: {name} {spot} has alpha {}",
+                        alpha(at.0, at.1)
+                    );
+                }
+            }
+            let (left, right) = (bounds(&first), bounds(&second));
+            let middle = left.y() + left.height() / 2.0;
+            let mut x = left.x() + left.width();
+            assert!(x < right.x(), "a line between the panes");
+            while x < right.x() {
+                assert_eq!(
+                    alpha(x, middle),
+                    255,
+                    "{scheme:?} {opacity}: between, at {x}"
+                );
+                x += 1.0;
+            }
+            // The title bar is whole, and in the terminal's scheme: blue, green, red, as the pixels are.
+            let [r, g, b] = autark_common::theme::rgb(&palette.sidebar).map(|part| part * 255.0);
+            let at = (3 * stride + window.window.width() as usize / 2) * 4;
+            let wanted = [b, g, r, 255.0].map(|part| part.round() as u8);
+            assert!(
+                pixels[at..at + 4]
+                    .iter()
+                    .zip(wanted)
+                    .all(|(&got, wanted)| got.abs_diff(wanted) <= 2),
+                "{scheme:?} {opacity}: title bar {:?}, wanted {wanted:?}",
+                &pixels[at..at + 4]
+            );
+        }
+        gtk::style_context_remove_provider_for_display(&display, &chrome);
+        window.closing.set(true);
+        window.window.close();
     }
 
     /// A window with two panes side by side, their shells up.
