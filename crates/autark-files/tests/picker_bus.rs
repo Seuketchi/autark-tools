@@ -469,8 +469,34 @@ fn the_program_shows_dialogs_side_by_side_and_ends_when_idle() {
         Variant::from(vec![b"a\0".to_vec(), b"b\0".to_vec()]),
     );
     // Longer than a Wayland message can carry: sent on as it is, either would end every dialog.
-    let long = "a".repeat(10_000);
+    let long = "w".repeat(10_000);
+    // Nor may anything else an app says.
+    let filter = (long.clone(), vec![(0u32, long.clone())]);
+    let option = (long.clone(), long.clone());
+    let wordy = options([
+        ("accept_label", Variant::from("w".repeat(3000))),
+        ("current_name", Variant::from(long.clone())),
+        ("filters", Variant::from(vec![filter.clone()])),
+        ("current_filter", Variant::from(filter)),
+        (
+            "choices",
+            Variant::from(vec![(
+                long.clone(),
+                long.clone(),
+                vec![option],
+                long.clone(),
+            )]),
+        ),
+    ]);
+    let names = vec![[long.as_bytes(), b"\0"].concat(); 20];
     let others = [
+        ask_over(&frontend, "", &long, "SaveFile", 7, wordy),
+        ask(
+            &frontend,
+            "SaveFiles",
+            8,
+            options([("files", Variant::from(names))]),
+        ),
         ask_over(
             &frontend,
             &format!("wayland:{long}"),
@@ -493,7 +519,7 @@ fn the_program_shows_dialogs_side_by_side_and_ends_when_idle() {
     assert!(running.0.try_wait().unwrap().is_none());
     assert!(!one.is_finished() && !two.is_finished());
     assert!(others.iter().all(|call| !call.is_finished()));
-    for (n, call) in [6, 3, 4, 5].into_iter().zip(others) {
+    for (n, call) in [7, 8, 6, 3, 4, 5].into_iter().zip(others) {
         close(&frontend, n).unwrap();
         assert_eq!(call.join().unwrap().unwrap().0, 2);
     }
