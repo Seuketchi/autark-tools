@@ -28,6 +28,10 @@ cat > "$S/cargo" << 'EOS'
 # Logs its arguments and where it ran. Builds the --bin names it is given, else $STUB_BINS, into $CARGO_TARGET_DIR/release (default ./target).
 echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target}), jobs ${CARGO_BUILD_JOBS:-unset}, home ${CARGO_HOME:-unset}" >> "$STUB_LOG/cargo.log"
 [ -z "${STUB_CARGO_FAIL:-}" ] || { echo "error: could not compile" >&2; exit 101; }
+# like cargo: build scripts are run from the target folder, which a noexec mount refuses
+if [ -n "${STUB_NOEXEC:-}" ] && [[ ${CARGO_TARGET_DIR:-./target}/ == "$STUB_NOEXEC"/* ]]; then
+  echo "error: failed to run custom build command: $CARGO_TARGET_DIR/release/build/x/build-script-build (never executed): Permission denied (os error 13)" >&2; exit 101
+fi
 bins=()
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --bin ] && bins+=("${args[i + 1]}"); done
@@ -64,20 +68,25 @@ cat > "$S/systemd-run" << 'EOS'
 # systemd-run --wait ... --property=K=V --setenv=K=V CMD ARGS: run CMD here, with the setenv values (but a temp CARGO_TARGET_DIR/HOME)
 echo "systemd-run $*" >> "$STUB_LOG/systemd-run.log"
 [ -z "${STUB_SANDBOX_FAIL:-}" ] || { echo "sandbox failed" >&2; exit 1; }
-wd=.
+wd=. dynamic=0 cache= execpaths=
 while [ $# -gt 0 ]; do
   case $1 in
     --property=WorkingDirectory=*) wd=${1#--property=WorkingDirectory=}; shift ;;
     --setenv=PATH=* | --setenv=HOME=*) shift ;;   # the stand-ins live on the caller's PATH
     --setenv=*) export "${1#--setenv=}"; shift ;;
+    --property=DynamicUser=yes) dynamic=1; shift ;;
+    --property=ExecPaths=*) execpaths+=" ${1#--property=ExecPaths=}"; shift ;;
     --property=CacheDirectory=*)   # kept from run to run, under the temp root
-      export CACHE_DIRECTORY=$AUTARK_INSTALL_ROOT/var/cache/private/${1#--property=CacheDirectory=}; mkdir -p "$CACHE_DIRECTORY"; shift ;;
+      cache=${1#--property=CacheDirectory=}
+      export CACHE_DIRECTORY=$AUTARK_INSTALL_ROOT/var/cache/private/$cache; mkdir -p "$CACHE_DIRECTORY"; shift ;;
     -*) shift ;;
     *) break ;;
   esac
 done
 export CARGO_TARGET_DIR=$STUB_LOG/sandbox-target CARGO_HOME=$STUB_LOG/sandbox-cargo STATE_DIRECTORY=$AUTARK_INSTALL_ROOT/var/lib/private/autark-tools-build
 mkdir -p "$STATE_DIRECTORY"
+# systemd mounts a DynamicUser's cache folder noexec (it is an ID-mapped mount), unless ExecPaths= names it
+if [ "$dynamic" = 1 ] && [ -n "$cache" ] && [[ " $execpaths " != *" /var/cache/$cache "* ]]; then export STUB_NOEXEC=$CACHE_DIRECTORY; fi
 cd "$wd" && "$@"
 EOS
 cat > "$S/meson" << 'EOS'
@@ -662,6 +671,8 @@ done
 for prop in MemoryMax=70% MemorySwapMax=0 OOMPolicy=kill Nice=10 IOSchedulingClass=idle CacheDirectory=autark-tools-build; do
   has "root run: the build unit has $prop" "$sr" "--property=$prop"
 done
+# cargo runs the build scripts it compiles from the cache folder, which systemd mounts noexec for a DynamicUser
+has "root run: programs in the cache folder can run" "$sr" "--property=ExecPaths=/var/cache/autark-tools-build "
 # past MemoryHigh a build with no swap is only slowed, for good: it must be killed instead
 lacks "root run: the build unit is never only throttled" "$sr" "MemoryHigh"
 has "root run: cargo's home is in the cache folder too" "$cl" ", home $RFS/var/cache/private/autark-tools-build/cargo-home"
