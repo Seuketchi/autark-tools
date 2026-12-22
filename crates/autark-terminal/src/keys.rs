@@ -58,9 +58,8 @@ mod tests {
     fn pressed(keys: &str) -> (Vec<String>, String) {
         let mut rest = keys;
         let mut modifiers = Vec::new();
-        while let Some((modifier, after)) = rest
-            .strip_prefix('<')
-            .and_then(|rest| rest.split_once('>'))
+        while let Some((modifier, after)) =
+            rest.strip_prefix('<').and_then(|rest| rest.split_once('>'))
         {
             modifiers.push(match modifier.to_lowercase().as_str() {
                 "ctrl" | "ctl" | "primary" => "control".to_owned(),
