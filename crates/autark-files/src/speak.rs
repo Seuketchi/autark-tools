@@ -8,6 +8,8 @@ use gtk::prelude::*;
 /// this is for the ones that show a picture or nothing.
 pub fn name<W: IsA<gtk::Accessible> + IsA<glib::Object>>(widget: &W, label: &str) {
     widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    // GTK labels a button by its words and reads that before the name. A later `set_label` leaves this reset.
+    widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
     #[cfg(test)]
     tree::named(widget.upcast_ref::<glib::Object>());
 }
@@ -43,10 +45,10 @@ pub mod tree {
 
     fn is_named(widget: &gtk::Widget) -> bool {
         NAMED.with(|named| {
-            named
-                .borrow()
-                .iter()
-                .any(|weak| weak.upgrade().is_some_and(|it| it == *widget.upcast_ref::<glib::Object>()))
+            named.borrow().iter().any(|weak| {
+                weak.upgrade()
+                    .is_some_and(|it| it == *widget.upcast_ref::<glib::Object>())
+            })
         })
     }
 
@@ -88,7 +90,8 @@ pub mod tree {
         widget.is::<gtk::Button>()
             || widget.is::<gtk::CheckButton>()
             || widget.is::<gtk::SearchEntry>()
-            || (widget.is::<gtk::Entry>() && widget.parent().is_none_or(|p| !p.is::<gtk::SpinButton>()))
+            || (widget.is::<gtk::Entry>()
+                && widget.parent().is_none_or(|p| !p.is::<gtk::SpinButton>()))
             || widget.is::<gtk::Scale>()
             || widget.is::<gtk::ProgressBar>()
             || widget.is::<gtk::Switch>()
@@ -111,6 +114,15 @@ pub mod tree {
                         .map(|class| format!(".{class}"))
                         .collect::<Vec<_>>()
                         .join("")
+                ));
+            }
+            // GTK reads LABELLED_BY before the name, so a named widget must have none.
+            if is_named(&widget)
+                && gtk::test_accessible_has_relation(&widget, gtk::AccessibleRelation::LabelledBy)
+            {
+                found.push(format!(
+                    "{} keeps LABELLED_BY over its name",
+                    widget.type_().name()
                 ));
             }
             // GTK names the window buttons itself (Minimize, Maximize, Close).
@@ -164,6 +176,13 @@ mod tests {
             "this test opens windows: run it on a private Broadway display (see its doc comment)"
         );
         gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
+        // A button's words are its LABELLED_BY, which would be read instead of the name.
+        let worded = gtk::Button::with_label("Show");
+        super::name(&worded, "Show notes.txt");
+        assert!(
+            !gtk::test_accessible_has_relation(&worded, gtk::AccessibleRelation::LabelledBy),
+            "a named button is still labelled by its own words"
+        );
         let dir = std::env::temp_dir().join(format!("autark-speak-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (into, from) = (dir.join("into"), dir.join("from"));
@@ -207,8 +226,20 @@ mod tests {
         eprintln!("the window's least width is {min}");
         assert!(min <= 960, "the window needs {min} px at least");
         for (width, room) in [
-            (960, Room { sidebar: true, info: false }),
-            (700, Room { sidebar: false, info: false }),
+            (
+                960,
+                Room {
+                    sidebar: true,
+                    info: false,
+                },
+            ),
+            (
+                700,
+                Room {
+                    sidebar: false,
+                    info: false,
+                },
+            ),
         ] {
             // A window is made at its width, as the compositor's first size is.
             let narrow = Window::new(&app, &shared, Location::Folder(into.clone()));
@@ -217,13 +248,19 @@ mod tests {
             settle();
             assert_eq!(narrow.window.width(), width);
             assert_eq!(narrow.room.get(), room, "at {width} px");
-            assert!(!narrow.info.shown(), "the preview is out of the way at {width} px");
+            assert!(
+                !narrow.info.shown(),
+                "the preview is out of the way at {width} px"
+            );
             assert!(!narrow.info_toggle.is_visible());
             assert_eq!(narrow.side_holder_visible(), room.sidebar);
             // With the sidebar gone the window buttons are still on the window.
             assert!(narrow.controls_in_window());
             narrow.window.destroy();
-            shared.windows.borrow_mut().retain(|it| !Rc::ptr_eq(it, &narrow));
+            shared
+                .windows
+                .borrow_mut()
+                .retain(|it| !Rc::ptr_eq(it, &narrow));
         }
 
         // The question a copy asks, with its Merge left out and the "for all" box shown.
