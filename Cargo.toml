@@ -22,6 +22,7 @@ members = [
     "crates/autark-launcher",
     "crates/autark-lock",
     "crates/autark-mail",
+    "crates/autark-manor",
     "crates/autark-monitor",
     "crates/autark-netpolicy",
     "crates/autark-nightlight",

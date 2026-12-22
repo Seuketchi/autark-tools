@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use futures_util::lock::Mutex as AsyncMutex;
 use serde_json::Value;
 use zbus::message::Header;
+use zbus::object_server::SignalEmitter;
 
 use crate::model::{self, Account, Auth};
 use crate::{oauth, secrets};
@@ -101,6 +102,13 @@ fn failed(why: String) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(why)
 }
 
+/// Says that an account was added, removed or signed in again. The change is made either way.
+async fn say_changed(emitter: &SignalEmitter<'_>) {
+    if let Err(err) = Accounts::accounts_changed(emitter).await {
+        eprintln!("accounts: could not signal the change: {err}");
+    }
+}
+
 /// The program on the other end of the bus connection, by its executable's name.
 async fn program_of(connection: &zbus::Connection, header: &Header<'_>) -> Result<String, String> {
     let sender = header.sender().ok_or("no sender")?;
@@ -152,6 +160,7 @@ impl Accounts {
     async fn add_oauth(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         provider: String,
     ) -> zbus::fdo::Result<String> {
         let file = model::load();
@@ -186,6 +195,7 @@ impl Accounts {
             )
             .await
             .map_err(failed)?;
+            say_changed(&emitter).await;
             return Ok(existing.id.clone());
         }
         let mut account = model::preset(&provider, &email).map_err(failed)?;
@@ -203,12 +213,14 @@ impl Accounts {
         let id = account.id.clone();
         file.account.push(account);
         model::save(&file).map_err(failed)?;
+        say_changed(&emitter).await;
         Ok(id)
     }
 
     async fn add_password(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         provider: String,
         email: String,
         password: String,
@@ -255,6 +267,7 @@ impl Accounts {
         let id = account.id.clone();
         file.account.push(account);
         model::save(&file).map_err(failed)?;
+        say_changed(&emitter).await;
         Ok(id)
     }
 
@@ -262,6 +275,7 @@ impl Accounts {
     async fn add_manor(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         address: String,
         token: String,
     ) -> zbus::fdo::Result<String> {
@@ -280,6 +294,7 @@ impl Accounts {
         let id = account.id.clone();
         file.account.push(account);
         model::save(&file).map_err(failed)?;
+        say_changed(&emitter).await;
         Ok(id)
     }
 
@@ -288,6 +303,7 @@ impl Accounts {
     async fn remove(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         id: String,
     ) -> zbus::fdo::Result<()> {
         let _writing = self.writing.lock().await;
@@ -311,8 +327,13 @@ impl Accounts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
+        say_changed(&emitter).await;
         Ok(())
     }
+
+    /// An account was added, removed or signed in again. It says nothing about which: ask `List`.
+    #[zbus(signal)]
+    async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     async fn unlock(
         &self,
