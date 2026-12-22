@@ -168,9 +168,9 @@ popover.panel switch:checked {
 /* Shown while the screen is being recorded: filled, since red text on the bar can't be told from a wallpaper behind
    it. */
 
-.recording,
-.recording label,
-.recording .recording-dot {
+.bar button.item.recording,
+.bar button.item.recording label,
+.bar button.item.recording .recording-dot {
   color: @on_danger;
   font-weight: 500;
 }

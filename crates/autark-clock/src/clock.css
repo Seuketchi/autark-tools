@@ -256,6 +256,11 @@ window.clock.frost entry.field {
   color: @text;
 }
 
+/* The ring of the app sheet, which `box-shadow: none` above would hide. */
+window.clock.frost entry.field:focus-within {
+  box-shadow: 0 0 0 2px @accent_text;
+}
+
 window.clock.frost spinbutton.digits {
   min-width: 72px;
 }

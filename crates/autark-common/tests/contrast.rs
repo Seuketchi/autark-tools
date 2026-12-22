@@ -2,6 +2,9 @@
 //! contrast: text reads at 4.5:1 on the fill its own rule gives it, or on the fill of the rule its selector sits
 //! inside (`.row.selected .detail` on `.row.selected`), or else on the look's plain grounds. The palette's own test
 //! (theme.rs) says each token reads where it belongs; this one says the stylesheets put it there.
+//!
+//! Not seen here: a fill that comes from the shared sheet (`app.css`, such as a selected `.app-list` row), a colour a
+//! widget inherits (`inherit`, or no `color` in its own rule), CSS written in `.rs` files, and what is drawn with cairo.
 
 use std::path::{Path, PathBuf};
 
@@ -360,4 +363,66 @@ fn text_reads_in_every_stylesheet() {
         found.extend(failures(&file, &std::fs::read_to_string(&path).unwrap()));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The title bars Wayfire draws cannot read the palette, so their colours are written out: they are the palette's.
+#[test]
+fn the_title_bars_have_the_palettes_colours() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &str| std::fs::read_to_string(repo.join(path)).unwrap();
+    let look = read("plugins/autark-decor/look.cpp");
+    let from = look.find("if (look.frost && look.dark)").unwrap();
+    let blocks: Vec<&str> = look[from..].split("} else").take(4).collect();
+    let palettes = [
+        |contrast| Palette::frost(true, "blue", contrast, true),
+        |contrast| Palette::frost(false, "blue", contrast, true),
+        |contrast| Palette::linen(true, "sage", contrast),
+        |contrast| Palette::linen(false, "sage", contrast),
+    ];
+    for (index, palette) in palettes.iter().enumerate() {
+        let (plain, more) = (palette(false), palette(true));
+        let bar = if index < 2 {
+            &plain.ground
+        } else {
+            &plain.sidebar
+        };
+        let one = |name: &str, hex: &str| format!("look.{name} = hex(\"{hex}\");");
+        let two = |name: &str, more: &str, plain: &str| {
+            format!("look.{name} = hex(contrast ? \"{more}\" : \"{plain}\");")
+        };
+        for line in [
+            one("bar", bar),
+            one("text", &plain.text),
+            two("text2", &more.text2, &plain.text2),
+            two("text3", &more.text3, &plain.text3),
+            two("border", &more.border, &plain.border),
+            one("danger", &plain.danger),
+        ] {
+            // The file lines its `=` up.
+            let block = blocks[index]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                block.contains(&line),
+                "look.cpp, block {index}: no `{line}`"
+            );
+        }
+        let on_danger = if index % 2 == 0 { "#1D1D1F" } else { "#FFFFFF" };
+        assert_eq!(plain.on_danger, on_danger);
+    }
+    assert!(look.contains("glyph = hex(look.dark ? \"#1D1D1F\" : \"#FFFFFF\");"));
+
+    let ini = read("data/wayfire/decoration.ini");
+    let dark = Palette::frost(true, "blue", false, true);
+    for (key, hex) in [
+        ("active_color", &dark.sidebar),
+        ("inactive_color", &dark.ground),
+        ("font_color", &dark.text),
+    ] {
+        assert!(
+            ini.contains(&format!("{key} = \\{hex}FF")),
+            "{key} is not {hex}"
+        );
+    }
 }

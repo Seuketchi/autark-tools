@@ -264,8 +264,10 @@ entry.field {
   font-feature-settings: "tnum";
 }
 
+/* The ring of the app sheet, which `box-shadow: none` above would hide. */
 entry.field:focus-within {
-  border-color: @accent;
+  border-color: @accent_text;
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 entry.field.invalid {
