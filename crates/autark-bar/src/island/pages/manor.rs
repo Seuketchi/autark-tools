@@ -502,7 +502,9 @@ fn header(name: &str, icon_name: &str, grey: bool, end: Option<gtk::Widget>) -> 
     }
     line.append(&icon(icon_name, "manor-icon"));
     let label = whole(name, "manor-label");
+    label.set_halign(gtk::Align::Fill);
     label.set_hexpand(true);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     line.append(&label);
     if let Some(end) = end {
         line.append(&end);
@@ -510,13 +512,15 @@ fn header(name: &str, icon_name: &str, grey: bool, end: Option<gtk::Widget>) -> 
     line
 }
 
-/// "as of 14:05".
-fn as_of(words: &str) -> gtk::Widget {
+/// "as of 14:05", with a clock where the tile has room for one.
+fn as_of(words: &str, clock: bool) -> gtk::Widget {
     let pill = row(4);
     pill.add_css_class("manor-pill");
-    let clock = icon("lucide-history-symbolic", "manor-pill-icon");
-    clock.set_pixel_size(11);
-    pill.append(&clock);
+    if clock {
+        let clock = icon("lucide-history-symbolic", "manor-pill-icon");
+        clock.set_pixel_size(11);
+        pill.append(&clock);
+    }
     pill.append(&gtk::Label::new(Some(words)));
     pill.upcast()
 }
@@ -531,7 +535,9 @@ fn drawing(
     let area = gtk::DrawingArea::builder()
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
-    area.set_content_width(width);
+    if width > 0 {
+        area.set_content_width(width);
+    }
     area.set_content_height(height);
     area.add_css_class(class);
     area.set_draw_func(move |area, cr, w, h| draw(cr, f64::from(w), f64::from(h), area.color()));
@@ -560,7 +566,7 @@ fn pill(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64) {
 }
 
 fn day_line(line: DayLine) -> gtk::DrawingArea {
-    let area = drawing("manor-day", -1, 12, move |cr, w, h, colour| {
+    let area = drawing("manor-day", 0, 12, move |cr, w, h, colour| {
         source(cr, colour, 1.0);
         for (start, end) in &line.blocks {
             let x = start * w;
@@ -577,7 +583,7 @@ fn day_line(line: DayLine) -> gtk::DrawingArea {
 }
 
 fn power_bars(bars: Vec<Bar>) -> gtk::DrawingArea {
-    let area = drawing("manor-bars", -1, 38, move |cr, w, h, colour| {
+    let area = drawing("manor-bars", 0, 38, move |cr, w, h, colour| {
         let count = bars.len() as f64;
         let width = ((w - 2.0 * (count - 1.0)) / count).max(1.0);
         for (at, bar) in bars.iter().enumerate() {
@@ -617,7 +623,7 @@ fn ring(done: f64, left: u64) -> gtk::Overlay {
 
 /// The bar under the money: how much of the budget is left; empty while the figure is masked.
 fn money_bar(share: Rc<Cell<f64>>) -> gtk::DrawingArea {
-    let area = drawing("manor-meter", -1, 6, move |cr, w, h, colour| {
+    let area = drawing("manor-meter", 0, 6, move |cr, w, h, colour| {
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
         pill(cr, 0.0, 0.0, w, h);
         let _ = cr.fill();
@@ -691,7 +697,7 @@ impl MoneyTile {
             "Money",
             "lucide-wallet-symbolic",
             false,
-            stale.map(as_of),
+            stale.map(|words| as_of(words, false)),
         ));
         let budget = money.budget.filter(|budget| *budget > 0.0);
         if shown {
@@ -725,6 +731,8 @@ impl MoneyTile {
     }
 }
 
+type Tell = Rc<dyn Fn(PageEvent)>;
+
 pub struct Page {
     widget: gtk::Box,
     title_row: gtk::Box,
@@ -743,7 +751,7 @@ pub struct Page {
     private: RefCell<Private>,
     proxy: RefCell<Option<ManorProxy<'static>>>,
     follower: RefCell<Option<glib::JoinHandle<()>>>,
-    on_event: RefCell<Option<Rc<dyn Fn(PageEvent)>>>,
+    on_event: RefCell<Option<Tell>>,
     active: Cell<bool>,
     me: std::rc::Weak<Page>,
 }
@@ -957,8 +965,13 @@ impl Page {
             Health::Stale(words) => Some(words.as_str()),
             _ => None,
         };
+        if gone {
+            tile.add_css_class("gone");
+        } else {
+            tile.remove_css_class("gone");
+        }
         let end = match stale {
-            Some(words) if wide => Some(as_of(words)),
+            Some(words) if wide => Some(as_of(words, tile.width_request() > SIDE)),
             _ => end,
         };
         tile.append(&header(name, icon_name, gone, end));
@@ -1018,7 +1031,9 @@ impl Page {
         let across = row(10);
         across.set_vexpand(true);
         let first = column(0);
-        first.set_size_request(130, -1);
+        first.set_size_request(150, -1);
+        // Its labels take what they are given: the column does not grow at the later events' cost.
+        first.set_hexpand(false);
         first.append(&whole(&coming.hero, "manor-hero"));
         first.append(&text(&coming.title, "manor-title"));
         across.append(&first);

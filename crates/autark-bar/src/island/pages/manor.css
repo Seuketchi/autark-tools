@@ -20,9 +20,17 @@
 }
 
 .island-manor .manor-power,
-.island-manor .manor-asks,
 .island-manor .manor-money {
+  padding: 8px 12px;
+}
+
+.island-manor .manor-asks {
   padding: 8px 14px;
+}
+
+/* The ring and the line under it are the most a narrow tile holds. */
+.island-manor .manor-chores {
+  padding-bottom: 6px;
 }
 
 .island-manor .manor-label,
@@ -90,6 +98,10 @@
   font-size: 13px;
   font-weight: 600;
   color: @island_manor_time;
+}
+
+.island-manor .manor-coming.gone {
+  background-image: none;
 }
 
 /* Colour marks the category: the icon, the big figure and the chart. */
