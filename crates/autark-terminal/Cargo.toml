@@ -11,4 +11,4 @@ autark-common = { version = "0.0.0", path = "../autark-common", features = ["sty
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
 serde = { version = "1.0.229", features = ["derive"] }
 libc = "0.2.191"
-vte = { version = "0.10.0", package = "vte4", features = ["v0_70"] }
+vte = { version = "0.10.0", package = "vte4", features = ["v0_78"] }

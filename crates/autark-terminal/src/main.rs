@@ -8,6 +8,8 @@
 mod check;
 mod colors;
 mod config;
+mod keys;
+mod pane;
 mod tab;
 mod window;
 

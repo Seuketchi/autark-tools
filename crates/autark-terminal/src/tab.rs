@@ -185,9 +185,10 @@ fn user_shell() -> String {
 /// The folder the shell in `terminal` is in, so a new tab can open there: what the shell says (OSC 7, which VTE's own
 /// prompt script sends), else where the kernel says it is, which needs nothing from the shell.
 pub fn folder(terminal: &Terminal) -> Option<PathBuf> {
-    terminal
-        .current_directory_uri()
-        .and_then(|uri| gio::File::for_uri(&uri).path())
+    // VTE 0.78 wants this read as a "termprop"; the old way still works.
+    #[allow(deprecated)]
+    let said = terminal.current_directory_uri();
+    said.and_then(|uri| gio::File::for_uri(&uri).path())
         .or_else(|| {
             let (session, _) = groups(terminal)?;
             std::fs::read_link(format!("/proc/{session}/cwd")).ok()
