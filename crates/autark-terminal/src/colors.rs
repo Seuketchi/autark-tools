@@ -1,8 +1,9 @@
-//! The terminal's colours: the theme's own tokens for the background, the text, the cursor and the selection, and for
-//! what programs paint the sixteen of the preset asked for (presets.rs). The background can let the desktop through.
+//! The terminal's colours: the theme's own tokens for the background, the text, the cursor and the selection, or the
+//! preset's own where it has them, and for what programs paint the sixteen of the preset asked for (presets.rs). The
+//! title bar is in the body's colours. The background can let the desktop through.
 
 use autark_common::shortcuts;
-use autark_common::theme::{Design, Look, Palette};
+use autark_common::theme::{Design, Look, Palette, contrast_ratio, mix};
 use gtk::gdk;
 use gtk::prelude::*;
 
@@ -34,41 +35,132 @@ pub fn scheme(look: &Look, config: &Config) -> (Palette, bool) {
     }
 }
 
-/// The window's title bar, buttons, tabs and bars in `palette`, for a window marked `scheme-override`. The desktop's stylesheet gives the
-/// window the desktop's colours; when the terminal's own scheme is the other one, these rules (as literal colours, since the
-/// named ones are the desktop's) win over them. With `dots`, Frost's window dots keep their own colours: the quiet
-/// buttons' rules would turn them grey.
-pub fn chrome_css(p: &Palette, dots: bool) -> String {
-    let w = "window.terminal-window.scheme-override";
+/// Everything a window's own stylesheet says over the desktop's: the title bar, with its tabs, in the body's colours, and
+/// the rest of the window in the terminal's scheme when that is its own.
+pub fn chrome_css(look: &Look, config: &Config) -> String {
+    let (palette, _) = scheme(look, config);
+    // The colours as they end up: GTK's transitions fade the bar with the desktop.
+    let bar = Bar::of(&body(look, config, &str::to_owned));
+    let mut css = bar_css(&bar, &palette, look.theme.dots());
+    if config.scheme != Scheme::Follow {
+        css.push_str(&scheme_css(&palette));
+    }
+    css
+}
+
+/// What the title bar is painted in, as `#RRGGBB`: the body's background, and shades between it and the body's
+/// foreground that read on it.
+struct Bar {
+    background: String,
+    /// The title's, and a button's under the pointer.
+    ink: String,
+    /// A tab's name, and the buttons'.
+    quiet: String,
+    hover: String,
+    on_hover: String,
+    /// The current tab's pill.
+    active: String,
+    on_active: String,
+}
+
+/// `colour`, however `terminal.toml` wrote it, as `#RRGGBB`.
+fn hex(colour: &str) -> String {
+    let colour = rgba(colour);
+    let [r, g, b] =
+        [colour.red(), colour.green(), colour.blue()].map(|part| (part * 255.0).round() as u8);
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// `ink` where it reads on `under` at 4.5:1, else black or white, whichever reads better.
+fn readable(ink: &str, under: &str) -> String {
+    if contrast_ratio(ink, under) >= 4.5 {
+        ink.to_owned()
+    } else if contrast_ratio("#000000", under) > contrast_ratio("#FFFFFF", under) {
+        "#000000".to_owned()
+    } else {
+        "#FFFFFF".to_owned()
+    }
+}
+
+impl Bar {
+    fn of(body: &Body) -> Self {
+        let background = hex(&body.background);
+        let ink = readable(&hex(&body.foreground), &background);
+        let softer = mix(&ink, &background, 0.75);
+        let quiet = if contrast_ratio(&softer, &background) >= 4.5 {
+            softer
+        } else {
+            ink.clone()
+        };
+        let hover = mix(&ink, &background, 0.08);
+        let on_hover = readable(&ink, &hover);
+        // The least of the ink that, mixed into the bar, stands 3:1 off it; all of it stands 4.5:1.
+        let active = (1..=100)
+            .map(|percent| mix(&ink, &background, f64::from(percent) / 100.0))
+            .find(|fill| contrast_ratio(fill, &background) >= 3.0)
+            .unwrap_or_else(|| ink.clone());
+        let on_active = readable(&ink, &active);
+        Self {
+            background,
+            ink,
+            quiet,
+            hover,
+            on_hover,
+            active,
+            on_active,
+        }
+    }
+}
+
+/// The title bar's rules. With `dots`, Frost's window dots keep their own colours; only the grey they take behind
+/// another window is the bar's, as the theme's could be lost on the body's.
+fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
+    let w = "window.terminal-window";
+    let Bar {
+        background,
+        ink,
+        quiet,
+        hover,
+        on_hover,
+        active,
+        on_active,
+    } = bar;
     let buttons = if dots {
-        String::new()
+        format!("{w} windowcontrols button:backdrop {{ background-color: {active}; }}\n")
     } else {
         format!(
-            "{w} windowcontrols button {{ color: {text2}; }}
-{w} windowcontrols button:hover {{ background-color: alpha({text}, 0.08); color: {text}; }}
+            "{w} windowcontrols button {{ color: {quiet}; }}
+{w} windowcontrols button:hover {{ background-color: alpha({ink}, 0.08); color: {ink}; }}
 {w} windowcontrols button.close:hover {{ background-color: {danger}; color: {on_danger}; }}
 ",
-            text = p.text,
-            text2 = p.text2,
             danger = p.danger,
             on_danger = p.on_danger,
         )
     };
     format!(
+        "{w} .terminal-titlebar {{ background-color: {background}; color: {ink}; border-bottom-color: alpha({ink}, 0.12); }}
+{w} .terminal-titlebar .window-title {{ color: {ink}; }}
+{w} .tabstrip .tab {{ color: {quiet}; }}
+{w} .tabstrip .tab:hover {{ background-color: {hover}; color: {on_hover}; }}
+{w} .tabstrip .tab.active {{ background-color: {active}; color: {on_active}; }}
+{w} .tabstrip button:hover {{ background-color: alpha(currentColor, 0.15); }}
+{w} .tabstrip button.tab-add {{ color: {quiet}; }}
+{w} .tabstrip button.tab-add:hover {{ color: {ink}; }}
+{buttons}"
+    )
+}
+
+/// The rest of the window, its bars, in `palette`, for a window marked `scheme-override`. The desktop's stylesheet gives
+/// the window the desktop's colours; when the terminal's own scheme is the other one, these rules (as literal colours,
+/// since the named ones are the desktop's) win over them.
+fn scheme_css(p: &Palette) -> String {
+    let w = "window.terminal-window.scheme-override";
+    format!(
         "{w} {{ background-color: {sidebar}; color: {heading}; }}
 {w}.translucent {{ background-color: transparent; }}
-{w}.translucent .terminal-titlebar {{ background-color: {sidebar}; }}
 {w}.translucent .status-bar {{ background-color: {sidebar}; }}
 {w} .status-bar {{ color: {text2}; border-top-color: alpha({text}, 0.06); }}
 {w} .status-bar .failed {{ color: {danger}; }}
-{w} .terminal-titlebar {{ border-bottom-color: alpha({text}, 0.06); }}
-{w} .terminal-titlebar .window-title {{ color: {heading}; }}
-{buttons}{w} .tabstrip .tab {{ color: {text2}; }}
-{w} .tabstrip .tab:hover {{ background-color: alpha({text}, 0.06); color: {text}; }}
-{w} .tabstrip .tab.active {{ background-color: alpha({text}, 0.12); color: {text}; }}
-{w} .tabstrip button:hover {{ background-color: alpha({text}, 0.1); }}
-{w} .tabstrip button.tab-add {{ color: {text2}; }}
-{w} .tabstrip button.tab-add:hover {{ color: {text}; }}
 {w} .paste-warning {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .paste-warning label {{ color: {danger}; }}
 {w} .find-bar {{ background-color: {raised}; border-color: {border}; color: {text}; }}
@@ -102,22 +194,28 @@ pub struct Body {
 }
 
 /// The body's colours for `look` and `config`. Following the desktop, each is the desktop's token as `shade` has it
-/// ([`autark_common::theme::now`], so that it fades with the desktop on a flip); a scheme of its own, or a colour
-/// `terminal.toml` sets, is left as it is.
+/// ([`autark_common::theme::now`], so that it fades with the desktop on a flip); a scheme of its own, a preset's own
+/// colours or a colour `terminal.toml` sets, is left as it is.
 pub fn body(look: &Look, config: &Config, shade: &dyn Fn(&str) -> String) -> Body {
-    let (palette, _) = scheme(look, config);
+    let (palette, dark) = scheme(look, config);
     let token = |hex: &str| match config.scheme {
         Scheme::Follow => shade(hex),
         Scheme::Light | Scheme::Dark => hex.to_owned(),
     };
-    let pick = |custom: &Option<String>, fallback: &str| match custom.as_deref() {
-        Some(custom) if parse(custom).is_some() => custom.to_owned(),
-        _ => token(fallback),
+    // The preset's own foreground, background and cursor, if it has them.
+    let [fg, bg, cursor] = match config.preset.body(dark) {
+        Some(own) => own.map(|hex| Some(hex.to_owned())),
+        None => [None, None, None],
     };
+    let pick =
+        |custom: &Option<String>, own: Option<String>, fallback: &str| match custom.as_deref() {
+            Some(custom) if parse(custom).is_some() => custom.to_owned(),
+            _ => own.unwrap_or_else(|| token(fallback)),
+        };
     Body {
-        foreground: pick(&config.foreground, &palette.heading),
-        background: pick(&config.background, &palette.sidebar),
-        cursor: pick(&config.cursor_color, &palette.text),
+        foreground: pick(&config.foreground, fg, &palette.heading),
+        background: pick(&config.background, bg, &palette.sidebar),
+        cursor: pick(&config.cursor_color, cursor, &palette.text),
         highlight: token(&palette.accent_soft),
         highlight_text: token(&palette.text),
     }
@@ -201,7 +299,7 @@ pub fn apply(terminal: &Terminal, look: &Look, config: &Config) {
 
 #[cfg(test)]
 mod tests {
-    use autark_common::theme::{Theme, contrast_ratio, mix};
+    use autark_common::theme::{Controls, Theme};
 
     use super::*;
     use crate::presets::Preset;
@@ -261,6 +359,33 @@ mod tests {
         assert_eq!(body(&desktop, &custom, &shade).background, "#202020");
     }
 
+    /// `iterm2` is a body as well as sixteen colours, in either of its modes; a colour `terminal.toml` sets still wins,
+    /// and it is not faded with the desktop (its black and white are no tokens of the theme's).
+    #[test]
+    fn iterm2_brings_its_own_body() {
+        let shade = |_: &str| "#010203".to_owned();
+        let iterm = Config {
+            preset: Preset::Iterm2,
+            ..Config::default()
+        };
+        let of = |dark, config: &Config| {
+            let body = body(&look(Design::Frost, dark), config, &shade);
+            [body.foreground, body.background, body.cursor]
+        };
+        assert_eq!(of(true, &iterm), ["#C7C7C7", "#000000", "#C7C7C7"]);
+        assert_eq!(of(false, &iterm), ["#000000", "#FFFFFF", "#000000"]);
+        let forced = Config {
+            scheme: Scheme::Dark,
+            ..iterm.clone()
+        };
+        assert_eq!(of(false, &forced), ["#C7C7C7", "#000000", "#C7C7C7"]);
+        let custom = Config {
+            background: Some("#202020".into()),
+            ..iterm.clone()
+        };
+        assert_eq!(of(true, &custom), ["#C7C7C7", "#202020", "#C7C7C7"]);
+    }
+
     #[test]
     fn a_forced_scheme_is_in_the_desktops_look() {
         // The desktop is light Frost and the terminal asks for dark: Frost's dark, not Linen's.
@@ -299,54 +424,155 @@ mod tests {
         }
     }
 
-    /// The terminal's own scheme paints the tab strip too, where the stylesheet tests can't see it: every name on it
-    /// reads at 4.5:1 on what is under it.
-    #[test]
-    fn a_forced_schemes_tabs_read() {
-        // `alpha(#RRGGBB, a)` over `ground`, or a colour as it is.
-        let over = |value: &str, ground: &str| match value
-            .strip_prefix("alpha(")
-            .and_then(|rest| rest.strip_suffix(')'))
-            .and_then(|rest| rest.split_once(", "))
-        {
-            Some((hex, alpha)) => mix(hex, ground, alpha.parse().expect("an alpha")),
-            None => value.to_owned(),
-        };
+    /// What the stylesheet says of `property` in the rule for `selector` of the terminal's window.
+    fn said(css: &str, selector: &str, property: &str) -> Option<String> {
+        let wanted = format!("window.terminal-window {selector} {{");
+        let rule = css
+            .lines()
+            .find_map(|line| line.strip_prefix(&wanted))
+            .unwrap_or_else(|| panic!("no rule for {selector}"));
+        rule.trim_end_matches('}')
+            .split(';')
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim() == property)
+            .map(|(_, value)| value.trim().to_owned())
+    }
+
+    /// The bodies the title bar has to read on: every preset's in both looks and modes, with and without more
+    /// contrast, and ones written in terminal.toml, a middle grey and short forms among them.
+    fn bodies() -> Vec<(String, Look, Config)> {
+        let mut all = Vec::new();
         for design in [Design::Linen, Design::Frost] {
             for dark in [false, true] {
-                for more in [false, true] {
-                    let mut look = look(design, dark);
-                    look.theme.contrast = more;
-                    let scheme_of = if dark { Scheme::Dark } else { Scheme::Light };
-                    let (p, _) = scheme(&look, &forced(scheme_of));
-                    let css = chrome_css(&p, false);
-                    for selector in [".tab", ".tab:hover", ".tab.active", "button.tab-add"] {
-                        let wanted = format!(
-                            "window.terminal-window.scheme-override .tabstrip {selector} {{"
-                        );
-                        let body = css
-                            .lines()
-                            .find_map(|line| line.strip_prefix(&wanted))
-                            .unwrap_or_else(|| panic!("no rule for {selector}"));
-                        let value = |name: &str| {
-                            body.trim_end_matches('}')
-                                .split(';')
-                                .filter_map(|line| line.split_once(':'))
-                                .find(|(property, _)| property.trim() == name)
-                                .map(|(_, value)| value.trim())
+                for preset in [Preset::Warm, Preset::Vivid, Preset::Cool, Preset::Iterm2] {
+                    for more in [false, true] {
+                        let mut look = look(design, dark);
+                        look.theme.contrast = more;
+                        let config = Config {
+                            preset,
+                            ..Config::default()
                         };
-                        let under = value("background-color")
-                            .map_or_else(|| p.sidebar.clone(), |fill| over(fill, &p.sidebar));
-                        let ink = value("color").expect("a colour");
-                        let ratio = contrast_ratio(ink, &under);
-                        assert!(
-                            ratio >= 4.5,
-                            "{design:?} dark={dark} more={more} {selector}: {ratio:.2}"
-                        );
+                        let name = format!("{design:?} dark={dark} more={more} {preset:?}");
+                        all.push((name, look, config));
                     }
+                }
+                for (fg, bg) in [
+                    (None, "#000"),
+                    (None, "white"),
+                    (None, "#808080"),
+                    (None, "rgb(40, 80, 200)"),
+                    (Some("#222222"), "#202020"),
+                    (Some("#777777"), "#FFFFFF"),
+                ] {
+                    let config = Config {
+                        foreground: fg.map(str::to_owned),
+                        background: Some(bg.to_owned()),
+                        ..Config::default()
+                    };
+                    let name = format!("{design:?} dark={dark} {fg:?} on {bg}");
+                    all.push((name, look(design, dark), config));
                 }
             }
         }
+        all
+    }
+
+    /// The title bar is the body's colour, and everything on it reads: the title and the tabs' names at 4.5:1, and the
+    /// filled pill stands 3:1 off the bar.
+    #[test]
+    fn the_title_bar_takes_the_bodys_colour_and_reads_on_it() {
+        for (name, look, config) in bodies() {
+            let body = body(&look, &config, &|hex| hex.to_owned());
+            let bar = Bar::of(&body);
+            assert_eq!(
+                rgba(&bar.background),
+                rgba(&body.background),
+                "{name}: the body's colour"
+            );
+            for (what, ink, under, floor) in [
+                ("title", &bar.ink, &bar.background, 4.5),
+                ("tab", &bar.quiet, &bar.background, 4.5),
+                ("hovered tab", &bar.on_hover, &bar.hover, 4.5),
+                ("filled pill", &bar.active, &bar.background, 3.0),
+                ("its name", &bar.on_active, &bar.active, 4.5),
+            ] {
+                let ratio = contrast_ratio(ink, under);
+                assert!(ratio >= floor, "{name}: {what} {ratio:.2}");
+            }
+            // The body's own foreground is the title's wherever it reads.
+            if contrast_ratio(&body.foreground, &bar.background) >= 4.5 {
+                assert_eq!(rgba(&bar.ink), rgba(&body.foreground), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_stylesheet_paints_the_bar_and_its_tabs_from_the_body() {
+        for (name, look, config) in bodies() {
+            let bar = Bar::of(&body(&look, &config, &|hex| hex.to_owned()));
+            let css = chrome_css(&look, &config);
+            for (selector, property, wanted) in [
+                (".terminal-titlebar", "background-color", &bar.background),
+                (".terminal-titlebar", "color", &bar.ink),
+                (".terminal-titlebar .window-title", "color", &bar.ink),
+                (".tabstrip .tab", "color", &bar.quiet),
+                (".tabstrip .tab:hover", "background-color", &bar.hover),
+                (".tabstrip .tab:hover", "color", &bar.on_hover),
+                (".tabstrip .tab.active", "background-color", &bar.active),
+                (".tabstrip .tab.active", "color", &bar.on_active),
+                (".tabstrip button.tab-add", "color", &bar.quiet),
+                (".tabstrip button.tab-add:hover", "color", &bar.ink),
+            ] {
+                assert_eq!(
+                    said(&css, selector, property).as_ref(),
+                    Some(wanted),
+                    "{name}: {selector} {property}"
+                );
+            }
+        }
+    }
+
+    /// Linen's quiet window buttons take the bar's ink, so they show on any body. Frost's dots keep their own colours,
+    /// but for the grey of a window behind another, which is the theme's and could be lost on the body's.
+    #[test]
+    fn the_window_buttons_show_on_the_body() {
+        let config = Config {
+            preset: Preset::Iterm2,
+            scheme: Scheme::Dark,
+            ..Config::default()
+        };
+        let linen = look(Design::Linen, false);
+        let bar = Bar::of(&body(&linen, &config, &|hex| hex.to_owned()));
+        let css = chrome_css(&linen, &config);
+        assert_eq!(
+            said(&css, "windowcontrols button", "color").as_ref(),
+            Some(&bar.quiet)
+        );
+        let (palette, _) = scheme(&linen, &config);
+        assert_eq!(
+            said(&css, "windowcontrols button.close:hover", "color").as_ref(),
+            Some(&palette.on_danger),
+            "the close hover's text is the palette's on_danger, not white"
+        );
+        let mut frost = look(Design::Frost, false);
+        frost.theme.controls = Controls::Dots;
+        assert!(frost.theme.dots());
+        let dots = chrome_css(&frost, &config);
+        let bar = Bar::of(&body(&frost, &config, &|hex| hex.to_owned()));
+        assert_eq!(
+            said(&dots, "windowcontrols button:backdrop", "background-color").as_ref(),
+            Some(&bar.active)
+        );
+        assert_eq!(dots.matches("windowcontrols").count(), 1, "{dots}");
+    }
+
+    /// A scheme of the terminal's own also paints the rest of the window; following the desktop, the sheet does.
+    #[test]
+    fn only_a_scheme_of_its_own_repaints_the_rest_of_the_window() {
+        let desktop = look(Design::Linen, false);
+        assert!(!chrome_css(&desktop, &Config::default()).contains("scheme-override"));
+        let dark = chrome_css(&desktop, &forced(Scheme::Dark));
+        assert!(dark.contains("window.terminal-window.scheme-override .paste-warning"));
     }
 
     /// The find bar in a scheme of the terminal's own: what it says and what is typed in it reads at 4.5:1.
@@ -356,7 +582,7 @@ mod tests {
             for dark in [false, true] {
                 let scheme_of = if dark { Scheme::Dark } else { Scheme::Light };
                 let (p, _) = scheme(&look(design, dark), &forced(scheme_of));
-                let css = chrome_css(&p, false);
+                let css = scheme_css(&p);
                 let rule = |selector: &str| {
                     let wanted = format!("window.terminal-window.scheme-override {selector} {{");
                     css.lines()
@@ -437,10 +663,7 @@ mod tests {
                         "window.terminal-window",
                         include_str!("terminal.css").to_owned(),
                     ),
-                    (
-                        "window.terminal-window.scheme-override",
-                        chrome_css(&p, false),
-                    ),
+                    ("window.terminal-window.scheme-override", scheme_css(&p)),
                 ];
                 for (window, css) in sheets {
                     let fill = |selector: &str| {
@@ -549,25 +772,5 @@ mod tests {
                 "{word}"
             );
         }
-    }
-
-    #[test]
-    fn the_overrides_leave_frosts_dots_alone() {
-        let palette = Palette::frost(true, "blue", false, true);
-        let quiet = chrome_css(&palette, false);
-        assert!(quiet.contains("windowcontrols button.close:hover"));
-        assert!(
-            quiet.contains(&format!(
-                "background-color: {}; color: {};",
-                palette.danger, palette.on_danger
-            )),
-            "the close hover's text is the palette's on_danger, not white"
-        );
-        let dots = chrome_css(&palette, true);
-        assert!(!dots.contains("windowcontrols"));
-        // The rest of the window is still in the palette.
-        assert!(dots.contains(&palette.sidebar));
-        assert!(dots.contains(".paste-warning"));
-        assert!(quiet.contains(&palette.sidebar));
     }
 }
