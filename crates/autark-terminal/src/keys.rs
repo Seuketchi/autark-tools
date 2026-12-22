@@ -29,6 +29,8 @@ pub enum Action {
     Resize(Direction),
     /// The current pane takes the whole tab, or gives it back.
     ZoomPane,
+    /// What a pane does with what its shell told: the action of this name on its terminal (see `integration.rs`).
+    Shell(&'static str),
 }
 
 /// Each shortcut as GTK writes it. No key is listed twice.
@@ -73,6 +75,9 @@ pub const SHORTCUTS: &[(&str, Action)] = &[
     ("<Control><Alt><Shift>Down", Action::Resize(Direction::Down)),
     ("<Control><Shift>Return", Action::ZoomPane),
     ("<Control><Shift>KP_Enter", Action::ZoomPane),
+    ("<Control><Shift>Up", Action::Shell("shell.previous-prompt")),
+    ("<Control><Shift>Down", Action::Shell("shell.next-prompt")),
+    ("<Control><Shift><Alt>c", Action::Shell("shell.copy-output")),
 ];
 
 #[cfg(test)]
