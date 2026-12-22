@@ -62,6 +62,13 @@
   line-height: 1.05;
 }
 
+/* The longer figures ("2:30 PM", "All day"): 40 px, said in points so that the text size setting leaves it. It is big
+   already, and larger it would push the later events out. */
+.island-manor .long .manor-hero,
+.island-manor .manor-hero.long {
+  font-size: 30pt;
+}
+
 .island-manor .manor-figure {
   font-size: 40px;
   font-weight: 300;
@@ -73,10 +80,6 @@
   font-size: 30px;
   font-weight: 300;
   line-height: 1.1;
-}
-
-.island-manor .manor-ring-number {
-  font-size: 24px;
 }
 
 .island-manor .manor-title,
@@ -106,9 +109,14 @@
 
 /* Colour marks the category: the icon, the big figure and the chart. */
 .island-manor .manor-coming .manor-icon,
-.island-manor .manor-coming .manor-hero,
 .island-manor .manor-day {
   color: @island_cat_calendar;
+}
+
+/* Times are in the wall's warm time colour. */
+.island-manor .manor-coming .manor-hero,
+.island-manor .manor-coming .manor-unit {
+  color: @island_manor_time;
 }
 
 .island-manor .manor-day {

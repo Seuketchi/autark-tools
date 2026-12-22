@@ -123,7 +123,15 @@ pub static MODULES: [Module; 15] = [
         icon: "lucide-house-symbolic",
         key: 'h',
         words: &[
-            "home", "wall", "calendar", "chores", "groceries", "fridge", "power", "money", "alfred",
+            "home",
+            "wall",
+            "calendar",
+            "chores",
+            "groceries",
+            "fridge",
+            "power",
+            "money",
+            "alfred",
         ],
     },
 ];

@@ -3,18 +3,22 @@
 //!
 //! The data is `autark-manor`'s, `org.autark.Manor1`: a `Snapshot` once and then `Changed`. `set_active(true)` calls
 //! `watch()`, so the wall is asked only while the page is shown, and `set_active(false)` calls `unwatch()`. Without a
-//! manor account the page is not there at all. A part the wall did not send is shown as missing, never as zero.
+//! manor account the page is not there at all. A part the wall did not send is shown as missing, never as zero. Times
+//! read 12- or 24-hour as Settings says (`autark_common::hours`). A service that died or did not answer is asked again.
 //!
 //! The wall's summary carries no money and no questions yet: [`private`] is the one place to fill them in, and until
 //! then both tiles say they are not connected. Money is masked each time the page is shown, until it is clicked.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
+use autark_common::hours;
 use autark_manor::client::ManorProxy;
 use autark_manor::model::{Event, Snapshot, State, Summary};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Timelike};
 use futures_util::StreamExt;
+use futures_util::future::{Either, select};
 use gtk::glib;
 use gtk::prelude::*;
 
@@ -108,6 +112,8 @@ pub struct Power {
     pub watts: String,
     pub peak: Option<String>,
     pub bars: Option<Vec<Bar>>,
+    /// "as of 14:05" when the plug has not reported for a while, however fresh the wall's answer is.
+    pub as_of: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,25 +152,37 @@ pub struct View {
 const MISSING: &str = "No data";
 /// Figures the service calls good are shown as old once they are this old: the page may not have been open for a while.
 const OLD_SECS: i64 = 5 * 60;
+/// The wait before the service is asked again after it died or did not answer, doubled each time up to the longest.
+const RETRY: Duration = Duration::from_secs(30);
+const LONGEST_RETRY: Duration = Duration::from_secs(15 * 60);
 
-/// `14:05` today, `21 Dec` before it.
-fn when<Tz: TimeZone>(secs: i64, now: &DateTime<Tz>) -> Option<String>
+fn longer(wait: Duration) -> Duration {
+    (wait * 2).min(LONGEST_RETRY)
+}
+
+/// Minutes from midnight as the clock setting shows them.
+fn clock(minutes: u32, twelve: bool) -> String {
+    hours::hm(minutes / 60 % 24, minutes % 60, twelve)
+}
+
+/// `14:05` or `2:05 PM` today, `21 Dec` before it.
+fn when<Tz: TimeZone>(secs: i64, now: &DateTime<Tz>, twelve: bool) -> Option<String>
 where
     Tz::Offset: std::fmt::Display,
 {
     let then = now.timezone().timestamp_opt(secs, 0).single()?;
     Some(if then.date_naive() == now.date_naive() {
-        then.format("%H:%M").to_string()
+        clock(then.hour() * 60 + then.minute(), twelve)
     } else {
         then.format("%-d %b").to_string()
     })
 }
 
-pub fn health<Tz: TimeZone>(snapshot: &Snapshot, now: &DateTime<Tz>) -> Health
+pub fn health<Tz: TimeZone>(snapshot: &Snapshot, now: &DateTime<Tz>, twelve: bool) -> Health
 where
     Tz::Offset: std::fmt::Display,
 {
-    let at = snapshot.as_of.and_then(|secs| when(secs, now));
+    let at = snapshot.as_of.and_then(|secs| when(secs, now, twelve));
     let old = snapshot
         .as_of
         .is_some_and(|secs| now.timestamp() - secs > OLD_SECS);
@@ -243,7 +261,7 @@ fn countdown(next: &Timed<'_>, today: NaiveDate, minute: u32) -> String {
     }
 }
 
-fn coming<Tz: TimeZone>(events: &[Event], now: &DateTime<Tz>) -> Part<Coming> {
+fn coming<Tz: TimeZone>(events: &[Event], now: &DateTime<Tz>, twelve: bool) -> Part<Coming> {
     let today = now.date_naive();
     let minute = now.hour() * 60 + now.minute();
     let ahead = ahead(events, today, minute);
@@ -251,7 +269,7 @@ fn coming<Tz: TimeZone>(events: &[Event], now: &DateTime<Tz>) -> Part<Coming> {
         return Err("Nothing coming up");
     };
     let hero = match next.span {
-        Some(_) => next.event.time.clone().unwrap_or_default(),
+        Some((start, _)) => clock(start, twelve),
         None => "All day".to_owned(),
     };
     let rows = ahead
@@ -259,7 +277,7 @@ fn coming<Tz: TimeZone>(events: &[Event], now: &DateTime<Tz>) -> Part<Coming> {
         .skip(1)
         .take(2)
         .map(|later| {
-            let time = later.event.time.clone().filter(|_| later.span.is_some());
+            let time = later.span.map(|(start, _)| clock(start, twelve));
             let when = match time {
                 Some(time) if later.day == today => time,
                 Some(time) => format!("{} {time}", later.day.format("%a")),
@@ -295,18 +313,21 @@ fn coming<Tz: TimeZone>(events: &[Event], now: &DateTime<Tz>) -> Part<Coming> {
     })
 }
 
-fn power<Tz: TimeZone>(power: &autark_manor::model::Power, now: &DateTime<Tz>) -> Part<Power> {
+fn power<Tz: TimeZone>(
+    power: &autark_manor::model::Power,
+    now: &DateTime<Tz>,
+    twelve: bool,
+) -> Part<Power>
+where
+    Tz::Offset: std::fmt::Display,
+{
     let Some(watts) = power.watts else {
         return Err("No reading yet");
     };
     let hours = power.hourly_w.as_deref();
-    let peak = power.peak_w.or_else(|| {
-        hours?
-            .iter()
-            .flatten()
-            .copied()
-            .reduce(f64::max)
-    });
+    let peak = power
+        .peak_w
+        .or_else(|| hours?.iter().flatten().copied().reduce(f64::max));
     // The hour the reading is from, so that an old one does not claim the hours since.
     let measured = power
         .at
@@ -340,6 +361,11 @@ fn power<Tz: TimeZone>(power: &autark_manor::model::Power, now: &DateTime<Tz>) -
         watts: format!("{watts:.0}"),
         peak: peak.map(|peak| format!("peak {peak:.0} W")),
         bars,
+        as_of: power
+            .at
+            .filter(|at| now.timestamp() - at > OLD_SECS)
+            .and_then(|at| when(at, now, twelve))
+            .map(|at| format!("as of {at}")),
     })
 }
 
@@ -392,13 +418,13 @@ fn meal(meal: &autark_manor::model::Meal) -> Part<Meal> {
     }
 }
 
-/// What the wall's tiles say at `now`.
-pub fn view<Tz: TimeZone>(snapshot: &Snapshot, now: &DateTime<Tz>) -> View
+/// What the wall's tiles say at `now`, on a 12- or 24-hour clock.
+pub fn view<Tz: TimeZone>(snapshot: &Snapshot, now: &DateTime<Tz>, twelve: bool) -> View
 where
     Tz::Offset: std::fmt::Display,
 {
     let none = Summary::default();
-    let health = health(snapshot, now);
+    let health = health(snapshot, now, twelve);
     let summary = match health {
         Health::Gone(_) => &none,
         _ => snapshot.summary.as_ref().unwrap_or(&none),
@@ -407,11 +433,11 @@ where
         coming: summary
             .calendar
             .as_deref()
-            .map_or(Err(MISSING), |events| coming(events, now)),
+            .map_or(Err(MISSING), |events| coming(events, now, twelve)),
         power: summary
             .power
             .as_ref()
-            .map_or(Err("No reading yet"), |p| power(p, now)),
+            .map_or(Err("No reading yet"), |p| power(p, now, twelve)),
         chores: summary.chores.as_ref().map_or(Err(MISSING), chores),
         groceries: summary.groceries.as_deref().map_or(Err(MISSING), groceries),
         meal: summary.meal.as_ref().map_or(Err(MISSING), meal),
@@ -430,7 +456,11 @@ pub fn amount(value: f64) -> String {
         }
         grouped.push(digit);
     }
-    let minus = if value < 0.0 && text != "0.00" { "-" } else { "" };
+    let minus = if value < 0.0 && text != "0.00" {
+        "-"
+    } else {
+        ""
+    };
     format!("{minus}{grouped}.{cents}")
 }
 
@@ -467,6 +497,16 @@ fn wrapped(words: &str, class: &str, lines: i32) -> gtk::Label {
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.set_lines(lines);
     label
+}
+
+/// A big figure and its small unit, on one baseline.
+fn figure(value: &str, unit: &str) -> gtk::Box {
+    let line = row(4);
+    line.append(&whole(value, "manor-hero"));
+    let unit = whole(unit, "manor-unit");
+    unit.set_valign(gtk::Align::Baseline);
+    line.append(&unit);
+    line
 }
 
 /// A short label that is shown whole.
@@ -750,6 +790,8 @@ pub struct Page {
     snapshot: RefCell<Option<Snapshot>>,
     private: RefCell<Private>,
     proxy: RefCell<Option<ManorProxy<'static>>>,
+    /// Tells the follower what happened to a call of the page's own.
+    poke: RefCell<Option<async_channel::Sender<Heard>>>,
     follower: RefCell<Option<glib::JoinHandle<()>>>,
     on_event: RefCell<Option<Tell>>,
     active: Cell<bool>,
@@ -759,6 +801,8 @@ pub struct Page {
 enum Heard {
     Snapshot(Box<Snapshot>),
     Owner(bool),
+    /// `watch()` failed: the page is shown and nothing may be reading the wall.
+    Unwatched,
 }
 
 impl Page {
@@ -815,6 +859,7 @@ impl Page {
             snapshot: RefCell::default(),
             private: RefCell::default(),
             proxy: RefCell::default(),
+            poke: RefCell::default(),
             follower: RefCell::default(),
             on_event: RefCell::default(),
             active: Cell::new(false),
@@ -842,10 +887,16 @@ impl Page {
 
     /// Takes a snapshot in, or `None` when the service cannot be asked at all.
     fn take(&self, snapshot: Option<Snapshot>) {
+        let available = self.available();
         *self.private.borrow_mut() = snapshot.as_ref().map(private).unwrap_or_default();
         *self.snapshot.borrow_mut() = snapshot;
-        self.draw();
-        self.tell(PageEvent::Changed);
+        // A hidden page is drawn when it is next shown; the Island hears of it only if it comes or goes.
+        if self.active.get() {
+            self.draw();
+            self.tell(PageEvent::Changed);
+        } else if self.available() != available {
+            self.tell(PageEvent::Changed);
+        }
     }
 
     /// The service left the bus: what was read is from before.
@@ -858,9 +909,12 @@ impl Page {
     }
 
     /// Follows the service for as long as the page lives: the account coming or going shows or hides the page, shown
-    /// or not. Asking for the snapshot asks the wall nothing.
+    /// or not. Asking for the snapshot asks the wall nothing. A service that died or did not answer is asked again,
+    /// less and less often.
     fn follow(&self) {
         let weak = self.me.clone();
+        let (poke, poked) = async_channel::unbounded();
+        *self.poke.borrow_mut() = Some(poke);
         let task = glib::spawn_future_local(async move {
             let proxy = match zbus::Connection::session().await {
                 Ok(connection) => ManorProxy::new(&connection).await,
@@ -889,25 +943,43 @@ impl Page {
                 eprintln!("island: manor page: could not listen to the service");
                 return;
             };
-            let mut heard = Box::pin(futures_util::stream::select(changes, owner));
+            let mut heard = Box::pin(futures_util::stream::select(
+                changes,
+                futures_util::stream::select(owner, poked),
+            ));
             if let Some(page) = weak.upgrade() {
                 *page.proxy.borrow_mut() = Some(proxy.clone());
-                if page.active.get() {
-                    page.call(true);
-                }
             }
-            read(&proxy, &weak).await;
-            while let Some(event) = heard.next().await {
-                let Some(page) = weak.upgrade() else { return };
-                match event {
-                    Heard::Snapshot(snapshot) => page.take(Some(*snapshot)),
-                    Heard::Owner(true) => {
-                        if page.active.get() {
-                            page.call(true);
+            let mut answered = ask(&proxy, &weak).await;
+            let mut wait = RETRY;
+            loop {
+                let event = if answered {
+                    wait = RETRY;
+                    heard.next().await
+                } else {
+                    match select(heard.next(), glib::timeout_future(wait)).await {
+                        Either::Left((event, _)) => event,
+                        Either::Right(_) => {
+                            wait = longer(wait);
+                            answered = ask(&proxy, &weak).await;
+                            continue;
                         }
-                        read(&proxy, &weak).await;
                     }
-                    Heard::Owner(false) => page.lost(),
+                };
+                let (Some(event), Some(page)) = (event, weak.upgrade()) else {
+                    return;
+                };
+                match event {
+                    Heard::Snapshot(snapshot) => {
+                        answered = true;
+                        page.take(Some(*snapshot));
+                    }
+                    Heard::Owner(true) => answered = ask(&proxy, &weak).await,
+                    Heard::Owner(false) => {
+                        answered = false;
+                        page.lost();
+                    }
+                    Heard::Unwatched => answered = false,
                 }
             }
         });
@@ -919,6 +991,7 @@ impl Page {
         let Some(proxy) = self.proxy.borrow().clone() else {
             return;
         };
+        let poke = self.poke.borrow().clone();
         glib::spawn_future_local(async move {
             let called = if watch {
                 proxy.watch().await
@@ -927,13 +1000,16 @@ impl Page {
             };
             if let Err(err) = called {
                 eprintln!("island: manor page: watch({watch}): {err}");
+                if let Some(poke) = poke.filter(|_| watch) {
+                    let _ = poke.try_send(Heard::Unwatched);
+                }
             }
         });
     }
 
     fn draw(&self) {
         let snapshot = self.snapshot.borrow().clone().unwrap_or_default();
-        let view = view(&snapshot, &chrono::Local::now());
+        let view = view(&snapshot, &chrono::Local::now(), hours::twelve());
         self.draw_view(&view);
     }
 
@@ -970,6 +1046,8 @@ impl Page {
         } else {
             tile.remove_css_class("gone");
         }
+        // An offline tile says only why: no count beside it.
+        let end = end.filter(|_| !gone);
         let end = match stale {
             Some(words) if wide => Some(as_of(words, tile.width_request() > SIDE)),
             _ => end,
@@ -1034,7 +1112,16 @@ impl Page {
         first.set_size_request(150, -1);
         // Its labels take what they are given: the column does not grow at the later events' cost.
         first.set_hexpand(false);
-        first.append(&whole(&coming.hero, "manor-hero"));
+        // "12:30 PM" and "All day" are longer than "14:05": AM and PM are set as a unit is, and the figure a size
+        // down, so that the later events keep their room.
+        let hero = match coming.hero.rsplit_once(' ') {
+            Some((time, half @ ("AM" | "PM"))) => figure(time, half).upcast::<gtk::Widget>(),
+            _ => whole(&coming.hero, "manor-hero").upcast(),
+        };
+        if coming.hero.contains(' ') {
+            hero.add_css_class("long");
+        }
+        first.append(&hero);
         first.append(&text(&coming.title, "manor-title"));
         across.append(&first);
         let later = column(4);
@@ -1060,25 +1147,48 @@ impl Page {
     fn draw_power(&self, view: &View) {
         let tile = &self.power;
         let name = ("Fridge power", "lucide-zap-symbolic");
-        let Some(power) = self.start(tile, name, &view.health, &view.power, None) else {
+        // This tile's "as of" goes in the small line: beside "Fridge power" there is no room for a 12-hour time. The plug
+        // reports on its own schedule, so an old reading says its own time, which stands in for the wall's.
+        let as_of = match (&view.health, &view.power) {
+            (
+                _,
+                Ok(Power {
+                    as_of: Some(own), ..
+                }),
+            ) => Some(own),
+            (Health::Stale(words), Ok(_)) => Some(words),
+            _ => None,
+        };
+        let health = match as_of {
+            Some(_) => Health::Fresh,
+            None => view.health.clone(),
+        };
+        let Some(power) = self.start(tile, name, &health, &view.power, None) else {
             return;
         };
-        let figure = row(4);
+        let figure = figure(&power.watts, "W");
         figure.set_vexpand(true);
-        figure.append(&whole(&power.watts, "manor-hero"));
-        let unit = whole("W", "manor-unit");
-        unit.set_valign(gtk::Align::Baseline);
-        figure.append(&unit);
         tile.append(&figure);
         let mut spoken = format!("Fridge power, {} watts", power.watts);
+        // The time first: a cut takes the peak.
+        let small: Vec<&str> = [as_of, power.peak.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        if !small.is_empty() {
+            tile.append(&text(&small.join(" · "), "manor-small"));
+        }
         if let Some(peak) = &power.peak {
-            tile.append(&text(peak, "manor-small"));
             spoken.push_str(&format!(", {}", peak.replace(" W", " watts")));
+        }
+        if let Some(as_of) = as_of {
+            spoken = format!("{spoken}, {as_of}");
         }
         if let Some(bars) = &power.bars {
             tile.append(&power_bars(bars.clone()));
         }
-        self.say(tile, &view.health, spoken);
+        self.say(tile, &health, spoken);
     }
 
     fn draw_chores(&self, view: &View) {
@@ -1158,7 +1268,10 @@ impl Page {
         } else {
             tile.remove_css_class("live");
         }
-        let name = ("Alfred asks", "lucide-message-circle-question-mark-symbolic");
+        let name = (
+            "Alfred asks",
+            "lucide-message-circle-question-mark-symbolic",
+        );
         let Some(asks) = self.start(tile, name, &health, &part, badge) else {
             return;
         };
@@ -1172,7 +1285,7 @@ impl Page {
 
     fn draw_money(&self) {
         let snapshot = self.snapshot.borrow().clone().unwrap_or_default();
-        self.draw_money_in(&health(&snapshot, &chrono::Local::now()));
+        self.draw_money_in(&health(&snapshot, &chrono::Local::now(), hours::twelve()));
     }
 
     fn draw_money_in(&self, health: &Health) {
@@ -1204,15 +1317,31 @@ impl Page {
     }
 }
 
-/// The snapshot now; a service that cannot be asked leaves what was there.
-async fn read(proxy: &ManorProxy<'static>, weak: &std::rc::Weak<Page>) {
+/// Watches again if the page is shown, then takes the snapshot in. `false` when the service did not answer.
+async fn ask(proxy: &ManorProxy<'static>, weak: &std::rc::Weak<Page>) -> bool {
+    if weak.upgrade().is_some_and(|page| page.active.get())
+        && let Err(err) = proxy.watch().await
+    {
+        eprintln!("island: manor page: Watch: {err}");
+        return false;
+    }
     match proxy.snapshot().await {
         Ok(json) => {
-            if let (Some(page), Ok(snapshot)) = (weak.upgrade(), serde_json::from_str(&json)) {
-                page.take(Some(snapshot));
+            match serde_json::from_str(&json) {
+                Ok(snapshot) => {
+                    if let Some(page) = weak.upgrade() {
+                        page.take(Some(snapshot));
+                    }
+                }
+                // Asking again would get the same.
+                Err(err) => eprintln!("island: manor page: Snapshot: {err}"),
             }
+            true
         }
-        Err(err) => eprintln!("island: manor page: Snapshot: {err}"),
+        Err(err) => {
+            eprintln!("island: manor page: Snapshot: {err}");
+            false
+        }
     }
 }
 
@@ -1315,45 +1444,85 @@ mod tests {
                 ],
             }),
         };
-        page.draw_view(&view(&snapshot(State::Ok), &now()));
+        page.draw_view(&view(&snapshot(State::Ok), &now(), false));
     }
 
     #[test]
     fn the_next_event_is_counted_down_to_and_the_day_drawn_from_this_hour() {
-        let view = view(&snapshot(State::Ok), &now());
+        let view = view(&snapshot(State::Ok), &now(), false);
         assert_eq!(view.health, Health::Fresh);
         let coming = view.coming.unwrap();
-        assert_eq!((coming.hero.as_str(), coming.countdown.as_str()), ("14:30", "in 25 min"));
         assert_eq!(
-            coming.rows.iter().map(|r| r.when.as_str()).collect::<Vec<_>>(),
+            (coming.hero.as_str(), coming.countdown.as_str()),
+            ("14:30", "in 25 min")
+        );
+        assert_eq!(
+            coming
+                .rows
+                .iter()
+                .map(|r| r.when.as_str())
+                .collect::<Vec<_>>(),
             ["18:00", "tomorrow"]
         );
         // 14:00 to 20:00: now is 5 minutes in, the dentist half an hour, the choir has no end and takes an hour.
         assert_eq!(coming.line.now, 5.0 / 360.0);
-        assert_eq!(coming.line.blocks, [(30.0 / 360.0, 60.0 / 360.0), (240.0 / 360.0, 300.0 / 360.0)]);
+        assert_eq!(
+            coming.line.blocks,
+            [(30.0 / 360.0, 60.0 / 360.0), (240.0 / 360.0, 300.0 / 360.0)]
+        );
     }
 
     #[test]
     fn an_event_that_is_over_is_not_coming_up() {
         let events = summary().calendar.unwrap();
         let later = Utc.with_ymd_and_hms(2026, 12, 22, 19, 0, 0).unwrap();
-        let coming = coming(&events, &later).unwrap();
-        assert_eq!((coming.hero.as_str(), coming.countdown.as_str()), ("All day", "tomorrow"));
+        let coming = coming(&events, &later, false).unwrap();
+        assert_eq!(
+            (coming.hero.as_str(), coming.countdown.as_str()),
+            ("All day", "tomorrow")
+        );
         assert!(coming.rows.is_empty());
         let after = Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
-        assert_eq!(super::coming(&events, &after), Err("Nothing coming up"));
+        assert_eq!(
+            super::coming(&events, &after, false),
+            Err("Nothing coming up")
+        );
     }
 
     #[test]
     fn the_figures_are_the_walls() {
-        let view = view(&snapshot(State::Ok), &now());
+        let view = view(&snapshot(State::Ok), &now(), false);
         let power = view.power.unwrap();
-        assert_eq!((power.watts.as_str(), power.peak.as_deref()), ("90", Some("peak 180 W")));
+        assert_eq!(
+            (power.watts.as_str(), power.peak.as_deref()),
+            ("90", Some("peak 180 W"))
+        );
         let bars = power.bars.unwrap();
         assert_eq!(bars.len(), 24);
-        assert_eq!(bars[7], Bar { height: 1.0, strong: true }, "the peak");
-        assert_eq!(bars[14], Bar { height: 0.5, strong: true }, "now");
-        assert_eq!(bars[20], Bar { height: 0.0, strong: false }, "to come");
+        assert_eq!(
+            bars[7],
+            Bar {
+                height: 1.0,
+                strong: true
+            },
+            "the peak"
+        );
+        assert_eq!(
+            bars[14],
+            Bar {
+                height: 0.5,
+                strong: true
+            },
+            "now"
+        );
+        assert_eq!(
+            bars[20],
+            Bar {
+                height: 0.0,
+                strong: false
+            },
+            "to come"
+        );
         assert_eq!(view.chores.unwrap().spoken, "4 left, 1 of 5 done");
         let groceries = view.groceries.unwrap();
         assert_eq!(groceries.count, 3, "what is ticked off is not bought again");
@@ -1365,7 +1534,7 @@ mod tests {
     fn a_missing_part_is_missing_and_an_empty_one_is_none() {
         let mut held = snapshot(State::Ok);
         held.summary = Some(Summary::default());
-        let missing = view(&held, &now());
+        let missing = view(&held, &now(), false);
         assert_eq!(missing.coming, Err(MISSING));
         assert_eq!(missing.power, Err("No reading yet"));
         assert_eq!(missing.chores, Err(MISSING));
@@ -1375,7 +1544,7 @@ mod tests {
             r#"{"at":1,"calendar":[],"chores":{"done":0,"total":0},"groceries":[],"meal":{"day":"Tue"},"power":{}}"#,
         )
         .unwrap());
-        let empty = view(&held, &now());
+        let empty = view(&held, &now(), false);
         assert_eq!(empty.coming, Err("Nothing coming up"));
         assert_eq!(empty.power, Err("No reading yet"));
         assert_eq!(empty.chores, Err("No chores today"));
@@ -1388,18 +1557,95 @@ mod tests {
         let at = |state, ago: i64| {
             let mut held = snapshot(state);
             held.as_of = Some(now().timestamp() - ago);
-            health(&held, &now())
+            health(&held, &now(), false)
         };
         assert_eq!(at(State::Stale, 0), Health::Stale("as of 14:05".into()));
-        assert_eq!(at(State::Waiting, 3600), Health::Stale("as of 13:05".into()));
-        assert_eq!(at(State::Ok, 3600), Health::Stale("as of 13:05".into()), "not watched for a while");
-        assert_eq!(at(State::Offline, 86400), Health::Gone("Offline since 21 Dec".into()));
-        assert_eq!(at(State::Refused, 0), Health::Gone("Sign-in refused".into()));
-        let offline = view(&snapshot(State::Offline), &now());
-        assert!(offline.coming.is_err() && offline.chores.is_err(), "no old data");
+        assert_eq!(
+            at(State::Waiting, 3600),
+            Health::Stale("as of 13:05".into())
+        );
+        assert_eq!(
+            at(State::Ok, 3600),
+            Health::Stale("as of 13:05".into()),
+            "not watched for a while"
+        );
+        assert_eq!(
+            at(State::Offline, 86400),
+            Health::Gone("Offline since 21 Dec".into())
+        );
+        assert_eq!(
+            at(State::Refused, 0),
+            Health::Gone("Sign-in refused".into())
+        );
+        let offline = view(&snapshot(State::Offline), &now(), false);
+        assert!(
+            offline.coming.is_err() && offline.chores.is_err(),
+            "no old data"
+        );
         let mut never = snapshot(State::Waiting);
         never.summary = None;
-        assert_eq!(health(&never, &now()), Health::Gone("Reading…".into()));
+        assert_eq!(
+            health(&never, &now(), false),
+            Health::Gone("Reading…".into())
+        );
+    }
+
+    /// [`snapshot`] with a plug reading `ago` seconds old.
+    fn plug_read(state: State, ago: i64) -> Snapshot {
+        let mut held = snapshot(state);
+        let summary = held.summary.as_mut().unwrap();
+        summary.power.as_mut().unwrap().at = Some(now().timestamp() - ago);
+        held
+    }
+
+    #[test]
+    fn an_old_plug_reading_says_its_own_time_under_a_fresh_wall() {
+        let as_of = |ago, twelve| {
+            let view = view(&plug_read(State::Ok, ago), &now(), twelve);
+            assert_eq!(view.health, Health::Fresh);
+            view.power.unwrap().as_of
+        };
+        assert_eq!(as_of(5 * 60, false), None);
+        assert_eq!(as_of(3600, false).as_deref(), Some("as of 13:05"));
+        assert_eq!(as_of(3600, true).as_deref(), Some("as of 1:05 PM"));
+        assert_eq!(as_of(86400, true).as_deref(), Some("as of 21 Dec"));
+        // A reading with no time of its own goes by the wall's.
+        assert_eq!(
+            view(&snapshot(State::Ok), &now(), false)
+                .power
+                .unwrap()
+                .as_of,
+            None
+        );
+    }
+
+    #[test]
+    fn times_read_as_the_clock_setting_says() {
+        let view = view(&snapshot(State::Ok), &now(), true);
+        let coming = view.coming.unwrap();
+        assert_eq!(coming.hero, "2:30 PM");
+        assert_eq!(coming.rows[0].when, "6:00 PM");
+        let mut old = snapshot(State::Stale);
+        old.as_of = Some(now().timestamp() - 3600);
+        assert_eq!(
+            health(&old, &now(), true),
+            Health::Stale("as of 1:05 PM".into())
+        );
+        old.state = State::Offline;
+        assert_eq!(
+            health(&old, &now(), true),
+            Health::Gone("Offline since 1:05 PM".into())
+        );
+        let events = summary().calendar.unwrap();
+        let before = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
+        let coming = super::coming(&events, &before, true).unwrap();
+        assert_eq!(coming.rows[0].when, "Tue 6:00 PM");
+    }
+
+    #[test]
+    fn a_service_that_does_not_answer_is_asked_less_and_less_often() {
+        assert_eq!(longer(RETRY), 2 * RETRY);
+        assert_eq!(longer(LONGEST_RETRY), LONGEST_RETRY);
     }
 
     #[test]
@@ -1452,7 +1698,11 @@ mod tests {
                 mixed("#FFFFFF", tile, 0.16),
                 mixed(token("island_cat_calendar"), tile, 0.20),
             ] {
-                for text in ["island_manor_text", "island_manor_text2"] {
+                for text in [
+                    "island_manor_text",
+                    "island_manor_text2",
+                    "island_manor_time",
+                ] {
                     let ratio = contrast_ratio(token(text), &ground);
                     assert!(ratio >= 4.5, "{text} on {ground}: {ratio:.2}");
                 }
@@ -1478,6 +1728,39 @@ mod tests {
         }
     }
 
+    /// What every label under `tile` says.
+    fn labels_of(tile: &gtk::Box) -> Vec<String> {
+        fn walk(widget: &gtk::Widget, found: &mut Vec<String>) {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                found.push(label.text().to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                walk(&widget, found);
+                child = widget.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        walk(tile.upcast_ref(), &mut found);
+        found
+    }
+
+    /// The labels under `widget` with the class `class`.
+    fn labels(widget: &gtk::Widget, class: &str) -> Vec<gtk::Label> {
+        let mut found = Vec::new();
+        if let Some(label) = widget.downcast_ref::<gtk::Label>()
+            && label.has_css_class(class)
+        {
+            found.push(label.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            found.extend(labels(&widget, class));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
     /// The tiles fit the card at the design's size, whatever their words are, and the money is masked again each time
     /// the page is shown. It makes widgets: run it on a private Broadway display, as the Island's `speak` test says.
     #[test]
@@ -1500,16 +1783,65 @@ mod tests {
         };
         assert_eq!(size(&page), (512, 388), "with every figure");
         for state in [State::Stale, State::Offline, State::Locked] {
-            page.draw_view(&view(&snapshot(state), &now()));
+            page.draw_view(&view(&snapshot(state), &now(), false));
             assert_eq!(size(&page), (512, 388), "{state:?}");
         }
-        *page.snapshot.borrow_mut() = Some(snapshot(State::Ok));
+        // A plug that has not reported for an hour, under a fresh wall.
+        page.draw_view(&view(&plug_read(State::Ok, 3600), &now(), true));
+        assert_eq!(size(&page), (512, 388), "an old plug reading");
+        let said = labels_of(&page.power);
+        assert!(
+            said.contains(&"as of 1:05 PM · peak 180 W".to_owned()),
+            "{said:?}"
+        );
+        let spoken = speak::tree::name_of(&page.power).unwrap();
+        assert_eq!(
+            spoken,
+            "Fridge power, 90 watts, peak 180 watts, as of 1:05 PM"
+        );
+
+        // A wall that is old: the same line, and its words.
+        page.draw_view(&view(&snapshot(State::Stale), &now(), true));
+        let said = labels_of(&page.power);
+        assert!(
+            said.contains(&"as of 2:04 PM · peak 180 W".to_owned()),
+            "{said:?}"
+        );
+        let spoken = speak::tree::name_of(&page.power).unwrap();
+        assert_eq!(
+            spoken,
+            "Fridge power, 90 watts, peak 180 watts, as of 2:04 PM"
+        );
+
+        // An offline Alfred tile has no count beside it.
+        page.draw_view(&view(&snapshot(State::Offline), &now(), false));
+        assert!(labels(page.asks.upcast_ref(), "manor-badge").is_empty());
+
+        // A hidden page keeps what it is told and draws none of it; the Island hears only of it coming or going.
+        let heard = Rc::new(Cell::new(0));
+        page.on_event(Rc::new({
+            let heard = heard.clone();
+            move |_| heard.set(heard.get() + 1)
+        }));
+        page.take(Some(snapshot(State::Ok)));
         assert!(page.available());
+        assert_eq!(heard.get(), 1, "it came");
+        page.take(Some(snapshot(State::Offline)));
+        assert_eq!(heard.get(), 1);
+        page.take(None);
+        assert_eq!(heard.get(), 2, "it went");
+        page.take(Some(snapshot(State::Ok)));
+        assert_eq!(heard.get(), 3);
+        // Made-up money again: a snapshot taken in has none.
+        fill(&page);
         assert_eq!(page.money.figure.text(), MASK);
         for _ in 0..2 {
             page.set_active(true);
             assert_eq!(page.money.figure.text(), MASK, "masked at every open");
-            assert_eq!(speak::tree::name_of(&page.money.button).as_deref(), Some("Money, hidden"));
+            assert_eq!(
+                speak::tree::name_of(&page.money.button).as_deref(),
+                Some("Money, hidden")
+            );
             page.money.button.emit_clicked();
             assert_eq!(page.money.figure.text(), "1,234.50");
             assert_eq!(
@@ -1523,5 +1855,65 @@ mod tests {
         gone.summary = None;
         *page.snapshot.borrow_mut() = Some(gone);
         assert!(!page.available(), "nothing without an account");
+
+        // The 12-hour clock at 130% text: the next event's time and the later ones' are shown whole.
+        let big = autark_common::theme::Theme {
+            text_size: 130,
+            ..Default::default()
+        };
+        let css = gtk::CssProvider::new();
+        css.load_from_string(&autark_common::theme::adjust(
+            include_str!("manor.css"),
+            &big,
+        ));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        // Noon, and the widest digits there are: tomorrow's event, then two on a Wednesday.
+        let events = |first: &str, second: &str, third: &str| {
+            let mut held = snapshot(State::Ok);
+            held.summary = Some(
+                Summary::from_wall(&format!(
+                    r#"{{"at":1,"calendar":[{{"date":"2026-12-23","time":"{first}","title":"Lunch"}},
+                        {{"date":"2026-12-30","time":"{second}","title":"Dentist"}},
+                        {{"date":"2026-12-30","time":"{third}","title":"Flight"}}]}}"#
+                ))
+                .unwrap(),
+            );
+            view(&held, &now(), true)
+        };
+        // Drawn before the window is shown: with no browser on the display no later frame lays it out.
+        page.draw_view(&events("12:30", "12:30", "22:45"));
+        let window = gtk::Window::new();
+        window.set_child(Some(&page.widget));
+        window.present();
+        let context = glib::MainContext::default();
+        for (first, second, third) in [("12:30", "12:30", "22:45"), ("10:00", "10:00", "23:00")] {
+            page.draw_view(&events(first, second, third));
+            window.set_visible(false);
+            window.present();
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                context.iteration(false);
+            }
+            let shown = size(&page);
+            eprintln!("at 130%: {shown:?}");
+            assert_eq!(shown.0, 512, "no wider");
+            for class in ["manor-hero", "manor-unit", "manor-time"] {
+                for label in labels(page.coming.upcast_ref(), class) {
+                    let need = label
+                        .create_pango_layout(Some(&label.text()))
+                        .pixel_size()
+                        .0;
+                    eprintln!("{class} {:?}: {} of {}", label.text(), label.width(), need);
+                    assert!(label.width() > 0, "laid out");
+                    assert!(!label.layout().is_ellipsized(), "{:?}", label.text());
+                }
+            }
+        }
+        page.draw_view(&view(&plug_read(State::Ok, 3600), &now(), true));
+        assert_eq!(size(&page).0, 512, "no wider with an old plug reading");
     }
 }
