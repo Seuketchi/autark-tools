@@ -26,6 +26,9 @@
 #   ~/.local/share/autark-tools/installed.toml        the commit sha and the files of the last run (--list reads it)
 #   ~/.config/systemd/user                            user units (their Exec lines name /usr/bin, as shipped)
 #   ~/.config/environment.d                           10-autark-path.conf: ~/.local/bin on the user manager's PATH (so services find it)
+#   ~/.config/xdg-desktop-portal                      wayfire-portals.conf: file dialogs of other apps are Autark's (only that; what
+#                                                     shares the screen and the rest stay as the system has them). Not written when
+#                                                     you have a portals.conf there: it would override yours. The run says so.
 #   ~/.local/share/dbus-1/services                    session D-Bus activation files (same)
 #   ~/.local/share/applications, ~/.local/share/icons/hicolor/scalable/apps   .desktop files and icons
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
@@ -55,6 +58,10 @@
 #        autark-netpolicy (the per-app firewall): /usr/bin/autark-netpolicy, /usr/lib/systemd/system/autark-netpolicy.service,
 #                                                       its D-Bus policy and org.autark.netpolicy.policy. NOT enabled: it fails
 #                                                       closed, so the owner turns it on by hand (systemctl enable --now autark-netpolicy)
+#        /usr/share/xdg-desktop-portal/portals/autark.portal, /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service,
+#        /usr/lib/systemd/user/autark-files-picker.service   (the file chooser for other apps. All three are root's, though they run
+#                                                       as you: xdg-desktop-portal reads .portal files only there, and may use one as
+#                                                       soon as it is there, so what starts the program has to come and go with it)
 #        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
 #                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
@@ -120,7 +127,7 @@ ROOT_BINS="autark-hw-helper autark-vpn-helper autark-stats-power autark-settings
 SHELL_UI="autark-launcher autark-dock autark-notifyd autark-bar"
 SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
 # Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
-SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service"
+SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service"
 
 pkg_name() { # <crate dir>
   local n
@@ -172,6 +179,11 @@ data_plan() {
     [ -f "$f" ] || continue
     printf 'env\t%s\t%s\n' "$f" "$ENV_DIR/$(basename "$f")"
   done
+  # which program answers the portal's requests: data/xdg-desktop-portal/*.conf go to ~/.config/xdg-desktop-portal
+  for f in "$HERE"/data/xdg-desktop-portal/*.conf; do
+    [ -f "$f" ] || continue
+    printf 'portals\t%s\t%s\n' "$f" "$PORTALS_DIR/$(basename "$f")"
+  done
 }
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -221,6 +233,9 @@ data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/syst
 data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
 data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
+data:crates/autark-files/data/autark-files-picker.service:/usr/lib/systemd/user/autark-files-picker.service
+data:crates/autark-files/data/org.freedesktop.impl.portal.desktop.autark.service:/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service
+data:data/autark.portal:/usr/share/xdg-desktop-portal/portals/autark.portal
 bin:autark-netpolicy:/usr/bin/autark-netpolicy
 data:crates/autark-netpolicy/data/autark-netpolicy.service:/usr/lib/systemd/system/autark-netpolicy.service
 data:crates/autark-netpolicy/data/org.autark.NetPolicy1.conf:/usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf
@@ -460,6 +475,7 @@ BACKUPS=$STATE/backup
 INSTALLED=$STATE/installed.toml
 UNIT_DIR=${HOME:-/nonexistent}/.config/systemd/user
 ENV_DIR=${HOME:-/nonexistent}/.config/environment.d
+PORTALS_DIR=${HOME:-/nonexistent}/.config/xdg-desktop-portal
 DBUS_DIR=${HOME:-/nonexistent}/.local/share/dbus-1/services
 APP_DIR=${HOME:-/nonexistent}/.local/share/applications
 ICON_DIR=${HOME:-/nonexistent}/.local/share/icons/hicolor/scalable/apps
@@ -472,8 +488,24 @@ enable_units() { # user units shipped here that have an [Install] section
   done < <(data_plan)
 }
 
+# The owner's file that already says who answers the portal's requests, if any: <dest> itself, or a portals.conf beside it, which
+# xdg-desktop-portal reads after <dest> and so would lose to it.
+portals_kept() { # <dest>
+  local f
+  for f in "$1" "$PORTALS_DIR/portals.conf"; do
+    if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\n' "$f"; return 0; fi
+  done
+  return 1
+}
+# What to say about it: nothing more when it names Autark's file chooser already.
+portals_hint() { # <file>
+  if ! grep -qsE '^[[:space:]]*org\.freedesktop\.impl\.portal\.FileChooser[[:space:]]*=(.*;)?[[:space:]]*autark[[:space:]]*(;|$)' "$1"; then
+    printf '; for Autark'"'"'s file dialogs add  org.freedesktop.impl.portal.FileChooser=autark  under its [preferred]'
+  fi
+}
+
 do_dry_run() {
-  local n kind src dest state units caller
+  local n kind src dest state units caller kept
   git_info
   say "install.sh --dry-run: nothing is built, written or changed."
   say
@@ -495,6 +527,10 @@ do_dry_run() {
   say
   say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin):"
   while IFS=$'\t' read -r kind src dest; do
+    if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
+      printf '  %-8s %-8s %s (yours%s)\n' keep "$kind" "$(tilde "$kept")" "$(portals_hint "$kept")"
+      continue
+    fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
       if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point; else state=keep; fi
     else state=install; fi
@@ -564,7 +600,7 @@ all_user_side_bins() { user_bins; tr ' ' '\n' <<< "$SHELL_UI"; }
 
 # journal lines go to the manifest before the thing they describe happens, so a rollback copes with a half-done run
 do_install() {
-  local ts dir kind src dest n new cur tmp u rc st k
+  local ts dir kind src dest n new cur tmp u rc st k kept
   git_info
   mkdir -p "$STATE"
   exec 9> "$STATE/.lock"
@@ -612,6 +648,10 @@ do_install() {
 
     k=0
     while IFS=$'\t' read -r kind src dest; do
+      if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
+        say "kept      $(tilde "$kept") (already there$(portals_hint "$kept"))"
+        continue
+      fi
       if [ -e "$dest" ] || [ -L "$dest" ]; then
         if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then
           k=$((k + 1))
@@ -641,6 +681,7 @@ do_install() {
       mv -f "$tmp" "$dest"
       FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
       if [ "$kind" = env ]; then say "installed $(tilde "$dest"): the user manager reads it when it starts, so log out of every session (or reboot) for it to apply"
+      elif [ "$kind" = portals ]; then say "installed $(tilde "$dest"): other apps' file dialogs are Autark's from the next login"
       else say "installed $(tilde "$dest")"; fi
     done < <(data_plan)
 

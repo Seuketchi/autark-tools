@@ -1,0 +1,5 @@
+# D-Bus activation (session bus): /usr/share/dbus-1/services/
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.autark
+Exec=/usr/bin/autark-files-picker
+SystemdService=autark-files-picker.service

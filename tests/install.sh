@@ -97,7 +97,7 @@ chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE
-export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy"
+export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy autark-files autark-files-picker"
 
 # ---- the repository ------------------------------------------------------------------------------------------------------------
 mkcrate() { # name [bin names under src/bin...]
@@ -111,9 +111,12 @@ mkrepo() { # dir
   R=$1; mkdir -p "$R"
   cp "$ROOT/install.sh" "$R/install.sh"
   mkdir -p "$R/data/environment.d"; cp "$ROOT/data/environment.d/10-autark-path.conf" "$R/data/environment.d/"
+  mkdir -p "$R/data/xdg-desktop-portal"; cp "$ROOT/data/xdg-desktop-portal/wayfire-portals.conf" "$R/data/xdg-desktop-portal/"
+  cp "$ROOT/data/autark.portal" "$R/data/"
   mkcrate autark-alpha; mkcrate autark-beta autark-beta-helper; mkcrate autark-init autark-init-test-payload
   mkcrate autark-hw-helper; mkcrate autark-vpn-helper; mkcrate autark-stats autark-stats-power; mkcrate autark-settings autark-settings-helper autark-fingerprint-sudo
-  mkcrate autark-splash-font; mkcrate autark-netpolicy
+  mkcrate autark-splash-font; mkcrate autark-netpolicy; mkcrate autark-files autark-files-picker
+  cp "$ROOT"/crates/autark-files/data/{autark-files-picker.service,org.freedesktop.impl.portal.desktop.autark.service,org.autark.FilePicker.desktop} "$R/crates/autark-files/data/"
   mkcrate autark-launcher; mkcrate autark-dock; mkcrate autark-notifyd; mkcrate autark-bar
   rm -rf "$R"/crates/*/src/bin/.keep
   local a=$R/crates/autark-alpha/data
@@ -160,7 +163,7 @@ mkfakeroot() { # dir: /usr/bin with every program, root's (this user's, in a tes
   local b; mkdir -p "$1/usr/bin"
   mkdir -p "$1/var/lib/autark-tools"
   { echo 'files = ['
-    for b in autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-settings autark-stats; do
+    for b in autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-settings autark-stats autark-files autark-files-picker; do
       printf 'system %s\n' "$b" > "$1/usr/bin/$b"; chmod 755 "$1/usr/bin/$b"
       printf '  { path = "/usr/bin/%s", sha256 = "%s" },\n' "$b" "$(sha256sum < "$1/usr/bin/$b" | cut -d' ' -f1)"
     done
@@ -171,7 +174,7 @@ tree_of() { (cd "$1" && find . -mindepth 1 | sort); }
 
 mkrepo "$TMP/repo"
 SHA=$(git -C "$R" rev-parse HEAD)
-UBIN="autark-alpha autark-beta autark-beta-helper autark-settings autark-stats"
+UBIN="autark-alpha autark-beta autark-beta-helper autark-settings autark-stats autark-files autark-files-picker"
 SHELLUI="autark-launcher autark-dock autark-notifyd autark-bar"
 NOTBIN="$SHELLUI autark-init autark-init-test-payload autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-helper autark-fingerprint-sudo autark-splash-font autark-netpolicy"
 
@@ -193,6 +196,10 @@ has "dry-run: says it would move the old copy aside" "$out" "would move aside  a
 has "dry-run: the session PATH file would be installed" "$out" "install  env      ~/.config/environment.d/10-autark-path.conf"
 has "dry-run: a unit would be installed" "$out" "install  unit     ~/.config/systemd/user/autark-alpha.service"
 has "dry-run: a session D-Bus file would be installed" "$out" "install  dbus     ~/.local/share/dbus-1/services/org.autark.Alpha1.service"
+has "dry-run: the portal config would be installed" "$out" "install  portals  ~/.config/xdg-desktop-portal/wayfire-portals.conf"
+has "dry-run: and the file chooser's .desktop file" "$out" "install  desktop  ~/.local/share/applications/org.autark.FilePicker.desktop"
+lacks "dry-run: the file chooser's unit is --root's" "$out" "autark-files-picker.service"
+lacks "dry-run: and so is its D-Bus file" "$out" "org.freedesktop.impl.portal.desktop.autark"
 lacks "dry-run: root units are not planned for the user" "$out" "autark-hw-helper.service"
 lacks "dry-run: Hardware1 activation is not planned for the user" "$out" "org.autark.Hardware1"
 lacks "dry-run: the vpn helper's unit is not planned for the user" "$out" "autark-vpn-helper.service"
@@ -225,6 +232,11 @@ ENVF=$HOME/.config/environment.d/10-autark-path.conf
 exists "install: the session PATH file is written" "$ENVF"
 has "install: it puts ~/.local/bin first on the user manager's PATH" "$(cat "$ENVF")" 'PATH=$HOME/.local/bin:${PATH}'
 has "install: and says the manager reads it at its start" "$out" "log out of every session"
+PORTALF=$HOME/.config/xdg-desktop-portal/wayfire-portals.conf
+check "install: the portal config is the repo's" "$(cat "$ROOT/data/xdg-desktop-portal/wayfire-portals.conf")" "$(cat "$PORTALF")"
+check "install: it says who chooses files, and nothing else" "[preferred] org.freedesktop.impl.portal.FileChooser=autark" "$(grep -v '^#' "$PORTALF" | tr '\n' ' ' | sed 's/ $//')"
+has "install: and from when" "$out" "wayfire-portals.conf: other apps' file dialogs are Autark's from the next login"
+has "install: the file chooser's .desktop file is not in the menus" "$(cat "$HOME/.local/share/applications/org.autark.FilePicker.desktop")" "NoDisplay=true"
 GEN=
 for g in /usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator /lib/systemd/user-environment-generators/30-systemd-environment-d-generator; do
   [ -x "$g" ] && { GEN=$g; break; }
@@ -256,7 +268,7 @@ check "install: the old beta is in the backup" "old beta" "$(cat "$T/backup/$RUN
 check "install: the moved launcher is in the backup" "dev launcher" "$(cat "$T/backup/$RUN1/bin/autark-launcher")"
 check "install: someone else's binary is untouched" "someone else" "$(cat "$HOME/.local/bin/autark-kith")"
 check "install: a .bak file of the owner's is untouched" "my backup" "$(cat "$HOME/.local/bin/autark-beta.bak-before-thing")"
-cfg_after=$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' ! -path '.config/environment.d/10-autark-path.conf' | sort | xargs sha256sum)
+cfg_after=$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' ! -path '.config/environment.d/10-autark-path.conf' ! -path '.config/xdg-desktop-portal/*' | sort | xargs sha256sum)
 check "install: the owner's config files are byte-identical" "$(grep -v -e systemd -e 10-autark-path.conf <<< "$cfg_before")" "$cfg_after"
 check "install: the owner's own unit is not overwritten" "$beta_unit_before" "$(sha256sum < "$HOME/.config/systemd/user/autark-beta.service")"
 has "install: says the existing unit was kept" "$out" "kept      ~/.config/systemd/user/autark-beta.service"
@@ -298,6 +310,7 @@ check "second install: exits 0" 0 "$rc"
 lacks "second install: moves nothing" "$out" "moved"
 lacks "second install: points nothing" "$out" "pointed"
 has "second install: units that are there are kept" "$out" "kept      ~/.config/systemd/user/autark-alpha.service"
+has "second install: the portal config is there, with nothing to add" "$out" "kept      ~/.config/xdg-desktop-portal/wayfire-portals.conf (already there)"
 has "second install: and the D-Bus file it pointed" "$out" "kept      ~/.local/share/dbus-1/services/org.autark.Alpha1.service"
 RUN2=$(ls "$T/backup" | sort | tail -n 1)
 check "second install: a second backup folder" 2 "$(ls "$T/backup" | wc -l)"
@@ -320,6 +333,8 @@ check "rollback: the old beta is back" "old beta" "$(cat "$HOME/.local/bin/autar
 check "rollback: the moved launcher is back in ~/.local/bin" "dev launcher" "$(cat "$HOME/.local/bin/autark-launcher")"
 check "rollback: and the moved bar" "dev bar" "$(cat "$HOME/.local/bin/autark-bar")"
 absent "rollback: the session PATH file the first run wrote is removed" "$ENVF"
+absent "rollback: and the portal config" "$PORTALF"
+absent "rollback: and the file chooser's .desktop file" "$HOME/.local/share/applications/org.autark.FilePicker.desktop"
 check "rollback: the D-Bus file points at ~/.local/bin again" "$dbus_before" "$(cat "$D")"
 has "rollback: and says so" "$out" "pointed at ~/.local/bin again"
 exists "rollback: a unit the owner changed since is left" "$u"
@@ -399,6 +414,51 @@ sed -i "s#$HOME/.local/bin/#/usr/bin/#" "$HOME/.config/wayfire.ini" "$HOME/.loca
 out=$(inst)
 has "in use, once pointed at /usr/bin: alpha is moved aside" "$out" "moved     autark-alpha"
 has "in use, once pointed at /usr/bin: beta too" "$out" "moved     autark-beta"
+
+# ---- a portal config of the owner's is kept, and said ----------------------------------------------------------------------------
+newhome portals
+P=$HOME/.config/xdg-desktop-portal; mkdir -p "$P"
+ADD="for Autark's file dialogs add  org.freedesktop.impl.portal.FileChooser=autark  under its [preferred]"
+for f in wayfire-portals.conf portals.conf; do
+  rm -f "$P"/*; printf '[preferred]\ndefault=gtk\n#org.freedesktop.impl.portal.FileChooser=autark\n' > "$P/$f"; mine=$(cat "$P/$f")
+  out=$(inst --dry-run)
+  has "portals, own $f: dry-run keeps it and says what to add" "$out" "keep     portals  ~/.config/xdg-desktop-portal/$f (yours; $ADD)"
+  out=$(inst); rc=$?
+  check "portals, own $f: exits 0" 0 "$rc"
+  has "portals, own $f: says it was kept, and what to add" "$out" "kept      ~/.config/xdg-desktop-portal/$f (already there; $ADD)"
+  check "portals, own $f: it is as it was, and alone" "$f:$mine" "$(ls "$P"):$(cat "$P/$f")"
+  out=$(inst --rollback)
+  check "portals, own $f: a rollback leaves it too" "$f:$mine" "$(ls "$P"):$(cat "$P/$f")"
+done
+printf '[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.FileChooser = gtk; autark\n' > "$P/portals.conf"
+out=$(inst)
+has "portals, one that names autark: kept, with nothing to add" "$out" "kept      ~/.config/xdg-desktop-portal/portals.conf (already there)"
+rm -f "$P"/*; ln -s /nonexistent/conf "$P/wayfire-portals.conf"
+out=$(inst); rc=$?
+check "portals, a dangling link: exits 0" 0 "$rc"
+check "portals, a dangling link: is left" /nonexistent/conf "$(readlink "$P/wayfire-portals.conf")"
+
+# Who the real xdg-desktop-portal picks with these files, on a bus and in a /usr/share/xdg-desktop-portal of its own, beside Wayfire's
+# config and stand-ins for the other backends' .portal files.
+XDP=; for x in /usr/libexec/xdg-desktop-portal /usr/lib/xdg-desktop-portal; do [ -x "$x" ] && [ -f "$x" ] && { XDP=$x; break; }; done
+picks=
+if [ -n "$XDP" ] && command -v bwrap dbus-run-session > /dev/null; then
+  W=$TMP/xdp; mkdir -p "$W/sys/portals" "$W/home/.config/xdg-desktop-portal" "$W/run"; chmod 700 "$W/run"
+  cp "$ROOT/data/xdg-desktop-portal/wayfire-portals.conf" "$W/home/.config/xdg-desktop-portal/"; cp "$ROOT/data/autark.portal" "$W/sys/portals/"
+  I=org.freedesktop.impl.portal
+  printf '[preferred]\ndefault=wlr;*\n%s.Inhibit=none\n' "$I" > "$W/sys/wayfire-portals.conf"
+  printf '[portal]\nDBusName=%s.desktop.wlr\nInterfaces=%s.Screenshot;%s.ScreenCast;\nUseIn=wlroots;sway;Wayfire;\n' "$I" "$I" "$I" > "$W/sys/portals/wlr.portal"
+  printf '[portal]\nDBusName=%s.desktop.gtk\nInterfaces=%s.FileChooser;%s.Notification;\nUseIn=gnome\n' "$I" "$I" "$I" > "$W/sys/portals/gtk.portal"
+  picks=$(env -i PATH=/usr/bin HOME="$W/home" XDG_RUNTIME_DIR="$W/run" XDG_CURRENT_DESKTOP=Wayfire \
+    bwrap --dev-bind / / --bind "$W/sys" /usr/share/xdg-desktop-portal dbus-run-session -- timeout 3 "$XDP" -v 2>&1 |
+    sed -n 's/.*\(Using\|Choosing\) \([a-z]*\)\.portal for org\.freedesktop\.impl\.portal\.\([A-Za-z]*\).*/\3=\2/p' | sort -u)
+fi
+if [ -n "$picks" ]; then
+  has "portals: the real xdg-desktop-portal gives file dialogs to autark" "$picks" "FileChooser=autark"
+  lacks "portals: and to nobody else" "$picks" "FileChooser=gtk"
+  has "portals: screen sharing still goes to wlr" "$picks" "ScreenCast=wlr"
+  has "portals: and notifications to gtk" "$picks" "Notification=gtk"
+else ok "portals: no xdg-desktop-portal that can be run here, so who it picks is not checked"; fi
 
 # ---- --enable, and a rollback that disables ------------------------------------------------------------------------------------
 newhome en
@@ -483,7 +543,9 @@ for p in usr/libexec/autark-hw-helper usr/libexec/autark-stats-power usr/libexec
   usr/share/dbus-1/system.d/org.autark.Hardware1.conf usr/share/dbus-1/system.d/org.autark.StatsPower1.conf \
   usr/share/polkit-1/actions/org.autark.hardware.policy usr/bin/autark-launcher usr/bin/autark-dock usr/bin/autark-notifyd usr/bin/autark-bar \
   usr/libexec/autark-vpn-helper usr/lib/systemd/system/autark-vpn-helper.service usr/share/dbus-1/system-services/org.autark.Vpn1.service \
-  usr/share/dbus-1/system.d/org.autark.Vpn1.conf usr/share/polkit-1/actions/org.autark.vpn.policy; do
+  usr/share/dbus-1/system.d/org.autark.Vpn1.conf usr/share/polkit-1/actions/org.autark.vpn.policy \
+  usr/bin/autark-files-picker usr/share/xdg-desktop-portal/portals/autark.portal usr/lib/systemd/user/autark-files-picker.service \
+  usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service; do
   exists "root run: installed /$p" "$RFS/$p"
 done
 for b in $SHELLUI; do
@@ -565,6 +627,10 @@ absent "root rollback: installed-root.toml goes with the only run left" "$RS/ins
 check "root rollback: the old hw helper is back" "OLD hw helper" "$(cat "$RFS/usr/libexec/autark-hw-helper")"
 check "root rollback: the old unit is back" "OLD unit" "$(cat "$RFS/usr/lib/systemd/system/autark-hw-helper.service")"
 absent "root rollback: a file that was new is removed" "$RFS/usr/share/polkit-1/actions/org.autark.hardware.policy"
+for p in usr/share/xdg-desktop-portal/portals/autark.portal usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service \
+  usr/lib/systemd/user/autark-files-picker.service usr/bin/autark-files-picker; do
+  absent "root rollback: the file chooser goes whole: /$p" "$RFS/$p"
+done
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
 check "root rollback: a run is undone once" 1 "$rc"
 
@@ -697,6 +763,7 @@ for f in "$ROOT"/crates/*/data/*; do
       | org.autark.StatsPower1.conf | org.autark.hardware.policy | autark-vpn-helper.service | org.autark.Vpn1.service \
       | org.autark.Vpn1.conf | org.autark.vpn.policy) continue ;;                    # --root installs these
     autark-netpolicy.service | org.autark.NetPolicy1.conf | org.autark.netpolicy.policy | autark-app.nft) continue ;;   # netpolicy: --root (not enabled)
+    autark-files-picker.service | org.freedesktop.impl.portal.desktop.autark.service) continue ;;   # the file chooser: --root, with its .portal
     install-helper.sh) continue ;;                                                   # run by hand, as root
   esac
   unclassified+=" $base"
@@ -709,6 +776,13 @@ for f in "$ROOT"/crates/*/data/*.service "$ROOT"/crates/*/data/*.timer; do
   grep -qx -- "$(basename "$f")" <<< "$planned" || continue
   if grep -qE '^User=root|/usr/libexec/|^BusName=|^Type=dbus' "$f"; then bad_units+=" $(basename "$f")"; fi
 done
+# the file chooser's names agree: the .portal's bus name is the one D-Bus starts and the unit owns, and the program runs from /usr/bin
+fc=$ROOT/crates/autark-files/data; name=$(sed -n 's/^DBusName=//p' "$ROOT/data/autark.portal")
+check "this repo: the D-Bus file starts the .portal's name" "$name" "$(sed -n 's/^Name=//p' "$fc/$name.service")"
+check "this repo: the unit owns it" "$name" "$(sed -n 's/^BusName=//p' "$fc/autark-files-picker.service")"
+check "this repo: the D-Bus file names the unit" autark-files-picker.service "$(sed -n 's/^SystemdService=//p' "$fc/$name.service")"
+has "this repo: and the program serves it" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"$name\""
+has "this repo: the .desktop file is named for the dialogs' app id" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"org.autark.FilePicker\""
 check "this repo: no root unit is planned for the user's folders" "" "$bad_units"
 
 echo
