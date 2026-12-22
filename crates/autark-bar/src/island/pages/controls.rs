@@ -299,7 +299,18 @@ struct MusicCard {
     title: gtk::Label,
     detail: gtk::Label,
     transport: gtk::Box,
+    /// The middle button: Play, or Pause while the music plays (`play_icon`).
+    play: gtk::Button,
     present: Cell<bool>,
+}
+
+/// The middle button of the music card: what a press does now, as on the Music page.
+fn play_icon(playing: bool) -> (&'static str, &'static str) {
+    if playing {
+        ("lucide-pause-symbolic", "Pause")
+    } else {
+        ("lucide-play-symbolic", "Play")
+    }
 }
 
 pub struct Controls {
@@ -372,8 +383,13 @@ impl Controls {
         // The music card.
         let glyph = gtk::Image::from_icon_name("lucide-music-symbolic");
         glyph.set_pixel_size(18);
+        // In the middle of its circle (I21).
+        glyph.set_halign(gtk::Align::Center);
+        glyph.set_valign(gtk::Align::Center);
+        glyph.set_hexpand(true);
         let disc = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         disc.add_css_class("island-glyph");
+        disc.set_halign(gtk::Align::Center);
         disc.set_valign(gtk::Align::Center);
         disc.append(&glyph);
         let title = gtk::Label::builder()
@@ -392,6 +408,7 @@ impl Controls {
         lines.append(&title);
         lines.append(&detail);
         let transport = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        let mut play = None;
         for (icon, tip, command) in [
             ("lucide-skip-back-symbolic", "Previous", Command::Previous),
             ("lucide-play-symbolic", "Play or pause", Command::PlayPause),
@@ -401,6 +418,9 @@ impl Controls {
             button.add_css_class("island-flat");
             button.set_tooltip_text(Some(tip));
             button.connect_clicked(move |_| mpris::hub().command(command));
+            if command == Command::PlayPause {
+                play = Some(button.clone());
+            }
             transport.append(&button);
         }
         // The card is on the right of the levels, so it is tall and narrow: the song on top, the buttons under it.
@@ -468,6 +488,7 @@ impl Controls {
                 title,
                 detail,
                 transport,
+                play: play.expect("the transport has a play button"),
                 present: Cell::new(false),
             },
             rail,
@@ -752,6 +773,11 @@ impl Controls {
         }
         self.music.detail.set_visible(!detail.is_empty());
         self.music.transport.set_visible(present);
+        let (icon, tip) = play_icon(summary.present && summary.playing);
+        if self.music.play.icon_name().as_deref() != Some(icon) {
+            self.music.play.set_icon_name(icon);
+            self.music.play.set_tooltip_text(Some(tip));
+        }
     }
 }
 
@@ -834,6 +860,13 @@ impl ModulePage for Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_music_card_shows_pause_while_the_music_plays() {
+        // I18: the middle button always said Play.
+        assert_eq!(play_icon(true), ("lucide-pause-symbolic", "Pause"));
+        assert_eq!(play_icon(false), ("lucide-play-symbolic", "Play"));
+    }
 
     #[test]
     fn the_volume_icon_follows_the_level_and_the_mute() {

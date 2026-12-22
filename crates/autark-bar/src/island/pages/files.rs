@@ -872,6 +872,10 @@ impl Page {
         let tile = gtk::Box::new(gtk::Orientation::Vertical, 3);
         tile.add_css_class("island-shelf-tile");
         tile.set_size_request(TILE_W, -1);
+        // A tile is as wide as TILE_W and no wider: the picture inside asks to expand, and that would carry up to the tile
+        // and share the rail's free width among the few tiles there are (I23).
+        tile.set_hexpand(false);
+        tile.set_halign(gtk::Align::Start);
         tile.set_valign(gtk::Align::Start);
         if selected {
             tile.add_css_class("selected");

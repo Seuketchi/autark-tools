@@ -305,6 +305,14 @@ fn show_percent(pct: &gtk::Button, scale: &gtk::Scale) {
     set_class(scale, "warm", scale.value() > 100.0);
 }
 
+/// What the desk says when it has no column at all: no output, no microphone and no app, which is how it is with no sound
+/// service (PipeWire not running, or not reachable). The desk was blank then, with nothing to say why (I27).
+fn blank_message(wanted: &[(Kind, u32)]) -> Option<&'static str> {
+    wanted
+        .is_empty()
+        .then_some("No sound service. There is no output to set; the mixer is back when sound is.")
+}
+
 /// A column that sends its level to `id` with `send` (a percent as a fraction).
 fn column(kind: Kind, id: u32, name: &str, tip: &str, icon: &str) -> Column {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -443,6 +451,10 @@ pub struct Mixer {
     me: Weak<Mixer>,
     widget: gtk::Box,
     desk: gtk::Box,
+    /// What the desk says when there is nothing to show (see [`blank_message`]).
+    blank: gtk::Label,
+    /// The columns' row, hidden while the desk is blank.
+    row: gtk::Box,
     fixed: gtk::Box,
     apps: gtk::Box,
     panel: gtk::Box,
@@ -495,6 +507,12 @@ impl Mixer {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
         panel.add_css_class("island-card");
         panel.set_visible(false);
+        let blank = gtk::Label::new(None);
+        blank.add_css_class("island-caption");
+        blank.set_wrap(true);
+        blank.set_xalign(0.0);
+        blank.set_visible(false);
+        desk.append(&blank);
         desk.append(&row);
         desk.append(&panel);
         let options = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -521,6 +539,8 @@ impl Mixer {
             me,
             widget,
             desk,
+            blank,
+            row,
             fixed,
             apps,
             panel,
@@ -645,6 +665,15 @@ impl Mixer {
             wanted.push((Kind::Mic, input.id));
         }
         wanted.extend(shown.iter().map(|&i| (Kind::App, streams[i].id)));
+        let message = blank_message(&wanted);
+        if let Some(text) = message {
+            self.blank.set_label(text);
+        }
+        if self.blank.is_visible() != message.is_some() {
+            self.blank.set_visible(message.is_some());
+            self.row.set_visible(message.is_none());
+            self.changed();
+        }
         let current: Vec<(Kind, u32)> = self
             .columns
             .borrow()
@@ -1118,6 +1147,13 @@ impl ModulePage for Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desk_without_any_column_says_why() {
+        assert!(blank_message(&[]).is_some_and(|text| text.starts_with("No sound")));
+        assert_eq!(blank_message(&[(Kind::Master, 3)]), None);
+        assert_eq!(blank_message(&[(Kind::App, 9)]), None);
+    }
 
     fn names(state: &State, apps: &[&str]) -> Vec<String> {
         state

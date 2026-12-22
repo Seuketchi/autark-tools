@@ -185,6 +185,13 @@ impl State {
     }
 }
 
+/// Whether the card is held open: while the mirror is on (the listener is looking at the picture, not at the card's
+/// edge, so the card must not close 4 s after the pointer leaves it) and while the chooser menu is open (a surface
+/// of its own, see [`PageEvent::Hold`]).
+fn holds(state: &State, menu_open: bool) -> bool {
+    menu_open || state.running()
+}
+
 /// A line for the config file: only a `/dev/video` node is kept, so the string needs no escaping.
 fn config_text(device: &str) -> Option<String> {
     let number = device.strip_prefix("/dev/video")?;
@@ -259,6 +266,10 @@ struct Page {
     /// Counts starts, so that what an earlier helper said late is not taken for the present one's.
     starts: Cell<u64>,
     active: Cell<bool>,
+    /// The chooser menu is open.
+    menu_open: Cell<bool>,
+    /// What the Island was last told with `Hold`, so that it is told only when it changes.
+    held: Cell<bool>,
     events: RefCell<Option<Events>>,
     me: std::rc::Weak<Page>,
 }
@@ -353,6 +364,8 @@ impl Page {
             session: RefCell::default(),
             starts: Cell::new(0),
             active: Cell::new(false),
+            menu_open: Cell::new(false),
+            held: Cell::new(false),
             events: RefCell::default(),
             me: me.clone(),
         });
@@ -366,24 +379,35 @@ impl Page {
                 }
             }
         });
-        // A menu is a surface of its own: while it is open the Island is held (see `PageEvent::Hold`).
+        // A menu is a surface of its own: while it is open the Island is held (see `PageEvent::Hold`), and it stays held
+        // while the mirror is on, whether the menu is open or not (`Page::hold`).
         if let Some(popover) = page.chooser.popover() {
             let weak = Rc::downgrade(&page);
             popover.connect_show({
                 let weak = weak.clone();
                 move |_| {
                     if let Some(page) = weak.upgrade() {
-                        page.send(PageEvent::Hold(true));
+                        page.menu_open.set(true);
+                        page.hold();
                     }
                 }
             });
             popover.connect_closed(move |_| {
                 if let Some(page) = weak.upgrade() {
-                    page.send(PageEvent::Hold(false));
+                    page.menu_open.set(false);
+                    page.hold();
                 }
             });
         }
         page
+    }
+
+    /// Tells the Island to hold the card or let it go, when that has changed (see [`holds`]).
+    fn hold(&self) {
+        let on = holds(&self.state.borrow(), self.menu_open.get());
+        if self.held.replace(on) != on {
+            self.send(PageEvent::Hold(on));
+        }
     }
 
     fn send(&self, event: PageEvent) {
@@ -479,6 +503,7 @@ impl Page {
         };
         self.hint.set_label(&hint);
         *self.state.borrow_mut() = state;
+        self.hold();
     }
 
     /// Starts the helper, which lights the camera, and reads its pictures.
@@ -763,6 +788,18 @@ mod tests {
             "beside wins"
         );
         assert_eq!(helper_path(None, &path), Some(on_path.join(HELPER)));
+    }
+
+    #[test]
+    fn the_card_is_held_while_the_mirror_is_on_or_the_menu_is_open() {
+        // I17: only the menu held the card, so a live mirror closed 4 s after the pointer left.
+        assert!(holds(&State::Live, false), "live: held");
+        assert!(holds(&State::Starting, false), "starting: held");
+        assert!(holds(&State::Idle, true), "menu open: held");
+        assert!(holds(&State::Live, true));
+        assert!(!holds(&State::Idle, false));
+        assert!(!holds(&State::Denied, false));
+        assert!(!holds(&State::NoCamera, false));
     }
 
     #[test]
