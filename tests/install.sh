@@ -546,6 +546,46 @@ check "fonts: a failing fc-cache is a warning, the install stands" 0 "$rc"
 has "fonts: and the warning says how to refresh" "$out" "fc-cache did not refresh ~/.local/share/fonts/autark"
 exists "fonts: the font is installed" "$HOME/.local/share/fonts/autark/Figtree-Variable.ttf"
 
+# ---- clipsend: a script in ~/.local/bin and its two units; a copy that differs is replaced, and is in the backup -------------------------
+R0=$R; mkrepo "$TMP/repo.clip"; mkdir "$R/data/clipsend"; cp "$ROOT"/data/clipsend/* "$R/data/clipsend/"
+newhome clip; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
+out=$(inst --dry-run)
+has "clipsend: dry-run plans the script" "$out" "install  script   ~/.local/bin/clipsend"
+has "clipsend: and its units" "$out" "install  unit     ~/.config/systemd/user/clipsend-watch.service"
+has "clipsend: --enable would enable them" "$out" "clipsend-receive.service clipsend-watch.service"
+out=$(inst); rc=$?
+check "clipsend: exits 0" 0 "$rc"
+check "clipsend: the script is the repo's" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+check "clipsend: and can be run" 755 "$(stat -c %a "$C")"
+for u in clipsend-watch.service clipsend-receive.service; do
+  check "clipsend: $u is the repo's, under a line that says who installed it" "$(cat "$ROOT/data/clipsend/$u")" "$(tail -n +2 "$HOME/.config/systemd/user/$u")"
+  check "clipsend: $u does not claim to run from /usr/bin" "# Installed by autark-tools install.sh (commit $(git -C "$R" rev-parse HEAD))." "$(head -n 1 "$HOME/.config/systemd/user/$u")"
+done
+out=$(inst --rollback)
+absent "clipsend: rollback removes the script it created" "$C"
+absent "clipsend: and the units" "$HOME/.config/systemd/user/clipsend-watch.service"
+# the owner's copy from before it was in the repository, and their units
+newhome clip2; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
+mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+echo 'old clipsend' > "$C"; chmod 755 "$C"; echo 'my unit' > "$HOME/.config/systemd/user/clipsend-watch.service"
+has "clipsend: dry-run says it would replace the owner's" "$(inst --dry-run)" "replace  script   ~/.local/bin/clipsend"
+out=$(inst); rc=$?
+check "clipsend: exits 0 over the owner's copy" 0 "$rc"
+has "clipsend: says the owner's copy was replaced, and where it is" "$out" "replaced  ~/.local/bin/clipsend (yours is in ~/.local/share/autark-tools/backup/"
+check "clipsend: the owner's copy is in the backup" "old clipsend" "$(cat "$T"/backup/*/bin/clipsend)"
+check "clipsend: the script is the repo's now" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+check "clipsend: the owner's unit is kept" "my unit" "$(cat "$HOME/.config/systemd/user/clipsend-watch.service")"
+has "clipsend: list counts it" "$(inst --list)" "0 moved aside, 0 pointed at /usr/bin, 1 replaced, 0 new; can be rolled back"
+sleep 1
+out=$(inst)
+has "clipsend: a second install leaves it" "$out" "kept      ~/.local/bin/clipsend (already there)"
+inst --rollback > /dev/null
+check "clipsend: undoing the second install changes nothing" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+inst --rollback > /dev/null
+check "clipsend: undoing the first brings the owner's back" "old clipsend" "$(cat "$C")"
+check "clipsend: and it can still be run" 755 "$(stat -c %a "$C")"
+R=$R0
+
 # ---- failures leave things as they were ------------------------------------------------------------------------------------------
 newhome fail
 mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
@@ -920,6 +960,7 @@ check "this repo: the D-Bus file names the unit" autark-files-picker.service "$(
 has "this repo: and the program serves it" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"$name\""
 has "this repo: the .desktop file is named for the dialogs' app id" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"org.autark.FilePicker\""
 check "this repo: no root unit is planned for the user's folders" "" "$bad_units"
+has "this repo: clipsend is planned for the user" "$out" "~/.local/bin/clipsend"
 
 echo
 if [ "$fail" = 0 ]; then echo "all passed"; else echo "FAILED"; fi

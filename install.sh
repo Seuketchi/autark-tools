@@ -25,6 +25,8 @@
 #                                                     kept until you delete them.
 #   ~/.local/share/autark-tools/installed.toml        the commit sha and the files of the last run (--list reads it)
 #   ~/.config/systemd/user                            user units (their Exec lines name /usr/bin, as shipped)
+#   ~/.local/bin/clipsend                             the script that sends the clipboard to your other machines (data/clipsend; its two
+#                                                     units run it from there). An older one is replaced; yours is in the backup.
 #   ~/.config/environment.d                           10-autark-path.conf: ~/.local/bin on the user manager's PATH (so services find it)
 #   ~/.config/xdg-desktop-portal                      wayfire-portals.conf: file dialogs of other apps are Autark's (only that; what
 #                                                     shares the screen and the rest stay as the system has them). Not written when
@@ -180,6 +182,15 @@ data_plan() {
       esac
     done
   done < <(crate_dirs)
+  # clipsend, the one script that lives in ~/.local/bin, and its units
+  for f in "$HERE"/data/clipsend/*; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    case $base in
+      clipsend) printf 'script\t%s\t%s\n' "$f" "$BIN_DIR/$base" ;;
+      *.service) printf 'unit\t%s\t%s\n' "$f" "$UNIT_DIR/$base" ;;
+    esac
+  done
   # the user manager's environment: data/environment.d/*.conf go to ~/.config/environment.d
   for f in "$HERE"/data/environment.d/*.conf; do
     [ -f "$f" ] || continue
@@ -575,14 +586,17 @@ do_dry_run() {
   done < <(all_user_side_bins)
   say "  not installed: autark-init, autark-splash-font; autark-netpolicy is --root's (not enabled); the root helpers go to /usr/libexec"
   say
-  say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin):"
+  say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin, and an"
+  say "older clipsend is moved into the backup):"
   while IFS=$'\t' read -r kind src dest; do
     if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
       printf '  %-8s %-8s %s (yours%s)\n' keep "$kind" "$(tilde "$kept")" "$(portals_hint "$kept")"
       continue
     fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-      if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point; else state=keep; fi
+      if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point
+      elif [ "$kind" = script ] && replaceable "$src" "$dest"; then state=replace
+      else state=keep; fi
     else state=install; fi
     printf '  %-8s %-8s %s\n' "$state" "$kind" "$(tilde "$dest")"
   done < <(data_plan)
@@ -628,6 +642,8 @@ repointable() {
 repointed() {
   sed -e "1s|Exec points at .*|Exec points at /usr/bin.|" -e "s|^\(Exec[A-Za-z]*=\)$BIN_DIR/|\1/usr/bin/|" "$1"
 }
+# Is <dest> a file (or a link to one) that differs from <src>, the script to put there?
+replaceable() { [ -f "$2" ] && [ "$(sha_of "$1")" != "$(sha_of "$2")" ]; }
 # Files of yours that may start a program by its ~/.local/bin path: the user units, the session D-Bus files, the compositor's
 # config and the autostart entries. (Units and D-Bus files this script installed are pointed at /usr/bin instead; see repointable.)
 callers() {
@@ -699,6 +715,19 @@ do_install() {
 
     k=0
     while IFS=$'\t' read -r kind src dest; do
+      if [ "$kind" = script ] && { replaceable "$src" "$dest" || { [ ! -e "$dest" ] && [ ! -L "$dest" ]; }; }; then
+        n=$(basename "$dest"); new=$(sha_of "$src"); cur=none
+        mkdir -p "$BIN_DIR"
+        if [ -e "$dest" ]; then cp -a "$dest" "$dir/bin/$n"; cur=backup; fi
+        tmp=$BIN_DIR/.$n.new.$$
+        cp "$src" "$tmp"; chmod 0755 "$tmp"
+        printf 'bin\t%s\t%s\t%s\n' "$n" "$new" "$cur" >> "$dir/manifest"
+        mv -f "$tmp" "$dest"
+        FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
+        if [ "$cur" = backup ]; then say "replaced  $(tilde "$dest") (yours is in $(tilde "$dir")/bin)"
+        else say "installed $(tilde "$dest")"; fi
+        continue
+      fi
       if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
         say "kept      $(tilde "$kept") (already there$(portals_hint "$kept"))"
         continue
@@ -722,7 +751,9 @@ do_install() {
       mkdir -p "$(dirname "$dest")"
       tmp=$(dirname "$dest")/.$(basename "$dest").new.$$
       if [ "$kind" = unit ] || [ "$kind" = dbus ]; then
-        { printf '# Installed by autark-tools install.sh (commit %s); Exec points at /usr/bin.\n' "$COMMIT"; cat "$src"; } > "$tmp"
+        # (clipsend's units run it from ~/.local/bin)
+        if grep -q '^Exec[A-Za-z]*=/usr/bin/' "$src"; then n='; Exec points at /usr/bin'; else n=; fi
+        { printf '# Installed by autark-tools install.sh (commit %s)%s.\n' "$COMMIT" "$n"; cat "$src"; } > "$tmp"
       else
         cp "$src" "$tmp"
       fi
@@ -877,8 +908,8 @@ do_list() {
       nm=$(awk -F'\t' '$1 == "shadow"' "$BACKUPS/$d/manifest" | wc -l)
       np=$(awk -F'\t' '$1 == "repoint"' "$BACKUPS/$d/manifest" | wc -l)
       if [ -f "$BACKUPS/$d/rolled-back" ]; then mark="rolled back"; else mark="can be rolled back"; fi
-      if [ "$nb" != 0 ] || [ "$nn" != 0 ]; then printf '  %s  %s replaced, %s new; %s\n' "$d" "$nb" "$nn" "$mark"
-      else printf '  %s  %s moved aside, %s pointed at /usr/bin; %s\n' "$d" "$nm" "$np" "$mark"; fi
+      if [ "$nb" != 0 ] || [ "$nn" != 0 ]; then np="$np pointed at /usr/bin, $nb replaced, $nn new"; else np="$np pointed at /usr/bin"; fi
+      printf '  %s  %s moved aside, %s; %s\n' "$d" "$nm" "$np" "$mark"
     done
     [ "$runs" != 0 ] || say "  none"
   fi
