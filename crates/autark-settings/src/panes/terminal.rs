@@ -1,8 +1,11 @@
 //! Terminal: edits `terminal.toml`, which open terminal windows watch, so a change shows at once. The desktop's own
 //! light or dark and accent are on the Appearance pane; this is the terminal's font, cursor and colours.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
+use autark_common::theme::{Design, Palette, Theme};
 use gtk::prelude::*;
 
 use crate::{config, ui};
@@ -27,11 +30,28 @@ const SCROLLBACK: [(&str, &str); 4] = [
     ("100000", "100,000 lines"),
     ("0", "None"),
 ];
-const COLOURS: [(&str, &str, &str); 3] = [
-    ("foreground", "Text", "#3E3A34"),
-    ("background", "Background", "#EFECE5"),
-    ("cursor_color", "Cursor", "#24221E"),
+const COLOURS: [(&str, &str); 3] = [
+    ("foreground", "Text"),
+    ("background", "Background"),
+    ("cursor_color", "Cursor"),
 ];
+
+/// What the terminal paints when a colour is left empty: text, background and cursor, as the terminal picks them
+/// (its heading, sidebar and text colours) from the palette of the scheme: the desktop's own, or the light or dark
+/// one of the same look and accent.
+fn defaults(scheme: &str, theme: &Theme) -> [String; 3] {
+    let palette = match scheme {
+        "light" | "dark" => {
+            let dark = scheme == "dark";
+            match theme.design {
+                Design::Linen => Palette::linen(dark, &theme.accent, theme.contrast),
+                Design::Frost => Palette::frost(dark, &theme.accent, theme.contrast, theme.blur),
+            }
+        }
+        _ => theme.palette(),
+    };
+    [palette.heading, palette.sidebar, palette.text]
+}
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
@@ -66,12 +86,22 @@ pub fn build() -> gtk::Widget {
 
     let look = ui::group();
     let scheme = config::get_str(&document, "scheme").unwrap_or_else(|| "follow".into());
+    let theme = Theme::load();
+    // The colour fields, once they are built: the scheme row is above them and changes what they suggest.
+    let entries: Rc<RefCell<Vec<gtk::Entry>>> = Rc::default();
     look.append(&ui::row(
         "Colours",
         Some("Light or dark for the terminal's body, whatever the desktop is"),
         &ui::segmented(&SCHEMES, &scheme, {
             let set = set.clone();
-            move |scheme| set("scheme", scheme.into())
+            let entries = entries.clone();
+            let theme = theme.clone();
+            move |scheme| {
+                for (entry, fallback) in entries.borrow().iter().zip(defaults(scheme, &theme)) {
+                    entry.set_placeholder_text(Some(&fallback));
+                }
+                set("scheme", scheme.into())
+            }
         }),
     ));
     let font = config::get_str(&document, "font").unwrap_or_else(|| "Geist Mono".into());
@@ -150,9 +180,11 @@ pub fn build() -> gtk::Widget {
     column.append(&ui::section("Cursor and history", None, &cursor));
 
     let colours = ui::group();
+    let fallbacks = defaults(&scheme, &theme);
     let fields: Vec<(&'static str, gtk::Entry)> = COLOURS
         .iter()
-        .map(|&(key, label, fallback)| {
+        .zip(fallbacks)
+        .map(|(&(key, label), fallback)| {
             let entry = ui::field(&config::get_str(&document, key).unwrap_or_default(), 10, {
                 let report = report.clone();
                 move |text| {
@@ -172,11 +204,12 @@ pub fn build() -> gtk::Widget {
                     true
                 }
             });
-            entry.set_placeholder_text(Some(fallback));
+            entry.set_placeholder_text(Some(&fallback));
             colours.append(&ui::row(label, None, &entry));
             (key, entry)
         })
         .collect();
+    *entries.borrow_mut() = fields.iter().map(|(_, entry)| entry.clone()).collect();
     let reset = ui::button("Use the theme's colours", move |_| {
         for (key, entry) in &fields {
             entry.set_text("");
@@ -186,7 +219,7 @@ pub fn build() -> gtk::Widget {
             }));
         }
     });
-    colours.append(&ui::row("Reset", Some("Leave a field empty to use the theme's colour; the sixteen colours can be set with `palette` in terminal.toml"), &reset));
+    colours.append(&ui::row("Reset", Some("Leave a field empty to use the theme's colour; the sixteen colours can be set with the palette key in terminal.toml"), &reset));
     column.append(&ui::section("Colours", None, &colours));
     ui::status_at_top(&column, &status);
     page.upcast()
@@ -216,4 +249,47 @@ fn slider_row(
     }));
     line.append(&shown);
     ui::row(label, None, &line)
+}
+
+#[cfg(test)]
+mod tests {
+    use autark_common::theme::{Design, Mode, Theme};
+
+    use super::defaults;
+
+    fn frost(mode: Mode) -> Theme {
+        Theme {
+            design: Design::Frost,
+            theme: mode,
+            ..Theme::default()
+        }
+    }
+
+    /// The field from the issue: under Frost the suggestions were Linen's (#3E3A34 on #EFECE5).
+    #[test]
+    fn the_colours_suggested_are_the_current_looks() {
+        assert_eq!(
+            defaults("follow", &frost(Mode::Light)),
+            ["#1D1D1F", "#E8E8E8", "#1D1D1F"]
+        );
+        assert_eq!(
+            defaults(
+                "follow",
+                &Theme {
+                    theme: Mode::Light,
+                    ..Theme::default()
+                }
+            ),
+            ["#3E3A34", "#EFECE5", "#24221E"],
+            "Linen's are still Linen's"
+        );
+    }
+
+    #[test]
+    fn a_scheme_of_its_own_suggests_its_own() {
+        let light_desktop = frost(Mode::Light);
+        assert_eq!(defaults("dark", &light_desktop)[1], "#2C2C2E");
+        assert_eq!(defaults("light", &frost(Mode::Dark))[1], "#E8E8E8");
+        assert_eq!(defaults("follow", &frost(Mode::Dark))[1], "#2C2C2E");
+    }
 }

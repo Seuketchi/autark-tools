@@ -22,6 +22,11 @@ use gtk::{gio, glib};
 
 use crate::ui;
 
+/// Where a disk bar changes colour. GTK gives a bar the class of the first offset at or above its value: `low` up to
+/// 80 % (the accent), `high` up to 90 % (amber) and `full` beyond (red), which the shared app sheet's `levelbar`
+/// rules draw.
+const OFFSETS: [(&str, f64); 3] = [("low", 0.8), ("high", 0.9), ("full", 1.0)];
+
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Storage", None));
@@ -37,9 +42,9 @@ pub fn build() -> gtk::Widget {
             .width_request(220)
             .valign(gtk::Align::Center)
             .build();
-        bar.add_offset_value("low", 0.8);
-        bar.add_offset_value("high", 0.9);
-        bar.add_offset_value("full", 1.0);
+        for (name, up_to) in OFFSETS {
+            bar.add_offset_value(name, up_to);
+        }
         let row = ui::row(&target, Some("Working it out…"), &bar);
         disks.append(&row);
         let note = row_note(&row);
@@ -934,6 +939,12 @@ fn run_reclaim(program: &str, apply: bool) -> Result<Summary, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Amber from 80 % and red from 90 %: the classes `high` and `full` are what app.css colours.
+    #[test]
+    fn a_disk_bar_turns_amber_at_80_and_red_at_90() {
+        assert_eq!(OFFSETS, [("low", 0.8), ("high", 0.9), ("full", 1.0)]);
+    }
 
     #[test]
     fn disks_come_from_the_mount_table_whole_names_and_all() {

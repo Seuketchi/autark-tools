@@ -193,8 +193,9 @@ entry,
   color: @text;
 }
 
+/* The ring is the accent itself: 3:1 against the card, which a half-clear one is not. */
 entry:focus-within {
-  box-shadow: 0 0 0 2px alpha(@accent, 0.45);
+  box-shadow: 0 0 0 2px @accent;
 }
 
 .app-field textview {
@@ -238,9 +239,10 @@ window.autark-app searchentry {
 }
 
 entry.app-search:focus-within,
+searchbar entry:focus-within,
 window.autark-app searchentry:focus-within {
   outline: none;
-  box-shadow: none;
+  box-shadow: 0 0 0 2px @accent;
 }
 
 entry.app-search image,
@@ -368,7 +370,7 @@ window.autark-app.dark .app-group {
 
 .app-group > .app-row {
   min-height: 44px;
-  padding: 0 var(--space-4);
+  padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
@@ -378,7 +380,46 @@ window.autark-app.dark .app-group {
 
 .app-row {
   min-height: 44px;
-  padding: 0 var(--space-4);
+  padding: var(--space-2) var(--space-4);
+}
+
+/* Level bars (disk use): the accent, amber from the "high" offset and red from "full". Storage sets those at 80 %
+   and 90 %. The empty part is the text colour at a third, so it shows on a dark card as well as a light one. */
+
+window.autark-app levelbar trough,
+popover levelbar trough {
+  min-height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: none;
+}
+
+window.autark-app levelbar block,
+popover levelbar block {
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+}
+
+window.autark-app levelbar block.empty,
+popover levelbar block.empty {
+  background-color: alpha(@text, 0.32);
+}
+
+window.autark-app levelbar block.filled,
+popover levelbar block.filled {
+  background-color: @accent;
+}
+
+window.autark-app levelbar block.filled.high,
+popover levelbar block.filled.high {
+  background-color: @warning;
+}
+
+window.autark-app levelbar block.filled.full,
+popover levelbar block.filled.full {
+  background-color: @danger;
 }
 
 /* Sliders */

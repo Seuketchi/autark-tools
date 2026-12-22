@@ -597,6 +597,45 @@ pub struct Palette {
     pub sys_gray: String,
 }
 
+/// The text on a filled accent, and the fill: `on` if it reads at 4.5:1 on `fill`, else white on a fill darkened by
+/// at most a fifth (the accent stays itself), else near-black text on `fill` as it is. So white on Apple's green
+/// (2.2:1) becomes dark text, and white on blue (4.0:1) a slightly deeper blue.
+fn readable_fill(fill: &str, on: &str) -> (String, String) {
+    const READABLE: f64 = 4.5;
+    const DARK: &str = "#1D1D1F";
+    if contrast_ratio(fill, on) >= READABLE {
+        return (fill.to_owned(), on.to_owned());
+    }
+    for percent in 0..=20 {
+        let deeper = mix("#000000", fill, f64::from(percent) / 100.0);
+        if contrast_ratio(&deeper, "#FFFFFF") >= READABLE {
+            return (deeper, "#FFFFFF".to_owned());
+        }
+    }
+    if contrast_ratio(fill, DARK) >= READABLE {
+        return (fill.to_owned(), DARK.to_owned());
+    }
+    (fill.to_owned(), on.to_owned())
+}
+
+/// The relative luminance of a `#RRGGBB` colour (WCAG 2).
+fn luminance(hex: &str) -> f64 {
+    let [r, g, b] = rgb(hex).map(|c| {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// The WCAG 2 contrast ratio of two `#RRGGBB` colours, 1 to 21: text needs 4.5.
+pub fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// `hex` with `alpha`, as `rgba(r, g, b, a)`.
 fn rgba(hex: &str, alpha: f64) -> String {
     let [r, g, b] = channels(hex);
@@ -685,6 +724,8 @@ impl Palette {
             .find(|(name, ..)| *name == accent)
             .copied()
             .unwrap_or(ACCENTS[0]);
+        let (dark_hex, on_dark) = readable_fill(dark_hex, on_dark);
+        let (light_hex, on_light) = readable_fill(light_hex, "#FFFFFF");
         let mut palette = if dark {
             let surface = "#26241F";
             Self {
@@ -694,13 +735,13 @@ impl Palette {
                 border: "#3A3731".into(),
                 text: "#ECE8E1".into(),
                 text2: "#A8A196".into(),
-                text3: "#8A8378".into(),
+                text3: "#989288".into(),
                 heading: "#D9D3C9".into(),
                 faint: "#5C574F".into(),
-                accent: dark_hex.into(),
-                on_accent: on_dark.into(),
-                accent_soft: mix(dark_hex, surface, 0.22),
-                accent_text: mix(dark_hex, "#FFFFFF", 0.82),
+                accent: dark_hex.clone(),
+                on_accent: on_dark,
+                accent_soft: mix(&dark_hex, surface, 0.22),
+                accent_text: mix(&dark_hex, "#FFFFFF", 0.82),
                 wall: "#1F1D19".into(),
                 bar: "rgba(38, 36, 31, 0.78)".into(),
                 raised: "#2E2B26".into(),
@@ -716,8 +757,8 @@ impl Palette {
                 ("#E1EDE6".to_owned(), "#336650".to_owned())
             } else {
                 (
-                    mix(light_hex, "#FFFFFF", 0.14),
-                    mix(light_hex, "#000000", 0.84),
+                    mix(&light_hex, "#FFFFFF", 0.14),
+                    mix(&light_hex, "#000000", 0.84),
                 )
             };
             Self {
@@ -727,18 +768,18 @@ impl Palette {
                 border: "#E2DDD3".into(),
                 text: "#24221E".into(),
                 text2: "#68625A".into(),
-                text3: "#7A736A".into(),
+                text3: "#6F6960".into(),
                 heading: "#3E3A34".into(),
                 faint: "#C9C2B6".into(),
-                accent: light_hex.into(),
-                on_accent: "#FFFFFF".into(),
+                accent: light_hex,
+                on_accent: on_light,
                 accent_soft: soft,
                 accent_text: text,
                 wall: "#E7E1D6".into(),
                 bar: "rgba(255, 253, 249, 0.75)".into(),
                 raised: "#FBFAF7".into(),
-                danger: "#C4503C".into(),
-                warning: "#A9741E".into(),
+                danger: "#B24937".into(),
+                warning: "#8E6119".into(),
                 good: "#336650".into(),
                 shadow: "#463A28".into(),
                 ..Self::system(false)
@@ -755,6 +796,7 @@ impl Palette {
         palette.control_hover = rgba(&palette.text, 0.12);
         palette.track = rgba(&palette.text, 0.12);
         palette.selection_inactive = rgba(&palette.text, 0.08);
+        palette.legible_accent_text(dark);
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#CFC8BD", "#B3AC9F", "#5A554D", "#7D776C")
@@ -788,7 +830,9 @@ impl Palette {
             0.0
         };
         let glass = |hex: &str, alpha: f64| rgba(hex, alpha.max(floor));
-        let accent_hex = if dark { dark_hex } else { light_hex };
+        // The soft shade is mixed from the accent as drawn; the fill under white or dark text may be a shade deeper.
+        let designed = if dark { dark_hex } else { light_hex };
+        let (accent_hex, on_accent) = readable_fill(designed, on_accent);
         // Blue's text shades are measured; the others are mixed the same way.
         let accent_text = match (name, dark) {
             ("blue", false) => "#0062CC".to_owned(),
@@ -797,32 +841,32 @@ impl Palette {
             (_, true) => mix(dark_hex, "#FFFFFF", 0.74),
         };
         let mut palette = if dark {
-            let surface = "#2A2928";
+            let surface = "#2A2A2C";
             let glass_thin = glass("#1E1E1E", 0.34);
             Self {
                 ground: "#1E1E1E".into(),
                 surface: surface.into(),
-                sidebar: "#2C2A28".into(),
+                sidebar: "#2C2C2E".into(),
                 border: "#3D3C3B".into(),
                 text: "#F5F5F7".into(),
                 text2: "#A1A1A6".into(),
-                text3: "#8E8E93".into(),
+                text3: "#98989D".into(),
                 heading: "#E5E5EA".into(),
                 faint: "#48484A".into(),
-                accent: accent_hex.into(),
-                on_accent: on_accent.into(),
-                accent_soft: mix(accent_hex, surface, 0.22),
+                accent: accent_hex.clone(),
+                on_accent,
+                accent_soft: mix(designed, surface, 0.22),
                 accent_text,
                 wall: "#1C1C1E".into(),
                 bar: glass_thin.clone(),
                 raised: "#292929".into(),
-                danger: "#FF4245".into(),
+                danger: "#FF6164".into(),
                 warning: "#FF9230".into(),
                 good: "#30D158".into(),
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#181818", 0.74),
-                glass_thick: glass("#2C2A28", 0.84),
+                glass_thick: glass("#2C2C2E", 0.84),
                 card_on_glass: rgba("#FFFFFF", 0.07),
                 glass_edge: rgba("#FFFFFF", 0.10),
                 glass_line: rgba("#000000", 0.55),
@@ -841,20 +885,20 @@ impl Palette {
                 sidebar: "#E8E8E8".into(),
                 border: "#D8D8D8".into(),
                 text: "#1D1D1F".into(),
-                text2: "#6E6E73".into(),
-                text3: "#8E8E93".into(),
+                text2: "#58585D".into(),
+                text3: "#66666A".into(),
                 heading: "#1D1D1F".into(),
                 faint: "#C7C7CC".into(),
-                accent: accent_hex.into(),
-                on_accent: on_accent.into(),
-                accent_soft: mix(accent_hex, surface, 0.16),
+                accent: accent_hex.clone(),
+                on_accent,
+                accent_soft: mix(designed, surface, 0.16),
                 accent_text,
                 wall: "#D9DEE6".into(),
                 bar: glass_thin.clone(),
                 raised: "#F5F5F7".into(),
-                danger: "#FF383C".into(),
-                warning: "#C76E00".into(),
-                good: "#248A3D".into(),
+                danger: "#C42B2E".into(),
+                warning: "#9B5600".into(),
+                good: "#1F7734".into(),
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#F6F6F6", 0.72),
@@ -869,16 +913,41 @@ impl Palette {
                 ..Self::system(false)
             }
         };
+        palette.legible_accent_text(dark);
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#D1D1D6", "#AEAEB2", "#636366", "#7C7C80")
             } else {
-                ("#48484A", "#636366", "#B5B5BA", "#A1A1A6")
+                ("#3A3A3C", "#55555A", "#B5B5BA", "#A1A1A6")
             };
             (palette.text2, palette.text3, palette.border, palette.faint) =
                 (text2.into(), text3.into(), border.into(), faint.into());
         }
         palette
+    }
+
+    /// Moves `accent_text` toward black (light) or white (dark), a percent at a time, until it reads at 4.5:1 on
+    /// every ground it can sit on and on `accent_soft`: the accent's own shade is only a start, and a light
+    /// accent like yellow or green has no dark-enough shade of itself.
+    fn legible_accent_text(&mut self, dark: bool) {
+        let grounds = [
+            &self.ground,
+            &self.surface,
+            &self.sidebar,
+            &self.raised,
+            &self.accent_soft,
+        ];
+        let toward = if dark { "#FFFFFF" } else { "#000000" };
+        let start = self.accent_text.clone();
+        let reads = |hex: &str| {
+            grounds
+                .iter()
+                .all(|ground| contrast_ratio(hex, ground) >= 4.55)
+        };
+        self.accent_text = (0..=100)
+            .map(|percent| mix(toward, &start, f64::from(percent) / 100.0))
+            .find(|hex| reads(hex))
+            .unwrap_or(start);
     }
 
     /// GTK CSS `@define-color` lines, so stylesheets say `@accent` instead of a hex value.
@@ -1557,7 +1626,11 @@ mod tests {
             (frost.accent.as_str(), frost.font.as_str()),
             ("blue", "Inter")
         );
-        assert_eq!(frost.palette().accent, "#007AFF");
+        assert_eq!(
+            frost.palette().accent,
+            "#0071ED",
+            "blue, a shade deeper for white text"
+        );
         // Said out loud, they stay: sage in Frost is green.
         let said: Theme =
             toml::from_str("look = \"frost\"\naccent = \"sage\"\nfont = \"Geist\"\n").unwrap();
@@ -1653,8 +1726,8 @@ mod tests {
 @define-color accent_bg_color #3F7A5F;
 @define-color accent_fg_color #FFFFFF;
 @define-color accent_color #336650;
-@define-color destructive_bg_color #C4503C;
-@define-color error_bg_color #C4503C;
+@define-color destructive_bg_color #B24937;
+@define-color error_bg_color #B24937;
 
 windowcontrols:not(.autark-controls) button {
   min-width: 28px;
@@ -1674,7 +1747,7 @@ windowcontrols:not(.autark-controls) button:hover {
 }
 
 windowcontrols:not(.autark-controls) button.close:hover {
-  background-color: #C4503C;
+  background-color: #B24937;
   color: #FFFFFF;
 }
 ";
@@ -1754,22 +1827,22 @@ windowcontrols:not(.autark-controls) button.close:hover {
         let dark = Palette::frost(true, "blue", false, true);
         for (name, want_light, want_dark) in [
             ("ground", "#ECECEC", "#1E1E1E"),
-            ("surface", "#FFFFFF", "#2A2928"),
-            ("sidebar", "#E8E8E8", "#2C2A28"),
+            ("surface", "#FFFFFF", "#2A2A2C"),
+            ("sidebar", "#E8E8E8", "#2C2C2E"),
             ("border", "#D8D8D8", "#3D3C3B"),
             ("text", "#1D1D1F", "#F5F5F7"),
-            ("text2", "#6E6E73", "#A1A1A6"),
-            ("text3", "#8E8E93", "#8E8E93"),
+            ("text2", "#58585D", "#A1A1A6"),
+            ("text3", "#66666A", "#98989D"),
             ("heading", "#1D1D1F", "#E5E5EA"),
             ("faint", "#C7C7CC", "#48484A"),
-            ("accent", "#007AFF", "#0A84FF"),
+            ("accent", "#0071ED", "#0975E3"),
             ("on_accent", "#FFFFFF", "#FFFFFF"),
-            ("accent_text", "#0062CC", "#4DA3FF"),
+            ("accent_text", "#0062CC", "#5DABFF"),
             ("wall", "#D9DEE6", "#1C1C1E"),
             ("raised", "#F5F5F7", "#292929"),
-            ("danger", "#FF383C", "#FF4245"),
-            ("warning", "#C76E00", "#FF9230"),
-            ("good", "#248A3D", "#30D158"),
+            ("danger", "#C42B2E", "#FF6164"),
+            ("warning", "#9B5600", "#FF9230"),
+            ("good", "#1F7734", "#30D158"),
             ("shadow", "#000000", "#000000"),
             (
                 "glass_thin",
@@ -1785,7 +1858,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
             (
                 "glass_thick",
                 "rgba(236, 236, 236, 0.84)",
-                "rgba(44, 42, 40, 0.84)",
+                "rgba(44, 44, 46, 0.84)",
             ),
             (
                 "card_on_glass",
@@ -1823,7 +1896,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
         }
         // The soft accent shade is mixed from the surface, as Linen does it.
         assert_eq!(light.accent_soft, mix("#007AFF", "#FFFFFF", 0.16));
-        assert_eq!(dark.accent_soft, mix("#0A84FF", "#2A2928", 0.22));
+        assert_eq!(dark.accent_soft, mix("#0A84FF", "#2A2A2C", 0.22));
     }
 
     #[test]
@@ -1840,13 +1913,13 @@ windowcontrols:not(.autark-controls) button.close:hover {
             assert_eq!(accent(false, linen), accent(false, frost), "{linen}");
             assert_eq!(accent(true, linen), accent(true, frost), "{linen}");
         }
+        // Light accents keep their colour and get dark text; the ones white nearly reads on are a shade deeper.
         assert_eq!(accent(false, "orange"), "#FF8D28");
-        assert_eq!(accent(true, "pink"), "#FF375F");
         assert_eq!(accent(false, "yellow"), "#FFCC00");
-        assert_eq!(accent(false, "graphite"), "#8E8E93");
+        assert_eq!(accent(true, "pink"), "#DE3053");
         assert_eq!(
             accent(false, "nonsense"),
-            "#007AFF",
+            "#0071ED",
             "Frost's own default is blue"
         );
         // Yellow is too light for white text.
@@ -1888,6 +1961,128 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert_ne!(more.text3, plain.text3);
         assert_ne!(more.border, plain.border);
         assert_ne!(more.faint, plain.faint);
+    }
+
+    /// Every look, light and dark, every accent of either palette, with and without more contrast: text reads at
+    /// 4.5:1 on the grounds it sits on, and on the accent (a primary button) and its soft shade.
+    #[test]
+    fn text_reads_at_4_5_in_every_look_mode_and_accent() {
+        const WANTED: f64 = 4.5;
+        let accents: Vec<&str> = ACCENTS
+            .iter()
+            .map(|a| a.0)
+            .chain(FROST_ACCENTS.iter().map(|a| a.0))
+            .collect();
+        let mut failures = Vec::new();
+        for design in [Design::Linen, Design::Frost] {
+            for mode in [Mode::Light, Mode::Dark] {
+                for accent in &accents {
+                    for contrast in [false, true] {
+                        let theme = Theme {
+                            design,
+                            theme: mode,
+                            accent: (*accent).into(),
+                            contrast,
+                            ..Theme::default()
+                        };
+                        let p = theme.palette();
+                        let mut check = |what: &str, fg: &str, bg: &str| {
+                            let ratio = contrast_ratio(fg, bg);
+                            if ratio < WANTED {
+                                failures.push(format!(
+                                    "{design:?} {mode:?} {accent} contrast={contrast}: {what} {fg} on {bg} is {ratio:.2}"
+                                ));
+                            }
+                        };
+                        for (ground_name, ground) in [
+                            ("ground", &p.ground),
+                            ("surface", &p.surface),
+                            ("sidebar", &p.sidebar),
+                            ("raised", &p.raised),
+                        ] {
+                            for (name, text) in [
+                                ("text", &p.text),
+                                ("text2", &p.text2),
+                                ("text3", &p.text3),
+                                ("heading", &p.heading),
+                                ("danger", &p.danger),
+                                ("warning", &p.warning),
+                                ("good", &p.good),
+                                ("accent_text", &p.accent_text),
+                            ] {
+                                check(&format!("{name} on {ground_name}"), text, ground);
+                            }
+                        }
+                        check("on_accent on accent", &p.on_accent, &p.accent);
+                        check("accent_text on accent_soft", &p.accent_text, &p.accent_soft);
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn contrast_ratio_is_wcag() {
+        assert!((contrast_ratio("#000000", "#FFFFFF") - 21.0).abs() < 1e-9);
+        assert!((contrast_ratio("#FFFFFF", "#FFFFFF") - 1.0).abs() < 1e-9);
+        // The case from the field: white on Apple's green.
+        assert!((contrast_ratio("#34C759", "#FFFFFF") - 2.22).abs() < 0.01);
+    }
+
+    /// Light accents get dark text, not white; a nearly-readable one gets a deeper fill; the rest stay as they are.
+    #[test]
+    fn a_light_accent_gets_dark_text_and_a_pale_blue_a_deeper_fill() {
+        let green = Palette::frost(false, "green", false, true);
+        assert_eq!(green.accent, "#34C759", "the green is the green");
+        assert_eq!(green.on_accent, "#1D1D1F");
+        let blue = Palette::frost(false, "blue", false, true);
+        assert_eq!(blue.on_accent, "#FFFFFF");
+        assert_ne!(blue.accent, "#007AFF", "a shade deeper for white text");
+        assert!(contrast_ratio(&blue.accent, "#FFFFFF") >= 4.5);
+        let sage = Palette::linen(false, "sage", false);
+        assert_eq!(sage.accent, "#3F7A5F", "Linen's already read");
+    }
+
+    /// The app sheet's disk bars: the accent, amber (`high`, from 80 %) and red (`full`, from 90 %).
+    #[test]
+    fn the_app_sheet_draws_a_level_bar_in_the_accent_amber_and_red() {
+        let sheet = include_str!("app.css");
+        let block = |class: &str| {
+            let selector = format!("window.autark-app levelbar block{class},");
+            let at = sheet
+                .find(&selector)
+                .unwrap_or_else(|| panic!("no rule for {class}"));
+            let rest = &sheet[at..];
+            rest[..rest.find('}').unwrap()].to_owned()
+        };
+        assert!(block(".filled").contains("background-color: @accent;"));
+        assert!(block(".filled.high").contains("background-color: @warning;"));
+        assert!(block(".filled.full").contains("background-color: @danger;"));
+        assert!(block(".empty").contains("alpha(@text, 0.32)"));
+    }
+
+    /// G26 and V11: a focused search field shows the accent ring, and a row with a note has room above and below.
+    #[test]
+    fn a_focused_search_shows_its_ring_and_a_row_has_room() {
+        let sheet = include_str!("app.css");
+        let rule = |selector: &str| {
+            let at = sheet
+                .find(selector)
+                .unwrap_or_else(|| panic!("no rule {selector}"));
+            let rest = &sheet[at..];
+            rest[..rest.find('}').unwrap()].to_owned()
+        };
+        let focused = rule("entry.app-search:focus-within,");
+        assert!(
+            focused.contains("box-shadow: 0 0 0 2px @accent;"),
+            "{focused}"
+        );
+        assert!(!focused.contains("box-shadow: none"));
+        assert!(
+            rule(".app-group > .app-row {").contains("padding: var(--space-2) var(--space-4);")
+        );
+        assert!(rule("\n.app-row {").contains("padding: var(--space-2) var(--space-4);"));
     }
 
     #[test]
