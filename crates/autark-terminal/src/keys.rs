@@ -1,9 +1,12 @@
 //! The window's shortcuts, all in one table: what is pressed and what it does.
 
+use crate::split::{Axis, Direction};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     NewTab,
-    CloseTab,
+    /// The pane, and the tab with it when it is the only one.
+    Close,
     NewWindow,
     Copy,
     /// The clipboard.
@@ -18,12 +21,20 @@ pub enum Action {
     PreviousTab,
     /// The tab at this place, counted from 0.
     Tab(u32),
+    /// The current pane becomes two along this axis.
+    Split(Axis),
+    /// The keys go to the pane on that side.
+    Focus(Direction),
+    /// A divider beside the pane moves that way.
+    Resize(Direction),
+    /// The current pane takes the whole tab, or gives it back.
+    ZoomPane,
 }
 
 /// Each shortcut as GTK writes it. No key is listed twice.
 pub const SHORTCUTS: &[(&str, Action)] = &[
     ("<Control><Shift>t", Action::NewTab),
-    ("<Control><Shift>w", Action::CloseTab),
+    ("<Control><Shift>w", Action::Close),
     ("<Control><Shift>n", Action::NewWindow),
     ("<Control><Shift>c", Action::Copy),
     ("<Control><Shift>v", Action::Paste),
@@ -47,6 +58,21 @@ pub const SHORTCUTS: &[(&str, Action)] = &[
     ("<Alt>7", Action::Tab(6)),
     ("<Alt>8", Action::Tab(7)),
     ("<Alt>9", Action::Tab(8)),
+    ("<Control><Shift>d", Action::Split(Axis::Across)),
+    ("<Control><Shift>e", Action::Split(Axis::Down)),
+    ("<Control><Alt>Left", Action::Focus(Direction::Left)),
+    ("<Control><Alt>Right", Action::Focus(Direction::Right)),
+    ("<Control><Alt>Up", Action::Focus(Direction::Up)),
+    ("<Control><Alt>Down", Action::Focus(Direction::Down)),
+    ("<Control><Alt><Shift>Left", Action::Resize(Direction::Left)),
+    (
+        "<Control><Alt><Shift>Right",
+        Action::Resize(Direction::Right),
+    ),
+    ("<Control><Alt><Shift>Up", Action::Resize(Direction::Up)),
+    ("<Control><Alt><Shift>Down", Action::Resize(Direction::Down)),
+    ("<Control><Shift>Return", Action::ZoomPane),
+    ("<Control><Shift>KP_Enter", Action::ZoomPane),
 ];
 
 #[cfg(test)]

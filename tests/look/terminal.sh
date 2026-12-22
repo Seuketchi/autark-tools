@@ -71,15 +71,12 @@ keys '<ctrl> <shift> KEY_T'
 second=$(run tty tty-second)
 [ "$second" != "$first" ] || fail "Ctrl+Shift+T: still typing at $first"
 
-# Switching tabs from the keyboard leaves the focus on the tab, so a click in the middle of the terminal (the screen is
-# 1280x800 and the window is centred on it) gives it back before typing.
+# Switching tabs from the keyboard gives the keys to the shell that comes to the front.
 keys '<ctrl> KEY_PAGEUP'
-wf click 640 400
 got=$(run tty tty-back)
 [ "$got" = "$first" ] || fail "Ctrl+PageUp: typing at $got, not $first"
 
 keys '<alt> KEY_2'
-wf click 640 400
 got=$(run tty tty-two)
 [ "$got" = "$second" ] || fail "Alt+2: typing at $got, not $second"
 

@@ -1,5 +1,7 @@
 //! Terminal: tabs of VTE terminals in the Linen look, with a check on pastes that could do damage. Ctrl+Shift+T
-//! opens a tab (in the folder the current one is in), Ctrl+Shift+N a window, Ctrl+Shift+W closes a tab, Ctrl+Shift+C and
+//! opens a tab (in the folder the current one is in), Ctrl+Shift+N a window, Ctrl+Shift+D and E split a pane side by
+//! side or one above the other, Ctrl+Alt+arrows move between panes and with Shift resize them, Ctrl+Shift+Enter gives a
+//! pane the whole tab, Ctrl+Shift+W closes a pane (the tab, when it is the only one), Ctrl+Shift+C and
 //! Ctrl+Shift+V copy and paste, Ctrl+Shift+F searches, Ctrl+plus, minus and 0 zoom. `autark-terminal [folder]` opens
 //! in that folder, and `-e command…` runs that command in place of the shell. A right-click opens a menu. Closing a tab or a
 //! window with a program running in it asks first, and closing ends what ran in it. Dark mode and the accent follow `theme.toml`; the terminal's own font, colours and cursor are in
@@ -10,6 +12,7 @@ mod colors;
 mod config;
 mod keys;
 mod pane;
+mod split;
 mod tab;
 mod window;
 
