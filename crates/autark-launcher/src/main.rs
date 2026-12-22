@@ -464,7 +464,8 @@ impl Launcher {
 
     /// Takes what the clipboard thread handed over: a batch, of which only the latest copy is cleaned (an older one
     /// is no longer on the clipboard). A copy the clipboard is cleared of soon after is forgotten; one held when its app
-    /// closes, or when the clipboard empties later (most likely for that reason too), is put back on it from the history.
+    /// closes is put back on it from the history, as is one that goes later without a word on why. One that is cleared
+    /// while its app is open is not.
     fn take_copies(self: &Rc<Self>) {
         let batch = self
             .copies
