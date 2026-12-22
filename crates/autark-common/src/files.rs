@@ -2,6 +2,7 @@
 //! moving whole trees (with progress, cancel and no hang on a FIFO), and the freedesktop Trash
 //! (so files trashed here show up in any other app's Trash, and the other way round).
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -107,6 +108,31 @@ pub fn free_name_os(dir: &Path, name: &OsStr) -> PathBuf {
         })
         .find(|path| path.symlink_metadata().is_err())
         .expect("an endless range")
+}
+
+/// [`free_name_os`] for several files that are all to be made in `dir`: a free path for each of `names`, in order, and
+/// none of them twice.
+pub fn free_names(dir: &Path, names: &[OsString]) -> Vec<PathBuf> {
+    let mut given: HashSet<PathBuf> = HashSet::new();
+    // The number to try next for a name that came before, so that thousands of one name don't each count from 1.
+    let mut next: HashMap<&OsStr, u32> = HashMap::new();
+    names
+        .iter()
+        .map(|name| {
+            let n = next.entry(name).or_insert(1);
+            loop {
+                let path = if *n == 1 {
+                    dir.join(name)
+                } else {
+                    dir.join(numbered(name, *n))
+                };
+                *n += 1;
+                if path.symlink_metadata().is_err() && given.insert(path.clone()) {
+                    return path;
+                }
+            }
+        })
+        .collect()
 }
 
 /// "name 2.ext", as `free_name` numbers; a `.tar.gz` counts as one extension.

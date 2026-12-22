@@ -14,6 +14,8 @@
 //!
 //! Nothing a pick does is remembered: `files.toml` stays as Files left it.
 
+pub mod proto;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
