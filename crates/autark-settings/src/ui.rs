@@ -63,6 +63,8 @@ impl Slot<gtk::DropDown> {
 /// [`row`] names the control at its end after the row, so this is for what neither covers.
 pub fn name(widget: &(impl IsA<gtk::Accessible> + IsA<gtk::Widget>), label: &str) {
     widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    // GTK labels a button by its words, and a dropdown by its choice, and reads that before the name.
+    widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
     widget.add_css_class(NAMED);
 }
 
@@ -972,6 +974,20 @@ mod tests {
                         words_before(&widget)
                     ));
                 }
+                // GTK reads LABELLED_BY before the name, so a named widget must have none.
+                if widget.has_css_class(super::super::NAMED)
+                    && gtk::test_accessible_has_relation(
+                        &widget,
+                        gtk::AccessibleRelation::LabelledBy,
+                    )
+                {
+                    found.push(format!(
+                        "{} keeps LABELLED_BY over its name, .{} after {:?}",
+                        widget.type_().name(),
+                        widget.css_classes().join("."),
+                        words_before(&widget)
+                    ));
+                }
                 if is_whole(&widget) {
                     continue;
                 }
@@ -1029,6 +1045,13 @@ mod tests {
         );
         gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
         crate::load_css();
+        // A button's words are its LABELLED_BY, which would be read instead of the name.
+        let worded = gtk::Button::with_label("Forget");
+        super::name(&worded, "Forget Home");
+        assert!(
+            !gtk::test_accessible_has_relation(&worded, gtk::AccessibleRelation::LabelledBy),
+            "a named button is still labelled by its own words"
+        );
         let app = gtk::Application::builder()
             .application_id("org.autark.SettingsTreeTest")
             .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)

@@ -324,7 +324,7 @@ fn show(body: &gtk::Box, status: &gtk::Label, loaded: &Loaded) {
         };
         let apply = ui::button(&label, {
             let (body, status, missing) = (body.clone(), status.clone(), missing.clone());
-            move |button| change(button, "install", &missing, &body, &status)
+            move |button| change(button, None, "install", &missing, &body, &status)
         });
         apply.set_sensitive(can_change && !missing.is_empty());
         let note = preset.says(&loaded.features);
@@ -367,10 +367,12 @@ fn feature_row(
         let called = title.to_owned();
         move |button| {
             if verb == "install" {
-                return change(button, verb, std::slice::from_ref(&name), &body, &status);
+                let names = std::slice::from_ref(&name);
+                return change(button, Some(&called), verb, names, &body, &status);
             }
             let (from, name, body, status) =
                 (button.clone(), name.clone(), body.clone(), status.clone());
+            let title = called.clone();
             privileged::confirm(
                 button,
                 &format!("Remove {called}?"),
@@ -378,7 +380,7 @@ fn feature_row(
                     "This takes the {name} package off this laptop. You can install it again here."
                 ),
                 "Remove",
-                move || change(&from, verb, &[name], &body, &status),
+                move || change(&from, Some(&title), verb, &[name], &body, &status),
             );
         }
     });
@@ -397,20 +399,26 @@ fn feature_row(
     )
 }
 
-/// Installs or removes `names` through the helper, then reads the list again.
+/// Installs or removes `names` through the helper, then reads the list again. `called` is the feature a named button
+/// is about, so its name follows its words.
 fn change(
     button: &gtk::Button,
+    called: Option<&str>,
     verb: &'static str,
     names: &[String],
     body: &gtk::Box,
     status: &gtk::Label,
 ) {
     button.set_sensitive(false);
-    button.set_label(if verb == "install" {
-        "Installing…"
+    let doing = if verb == "install" {
+        "Installing"
     } else {
-        "Removing…"
-    });
+        "Removing"
+    };
+    button.set_label(&format!("{doing}…"));
+    if let Some(called) = called {
+        ui::name(button, &format!("{doing} {called}"));
+    }
     let (body, status) = (body.clone(), status.clone());
     let parent = button.root().and_downcast::<gtk::Window>();
     let reason = format!("{verb} {}", names.join(", "));
