@@ -522,30 +522,46 @@ pub fn texture(image: &Image) -> gdk::MemoryTexture {
     )
 }
 
-/// Puts `png` where the options say: saved in `folder`, and, if `first`, on the clipboard. Where it was saved, and
-/// what went wrong.
+/// Where a picture went.
+#[derive(Debug, Default, PartialEq)]
+struct Stored {
+    saved: Option<PathBuf>,
+    copied: bool,
+}
+
+impl Stored {
+    /// Whether there is anything for a thumbnail to say: it says "saved" or "copied", so it is not shown for a picture
+    /// that is in neither place. The notice says why it isn't.
+    fn anywhere(&self) -> bool {
+        self.saved.is_some() || self.copied
+    }
+}
+
+/// Puts `png` where the options say: saved in `folder`, and, if `first`, on the clipboard through `copy`. Where it
+/// went, and what went wrong.
 fn store(
     png: Vec<u8>,
     folder: &Path,
     name: &str,
     options: &Options,
     first: bool,
-) -> (Option<PathBuf>, Vec<Problem>) {
-    let mut saved = None;
+    copy: impl FnOnce(Vec<u8>) -> Result<(), String>,
+) -> (Stored, Vec<Problem>) {
+    let mut stored = Stored::default();
     let mut problems = Vec::new();
     if options.save_to.folder() {
         match save_png(folder, name, &png) {
-            Ok(path) => saved = Some(path),
+            Ok(path) => stored.saved = Some(path),
             Err(why) => problems.push(("Screenshot not saved", why)),
         }
     }
     if first && options.save_to.clipboard() {
-        match clipboard::serve(png) {
-            Ok(serving) => CLIPBOARD.set(Some(serving)),
-            Err(error) => problems.push(("Screenshot not copied", error.to_string())),
+        match copy(png) {
+            Ok(()) => stored.copied = true,
+            Err(error) => problems.push(("Screenshot not copied", error)),
         }
     }
-    (saved, problems)
+    (stored, problems)
 }
 
 /// Saves, copies and shows one picture as the options say, and returns what went wrong, for `report`. Only the first
@@ -558,16 +574,17 @@ fn deliver(app: &gtk::Application, image: &Image, options: &Options, first: bool
     let name = glib::DateTime::now_local()
         .map(|now| options::file_name(&now))
         .unwrap_or_else(|_| "Screenshot.png".to_owned());
-    let (saved, problems) = store(
+    let (stored, problems) = store(
         texture.save_to_png_bytes().to_vec(),
         &options::folder(),
         &name,
         options,
         first,
+        |png| clipboard::serve(png).map(|serving| CLIPBOARD.set(Some(serving))),
     );
-    if options.thumbnail && (saved.is_some() || options.save_to.clipboard()) {
-        thumb::show(app, &texture, saved);
-    } else if let Some(path) = saved {
+    if options.thumbnail && stored.anywhere() {
+        thumb::show(app, &texture, stored.saved);
+    } else if let Some(path) = stored.saved {
         println!("{}", path.display());
     }
     problems
@@ -576,11 +593,12 @@ fn deliver(app: &gtk::Application, image: &Image, options: &Options, first: bool
 #[cfg(test)]
 mod tests {
     use std::io::{Error, ErrorKind};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use super::*;
+    use crate::options::SaveTo;
 
     const NOTIFICATIONS: &str = r#"<node><interface name="org.freedesktop.Notifications">
         <method name="Notify">
@@ -595,25 +613,42 @@ mod tests {
         client: gio::DBusConnection,
         notices: mpsc::Receiver<(String, String)>,
         stop: Arc<AtomicBool>,
+        serving: Option<std::thread::JoinHandle<()>>,
+        /// Holds the server's socket and nothing else.
+        dir: PathBuf,
     }
 
     impl Drop for Daemon {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
+            if let Some(serving) = self.serving.take() {
+                let _ = serving.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
     impl Daemon {
         fn start() -> Self {
+            // In /tmp and not in $TMPDIR: a socket's path is limited to 108 bytes.
+            static STARTED: AtomicU32 = AtomicU32::new(0);
+            let dir = PathBuf::from(format!(
+                "/tmp/autark-shot-bus-{}-{}",
+                std::process::id(),
+                STARTED.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let address = format!("unix:tmpdir={}", dir.display());
             let (address_tx, address_rx) = mpsc::channel();
             let (notice_tx, notices) = mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
             let stopping = stop.clone();
-            std::thread::spawn(move || {
+            let serving = std::thread::spawn(move || {
                 let context = glib::MainContext::new();
                 let _ = context.with_thread_default(|| {
                     let server = gio::DBusServer::new_sync(
-                        "unix:tmpdir=/tmp",
+                        &address,
                         gio::DBusServerFlags::AUTHENTICATION_ALLOW_ANONYMOUS,
                         &gio::dbus_generate_guid(),
                         None,
@@ -660,7 +695,7 @@ mod tests {
                         context.iteration(false);
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    drop(server);
+                    server.stop();
                 });
             });
             let address = address_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -675,6 +710,8 @@ mod tests {
                 client,
                 notices,
                 stop,
+                serving: Some(serving),
+                dir,
             }
         }
 
@@ -711,14 +748,15 @@ mod tests {
         // Two outputs, as `autark-shot screen` delivers them: only the first goes on the clipboard.
         let mut problems = Vec::new();
         for first in [true, false] {
-            let (saved, found) = store(
+            let (stored, found) = store(
                 b"png".to_vec(),
                 &blocked.join("more"),
                 "S.png",
                 &options,
                 first,
+                |_| panic!("the clipboard was not asked for"),
             );
-            assert_eq!(saved, None);
+            assert!(!stored.anywhere());
             problems.extend(found);
         }
         assert_eq!(problems.len(), 2);
@@ -732,6 +770,41 @@ mod tests {
         // Nothing wrong, nothing said.
         report_with(&[], |summary, body| daemon.say(summary, body));
         assert!(daemon.nothing_more());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_picture_that_was_saved_or_copied_has_a_thumbnail() {
+        let dir = scratch("copy");
+        let put = |save_to, first, copy: Result<(), String>| {
+            let options = Options {
+                save_to,
+                ..Options::default()
+            };
+            store(b"png".to_vec(), &dir, "S.png", &options, first, |_| copy)
+        };
+        let failed = || Err("no clipboard".to_owned());
+
+        let (stored, problems) = put(SaveTo::Clipboard, true, Ok(()));
+        assert!(stored.copied && stored.anywhere());
+        assert_eq!(problems, []);
+        // The copy failed: the notice says so, and no thumbnail says "copied".
+        let (stored, problems) = put(SaveTo::Clipboard, true, failed());
+        assert_eq!(stored, Stored::default());
+        assert!(!stored.anywhere());
+        assert_eq!(
+            problems,
+            [("Screenshot not copied", "no clipboard".to_owned())]
+        );
+        // A second output is never copied, so it isn't called copied either.
+        let (stored, problems) = put(SaveTo::Clipboard, false, Ok(()));
+        assert!(!stored.anywhere());
+        assert_eq!(problems, []);
+        // Saved though not copied: the thumbnail is of the file.
+        let (stored, problems) = put(SaveTo::Both, true, failed());
+        assert_eq!(stored.saved, Some(dir.join("S.png")));
+        assert!(stored.anywhere() && !stored.copied);
+        assert_eq!(problems.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
