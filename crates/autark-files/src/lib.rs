@@ -52,7 +52,12 @@ macro_rules! sheets {
         const CSS: &str = concat!($(include_str!($path)),+);
     };
 }
-sheets!("files.css", "css/quicklook.css", "css/progress.css");
+sheets!(
+    "files.css",
+    "css/quicklook.css",
+    "css/progress.css",
+    "css/picker.css"
+);
 
 /// What every window shares.
 pub struct App {

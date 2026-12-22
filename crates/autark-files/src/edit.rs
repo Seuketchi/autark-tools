@@ -100,6 +100,7 @@ impl Default for Part {
     fn default() -> Self {
         let rename_entry = gtk::Entry::new();
         rename_entry.set_width_chars(24);
+        rename_entry.update_property(&[gtk::accessible::Property::Label("Name")]);
         let rename = gtk::Popover::builder().child(&rename_entry).build();
         Self {
             history: Default::default(),

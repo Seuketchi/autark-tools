@@ -471,6 +471,11 @@ impl Empty {
         }
     }
 
+    /// Says something else than `show` chose, when more is known about why nothing is listed.
+    pub fn retitle(&self, title: &str) {
+        self.title.set_label(title);
+    }
+
     /// Shows what an empty `location` means, or nothing when `count` rows are listed.
     pub fn show(&self, location: &Location, searching: bool, count: u32) {
         if count > 0 {
@@ -850,6 +855,7 @@ pub fn start_rename(
         .max_width_chars(if is_list(win) { 40 } else { 16 })
         .build();
     field.add_css_class("rename");
+    field.update_property(&[gtk::accessible::Property::Label("Name")]);
     if !is_list(win) {
         EditableExt::set_alignment(&field, 0.5);
     }
