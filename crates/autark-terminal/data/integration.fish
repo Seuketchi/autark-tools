@@ -3,6 +3,7 @@
 
 if status is-interactive; and not set -q __autark_n
     set -g __autark_n 0
+    set -g __autark_prompts 0
 
     function __autark_started --on-event fish_preexec
         set -g __autark_n (math $__autark_n + 1)
@@ -24,7 +25,9 @@ if status is-interactive; and not set -q __autark_n
             # Before anything else, so that your prompt sees your command's $status and $pipestatus.
             set -l shown (__autark_users_prompt | string collect)
             printf '\e]133;L\a\e]133;A\a%s\e]133;B\a' $shown
-            printf '\e]666;vte.ext.autark.prompt=%s\e\x5c' (count (string split \n -- $shown))
+            # Its number, one more each time it is drawn, and how many lines it has.
+            set -g __autark_prompts (math $__autark_prompts + 1)
+            printf '\e]666;vte.ext.autark.prompt=%s\e\x5c' (math "$__autark_prompts * 256 + "(count (string split \n -- $shown)))
         end
     end
 end

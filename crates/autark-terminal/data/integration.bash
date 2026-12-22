@@ -1,9 +1,9 @@
 # Autark Terminal's shell integration for bash. Terminal starts bash with `--rcfile` on this file, which bash reads in
 # place of ~/.bashrc, so that comes first. No file of yours is changed.
 #
-# It tells the terminal three things: that a command starts and its number, how the last one ended, and how tall the
-# prompt is. Each goes as a custom "termprop" of VTE's (OSC 666), which the app can read; the FinalTerm marks (OSC 133)
-# go out too, for VTE's own use.
+# It tells the terminal three things: that a command starts and its number, how the last one ended, and, for each
+# prompt, its number and how tall it is. Each goes as a custom "termprop" of VTE's (OSC 666), which the app can read;
+# the FinalTerm marks (OSC 133) go out too, for VTE's own use.
 # VTE drops an OSC 666 that ends in BEL, so those end in ESC \ (the standard string terminator).
 
 # What the terminal itself put in PROMPT_COMMAND (the window title), before your ~/.bashrc adds to it or replaces it.
@@ -31,23 +31,30 @@ if [[ -z ${__autark_n-} ]] && ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501
         __autark_n=$((__autark_n + 1))
         PS0=${PS0-}
         PS0=${PS0#"$__autark_ps0"}
-        __autark_ps0='\e]133;C\a\e]666;vte.ext.autark.preexec='$__autark_n'\e\\'
+        # This ends in the BEL: what follows it in PS0 is someone else's, and a backslash at the end of ours, as ESC \
+        # has, would take the \$ of a \$( ) there for a literal one.
+        __autark_ps0='\e]666;vte.ext.autark.preexec='$__autark_n'\e\\\e]133;C\a'
         PS0=$__autark_ps0$PS0
-        [[ ${PS1-} == *'133;A'* ]] || PS1='\[\e]133;A\a\]'${PS1-}'\[\e]133;B\a\]'
+        # The marks around your PS1, afresh: a prompt tool sets it anew each time, another only adds to it.
+        PS1=${PS1-}
+        PS1=${PS1//'\[\e]133;A\a\]'/}
+        PS1=${PS1//"${__autark_end-}"/}
         # The newlines in PS1, written as such or as \n. One that a command in PS1 prints isn't seen.
         lines=${PS1//'\n'/$'\n'}
         lines=${lines//[!$'\n']/}
-        printf '\e]666;vte.ext.autark.prompt=%s\e\\' "$((${#lines} + 1))"
+        # The prompt says this of itself, each time it is drawn: the cursor is then on the line typed at.
+        __autark_end='\[\e]666;vte.ext.autark.prompt='$((__autark_n * 256 + (${#lines} + 1) % 256))'\e\\\e]133;B\a\]'
+        PS1='\[\e]133;A\a\]'$PS1$__autark_end
         return "$status"
     }
 
     # What you put after the title gets an entry of its own, or it would see the title's status for your command's.
     __autark_rest=${PROMPT_COMMAND-}
+    __autark_title=
     if [[ -n $__autark_given && $__autark_rest == "$__autark_given"[\;$'\n']* ]]; then
+        __autark_title=$__autark_given
         __autark_rest=${__autark_rest#"$__autark_given"}
         while [[ $__autark_rest == [\;$' \t\n']* ]]; do __autark_rest=${__autark_rest:1}; done
-    else
-        __autark_given=
     fi
 
     if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
@@ -58,11 +65,11 @@ if [[ -z ${__autark_n-} ]] && ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501
         __autark_first=__autark_pre
         __autark_last=__autark_post
         PROMPT_COMMAND=$'${__autark_first-}\n'${PROMPT_COMMAND-}$'\n${__autark_last-}'
-    elif [[ -n $__autark_given ]]; then
-        PROMPT_COMMAND=(__autark_pre "$__autark_given" "$__autark_rest" __autark_post)
+    elif [[ -n $__autark_title ]]; then
+        PROMPT_COMMAND=(__autark_pre "$__autark_title" "$__autark_rest" __autark_post)
     else
         PROMPT_COMMAND=(__autark_pre "$__autark_rest" __autark_post)
     fi
-    unset __autark_rest
+    unset __autark_rest __autark_title
 fi
 unset __autark_given

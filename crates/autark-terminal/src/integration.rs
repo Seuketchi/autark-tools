@@ -185,7 +185,7 @@ fn said(started: Option<u64>, finished: Option<u64>, prompt: Option<u64>) -> Sai
     Said {
         started,
         finished: finished.map(|both| (both / 256, (both % 256) as u8)),
-        prompt: prompt.and_then(|lines| u32::try_from(lines).ok()),
+        prompt: prompt.map(|both| (both / 256, (both % 256) as u32)),
     }
 }
 
@@ -311,11 +311,11 @@ mod tests {
     #[test]
     fn a_commands_end_is_read_with_its_number() {
         assert_eq!(
-            said(None, Some(3 * 256 + 130), Some(2)),
+            said(None, Some(3 * 256 + 130), Some(4 * 256 + 2)),
             Said {
                 started: None,
                 finished: Some((3, 130)),
-                prompt: Some(2),
+                prompt: Some((4, 2)),
             }
         );
         assert_eq!(said(None, None, None), Said::default());
@@ -388,22 +388,17 @@ mod tests {
             termprop(FINISHED),
             termprop(PROMPT),
         ];
-        // bash writes A and B as prompt escapes in PS1, and C in PS0.
-        for mark in [
-            "'\\[\\e]133;A\\a\\]'",
-            "'\\[\\e]133;B\\a\\]'",
-            "'\\e]133;C\\a",
+        // bash writes A, B and the prompt's height as prompt escapes in PS1, and C and the command's number in PS0.
+        for part in [
+            r"'\[\e]133;A\a\]'",
+            r#"'\[\e]666;vte.ext.autark.prompt='$((__autark_n * 256 + (${#lines} + 1) % 256))'\e\\\e]133;B\a\]'"#,
+            // Ended by the BEL: a backslash last would take the `$` of whatever PS0 holds next for a literal one.
+            r#"'\e]666;vte.ext.autark.preexec='$__autark_n'\e\\\e]133;C\a'"#,
         ] {
-            assert!(BASH.contains(mark), "{mark}");
+            assert!(BASH.contains(part), "{part}");
         }
-        let preexec = format!("\\e]666;{}=", STARTED.to_str().expect("text"));
-        assert!(BASH.contains(&preexec));
-        assert!(
-            BASH.contains("$__autark_n'\\e\\\\'"),
-            "PS0's ends with ESC \\ too"
-        );
         let bash: Vec<String> = sent(BASH);
-        for one in [&wanted[1], &wanted[2], &wanted[4], &wanted[5]] {
+        for one in [&wanted[1], &wanted[2], &wanted[4]] {
             assert!(bash.contains(one), "bash: {one:?} not in {bash:?}");
         }
         wanted.extend(["\x1b]133;A\x07".to_owned(), "\x1b]133;B\x07".to_owned()]);
@@ -447,7 +442,9 @@ mod tests {
         window.set_default_size(800, 500);
         window.set_child(Some(&terminal));
         window.present();
-        until("the first prompt", || text(&terminal).contains("$ "));
+        until("the first prompt", || {
+            marks_of(&terminal).is_some_and(|marks| marks.borrow().heard())
+        });
         settled();
         (window, terminal)
     }
@@ -524,12 +521,143 @@ mod tests {
         terminal.feed_child(b"PS1='in> ' bash --norc -u\r");
         until("the inner shell", || text(&terminal).contains("\nin> "));
         settled();
+        // With no hook of the user's, the title's still reaches it.
+        terminal.feed_child(b"[[ $PROMPT_COMMAND == *__autark_home* ]] && echo has-$((1 + 1))\r");
+        until("the title hook", || text(&terminal).contains("\nhas-2\n"));
+        settled();
         terminal.feed_child(b"echo inner-$((1 + 1))\r");
         until("its answer", || text(&terminal).contains("\ninner-2\n"));
         settled();
         assert!(!text(&terminal).contains("unbound"), "{}", text(&terminal));
         terminal.feed_child(b"exit\r");
         until("back", || all(&terminal).iter().any(|m| m.took.is_some()));
+        window.destroy();
+    }
+
+    /// Copies the last output over a sentinel, and says what the clipboard then holds.
+    fn copied(terminal: &Terminal) -> String {
+        terminal.clipboard().set_text("as it was");
+        terminal
+            .activate_action("shell.copy-output", None)
+            .expect("an action");
+        clipboard(terminal)
+    }
+
+    /// Prompt tools as bash-preexec, atuin and starship set bash up: a PS0 of their own after and before ours, hooks added
+    /// after the first prompt and a PS1 of two lines set afresh at each. `AUTARK_TEST_BASHRC` names a ~/.bashrc with the
+    /// real ones, to run this with them.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn prompt_tools_print_nothing_extra_and_their_commands_are_marked() {
+        const AS_THEY_DO: &str = r#"
+PS0='${TOOK:$((TOOK=1,0)):0}$(:)'
+__install() {
+    PS0=${PS0-}'$(echo -n)'
+    PROMPT_COMMAND[0]=$'__precmd\n'${PROMPT_COMMAND[0]}
+    PROMPT_COMMAND+=(:)
+    unset -f __install
+}
+# Like bash-preexec's own, it hands the status on to what comes after it.
+__precmd() {
+    local last=$?
+    PS1=$'\n$ '
+    return "$last"
+}
+PROMPT_COMMAND='[[ $(type -t __install) != function ]] || __install'
+PS1='$ '
+"#;
+        let real = std::env::var("AUTARK_TEST_BASHRC")
+            .ok()
+            .filter(|path| !path.is_empty())
+            .map(|path| std::fs::read_to_string(path).expect("the rc named"));
+        let (window, terminal) = shell(real.as_deref().unwrap_or(AS_THEY_DO));
+        for command in ["echo SECRET", "false", "false | true", "seq 3"] {
+            run(&terminal, command);
+        }
+        let statuses: Vec<Option<u8>> = all(&terminal).iter().map(|m| m.status).collect();
+        assert_eq!(statuses, [0, 1, 0, 0].map(Some), "{}", text(&terminal));
+        assert_eq!(copied(&terminal), "1\n2\n3\n", "{}", text(&terminal));
+        for junk in ["TOOK", "STARSHIP", "__bp", "echo -n", "$("] {
+            assert!(!text(&terminal).contains(junk), "{}", text(&terminal));
+        }
+        if real.as_deref().is_some_and(|rc| rc.contains("atuin init")) {
+            // atuin's search runs what Enter picks in it: nothing of before may come with it. Once the screen has
+            // scrolled, the rows it draws on are ones that held output.
+            run(&terminal, "seq 200");
+            run(&terminal, "echo SECRET");
+            // Ctrl+R, then Up.
+            for key in ["\x12", "\x1b[A"] {
+                terminal.feed_child(key.as_bytes());
+                until("atuin's search", || text(&terminal).contains("GLOBAL"));
+                settled();
+                terminal.feed_child(b"seq 3");
+                settled();
+                let ended = all(&terminal).iter().filter(|m| m.took.is_some()).count();
+                terminal.feed_child(b"\r");
+                until("the command picked", || {
+                    all(&terminal).iter().filter(|m| m.took.is_some()).count() > ended
+                });
+                settled();
+                let picked = copied(&terminal);
+                assert!(
+                    picked == "as it was" || picked == "1\n2\n3\n",
+                    "{picked:?}: {}",
+                    text(&terminal)
+                );
+                eprintln!("after atuin's search: {picked:?}");
+                run(&terminal, "echo after");
+                assert_eq!(copied(&terminal), "after\n", "{}", text(&terminal));
+            }
+        }
+        window.destroy();
+    }
+
+    /// A search on a key, reading Enter itself and then running what it put on the line, as atuin's does: below the
+    /// prompt on Ctrl+T, on the other screen on Ctrl+Y.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn an_enter_read_by_a_key_bindings_search_never_copies_what_came_before() {
+        const RC: &str = r#"
+PS1='$ '
+__below() {
+    printf '\n> an older command\n  search: '
+    IFS= read -rsn1 _ </dev/tty
+    printf '\r\e[2K\e[A\e[2K\e[A'
+    READLINE_LINE=false
+}
+__away() {
+    printf '\e[?1049h\e[H\n\n\n  search: '
+    IFS= read -rsn1 _ </dev/tty
+    printf '\e[?1049l'
+    READLINE_LINE=false
+}
+bind -x '"\C-x\C-b": __below'
+bind -x '"\C-x\C-a": __away'
+bind '"\C-t": "\C-x\C-b\C-m"'
+bind '"\C-y": "\C-x\C-a\C-m"'
+"#;
+        let (window, terminal) = shell(RC);
+        run(&terminal, "seq 200");
+        run(&terminal, "echo SECRET");
+        for (at, key) in ["\x14", "\x19"].into_iter().enumerate() {
+            terminal.feed_child(key.as_bytes());
+            until("the search", || text(&terminal).contains("search: "));
+            settled();
+            let ended = all(&terminal).iter().filter(|m| m.took.is_some()).count();
+            terminal.feed_child(b"\r");
+            until("the command picked", || {
+                all(&terminal).iter().filter(|m| m.took.is_some()).count() > ended
+            });
+            settled();
+            assert_eq!(copied(&terminal), "as it was", "{}", text(&terminal));
+            let failed = all(&terminal)
+                .iter()
+                .filter(|m| m.status == Some(1))
+                .count();
+            assert_eq!(failed, at + 1, "{}", text(&terminal));
+            run(&terminal, "echo x");
+            assert_eq!(copied(&terminal), "x\n", "{}", text(&terminal));
+        }
         window.destroy();
     }
 

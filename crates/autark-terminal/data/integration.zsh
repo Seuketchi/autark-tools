@@ -16,7 +16,7 @@ fi
 [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
 
 if [[ -o interactive ]]; then
-    typeset -g __autark_n=0
+    typeset -g __autark_n=0 __autark_start= __autark_end=
 
     __autark_started() {
         printf '\e]133;C\a\e]666;vte.ext.autark.preexec=%s\e\\' "$__autark_n"
@@ -30,15 +30,16 @@ if [[ -o interactive ]]; then
     }
 
     __autark_post() {
-        local last=$? from to lines
+        local last=$? lines
         __autark_n=$((__autark_n + 1))
-        if [[ $PS1 != *'133;A'* ]]; then
-            from=$(printf '\e]133;A\a')
-            to=$(printf '\e]133;B\a')
-            PS1="%{$from%}$PS1%{$to%}"
-        fi
+        # The marks around your PS1, afresh.
+        [[ -n $__autark_start ]] && PS1=${PS1//"$__autark_start"/}
+        [[ -n $__autark_end ]] && PS1=${PS1//"$__autark_end"/}
         lines=${PS1//[^$'\n']/}
-        printf '\e]666;vte.ext.autark.prompt=%s\e\\' "$((${#lines} + 1))"
+        # The prompt says this of itself, each time it is drawn: the cursor is then on the line typed at.
+        __autark_start="%{$(printf '\e]133;A\a')%}"
+        __autark_end="%{$(printf '\e]666;vte.ext.autark.prompt=%s\e\\\e]133;B\a' "$((__autark_n * 256 + (${#lines} + 1) % 256))")%}"
+        PS1=$__autark_start$PS1$__autark_end
         return $last
     }
 

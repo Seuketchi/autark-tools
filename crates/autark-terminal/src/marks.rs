@@ -28,8 +28,8 @@ pub struct Said {
     pub started: Option<u64>,
     /// A command ended: its number and exit status.
     pub finished: Option<(u64, u8)>,
-    /// A prompt, this many lines tall, is shown or about to be.
-    pub prompt: Option<u32>,
+    /// A prompt is drawn: its number, the same each time it is drawn again, and how many lines tall it is.
+    pub prompt: Option<(u64, u32)>,
 }
 
 /// A command to show beside its row.
@@ -92,32 +92,33 @@ pub struct Marks {
     running: Option<u64>,
     /// How tall the prompt that is up is; 0 before the shell has shown one.
     prompt: u32,
+    /// The line that prompt left the cursor on: where the command is typed.
+    command_line: Option<i64>,
+    /// Enter was pressed at this prompt, though not on that line.
+    elsewhere: bool,
+    /// The number of that prompt.
+    drawn: Option<u64>,
     columns: i64,
 }
 
 impl Marks {
     /// Enter was pressed. At a prompt that notes where; while a command runs it is that command's business.
+    ///
+    /// The first Enter of a command counts only on the line the prompt left the cursor on. A key binding's search reads
+    /// Enter too, on rows of its own or on the other screen, and what is there says nothing of where the command's
+    /// output will start: so nothing here changes what is known.
     pub fn enter(&mut self, rows: &impl Rows) {
         self.sync(rows);
         if self.prompt == 0 || self.running.is_some() {
             return;
         }
-        self.reread(rows);
         let row = start(rows, rows.cursor().1);
-        let line = match (&self.anchor, self.line_of(rows, row)) {
-            (None, _) => 0,
-            (Some(_), Some(line)) => line,
-            // What was marked has gone from the terminal: cleared away, or out of the scrollback.
-            (Some(anchor), None) => {
-                let line = anchor.line + 1;
-                self.commands.clear();
-                self.entered = None;
-                line
-            }
-        };
-        match &mut self.entered {
-            Some((_, last)) => *last = line,
-            None => {
+        let line = self.line_of(rows, row);
+        match (&mut self.entered, line) {
+            // A further line of the same command.
+            (Some((_, last)), Some(line)) => *last = line.max(*last),
+            (Some(_), None) => {}
+            (None, Some(line)) if self.command_line == Some(line) => {
                 let place = Place {
                     line,
                     text: line_at(rows, row),
@@ -126,6 +127,7 @@ impl Marks {
                 self.anchor = Some(place.clone());
                 self.entered = Some((place, line));
             }
+            (None, _) => self.elsewhere = true,
         }
     }
 
@@ -146,20 +148,52 @@ impl Marks {
         if let Some(finished) = finished {
             self.finish(finished, now);
         }
-        if let Some(lines) = prompt {
+        if let Some((number, lines)) = prompt {
+            self.prompt = lines.max(1);
+            if self.drawn.replace(number) == Some(number) {
+                // The same prompt drawn again: by a key binding, a cleared screen, or as a history search is left.
+                // The cursor is surely still on its line only while no Enter was pressed there and nothing runs.
+                if self.entered.is_none() && self.running.is_none() {
+                    self.place_prompt(rows);
+                }
+                return;
+            }
             self.stop(None, now);
             // An Enter that started nothing (an empty line, a syntax error): its line may read otherwise by now.
-            if started.is_none() && self.entered.take().is_some() {
-                self.reread(rows);
+            if started.is_none() {
+                self.elsewhere = false;
+                if self.entered.take().is_some() {
+                    self.reread(rows);
+                }
             }
-            self.prompt = lines.max(1);
             // With a command after the one that ended already under way, the cursor has gone on past this prompt.
-            let gone_on =
-                started.is_some_and(|number| finished.is_none_or(|(ended, _)| ended != number));
-            if !gone_on {
-                self.end_output(rows);
+            if started.is_some_and(|number| finished.is_none_or(|(ended, _)| ended != number)) {
+                self.command_line = None;
+                return;
             }
+            self.end_output(rows);
+            self.place_prompt(rows);
         }
+    }
+
+    /// Notes the line the prompt that is up left the cursor on.
+    fn place_prompt(&mut self, rows: &impl Rows) {
+        let row = start(rows, rows.cursor().1);
+        if self.line_of(rows, row).is_none() {
+            self.reread(rows);
+        }
+        let line = self.line_of(rows, row).unwrap_or_else(|| {
+            // Nothing was marked yet, or what was has gone from the terminal: cleared away, or out of the scrollback.
+            let line = self.anchor.as_ref().map_or(0, |anchor| anchor.line + 1);
+            self.commands.clear();
+            self.anchor = Some(Place {
+                line,
+                text: line_at(rows, row),
+                row: Some(row),
+            });
+            line
+        });
+        self.command_line = Some(line);
     }
 
     /// Whether the shell has shown a prompt: a shell without the integration never does.
@@ -265,6 +299,9 @@ impl Marks {
         self.stop(None, now);
         let entered = self.entered.take();
         let output = entered.as_ref().map(|(_, last)| last + 1);
+        // Started by an Enter that was elsewhere: the command is on the prompt's line, for its mark, and where its
+        // output starts is not known.
+        let elsewhere = std::mem::take(&mut self.elsewhere) && entered.is_none();
         let at = entered.map(|(mut place, _)| {
             // The line is as it stays by now: at Enter its echo may not have been all in, or a history search or a
             // suggestion was still on it. So it is read where it was typed, whatever it read then.
@@ -275,6 +312,17 @@ impl Marks {
             }
             self.anchor = Some(place.clone());
             place
+        });
+        let at = at.or_else(|| {
+            let line = self.command_line.filter(|_| elsewhere)?;
+            let row = self.row_of(rows, line)?;
+            let place = Place {
+                line,
+                text: line_at(rows, row),
+                row: Some(row),
+            };
+            self.anchor = Some(place.clone());
+            Some(place)
         });
         self.commands.push_back(Command {
             number,
@@ -317,11 +365,9 @@ impl Marks {
         if command.took.is_none() || command.end.is_some() || command.output.is_none() {
             return;
         }
-        let (column, cursor) = rows.cursor();
-        let row = start(rows, cursor);
-        // The prompt may be on screen already, or still to come: then the cursor is at the start of its first line.
-        let shown = column > 0 || row != cursor;
-        let taller = if shown { i64::from(self.prompt - 1) } else { 0 };
+        let row = start(rows, rows.cursor().1);
+        // The shell says of its prompt as it draws it, so the cursor is on its last line.
+        let taller = i64::from(self.prompt - 1);
         let missing = command.moved && !self.all_there(rows);
         let line = self.line_of(rows, row);
         let oldest = rows.oldest();
@@ -387,7 +433,7 @@ impl Marks {
         }
         let mut row = start(rows, rows.cursor().1);
         // At a prompt the cursor's own line can read the same: a command recalled and not yet entered.
-        if self.running.is_none() {
+        if self.running.is_none() && self.command_line != Some(place.line) {
             row = above(rows, row, 1);
         }
         loop {
@@ -630,7 +676,7 @@ mod tests {
             self.hear(Said {
                 started: None,
                 finished: status.map(|status| (self.number - 1, status)),
-                prompt: Some(1),
+                prompt: Some((self.number, 1)),
             });
         }
 
@@ -718,29 +764,106 @@ mod tests {
     }
 
     #[test]
-    fn a_tall_prompt_is_not_part_of_the_output_before_it_shown_or_still_to_come() {
-        for shown in [true, false] {
+    fn a_tall_prompt_is_not_part_of_the_output_before_it() {
+        let mut shell = Shell::new();
+        shell.hear(Said {
+            prompt: Some((shell.number, 2)),
+            ..Said::default()
+        });
+        shell.enter("ls");
+        shell.started();
+        shell.screen.print("a\n~/src\n$ ");
+        shell.hear(Said {
+            finished: Some((shell.number, 0)),
+            prompt: Some((shell.number + 1, 2)),
+            ..Said::default()
+        });
+        assert_eq!(shell.output().as_deref(), Some("a\n"));
+    }
+
+    /// Enter read by a key binding's search drawn below the prompt, which then closes and puts `command` on the line.
+    fn enter_in_a_search_below(shell: &mut Shell, command: &str) {
+        let lines = shell.screen.lines.len();
+        shell.screen.print("\n> an older command\n  search: ");
+        shell.marks.enter(&shell.screen);
+        shell.screen.lines.truncate(lines);
+        shell.screen.print(command);
+        shell.screen.print("\n");
+    }
+
+    /// The same, the search on a screen of its own, its rows numbered from anywhere.
+    fn enter_on_the_other_screen(shell: &mut Shell, command: &str) {
+        let lines = std::mem::replace(&mut shell.screen.lines, vec!["> search".to_owned()]);
+        shell.marks.enter(&shell.screen);
+        shell.screen.lines = lines;
+        shell.screen.print(command);
+        shell.screen.print("\n");
+    }
+
+    #[test]
+    fn an_enter_read_away_from_the_prompts_line_gives_nothing_to_copy_and_keeps_every_mark() {
+        for enter in [enter_in_a_search_below, enter_on_the_other_screen] {
             let mut shell = Shell::new();
-            shell.hear(Said {
-                prompt: Some(2),
-                ..Said::default()
-            });
-            shell.enter("ls");
-            shell.hear(Said {
-                started: Some(shell.number),
-                ..Said::default()
-            });
-            shell.screen.print("a\n");
-            if shown {
-                shell.screen.print("~/src\n$ ");
-            }
-            shell.hear(Said {
-                finished: Some((shell.number, 0)),
-                prompt: Some(2),
-                ..Said::default()
-            });
-            assert_eq!(shell.output().as_deref(), Some("a\n"), "shown: {shown}");
+            shell.run("cat key", "SECRET\n", 1);
+            enter(&mut shell, "make");
+            shell.started();
+            shell.screen.print("cc\n");
+            shell.prompt(Some(2));
+            assert_eq!(shell.output(), None);
+            assert_eq!(shell.statuses(), [Some(1), Some(2)]);
+            assert_eq!(shell.rows_marked(), [0, 2]);
+            // The next one typed at its prompt is as ever.
+            shell.run("echo x", "x\n", 0);
+            assert_eq!(shell.output().as_deref(), Some("x\n"));
+            assert_eq!(shell.statuses(), [Some(1), Some(2), Some(0)]);
         }
+    }
+
+    #[test]
+    fn a_search_that_only_fills_the_line_leaves_the_enter_that_runs_it_to_count() {
+        let mut shell = Shell::new();
+        shell.run("cat key", "SECRET\n", 0);
+        enter_in_a_search_below(&mut shell, "");
+        shell.screen.lines.pop();
+        // The prompt drawn again where it was, then the Enter at it.
+        shell.hear(Said {
+            prompt: Some((shell.number, 1)),
+            ..Said::default()
+        });
+        shell.run("make", "cc\n", 0);
+        assert_eq!(shell.output().as_deref(), Some("cc\n"));
+    }
+
+    #[test]
+    fn a_prompt_drawn_again_as_a_command_starts_does_not_end_it() {
+        let mut shell = Shell::new();
+        shell.enter("make");
+        shell.hear(Said {
+            started: Some(shell.number),
+            prompt: Some((shell.number, 1)),
+            ..Said::default()
+        });
+        assert_eq!(shell.statuses(), [None]);
+        shell.screen.print("cc\n");
+        shell.prompt(Some(3));
+        assert_eq!(shell.statuses(), [Some(3)]);
+        assert_eq!(shell.output().as_deref(), Some("cc\n"));
+    }
+
+    #[test]
+    fn a_prompt_drawn_again_after_enter_leaves_that_enter_standing() {
+        // A history search left with Enter: the prompt is drawn again, and that can be heard before the start.
+        let mut shell = Shell::new();
+        shell.run("true", "", 0);
+        shell.enter("make");
+        shell.hear(Said {
+            prompt: Some((shell.number, 1)),
+            ..Said::default()
+        });
+        shell.started();
+        shell.screen.print("cc\n");
+        shell.prompt(Some(0));
+        assert_eq!(shell.output().as_deref(), Some("cc\n"));
     }
 
     #[test]
@@ -752,7 +875,7 @@ mod tests {
         let all = Said {
             started: Some(1),
             finished: Some((1, 1)),
-            prompt: Some(1),
+            prompt: Some((shell.number + 1, 1)),
         };
         shell.hear(all);
         shell.hear(all);
@@ -771,7 +894,7 @@ mod tests {
         shell.hear(Said {
             started: Some(2),
             finished: Some((1, 3)),
-            prompt: Some(1),
+            prompt: Some((shell.number + 1, 1)),
         });
         assert_eq!(shell.statuses(), [Some(3)]);
         assert_eq!(shell.output(), None, "where it ended is past knowing");
@@ -786,7 +909,7 @@ mod tests {
         shell.hear(Said {
             started: Some(2),
             finished: Some((2, 5)),
-            prompt: Some(1),
+            prompt: Some((shell.number + 1, 1)),
         });
         assert_eq!(shell.statuses(), [None]);
     }
@@ -954,6 +1077,7 @@ mod tests {
     #[test]
     fn copying_never_gives_more_than_the_last_commands_output() {
         type Upset = fn(&mut Shell);
+        type Enter = fn(&mut Shell, &str);
         let over: Upset = |shell| "gone".clone_into(&mut shell.screen.lines[2]);
         let upsets: [(&str, Upset, Upset); 7] = [
             ("its line written over", |_| {}, over),
@@ -986,10 +1110,18 @@ mod tests {
             ),
             ("its own line dropped", |_| {}, |shell| shell.screen.trim(4)),
         ];
-        for (what, before_start, running) in upsets {
+        let enters: [Enter; 3] = [
+            |shell, command| shell.enter(command),
+            enter_in_a_search_below,
+            enter_on_the_other_screen,
+        ];
+        for ((what, before_start, running), enter) in upsets
+            .into_iter()
+            .flat_map(|upset| enters.map(|enter| (upset, enter)))
+        {
             let mut shell = Shell::new();
             shell.run("make", "SECRET\n", 1);
-            shell.enter("make");
+            enter(&mut shell, "make");
             before_start(&mut shell);
             shell.started();
             shell.screen.print("1\n2\n");
