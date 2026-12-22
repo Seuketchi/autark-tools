@@ -46,9 +46,11 @@
 #   2. unpacks `git archive` of that commit into a root-owned folder under /var/lib/autark-tools, refusing a tree with .cargo/,
 #      rust-toolchain*, or any link;
 #   3. runs THAT copy of this script with --root-apply, which builds every program but autark-init from that tree in a systemd-run sandbox
-#      (a throwaway user, no capabilities, only /tmp writable; the network stays on for crates.io, and Cargo.lock with --locked pins
-#      every crate by checksum). So that the build cannot freeze the machine, it runs one cargo job for each 3 GB of memory available
-#      (at most one per CPU, at least one), is slowed above 60% of RAM and stopped above 70%, and runs at low CPU and disk priority.
+#      (a throwaway user, no capabilities, only /tmp, its output folder and its build folder writable; the network stays on for
+#      crates.io, and Cargo.lock with --locked pins every crate by checksum). So that the build cannot freeze the machine, it runs one cargo job for each 3 GB of memory available
+#      (at most one per CPU, at least one), is slowed above 60% of RAM and stopped above 70%, may not swap, and runs at low CPU and
+#      disk priority. cargo's build folder is on disk and kept for the next install (/var/cache/private/autark-tools-build; delete
+#      it to build from nothing, which is also the thing to do if you stop trusting a crate that was ever built there).
 #      It then checks that the sandbox's output is ELF, and installs:
 #        /usr/libexec/autark-hw-helper, /usr/libexec/autark-vpn-helper, /usr/libexec/autark-stats-power, /usr/libexec/autark/autark-settings-helper
 #        /usr/bin/autark-*, every other program         (root:root 0755; a copy with the same bytes but another owner, group or mode,
@@ -292,7 +294,7 @@ do_root() {
   say "As root, the command below will:"
   say "  - bundle HEAD as $owner, fetch it with fsck into its own repository, and stop unless it is $sha;"
   say "  - unpack git archive of it under /var/lib/autark-tools, and build every program but autark-init there in a systemd-run"
-  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked);"
+  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked; build folder kept in /var/cache);"
   say "  - install these (the programs root:root 0755 in /usr/bin, the one place they live; the Gate wants the UI there), copying any that differ"
   say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing enabled or restarted):"
   while IFS= read -r line; do
@@ -408,18 +410,25 @@ do_root_apply() {
   rm -rf "$BUILD_OUT"
   local bins jobs; bins=$(root_bins); jobs=$(build_jobs)
   say "building every program but autark-init from $sha in a sandbox (this takes a while)"
-  say "building with CARGO_BUILD_JOBS=$jobs; the sandbox is held to 70% of RAM and runs at low CPU and disk priority"
+  say "building with CARGO_BUILD_JOBS=$jobs; the sandbox is held to 70% of RAM with no swap, and runs at low CPU and disk priority"
   chmod -R go+rX "$HERE" 2> /dev/null || true
+  # The build folder is kept between installs, and cargo rebuilds only what is newer than it. git archive dates every file with the
+  # commit, which can be older than the last build (another branch, an older commit), so the tree is dated now.
+  find "$HERE" -exec touch {} +
   systemd-run --wait --pipe --quiet \
     --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
     --property=PrivateTmp=yes --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
+    --property=CacheDirectory=autark-tools-build \
     --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
-    --property=MemoryHigh=60% --property=MemoryMax=70% --property=Nice=10 --property=IOSchedulingClass=idle \
+    --property=MemoryHigh=60% --property=MemoryMax=70% --property=MemorySwapMax=0 --property=Nice=10 --property=IOSchedulingClass=idle \
     --setenv=CARGO_BUILD_JOBS="$jobs" \
-    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
+    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home \
     --setenv=AUTARK_BINS="$bins" \
-    /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+    /bin/sh -c 'set -eu; export CARGO_TARGET_DIR="$CACHE_DIRECTORY/target"   # on disk and kept (/tmp is memory)
+      for b in $AUTARK_BINS; do rm -f "$CARGO_TARGET_DIR/release/$b"; done   # never hand back a program an earlier run built
+      cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+      rm -rf "$CARGO_TARGET_DIR/autark-decor"   # meson remembers the source folder, and each run unpacks a new one
       meson setup --buildtype=release "$CARGO_TARGET_DIR/autark-decor" plugins/autark-decor >/dev/null; ninja -C "$CARGO_TARGET_DIR/autark-decor" >/dev/null
       cp "$CARGO_TARGET_DIR/autark-decor/libautark-decor.so" "$STATE_DIRECTORY/libautark-decor.so"' ||
     die "the sandboxed build failed; nothing was installed"
