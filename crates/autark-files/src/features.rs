@@ -4,6 +4,8 @@
 //! - `ACCELS`: app-wide keys for its actions, and `KEYS`: keys only the views take, so a text field keeps them;
 //! - `menu(&Window, &Ctx)`: its items for one section of the context menu (see `menus`).
 //!
+//! A window that picks a file installs only `PICK`.
+//!
 //! The order here is the order of their items within a menu section. Every action belongs to the command table
 //! in the tests below; a new one goes into the table first.
 
@@ -68,16 +70,77 @@ pub const ALL: &[Feature] = &[
     feature!(progress),
 ];
 
-/// Sets every module's app-wide keys.
-pub fn accels(app: &gtk::Application) {
-    for (action, keys) in ALL.iter().flat_map(|feature| feature.accels) {
-        app.set_accels_for_action(&format!("win.{action}"), keys);
+/// What a window that picks a file has: finding the file and looking at it, and making a folder. Nothing here
+/// moves, renames or deletes what is there, takes a drop or opens another app.
+pub const PICK: &[Feature] = &[
+    Feature {
+        install: sidebar::install_pick,
+        actions: &["toggle-section"],
+        menu: no_menu,
+        ..feature!(sidebar)
+    },
+    Feature {
+        install: |win| {
+            nav::install(win);
+            // It would open a Files window.
+            win.window.remove_action("new-window");
+        },
+        actions: &[
+            "back",
+            "forward",
+            "up",
+            "home",
+            "go-to",
+            "go",
+            "show-in-folder",
+            "close",
+        ],
+        ..feature!(nav)
+    },
+    feature!(listing),
+    // Only the double click and Enter: a folder is entered, a file is the answer.
+    Feature {
+        install: open::install_activate,
+        actions: &[],
+        accels: &[],
+        keys: &[],
+        menu: no_menu,
+        ..feature!(open)
+    },
+    feature!(views),
+    feature!(search),
+    feature!(recents),
+    feature!(mount),
+    feature!(quicklook),
+    Feature {
+        install: edit::install_pick,
+        actions: &["new-folder"],
+        accels: &[("new-folder", &["<Control><Shift>n"])],
+        keys: &[],
+        menu: edit::menu_pick,
+        ..feature!(edit)
+    },
+];
+
+fn no_menu(_win: &Window, _ctx: &Ctx) -> Option<gio::Menu> {
+    None
+}
+
+/// Sets the app-wide keys of `features`, for the actions they add.
+pub fn accels(app: &gtk::Application, features: &[Feature]) {
+    for feature in features {
+        for (action, keys) in feature.accels {
+            if feature.actions.contains(action) || feature.reserved.contains(action) {
+                app.set_accels_for_action(&format!("win.{action}"), keys);
+            }
+        }
     }
 }
 
-/// In a debug build, that each module added the actions it says it does, and none it keeps reserved.
+/// In a debug build, that each of the window's modules added the actions it says it does, and none it keeps
+/// reserved.
 pub fn check(win: &Window) {
-    for feature in ALL {
+    for feature in win.mode.features() {
         for action in feature.actions {
             debug_assert!(
                 win.window.lookup_action(action).is_some(),
@@ -196,6 +259,84 @@ mod tests {
                 assert!(seen.insert(*action), "{action} twice");
             }
         }
+    }
+
+    #[test]
+    fn a_picking_window_has_only_its_subset() {
+        let names: Vec<&str> = PICK.iter().map(|feature| feature.name).collect();
+        assert_eq!(
+            names,
+            [
+                "sidebar",
+                "nav",
+                "listing",
+                "open",
+                "views",
+                "search",
+                "recents",
+                "mount",
+                "quicklook",
+                "edit"
+            ]
+        );
+        let actions: HashSet<&str> = PICK
+            .iter()
+            .flat_map(|feature| feature.actions.iter().copied())
+            .collect();
+        for feature in PICK {
+            let whole = ALL.iter().find(|all| all.name == feature.name).unwrap();
+            for action in feature.actions {
+                assert!(whole.actions.contains(action), "{action}");
+            }
+            for (_, action) in feature.keys {
+                assert!(actions.contains(action), "a key for {action}");
+            }
+        }
+        // Everything Files can do that a picking window can't.
+        let left_out: Vec<&str> = COMMANDS
+            .iter()
+            .map(|(action, _)| *action)
+            .filter(|action| !actions.contains(action))
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                "open",
+                "open-with",
+                "open-other-app",
+                "open-terminal",
+                "copy-path",
+                "rename",
+                "copy",
+                "cut",
+                "paste",
+                "duplicate",
+                "trash",
+                "delete-now",
+                "undo",
+                "redo",
+                "compress",
+                "compress-tar",
+                "extract-here",
+                "put-back",
+                "delete",
+                "empty-trash",
+                "hide-items",
+                "unhide-items",
+                "show-hidden",
+                "add-favourite",
+                "remove-favourite",
+                "new-window",
+                "get-info",
+                "toggle-info",
+                "file-to",
+                "move-to-archive",
+                "inbox-stale",
+                "new-project",
+                "new-code-project",
+                "tidy-report",
+            ]
+        );
     }
 
     #[test]

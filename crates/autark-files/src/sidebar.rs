@@ -276,6 +276,14 @@ pub fn with_unmounted(groups: &mut [Group], volumes: &[drives::Volume]) {
     locations.places.splice(at..at, places);
 }
 
+/// Leaves the Trash out, for a window that picks: what is in it isn't there to be opened.
+fn without_trash(groups: &mut Vec<Group>) {
+    for group in groups.iter_mut() {
+        group.places.retain(|place| place.kind != Kind::Trash);
+    }
+    groups.retain(|group| !group.places.is_empty());
+}
+
 /// Moves `moving` to just before `before` in `list`, or to the end when `before` isn't there. They are compared as
 /// paths, so "~/a" finds a favourite saved as "/home/me/a".
 fn reorder(list: &mut Vec<String>, moving: &str, before: Option<&str>) {
@@ -312,6 +320,30 @@ fn toggle(collapsed: &mut Vec<String>, id: &str) {
     }
 }
 
+/// For a window that picks: the sections fold, and nothing is added, moved or dropped.
+pub fn install_pick(win: &Rc<Window>) {
+    win.add_path_action("toggle-section", |this, id| {
+        toggle(&mut this.app.state.borrow_mut().sidebar_collapsed, id);
+        this.app.state.borrow().save();
+        // The heading is rebuilt, so the focus goes to the new one: a keyboard user stays where they were.
+        let (app, me, name) = (this.app.clone(), this.me.clone(), heading_name(id));
+        glib::idle_add_local_once(move || {
+            app.each_window(refresh);
+            let Some(this) = me.upgrade() else {
+                return;
+            };
+            let mut child = this.sidebar.first_child();
+            while let Some(widget) = child {
+                if widget.widget_name() == name {
+                    widget.grab_focus();
+                    break;
+                }
+                child = widget.next_sibling();
+            }
+        });
+    });
+}
+
 pub fn install(win: &Rc<Window>) {
     win.add_path_action("add-favourite", |this, path| {
         let added = add(
@@ -334,26 +366,7 @@ pub fn install(win: &Rc<Window>) {
         this.app.state.borrow().save();
         refresh_soon(this);
     });
-    win.add_path_action("toggle-section", |this, id| {
-        toggle(&mut this.app.state.borrow_mut().sidebar_collapsed, id);
-        this.app.state.borrow().save();
-        // The heading is rebuilt, so the focus goes to the new one: a keyboard user stays where they were.
-        let (app, me, name) = (this.app.clone(), this.me.clone(), heading_name(id));
-        glib::idle_add_local_once(move || {
-            app.each_window(refresh);
-            let Some(this) = me.upgrade() else {
-                return;
-            };
-            let mut child = this.sidebar.first_child();
-            while let Some(widget) = child {
-                if widget.widget_name() == name {
-                    widget.grab_focus();
-                    break;
-                }
-                child = widget.next_sibling();
-            }
-        });
-    });
+    install_pick(win);
 
     // A folder dropped on the sidebar, not on a row, is added to Favourites; a favourite dragged below the rows
     // goes last.
@@ -431,6 +444,9 @@ pub fn refresh(win: &Window) {
     };
     let mut sections = groups(&Folders::here(), &saved, drives::mounted(), code::repos());
     with_unmounted(&mut sections, &drives::unmounted());
+    if win.mode.picks() {
+        without_trash(&mut sections);
+    }
     for group in sections {
         let folded = collapsed.iter().any(|id| id == group.id);
         win.sidebar
@@ -489,6 +505,8 @@ pub fn refresh(win: &Window) {
                 _ => String::new(),
             };
             match place.kind {
+                // Favourites are changed in Files.
+                Kind::Favourite if win.mode.picks() => {}
                 Kind::Favourite => {
                     row_menu(
                         win,
@@ -627,7 +645,8 @@ fn over_a_row(target: &gtk::DropTarget, x: f64, y: f64) -> bool {
     false
 }
 
-/// Clicking goes there; dropping files moves them there (to the Trash, for the Trash).
+/// Clicking goes there; dropping files moves them there (to the Trash, for the Trash), but not in a window that
+/// picks.
 fn place_row(win: &Window, row: &gtk::Button, location: Location) {
     let me = win.me.clone();
     let target = location.clone();
@@ -636,6 +655,9 @@ fn place_row(win: &Window, row: &gtk::Button, location: Location) {
             nav::go(&this, target.clone(), true);
         }
     });
+    if win.mode.picks() {
+        return;
+    }
     let drop = gtk::DropTarget::new(
         gdk::FileList::static_type(),
         gdk::DragAction::COPY | gdk::DragAction::MOVE,
@@ -993,6 +1015,31 @@ mod tests {
         assert_eq!(groups[2].places[1].badge, Some("worktree"));
         assert_eq!(groups[2].places[0].badge, None);
         assert_eq!(names(&groups[3]), ["Autark", "Trash"]);
+    }
+
+    #[test]
+    fn a_window_that_picks_shows_the_drives_and_no_trash() {
+        let place = |kind| Place {
+            glyph: Glyph::Drive,
+            name: "x".to_owned(),
+            location: Location::Trash,
+            note: None,
+            badge: None,
+            kind,
+        };
+        let locations = |places| Group {
+            id: "locations",
+            title: "LOCATIONS",
+            places,
+        };
+        let drive = || place(Kind::Drive { removable: false });
+        let mut groups = vec![locations(vec![drive(), place(Kind::Trash)])];
+        without_trash(&mut groups);
+        assert_eq!(groups, [locations(vec![drive()])]);
+        // With no drive the section goes too.
+        let mut groups = vec![locations(vec![place(Kind::Trash)])];
+        without_trash(&mut groups);
+        assert!(groups.is_empty());
     }
 
     #[test]

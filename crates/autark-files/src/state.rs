@@ -32,6 +32,9 @@ pub struct State {
     /// before it existed has no such field, so it reads as not yet, whatever the default.
     #[serde(default)]
     pub xdg_migrated: bool,
+    /// Never written: a window that picks starts from this state and leaves the file as it is.
+    #[serde(skip)]
+    pub read_only: bool,
 }
 
 /// What a parse fills in for a key the file lacks. It knows no home folder, so reading a file
@@ -49,6 +52,7 @@ impl Default for State {
             start: "~".to_owned(),
             sidebar_collapsed: Vec::new(),
             xdg_migrated: false,
+            read_only: false,
         }
     }
 }
@@ -175,23 +179,42 @@ impl State {
         Self::load_from(&file(), &glib::home_dir(), &config_home())
     }
 
+    /// The same state, which `save` then leaves unwritten.
+    pub fn load_read_only() -> Self {
+        Self::read_only_from(&file(), &glib::home_dir(), &config_home())
+    }
+
     /// Reads `path`, migrating it (and saving the result) if it is from before the XDG
     /// favourites. A missing or broken file gives a fresh state for `home`.
     pub fn load_from(path: &Path, home: &Path, config_home: &Path) -> Self {
+        let (state, migrated) = Self::read(path, home, config_home);
+        if migrated {
+            state.save_to(path);
+        }
+        state
+    }
+
+    fn read_only_from(path: &Path, home: &Path, config_home: &Path) -> Self {
+        Self {
+            read_only: true,
+            ..Self::read(path, home, config_home).0
+        }
+    }
+
+    /// What `path` says, and whether it was migrated on the way.
+    fn read(path: &Path, home: &Path, config_home: &Path) -> (Self, bool) {
         let Ok(text) = std::fs::read_to_string(path) else {
-            return Self::fresh(home, config_home);
+            return (Self::fresh(home, config_home), false);
         };
         let mut state: Self = match toml::from_str(&text) {
             Ok(state) => state,
             Err(err) => {
                 eprintln!("files: {}: {err}", path.display());
-                return Self::fresh(home, config_home);
+                return (Self::fresh(home, config_home), false);
             }
         };
-        if state.migrate(home, config_home) {
-            state.save_to(path);
-        }
-        state
+        let migrated = state.migrate(home, config_home);
+        (state, migrated)
     }
 
     pub fn save(&self) {
@@ -200,6 +223,9 @@ impl State {
 
     /// Written through a temporary file, so a crash mid-write leaves the old file, not an empty one.
     pub fn save_to(&self, path: &Path) {
+        if self.read_only {
+            return;
+        }
         let result = toml::to_string(self)
             .map_err(std::io::Error::other)
             .and_then(|text| {
@@ -360,6 +386,21 @@ mod tests {
         let home = Home::new("old-info");
         home.write_state("show_info = false\n");
         assert!(!home.load().hide_info);
+    }
+
+    #[test]
+    fn a_read_only_state_reads_the_file_and_never_writes_it() {
+        let home = Home::new("read-only");
+        home.folders(&["Documents"]);
+        // One from before the migration, which `load` would write back at once.
+        let text = "favourites = [\"~\"]\nlist_view = true\n";
+        home.write_state(text);
+        let mut state = State::read_only_from(&home.state_file(), &home.home, &home.config);
+        assert!(state.list_view);
+        assert_eq!(state.favourites, ["~", "~/Documents"]);
+        state.list_view = false;
+        state.save_to(&home.state_file());
+        assert_eq!(std::fs::read_to_string(home.state_file()).unwrap(), text);
     }
 
     #[test]

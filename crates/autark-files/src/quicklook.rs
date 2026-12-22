@@ -151,6 +151,8 @@ fn toggle(win: &Window) {
     content.append(&caption);
     let window = gtk::Window::builder()
         .transient_for(&win.window)
+        // Closing the window it looks into closes it too.
+        .destroy_with_parent(true)
         .default_width(820)
         .default_height(620)
         .child(&content)

@@ -962,6 +962,14 @@ pub fn show_counts(win: &Window) {
     win.part::<Part>().undo.take();
     win.empty
         .show(&win.location.borrow(), !win.search.text().is_empty(), total);
+    // An empty folder's hint is to drop or paste files in it, which a window that picks can't.
+    if win.mode.picks()
+        && win.folder().is_some()
+        && win.search.text().is_empty()
+        && let Some(hint) = win.empty.root.last_child()
+    {
+        hint.set_visible(false);
+    }
     // Nothing to empty, nothing to press.
     if win.in_trash()
         && let Some(action) = win
