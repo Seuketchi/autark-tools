@@ -25,7 +25,7 @@ window {
 .logo {
   min-width: 32px;
   padding: 0;
-  color: @accent;
+  color: @accent_text;
 }
 
 .app-name {
@@ -103,7 +103,7 @@ popover.panel .row:hover {
 }
 
 popover.panel .check {
-  color: @accent;
+  color: @accent_text;
 }
 
 popover.panel scale trough {
@@ -168,9 +168,9 @@ popover.panel switch:checked {
 /* Shown while the screen is being recorded: filled, since red text on the bar can't be told from a wallpaper behind
    it. */
 
-.recording,
-.recording label,
-.recording .recording-dot {
+.bar button.item.recording,
+.bar button.item.recording label,
+.bar button.item.recording .recording-dot {
   color: @on_danger;
   font-weight: 500;
 }
@@ -288,7 +288,7 @@ popover.panel.frost scale slider {
   margin: -6px;
   border: none;
   border-radius: var(--radius-capsule);
-  background-color: @on_accent;
+  background-color: white;
   box-shadow: 0 1px 3px alpha(@shadow, 0.35);
 }
 

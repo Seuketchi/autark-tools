@@ -84,12 +84,12 @@ window:not(.frost) .card {
 
 .chip.ok {
   background-color: alpha(@good, 0.16);
-  color: @good;
+  color: mix(@good, @text, 0.35);
 }
 
 .chip.warn {
   background-color: alpha(@warning, 0.18);
-  color: @warning;
+  color: mix(@warning, @text, 0.35);
 }
 
 .chip.bad {
@@ -99,7 +99,7 @@ window:not(.frost) .card {
 
 .chip.quiet {
   background-color: alpha(@text, 0.07);
-  color: @text3;
+  color: @text2;
 }
 
 window:not(.frost) button.plain {
@@ -126,7 +126,7 @@ window:not(.frost) button.choice {
 
 window:not(.frost) button.choice:checked {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) switch {

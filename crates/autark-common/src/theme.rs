@@ -1412,13 +1412,12 @@ mod style {
 
     /// Loads `css` for the whole display with the theme's tokens, and keeps it current. This is the shell's way
     /// (the bar, the dock, the launcher...); an app window loads its stylesheet with [`crate::app::install`], which
-    /// adds the shared app sheet under Frost.
+    /// adds the look's shared app sheet.
     pub fn install(css: &'static str) {
         install_sheet(css, Sheet::Shell);
     }
 
-    /// Whose stylesheet it is: the shell's, or an app's, which gets the shared app sheet (`app.css`) while the look
-    /// is Frost.
+    /// Whose stylesheet it is: the shell's, or an app's, which gets the look's shared app sheet (`crate::app::sheet`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Sheet {
         Shell,
@@ -2170,7 +2169,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
     /// The app sheet's disk bars: the accent, amber (`high`, from 80 %) and red (`full`, from 90 %).
     #[test]
     fn the_app_sheet_draws_a_level_bar_in_the_accent_amber_and_red() {
-        let sheet = include_str!("app.css");
+        let sheet = include_str!("levelbar.css");
         let block = |class: &str| {
             let selector = format!("window.autark-app levelbar block{class},");
             let at = sheet

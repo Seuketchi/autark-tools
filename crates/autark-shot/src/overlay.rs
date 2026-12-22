@@ -960,7 +960,7 @@ fn set_glyph(area: &gtk::DrawingArea, kind: Glyph, on: bool) {
     area.set_draw_func(move |_, cr, _, _| {
         let palette = &autark_common::theme::look().palette;
         let colour = if on {
-            palette.accent.clone()
+            palette.accent_text.clone()
         } else {
             palette.text.clone()
         };

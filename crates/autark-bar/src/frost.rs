@@ -251,15 +251,12 @@ mod tests {
             ("logo", &[&[".logo", ".bar.frost .logo"]]),
             ("hovered item", &[&["button.item:hover"]]),
             ("open menu", &[&["menubutton.item > button:checked"]]),
-            (
-                "recording",
-                &[&[".recording", ".bar button.item.recording"]],
-            ),
+            ("recording", &[&[".bar button.item.recording"]]),
             (
                 "recording label",
                 &[
-                    &[".recording", ".bar button.item.recording"],
-                    &[".recording label"],
+                    &[".bar button.item.recording"],
+                    &[".bar button.item.recording label"],
                 ],
             ),
         ];

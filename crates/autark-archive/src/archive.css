@@ -52,7 +52,7 @@ listview.contents > row {
 
 window:not(.frost) listview.contents > row:selected {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 .entry {
@@ -66,12 +66,12 @@ window:not(.frost) listview.contents > row:selected {
 
 window:not(.frost) listview.contents > row:selected .kind,
 window:not(.frost) listview.contents > row:selected .size {
-  color: @surface;
+  color: @on_accent;
 }
 
 window.archive.frost listview.contents > row:selected .kind,
 window.archive.frost listview.contents > row:selected .size {
-  color: @on_accent;
+  color: inherit;
 }
 
 .entry .size {
@@ -96,7 +96,7 @@ button.primary {
   background-image: none;
   background-color: @accent;
   box-shadow: none;
-  color: @surface;
+  color: @on_accent;
   font-weight: 500;
 }
 

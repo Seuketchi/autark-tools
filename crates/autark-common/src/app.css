@@ -1,8 +1,9 @@
 /* The Frost app sheet: what makes every Autark app window one family with the shell (the bar's panels, Control
    Center, the Island, the dock and Settings). `app::install` loads it after the tokens and the lengths, and before
-   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost; under Linen it is not loaded at all, so
-   Linen draws what it always did. Only app processes load it, so the unscoped rules below (tooltip, popover,
-   window.dialog.alert) never reach the shell. Colours are tokens, lengths var(); the one exception is `.app-hud`,
+   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost;
+   Linen gets app-linen.css instead, and the level bars, the same in both, are in levelbar.css. Only app processes load
+   it, so the unscoped rules below (tooltip, popover, window.dialog.alert) never reach the shell. Colours are tokens,
+   lengths var(); the one exception is `.app-hud`,
    the Island's black material with white on it in both modes. The knob of a switch or slider is white in both modes
    as in Control Center, and the "now" tag is black on orange as in the Island: those are the `white` and `black`
    keywords.
@@ -383,45 +384,6 @@ window.autark-app.dark .app-group {
 .app-row {
   min-height: 28px;
   padding: var(--space-2) var(--space-4);
-}
-
-/* Level bars (disk use): the accent, amber from the "high" offset and red from "full". Storage sets those at 80 %
-   and 90 %. The empty part is the text colour at a third, so it shows on a dark card as well as a light one. */
-
-window.autark-app levelbar trough,
-popover levelbar trough {
-  min-height: 6px;
-  padding: 0;
-  border: none;
-  border-radius: 3px;
-  background: none;
-}
-
-window.autark-app levelbar block,
-popover levelbar block {
-  min-height: 6px;
-  border: none;
-  border-radius: 3px;
-}
-
-window.autark-app levelbar block.empty,
-popover levelbar block.empty {
-  background-color: alpha(@text, 0.32);
-}
-
-window.autark-app levelbar block.filled,
-popover levelbar block.filled {
-  background-color: @accent;
-}
-
-window.autark-app levelbar block.filled.high,
-popover levelbar block.filled.high {
-  background-color: @warning;
-}
-
-window.autark-app levelbar block.filled.full,
-popover levelbar block.filled.full {
-  background-color: @sys_red;
 }
 
 /* Sliders */

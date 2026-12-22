@@ -94,7 +94,7 @@ window.lock-window {
   min-height: 72px;
   border-radius: 36px;
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
   font-size: 30px;
   font-weight: 600;
 }
@@ -129,7 +129,7 @@ window.lock-window {
 }
 
 .field entry text placeholder {
-  color: @text2;
+  color: mix(@text2, @text, 0.25);
 }
 
 .submit,
@@ -172,10 +172,11 @@ window.lock-window {
 
 /* Frost: the macOS-like look. Everything below is under `.frost`, which frost.rs puts on the lock window only while the
    look is Frost, so Linen is drawn as it was. The wallpaper behind the form is drawn blurred and dimmed by backdrop.rs.
-   Tokens and var() only. White text sits straight on that picture; the field and the cards are `glass_thick`. */
+   Tokens and var() only. White text sits straight on that picture (`white`, not `@on_accent`, which is near-black on a
+   light accent); the field and the cards are `glass_thick`. */
 
 window.lock-window.frost {
-  color: @on_accent;
+  color: white;
 }
 
 .frost .clock {
@@ -200,7 +201,7 @@ window.lock-window.frost {
 }
 
 .frost .hint {
-  color: alpha(@on_accent, 0.85);
+  color: alpha(white, 0.85);
   text-shadow: 0 1px 10px alpha(@shadow, 0.3);
 }
 

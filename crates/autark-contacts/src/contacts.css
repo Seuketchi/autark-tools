@@ -45,6 +45,10 @@ window.contacts:not(.frost) .people .sub {
   font-size: 12px;
 }
 
+window.contacts:not(.frost) .people row:selected .sub {
+  color: @accent_text;
+}
+
 window.contacts:not(.frost) .detail {
   padding: 32px 40px;
 }
@@ -152,10 +156,6 @@ window.contacts.frost .people .sub {
 
 window.contacts.frost .people row:not(:selected) .sub {
   color: @text3;
-}
-
-window.contacts.frost .people row:selected .sub {
-  opacity: 0.85;
 }
 
 window.contacts.frost .status {
