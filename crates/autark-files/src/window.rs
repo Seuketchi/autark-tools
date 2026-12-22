@@ -566,6 +566,16 @@ impl Window {
             self.grid.grab_focus();
         }
     }
+
+    /// `focus_view` in a dialog, once the folder it shows is listed: with no row to be on, the keyboard goes to the view's
+    /// own frame. Left to GTK it moves on to the next button, Cancel, and Enter then ends the dialog.
+    pub(crate) fn focus_empty_view(&self) {
+        if self.selection.n_items() == 0
+            && let Some(page) = self.views.visible_child()
+        {
+            page.grab_focus();
+        }
+    }
 }
 
 /// How wide the sidebar is, and the preview pane beside the views.

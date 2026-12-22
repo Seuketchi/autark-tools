@@ -1,0 +1,15 @@
+# The file chooser of xdg-desktop-portal: /usr/lib/systemd/user/autark-files-picker.service
+# The session bus starts it when an app asks for a file, and it ends by itself a minute after the last dialog, so
+# there is nothing to enable.
+[Unit]
+Description=File chooser for apps (xdg-desktop-portal backend)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.autark
+ExecStart=/usr/bin/autark-files-picker
+# It gives its name up before it ends, which systemd answers with SIGTERM. A dialog asked for in that moment is still shown,
+# and must not be killed under the person's hands when the usual 90 seconds are over.
+TimeoutStopSec=infinity

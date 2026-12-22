@@ -12,6 +12,7 @@ autark-common = { version = "0.0.0", path = "../autark-common", features = ["sty
 # `parent`: a dialog over the window of the app that asked for it, which is another process's.
 gdk-wayland = { version = "0.11.5", package = "gdk4-wayland" }
 gio-unix = "0.22"
+glib-unix = "0.22"
 # 4.18 for `disable_portals`, which the portal's backend (`picker::service`) can't start without.
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_18"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Choose a file for another app
+Exec=autark-files-picker
+Icon=autark-files
+StartupWMClass=org.autark.FilePicker
+Terminal=false
+NoDisplay=true

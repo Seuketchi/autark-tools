@@ -143,13 +143,13 @@ fn install_rename(win: &Window) {
             }
         });
     });
-    // The popover itself, not the window: the window's own close handler may already have let go of it.
+    // However the window goes, closed or destroyed. The popover itself, not the window: its own close handler may
+    // already have let go of it.
     let rename = part.rename.clone();
-    win.window.connect_close_request(move |_| {
+    win.window.connect_destroy(move |_| {
         if rename.parent().is_some() {
             rename.unparent();
         }
-        glib::Propagation::Proceed
     });
 }
 
