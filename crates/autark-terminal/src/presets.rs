@@ -31,13 +31,14 @@ impl Preset {
     }
 }
 
-// Each reads at 4.5:1 on either look's background (the tests below), and the normal colours of a light set are the
-// deeper of the two so that the bright ones still stand apart from them.
+// Each reads at 4.5:1 on either look's background (the tests below). A light set's normal colours are no deeper than
+// that and its black is near black, as programs write dark text on them (`ls`); its bright colours are the deeper
+// ones, which is how they stand apart.
 
 const WARM_LIGHT: [&str; 16] = [
-    "#3A3731", "#913A2E", "#3C5D3E", "#6C5116", "#34587E", "#6E4872", "#235E5F",
+    "#1A1916", "#A94C3E", "#4B714D", "#816421", "#466B93", "#825A87", "#2F7275",
     "#CFC9BE", // black … white
-    "#6B665C", "#A64A3D", "#4A704C", "#7F6320", "#446990", "#805985", "#2E7072",
+    "#6B665C", "#913A2E", "#3C5D3E", "#6C5116", "#34587E", "#6E4872", "#235E5F",
     "#F2EEE6", // bright
 ];
 
@@ -49,9 +50,9 @@ const WARM_DARK: [&str; 16] = [
 ];
 
 const VIVID_LIGHT: [&str; 16] = [
-    "#1D1D1F", "#B00011", "#006416", "#804800", "#0040DD", "#9600A5", "#005F69",
+    "#141416", "#C52E25", "#177830", "#975A00", "#0064D2", "#A831B7", "#007383",
     "#D1D1D6", // black … white
-    "#636366", "#C22D24", "#17772F", "#955900", "#0063CF", "#A630B5", "#007281",
+    "#636366", "#B00011", "#006416", "#804800", "#0040DD", "#9600A5", "#005F69",
     "#F2F2F7", // bright
 ];
 
@@ -63,9 +64,9 @@ const VIVID_DARK: [&str; 16] = [
 ];
 
 const COOL_LIGHT: [&str; 16] = [
-    "#2E3440", "#8F3846", "#3C5D3E", "#695218", "#375782", "#6B4879", "#1E5E66",
+    "#171B24", "#A54C57", "#4C7151", "#7F6524", "#486A97", "#805B8A", "#2A727B",
     "#C9CFD9", // black … white
-    "#5C6678", "#A24B55", "#4B6F4F", "#7D6323", "#466894", "#7E5987", "#296F78",
+    "#5C6678", "#8F3846", "#3C5D3E", "#695218", "#375782", "#6B4879", "#1E5E66",
     "#EEF1F6", // bright
 ];
 
@@ -138,6 +139,53 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    /// Light: programs write dark text on the six colours (`ls` has black on green and on yellow, and yellow and red
+    /// on black), so black reads on each. The body's own text reads on them in Frost; Linen's is too soft to stand 3:1
+    /// off any colour that reads on its paper (9.6:1 is all it has to share), and gets 2:1.
+    #[test]
+    fn dark_text_reads_on_every_light_sets_coloured_backgrounds() {
+        let mut found = Vec::new();
+        for (design, floor) in [(Design::Linen, 2.0), (Design::Frost, 3.0)] {
+            let palette = match design {
+                Design::Linen => Palette::linen(false, "blue", false),
+                Design::Frost => Palette::frost(false, "blue", false, true),
+            };
+            let look = Look {
+                theme: Theme {
+                    design,
+                    ..Theme::default()
+                },
+                dark: false,
+                palette,
+            };
+            let text = body(&look, &Config::default(), &|hex| hex.to_owned()).foreground;
+            for preset in ALL {
+                let sixteen = preset.sixteen(false);
+                for (index, under) in sixteen.iter().enumerate().take(7).skip(1) {
+                    let black = contrast_ratio(sixteen[0], under);
+                    let plain = contrast_ratio(&text, under);
+                    if black < 3.0 || plain < floor {
+                        found.push(format!(
+                            "{design:?} {preset:?} {index} {under}: black {black:.2}, text {plain:.2}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    #[test]
+    fn a_light_sets_bright_colours_stand_apart_from_the_normal_ones() {
+        for preset in ALL {
+            let sixteen = preset.sixteen(false);
+            for index in 1..7 {
+                let apart = contrast_ratio(sixteen[index], sixteen[index + 8]);
+                assert!(apart >= 1.25, "{preset:?} {index}: {apart:.2}");
+            }
+        }
     }
 
     #[test]
