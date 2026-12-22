@@ -24,6 +24,28 @@ for folder in "" / /tmp /home/ada "$HOME" "/tmp/lk."; do
 done
 LK_TMP=
 
+# The render node is picked by driver: the first Intel or AMD one of a made-up /sys/class/drm, never NVIDIA's.
+fake=$(mktemp -d /tmp/lk-drm.XXXXXX)
+trap 'rm -rf "$fake"' EXIT INT TERM
+fake_node() { # <tree> <node> <driver>
+  mkdir -p "$fake/$1/$2/device" "$fake/drivers/$3"
+  ln -s "$fake/drivers/$3" "$fake/$1/$2/device/driver"
+}
+picks() { # <tree> <node, or nothing when there is none to pick>
+  got=$(lk_render_node "$fake/$1") || got=
+  [ "$got" = "${2:+/dev/dri/$2}" ] || fail "lk_render_node, tree '$1': expected '${2:-nothing}', got '$got'"
+}
+fake_node amd renderD128 nvidia
+fake_node amd renderD129 amdgpu
+fake_node two renderD128 xe
+fake_node two renderD129 i915
+fake_node nvidia renderD128 nvidia
+picks amd renderD129
+picks two renderD128
+picks nvidia
+picks empty
+rm -rf "$fake"
+
 trap session_stop EXIT INT TERM
 session_start light
 run=$XDG_RUNTIME_DIR
