@@ -20,7 +20,15 @@ pub enum Auth {
     Password,
     /// OAuth 2: a refresh token in the keyring, access tokens made from it.
     OAuth,
+    /// A token in the keyring, sent as it is (a manor that asks for one).
+    Token,
+    /// Nothing to sign in with (a manor that asks for no token).
+    #[serde(rename = "none")]
+    Anonymous,
 }
+
+/// The `provider` of a manor account.
+pub const MANOR: &str = "manor";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
@@ -29,7 +37,7 @@ pub struct Account {
     pub id: String,
     /// What the apps show.
     pub name: String,
-    /// `google`, `icloud`, `fastmail` or `generic`.
+    /// `google`, `outlook`, `icloud`, `fastmail`, `generic` or `manor`.
     pub provider: String,
     pub email: String,
     /// What to sign in as, when it isn't the address.
@@ -40,6 +48,9 @@ pub struct Account {
     pub smtp: String,
     /// The server address to find address books from; empty if the account has none.
     pub carddav: String,
+    /// A manor's `https://` address, without a trailing slash; empty for every other account.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
 }
 
 impl Account {
@@ -54,6 +65,10 @@ impl Account {
 
     pub fn has_mail(&self) -> bool {
         !self.imap.is_empty() && !self.smtp.is_empty()
+    }
+
+    pub fn is_manor(&self) -> bool {
+        self.provider == MANOR
     }
 }
 
@@ -182,6 +197,53 @@ pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
     })
 }
 
+/// A new manor account at `address`, which must be `https://host`, with an optional port and path. A name and
+/// password, a query or a fragment are refused: they could put a secret in the accounts file. It has no mail or
+/// contacts servers, so Mail and Contacts pass it by. The error never repeats the address.
+pub fn manor(address: &str, has_token: bool) -> Result<Account, String> {
+    let refused = || {
+        "a manor address looks like https://host, with an optional port and path, and no name, password, ? or #"
+            .to_owned()
+    };
+    let address = address.trim();
+    if address.len() > 2048
+        || address.contains(|c: char| c.is_whitespace() || c.is_control() || "#\\".contains(c))
+    {
+        return Err(refused());
+    }
+    let uri: ureq::http::Uri = address.parse().map_err(|_| refused())?;
+    let authority = uri.authority().ok_or_else(refused)?;
+    let bad_port = authority.as_str() != authority.host() && authority.port_u16().is_none();
+    if uri.scheme_str() != Some("https")
+        || authority.as_str().contains('@')
+        || authority.host().is_empty()
+        || bad_port
+        || uri.query().is_some()
+    {
+        return Err(refused());
+    }
+    Ok(Account {
+        provider: MANOR.to_owned(),
+        name: authority.to_string(),
+        auth: if has_token {
+            Auth::Token
+        } else {
+            Auth::Anonymous
+        },
+        url: format!("https://{authority}{}", uri.path().trim_end_matches('/')),
+        ..Default::default()
+    })
+}
+
+/// The token to keep for a manor, if one was given. It goes in a request header, so only visible ASCII will do.
+pub fn manor_token(token: &str) -> Result<Option<&str>, String> {
+    let token = token.trim();
+    if token.len() > 4096 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("a token can't have spaces or unusual characters in it".to_owned());
+    }
+    Ok((!token.is_empty()).then_some(token))
+}
+
 /// Splits `host:port`, with `default` when there's no port.
 pub fn host_port(text: &str, default: u16) -> Result<(String, u16), String> {
     match text.rsplit_once(':') {
@@ -234,6 +296,61 @@ mod tests {
         assert_eq!(icloud.auth, Auth::Password);
         assert!(preset("generic", "ada@x.org").unwrap().imap.is_empty());
         assert!(preset("aol", "a@b.c").is_err() && preset("google", "nope").is_err());
+    }
+
+    #[test]
+    fn a_manor_is_an_https_address_and_nothing_else() {
+        let open = manor(" HTTPS://wall.example.org/ ", false).unwrap();
+        assert_eq!(
+            (open.url.as_str(), open.name.as_str(), open.auth),
+            (
+                "https://wall.example.org",
+                "wall.example.org",
+                Auth::Anonymous
+            )
+        );
+        assert!(open.is_manor() && !open.has_mail() && open.carddav.is_empty());
+        let locked = manor("https://[::1]:8443/wall/", true).unwrap();
+        assert_eq!(
+            (locked.url.as_str(), locked.auth),
+            ("https://[::1]:8443/wall", Auth::Token)
+        );
+        for address in [
+            "",
+            "wall.example.org",
+            "http://wall.example.org",
+            "https://",
+            "https://:443",
+            "https://wall.example.org:",
+            "https://wall.example.org:99999",
+            "https://ada@wall.example.org",
+            "https://ada:secret@wall.example.org",
+            "https://wall.example.org/?token=secret",
+            "https://wall.example.org/#secret",
+            "https://wall.example.org/a b",
+            "https://wall.example.org\\@other.example.org",
+        ] {
+            let why = manor(address, false).unwrap_err();
+            assert!(!why.contains("secret"), "{why}");
+        }
+        assert!(preset(MANOR, "ada@example.org").is_err());
+    }
+
+    #[test]
+    fn a_manor_round_trips_with_no_token_in_it() {
+        let mut file = File::default();
+        file.account
+            .push(manor("https://wall.example.org", true).unwrap());
+        file.account
+            .push(manor("https://wall.example.org", false).unwrap());
+        let text = toml::to_string_pretty(&file).unwrap();
+        assert!(text.contains(r#"auth = "token""#) && text.contains(r#"auth = "none""#));
+        assert_eq!(toml::from_str::<File>(&text).unwrap(), file);
+        assert_eq!(manor_token(" abc.DEF-123 \n"), Ok(Some("abc.DEF-123")));
+        assert_eq!(manor_token("  "), Ok(None));
+        for token in ["a b", "a\r\nX-Other: 1", "é"] {
+            assert!(manor_token(token).is_err(), "{token:?}");
+        }
     }
 
     #[test]

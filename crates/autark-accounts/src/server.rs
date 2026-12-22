@@ -12,8 +12,8 @@ use crate::{oauth, secrets};
 
 pub const PATH: &str = "/org/autark/Accounts1";
 
-/// The programs that may ask for credentials. Anything else running as you could read the keyring directly,
-/// so this is a fence against mistakes, not against malware.
+/// The programs that may ask for mail and contacts credentials. Anything else running as you could read the
+/// keyring directly, so this is a fence against mistakes, not against malware.
 const ASKERS: [&str; 4] = [
     "autark-contacts",
     "autark-mail",
@@ -21,8 +21,16 @@ const ASKERS: [&str; 4] = [
     "autark-accounts",
 ];
 
-pub fn may_ask(program: &str) -> bool {
-    ASKERS.contains(&program)
+/// The one program that may ask for a manor's token. It may ask for nothing else.
+const MANOR_ASKER: &str = "autark-manor";
+
+/// Whether `program` may ask for what `account` signs in with.
+pub fn may_ask(program: &str, account: &Account) -> bool {
+    if account.is_manor() {
+        program == MANOR_ASKER
+    } else {
+        ASKERS.contains(&program)
+    }
 }
 
 pub struct Accounts {
@@ -243,22 +251,49 @@ impl Accounts {
         Ok(id)
     }
 
+    /// An empty `token` is a manor that asks for none.
+    async fn add_manor(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        address: String,
+        token: String,
+    ) -> zbus::fdo::Result<String> {
+        let token = model::manor_token(&token).map_err(failed)?;
+        let mut account = model::manor(&address, token.is_some()).map_err(failed)?;
+        account.id = model::make_id(&model::load(), model::MANOR, &account.name);
+        if let Some(token) = token {
+            let label = format!("{} (Autark)", account.name);
+            secrets::store(connection, &account.id, "token", &label, token)
+                .await
+                .map_err(failed)?;
+        }
+        // Read after the keyring: the file may have changed while it asked for its password.
+        let mut file = model::load();
+        let id = account.id.clone();
+        file.account.push(account);
+        model::save(&file).map_err(failed)?;
+        Ok(id)
+    }
+
     async fn remove(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
         id: String,
     ) -> zbus::fdo::Result<()> {
         let mut file = model::load();
-        let before = file.account.len();
-        file.account.retain(|account| account.id != id);
-        if file.account.len() == before {
+        let Some(at) = file.account.iter().position(|account| account.id == id) else {
             return Err(failed(format!("no account called “{id}”")));
-        }
+        };
+        let gone = file.account.remove(at);
         model::save(&file).map_err(failed)?;
         self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
+        // Nothing was kept for it, so it can be removed where there is no keyring.
+        if gone.auth == Auth::Anonymous {
+            return Ok(());
+        }
         secrets::remove(connection, &id).await.map_err(failed)
     }
 
@@ -268,7 +303,7 @@ impl Accounts {
         #[zbus(header)] header: Header<'_>,
     ) -> zbus::fdo::Result<()> {
         let program = program_of(connection, &header).await.map_err(failed)?;
-        if !may_ask(&program) {
+        if !ASKERS.contains(&program.as_str()) {
             return Err(zbus::fdo::Error::AccessDenied(format!(
                 "{program} may not unlock the keyring"
             )));
@@ -283,19 +318,31 @@ impl Accounts {
         id: String,
     ) -> zbus::fdo::Result<(String, String, String)> {
         let program = program_of(connection, &header).await.map_err(failed)?;
-        if !may_ask(&program) {
+        let file = model::load();
+        let found: Option<Account> = file
+            .account
+            .iter()
+            .find(|account| account.id == id)
+            .cloned();
+        // A program that may ask for nothing is not told whether the account exists.
+        let allowed = match &found {
+            Some(account) => may_ask(&program, account),
+            None => program == MANOR_ASKER || ASKERS.contains(&program.as_str()),
+        };
+        if !allowed {
             return Err(zbus::fdo::Error::AccessDenied(format!(
                 "{program} may not ask for account credentials"
             )));
         }
-        let file = model::load();
-        let account: Account = file
-            .account
-            .iter()
-            .find(|account| account.id == id)
-            .cloned()
-            .ok_or_else(|| failed(format!("no account called “{id}”")))?;
+        let account = found.ok_or_else(|| failed(format!("no account called “{id}”")))?;
         match account.auth {
+            Auth::Anonymous => Ok(("none".to_owned(), String::new(), String::new())),
+            Auth::Token => {
+                let token = secrets::read_or_unlock(connection, &id, "token")
+                    .await
+                    .map_err(failed)?;
+                Ok(("token".to_owned(), String::new(), token))
+            }
             Auth::Password => {
                 let password = secrets::read_or_unlock(connection, &id, "password")
                     .await
@@ -338,11 +385,33 @@ mod tests {
 
     #[test]
     fn only_autarks_own_apps_may_ask() {
+        let mail = model::preset("fastmail", "ada@example.org").unwrap();
         for program in ["autark-mail", "autark-contacts", "autark-settings"] {
-            assert!(may_ask(program), "{program}");
+            assert!(may_ask(program, &mail), "{program}");
         }
-        for program in ["autark-ai", "autark-calendar", "python3", "curl", ""] {
-            assert!(!may_ask(program), "{program}");
+        for program in [
+            "autark-manor",
+            "autark-ai",
+            "autark-calendar",
+            "python3",
+            "curl",
+            "",
+        ] {
+            assert!(!may_ask(program, &mail), "{program}");
+        }
+    }
+
+    #[test]
+    fn a_manor_is_for_the_manor_alone() {
+        for has_token in [true, false] {
+            let manor = model::manor("https://wall.example.org", has_token).unwrap();
+            assert!(may_ask("autark-manor", &manor));
+            for program in ASKERS
+                .into_iter()
+                .chain(["autark-manor-x", "autark", "python3", ""])
+            {
+                assert!(!may_ask(program, &manor), "{program}");
+            }
         }
     }
 

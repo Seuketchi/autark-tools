@@ -1,8 +1,9 @@
 //! `autark-accounts`: the accounts service (`org.autark.Accounts1`), and a small command line for it:
-//! `autark-accounts list`, `add-google`, `add-outlook`, `unlock` (asks the keyring to unlock, with its own prompt), `add <provider> <email> [json]` (the password from
+//! `autark-accounts list`, `add-google`, `add-outlook`, `add-manor <https-address>` (the token, if it asks for one, from
+//! `AUTARK_ACCOUNT_TOKEN`, else the first line on standard input, empty for none), `unlock` (asks the keyring to unlock, with its own prompt), `add <provider> <email> [json]` (the password from
 //! `AUTARK_ACCOUNT_PASSWORD`, else the first line on standard input; `json` overrides servers: `{"carddav":"https://…"}`), `remove <id>`.
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 
 use autark_accounts::client::AccountsProxy;
 use autark_accounts::{model, server};
@@ -33,6 +34,14 @@ fn serve() -> Result<(), String> {
     })
 }
 
+/// A secret, never taken from the command line: the variable `name`, else the first line on standard input.
+fn secret(name: &str) -> Result<String, String> {
+    match std::env::var(name) {
+        Ok(secret) if !secret.is_empty() => Ok(secret),
+        _ => Ok(std::io::stdin().lock().lines().next().transpose().map_err(|err| err.to_string())?.unwrap_or_default()),
+    }
+}
+
 async fn command(args: &[String]) -> Result<(), String> {
     let connection = zbus::Connection::session()
         .await
@@ -48,6 +57,10 @@ async fn command(args: &[String]) -> Result<(), String> {
                 println!("No accounts yet. Try: autark-accounts add-google");
             }
             for account in list {
+                if account.is_manor() {
+                    println!("{}\t{}\t{}", account.id, account.provider, account.url);
+                    continue;
+                }
                 println!("{}\t{}\t{}\t{}", account.id, account.provider, account.email, if account.has_mail() { "mail" } else { "" });
             }
         }
@@ -55,14 +68,17 @@ async fn command(args: &[String]) -> Result<(), String> {
         ["add-outlook"] => println!("{}", accounts.add_oauth("outlook").await.map_err(said)?),
         ["unlock"] => accounts.unlock().await.map_err(said)?,
         ["add", provider, email, rest @ ..] => {
-            let password = match std::env::var("AUTARK_ACCOUNT_PASSWORD") {
-                Ok(password) if !password.is_empty() => password,
-                _ => std::io::stdin().lock().lines().next().transpose().map_err(|err| err.to_string())?.unwrap_or_default(),
-            };
+            let password = secret("AUTARK_ACCOUNT_PASSWORD")?;
             println!("{}", accounts.add_password(provider, email, password.trim_end(), rest.first().copied().unwrap_or_default()).await.map_err(said)?);
         }
+        ["add-manor", address] => {
+            if std::io::stdin().is_terminal() {
+                eprint!("Token (empty for none): ");
+            }
+            println!("{}", accounts.add_manor(address, &secret("AUTARK_ACCOUNT_TOKEN")?).await.map_err(said)?);
+        }
         ["remove", id] => accounts.remove(id).await.map_err(said)?,
-        _ => return Err("usage: autark-accounts [daemon | list | add-google | add-outlook | unlock | add <provider> <email> [json] | remove <id>]".to_owned()),
+        _ => return Err("usage: autark-accounts [daemon | list | add-google | add-outlook | add-manor <https-address> | unlock | add <provider> <email> [json] | remove <id>]".to_owned()),
     }
     Ok(())
 }

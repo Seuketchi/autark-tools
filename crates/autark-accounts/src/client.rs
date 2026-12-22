@@ -22,6 +22,10 @@ pub trait Accounts {
         extra: &str,
     ) -> zbus::Result<String>;
 
+    /// Adds a manor account at an `https://` address, and returns its ID. The token is kept in the keyring;
+    /// leave it empty for a manor that asks for none.
+    fn add_manor(&self, address: &str, token: &str) -> zbus::Result<String>;
+
     fn remove(&self, id: &str) -> zbus::Result<()>;
 
     /// Unlocks the keyring, showing its own password prompt if it needs one. Offer this when a call fails with
@@ -29,6 +33,7 @@ pub trait Accounts {
     fn unlock(&self) -> zbus::Result<()>;
 
     /// What an app signs in with: the kind (`password` or `oauth`), the name to sign in as, and the password
-    /// or a fresh access token. Only Autark's own apps are answered.
+    /// or a fresh access token. Only Autark's own apps are answered. A manor account is answered to
+    /// `autark-manor` alone, as `token` and the token or `none` and nothing, with no name either way.
     fn credentials(&self, id: &str) -> zbus::Result<(String, String, String)>;
 }
