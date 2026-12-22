@@ -92,6 +92,9 @@ impl Kind {
 
 /// How many characters of a string an app sent are shown.
 const SHOWN: usize = 200;
+/// The same for an item of a drop-down, which can't be ellipsized short of a factory of our own, and that would lose
+/// the tick on the chosen one.
+const IN_A_LIST: usize = 48;
 
 /// How many rows the answer's bar shows before they scroll.
 const ROWS: i32 = 5;
@@ -141,13 +144,20 @@ fn one_line(name: &OsStr) -> String {
 
 /// A string an app sent, as it is shown: on one line and only so much of it, since a very long one makes a window
 /// too big to draw. What the app is told back is as it sent it.
-fn clip(text: &str) -> String {
+fn clip(text: &str, most: usize) -> String {
     let mut line = one_line(OsStr::new(text));
-    if let Some((end, _)) = line.char_indices().nth(SHOWN) {
+    if let Some((end, _)) = line.char_indices().nth(most) {
         line.truncate(end);
         line.push('…');
     }
     line
+}
+
+/// Ends `label` in "…" past `chars` characters, or sooner where there is less room, so that no words of an app's
+/// widen the dialog past the screen.
+fn ellipsize(label: &gtk::Label, chars: i32) {
+    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    label.set_max_width_chars(chars);
 }
 
 /// Makes the dialog for `request` under `title`, and tells `done` once how it went. The window it gives back is the
@@ -209,8 +219,7 @@ impl Dialog {
         let mut rows = 0;
         let mut row = |label: &gtk::Label, widget: &gtk::Widget| {
             label.set_xalign(1.0);
-            label.set_wrap(true);
-            label.set_max_width_chars(32);
+            ellipsize(label, 32);
             grid.attach(label, 0, rows, 1, 1);
             grid.attach(widget, 1, rows, 1, 1);
             rows += 1;
@@ -236,7 +245,7 @@ impl Dialog {
         if let Request::SaveFiles(save) = &request {
             let names: Vec<String> = save.files.iter().map(|name| one_line(name)).collect();
             let list = gtk::Label::builder()
-                .label(clip(&names.join(", ")))
+                .label(clip(&names.join(", "), SHOWN))
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .max_width_chars(48)
@@ -257,14 +266,22 @@ impl Dialog {
             selected,
         } in &common.choices
         {
-            let label = clip(label);
+            let label = clip(label, SHOWN);
             let chooser = if options.is_empty() {
-                let check = gtk::CheckButton::with_label(&label);
+                let words = gtk::Label::new(Some(&label));
+                words.set_xalign(0.0);
+                ellipsize(&words, 48);
+                let check = gtk::CheckButton::new();
+                check.set_child(Some(&words));
+                speak::name(&check, &label);
                 check.set_active(selected == "true");
                 row(&gtk::Label::new(None), check.upcast_ref());
                 Chooser::Check(check)
             } else {
-                let labels: Vec<String> = options.iter().map(|(_, label)| clip(label)).collect();
+                let labels: Vec<String> = options
+                    .iter()
+                    .map(|(_, label)| clip(label, IN_A_LIST))
+                    .collect();
                 let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
                 let list = gtk::DropDown::from_strings(&labels);
                 list.set_halign(gtk::Align::Start);
@@ -296,7 +313,10 @@ impl Dialog {
             Request::SaveFiles(_) => 0,
         };
         let types = (!filters.is_empty()).then(|| {
-            let names: Vec<String> = filters.iter().map(|filter| clip(&filter.name)).collect();
+            let names: Vec<String> = filters
+                .iter()
+                .map(|filter| clip(&filter.name, IN_A_LIST))
+                .collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             let list = gtk::DropDown::from_strings(&names);
             list.set_halign(gtk::Align::Start);
@@ -315,10 +335,16 @@ impl Dialog {
             .css_classes(["note"])
             .build();
         let cancel = gtk::Button::with_mnemonic("_Cancel");
-        let accept_label = common.accept_label.as_deref().map(clip);
+        let accept_label = common
+            .accept_label
+            .as_deref()
+            .map(|label| clip(label, SHOWN));
         let accept =
             gtk::Button::with_mnemonic(accept_label.as_deref().unwrap_or(kind.accept_label()));
         accept.add_css_class("primary");
+        if let Some(words) = accept.child().and_downcast::<gtk::Label>() {
+            ellipsize(&words, 32);
+        }
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.append(&note);
         buttons.append(&cancel);
@@ -352,7 +378,7 @@ impl Dialog {
             _ => None,
         };
         Self {
-            title: clip(title),
+            title: clip(title, SHOWN),
             kind,
             filters,
             on: Cell::new(on),
@@ -1558,6 +1584,9 @@ mod tests {
             .collect();
         assert_eq!(too_long, Vec::<usize>::new());
         assert!(win.window.title().unwrap().chars().count() <= SHOWN + 1);
+        // Narrow enough for half of a 1920 px screen, as the window is without them.
+        let (least, ..) = win.window.measure(gtk::Orientation::Horizontal, -1);
+        assert!(least <= 960, "the dialog needs {least} px at least");
         select(&win, &["a.txt"]);
         dialog(&win).accept.emit_clicked();
         let answer = chosen().unwrap();
