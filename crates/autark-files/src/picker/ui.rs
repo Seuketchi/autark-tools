@@ -90,6 +90,9 @@ impl Kind {
     }
 }
 
+/// How many characters of a string an app sent are shown.
+const SHOWN: usize = 200;
+
 /// How many rows the answer's bar shows before they scroll.
 const ROWS: i32 = 5;
 
@@ -134,6 +137,17 @@ fn one_line(name: &OsStr) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+/// A string an app sent, as it is shown: on one line and only so much of it, since a very long one makes a window
+/// too big to draw. What the app is told back is as it sent it.
+fn clip(text: &str) -> String {
+    let mut line = one_line(OsStr::new(text));
+    if let Some((end, _)) = line.char_indices().nth(SHOWN) {
+        line.truncate(end);
+        line.push('…');
+    }
+    line
 }
 
 /// Makes the dialog for `request` under `title`, and tells `done` once how it went. The window it gives back is the
@@ -222,7 +236,7 @@ impl Dialog {
         if let Request::SaveFiles(save) = &request {
             let names: Vec<String> = save.files.iter().map(|name| one_line(name)).collect();
             let list = gtk::Label::builder()
-                .label(names.join(", "))
+                .label(clip(&names.join(", ")))
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .max_width_chars(48)
@@ -243,19 +257,21 @@ impl Dialog {
             selected,
         } in &common.choices
         {
+            let label = clip(label);
             let chooser = if options.is_empty() {
-                let check = gtk::CheckButton::with_label(label);
+                let check = gtk::CheckButton::with_label(&label);
                 check.set_active(selected == "true");
                 row(&gtk::Label::new(None), check.upcast_ref());
                 Chooser::Check(check)
             } else {
-                let labels: Vec<&str> = options.iter().map(|(_, label)| label.as_str()).collect();
+                let labels: Vec<String> = options.iter().map(|(_, label)| clip(label)).collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
                 let list = gtk::DropDown::from_strings(&labels);
                 list.set_halign(gtk::Align::Start);
                 let at = options.iter().position(|(id, _)| id == selected);
                 list.set_selected(at.and_then(|at| u32::try_from(at).ok()).unwrap_or(0));
-                speak::name(&list, label);
-                row(&gtk::Label::new(Some(label)), list.upcast_ref());
+                speak::name(&list, &label);
+                row(&gtk::Label::new(Some(&label)), list.upcast_ref());
                 Chooser::List(list, options.iter().map(|(id, _)| id.clone()).collect())
             };
             choices.push((id.clone(), chooser));
@@ -280,7 +296,8 @@ impl Dialog {
             Request::SaveFiles(_) => 0,
         };
         let types = (!filters.is_empty()).then(|| {
-            let names: Vec<&str> = filters.iter().map(|filter| filter.name.as_str()).collect();
+            let names: Vec<String> = filters.iter().map(|filter| clip(&filter.name)).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
             let list = gtk::DropDown::from_strings(&names);
             list.set_halign(gtk::Align::Start);
             list.set_selected(u32::try_from(on).unwrap_or(0));
@@ -298,12 +315,9 @@ impl Dialog {
             .css_classes(["note"])
             .build();
         let cancel = gtk::Button::with_mnemonic("_Cancel");
-        let accept = gtk::Button::with_mnemonic(
-            common
-                .accept_label
-                .as_deref()
-                .unwrap_or(kind.accept_label()),
-        );
+        let accept_label = common.accept_label.as_deref().map(clip);
+        let accept =
+            gtk::Button::with_mnemonic(accept_label.as_deref().unwrap_or(kind.accept_label()));
         accept.add_css_class("primary");
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         buttons.append(&note);
@@ -338,7 +352,7 @@ impl Dialog {
             _ => None,
         };
         Self {
-            title: title.to_owned(),
+            title: clip(title),
             kind,
             filters,
             on: Cell::new(on),
@@ -367,7 +381,7 @@ impl Dialog {
         win.window.add_css_class("picker");
         win.window.set_default_size(920, 640);
         let heading = gtk::Label::builder()
-            .label(one_line(OsStr::new(&self.title)))
+            .label(&self.title)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["picker-title"])
             .build();
@@ -1498,6 +1512,63 @@ mod tests {
             win.window.close();
             assert_eq!(chosen(), None);
         }
+
+        // An app's strings are shown clipped: one of any length would make a window too big to draw, which crashes.
+        // What it is told back is as it sent it.
+        let long = "w".repeat(3000);
+        let mut asked = common(Some(&dir));
+        asked.accept_label = Some(long.clone());
+        asked.choices = vec![
+            Choice {
+                id: long.clone(),
+                label: long.clone(),
+                options: vec![(long.clone(), long.clone())],
+                selected: long.clone(),
+            },
+            Choice {
+                id: "check".into(),
+                label: long.clone(),
+                options: Vec::new(),
+                selected: "true".into(),
+            },
+        ];
+        let all_files = Filter {
+            name: long.clone(),
+            rules: vec![Rule::Glob("*".into())],
+        };
+        let request = Request::Open(OpenFile {
+            common: asked,
+            filters: Filters {
+                list: vec![all_files.clone()],
+                current: None,
+            },
+            multiple: false,
+            directory: false,
+        });
+        let win = show(&long, request);
+        let drawn = Instant::now();
+        until("some frames", || {
+            drawn.elapsed() > Duration::from_millis(500)
+        });
+        let too_long: Vec<usize> = all(win.window.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .map(|label| label.text().chars().count())
+            .filter(|&chars| chars > SHOWN + 1)
+            .collect();
+        assert_eq!(too_long, Vec::<usize>::new());
+        assert!(win.window.title().unwrap().chars().count() <= SHOWN + 1);
+        select(&win, &["a.txt"]);
+        dialog(&win).accept.emit_clicked();
+        let answer = chosen().unwrap();
+        assert_eq!(
+            answer.choices,
+            [
+                (long.clone(), long.clone()),
+                ("check".to_owned(), "true".to_owned())
+            ]
+        );
+        assert_eq!(answer.filter, Some(all_files));
 
         // The keyboard starts on the first file of an Open dialog.
         let win = show("Open", open(Some(&dir), false, false));
