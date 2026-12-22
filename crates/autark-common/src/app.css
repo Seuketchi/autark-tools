@@ -34,8 +34,8 @@
      switch              accent when on, white knob in both modes
      spinbutton          a number field with steppers
      .app-stepper        the same look for a hand-built stepper
-     popover             a popover or menu on the bar panels' glass
-     tooltip             the dock's glass capsule
+     popover             a popover or menu, on the app glass
+     tooltip             a glass capsule, as the dock's
      window.dialog.alert an alert, as a panel
      window.dialog.message the same, as GTK 4.22 names it
      .app-empty          an empty state: icon, caption and a primary button
@@ -55,6 +55,14 @@ window.autark-app .titlebar:not(.app-header) {
   border: none;
   background: none;
   box-shadow: none;
+}
+
+/* App windows and alerts cast the panels' shadow, softer than GTK's own. On a window Wayfire does blur (Settings) it is
+   also too faint to be blurred into a halo. */
+window.autark-app.csd:not(.maximized):not(.fullscreen):not(.tiled),
+window.dialog.alert.csd,
+window.dialog.message.csd {
+  box-shadow: var(--shadow-panel), 0 0 0 1px @glass_line;
 }
 
 .app-content {
@@ -105,7 +113,7 @@ window.autark-app .app-header.app-header.compact {
 
 .app-sidebar {
   padding: var(--space-2) var(--space-3);
-  background-color: @glass_thick;
+  background-color: @glass_app;
   border-right: 1px solid alpha(@text, 0.08);
   color: @text;
 }
@@ -159,6 +167,11 @@ listview.app-list row:selected label {
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: @text2;
+}
+
+/* On the sidebar's glass `@text2` falls under 4.5:1. */
+.app-sidebar .app-section {
+  color: alpha(@text, 0.8);
 }
 
 list.app-list,
@@ -477,14 +490,14 @@ window.autark-app .app-stepper > button:hover {
   background-color: @control_hover;
 }
 
-/* Popovers and menus: the bar panels' glass */
+/* Popovers and menus: the app glass, which reads with nothing blurred behind it */
 
 popover > contents,
 popover.menu > contents {
   padding: var(--space-3);
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
-  background-color: @glass;
+  background-color: @glass_app;
   box-shadow: var(--shadow-panel);
   color: @text;
 }
@@ -518,7 +531,7 @@ tooltip {
   padding: 4px 12px;
   border: none;
   border-radius: var(--radius-capsule);
-  background-color: @glass;
+  background-color: @glass_app;
   box-shadow: inset 0 0 0 1px @glass_edge, 0 0 0 1px @glass_line;
   color: @text;
 }
@@ -532,7 +545,7 @@ tooltip > box > label {
 window.dialog.alert,
 window.dialog.message {
   border-radius: var(--radius-panel);
-  background-color: @glass;
+  background-color: @glass_app;
   color: @text;
 }
 

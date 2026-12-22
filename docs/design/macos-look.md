@@ -97,14 +97,23 @@ The HIG ([Materials](https://developer.apple.com/design/human-interface-guidelin
 - "Clear" glass needs a dimming layer over bright content **(H)**.
 - macOS blends behind the window or within it **(H)**.
 
-Frost has four fills. The fills are colour tokens; the blur itself comes from Wayfire (see §4).
+Frost has five fills. The fills are colour tokens; the blur itself comes from Wayfire (see §4).
 
 | Material | Used for | Light | Dark |
 |---|---|---|---|
 | `glass_thin` | menu bar, dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
-| `glass` | drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
-| `glass_thick` | Settings sidebar, lock-screen cards, OSD | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,42,40,0.84)` **(E)**, from the measured `#2C2A28` |
+| `glass` | the shell's drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
+| `glass_thick` | lock-screen cards, OSD, notification cards, the polkit dialog | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,42,40,0.84)` **(E)**, from the measured `#2C2A28` |
+| `glass_app` | app sidebars, popovers, alerts and tooltips | `rgba(236,236,236,0.95)` **(E)** | `rgba(44,42,40,0.95)` **(E)** |
 | `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` **(E)** | `rgba(255,255,255,0.07)` **(E)**: `#292929` over `#181818` |
+
+**Text on an app's glass must read with nothing blurred behind it** (app windows aren't blurred, see §4.1).
+`frost_app_text_reads_over_unblurred_content` in `theme.rs` holds `glass_app` to this
+over solid black and solid white: text, headings and section labels at 4.5:1 or more, and what is behind showing at no
+more than 1.20:1 against itself in dark and 1.15:1 in light. 4.5:1 alone would allow about 0.7, where a terminal behind
+a sidebar is still easy to read. Dark needs 0.95 for `text2`; in light a headless render at 0.92 (1.21:1) still let the
+terminal be read, so it is 0.95 too. Light `text2` is under 4.5:1 even on the opaque colour, so sidebar section labels
+are `alpha(@text, 0.8)`.
 
 Every glass surface also has a 1 px inner highlight (`glass_edge`) and a 1 px outer hairline (`glass_line`). That is
 how a Mac panel reads as a lit sheet of glass, and it is the cheapest way to fake Tahoe's specular edge.
@@ -240,7 +249,7 @@ accent = "blue"    # Existing key. Frost's default is blue
 |---|---|---|---|
 | `ground` | `#ECECEC` | `#1E1E1E` | window background |
 | `surface` | `#FFFFFF` | `#2A2928` **(M)** | |
-| `sidebar` | `#E8E8E8` | `#2C2A28` **(M)** | opaque fallback; translucent sidebars use `glass_thick` |
+| `sidebar` | `#E8E8E8` | `#2C2A28` **(M)** | opaque fallback; translucent sidebars use `glass_app` |
 | `border` | `#D8D8D8` | `#3D3C3B` **(M)** | |
 | `text` | `#1D1D1F` | `#F5F5F7` | |
 | `text2` | `#6E6E73` | `#A1A1A6` | |
@@ -270,6 +279,7 @@ For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise e
 | `glass_thin` | `rgba(255,255,255,0.28)` | `rgba(30,30,30,0.34)` | Linen `bar` |
 | `glass` | `rgba(246,246,246,0.72)` | `rgba(24,24,24,0.74)` | `alpha(surface, 0.94)` |
 | `glass_thick` | `rgba(236,236,236,0.84)` | `rgba(44,42,40,0.84)` | `alpha(sidebar, 0.94)` |
+| `glass_app` | `rgba(236,236,236,0.95)` | `rgba(44,42,40,0.95)` | `alpha(sidebar, 0.94)` |
 | `card_on_glass` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.07)` | `raised` |
 | `glass_edge` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.10)` | `transparent` |
 | `glass_line` | `rgba(0,0,0,0.12)` | `rgba(0,0,0,0.55)` | `alpha(text, 0.10)` |
@@ -327,7 +337,7 @@ put it on large labels, and `adjust()` maps it to `font-family: "Inter Display",
 | `autark-launcher` | `launcher.css`, `main.rs`, `search.rs`, `apps.rs` | Drop the `.backdrop` dim (alpha 0) so the whole screen isn't blurred. Move the dialog to about 22 % of the screen height. Width 680 px. A capsule field 52 px tall with a 22 px Inter Display placeholder and a magnifier glyph at the left. Empty state is the field only; results grow below inside the same `glass` panel, with an `accent` selected row and `--radius-control`. Category chips ("Apps", "Files", "Actions", "Clipboard") as capsules under the field once typing starts. |
 | `autark-notifyd` | `notifyd.css`, `card.rs`, `centre.rs`, `main.rs` | Banners: 344 px wide **(E)**, `glass`, 18 px radius, a 32 px app icon at the left, bold 13 px title, 13 px body, time at the top right in `text3`, and a close × that shows on hover at the top left. Stacks show two offset cards behind. Centre: no outer panel; cards float on glass directly over the wallpaper. The widgets grid uses 18 px tiles. Quick toggles become Control Center tiles: round `control` buttons that fill with `accent` and turn white when on, label below |
 | `autark-lock` | `lock.css`, `main.rs` | Background: the **wallpaper blurred by the client** (see §4.3), dimmed 20 %. Date (17 px semibold) above a 96–120 px Inter Display clock at the top centre. Avatar 64 px, name, and a 30 px-tall capsule password field in `glass_thick`, all at the bottom centre. Notifications sit under the clock as `glass_thick` cards |
-| `autark-settings` | `settings.css`, `main.rs`, `ui.rs`, `icon.rs`, `panes/appearance.rs` | The window background is transparent under the sidebar and the sidebar uses `glass_thick`, so Wayfire's toplevel blur shows the desktop through it. Capsule search at the top of the sidebar. Nav rows get 20 px `sys_*` tiles with white glyphs, and the selected row is filled with the accent and has 6 px radius. Groups are inset cards (`--radius-card`) with separators indented past the icon. Window dots at the top left. Appearance pane: add Look (Linen / Frost), Blur (on/off) and Window buttons (dots / quiet) |
+| `autark-settings` | `settings.css`, `main.rs`, `ui.rs`, `icon.rs`, `panes/appearance.rs` | The window background is transparent under the sidebar and the sidebar uses `glass_app`, so Wayfire's toplevel blur shows the desktop through it. Capsule search at the top of the sidebar. Nav rows get 20 px `sys_*` tiles with white glyphs, and the selected row is filled with the accent and has 6 px radius. Groups are inset cards (`--radius-card`) with separators indented past the icon. Window dots at the top left. Appearance pane: add Look (Linen / Frost), Blur (on/off) and Window buttons (dots / quiet) |
 | `autark-files` | `files.css`, `views.rs`, `icons.rs`, `thumbnails.rs` | The views take the window's accent. Folders are drawn in the accent itself (the widget's CSS `color`, as the sidebar glyphs do: front face = accent, back = the accent 22 % darker) with a white emblem for Desktop, Documents, Downloads (the Inbox), Pictures, Music, Videos, Apps and the PARA folders. Pages carry a glyph for their kind (document, picture, play, note, archive, code) and the extension on a badge. Links wear a small arrow, a broken link is drawn at 45 % opacity, and Show Hidden dims hidden items to 50 %. On a selected row the folder turns `on_accent`. Rows and tiles ease `background-color` over `--dur-fast`/`--ease` (nothing at rest; `reduce_motion` stops them, and the Icons/List crossfade); a folder that would take a drop gets a 2 px accent outline and a 16 % accent fill. The list's columns resize, sizes are right-aligned with tabular figures, Kind is 210 px. A rename is a field on the item itself (1 px accent border, 3 px accent halo). Icon view: Ctrl+= / Ctrl+- step 48/64/80/96/128 px, Sort By in the empty-space menu, both kept in `state`; typing a name selects it. Thumbnails: only for items on screen, two at a time, never a FIFO or device; PDFs and videos through an installed `.thumbnailer` |
 | `autark-osd` | its CSS | A rounded `glass_thick` HUD with a 4 px `track` bar, placed where the macOS volume HUD sits (top right in Tahoe) **(E)** |
 | `autark-common` | `theme.rs`, `chrome.rs`, `wallpaper.rs` | §3.2–3.5, plus the Frost wallpaper (§5) |
@@ -377,6 +387,17 @@ alpha_exponent = 2.0        # keeps faint shadow pixels nearly unblurred
 ```
 
 Settings can set these live over IPC, as `autark-settings/src/wayfire.rs` already does for keyboard options.
+
+**The rule as it is now** (`blur_by_default`, one line; a copy is in
+`crates/autark-keys/tests/fixtures/wayfire.ini`):
+
+```ini
+blur_by_default = (type is "panel") | ((type is "overlay") & !(app_id is "autark-island") & !(app_id is "autark-outside") & !(app_id is "autark-island-outside")) | (app_id is "org.autark.Settings")
+```
+
+App windows other than Settings are left unblurred, and their text reads through `glass_app` alone (§2.2). Blurring
+them all was tried and dropped: it cost 1.4 to 1.8 times the GPU time and 4 to 5 times the CPU while an app animates,
+for a gain hardly visible through a 0.95 fill, and it doesn't reach popovers.
 
 ### 4.2 Limits and degradations
 

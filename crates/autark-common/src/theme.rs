@@ -527,8 +527,10 @@ const FROST_ALIASES: [(&str, &str); 4] = [
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
 /// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
-/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. Linen has the same tokens
-/// with its present, nearly opaque values, so shared CSS works in both looks.
+/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_app` is the fill under
+/// app text (sidebars, popovers, alerts, tooltips): app windows aren't blurred, so it is nearly opaque
+/// (`frost_app_text_reads_over_unblurred_content`). Linen has the same tokens with its present, nearly opaque values,
+/// so shared CSS works in both looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub ground: String,
@@ -565,6 +567,8 @@ pub struct Palette {
     pub glass: String,
     /// The Settings sidebar, lock-screen cards, the OSD.
     pub glass_thick: String,
+    /// Glass under an app's own text.
+    pub glass_app: String,
     /// Grouped rows inside a glass panel.
     pub card_on_glass: String,
     /// A 1 px highlight just inside a glass edge.
@@ -630,6 +634,7 @@ impl Palette {
             glass_thin: String::new(),
             glass: String::new(),
             glass_thick: String::new(),
+            glass_app: String::new(),
             card_on_glass: String::new(),
             glass_edge: String::new(),
             glass_line: String::new(),
@@ -748,6 +753,7 @@ impl Palette {
         palette.glass_thin = palette.bar.clone();
         palette.glass = rgba(&palette.surface, 0.94);
         palette.glass_thick = rgba(&palette.sidebar, 0.94);
+        palette.glass_app = palette.glass_thick.clone();
         palette.card_on_glass = palette.raised.clone();
         palette.glass_edge = "transparent".into();
         palette.glass_line = rgba(&palette.text, 0.10);
@@ -823,6 +829,7 @@ impl Palette {
                 glass_thin,
                 glass: glass("#181818", 0.74),
                 glass_thick: glass("#2C2A28", 0.84),
+                glass_app: glass("#2C2A28", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.07),
                 glass_edge: rgba("#FFFFFF", 0.10),
                 glass_line: rgba("#000000", 0.55),
@@ -859,6 +866,7 @@ impl Palette {
                 glass_thin,
                 glass: glass("#F6F6F6", 0.72),
                 glass_thick: glass("#ECECEC", 0.84),
+                glass_app: glass("#ECECEC", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.55),
                 glass_edge: rgba("#FFFFFF", 0.55),
                 glass_line: rgba("#000000", 0.12),
@@ -889,7 +897,7 @@ impl Palette {
             .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); 45] {
+    pub fn tokens(&self) -> [(&'static str, &str); 46] {
         [
             ("ground", &self.ground),
             ("surface", &self.surface),
@@ -914,6 +922,7 @@ impl Palette {
             ("glass_thin", &self.glass_thin),
             ("glass", &self.glass),
             ("glass_thick", &self.glass_thick),
+            ("glass_app", &self.glass_app),
             ("card_on_glass", &self.card_on_glass),
             ("glass_edge", &self.glass_edge),
             ("glass_line", &self.glass_line),
@@ -1788,6 +1797,11 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "rgba(44, 42, 40, 0.84)",
             ),
             (
+                "glass_app",
+                "rgba(236, 236, 236, 0.95)",
+                "rgba(44, 42, 40, 0.95)",
+            ),
+            (
                 "card_on_glass",
                 "rgba(255, 255, 255, 0.55)",
                 "rgba(255, 255, 255, 0.07)",
@@ -1880,6 +1894,97 @@ windowcontrols:not(.autark-controls) button.close:hover {
         }
     }
 
+    /// The colour of an `rgba(r, g, b, a)` or `#RRGGBB` token as painted over `under`.
+    fn over(value: &str, under: [f64; 3]) -> [f64; 3] {
+        if value.starts_with('#') {
+            return channels(value);
+        }
+        let parts: Vec<f64> = value
+            .strip_prefix("rgba(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not a colour: {value}"))
+            .split(',')
+            .map(|part| part.trim().parse().unwrap())
+            .collect();
+        std::array::from_fn(|at| parts[at] * parts[3] + under[at] * (1.0 - parts[3]))
+    }
+
+    /// WCAG's contrast ratio between two colours in sRGB channels.
+    fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let luminance = |colour: [f64; 3]| {
+            let [r, g, b] = colour.map(|channel| {
+                let c = channel / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Nothing behind an app's glass is blurred, so it is checked bare, over the two ends of what can be there: black
+    /// and white. Any other content lies between them.
+    #[test]
+    fn frost_app_text_reads_over_unblurred_content() {
+        const BACKDROPS: [[f64; 3]; 2] = [[0.0; 3], [255.0; 3]];
+        // The sidebar's section labels, as `app.css` colours them.
+        const LABEL: f64 = 0.8;
+        assert!(include_str!("app.css").contains(&format!(
+            ".app-sidebar .app-section {{\n  color: alpha(@text, {LABEL});"
+        )));
+        for dark in [false, true] {
+            for (accent, ..) in FROST_ACCENTS {
+                for (contrast, blur) in [(false, true), (true, true), (false, false), (true, false)]
+                {
+                    let p = Palette::frost(dark, accent, contrast, blur);
+                    let case = format!("dark {dark}, {accent}, contrast {contrast}, blur {blur}");
+                    let glass = BACKDROPS.map(|under| over(&p.glass_app, under));
+                    // What is behind shows as no more than a faint texture: its own black and white text ends up
+                    // this close together. Text behind is read at a lower ratio on a light fill than on a dark one.
+                    let ghost = ratio(glass[0], glass[1]);
+                    let most = if dark { 1.20 } else { 1.15 };
+                    assert!(ghost <= most, "what is behind shows at {ghost:.2}:1 ({case})");
+                    for fill in glass {
+                        let label = over(&rgba(&p.text, LABEL), fill);
+                        let hover = over(&p.control, fill);
+                        let card = over(&p.card_on_glass, fill);
+                        for (name, text, ground) in [
+                            ("text", &p.text, fill),
+                            ("heading", &p.heading, fill),
+                            ("text on a hovered row", &p.text, hover),
+                            ("text on a card", &p.text, card),
+                        ] {
+                            let got = ratio(channels(text), ground);
+                            assert!(got >= 4.5, "{name} is {got:.2}:1 ({case})");
+                        }
+                        let got = ratio(label, fill);
+                        assert!(got >= 4.5, "section label is {got:.2}:1 ({case})");
+                        // Light Frost's text2 is under 4.5 on the sidebar's colour even when it is opaque, which is why
+                        // the labels don't use it; dark's holds, for the rows apps draw in it.
+                        if dark {
+                            let got = ratio(channels(&p.text2), fill);
+                            assert!(got >= 4.5, "text2 is {got:.2}:1 ({case})");
+                        }
+                    }
+                    // The shell's thinner fills: their main text holds too, blurred or not.
+                    for (name, shell) in [("glass", &p.glass), ("glass_thick", &p.glass_thick)] {
+                        for under in BACKDROPS {
+                            let fill = over(shell, under);
+                            for ground in [fill, over(&p.card_on_glass, fill)] {
+                                let got = ratio(channels(&p.text), ground);
+                                assert!(got >= 4.5, "text on {name} is {got:.2}:1 ({case})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn frost_contrast_raises_the_quiet_greys() {
         let plain = Palette::frost(false, "blue", false, true);
@@ -1930,7 +2035,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 45);
+        assert_eq!(tokens.len(), 46);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();
