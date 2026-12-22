@@ -1100,12 +1100,10 @@ pub fn view(hub: &Rc<Hub>) -> gtk::Button {
             "lucide-play-symbolic"
         }));
         label.set_label(&summary.text());
-        let tip = format!(
-            "{} · {}",
-            summary.identity,
-            if summary.playing { "Pause" } else { "Play" }
-        );
-        button.set_tooltip_text(Some(&tip));
+        let click = if summary.playing { "Pause" } else { "Play" };
+        button.set_tooltip_text(Some(&format!("{} · {click}", summary.identity)));
+        // The words shown are the track's, not what a click does.
+        crate::speak::name(button, &format!("{click} {}", summary.text()));
     });
     button
 }

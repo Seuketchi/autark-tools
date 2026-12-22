@@ -9,6 +9,8 @@ use gtk::glib;
 use gtk::pango;
 use gtk::prelude::*;
 
+use crate::speak;
+
 /// The `X-Autark-Box` key a launcher can carry to say which box its app runs in.
 const BOX_KEY: &str = "X-Autark-Box";
 
@@ -141,6 +143,10 @@ impl Grid {
             // Only the untrusted mark gets a tooltip, its name alone: descriptions popped up over the names around them.
             tile.set_tooltip_text(untrusted.then(|| app_title(app)).as_deref());
             self.flow.append(&tile);
+            // The cell around the tile is what takes the focus and the click.
+            if let Some(cell) = tile.parent() {
+                speak::name(&cell, &format!("Open {}", app_title(app)));
+            }
         }
         *self.apps.borrow_mut() = apps;
     }
