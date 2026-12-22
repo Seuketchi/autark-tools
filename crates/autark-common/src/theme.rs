@@ -338,7 +338,9 @@ fn gtk_css_text(theme: &Theme) -> String {
 @define-color accent_fg_color {on_accent};
 @define-color accent_color {accent_text};
 @define-color destructive_bg_color {danger};
+@define-color destructive_fg_color {on_danger};
 @define-color error_bg_color {danger};
+@define-color error_fg_color {on_danger};
 
 {buttons}",
         surface = p.surface,
@@ -350,6 +352,7 @@ fn gtk_css_text(theme: &Theme) -> String {
         on_accent = p.on_accent,
         accent_text = p.accent_text,
         danger = p.danger,
+        on_danger = p.on_danger,
     )
 }
 
@@ -375,12 +378,13 @@ windowcontrols:not(.autark-controls) button:hover {{
 
 windowcontrols:not(.autark-controls) button.close:hover {{
   background-color: {danger};
-  color: #FFFFFF;
+  color: {on_danger};
 }}
 ",
         text = p.text,
         text2 = p.text2,
         danger = p.danger,
+        on_danger = p.on_danger,
     )
 }
 
@@ -553,6 +557,8 @@ pub struct Palette {
     /// Cards a shade off the surface.
     pub raised: String,
     pub danger: String,
+    /// Text and icons on a `danger` fill: white where it reads, else near-black (the dark looks' danger is a light red).
+    pub on_danger: String,
     /// Things to look at soon: an app busy for minutes, power draw.
     pub warning: String,
     /// Good news whatever the accent: connected, healthy.
@@ -663,6 +669,7 @@ impl Palette {
             bar: String::new(),
             raised: String::new(),
             danger: String::new(),
+            on_danger: String::new(),
             warning: String::new(),
             good: String::new(),
             shadow: String::new(),
@@ -734,8 +741,8 @@ impl Palette {
                 sidebar: "#201E1A".into(),
                 border: "#3A3731".into(),
                 text: "#ECE8E1".into(),
-                text2: "#A8A196".into(),
-                text3: "#989288".into(),
+                text2: "#B6B0A7".into(),
+                text3: "#A5A097".into(),
                 heading: "#D9D3C9".into(),
                 faint: "#5C574F".into(),
                 accent: dark_hex.clone(),
@@ -745,7 +752,7 @@ impl Palette {
                 wall: "#1F1D19".into(),
                 bar: "rgba(38, 36, 31, 0.78)".into(),
                 raised: "#2E2B26".into(),
-                danger: "#E5806B".into(),
+                danger: "#EB9C8C".into(),
                 warning: "#E3B866".into(),
                 good: "#7FB89A".into(),
                 shadow: "#000000".into(),
@@ -767,8 +774,8 @@ impl Palette {
                 sidebar: "#EFECE5".into(),
                 border: "#E2DDD3".into(),
                 text: "#24221E".into(),
-                text2: "#68625A".into(),
-                text3: "#6F6960".into(),
+                text2: "#5A544D".into(),
+                text3: "#666158".into(),
                 heading: "#3E3A34".into(),
                 faint: "#C9C2B6".into(),
                 accent: light_hex,
@@ -778,7 +785,7 @@ impl Palette {
                 wall: "#E7E1D6".into(),
                 bar: "rgba(255, 253, 249, 0.75)".into(),
                 raised: "#FBFAF7".into(),
-                danger: "#B24937".into(),
+                danger: "#973E2F".into(),
                 warning: "#8E6119".into(),
                 good: "#336650".into(),
                 shadow: "#463A28".into(),
@@ -797,6 +804,7 @@ impl Palette {
         palette.track = rgba(&palette.text, 0.12);
         palette.selection_inactive = rgba(&palette.text, 0.08);
         palette.legible_accent_text(dark);
+        palette.set_on_danger();
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#CFC8BD", "#B3AC9F", "#5A554D", "#7D776C")
@@ -849,8 +857,8 @@ impl Palette {
                 sidebar: "#2C2C2E".into(),
                 border: "#3D3C3B".into(),
                 text: "#F5F5F7".into(),
-                text2: "#A1A1A6".into(),
-                text3: "#98989D".into(),
+                text2: "#B3B3B7".into(),
+                text3: "#A5A5AA".into(),
                 heading: "#E5E5EA".into(),
                 faint: "#48484A".into(),
                 accent: accent_hex.clone(),
@@ -860,7 +868,7 @@ impl Palette {
                 wall: "#1C1C1E".into(),
                 bar: glass_thin.clone(),
                 raised: "#292929".into(),
-                danger: "#FF6164".into(),
+                danger: "#FF9597".into(),
                 warning: "#FF9230".into(),
                 good: "#30D158".into(),
                 shadow: "#000000".into(),
@@ -870,8 +878,8 @@ impl Palette {
                 card_on_glass: rgba("#FFFFFF", 0.07),
                 glass_edge: rgba("#FFFFFF", 0.10),
                 glass_line: rgba("#000000", 0.55),
-                control: "#434343".into(),
-                control_hover: "#4D4D4D".into(),
+                control: "#3A3A3C".into(),
+                control_hover: "#444446".into(),
                 track: "#484847".into(),
                 selection_inactive: "#464646".into(),
                 ..Self::system(true)
@@ -885,8 +893,8 @@ impl Palette {
                 sidebar: "#E8E8E8".into(),
                 border: "#D8D8D8".into(),
                 text: "#1D1D1F".into(),
-                text2: "#58585D".into(),
-                text3: "#66666A".into(),
+                text2: "#4F4F54".into(),
+                text3: "#5F5F63".into(),
                 heading: "#1D1D1F".into(),
                 faint: "#C7C7CC".into(),
                 accent: accent_hex.clone(),
@@ -896,7 +904,7 @@ impl Palette {
                 wall: "#D9DEE6".into(),
                 bar: glass_thin.clone(),
                 raised: "#F5F5F7".into(),
-                danger: "#C42B2E".into(),
+                danger: "#AB2528".into(),
                 warning: "#9B5600".into(),
                 good: "#1F7734".into(),
                 shadow: "#000000".into(),
@@ -914,6 +922,7 @@ impl Palette {
             }
         };
         palette.legible_accent_text(dark);
+        palette.set_on_danger();
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#D1D1D6", "#AEAEB2", "#636366", "#7C7C80")
@@ -924,6 +933,17 @@ impl Palette {
                 (text2.into(), text3.into(), border.into(), faint.into());
         }
         palette
+    }
+
+    /// `on_danger`: white where it reads on `danger` at 4.5:1, else near-black. The dark looks' danger is a light red
+    /// (so that it reads as text), and white on it is under 3:1.
+    fn set_on_danger(&mut self) {
+        self.on_danger = if contrast_ratio(&self.danger, "#FFFFFF") >= 4.5 {
+            "#FFFFFF"
+        } else {
+            "#1D1D1F"
+        }
+        .into();
     }
 
     /// Moves `accent_text` toward black (light) or white (dark), a percent at a time, until it reads at 4.5:1 on
@@ -958,7 +978,7 @@ impl Palette {
             .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); 45] {
+    pub fn tokens(&self) -> [(&'static str, &str); 46] {
         [
             ("ground", &self.ground),
             ("surface", &self.surface),
@@ -977,6 +997,7 @@ impl Palette {
             ("bar", &self.bar),
             ("raised", &self.raised),
             ("danger", &self.danger),
+            ("on_danger", &self.on_danger),
             ("warning", &self.warning),
             ("good", &self.good),
             ("shadow", &self.shadow),
@@ -1726,8 +1747,10 @@ mod tests {
 @define-color accent_bg_color #3F7A5F;
 @define-color accent_fg_color #FFFFFF;
 @define-color accent_color #336650;
-@define-color destructive_bg_color #B24937;
-@define-color error_bg_color #B24937;
+@define-color destructive_bg_color #973E2F;
+@define-color destructive_fg_color #FFFFFF;
+@define-color error_bg_color #973E2F;
+@define-color error_fg_color #FFFFFF;
 
 windowcontrols:not(.autark-controls) button {
   min-width: 28px;
@@ -1738,7 +1761,7 @@ windowcontrols:not(.autark-controls) button {
   border-radius: 8px;
   box-shadow: none;
   background: none;
-  color: #68625A;
+  color: #5A544D;
 }
 
 windowcontrols:not(.autark-controls) button:hover {
@@ -1747,7 +1770,7 @@ windowcontrols:not(.autark-controls) button:hover {
 }
 
 windowcontrols:not(.autark-controls) button.close:hover {
-  background-color: #B24937;
+  background-color: #973E2F;
   color: #FFFFFF;
 }
 ";
@@ -1831,8 +1854,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ("sidebar", "#E8E8E8", "#2C2C2E"),
             ("border", "#D8D8D8", "#3D3C3B"),
             ("text", "#1D1D1F", "#F5F5F7"),
-            ("text2", "#58585D", "#A1A1A6"),
-            ("text3", "#66666A", "#98989D"),
+            ("text2", "#4F4F54", "#B3B3B7"),
+            ("text3", "#5F5F63", "#A5A5AA"),
             ("heading", "#1D1D1F", "#E5E5EA"),
             ("faint", "#C7C7CC", "#48484A"),
             ("accent", "#0071ED", "#0975E3"),
@@ -1840,7 +1863,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ("accent_text", "#0062CC", "#5DABFF"),
             ("wall", "#D9DEE6", "#1C1C1E"),
             ("raised", "#F5F5F7", "#292929"),
-            ("danger", "#C42B2E", "#FF6164"),
+            ("danger", "#AB2528", "#FF9597"),
+            ("on_danger", "#FFFFFF", "#1D1D1F"),
             ("warning", "#9B5600", "#FF9230"),
             ("good", "#1F7734", "#30D158"),
             ("shadow", "#000000", "#000000"),
@@ -1871,8 +1895,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "rgba(255, 255, 255, 0.10)",
             ),
             ("glass_line", "rgba(0, 0, 0, 0.12)", "rgba(0, 0, 0, 0.55)"),
-            ("control", "rgba(0, 0, 0, 0.05)", "#434343"),
-            ("control_hover", "rgba(0, 0, 0, 0.09)", "#4D4D4D"),
+            ("control", "rgba(0, 0, 0, 0.05)", "#3A3A3C"),
+            ("control_hover", "rgba(0, 0, 0, 0.09)", "#444446"),
             ("track", "#D1D1D6", "#484847"),
             ("selection_inactive", "#DCDCDC", "#464646"),
             ("dot_close", "#EC6765", "#EC6765"),
@@ -1974,6 +1998,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
             .chain(FROST_ACCENTS.iter().map(|a| a.0))
             .collect();
         let mut failures = Vec::new();
+        let mut rings = Vec::new();
         for design in [Design::Linen, Design::Frost] {
             for mode in [Mode::Light, Mode::Dark] {
                 for accent in &accents {
@@ -2014,12 +2039,97 @@ windowcontrols:not(.autark-controls) button.close:hover {
                             }
                         }
                         check("on_accent on accent", &p.on_accent, &p.accent);
+                        check("on_danger on danger", &p.on_danger, &p.danger);
+                        // A button's fill is translucent (Linen, Frost light) or opaque (Frost dark): what the
+                        // text sits on is the fill over each ground. Text on a button is text, text2 or danger
+                        // (.destructive); text3 is the placeholder in a field, which has the resting fill.
+                        for (ground_name, ground) in [
+                            ("ground", &p.ground),
+                            ("surface", &p.surface),
+                            ("sidebar", &p.sidebar),
+                            ("raised", &p.raised),
+                        ] {
+                            for (fill_name, fill) in
+                                [("control", &p.control), ("control_hover", &p.control_hover)]
+                            {
+                                let under = over(fill, ground);
+                                let mut greys = vec![
+                                    ("text", &p.text),
+                                    ("text2", &p.text2),
+                                    ("danger", &p.danger),
+                                ];
+                                if fill_name == "control" {
+                                    greys.push(("text3", &p.text3));
+                                }
+                                for (name, text) in greys {
+                                    check(
+                                        &format!("{name} on {fill_name} over {ground_name}"),
+                                        text,
+                                        &under,
+                                    );
+                                }
+                            }
+                            // The focus ring (accent_text, see app.css) against what it is drawn on: 3:1.
+                            let ring = contrast_ratio(&p.accent_text, ground);
+                            if ring < 3.0 {
+                                rings.push(format!(
+                                    "{design:?} {mode:?} {accent} contrast={contrast}: focus ring {} on {ground_name} is {ring:.2}",
+                                    p.accent_text
+                                ));
+                            }
+                        }
                         check("accent_text on accent_soft", &p.accent_text, &p.accent_soft);
                     }
                 }
             }
         }
+        failures.extend(rings);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A fill (`#RRGGBB` or `rgba(r, g, b, a)`) over an opaque ground, as `#RRGGBB`.
+    fn over(fill: &str, ground: &str) -> String {
+        match fill.strip_prefix("rgba(") {
+            None => fill.to_owned(),
+            Some(rest) => {
+                let parts: Vec<f64> = rest
+                    .trim_end_matches(')')
+                    .split(',')
+                    .map(|part| part.trim().parse().unwrap())
+                    .collect();
+                let hex = format!(
+                    "#{:02X}{:02X}{:02X}",
+                    parts[0] as u8, parts[1] as u8, parts[2] as u8
+                );
+                mix(&hex, ground, parts[3])
+            }
+        }
+    }
+
+    #[test]
+    fn a_translucent_fill_is_laid_over_its_ground() {
+        assert_eq!(over("#434343", "#FFFFFF"), "#434343");
+        assert_eq!(over("rgba(0, 0, 0, 0.50)", "#FFFFFF"), "#808080");
+    }
+
+    /// The focus ring is `accent_text`, not the accent: a light accent (yellow, green) is under 3:1 on white.
+    #[test]
+    fn the_focus_ring_is_drawn_in_the_text_shade_of_the_accent() {
+        let sheet = include_str!("app.css");
+        let ring = "box-shadow: 0 0 0 2px @accent_text;";
+        for selector in ["\nentry:focus-within {", "entry.app-search:focus-within,"] {
+            let at = sheet
+                .find(selector)
+                .unwrap_or_else(|| panic!("no rule {selector}"));
+            let rest = &sheet[at..];
+            assert!(rest[..rest.find('}').unwrap()].contains(ring), "{selector}");
+        }
+        let yellow = Palette::frost(false, "yellow", false, true);
+        assert!(
+            contrast_ratio(&yellow.accent, &yellow.surface) < 3.0,
+            "the accent itself would not do"
+        );
+        assert!(contrast_ratio(&yellow.accent_text, &yellow.surface) >= 3.0);
     }
 
     #[test]
@@ -2075,14 +2185,22 @@ windowcontrols:not(.autark-controls) button.close:hover {
         };
         let focused = rule("entry.app-search:focus-within,");
         assert!(
-            focused.contains("box-shadow: 0 0 0 2px @accent;"),
+            focused.contains("box-shadow: 0 0 0 2px @accent_text;"),
             "{focused}"
         );
         assert!(!focused.contains("box-shadow: none"));
-        assert!(
-            rule(".app-group > .app-row {").contains("padding: var(--space-2) var(--space-4);")
-        );
-        assert!(rule("\n.app-row {").contains("padding: var(--space-2) var(--space-4);"));
+        // 28 px of content and 8 above and below is the 44 px a row had; min-height 44 would make it 60.
+        for selector in [".app-group > .app-row {", "\n.app-row {"] {
+            let row = rule(selector);
+            assert!(row.contains("min-height: 28px;"), "{row}");
+            assert!(
+                row.contains("padding: var(--space-2) var(--space-4);"),
+                "{row}"
+            );
+        }
+        // GTK's search field is an `entry` with the class `search` (there is no `searchentry` node).
+        assert!(!sheet.contains("searchentry"));
+        assert!(sheet.contains("window.autark-app entry.search:focus-within"));
     }
 
     #[test]
@@ -2125,7 +2243,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 45);
+        assert_eq!(tokens.len(), 46);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();

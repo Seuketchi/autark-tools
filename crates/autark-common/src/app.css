@@ -193,9 +193,10 @@ entry,
   color: @text;
 }
 
-/* The ring is the accent itself: 3:1 against the card, which a half-clear one is not. */
+/* The ring is the accent's text shade, not the accent: a light accent (yellow, green, orange) is under 3:1 on a
+   white card, and accent_text is at least 4.5:1 on every ground, so the ring is always 3:1 or better. */
 entry:focus-within {
-  box-shadow: 0 0 0 2px @accent;
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 .app-field textview {
@@ -227,7 +228,7 @@ dropdown popover listview row:selected {
 
 entry.app-search,
 searchbar entry,
-window.autark-app searchentry {
+window.autark-app entry.search {
   min-height: 28px;
   padding: 0 var(--space-3) 0 var(--space-2);
   border: none;
@@ -240,13 +241,13 @@ window.autark-app searchentry {
 
 entry.app-search:focus-within,
 searchbar entry:focus-within,
-window.autark-app searchentry:focus-within {
+window.autark-app entry.search:focus-within {
   outline: none;
-  box-shadow: 0 0 0 2px @accent;
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 entry.app-search image,
-window.autark-app searchentry image {
+window.autark-app entry.search image {
   color: @text3;
 }
 
@@ -368,8 +369,9 @@ window.autark-app.dark .app-group {
   border-color: alpha(@text, 0.10);
 }
 
+/* A row is 44 px: the content box is 28 and the padding adds 8 above and below. */
 .app-group > .app-row {
-  min-height: 44px;
+  min-height: 28px;
   padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid alpha(@text, 0.08);
 }
@@ -379,7 +381,7 @@ window.autark-app.dark .app-group {
 }
 
 .app-row {
-  min-height: 44px;
+  min-height: 28px;
   padding: var(--space-2) var(--space-4);
 }
 

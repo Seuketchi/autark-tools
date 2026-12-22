@@ -27,6 +27,20 @@ use crate::ui;
 /// rules draw.
 const OFFSETS: [(&str, f64); 3] = [("low", 0.8), ("high", 0.9), ("full", 1.0)];
 
+/// A disk's use bar, with its colour offsets.
+fn disk_bar() -> gtk::LevelBar {
+    let bar = gtk::LevelBar::builder()
+        .min_value(0.0)
+        .max_value(1.0)
+        .width_request(220)
+        .valign(gtk::Align::Center)
+        .build();
+    for (name, up_to) in OFFSETS {
+        bar.add_offset_value(name, up_to);
+    }
+    bar
+}
+
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Storage", None));
@@ -36,15 +50,7 @@ pub fn build() -> gtk::Widget {
     let disks = ui::group();
     let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     for (target, kind) in mounted(&table) {
-        let bar = gtk::LevelBar::builder()
-            .min_value(0.0)
-            .max_value(1.0)
-            .width_request(220)
-            .valign(gtk::Align::Center)
-            .build();
-        for (name, up_to) in OFFSETS {
-            bar.add_offset_value(name, up_to);
-        }
+        let bar = disk_bar();
         let row = ui::row(&target, Some("Working it out…"), &bar);
         disks.append(&row);
         let note = row_note(&row);
@@ -940,10 +946,41 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Amber from 80 % and red from 90 %: the classes `high` and `full` are what app.css colours.
+    /// Amber from 80 % and red from 90 %: the classes GTK puts on the filled block of the real bar are the ones
+    /// app.css colours (`high` amber, `full` red). Needs a display (GDK_BACKEND=broadway works).
     #[test]
+    #[ignore = "needs a display"]
     fn a_disk_bar_turns_amber_at_80_and_red_at_90() {
-        assert_eq!(OFFSETS, [("low", 0.8), ("high", 0.9), ("full", 1.0)]);
+        gtk::init().expect("a display");
+        let filled_class = |value: f64| {
+            let bar = disk_bar();
+            bar.set_value(value);
+            let window = gtk::Window::new();
+            window.set_child(Some(&bar));
+            let mut block = bar.first_child();
+            while let Some(widget) = block {
+                if widget.has_css_class("filled") {
+                    return widget
+                        .css_classes()
+                        .iter()
+                        .map(|class| class.to_string())
+                        .find(|class| class != "filled")
+                        .unwrap_or_default();
+                }
+                block = widget.first_child().or_else(|| widget.next_sibling());
+            }
+            String::new()
+        };
+        for (value, class) in [
+            (0.10, "low"),
+            (0.80, "low"),
+            (0.81, "high"),
+            (0.90, "high"),
+            (0.91, "full"),
+            (1.00, "full"),
+        ] {
+            assert_eq!(filled_class(value), class, "at {value}");
+        }
     }
 
     #[test]
