@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use autark_common::files;
 use gtk::glib;
@@ -191,8 +191,17 @@ pub struct Answer {
 }
 
 impl Answer {
-    pub fn results(&self) -> Options {
-        let uris: Vec<String> = self.paths.iter().filter_map(|path| uri(path)).collect();
+    /// `None` when there is no path, or one that has no URI: an app told of fewer files than were chosen would take
+    /// one for another.
+    pub fn results(&self) -> Option<Options> {
+        let uris: Vec<String> = self
+            .paths
+            .iter()
+            .map(|path| uri(path))
+            .collect::<Option<_>>()?;
+        if uris.is_empty() {
+            return None;
+        }
         let mut results = vec![
             ("uris", Variant::from(uris)),
             ("choices", Variant::from(self.choices.clone())),
@@ -217,7 +226,7 @@ impl Answer {
         results
             .into_iter()
             // Only a file descriptor can fail to be owned, and there is none.
-            .filter_map(|(key, value)| Some((key.to_owned(), value.try_into_owned().ok()?)))
+            .map(|(key, value)| Some((key.to_owned(), value.try_into_owned().ok()?)))
             .collect()
     }
 }
@@ -293,10 +302,12 @@ fn bytes(value: &Variant) -> Option<OsString> {
     (!bytes.contains(&0)).then(|| OsString::from_vec(bytes))
 }
 
+/// An absolute path, without the "." and "//" in it. One with ".." is refused: where that leads depends on the links on
+/// the way, so it can't be cleaned from the text alone.
 fn absolute(value: &Variant) -> Option<PathBuf> {
-    bytes(value)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    let path = PathBuf::from(bytes(value)?);
+    let up = path.components().any(|part| part == Component::ParentDir);
+    (path.is_absolute() && !up).then(|| path.components().collect())
 }
 
 /// `(sa(us))`. One with no rule we know would show nothing at all, so it is left out.
@@ -460,7 +471,19 @@ mod tests {
             folder(b"/caf\xe9\0"),
             Some(PathBuf::from(OsStr::from_bytes(b"/caf\xe9")))
         );
-        for bad in [&b"/a\0b\0"[..], b"/a\0\0", b"\0", b"", b"a/b\0"] {
+        for clean in [&b"/a/./b\0"[..], b"/./a//b/.\0", b"/a/b/\0"] {
+            let found = folder(clean).unwrap();
+            assert_eq!(found.as_os_str(), "/a/b", "{clean:?}");
+        }
+        for bad in [
+            &b"/a\0b\0"[..],
+            b"/a\0\0",
+            b"\0",
+            b"",
+            b"a/b\0",
+            b"/a/../b\0",
+            b"/..\0",
+        ] {
             assert_eq!(folder(bad), None, "{bad:?}");
         }
     }
@@ -703,12 +726,13 @@ mod tests {
             rules: vec![Rule::Glob(s("*.ico")), Rule::Mime(s("image/png"))],
         };
         let results = Answer {
-            paths: vec!["/a b".into(), "relative".into()],
+            paths: vec!["/a b".into()],
             choices: vec![(s("encoding"), s("utf8"))],
             filter: Some(filter.clone()),
             writable: true,
         }
-        .results();
+        .results()
+        .unwrap();
         let signature = |results: &Options, key: &str| {
             results
                 .get(key)
@@ -728,10 +752,19 @@ mod tests {
         );
         // What is sent back reads as what was asked.
         assert_eq!(get(&results, "current_filter", super::filter), Some(filter));
-        // The types hold with nothing in them.
-        let none = Answer::default().results();
-        assert_eq!(signature(&none, "uris").as_deref(), Some("as"));
-        assert_eq!(signature(&none, "choices").as_deref(), Some("a(ss)"));
-        assert_eq!(none.len(), 2);
+        // The type holds with nothing in it, and nothing else is said.
+        let of = |paths: &[&str]| {
+            Answer {
+                paths: paths.iter().map(PathBuf::from).collect(),
+                ..Answer::default()
+            }
+            .results()
+        };
+        let plain = of(&["/a"]).unwrap();
+        assert_eq!(signature(&plain, "choices").as_deref(), Some("a(ss)"));
+        assert_eq!(plain.len(), 2);
+        // One path that can't be told, or none, is no answer at all.
+        assert!(of(&["/a", "relative"]).is_none());
+        assert!(of(&[]).is_none());
     }
 }
