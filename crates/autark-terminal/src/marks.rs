@@ -98,15 +98,27 @@ pub struct Marks {
     elsewhere: bool,
     /// The number of that prompt.
     drawn: Option<u64>,
+    /// The line breaks the app has pasted at it, which the shell holds until Enter.
+    pasted: i64,
+    /// How the last command ended and how long it took; kept when its mark is gone, as after `clear`.
+    last: Option<(u8, Duration)>,
     columns: i64,
 }
 
 impl Marks {
+    /// The app pasted this many line breaks in a bracketed paste. At a prompt they are part of what is typed, and the
+    /// Enter that runs it can be as many lines below the prompt's.
+    pub fn pasted(&mut self, breaks: usize) {
+        if self.running.is_none() {
+            self.pasted += i64::try_from(breaks).unwrap_or(0);
+        }
+    }
+
     /// Enter was pressed. At a prompt that notes where; while a command runs it is that command's business.
     ///
-    /// The first Enter of a command counts only on the line the prompt left the cursor on. A key binding's search reads
-    /// Enter too, on rows of its own or on the other screen, and what is there says nothing of where the command's
-    /// output will start: so nothing here changes what is known.
+    /// The first Enter of a command counts only on the line the prompt left the cursor on, or no further below it than
+    /// what was pasted there reaches. A key binding's search reads Enter too, on rows of its own or on the other screen,
+    /// and what is there says nothing of where the command's output will start: so nothing here changes what is known.
     pub fn enter(&mut self, rows: &impl Rows) {
         self.sync(rows);
         if self.prompt == 0 || self.running.is_some() {
@@ -114,21 +126,34 @@ impl Marks {
         }
         let row = start(rows, rows.cursor().1);
         let line = self.line_of(rows, row);
-        match (&mut self.entered, line) {
-            // A further line of the same command.
-            (Some((_, last)), Some(line)) => *last = line.max(*last),
-            (Some(_), None) => {}
-            (None, Some(line)) if self.command_line == Some(line) => {
-                let place = Place {
-                    line,
-                    text: line_at(rows, row),
-                    row: Some(row),
-                };
-                self.anchor = Some(place.clone());
-                self.entered = Some((place, line));
+        // A further line of the same command.
+        if let Some((_, last)) = &mut self.entered {
+            if let Some(mut line) = line {
+                if self.pasted > 0 {
+                    line = last_typed(rows, *last + 1, line, line);
+                }
+                *last = line.max(*last);
             }
-            (None, _) => self.elsewhere = true,
+            return;
         }
+        let typed = self
+            .command_line
+            .zip(line)
+            .filter(|&(at, line)| (at..=at + self.pasted).contains(&line));
+        let Some((at, row, line)) =
+            typed.and_then(|(at, line)| Some((at, self.row_of(rows, at)?, line)))
+        else {
+            self.elsewhere = true;
+            return;
+        };
+        let place = Place {
+            line: at,
+            text: line_at(rows, row),
+            row: Some(row),
+        };
+        let last = last_typed(rows, at, line, at + self.pasted);
+        self.anchor = Some(place.clone());
+        self.entered = Some((place, last));
     }
 
     pub fn hear(&mut self, rows: &impl Rows, said: Said, now: Instant) {
@@ -159,6 +184,7 @@ impl Marks {
                 return;
             }
             self.stop(None, now);
+            self.pasted = 0;
             // An Enter that started nothing (an empty line, a syntax error): its line may read otherwise by now.
             if started.is_none() {
                 self.elsewhere = false;
@@ -201,11 +227,19 @@ impl Marks {
         self.prompt > 0
     }
 
+    pub fn last(&self) -> Option<(u8, Duration)> {
+        self.last
+    }
+
     /// The output of the last command that has ended, if it is known where that is.
     pub fn last_output(&mut self, rows: &impl Rows) -> Option<String> {
         self.sync(rows);
         let command = self.commands.iter().rev().find(|c| c.took.is_some())?;
         let (from, to) = (command.output?, command.end?);
+        // Output taken to start past where it ends is not to be had.
+        if from > to {
+            return None;
+        }
         Some(rows.text(self.row_of(rows, from)?, self.row_of(rows, to)?))
     }
 
@@ -297,6 +331,7 @@ impl Marks {
             return;
         }
         self.stop(None, now);
+        self.pasted = 0;
         let entered = self.entered.take();
         let output = entered.as_ref().map(|(_, last)| last + 1);
         // Started by an Enter that was elsewhere: the command is on the prompt's line, for its mark, and where its
@@ -352,8 +387,10 @@ impl Marks {
         if self.running.take().is_some()
             && let Some(command) = self.commands.back_mut()
         {
+            let took = now.duration_since(command.started);
             command.status = status;
-            command.took = Some(now.duration_since(command.started));
+            command.took = Some(took);
+            self.last = status.map(|status| (status, took));
         }
     }
 
@@ -502,6 +539,30 @@ impl Marks {
     }
 }
 
+/// How many rows under the cursor's are read for the rest of a paste.
+const BELOW: i64 = 500;
+
+/// The line the output comes after, Enter having been pressed on `line` of what starts on `first`, with pasted lines
+/// reaching no further than `limit`.
+fn last_typed(rows: &impl Rows, first: i64, line: i64, limit: i64) -> i64 {
+    let row = rows.cursor().1;
+    // The cursor moved up in what was pasted: the shell goes past all of it.
+    let further = usize::try_from(limit - line).unwrap_or(0);
+    if further > 0 {
+        let text = rows.text(row + 1, row + 1 + BELOW);
+        // The cursor's own line may go on past its row.
+        let under = text.split('\n').skip(usize::from(wraps(rows, row)));
+        let written = under.take(further).zip(line + 1..);
+        if let Some((_, end)) = written.filter(|(text, _)| !text.trim().is_empty()).last() {
+            return end;
+        }
+    }
+    // Readline goes no further down for an empty last line, as a paste ending in a line break leaves: the output
+    // starts on it.
+    let empty = line > first && line_at(rows, start(rows, row)).is_empty();
+    line - i64::from(empty)
+}
+
 /// Whether `row` goes on into the next one.
 fn wraps(rows: &impl Rows, row: i64) -> bool {
     !rows.text(row, row + 1).ends_with('\n')
@@ -568,6 +629,8 @@ mod tests {
         width: usize,
         /// The number of the first row held.
         first: i64,
+        /// How many rows above the last one the cursor is.
+        up: i64,
     }
 
     impl Screen {
@@ -621,7 +684,10 @@ mod tests {
 
         fn cursor(&self) -> (i64, i64) {
             let column = self.lines.last().map_or(0, |line| line.len() % self.width);
-            (column as i64, self.first + self.rows().len() as i64 - 1)
+            (
+                column as i64,
+                self.first + self.rows().len() as i64 - 1 - self.up,
+            )
         }
 
         fn columns(&self) -> i64 {
@@ -656,6 +722,7 @@ mod tests {
                     lines: vec![String::new()],
                     width: 40,
                     first: 0,
+                    up: 0,
                 },
                 marks: Marks::default(),
                 number: 0,
@@ -684,6 +751,23 @@ mod tests {
             self.screen.print(typed);
             self.marks.enter(&self.screen);
             self.screen.print("\n");
+        }
+
+        /// Pastes `command` at the prompt as readline shows it, the Enter still to come.
+        fn paste(&mut self, command: &str) {
+            self.marks.pasted(command.matches('\n').count());
+            self.screen.print(command);
+        }
+
+        /// Enter with the cursor `up` rows above the end of what is typed, which readline then goes past: to a new line,
+        /// unless the last one is empty already.
+        fn accept(&mut self, up: i64) {
+            self.screen.up = up;
+            self.marks.enter(&self.screen);
+            self.screen.up = 0;
+            if !self.screen.lines.last().is_some_and(String::is_empty) {
+                self.screen.print("\n");
+            }
         }
 
         fn run(&mut self, command: &str, output: &str, status: u8) {
@@ -848,6 +932,105 @@ mod tests {
         shell.prompt(Some(3));
         assert_eq!(shell.statuses(), [Some(3)]);
         assert_eq!(shell.output().as_deref(), Some("cc\n"));
+    }
+
+    #[test]
+    fn a_pasted_command_of_several_lines_is_marked_on_its_first_and_copies_its_output() {
+        for (pasted, output) in [
+            ("echo one\necho two", "one\ntwo\n"),
+            // The line break at the end leaves the cursor on an empty line, where the output starts.
+            ("seq 3\n", "1\n2\n3\n"),
+            ("echo a \\\nb", "a b\n"),
+            ("cat <<EOF\nhi\nEOF", "hi\n"),
+        ] {
+            for up in [0, 1] {
+                let mut shell = Shell::new();
+                shell.run("cat key", "SECRET\n", 0);
+                shell.paste(pasted);
+                shell.accept(up);
+                shell.started();
+                // bash says so again for each further command in the paste.
+                shell.started();
+                shell.screen.print(output);
+                shell.prompt(Some(0));
+                assert_eq!(shell.output().as_deref(), Some(output), "{pasted:?}, {up}");
+                assert_eq!(shell.rows_marked(), [0, 2], "{pasted:?}, {up}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paste_on_a_further_line_of_a_command_is_no_part_of_its_output() {
+        let mut shell = Shell::new();
+        shell.enter("for x in 1; do");
+        shell.screen.print("> ");
+        shell.paste("echo $x\ndone\n");
+        shell.accept(0);
+        shell.started();
+        shell.screen.print("1\n");
+        shell.prompt(Some(0));
+        assert_eq!(shell.output().as_deref(), Some("1\n"));
+    }
+
+    #[test]
+    fn what_a_paste_allows_ends_with_it_and_its_prompt() {
+        // A search below a paste is further down than the paste reaches.
+        let mut shell = Shell::new();
+        shell.run("cat key", "SECRET\n", 0);
+        shell.paste("echo a\necho b");
+        enter_in_a_search_below(&mut shell, "make");
+        shell.started();
+        shell.screen.print("cc\n");
+        shell.prompt(Some(0));
+        assert_eq!(shell.output(), None);
+
+        // A paste given up with Ctrl+C counts for nothing at the next prompt.
+        let mut shell = Shell::new();
+        shell.run("cat key", "SECRET\n", 0);
+        shell.paste("a\nb\nc\nd");
+        shell.screen.print("^C\n");
+        shell.prompt(None);
+        enter_in_a_search_below(&mut shell, "make");
+        shell.started();
+        shell.screen.print("cc\n");
+        shell.prompt(Some(0));
+        assert_eq!(shell.output(), None);
+
+        // One drawn over a long paste can pass for its end. No more than the command's own output is had then.
+        for output in ["1\n", "1\n2\n3\n4\n5\n6\n"] {
+            let mut shell = Shell::new();
+            shell.run("cat key", "SECRET\n", 0);
+            let prompt = shell.screen.lines.len();
+            shell.paste("a\nb\nc\nd");
+            shell.screen.lines.truncate(prompt);
+            shell.screen.print("\n> an older command\n  search: ");
+            shell.marks.enter(&shell.screen);
+            shell.screen.lines.truncate(prompt);
+            shell.screen.print("make\n");
+            shell.started();
+            shell.screen.print(output);
+            shell.prompt(Some(0));
+            let copied = shell.output();
+            assert!(
+                copied.as_ref().is_none_or(|text| output.ends_with(text)),
+                "{copied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn how_the_last_command_ended_outlives_its_mark() {
+        let mut shell = Shell::new();
+        assert_eq!(shell.marks.last(), None);
+        shell.run("false", "", 1);
+        assert_eq!(shell.marks.last().map(|(status, _)| status), Some(1));
+        shell.enter("clear");
+        shell.started();
+        shell.screen.lines = vec![String::new()];
+        shell.screen.first = 0;
+        shell.prompt(Some(0));
+        assert_eq!(shell.statuses(), []);
+        assert_eq!(shell.marks.last().map(|(status, _)| status), Some(0));
     }
 
     #[test]

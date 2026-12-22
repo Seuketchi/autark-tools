@@ -14,6 +14,7 @@
 //! background = "#EFECE5"
 //! cursor_color = "#24221E"
 //! palette = ["#3A3731", …] # sixteen colours, black … white then the bright ones, in place of the preset's
+//! status_bar = false     # a line under the terminals: folder, git branch, the last command's exit status and time
 //! ```
 
 use std::cell::RefCell;
@@ -57,6 +58,7 @@ pub struct Config {
     pub background: Option<String>,
     pub cursor_color: Option<String>,
     pub palette: Option<Vec<String>>,
+    pub status_bar: bool,
 }
 
 impl Default for Config {
@@ -75,6 +77,7 @@ impl Default for Config {
             background: None,
             cursor_color: None,
             palette: None,
+            status_bar: false,
         }
     }
 }

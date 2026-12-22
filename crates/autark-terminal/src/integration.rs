@@ -11,7 +11,7 @@ use std::ffi::{CStr, c_char, c_int, c_uint};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Once;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::prelude::*;
@@ -136,11 +136,13 @@ pub fn attach(terminal: &Terminal) {
     terminal.connect_commit({
         let marks = marks.clone();
         move |terminal, text, _| {
-            // Enter, as a key or at the end of a paste. Lines in a bracketed paste wait for one.
-            if text.contains(['\r', '\n'])
-                && !text.contains("\x1b[200~")
+            // A bracketed paste, which VTE sends whole with a CR for each line break: the shell waits for Enter.
+            if let Some((_, paste)) = text.split_once("\x1b[200~") {
+                marks.borrow_mut().pasted(paste.matches('\r').count());
+            } else if text.contains(['\r', '\n'])
                 && let Some(screen) = Screen::of(terminal)
             {
+                // Enter, as a key or at the end of a paste without brackets.
                 marks.borrow_mut().enter(&screen);
             }
         }
@@ -275,6 +277,11 @@ pub fn jumps(terminal: &Terminal) -> bool {
             .is_some_and(|adjustment| adjustment.upper() > adjustment.page_size())
 }
 
+/// How the last command ended and how long it took, when the shell has told.
+pub fn last(terminal: &Terminal) -> Option<(u8, Duration)> {
+    marks_of(terminal)?.borrow().last()
+}
+
 /// Whether there is a shell to hear from here.
 pub fn attached(terminal: &Terminal) -> bool {
     marks_of(terminal).is_some()
@@ -306,7 +313,6 @@ mod tests {
     use crate::tab;
     use gtk::glib;
     use std::process::Command;
-    use std::time::Duration;
 
     #[test]
     fn a_commands_end_is_read_with_its_number() {
@@ -534,6 +540,48 @@ mod tests {
         window.destroy();
     }
 
+    /// Pastes, moves the cursor `back` characters, presses Enter and waits for the command to end.
+    fn paste_and_enter(terminal: &Terminal, paste: &str, back: usize) {
+        let ended = |terminal: &Terminal| all(terminal).iter().filter(|m| m.took.is_some()).count();
+        let before = ended(terminal);
+        terminal.paste_text(paste);
+        settled();
+        terminal.feed_child("\x1b[D".repeat(back).as_bytes());
+        settled();
+        terminal.feed_child(b"\r");
+        until(paste, || ended(terminal) > before);
+        settled();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_pasted_command_of_several_lines_has_its_output_copied_and_no_more() {
+        let (window, terminal) = shell("PS1='$ '\n");
+        run(&terminal, "echo SECRET");
+        for (paste, back, output) in [
+            ("echo one\necho two", 0, "one\ntwo\n"),
+            ("seq 3\n", 0, "1\n2\n3\n"),
+            ("echo a \\\nb", 0, "a b\n"),
+            ("cat <<EOF\nhi\nEOF", 0, "hi\n"),
+            // Enter with the cursor moved up into the first line.
+            ("echo up\necho down", 12, "up\ndown\n"),
+        ] {
+            paste_and_enter(&terminal, paste, back);
+            assert_eq!(copied(&terminal), output, "{paste:?}: {}", text(&terminal));
+        }
+        // A paste on a further line of a command.
+        terminal.feed_child(b"for x in 7; do\r");
+        settled();
+        paste_and_enter(&terminal, "echo $x\ndone\n", 0);
+        assert_eq!(copied(&terminal), "7\n", "{}", text(&terminal));
+        assert!(
+            all(&terminal).iter().all(|m| m.status == Some(0)),
+            "{}",
+            text(&terminal)
+        );
+        window.destroy();
+    }
+
     /// Copies the last output over a sentinel, and says what the clipboard then holds.
     fn copied(terminal: &Terminal) -> String {
         terminal.clipboard().set_text("as it was");
@@ -577,6 +625,8 @@ PS1='$ '
         let statuses: Vec<Option<u8>> = all(&terminal).iter().map(|m| m.status).collect();
         assert_eq!(statuses, [0, 1, 0, 0].map(Some), "{}", text(&terminal));
         assert_eq!(copied(&terminal), "1\n2\n3\n", "{}", text(&terminal));
+        paste_and_enter(&terminal, "echo p1\necho p2", 0);
+        assert_eq!(copied(&terminal), "p1\np2\n", "{}", text(&terminal));
         for junk in ["TOOK", "STARSHIP", "__bp", "echo -n", "$("] {
             assert!(!text(&terminal).contains(junk), "{}", text(&terminal));
         }
@@ -639,7 +689,16 @@ bind '"\C-y": "\C-x\C-a\C-m"'
         let (window, terminal) = shell(RC);
         run(&terminal, "seq 200");
         run(&terminal, "echo SECRET");
-        for (at, key) in ["\x14", "\x19"].into_iter().enumerate() {
+        // With nothing typed, and with a paste of two lines waiting.
+        let cases = [
+            ("\x14", ""),
+            ("\x19", ""),
+            ("\x14", "echo no\necho no"),
+            ("\x19", "echo no\necho no"),
+        ];
+        for (at, (key, paste)) in cases.into_iter().enumerate() {
+            terminal.paste_text(paste);
+            settled();
             terminal.feed_child(key.as_bytes());
             until("the search", || text(&terminal).contains("search: "));
             settled();

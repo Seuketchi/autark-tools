@@ -57,6 +57,9 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
         "{w} {{ background-color: {sidebar}; color: {heading}; }}
 {w}.translucent {{ background-color: transparent; }}
 {w}.translucent .terminal-titlebar {{ background-color: {sidebar}; }}
+{w}.translucent .status-bar {{ background-color: {sidebar}; }}
+{w} .status-bar {{ color: {text2}; border-top-color: alpha({text}, 0.06); }}
+{w} .status-bar .failed {{ color: {danger}; }}
 {w} .terminal-titlebar {{ border-bottom-color: alpha({text}, 0.06); }}
 {w} .terminal-titlebar .window-title {{ color: {heading}; }}
 {buttons}{w} .tabstrip .tab {{ color: {text2}; }}
