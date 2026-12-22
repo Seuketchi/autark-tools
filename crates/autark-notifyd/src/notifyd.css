@@ -447,6 +447,10 @@ popover.edit-widgets switch slider {
   min-height: 180px;
 }
 
+.manor-card.chores.done {
+  min-height: 106px;
+}
+
 .manor-card.power.filled,
 .manor-card.groceries.filled {
   min-height: 102px;

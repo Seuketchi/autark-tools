@@ -3,6 +3,7 @@
 //! or approval here: the summary has no field for either.
 
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use autark_common::{hours, theme};
@@ -17,6 +18,13 @@ use crate::shared::Shared;
 
 /// A reading this many seconds old is no longer shown as current: the service reads every minute.
 const CURRENT: i64 = 5 * 60;
+
+/// The wait before asking a service that didn't answer again, doubling up to `LONGEST_RETRY`.
+const RETRY: Duration = Duration::from_secs(30);
+const LONGEST_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// Whether trouble with the service has been said, so it isn't said again until it answers.
+static SAID: AtomicBool = AtomicBool::new(false);
 
 /// The last snapshot; none while the service hasn't been asked or doesn't answer.
 pub type Feed = Shared<Option<Snapshot>>;
@@ -115,16 +123,45 @@ pub fn has_account(snapshot: Option<&Snapshot>) -> bool {
 /// Watches the manor until `stop` fires. While this runs, `autark-manor` reads the wall.
 pub async fn follow(feed: Feed, stop: async_channel::Receiver<()>) {
     let watching = async {
+        let mut wait = RETRY;
         loop {
             if let Err(err) = watch(&feed).await {
-                eprintln!("notifyd: the manor: {err}");
+                // Said for the first time since it last answered: the waits start over too.
+                if say(&err) {
+                    wait = RETRY;
+                }
                 feed.set(None);
             }
-            glib::timeout_future(Duration::from_secs(30)).await;
+            glib::timeout_future(wait).await;
+            wait = (wait * 2).min(LONGEST_RETRY);
         }
     };
     let stopped = stop.recv();
     futures_util::future::select(std::pin::pin!(watching), std::pin::pin!(stopped)).await;
+}
+
+/// Asks once for what was last read, to learn whether there is an account while nothing is watched: the
+/// switches in Edit widgets need to know. The wall is asked nothing.
+pub async fn peek(feed: Feed) {
+    let asked = async {
+        let connection = zbus::Connection::session().await?;
+        ManorProxy::new(&connection).await?.snapshot().await
+    };
+    match asked.await {
+        Ok(snapshot) => set(&feed, &snapshot),
+        Err(err) => {
+            say(&err);
+        }
+    }
+}
+
+/// Logs `err` if nothing has been said since the service last answered, and says whether it did.
+fn say(err: &zbus::Error) -> bool {
+    let first = !SAID.swap(true, Ordering::Relaxed);
+    if first {
+        eprintln!("notifyd: the manor: {err}");
+    }
+    first
 }
 
 async fn watch(feed: &Feed) -> zbus::Result<()> {
@@ -151,6 +188,7 @@ async fn watch(feed: &Feed) -> zbus::Result<()> {
 }
 
 fn set(feed: &Feed, snapshot: &str) {
+    SAID.store(false, Ordering::Relaxed);
     match serde_json::from_str::<Snapshot>(snapshot) {
         Ok(snapshot) => {
             if feed.with(|held| held.as_ref() != Some(&snapshot)) {
@@ -500,6 +538,8 @@ fn card(
     card.add_css_class("manor-card");
     card.add_css_class(kind.class());
     speak(&card, kind.name());
+    // A child that fills its card must not stretch the card over the page's spare height.
+    card.set_vexpand(false);
     let draw = {
         let (feed, now, settings) = (feed.clone(), now.clone(), settings.clone());
         move |card: &gtk::Box| {
@@ -526,7 +566,7 @@ fn render(
     while let Some(child) = card.first_child() {
         card.remove(&child);
     }
-    for class in ["filled", "empty", "offline", "solid"] {
+    for class in ["filled", "empty", "offline", "solid", "done"] {
         card.remove_css_class(class);
     }
     card.set_tooltip_text(None);
@@ -558,6 +598,10 @@ fn render(
             }
         }
         Form::Shown { summary, as_of } => {
+            let as_of = match kind {
+                Kind::Power => plug_age(summary, now).or(as_of),
+                _ => as_of,
+            };
             let content = match kind {
                 Kind::ComingUp => coming_up(summary, now),
                 Kind::Chores => chores(summary),
@@ -568,6 +612,9 @@ fn render(
                 Kind::Groceries => groceries(summary),
             };
             card.add_css_class(if content.empty { "empty" } else { "filled" });
+            if content.done {
+                card.add_css_class("done");
+            }
             // Solid means live.
             if kind == Kind::Power && !content.empty && as_of.is_none() {
                 card.add_css_class("solid");
@@ -591,11 +638,21 @@ fn render(
     }
 }
 
+/// The plug reports on its own schedule: an old reading says its own time, however fresh the wall's answer is.
+fn plug_age(summary: &Summary, now: &glib::DateTime) -> Option<String> {
+    let power = summary.power.as_ref()?;
+    power.watts?;
+    let at = power.at.filter(|at| now.to_unix() - at > CURRENT)?;
+    Some(format!("as of {}", read_at(at, now)?))
+}
+
 /// What a card holds under its header.
 struct Content {
     pill: Option<gtk::Widget>,
     body: Vec<gtk::Widget>,
     empty: bool,
+    /// Every chore is done: a shorter card.
+    done: bool,
 }
 
 impl Content {
@@ -604,6 +661,7 @@ impl Content {
             pill: None,
             body: vec![quiet(line).upcast()],
             empty: true,
+            done: false,
         }
     }
 
@@ -617,6 +675,7 @@ impl Content {
             pill: None,
             body,
             empty: false,
+            done: false,
         }
     }
 }
@@ -782,8 +841,12 @@ fn coming_up(summary: &Summary, now: &glib::DateTime) -> Content {
         cut(&next.event.title, "manor-title").upcast(),
         day.upcast(),
     ];
-    let rows = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    for later in coming.iter().skip(1).take(2) {
+    // One grid, so the titles line up however wide the longest time is.
+    let rows = gtk::Grid::builder()
+        .row_spacing(2)
+        .column_spacing(10)
+        .build();
+    for (row, later) in (0..).zip(coming.iter().skip(1).take(2)) {
         let time = later.start.map(|start| clock(start, twelve));
         let when = match (later.days, time) {
             (0, time) => time.unwrap_or_else(|| "All day".to_owned()),
@@ -793,10 +856,8 @@ fn coming_up(summary: &Summary, now: &glib::DateTime) -> Content {
                 time.map_or_else(|| word.clone(), |time| format!("{word} {time}"))
             }
         };
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.append(&label(&when, "manor-time"));
-        row.append(&cut(&later.event.title, "manor-row"));
-        rows.append(&row);
+        rows.attach(&label(&when, "manor-time"), 0, row, 1, 1);
+        rows.attach(&cut(&later.event.title, "manor-row"), 1, row, 1, 1);
     }
     if rows.first_child().is_some() {
         body.push(rows.upcast());
@@ -851,26 +912,38 @@ fn chores(summary: &Summary) -> Content {
     if tally.total == 0 {
         return Content::empty("No chores today");
     }
-    let mut body = vec![ring(tally.done, tally.total).upcast::<gtk::Widget>()];
+    let ring = ring(tally.done, tally.total);
     if tally.done == tally.total {
-        body.push(centred("All done", "manor-row"));
-        body.push(centred(
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        words.set_valign(gtk::Align::Center);
+        words.append(&label("All done", "manor-row"));
+        words.append(&label(
             &format!("{} of {}", tally.done, tally.total),
             "manor-detail",
         ));
-    } else {
-        body.push(centred(
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.set_halign(gtk::Align::Center);
+        row.append(&ring);
+        row.append(&words);
+        return Content {
+            done: true,
+            ..Content::filled(vec![row.upcast()])
+        };
+    }
+    let mut body = vec![
+        ring.upcast::<gtk::Widget>(),
+        centred(
             &format!("{} of {} done", tally.done, tally.total),
             "manor-detail",
-        ));
-        let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        for name in &tally.names {
-            names.append(&cut(name, "manor-row"));
-        }
-        body.push(names.upcast());
-        if tally.more > 0 && !tally.names.is_empty() {
-            body.push(label(&format!("and {} more", tally.more), "manor-detail").upcast());
-        }
+        ),
+    ];
+    let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for name in &tally.names {
+        names.append(&cut(name, "manor-row"));
+    }
+    body.push(names.upcast());
+    if tally.more > 0 && !tally.names.is_empty() {
+        body.push(label(&format!("and {} more", tally.more), "manor-detail").upcast());
     }
     Content::filled(body)
 }
@@ -1030,6 +1103,28 @@ mod tests {
             title: "Event".to_owned(),
             allday: time.is_none(),
         }
+    }
+
+    #[test]
+    fn an_old_plug_reading_says_its_own_time() {
+        let now = now(14, 30);
+        let summary = |watts, at| Summary {
+            power: Some(Power {
+                watts,
+                at,
+                ..Power::default()
+            }),
+            ..Summary::default()
+        };
+        let old = now.to_unix() - 25 * 60;
+        let said = plug_age(&summary(Some(143.0), Some(old)), &now).unwrap();
+        assert!(said.starts_with("as of ") && said.contains(":05"), "{said}");
+        let recent = now.to_unix() - CURRENT;
+        assert_eq!(plug_age(&summary(Some(143.0), Some(recent)), &now), None);
+        // Nothing to date: no time said, or no reading shown.
+        assert_eq!(plug_age(&summary(Some(143.0), None), &now), None);
+        assert_eq!(plug_age(&summary(None, Some(old)), &now), None);
+        assert_eq!(plug_age(&Summary::default(), &now), None);
     }
 
     #[test]

@@ -110,6 +110,9 @@ impl Sources {
         let (stop, stopped) = async_channel::bounded(1);
         *self.showing.borrow_mut() = Some(stop);
         self.update_manor();
+        if self.manor_watch.borrow().is_none() {
+            glib::spawn_future_local(manor::peek(self.manor.clone()));
+        }
         self.now.set(clock::local_now());
         self.note.reload();
         self.update_weather();
