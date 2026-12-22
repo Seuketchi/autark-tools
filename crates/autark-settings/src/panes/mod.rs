@@ -609,7 +609,7 @@ pub const KEPT: &[(&str, &str)] = &[
     ),
     (
         "accounts",
-        "a sign-in in the browser is a task on this copy until it is done; the list is read again when shown",
+        "a sign-in in the browser is a task on this copy until it is done, and another follows AccountsChanged for good",
     ),
 ];
 

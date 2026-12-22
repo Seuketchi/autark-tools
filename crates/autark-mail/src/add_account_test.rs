@@ -5,7 +5,6 @@
 use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,13 +101,11 @@ fn says(root: &impl IsA<gtk::Widget>, words: &str) -> bool {
 #[derive(Clone, Default)]
 struct Fake {
     accounts: Arc<Mutex<Vec<Account>>>,
-    lists: Arc<AtomicUsize>,
 }
 
 #[zbus::interface(name = "org.autark.Accounts1")]
 impl Fake {
     fn list(&self) -> String {
-        self.lists.fetch_add(1, Ordering::SeqCst);
         serde_json::to_string(&*self.accounts.lock().unwrap()).unwrap()
     }
 
@@ -215,10 +212,18 @@ fn add_account_opens_settings_at_accounts_and_the_account_then_shows() {
     say_changed(&server);
     until("the account", || says(&mail.window, "new@x.org"));
 
-    // With an account here, another change doesn't reload the window under the reader.
-    let read = fake.lists.load(Ordering::SeqCst);
+    // With an account here, another comes and the first goes the same way.
+    let mut other = model::preset("generic", "other@x.org").unwrap();
+    other.id = "other".to_owned();
+    other.imap = "127.0.0.1:1".to_owned();
+    other.smtp = "127.0.0.1:1".to_owned();
+    fake.accounts.lock().unwrap().push(other);
     say_changed(&server);
-    let end = Instant::now() + Duration::from_millis(300);
-    until("the signal", || Instant::now() > end);
-    assert_eq!(fake.lists.load(Ordering::SeqCst), read);
+    until("the second account", || says(&mail.window, "other@x.org"));
+    fake.accounts
+        .lock()
+        .unwrap()
+        .retain(|account| account.id != "new");
+    say_changed(&server);
+    until("the first to go", || !says(&mail.window, "new@x.org"));
 }
