@@ -13,6 +13,10 @@ use gtk::prelude::*;
 
 use crate::{config, ui};
 
+/// What the test sound row says, and what it says instead when the chime would not be heard.
+const TEST_NOTE: &str = "A short chime on the chosen output";
+const TEST_MUTED: &str = "The output is muted, so you won’t hear it";
+
 /// The input level's segments, and how many are lit before the warning colour.
 const SEGMENTS: usize = 12;
 const SAFE: usize = 9;
@@ -22,6 +26,11 @@ struct Sound {
     volume: gtk::Scale,
     volume_value: gtk::Label,
     mute: gtk::Switch,
+    /// Plays a chime on the default output.
+    test: gtk::Button,
+    /// The note under "Test sound".
+    test_note: RefCell<Option<gtk::Label>>,
+    mic_mute: gtk::Switch,
     outputs: gtk::Box,
     inputs: gtk::Box,
     /// The input rows, which go above the level row in the same group.
@@ -54,12 +63,15 @@ pub fn build() -> gtk::Widget {
         .content_height(14)
         .valign(gtk::Align::Center)
         .build();
-    level.update_property(&[gtk::accessible::Property::Label("Input level")]);
+    ui::name(&level, "Input level");
     let sound = Rc::new(Sound {
         column: column.clone(),
         volume,
         volume_value,
         mute: gtk::Switch::new(),
+        test: ui::button("Play", |_| audio::play_anyway(audio::Effect::Alert)),
+        test_note: RefCell::default(),
+        mic_mute: gtk::Switch::new(),
         outputs: ui::group(),
         inputs: ui::group(),
         input_rows: RefCell::default(),
@@ -77,15 +89,18 @@ pub fn build() -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     line.append(&sound.volume);
     line.append(&sound.volume_value);
-    sound
-        .volume
-        .update_property(&[gtk::accessible::Property::Label("Output volume")]);
+    ui::name(&sound.volume, "Output volume");
     group.append(&ui::row("Output volume", None, &line));
     sound.mute.set_valign(gtk::Align::Center);
-    sound
-        .mute
-        .update_property(&[gtk::accessible::Property::Label("Mute")]);
+    ui::name(&sound.mute, "Mute");
     group.append(&ui::row("Mute", None, &sound.mute));
+    ui::name(&sound.test, "Play a test sound");
+    let test_row = ui::row("Test sound", Some(TEST_NOTE), &sound.test);
+    *sound.test_note.borrow_mut() = test_row
+        .first_child()
+        .and_then(|text| text.last_child())
+        .and_downcast::<gtk::Label>();
+    group.append(&test_row);
     let effects = config::get_bool(&config::read("sound"), "effects").unwrap_or(true);
     let status = ui::note("");
     status.add_css_class("error");
@@ -102,7 +117,7 @@ pub fn build() -> gtk::Widget {
             kept
         }
     });
-    effects.update_property(&[gtk::accessible::Property::Label("Play sound effects")]);
+    ui::name(&effects, "Play sound effects");
     group.append(&ui::row(
         "Play sound effects",
         Some("Alerts and the screenshot shutter"),
@@ -113,11 +128,14 @@ pub fn build() -> gtk::Widget {
 
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     line.append(&sound.level);
-    sound
-        .mic
-        .update_property(&[gtk::accessible::Property::Label("Input volume")]);
+    ui::name(&sound.mic, "Input volume");
     line.append(&sound.mic);
     sound.inputs.append(&ui::row("Input level", None, &line));
+    sound.mic_mute.set_valign(gtk::Align::Center);
+    ui::name(&sound.mic_mute, "Mute microphone");
+    sound
+        .inputs
+        .append(&ui::row("Mute microphone", None, &sound.mic_mute));
     column.append(&ui::section("Input", None, &sound.inputs));
     ui::status_at_top(&column, &status);
 
@@ -159,6 +177,7 @@ fn scale() -> gtk::Scale {
     scale.set_width_request(220);
     scale.set_draw_value(false);
     scale.set_valign(gtk::Align::Center);
+    ui::wheel_needs_focus(&scale);
     scale
 }
 
@@ -210,6 +229,16 @@ impl Sound {
             glib::Propagation::Proceed
         });
         let sound = Rc::downgrade(self);
+        self.mic_mute.connect_state_set(move |_, on| {
+            if let Some(sound) = sound.upgrade()
+                && !sound.syncing.get()
+                && let Some(id) = sound.snapshot.borrow().default_input
+            {
+                wpctl(&["set-mute", &id.to_string(), if on { "1" } else { "0" }]);
+            }
+            glib::Propagation::Proceed
+        });
+        let sound = Rc::downgrade(self);
         self.level.set_draw_func(move |_, cr, _, height| {
             let Some(sound) = sound.upgrade() else { return };
             let look = theme::look();
@@ -237,6 +266,16 @@ impl Sound {
         let output = snapshot.output().and_then(|device| device.level);
         self.volume.set_sensitive(output.is_some());
         self.mute.set_sensitive(output.is_some());
+        self.test.set_sensitive(snapshot.default_output.is_some());
+        if let Some(note) = self.test_note.borrow().as_ref() {
+            note.set_label(
+                if output.is_some_and(|level| level.muted || level.volume <= 0.0) {
+                    TEST_MUTED
+                } else {
+                    TEST_NOTE
+                },
+            );
+        }
         if let Some(level) = output
             && self.pending.get().is_none()
         {
@@ -249,7 +288,9 @@ impl Sound {
             && self.pending.get().is_none()
         {
             self.mic.set_value(f64::from(level.volume) * 100.0);
+            self.mic_mute.set_active(level.muted);
         }
+        self.mic_mute.set_sensitive(input.is_some());
         self.syncing.set(false);
 
         let names = |devices: &[Device]| {
@@ -330,7 +371,9 @@ impl Sound {
         for widget in [
             self.volume.upcast_ref::<gtk::Widget>(),
             self.mute.upcast_ref(),
+            self.test.upcast_ref(),
             self.mic.upcast_ref(),
+            self.mic_mute.upcast_ref(),
         ] {
             widget.set_sensitive(false);
         }
@@ -367,7 +410,7 @@ fn rows(devices: &[Device], default: Option<u32>, input: bool, none: &str) -> Ve
                 .child(&line)
                 .css_classes(["row", "app-row", "pick"])
                 .build();
-            button.update_property(&[gtk::accessible::Property::Label(&device.nick)]);
+            ui::name(&button, &device.nick);
             button.update_state(&[gtk::accessible::State::Checked(if chosen {
                 gtk::AccessibleTristate::True
             } else {

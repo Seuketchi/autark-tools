@@ -55,7 +55,20 @@ pub fn install(win: &Rc<Window>) {
 /// Shows or hides the pane, which sits in a scrolled window of its own.
 fn place(win: &Window, shown: bool) {
     if let Some(holder) = win.info.root.ancestor(gtk::ScrolledWindow::static_type()) {
-        holder.set_visible(shown);
+        // A window too narrow for it keeps it away whatever was chosen; the choice stays.
+        holder.set_visible(shown && win.room.get().info);
+    }
+}
+
+/// The window's width changed what there is room for: puts the pane as the user left it, if it fits.
+pub fn fit(win: &Window) {
+    if win.mode.picks() {
+        return;
+    }
+    let shown = !win.app.state.borrow().hide_info;
+    place(win, shown);
+    if shown && win.room.get().info {
+        win.info.show(&win.selected());
     }
 }
 

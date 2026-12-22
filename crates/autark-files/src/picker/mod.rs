@@ -14,7 +14,10 @@
 //!
 //! Nothing a pick does is remembered: `files.toml` stays as Files left it.
 
+pub mod parent;
 pub mod proto;
+pub mod service;
+pub mod ui;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -35,12 +38,15 @@ type Answer = Box<dyn FnOnce(Option<Vec<PathBuf>>)>;
 /// One request for a file. It is answered once.
 pub struct Pick {
     answer: RefCell<Option<Answer>>,
+    /// The portal request's dialog (`ui::ask`); without one, a double click on a file is the answer.
+    dialog: Option<Rc<ui::Dialog>>,
 }
 
 impl Pick {
     pub fn new(answer: impl FnOnce(Option<Vec<PathBuf>>) + 'static) -> Rc<Self> {
         Rc::new(Self {
             answer: RefCell::new(Some(Box::new(answer))),
+            dialog: None,
         })
     }
 
@@ -54,6 +60,10 @@ impl Pick {
 
     /// `entry`, a file, is the one: answers and closes the window. One that can't be read is refused.
     pub(crate) fn accept(&self, win: &Window, entry: &Entry) {
+        if let Some(dialog) = &self.dialog {
+            ui::activated(win, dialog, entry);
+            return;
+        }
         if entry.broken || entry.special || !readable(&entry.path) {
             listing::say(
                 win,
@@ -67,8 +77,30 @@ impl Pick {
     }
 
     /// The window closed: that is a no, unless a file was chosen.
-    pub(crate) fn closed(&self) {
+    pub(crate) fn closed(&self, win: &Window) {
+        if let Some(dialog) = &self.dialog {
+            dialog.closed(win);
+        }
         self.answer(None);
+    }
+
+    /// The window's title, when the request gives one; else it is the folder shown.
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.dialog.as_ref().map(|dialog| dialog.title())
+    }
+
+    /// The window shows another place.
+    pub(crate) fn moved(&self, win: &Window) {
+        if let Some(dialog) = &self.dialog {
+            dialog.update(win);
+        }
+    }
+
+    /// The views were counted: `total` rows are listed.
+    pub(crate) fn counted(&self, win: &Window, total: u32) {
+        if let Some(dialog) = &self.dialog {
+            dialog.empty(win, total);
+        }
     }
 }
 
@@ -167,11 +199,12 @@ mod tests {
     use super::*;
     use crate::edit;
 
-    /// Runs the main loop until `done`, for at most five seconds.
+    /// Runs the main loop until `done`, for at most twenty seconds: the first run in a new session, on a busy machine
+    /// that draws in software, has held the loop for more than five in one go.
     fn until(what: &str, done: impl Fn() -> bool) {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(5), "waiting: {what}");
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting: {what}");
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }

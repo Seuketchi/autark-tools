@@ -1,0 +1,108 @@
+/* The file chooser dialog (`picker::ui`): the title over the path and the answer's bar under the files. Linen's
+   rules leave Frost alone; Frost takes its fields and buttons from the shared app sheet and only lays them out. */
+
+window.files.picker:not(.frost) .picker-title {
+  padding: 10px 16px 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: @heading;
+}
+
+window.files.picker:not(.frost) .picker-bar {
+  padding: 12px 16px;
+  border-top: 1px solid alpha(@text, 0.06);
+  font-size: 13px;
+}
+
+window.files.picker:not(.frost) .picker-bar .note {
+  font-size: 12px;
+  color: @danger;
+}
+
+window.files.picker:not(.frost) .picker-bar entry {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid alpha(@text, 0.14);
+  border-radius: 8px;
+  background-color: @surface;
+  box-shadow: none;
+  color: @text;
+}
+
+window.files.picker:not(.frost) .picker-bar entry:focus-within {
+  border-color: @accent;
+  outline: 2px solid alpha(@accent, 0.3);
+  outline-offset: 0;
+}
+
+window.files.picker:not(.frost) .picker-bar checkbutton check:checked {
+  background-image: none;
+  background-color: @accent;
+  border-color: @accent;
+  color: @surface;
+}
+
+window.files.picker:not(.frost) .picker-bar entry selection {
+  background-color: alpha(@accent, 0.25);
+  color: @text;
+}
+
+window.files.picker:not(.frost) .picker-bar button {
+  min-height: 30px;
+  min-width: 72px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.06);
+}
+
+window.files.picker:not(.frost) .picker-bar button:hover {
+  background-color: alpha(@text, 0.10);
+}
+
+window.files.picker:not(.frost) .picker-bar button.primary {
+  background-color: @accent;
+  color: @surface;
+  font-weight: 600;
+}
+
+window.files.picker:not(.frost) .picker-bar button:disabled {
+  background-color: alpha(@text, 0.04);
+  color: @faint;
+}
+
+window.files.picker:not(.frost) .picker-bar button:focus-visible,
+window.files.picker:not(.frost) .picker-bar checkbutton:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: 1px;
+}
+
+/* Frost: the app sheet draws the fields, the buttons and the accent one; this places them. */
+
+window.files.frost.picker .picker-title {
+  padding: var(--space-3) var(--space-4) var(--space-1);
+  background-color: @ground;
+  font-size: 13px;
+  font-weight: 700;
+  color: @text;
+}
+
+window.files.frost.picker .picker-bar {
+  padding: var(--space-3) var(--space-4);
+  background-color: @surface;
+  box-shadow: inset 0 1px alpha(@text, 0.08);
+}
+
+window.files.frost.picker .picker-bar .note {
+  font-size: 12px;
+  color: @danger;
+}
+
+window.files.frost.picker .picker-bar button {
+  min-height: 28px;
+  min-width: 72px;
+}
+
+window.files.frost.picker .picker-bar button.primary:disabled {
+  background-color: @control;
+  color: @text3;
+}

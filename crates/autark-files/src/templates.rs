@@ -18,6 +18,7 @@ use gtk::{gdk, gio, glib};
 
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
+use crate::speak;
 use crate::window::Window;
 
 pub const ACTIONS: &[&str] = &["new-project", "new-code-project"];
@@ -255,6 +256,7 @@ fn ask(win: &Window, kind: Kind) {
         .placeholder_text("Name")
         .activates_default(true)
         .build();
+    speak::name(&field, "Name");
     let problem = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)

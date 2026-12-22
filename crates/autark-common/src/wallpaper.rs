@@ -320,6 +320,7 @@ pub fn draw(cr: &gtk::cairo::Context, scene: &Scene, width: f64, height: f64) {
         (height - HEIGHT * scale) / 2.0,
     );
     cr.scale(scale, scale);
+    let soft = matches!(scene.art, Art::Fields { .. });
     match scene.art {
         Art::Hills {
             sky,
@@ -334,6 +335,47 @@ pub fn draw(cr: &gtk::cairo::Context, scene: &Scene, width: f64, height: f64) {
             sweep,
         } => draw_fields(cr, top, bottom, fields, sweep),
     }
+    cr.restore().ok();
+    if soft {
+        grain(cr);
+    }
+}
+
+/// The side of the noise tile, in pixels.
+#[cfg(feature = "style")]
+const GRAIN: i32 = 128;
+
+/// A little noise over the soft scenes: their gradients are stacked so thinly that 8-bit steps show as bands and
+/// radial rings, and a grain a level or two deep breaks every step up into dither, where the eye finds no edge.
+/// Painted in the caller's own pixels (not the scene's scale), from a tile that is the same every time.
+#[cfg(feature = "style")]
+fn grain(cr: &gtk::cairo::Context) {
+    use gtk::cairo::{Extend, Format, ImageSurface, SurfacePattern};
+
+    let Ok(mut tile) = ImageSurface::create(Format::ARgb32, GRAIN, GRAIN) else {
+        return;
+    };
+    let stride = tile.stride() as usize;
+    if let Ok(mut data) = tile.data() {
+        let mut state: u32 = 0x9E37_79B9;
+        for y in 0..GRAIN as usize {
+            for x in 0..GRAIN as usize {
+                // xorshift32: a fixed sequence, so the grain doesn't shimmer between draws.
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                // Premultiplied: alpha 2 of 255, black or white, which is a level or two either way.
+                let value = if state & 0x100 == 0 { 0 } else { 2 };
+                let at = y * stride + x * 4;
+                data[at..at + 4].copy_from_slice(&[value, value, value, 2]);
+            }
+        }
+    }
+    let pattern = SurfacePattern::create(&tile);
+    pattern.set_extend(Extend::Repeat);
+    cr.save().ok();
+    cr.set_source(&pattern).ok();
+    cr.paint().ok();
     cr.restore().ok();
 }
 
@@ -510,9 +552,10 @@ mod tests {
     #[test]
     fn frost_fills_any_shape_with_soft_colour() {
         // At the design's size a pixel differs from its neighbour by a few of 255 at most (8-bit rounding in the
-        // stacked gradients); drawn smaller the same gradients are steeper per pixel. A hard edge would be 20 or more.
+        // stacked gradients, and two more of the grain); drawn smaller the same gradients are steeper per pixel. A
+        // hard edge would be 20 or more.
         for (width, height, soft) in [
-            (1440, 900, 4.0),
+            (1440, 900, 6.0),
             (320, 200, 8.0),
             (200, 320, 8.0),
             (640, 120, 8.0),
@@ -534,6 +577,38 @@ mod tests {
                 assert!(step < soft, "an edge of {step} between neighbours");
             }
         }
+    }
+
+    /// V32: the soft scenes were stacked gradients that showed as rings, where an 8-bit step runs on for dozens of
+    /// pixels. With the grain no step runs on: the longest run of one level along a row is short.
+    #[cfg(feature = "style")]
+    #[test]
+    fn frost_has_no_long_flat_steps() {
+        let longest = |scene: &Scene| {
+            let (width, height) = (1440usize, 900usize);
+            let data = pixels(scene, width as i32, height as i32);
+            let mut longest = 0;
+            for y in 0..height {
+                let row = &data[y * width * 4..(y + 1) * width * 4];
+                let mut run = 1;
+                for x in 1..width {
+                    // The green channel; a run is as long as it stays one level.
+                    if row[x * 4 + 1] == row[(x - 1) * 4 + 1] {
+                        run += 1;
+                        longest = longest.max(run);
+                    } else {
+                        run = 1;
+                    }
+                }
+            }
+            longest
+        };
+        for scene in [FROST, FROST_DARK] {
+            let run = longest(&scene);
+            assert!(run <= 16, "{run} pixels in a row on one level");
+        }
+        // The same drawing twice is the same pixels.
+        assert_eq!(pixels(&FROST, 320, 200), pixels(&FROST, 320, 200));
     }
 
     #[cfg(feature = "style")]

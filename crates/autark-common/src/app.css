@@ -1,8 +1,9 @@
 /* The Frost app sheet: what makes every Autark app window one family with the shell (the bar's panels, Control
    Center, the Island, the dock and Settings). `app::install` loads it after the tokens and the lengths, and before
-   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost; under Linen it is not loaded at all, so
-   Linen draws what it always did. Only app processes load it, so the unscoped rules below (tooltip, popover,
-   window.dialog.alert) never reach the shell. Colours are tokens, lengths var(); the one exception is `.app-hud`,
+   the window buttons (so no rule here can stretch the dots) and the app's own stylesheet, only while the look is Frost;
+   Linen gets app-linen.css instead, and the level bars, the same in both, are in levelbar.css. Only app processes load
+   it, so the unscoped rules below (tooltip, popover, window.dialog.alert) never reach the shell. Colours are tokens,
+   lengths var(); the one exception is `.app-hud`,
    the Island's black material with white on it in both modes. The knob of a switch or slider is white in both modes
    as in Control Center, and the "now" tag is black on orange as in the Island: those are the `white` and `black`
    keywords.
@@ -34,8 +35,8 @@
      switch              accent when on, white knob in both modes
      spinbutton          a number field with steppers
      .app-stepper        the same look for a hand-built stepper
-     popover             a popover or menu on the bar panels' glass
-     tooltip             the dock's glass capsule
+     popover             a popover or menu, on the app glass
+     tooltip             a glass capsule, as the dock's
      window.dialog.alert an alert, as a panel
      window.dialog.message the same, as GTK 4.22 names it
      .app-empty          an empty state: icon, caption and a primary button
@@ -55,6 +56,14 @@ window.autark-app .titlebar:not(.app-header) {
   border: none;
   background: none;
   box-shadow: none;
+}
+
+/* App windows and alerts cast the panels' shadow, softer than GTK's own. On a window Wayfire does blur (Settings) it is
+   also too faint to be blurred into a halo. */
+window.autark-app.csd:not(.maximized):not(.fullscreen):not(.tiled),
+window.dialog.alert.csd,
+window.dialog.message.csd {
+  box-shadow: var(--shadow-panel), 0 0 0 1px @glass_line;
 }
 
 .app-content {
@@ -105,7 +114,7 @@ window.autark-app .app-header.app-header.compact {
 
 .app-sidebar {
   padding: var(--space-2) var(--space-3);
-  background-color: @glass_thick;
+  background-color: @glass_app;
   border-right: 1px solid alpha(@text, 0.08);
   color: @text;
 }
@@ -161,6 +170,11 @@ listview.app-list row:selected label {
   color: @text2;
 }
 
+/* The sidebar's section labels: `@text`, softened. */
+.app-sidebar .app-section {
+  color: alpha(@text, 0.8);
+}
+
 list.app-list,
 listview.app-list {
   background: none;
@@ -193,8 +207,10 @@ entry,
   color: @text;
 }
 
+/* The ring is the accent's text shade, not the accent: a light accent (yellow, green, orange) is under 3:1 on a
+   white card, and accent_text is at least 4.5:1 on every ground, so the ring is always 3:1 or better. */
 entry:focus-within {
-  box-shadow: 0 0 0 2px alpha(@accent, 0.45);
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 .app-field textview {
@@ -226,7 +242,7 @@ dropdown popover listview row:selected {
 
 entry.app-search,
 searchbar entry,
-window.autark-app searchentry {
+window.autark-app entry.search {
   min-height: 28px;
   padding: 0 var(--space-3) 0 var(--space-2);
   border: none;
@@ -238,13 +254,14 @@ window.autark-app searchentry {
 }
 
 entry.app-search:focus-within,
-window.autark-app searchentry:focus-within {
+searchbar entry:focus-within,
+window.autark-app entry.search:focus-within {
   outline: none;
-  box-shadow: none;
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 entry.app-search image,
-window.autark-app searchentry image {
+window.autark-app entry.search image {
   color: @text3;
 }
 
@@ -366,9 +383,10 @@ window.autark-app.dark .app-group {
   border-color: alpha(@text, 0.10);
 }
 
+/* A row is 44 px: the content box is 28 and the padding adds 8 above and below. */
 .app-group > .app-row {
-  min-height: 44px;
-  padding: 0 var(--space-4);
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
@@ -377,8 +395,8 @@ window.autark-app.dark .app-group {
 }
 
 .app-row {
-  min-height: 44px;
-  padding: 0 var(--space-4);
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4);
 }
 
 /* Sliders */
@@ -477,14 +495,14 @@ window.autark-app .app-stepper > button:hover {
   background-color: @control_hover;
 }
 
-/* Popovers and menus: the bar panels' glass */
+/* Popovers and menus: the app glass, which reads with nothing blurred behind it */
 
 popover > contents,
 popover.menu > contents {
   padding: var(--space-3);
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
-  background-color: @glass;
+  background-color: @glass_app;
   box-shadow: var(--shadow-panel);
   color: @text;
 }
@@ -518,7 +536,7 @@ tooltip {
   padding: 4px 12px;
   border: none;
   border-radius: var(--radius-capsule);
-  background-color: @glass;
+  background-color: @glass_app;
   box-shadow: inset 0 0 0 1px @glass_edge, 0 0 0 1px @glass_line;
   color: @text;
 }
@@ -532,7 +550,7 @@ tooltip > box > label {
 window.dialog.alert,
 window.dialog.message {
   border-radius: var(--radius-panel);
-  background-color: @glass;
+  background-color: @glass_app;
   color: @text;
 }
 

@@ -19,8 +19,10 @@ use gtk::{gdk, gio, glib};
 
 use super::tiles::Events;
 use super::{LiveSign, ModulePage, PageEvent};
+use crate::island::live::Act;
 use crate::island::quick;
 
+pub const PAGE: &str = "timer";
 const PROGRAM: &str = "autark-clock";
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -221,25 +223,82 @@ pub fn sign_text(seconds: u64) -> String {
 }
 
 /// What the sign says while the Island is closed, with its icon: a timer (running or paused) first, else a stopwatch that
-/// runs. A timer that has run out says nothing.
+/// runs. A timer that has run out says nothing. The line is "what · how long": the notch shows how long, and the strip
+/// the whole line, which names a stopwatch that runs beside a timer.
 pub fn sign(status: &Status, now_ms: u64) -> Option<(&'static str, String)> {
     let now = now_ms / 1000;
+    let watch = status
+        .stopwatch
+        .as_ref()
+        .filter(|watch| watch.running)
+        .map(|watch| sign_text(watch.elapsed(now_ms) / 1000));
     if let Some(timer) = &status.timer
         && !timer.finished(now)
     {
         let seconds = timer.left_ms(now_ms).div_ceil(1000);
+        let mut what = if timer.label.is_empty() {
+            "Timer".to_owned()
+        } else {
+            timer.label.clone()
+        };
         let icon = if timer.paused() {
+            what.push_str(" paused");
             "lucide-pause-symbolic"
         } else {
             "lucide-alarm-clock-symbolic"
         };
-        return Some((icon, sign_text(seconds)));
+        if let Some(watch) = watch {
+            what.push_str(&format!(" · stopwatch {watch}"));
+        }
+        return Some((icon, format!("{what} · {}", sign_text(seconds))));
     }
-    let watch = status.stopwatch.as_ref().filter(|watch| watch.running)?;
     Some((
         "lucide-alarm-clock-symbolic",
-        sign_text(watch.elapsed(now_ms) / 1000),
+        format!("Stopwatch · {}", watch?),
     ))
+}
+
+/// What the strip's button does to what the sign says: pauses or resumes the timer, else stops the stopwatch.
+pub fn act(status: &Status, now_ms: u64) -> Option<Act> {
+    match &status.timer {
+        Some(timer) if !timer.finished(now_ms / 1000) => Some(if timer.paused() {
+            Act::ResumeTimer
+        } else {
+            Act::PauseTimer
+        }),
+        _ => status
+            .stopwatch
+            .as_ref()
+            .filter(|watch| watch.running)
+            .map(|_| Act::StopStopwatch),
+    }
+}
+
+/// The words after `autark-clock` that do it; none for an action that is not the clock's.
+pub fn act_args(act: Act) -> Option<[&'static str; 2]> {
+    match act {
+        Act::PauseTimer => Some(["timer", "pause"]),
+        Act::ResumeTimer => Some(["timer", "resume"]),
+        Act::StopStopwatch => Some(["stopwatch", "stop"]),
+        Act::StopRecording | Act::Skip => None,
+    }
+}
+
+thread_local! {
+    /// [`act`] as the page last read the clock's state: the strip asks on every render, which reads no file.
+    static STRIP_ACT: Cell<Option<Act>> = const { Cell::new(None) };
+}
+
+/// What the strip's button does now.
+pub fn strip_act() -> Option<Act> {
+    STRIP_ACT.get()
+}
+
+/// Asks the clock to do what a button of the strip says.
+pub fn perform(act: Act) {
+    if let Some(args) = act_args(act) {
+        clock(args.map(str::to_owned).to_vec());
+    }
 }
 
 /// How long until the sign of a countdown with `left_ms` left says something else: each second under one minute, else when
@@ -451,6 +510,7 @@ struct Ruler {
 
 /// One of the Pomodoro's menus: a button with the value, and a pop-up of the choices.
 struct Picker {
+    title: &'static str,
     button: gtk::MenuButton,
     popover: gtk::Popover,
     values: &'static [u32],
@@ -467,7 +527,12 @@ fn choice_text(value: u32, unit: &str) -> String {
 }
 
 impl Picker {
-    fn new(values: &'static [u32], unit: &'static str, default: u32) -> Rc<Picker> {
+    fn new(
+        title: &'static str,
+        values: &'static [u32],
+        unit: &'static str,
+        default: u32,
+    ) -> Rc<Picker> {
         let selected = values.iter().position(|v| *v == default).unwrap_or(0);
         let popover = gtk::Popover::new();
         popover.add_css_class("island-menu");
@@ -480,6 +545,7 @@ impl Picker {
         button.set_always_show_arrow(true);
         button.add_css_class("island-menu-drop");
         let picker = Rc::new(Picker {
+            title,
             button,
             popover: popover.clone(),
             values,
@@ -488,6 +554,7 @@ impl Picker {
         });
         for (at, value) in values.iter().enumerate() {
             let choice = choice_button(&choice_text(*value, unit));
+            crate::island::speak::name(&choice, &picker.spoken(*value));
             let weak = Rc::downgrade(&picker);
             choice.connect_clicked(move |_| {
                 if let Some(picker) = weak.upgrade() {
@@ -503,12 +570,18 @@ impl Picker {
         picker
     }
 
+    /// A value with the menu's title: "4" alone says nothing.
+    fn spoken(&self, value: u32) -> String {
+        format!("{}: {}", self.title, choice_text(value, self.unit))
+    }
+
     fn value(&self) -> u32 {
         self.values[self.selected.get().min(self.values.len() - 1)]
     }
 
     fn show(&self) {
         self.button.set_label(&choice_text(self.value(), self.unit));
+        crate::island::speak::name(&self.button, &self.spoken(self.value()));
     }
 }
 
@@ -600,6 +673,14 @@ impl Page {
         area.set_focusable(true);
         area.add_css_class("island-ruler");
         area.set_tooltip_text(Some("Drag, scroll or use the arrow keys"));
+        area.set_accessible_role(gtk::AccessibleRole::Slider);
+        area.update_property(&[
+            gtk::accessible::Property::ValueMin(f64::from(RULER_MIN)),
+            gtk::accessible::Property::ValueMax(f64::from(RULER_MAX)),
+            gtk::accessible::Property::ValueNow(f64::from(DEFAULTS[0])),
+            gtk::accessible::Property::ValueText(&minutes_text(DEFAULTS[0])),
+        ]);
+        crate::island::speak::name(&area, "Timer length");
         let ruler = Rc::new(Ruler {
             area,
             minutes: Cell::new(DEFAULTS[0]),
@@ -621,7 +702,7 @@ impl Page {
         ];
         let mut menus = Vec::new();
         for (title, values, unit, default) in specs {
-            let picker = Picker::new(values, unit, default);
+            let picker = Picker::new(title, values, unit, default);
             let column = gtk::Box::new(gtk::Orientation::Vertical, 3);
             column.append(&caption(title));
             column.append(&picker.button);
@@ -887,6 +968,11 @@ impl Page {
         self.amount
             .set_text(&minutes_text(self.ruler.minutes.get()));
         self.ruler.area.queue_draw();
+        let now = self.ruler.minutes.get();
+        self.ruler.area.update_property(&[
+            gtk::accessible::Property::ValueNow(f64::from(now)),
+            gtk::accessible::Property::ValueText(&minutes_text(now)),
+        ]);
     }
 
     fn start_timer(&self) {
@@ -1015,6 +1101,7 @@ impl Page {
             self.send(PageEvent::Notice(format!("{label}: time’s up")));
         }
         self.arm();
+        STRIP_ACT.set(act(&status, now_ms));
         let sign = sign(&status, now_ms);
         let changed = *self.told.borrow() != sign;
         if changed {
@@ -1178,6 +1265,15 @@ impl ModulePage for Page {
     }
 }
 
+/// The page with its setups, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    Rc::new_cyclic(|me| Page::new(me.clone()))
+        .widget
+        .clone()
+        .upcast()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1247,15 +1343,15 @@ mod tests {
         let status = running(1_000_000 + 730, None);
         assert_eq!(
             sign(&status, 1_000_000_000),
-            Some(("lucide-alarm-clock-symbolic", "12m".to_owned()))
+            Some(("lucide-alarm-clock-symbolic", "Tea · 12m".to_owned()))
         );
         assert_eq!(
             sign(&running(1_000_000 + 45, None), 1_000_000_000),
-            Some(("lucide-alarm-clock-symbolic", "45s".to_owned()))
+            Some(("lucide-alarm-clock-symbolic", "Tea · 45s".to_owned()))
         );
         assert_eq!(
             sign(&running(0, Some(300)), 1_000_000_000),
-            Some(("lucide-pause-symbolic", "5m".to_owned()))
+            Some(("lucide-pause-symbolic", "Tea paused · 5m".to_owned()))
         );
         assert_eq!(sign(&running(1_000_000, None), 1_000_000_000), None);
         let watch = Status {
@@ -1268,7 +1364,7 @@ mod tests {
         };
         assert_eq!(
             sign(&watch, 1_000_000_000),
-            Some(("lucide-alarm-clock-symbolic", "2m".to_owned()))
+            Some(("lucide-alarm-clock-symbolic", "Stopwatch · 2m".to_owned()))
         );
         let stopped = Status {
             stopwatch: Some(WatchView::default()),
@@ -1276,6 +1372,44 @@ mod tests {
         };
         assert_eq!(sign(&stopped, 1_000_000_000), None);
         assert_eq!(sign(&Status::default(), 1_000_000_000), None);
+    }
+
+    #[test]
+    fn a_stopwatch_beside_a_timer_is_named_in_the_line_and_the_button_is_the_timers() {
+        let watch = WatchView {
+            running: true,
+            started: 1_000_000_000 - 125_000,
+            before: 0,
+        };
+        let mut both = running(1_000_000 + 730, None);
+        both.stopwatch = Some(watch.clone());
+        assert_eq!(
+            sign(&both, 1_000_000_000).map(|(_, text)| text),
+            Some("Tea · stopwatch 2m · 12m".to_owned())
+        );
+        // The notch still shows the timer's time only.
+        assert_eq!(
+            crate::island::signs::page_words("Tea · stopwatch 2m · 12m").0,
+            "12m"
+        );
+        assert_eq!(act(&both, 1_000_000_000), Some(Act::PauseTimer));
+        assert_eq!(
+            act(&running(0, Some(300)), 1_000_000_000),
+            Some(Act::ResumeTimer)
+        );
+        // A timer that has rung leaves the button to the stopwatch.
+        let rung = Status {
+            stopwatch: Some(watch),
+            ..running(1_000_000, None)
+        };
+        assert_eq!(act(&rung, 1_000_000_000), Some(Act::StopStopwatch));
+        assert_eq!(act(&running(1_000_000, None), 1_000_000_000), None);
+        assert_eq!(act(&Status::default(), 1_000_000_000), None);
+        assert_eq!(act_args(Act::PauseTimer), Some(["timer", "pause"]));
+        assert_eq!(act_args(Act::ResumeTimer), Some(["timer", "resume"]));
+        assert_eq!(act_args(Act::StopStopwatch), Some(["stopwatch", "stop"]));
+        assert_eq!(act_args(Act::Skip), None);
+        assert_eq!(act_args(Act::StopRecording), None);
     }
 
     #[test]

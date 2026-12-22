@@ -159,7 +159,7 @@ button.chevron:disabled {
 .tile {
   border-radius: 6px;
   background-color: @border;
-  color: @text2;
+  color: @text;
   font-family: "Geist Mono", monospace;
   font-size: 11px;
   font-weight: 600;
@@ -169,7 +169,7 @@ button.chevron:disabled {
   padding: 1px 8px;
   border-radius: 999px;
   background-color: alpha(@warning, 0.18);
-  color: @warning;
+  color: mix(@warning, @text, 0.35);
   font-size: 11px;
   font-weight: 500;
 }
@@ -282,7 +282,7 @@ window.force-quit:not(.frost) .buttons button {
 window.force-quit:not(.frost) .buttons button.destructive {
   border: none;
   background-color: @danger;
-  color: @on_accent;
+  color: @on_danger;
   font-weight: 500;
 }
 
@@ -320,7 +320,7 @@ window.quit-apps .quit-row button:disabled,
 window.quit-apps:not(.frost) .quit-row button.destructive {
   border: none;
   background-color: @danger;
-  color: @on_accent;
+  color: @on_danger;
 }
 
 window.quit-apps .buttons button.destructive:disabled {

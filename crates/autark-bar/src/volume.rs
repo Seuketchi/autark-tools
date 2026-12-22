@@ -37,6 +37,26 @@ pub fn source() -> Shared<Snapshot> {
     shared
 }
 
+/// Two made-up outputs, the first in use, for the screen-reader name test.
+#[cfg(test)]
+pub fn sample() -> Snapshot {
+    let output = |id, nick: &str| audio::Device {
+        id,
+        name: nick.to_owned(),
+        nick: nick.to_owned(),
+        kind: "Internal",
+        level: Some(audio::Level {
+            volume: 0.5,
+            muted: false,
+        }),
+    };
+    Snapshot {
+        outputs: vec![output(1, "Speaker"), output(2, "HDMI")],
+        default_output: Some(1),
+        ..Snapshot::default()
+    }
+}
+
 /// The outputs to choose from, a check on the one in use, kept up to date while the list exists.
 pub fn outputs(source: &Shared<Snapshot>) -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 2);

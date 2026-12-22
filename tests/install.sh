@@ -110,6 +110,7 @@ mkcrate() { # name [bin names under src/bin...]
 mkrepo() { # dir
   R=$1; mkdir -p "$R"
   cp "$ROOT/install.sh" "$R/install.sh"
+  mkdir -p "$R/data/environment.d"; cp "$ROOT/data/environment.d/10-autark-path.conf" "$R/data/environment.d/"
   mkcrate autark-alpha; mkcrate autark-beta autark-beta-helper; mkcrate autark-init autark-init-test-payload
   mkcrate autark-hw-helper; mkcrate autark-vpn-helper; mkcrate autark-stats autark-stats-power; mkcrate autark-settings autark-settings-helper autark-fingerprint-sudo
   mkcrate autark-splash-font; mkcrate autark-netpolicy
@@ -189,6 +190,7 @@ for b in $UBIN $SHELLUI; do has "dry-run: $b comes from /usr/bin" "$out" "/usr/b
 listed=$(grep -F '/usr/bin  ' <<< "$out" | awk '{ print "<" $2 ">" }')
 for b in $NOTBIN; do in_list_t=" $SHELLUI "; [[ $in_list_t == *" $b "* ]] && continue; lacks "dry-run: $b is not a program it lists" "$listed" "<$b>"; done
 has "dry-run: says it would move the old copy aside" "$out" "would move aside  autark-alpha"
+has "dry-run: the session PATH file would be installed" "$out" "install  env      ~/.config/environment.d/10-autark-path.conf"
 has "dry-run: a unit would be installed" "$out" "install  unit     ~/.config/systemd/user/autark-alpha.service"
 has "dry-run: a session D-Bus file would be installed" "$out" "install  dbus     ~/.local/share/dbus-1/services/org.autark.Alpha1.service"
 lacks "dry-run: root units are not planned for the user" "$out" "autark-hw-helper.service"
@@ -219,6 +221,28 @@ beta_unit_before=$(sha256sum < "$HOME/.config/systemd/user/autark-beta.service")
 : > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"
 out=$(inst); rc=$?
 check "install: exits 0" 0 "$rc"
+ENVF=$HOME/.config/environment.d/10-autark-path.conf
+exists "install: the session PATH file is written" "$ENVF"
+has "install: it puts ~/.local/bin first on the user manager's PATH" "$(cat "$ENVF")" 'PATH=$HOME/.local/bin:${PATH}'
+has "install: and says the manager reads it at its start" "$out" "log out of every session"
+GEN=
+for g in /usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator /lib/systemd/user-environment-generators/30-systemd-environment-d-generator; do
+  [ -x "$g" ] && { GEN=$g; break; }
+done
+if [ -n "$GEN" ]; then
+  # what the user manager would start its units with, from a bare environment (its default PATH), with no stopgap file of the owner's
+  # and none of this machine's: a file of the same name in ~/.config/environment.d that links to /dev/null masks a system one (Ubuntu
+  # sets a PATH in /etc/environment, read as 99-environment.conf). Done in a HOME of its own, so the installed one stays as it is.
+  GH=$TMP/home.generator; mkdir -p "$GH/.config/environment.d"
+  for f in /etc/environment.d/*.conf /run/environment.d/*.conf /usr/local/lib/environment.d/*.conf /usr/lib/environment.d/*.conf; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    ln -sfn /dev/null "$GH/.config/environment.d/$(basename "$f")"
+  done
+  rm -f "$GH/.config/environment.d/10-autark-path.conf"; cp "$ENVF" "$GH/.config/environment.d/"
+  svc_path=$(env -i HOME="$GH" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin "$GEN" | sed -n 's/^PATH=//p')
+  case $svc_path in "$GH/.local/bin:"*/usr/bin) ok "install: a unit started by the user manager gets PATH=~/.local/bin first" ;;
+    *) bad "install: the user manager's PATH is [$svc_path]" ;; esac
+else ok "install: no user environment generator here, so the PATH check is skipped"; fi
 check "install: builds nothing (the programs come from --root)" "" "$(cat "$STUB_LOG/cargo.log")"
 for b in $UBIN $SHELLUI; do absent "install: $b is not in ~/.local/bin (PATH finds /usr/bin)" "$HOME/.local/bin/$b"; done
 has "install: says it moved the old beta aside" "$out" "moved     autark-beta"
@@ -232,8 +256,8 @@ check "install: the old beta is in the backup" "old beta" "$(cat "$T/backup/$RUN
 check "install: the moved launcher is in the backup" "dev launcher" "$(cat "$T/backup/$RUN1/bin/autark-launcher")"
 check "install: someone else's binary is untouched" "someone else" "$(cat "$HOME/.local/bin/autark-kith")"
 check "install: a .bak file of the owner's is untouched" "my backup" "$(cat "$HOME/.local/bin/autark-beta.bak-before-thing")"
-cfg_after=$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' | sort | xargs sha256sum)
-check "install: the owner's config files are byte-identical" "$(grep -v systemd <<< "$cfg_before")" "$cfg_after"
+cfg_after=$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' ! -path '.config/environment.d/10-autark-path.conf' | sort | xargs sha256sum)
+check "install: the owner's config files are byte-identical" "$(grep -v -e systemd -e 10-autark-path.conf <<< "$cfg_before")" "$cfg_after"
 check "install: the owner's own unit is not overwritten" "$beta_unit_before" "$(sha256sum < "$HOME/.config/systemd/user/autark-beta.service")"
 has "install: says the existing unit was kept" "$out" "kept      ~/.config/systemd/user/autark-beta.service"
 u=$HOME/.config/systemd/user/autark-alpha.service
@@ -295,13 +319,14 @@ check "rollback of the first run: exits 0" 0 "$rc"
 check "rollback: the old beta is back" "old beta" "$(cat "$HOME/.local/bin/autark-beta")"
 check "rollback: the moved launcher is back in ~/.local/bin" "dev launcher" "$(cat "$HOME/.local/bin/autark-launcher")"
 check "rollback: and the moved bar" "dev bar" "$(cat "$HOME/.local/bin/autark-bar")"
+absent "rollback: the session PATH file the first run wrote is removed" "$ENVF"
 check "rollback: the D-Bus file points at ~/.local/bin again" "$dbus_before" "$(cat "$D")"
 has "rollback: and says so" "$out" "pointed at ~/.local/bin again"
 exists "rollback: a unit the owner changed since is left" "$u"
 has "rollback: and it says so" "$out" "left alone (changed since): ~/.config/systemd/user/autark-alpha.service"
 absent "rollback: the .desktop file it created is removed" "$HOME/.local/share/applications/autark-alpha.desktop"
 check "rollback: the owner's unit is still the owner's" "$beta_unit_before" "$(sha256sum < "$HOME/.config/systemd/user/autark-beta.service")"
-check "rollback: the owner's config is still byte-identical" "$(grep -v systemd <<< "$cfg_before")" "$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' | sort | xargs sha256sum)"
+check "rollback: the owner's config is still byte-identical" "$(grep -v -e systemd -e 10-autark-path.conf <<< "$cfg_before")" "$(cd "$HOME" && find .config -type f ! -path '.config/systemd/*' ! -path '.config/environment.d/10-autark-path.conf' | sort | xargs sha256sum)"
 absent "rollback: installed.toml is gone again" "$T/installed.toml"
 check "rollback: the owner's other binary is untouched" "someone else" "$(cat "$HOME/.local/bin/autark-kith")"
 out=$(inst --rollback); rc=$?

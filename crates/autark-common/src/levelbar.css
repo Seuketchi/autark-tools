@@ -1,0 +1,38 @@
+/* Level bars (disk use), the same in both looks (`app::sheet`): the accent, amber from the "high" offset and red from "full". Storage sets those at 80 %
+   and 90 %. The empty part is the text colour at a third, so it shows on a dark card as well as a light one. */
+
+window.autark-app levelbar trough,
+popover levelbar trough {
+  min-height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: none;
+}
+
+window.autark-app levelbar block,
+popover levelbar block {
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+}
+
+window.autark-app levelbar block.empty,
+popover levelbar block.empty {
+  background-color: alpha(@text, 0.32);
+}
+
+window.autark-app levelbar block.filled,
+popover levelbar block.filled {
+  background-color: @accent;
+}
+
+window.autark-app levelbar block.filled.high,
+popover levelbar block.filled.high {
+  background-color: @warning;
+}
+
+window.autark-app levelbar block.filled.full,
+popover levelbar block.filled.full {
+  background-color: @sys_red;
+}

@@ -219,13 +219,14 @@ impl Night {
                     } else {
                         "Longitude"
                     }));
-                    entry.update_property(&[gtk::accessible::Property::Label(
+                    ui::name(
+                        &entry,
                         if key == "latitude" {
                             "Latitude"
                         } else {
                             "Longitude"
                         },
-                    )]);
+                    );
                     fields.append(&entry);
                 }
                 let row = ui::row("Location", Some("Stays on this laptop"), &fields);
@@ -253,11 +254,7 @@ impl Night {
                         night.write(move |document| config::set_in(document, key, time));
                         true
                     });
-                    entry.update_property(&[gtk::accessible::Property::Label(if key == "from" {
-                        "From"
-                    } else {
-                        "To"
-                    })]);
+                    ui::name(&entry, if key == "from" { "From" } else { "To" });
                     times.append(&entry);
                 }
                 self.group.append(&ui::row("From", None, &times));
@@ -305,7 +302,7 @@ impl Night {
                 let minutes: i64 = value.parse().unwrap_or(30);
                 night.write(move |document| config::set_in(document, "fade_minutes", minutes))
             });
-            fade.update_property(&[gtk::accessible::Property::Label("Fade in and out over")]);
+            ui::name(&fade, "Fade in and out over");
             self.group.append(&ui::row(
                 "Fade in and out over",
                 Some("How long the colour takes to change at each end of the night"),

@@ -83,18 +83,18 @@ window.launcher {
 
 .row .open {
   opacity: 0;
-  color: @accent_soft;
+  color: @on_accent;
   font-family: "Geist Mono", monospace;
   font-size: 11px;
 }
 
 .row.selected {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 .row.selected .detail {
-  color: @accent_soft;
+  color: @on_accent;
 }
 
 .row.selected .open {
@@ -168,7 +168,7 @@ window.launcher {
 .app-grid flowboxchild:selected,
 .app-grid flowboxchild:focus {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 .app-tile {
@@ -281,7 +281,7 @@ window.launcher {
 
 .frost .row.selected .detail,
 .frost .row.selected .open {
-  color: alpha(@on_accent, 0.8);
+  color: @on_accent;
 }
 
 .frost .glyph {

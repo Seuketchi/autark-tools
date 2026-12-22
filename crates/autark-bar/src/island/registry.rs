@@ -229,9 +229,12 @@ impl Registry {
         id.is_some_and(|id| self.select(id))
     }
 
-    /// What the strip says when it has no notice: the glance of the first available page that has one.
-    pub fn strip_text(&self) -> Option<String> {
-        self.available().iter().find_map(|p| p.glance.clone())
+    /// What the page `id` has to say in the strip, if it is there and says anything.
+    pub fn glance(&self, id: &str) -> Option<String> {
+        self.pages
+            .iter()
+            .find(|p| p.id == id && p.available)
+            .and_then(|p| p.glance.clone())
     }
 }
 
@@ -341,21 +344,24 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_says_what_the_first_page_with_something_to_say_says() {
+    fn each_page_says_its_own_words_and_one_that_is_not_there_says_nothing() {
         let mut r = registry();
-        assert_eq!(r.strip_text(), None);
+        assert_eq!(r.glance("net"), None);
         assert!(r.set_glance("net", Some("Wi-Fi: Hotel".into())));
         assert!(
             !r.set_glance("net", Some("Wi-Fi: Hotel".into())),
             "no change"
         );
-        assert_eq!(r.strip_text().as_deref(), Some("Wi-Fi: Hotel"));
         r.set_glance("agents", Some("2 agents working".into()));
-        assert_eq!(r.strip_text().as_deref(), Some("2 agents working"));
+        // A page that says something does not silence another: the song is still named while an agent works.
+        assert_eq!(r.glance("net").as_deref(), Some("Wi-Fi: Hotel"));
+        assert_eq!(r.glance("agents").as_deref(), Some("2 agents working"));
         // A page with nothing to show says nothing, whatever it set.
         r.set_glance("hidden", Some("x".into()));
+        assert_eq!(r.glance("hidden"), None);
         r.set_available("agents", false);
-        assert_eq!(r.strip_text().as_deref(), Some("Wi-Fi: Hotel"));
+        assert_eq!(r.glance("agents"), None);
+        assert_eq!(r.glance("nope"), None);
         assert!(!r.set_available("nope", true));
     }
 

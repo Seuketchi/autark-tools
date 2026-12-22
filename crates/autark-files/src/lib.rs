@@ -5,6 +5,7 @@
 //! the context menu from their items (`menus.rs`). Another app can open the same window to have a file
 //! chosen: see `picker`.
 
+mod clash;
 mod code;
 mod drives;
 mod edit;
@@ -27,6 +28,7 @@ mod quicklook;
 mod recents;
 mod search;
 mod sidebar;
+mod speak;
 mod state;
 mod templates;
 mod thumbnails;
@@ -52,7 +54,12 @@ macro_rules! sheets {
         const CSS: &str = concat!($(include_str!($path)),+);
     };
 }
-sheets!("files.css", "css/quicklook.css", "css/progress.css");
+sheets!(
+    "files.css",
+    "css/quicklook.css",
+    "css/progress.css",
+    "css/picker.css"
+);
 
 /// What every window shares.
 pub struct App {

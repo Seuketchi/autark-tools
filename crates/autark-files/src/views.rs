@@ -15,6 +15,7 @@ use crate::entry::{self, Entry, Sort};
 use crate::icons;
 use crate::menus::{self, Ctx, Section};
 use crate::nav::Location;
+use crate::speak;
 use crate::thumbnails::Thumbnails;
 use crate::window::Window;
 
@@ -345,6 +346,9 @@ pub fn switch() -> (gtk::Box, gtk::ToggleButton, gtk::ToggleButton) {
         .build();
     let switch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     switch.add_css_class("view-switch");
+    speak::group(&switch, "View as");
+    speak::name(&grid_button, "Icons");
+    speak::name(&list_button, "List");
     switch.add_css_class("app-segmented");
     switch.append(&grid_button);
     switch.append(&list_button);
@@ -469,6 +473,11 @@ impl Empty {
             title,
             hint,
         }
+    }
+
+    /// Says something else than `show` chose, when more is known about why nothing is listed.
+    pub fn retitle(&self, title: &str) {
+        self.title.set_label(title);
     }
 
     /// Shows what an empty `location` means, or nothing when `count` rows are listed.
@@ -850,6 +859,7 @@ pub fn start_rename(
         .max_width_chars(if is_list(win) { 40 } else { 16 })
         .build();
     field.add_css_class("rename");
+    speak::name(&field, "New name");
     if !is_list(win) {
         EditableExt::set_alignment(&field, 0.5);
     }
