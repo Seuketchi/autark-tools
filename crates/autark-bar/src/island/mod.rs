@@ -152,6 +152,7 @@ impl StripRows {
             words.set_hexpand(true);
             words.set_max_width_chars(48);
             words.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            hover_when_cut(&words);
             let act = ActButton::new();
             row.append(&words);
             row.append(&act.button);
@@ -170,7 +171,8 @@ impl StripRows {
         for (at, row) in self.rows.iter().enumerate() {
             let line = lines.get(at);
             if let Some(line) = line {
-                say_on(&row.words, &line.say.words, line.kind.cut_in_the_middle());
+                cut(&row.words, line.kind.cut_in_the_middle());
+                set_label(&row.words, &line.say.words);
             }
             row.act.set(line.and_then(|line| line.say.act));
             row.root.set_visible(line.is_some());
@@ -179,14 +181,16 @@ impl StripRows {
     }
 }
 
-/// Puts `words` on a line of the strip; what does not fit is on hover.
-fn say_on(label: &gtk::Label, words: &str, middle: bool) {
-    cut(label, middle);
-    set_label(label, words);
-    let hover = (!words.is_empty()).then_some(words);
-    if label.tooltip_text().as_deref() != hover {
-        label.set_tooltip_text(hover);
-    }
+/// Words that do not fit on their line are on hover, whole; words that do fit get no tooltip over the line below.
+fn hover_when_cut(label: &gtk::Label) {
+    label.set_has_tooltip(true);
+    label.connect_query_tooltip(|label, _, _, _, tooltip| {
+        let cut = label.layout().is_ellipsized();
+        if cut {
+            tooltip.set_text(Some(&label.label()));
+        }
+        cut
+    });
 }
 
 fn cut(label: &gtk::Label, middle: bool) {
@@ -466,6 +470,7 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     text.set_ellipsize(gtk::pango::EllipsizeMode::End);
     text.set_max_width_chars(48);
     text.set_hexpand(true);
+    hover_when_cut(&text);
     let head_act = ActButton::new();
     head.append(&signs.lead);
     head.append(&text);
@@ -1107,10 +1112,6 @@ fn render(ui: &Rc<Ui>) {
     let in_strip = view.mode == Mode::Strip && !covered;
     cut(&ui.text, strip.middle);
     set_words(ui, &strip.words);
-    let hover = (!strip.words.is_empty()).then_some(strip.words.as_str());
-    if ui.text.tooltip_text().as_deref() != hover {
-        ui.text.set_tooltip_text(hover);
-    }
     ui.head_act.set(strip.act.filter(|_| in_strip));
     ui.strip_rows.show(if in_strip { &strip.rows } else { &[] });
     let acting = in_strip && (strip.act.is_some() || !strip.rows.is_empty());
