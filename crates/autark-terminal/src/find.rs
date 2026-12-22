@@ -852,7 +852,8 @@ mod tests {
         assert!(!search("a short line", 0, 80, &regex).slow);
     }
 
-    /// Recorded, and held to a bound a debounce hides.
+    /// Recorded: 2–4 ms in a release build, 20–60 ms in a debug one. The bound only catches a search gone badly wrong:
+    /// this runs as a debug build, on machines loaded enough to make it many times slower.
     #[test]
     fn ten_thousand_lines_are_searched_quickly() {
         let text = "the quick brown fox jumps over the lazy dog, 漢字 and all, again and again\n"
@@ -865,7 +866,7 @@ mod tests {
             search(&text, 0, 80, &regex);
             let took = start.elapsed();
             eprintln!("10k lines, {wanted:?}: {took:?}");
-            assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+            assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         }
     }
 
