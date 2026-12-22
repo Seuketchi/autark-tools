@@ -527,9 +527,10 @@ const FROST_ALIASES: [(&str, &str); 4] = [
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
 /// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
-/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_thick` carries app text
-/// and must read with nothing blurred behind it, so it is nearly opaque (`frost_app_text_reads_over_unblurred_content`).
-/// Linen has the same tokens with its present, nearly opaque values, so shared CSS works in both looks.
+/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_app` is the fill under
+/// app text (sidebars, popovers, alerts, tooltips): app windows aren't blurred, so it is nearly opaque
+/// (`frost_app_text_reads_over_unblurred_content`). Linen has the same tokens with its present, nearly opaque values,
+/// so shared CSS works in both looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub ground: String,
@@ -566,6 +567,8 @@ pub struct Palette {
     pub glass: String,
     /// The Settings sidebar, lock-screen cards, the OSD.
     pub glass_thick: String,
+    /// Glass under an app's own text.
+    pub glass_app: String,
     /// Grouped rows inside a glass panel.
     pub card_on_glass: String,
     /// A 1 px highlight just inside a glass edge.
@@ -631,6 +634,7 @@ impl Palette {
             glass_thin: String::new(),
             glass: String::new(),
             glass_thick: String::new(),
+            glass_app: String::new(),
             card_on_glass: String::new(),
             glass_edge: String::new(),
             glass_line: String::new(),
@@ -749,6 +753,7 @@ impl Palette {
         palette.glass_thin = palette.bar.clone();
         palette.glass = rgba(&palette.surface, 0.94);
         palette.glass_thick = rgba(&palette.sidebar, 0.94);
+        palette.glass_app = palette.glass_thick.clone();
         palette.card_on_glass = palette.raised.clone();
         palette.glass_edge = "transparent".into();
         palette.glass_line = rgba(&palette.text, 0.10);
@@ -823,7 +828,8 @@ impl Palette {
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#181818", 0.74),
-                glass_thick: glass("#2C2A28", 0.95),
+                glass_thick: glass("#2C2A28", 0.84),
+                glass_app: glass("#2C2A28", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.07),
                 glass_edge: rgba("#FFFFFF", 0.10),
                 glass_line: rgba("#000000", 0.55),
@@ -859,7 +865,8 @@ impl Palette {
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#F6F6F6", 0.72),
-                glass_thick: glass("#ECECEC", 0.95),
+                glass_thick: glass("#ECECEC", 0.84),
+                glass_app: glass("#ECECEC", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.55),
                 glass_edge: rgba("#FFFFFF", 0.55),
                 glass_line: rgba("#000000", 0.12),
@@ -890,7 +897,7 @@ impl Palette {
             .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); 45] {
+    pub fn tokens(&self) -> [(&'static str, &str); 46] {
         [
             ("ground", &self.ground),
             ("surface", &self.surface),
@@ -915,6 +922,7 @@ impl Palette {
             ("glass_thin", &self.glass_thin),
             ("glass", &self.glass),
             ("glass_thick", &self.glass_thick),
+            ("glass_app", &self.glass_app),
             ("card_on_glass", &self.card_on_glass),
             ("glass_edge", &self.glass_edge),
             ("glass_line", &self.glass_line),
@@ -1785,6 +1793,11 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ),
             (
                 "glass_thick",
+                "rgba(236, 236, 236, 0.84)",
+                "rgba(44, 42, 40, 0.84)",
+            ),
+            (
+                "glass_app",
                 "rgba(236, 236, 236, 0.95)",
                 "rgba(44, 42, 40, 0.95)",
             ),
@@ -1864,18 +1877,13 @@ windowcontrols:not(.autark-controls) button.close:hover {
             for name in ["glass_thin", "glass", "glass_thick", "bar"] {
                 let alpha = alpha_of(token(&glass, name));
                 assert!(alpha >= 0.26, "{name} is {alpha}: too clear to blur well");
-                // `glass_thick` is under app text: how clear it may be is set by what reads over it.
-                assert!(
-                    alpha < 0.9 || name == "glass_thick",
-                    "{name} is {alpha}: nothing to see through"
-                );
+                assert!(alpha < 0.9, "{name} is {alpha}: nothing to see through");
             }
             // No blur: near-opaque, so text stays readable. More contrast: at least 0.92.
             let opaque = Palette::frost(dark, "blue", false, false);
             let contrast = Palette::frost(dark, "blue", true, true);
             for name in ["glass_thin", "glass", "glass_thick", "bar"] {
-                let own = alpha_of(token(&glass, name));
-                assert_eq!(alpha_of(token(&opaque, name)), own.max(0.94), "{name}");
+                assert_eq!(alpha_of(token(&opaque, name)), 0.94, "{name}");
                 assert!(alpha_of(token(&contrast, name)) >= 0.92, "{name}");
             }
             // The tint stays whatever the alpha.
@@ -1918,8 +1926,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Nothing behind an app's glass is certain to be blurred, so it is checked bare, over the two ends of what can be
-    /// there: black and white. Any other content lies between them.
+    /// Nothing behind an app's glass is blurred, so it is checked bare, over the two ends of what can be there: black
+    /// and white. Any other content lies between them.
     #[test]
     fn frost_app_text_reads_over_unblurred_content() {
         const BACKDROPS: [[f64; 3]; 2] = [[0.0; 3], [255.0; 3]];
@@ -1934,11 +1942,11 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 {
                     let p = Palette::frost(dark, accent, contrast, blur);
                     let case = format!("dark {dark}, {accent}, contrast {contrast}, blur {blur}");
-                    let glass = BACKDROPS.map(|under| over(&p.glass_thick, under));
+                    let glass = BACKDROPS.map(|under| over(&p.glass_app, under));
                     // What is behind shows as no more than a faint texture: its own black and white text ends up
                     // this close together. Text behind is read at a lower ratio on a light fill than on a dark one.
                     let ghost = ratio(glass[0], glass[1]);
-                    let most = if dark { 1.25 } else { 1.15 };
+                    let most = if dark { 1.20 } else { 1.15 };
                     assert!(ghost <= most, "what is behind shows at {ghost:.2}:1 ({case})");
                     for fill in glass {
                         let label = over(&rgba(&p.text, LABEL), fill);
@@ -1962,12 +1970,14 @@ windowcontrols:not(.autark-controls) button.close:hover {
                             assert!(got >= 4.5, "text2 is {got:.2}:1 ({case})");
                         }
                     }
-                    // The shell's thinner `glass`: its main text holds too, blurred or not.
-                    for under in BACKDROPS {
-                        let fill = over(&p.glass, under);
-                        for ground in [fill, over(&p.card_on_glass, fill)] {
-                            let got = ratio(channels(&p.text), ground);
-                            assert!(got >= 4.5, "text on glass is {got:.2}:1 ({case})");
+                    // The shell's thinner fills: their main text holds too, blurred or not.
+                    for (name, shell) in [("glass", &p.glass), ("glass_thick", &p.glass_thick)] {
+                        for under in BACKDROPS {
+                            let fill = over(shell, under);
+                            for ground in [fill, over(&p.card_on_glass, fill)] {
+                                let got = ratio(channels(&p.text), ground);
+                                assert!(got >= 4.5, "text on {name} is {got:.2}:1 ({case})");
+                            }
                         }
                     }
                 }
@@ -2025,7 +2035,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 45);
+        assert_eq!(tokens.len(), 46);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();
