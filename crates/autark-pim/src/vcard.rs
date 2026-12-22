@@ -1,5 +1,8 @@
 //! vCard (RFC 6350, and the 3.0 that Google and Apple still send): a contact's name, addresses, numbers and
-//! organisation, with the properties this code doesn't read kept for writing back.
+//! organisation, with the properties this code doesn't read kept for writing back. What an old 2.1 card holds as
+//! quoted-printable is decoded as it is read, so it is written back as plain 3.0.
+
+use crate::mime;
 
 /// A contact.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,19 +28,87 @@ pub struct Contact {
     pub extra: Vec<String>,
 }
 
+/// The lines of `text` with the folded ones joined: a line starting with a space or tab goes on the one before it, and
+/// so does the line after a quoted-printable soft break (a `=` at the end), whatever it starts with.
 fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
+    let mut soft_break = false;
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(rest) = line.strip_prefix([' ', '\t'])
+        // A soft break with nothing to go on to must not take the card's end with it.
+        if soft_break
+            && !line.eq_ignore_ascii_case("END:VCARD")
+            && let Some(last) = lines.last_mut()
+        {
+            last.push_str(line);
+        } else if let Some(rest) = line.strip_prefix([' ', '\t'])
             && let Some(last) = lines.last_mut()
         {
             last.push_str(rest);
         } else if !line.is_empty() {
             lines.push(line.to_owned());
         }
+        soft_break = false;
+        if let Some(last) = lines.last_mut()
+            && last.ends_with('=')
+            && split_line(last).is_some_and(|(head, _)| is_quoted_printable(head))
+        {
+            last.pop();
+            soft_break = true;
+        }
     }
     lines
+}
+
+/// A property head split at the `;`s outside quotes: its name, then its parameters.
+fn params(head: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    head.split(move |c| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    })
+}
+
+fn is_quoted_printable(head: &str) -> bool {
+    params(head).skip(1).any(|param| {
+        // vCard 2.1 also writes the encoding bare: `N;QUOTED-PRINTABLE`.
+        let (key, value) = param.split_once('=').unwrap_or(("ENCODING", param));
+        key.eq_ignore_ascii_case("ENCODING")
+            && value
+                .trim_matches('"')
+                .eq_ignore_ascii_case("QUOTED-PRINTABLE")
+    })
+}
+
+/// A quoted-printable property line as the 3.0 line that says the same: the value in UTF-8, from the head's `CHARSET`,
+/// and escaped; the head without the encoding.
+fn decoded_line(head: &str, value: &str) -> String {
+    let charset = params(head)
+        .filter_map(|param| param.split_once('='))
+        .find(|(key, _)| key.eq_ignore_ascii_case("CHARSET"))
+        .map_or("utf-8", |(_, charset)| charset.trim_matches('"'));
+    // The mail reader already knows quoted-printable and the charsets: the value is a message body to it.
+    let decode = |encoded: &str| {
+        let message = format!(
+            "Content-Type: text/plain; charset={charset}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{encoded}"
+        );
+        let text = mime::parse(message.as_bytes()).text;
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    };
+    let name = params(head).next().unwrap_or_default();
+    let name = name.rsplit('.').next().unwrap_or_default();
+    // An ID or an address is taken whole, and can't hold a line break; text is escaped part by part, so that the `;`s
+    // between the parts of `N`, `ORG` and `ADR` stay what they are.
+    let value = if name.eq_ignore_ascii_case("UID") || name.eq_ignore_ascii_case("URL") {
+        decode(value).replace('\n', "")
+    } else {
+        let parts: Vec<String> = split_unescaped(value)
+            .into_iter()
+            .map(|part| escape(&decode(&part.replace("\\;", ";"))))
+            .collect();
+        parts.join(";")
+    };
+    format!("{}:{value}", renamed_head(head, true))
 }
 
 fn unescape(value: &str) -> String {
@@ -205,12 +276,7 @@ fn split_unescaped(value: &str) -> Vec<&str> {
 /// `N`'s head for a value `derive_n` wrote, which is plain UTF-8: without the parameters that said how the old
 /// value was encoded, and without `SORT-AS` unless the family name it sorts by is the `same_family`.
 fn renamed_head(head: &str, same_family: bool) -> String {
-    let mut quoted = false;
-    let params = head.split(|c| {
-        quoted ^= c == '"';
-        c == ';' && !quoted
-    });
-    let kept: Vec<&str> = params
+    let kept: Vec<&str> = params(head)
         .filter(|param| {
             let (key, value) = param.split_once('=').unwrap_or((param, ""));
             match key.to_ascii_uppercase().as_str() {
@@ -293,6 +359,10 @@ pub fn parse(text: &str) -> Vec<Contact> {
     let mut contacts = Vec::new();
     let mut current: Option<Contact> = None;
     for raw in unfold(text) {
+        let raw = match split_line(&raw) {
+            Some((head, value)) if is_quoted_printable(head) => decoded_line(head, value),
+            _ => raw,
+        };
         let Some((head, value)) = split_line(&raw) else {
             continue;
         };
@@ -324,8 +394,8 @@ pub fn parse(text: &str) -> Vec<Contact> {
                 contact.phone_heads.push(head.to_owned());
             }
             ("ORG", Some(contact)) => {
-                contact.organisation = value
-                    .split(';')
+                contact.organisation = split_unescaped(value)
+                    .into_iter()
                     .map(unescape)
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
@@ -480,20 +550,29 @@ mod tests {
 
     #[test]
     fn a_rename_drops_the_encoding_of_the_old_n() {
-        for (head, after) in [
+        for (head, value, after) in [
             (
                 "N;ENCODING=QUOTED-PRINTABLE;CHARSET=UTF-8",
+                "M=C3=BCller",
                 "N;CHARSET=UTF-8",
             ),
-            ("N;charset=iso-8859-1;encoding=quoted-printable", "N"),
-            ("N;QUOTED-PRINTABLE;LANGUAGE=de", "N;LANGUAGE=de"),
+            (
+                "N;charset=iso-8859-1;encoding=quoted-printable",
+                "M=FCller",
+                "N",
+            ),
+            (
+                "N;QUOTED-PRINTABLE;LANGUAGE=de",
+                "M=C3=BCller",
+                "N;LANGUAGE=de",
+            ),
         ] {
             let old = parse(&format!(
-                "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Jo Muller\r\n{head}:M=C3=BCller;Jo;;;\r\nEND:VCARD\r\n"
+                "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Jo Muller\r\n{head}:{value};Jo;;;\r\nEND:VCARD\r\n"
             ))
             .remove(0);
-            // Untouched: the value is still encoded, so its head still says so.
-            assert!(write(&old).contains(&format!("\r\n{head}:M=C3=BCller;Jo;;;\r\n")));
+            // Untouched: the value was decoded when read, so its head no longer says it is encoded.
+            assert!(write(&old).contains(&format!("\r\n{after}:Müller;Jo;;;\r\n")));
             let mut renamed = Contact {
                 name: "Jo A=42 Käse".into(),
                 ..Default::default()
@@ -599,6 +678,152 @@ mod tests {
                 && text.contains("FN:Grace Brewster Hopper")
         );
         assert!(text.lines().all(|line| line.len() <= 75));
+    }
+
+    /// A card as phones exported them: vCard 2.1, UTF-8 as quoted-printable, long values cut with a soft break `=`.
+    /// The breaks here fall inside a character's bytes, before a space, and at a bare `\n`.
+    const OLD: &str = "BEGIN:VCARD\r\nVERSION:2.1\r\n\
+        N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Mu=C3=\r\n=B1oz;Jos=C3=A9;;;\r\n\
+        FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jos=C3=A9 Mu=C3=B1oz =F0=9F=\r\n=8E=89\r\n\
+        TEL;CELL;ENCODING=QUOTED-PRINTABLE:+63=20917=\r\n 000\r\n\
+        EMAIL;HOME;QUOTED-PRINTABLE:jose=40example.com\r\n\
+        ORG;ENCODING=quoted-printable;charset=utf-8:Pe=C3=B1a=3B Sons;=C3=91;Lab\\;2\r\n\
+        NOTE;ENCODING=QUOTED-PRINTABLE;CHARSET=UTF-8:one, two=0D=0A=\nthree \\n=3D=\r\n\r\n\
+        ADR;HOME;ENCODING=QUOTED-PRINTABLE;CHARSET=UTF-8:;;Calle 1, B=C3=A2t 2;Para=C3=\r\n=B1aque;;;\r\n\
+        URL;ENCODING=QUOTED-PRINTABLE:https://x.test/?a=3D1,2;b\r\n\
+        END:VCARD\r\n";
+
+    #[test]
+    fn reads_quoted_printable_from_a_2_1_card() {
+        let card = &parse(OLD)[0];
+        assert_eq!(card.name, "José Muñoz 🎉");
+        assert_eq!(card.structured_name, "Muñoz;José;;;");
+        assert_eq!(card.n_head, "N;CHARSET=UTF-8");
+        assert_eq!(card.phones, ["+63 917 000"]);
+        assert_eq!(card.phone_heads, ["TEL;CELL"]);
+        assert_eq!(card.emails, ["jose@example.com"]);
+        assert_eq!(card.email_heads, ["EMAIL;HOME"]);
+        assert_eq!(card.organisation, "Peña; Sons, Ñ, Lab;2");
+        assert_eq!(card.note, "one, two\nthree \\n=");
+        assert_eq!(
+            card.extra,
+            [
+                "ADR;HOME;CHARSET=UTF-8:;;Calle 1\\, Bât 2;Parañaque;;;",
+                "URL:https://x.test/?a=1,2;b"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quoted_printable_card_is_written_back_as_plain_3_0() {
+        let card = parse(OLD).remove(0);
+        let text = write(&card);
+        assert!(text.contains("\r\nVERSION:3.0\r\n"), "{text}");
+        assert!(!text.to_ascii_uppercase().contains("QUOTED"), "{text}");
+        assert_eq!(parse(&text), [card]);
+    }
+
+    #[test]
+    fn the_charset_of_quoted_printable_is_honoured() {
+        for (charset, encoded, name) in [
+            (";CHARSET=ISO-8859-1", "Jos=E9 =D1", "José Ñ"),
+            (";charset=\"windows-1252\"", "=93Jo=94 =80", "“Jo” €"),
+            // None is given: UTF-8.
+            ("", "Jos=C3=A9", "José"),
+        ] {
+            let cards = parse(&format!(
+                "BEGIN:VCARD\r\nVERSION:2.1\r\nFN;ENCODING=QUOTED-PRINTABLE{charset}:{encoded}\r\nEND:VCARD\r\n"
+            ));
+            assert_eq!(cards[0].name, name, "{charset}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_equals_joins_lines_only_in_quoted_printable() {
+        let card = &parse("BEGIN:VCARD\r\nNOTE:a=\r\nFN:B\r\nEND:VCARD\r\n")[0];
+        assert_eq!((card.note.as_str(), card.name.as_str()), ("a=", "B"));
+        // A soft break with nothing to go on to does not swallow the card's end, nor the next card.
+        let two = parse(
+            "BEGIN:VCARD\r\nFN;QUOTED-PRINTABLE:A=\r\nEND:VCARD\r\nBEGIN:VCARD\r\nFN;QUOTED-PRINTABLE:B==\r\n\r\nEND:VCARD\r\n",
+        );
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].name, "A");
+    }
+
+    #[test]
+    fn a_decoded_line_break_cannot_start_a_new_line_of_the_card() {
+        let card = parse(
+            "BEGIN:VCARD\r\nVERSION:2.1\r\nUID;QUOTED-PRINTABLE:u=0D=0AEND:VCARD\r\nFN;QUOTED-PRINTABLE:a=0D=0ATEL:1\r\n\
+             URL;QUOTED-PRINTABLE:x=0AEND:VCARD\r\nEND:VCARD\r\n",
+        )
+        .remove(0);
+        let back = parse(&write(&card));
+        assert_eq!(back.len(), 1);
+        let back = &back[0];
+        assert_eq!(
+            (&back.uid, &back.name, &back.extra),
+            (&card.uid, &card.name, &card.extra)
+        );
+        assert_eq!(back.name, "a\nTEL:1");
+        assert!(back.phones.is_empty());
+    }
+
+    #[test]
+    fn broken_quoted_printable_never_panics() {
+        let pieces = [
+            "=",
+            "=",
+            "=C3",
+            "=B1",
+            "=F0",
+            "=G1",
+            "=4",
+            "é",
+            "🎉",
+            ";",
+            ":",
+            "\\",
+            "\"",
+            " ",
+            "\t",
+            "\r\n",
+            "\r\n",
+            "\n",
+            "\r",
+            "a",
+            "BEGIN:VCARD",
+            "END:VCARD",
+            "N",
+            "FN",
+            "TEL",
+            "ADR",
+            "URL",
+            "item1.",
+            ";ENCODING=QUOTED-PRINTABLE",
+            ";QUOTED-PRINTABLE",
+            ";CHARSET=",
+            "UTF-8",
+            "ISO-8859-1",
+            "x-none",
+        ];
+        // A fixed sequence of pseudo-random numbers (xorshift), so a failure is the same every run.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        for _ in 0..3000 {
+            let mut text = String::from("BEGIN:VCARD\r\nFN;ENCODING=QUOTED-PRINTABLE:");
+            for _ in 0..next(60) {
+                text.push_str(pieces[next(pieces.len())]);
+            }
+            text.push_str("\r\nEND:VCARD\r\n");
+            for card in parse(&text) {
+                parse(&write(&card));
+            }
+        }
     }
 
     #[test]
