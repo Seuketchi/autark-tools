@@ -193,8 +193,10 @@ entry,
   color: @text;
 }
 
+/* The ring is the accent's text shade, not the accent: a light accent (yellow, green, orange) is under 3:1 on a
+   white card, and accent_text is at least 4.5:1 on every ground, so the ring is always 3:1 or better. */
 entry:focus-within {
-  box-shadow: 0 0 0 2px alpha(@accent, 0.45);
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 .app-field textview {
@@ -226,7 +228,7 @@ dropdown popover listview row:selected {
 
 entry.app-search,
 searchbar entry,
-window.autark-app searchentry {
+window.autark-app entry.search {
   min-height: 28px;
   padding: 0 var(--space-3) 0 var(--space-2);
   border: none;
@@ -238,13 +240,14 @@ window.autark-app searchentry {
 }
 
 entry.app-search:focus-within,
-window.autark-app searchentry:focus-within {
+searchbar entry:focus-within,
+window.autark-app entry.search:focus-within {
   outline: none;
-  box-shadow: none;
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 entry.app-search image,
-window.autark-app searchentry image {
+window.autark-app entry.search image {
   color: @text3;
 }
 
@@ -366,9 +369,10 @@ window.autark-app.dark .app-group {
   border-color: alpha(@text, 0.10);
 }
 
+/* A row is 44 px: the content box is 28 and the padding adds 8 above and below. */
 .app-group > .app-row {
-  min-height: 44px;
-  padding: 0 var(--space-4);
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid alpha(@text, 0.08);
 }
 
@@ -377,8 +381,47 @@ window.autark-app.dark .app-group {
 }
 
 .app-row {
-  min-height: 44px;
-  padding: 0 var(--space-4);
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4);
+}
+
+/* Level bars (disk use): the accent, amber from the "high" offset and red from "full". Storage sets those at 80 %
+   and 90 %. The empty part is the text colour at a third, so it shows on a dark card as well as a light one. */
+
+window.autark-app levelbar trough,
+popover levelbar trough {
+  min-height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: none;
+}
+
+window.autark-app levelbar block,
+popover levelbar block {
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+}
+
+window.autark-app levelbar block.empty,
+popover levelbar block.empty {
+  background-color: alpha(@text, 0.32);
+}
+
+window.autark-app levelbar block.filled,
+popover levelbar block.filled {
+  background-color: @accent;
+}
+
+window.autark-app levelbar block.filled.high,
+popover levelbar block.filled.high {
+  background-color: @warning;
+}
+
+window.autark-app levelbar block.filled.full,
+popover levelbar block.filled.full {
+  background-color: @sys_red;
 }
 
 /* Sliders */

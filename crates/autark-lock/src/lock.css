@@ -167,7 +167,7 @@ window.lock-window {
 /* Restart or shut down asked once: the second click does it. */
 .lock .power button.confirm {
   background-color: @danger;
-  color: white;
+  color: @on_danger;
 }
 
 /* Frost: the macOS-like look. Everything below is under `.frost`, which frost.rs puts on the lock window only while the

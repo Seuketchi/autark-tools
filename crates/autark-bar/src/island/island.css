@@ -82,7 +82,7 @@ window.island {
 }
 
 .island-rec {
-  color: @danger;
+  color: @sys_red;
 }
 
 .island-text {
