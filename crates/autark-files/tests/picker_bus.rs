@@ -87,13 +87,15 @@ impl Bus {
     }
 }
 
+/// What `look` finds, within half a minute: on a machine three times overloaded the program has taken over eight seconds
+/// to put away the dialogs it was closed on.
 fn soon<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
         if let Some(found) = look() {
             return found;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "waiting: {what}");
+        assert!(start.elapsed() < Duration::from_secs(30), "waiting: {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
