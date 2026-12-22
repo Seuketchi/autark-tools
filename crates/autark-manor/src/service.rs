@@ -8,15 +8,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
 use async_io::Timer;
-use autark_accounts::client::AccountsProxy;
+use autark_accounts::client::{AccountsChangedStream, AccountsProxy};
 use autark_accounts::model::{Account, Auth, manor, manor_token};
+use autark_accounts::secrets::is_locked;
 use futures_util::StreamExt;
 use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 
 use crate::cache::{self, Cache};
-use crate::model::{Snapshot, State};
+use crate::model::{Snapshot, State, Summary};
 use crate::wall::{self, Failure};
 
 pub const NAME: &str = "org.autark.Manor1";
@@ -60,6 +61,8 @@ struct Inner {
     watchers: HashSet<String>,
     /// Somebody started watching: don't sit out a long wait.
     woken: bool,
+    /// The accounts changed: what was remembered of them is out of date.
+    accounts_changed: bool,
     snapshot: Snapshot,
     /// The manor `snapshot.summary` came from.
     address: String,
@@ -150,11 +153,85 @@ struct Link {
     failures: u32,
 }
 
+/// Why the token wasn't given: what to show, and how long to wait.
+enum Held {
+    /// The keyring wants unlocking, or has nothing: asking again soon helps nobody.
+    Waits(State, String),
+    /// Somebody didn't answer.
+    Retry(State, String),
+}
+
+/// Reads what the accounts service said when it gave no token.
+fn held_back(why: &str) -> Held {
+    const NONE: &str = "no token is saved for the manor: remove the account and add it again";
+    if is_locked(why) || why.contains("the keyring was not unlocked") {
+        let at = why.find("the keyring").unwrap_or(0);
+        Held::Waits(State::Locked, why[at..].to_owned())
+    } else if why.contains("no secret saved") {
+        Held::Waits(State::Refused, NONE.to_owned())
+    } else if why.contains("the keyring") && why.contains("ServiceUnknown") {
+        Held::Retry(State::Offline, "the keyring isn't running".to_owned())
+    } else if let Some(at) = why.find("the keyring") {
+        Held::Retry(State::Offline, why[at..].to_owned())
+    } else {
+        Held::Retry(
+            State::Offline,
+            "the accounts service didn't give the token".to_owned(),
+        )
+    }
+}
+
 impl Link {
     fn retry(&mut self, config: &Config) -> Duration {
         let wait = backoff(config.first_retry, config.longest_retry, self.failures);
         self.failures = self.failures.saturating_add(1);
         wait
+    }
+
+    fn forget_token(&mut self) {
+        self.asked = None;
+        self.token = None;
+    }
+
+    /// Asks for `account`'s token. When none is given, says why in the snapshot and returns the wait.
+    async fn ask(&mut self, shared: &Shared, account: &Account) -> Result<(), Duration> {
+        self.forget_token();
+        let credentials = async {
+            AccountsProxy::new(&shared.connection)
+                .await?
+                .credentials(&account.id)
+                .await
+        };
+        match credentials.await {
+            Ok((kind, _, secret)) => {
+                self.token = (kind == "token").then_some(secret);
+                self.asked = Some((account.id.clone(), account.url.clone(), account.auth));
+                Ok(())
+            }
+            Err(err) => {
+                let why = err.to_string();
+                eprintln!("manor: the token: {why}");
+                match held_back(&why) {
+                    // Asking again can bring the keyring's prompt back: wait the longest there is, unless
+                    // the accounts change or someone new starts watching.
+                    Held::Waits(state, problem) => {
+                        shared.report(state, problem).await;
+                        Err(shared.config.longest_retry)
+                    }
+                    Held::Retry(state, problem) => {
+                        shared.report(state, problem).await;
+                        Err(self.retry(&shared.config))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn read(&self, config: &Config, address: &str) -> Result<Summary, Failure> {
+        let (address, token) = (address.to_owned(), self.token.clone());
+        let (timeout, https_only) = (config.timeout, config.https_only);
+        blocking::unblock(move || wall::fetch(&address, token.as_deref(), timeout, https_only))
+            .await
     }
 
     /// One read of the wall. Returns how long to wait before the next.
@@ -176,48 +253,32 @@ impl Link {
             }
         };
         shared.keep_only(Some(&account)).await;
+        let asked = (account.id.clone(), account.url.clone(), account.auth);
+        // A token from an earlier read, for the account as it still is.
+        let held = self.asked.as_ref() == Some(&asked);
+        if !held && self.asked.is_some() {
+            self.failures = 0;
+        }
         if config.https_only && !account.url.starts_with("https://") {
             shared
                 .report(State::Bad, "the manor's address isn't https://")
                 .await;
             return config.longest_retry;
         }
-        let asked = (account.id.clone(), account.url.clone(), account.auth);
-        if self.asked.as_ref() != Some(&asked) {
-            self.asked = None;
-            self.token = None;
-            let credentials = async {
-                AccountsProxy::new(&shared.connection)
-                    .await?
-                    .credentials(&account.id)
-                    .await
-            };
-            match credentials.await {
-                Ok((kind, _, secret)) => {
-                    self.token = (kind == "token").then_some(secret);
-                    self.asked = Some(asked);
-                }
-                Err(err) => {
-                    let why = err.to_string();
-                    // Asking again brings the keyring's prompt back: wait the longest there is, unless someone
-                    // new starts watching.
-                    if let Some(at) = why.find("the keyring") {
-                        shared.report(State::Locked, &why[at..]).await;
-                        return config.longest_retry;
-                    }
-                    eprintln!("manor: the token: {why}");
-                    shared
-                        .report(State::Offline, "the accounts service didn't give the token")
-                        .await;
-                    return self.retry(config);
-                }
+        if !held && let Err(wait) = self.ask(shared, &account).await {
+            return wait;
+        }
+        let mut read = self.read(config, &account.url).await;
+        // The account may have another token by now: ask once more before calling it refused.
+        if held && matches!(read, Err(Failure::Refused)) {
+            let old = self.token.take();
+            if let Err(wait) = self.ask(shared, &account).await {
+                return wait;
+            }
+            if self.token != old {
+                read = self.read(config, &account.url).await;
             }
         }
-        let (address, token) = (account.url.clone(), self.token.clone());
-        let (timeout, https_only) = (config.timeout, config.https_only);
-        let read =
-            blocking::unblock(move || wall::fetch(&address, token.as_deref(), timeout, https_only))
-                .await;
         match read {
             Ok(summary) => {
                 self.failures = 0;
@@ -255,8 +316,7 @@ impl Link {
                 config.interval
             }
             Err(Failure::Refused) => {
-                self.asked = None;
-                self.token = None;
+                self.forget_token();
                 shared
                     .report(State::Refused, "the manor refused the token")
                     .await;
@@ -280,10 +340,19 @@ async fn poll(shared: Arc<Shared>, poked: Receiver<()>) {
     let mut next = Instant::now();
     let mut last: Option<Instant> = None;
     loop {
-        let (watched, woken) = {
+        let (watched, woken, changed) = {
             let mut inner = shared.lock();
-            (!inner.watchers.is_empty(), std::mem::take(&mut inner.woken))
+            (
+                !inner.watchers.is_empty(),
+                std::mem::take(&mut inner.woken),
+                std::mem::take(&mut inner.accounts_changed),
+            )
         };
+        // Watched or not: the token of an account that is gone or changed is not held on to.
+        if changed {
+            link = Link::default();
+            next = Instant::now();
+        }
         if !watched {
             if poked.recv().await.is_err() {
                 return;
@@ -327,6 +396,17 @@ fn tested_address(address: &str, https_only: bool) -> Result<String, String> {
             .url
             .replacen("https://", "http://", 1)),
         _ => Ok(manor(address, false)?.url),
+    }
+}
+
+/// Takes up what changed in the accounts at once, whether or not anyone is watching.
+async fn follow_the_accounts(shared: Arc<Shared>, mut changes: AccountsChangedStream) {
+    while changes.next().await.is_some() {
+        shared.lock().accounts_changed = true;
+        if let Ok(account) = shared.account().await {
+            shared.keep_only(account.as_ref()).await;
+        }
+        let _ = shared.poke.try_send(());
     }
 }
 
@@ -413,6 +493,13 @@ pub async fn run(connection: zbus::Connection, config: Config) -> Result<(), Str
     });
     let bus = DBusProxy::new(&connection).await.map_err(said)?;
     let changes = bus.receive_name_owner_changed().await.map_err(said)?;
+    let accounts = async {
+        AccountsProxy::new(&connection)
+            .await?
+            .receive_accounts_changed()
+            .await
+    };
+    let accounts = accounts.await.map_err(said)?;
     connection
         .object_server()
         .at(
@@ -430,14 +517,51 @@ pub async fn run(connection: zbus::Connection, config: Config) -> Result<(), Str
     connection.request_name(NAME).await.map_err(said)?;
     // The signals end when the bus does, and then there is nobody to read for.
     let reading = pin!(poll(shared.clone(), poked));
-    let listening = pin!(forget_the_gone(shared, changes));
-    futures_util::future::select(reading, listening).await;
+    let listening = pin!(forget_the_gone(shared.clone(), changes));
+    let following = pin!(follow_the_accounts(shared, accounts));
+    let signals = futures_util::future::select(listening, following);
+    futures_util::future::select(reading, signals).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_keyring_says_is_told_apart() {
+        let told = |why: &str| {
+            let why = format!("org.freedesktop.DBus.Error.Failed: {why}");
+            match held_back(&why) {
+                Held::Waits(state, problem) => (true, state, problem),
+                Held::Retry(state, problem) => (false, state, problem),
+            }
+        };
+        for why in [
+            "the keyring: the keyring is locked",
+            "the keyring: the keyring was not unlocked",
+        ] {
+            assert_eq!(told(why), (true, State::Locked, why.to_owned()));
+        }
+        let (waits, state, problem) = told("the keyring: no secret saved for this account");
+        assert_eq!((waits, state), (true, State::Refused));
+        assert!(problem.starts_with("no token is saved"), "{problem}");
+        assert_eq!(
+            told("the keyring: org.freedesktop.DBus.Error.ServiceUnknown: no such name"),
+            (
+                false,
+                State::Offline,
+                "the keyring isn't running".to_owned()
+            )
+        );
+        assert_eq!(
+            told("the keyring: it broke"),
+            (false, State::Offline, "the keyring: it broke".to_owned())
+        );
+        let (waits, state, problem) = told("only Autark's own programs may ask");
+        assert_eq!((waits, state), (false, State::Offline));
+        assert!(problem.contains("accounts service"), "{problem}");
+    }
 
     #[test]
     fn the_wait_doubles_from_a_second_to_a_quarter_hour() {

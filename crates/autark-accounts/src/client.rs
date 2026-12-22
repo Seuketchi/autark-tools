@@ -26,6 +26,10 @@ pub trait Accounts {
     /// leave it empty for a manor that asks for none.
     fn add_manor(&self, address: &str, token: &str) -> zbus::Result<String>;
 
+    /// An account was added, removed or signed in again. It says nothing about which: ask `list`.
+    #[zbus(signal)]
+    fn accounts_changed(&self) -> zbus::Result<()>;
+
     /// Removes an account and its secret, asking a locked keyring to unlock. If the secret can't be removed, the
     /// account stays and this fails.
     fn remove(&self, id: &str) -> zbus::Result<()>;

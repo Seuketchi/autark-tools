@@ -15,9 +15,9 @@ pub enum State {
     Ok,
     /// The wall answered, and says its own data is old.
     Stale,
-    /// The wall (or the accounts service) didn't answer.
+    /// The wall, the accounts service or the keyring didn't answer.
     Offline,
-    /// The wall refused the token: remove the account and add it again.
+    /// The wall refused the token, or none is saved: remove the account and add it again.
     Refused,
     /// The keyring didn't give up the token.
     Locked,

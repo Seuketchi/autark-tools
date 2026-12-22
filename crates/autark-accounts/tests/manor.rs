@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use autark_accounts::client::AccountsProxy;
+use autark_accounts::client::{AccountsChangedStream, AccountsProxy};
 use autark_accounts::model::{Account, Auth};
+use futures_util::StreamExt;
+use futures_util::future::Either;
 use zbus::object_server::SignalEmitter;
 use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant};
 
@@ -277,6 +279,15 @@ fn said_by(program: &Path, address: &str, id: &str) -> String {
         .to_owned()
 }
 
+/// The service says an account changed, and doesn't take forever to.
+async fn told(changes: &mut AccountsChangedStream) {
+    let wait = async_io::Timer::after(Duration::from_secs(10));
+    match futures_util::future::select(changes.next(), wait).await {
+        Either::Left((Some(_), _)) => {}
+        _ => panic!("no AccountsChanged signal"),
+    }
+}
+
 /// Not a test of its own: what [`said_by`] runs. Does nothing unless it is told which bus to ask on.
 #[test]
 fn the_asker() {
@@ -324,6 +335,8 @@ fn manor_accounts_are_added_listed_and_removed_and_only_the_manor_reads_them() {
             serde_json::from_str(&accounts.list().await.unwrap()).unwrap()
         };
 
+        let mut changes = accounts.receive_accounts_changed().await.unwrap();
+
         // Without a token there is nothing to keep, so no keyring is needed: there is none on the bus yet.
         let open = world
             .run(&["add-manor", "https://wall.example.org/"], "")
@@ -336,7 +349,9 @@ fn manor_accounts_are_added_listed_and_removed_and_only_the_manor_reads_them() {
         );
         assert_eq!(all[0].url, "https://wall.example.org");
         assert_eq!(world.ask("autark-manor", &open), "none||");
+        told(&mut changes).await;
         world.run(&["remove", &open], "").unwrap();
+        told(&mut changes).await;
         assert!(listed().await.is_empty());
 
         let items = Items::default();

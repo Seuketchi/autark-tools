@@ -15,6 +15,7 @@ use autark_manor::client::ManorProxy;
 use autark_manor::model::{Snapshot, State};
 use autark_manor::service::{self, Config};
 use futures_util::StreamExt;
+use zbus::object_server::SignalEmitter;
 
 const TOKEN: &str = "fixture-token-not-real";
 
@@ -36,6 +37,8 @@ const SUMMARY: &str = r#"{"at": 1766400000,
 #[derive(Clone)]
 enum Answer {
     Reply(u16, String),
+    /// The summary for this token, 401 for any other.
+    Only(&'static str),
     /// Closes the connection without a word.
     HangUp,
     /// Keeps the connection open and says nothing.
@@ -78,7 +81,14 @@ impl Wall {
             .lock()
             .unwrap()
             .push(String::from_utf8_lossy(&head).into_owned());
-        let answer = self.answer.lock().unwrap().clone();
+        let mut answer = self.answer.lock().unwrap().clone();
+        if let Answer::Only(token) = answer {
+            answer = if sent(&head, token) {
+                Answer::Reply(200, SUMMARY.to_owned())
+            } else {
+                Answer::Reply(401, "{}".to_owned())
+            };
+        }
         match answer {
             Answer::Reply(status, body) => {
                 let _ = write!(
@@ -88,7 +98,7 @@ impl Wall {
                     body.len()
                 );
             }
-            Answer::HangUp => {}
+            Answer::Only(_) | Answer::HangUp => {}
             Answer::Silence => held.push(stream),
         }
     }
@@ -102,12 +112,22 @@ impl Wall {
     }
 }
 
+/// Whether the request with this head carried `token`.
+fn sent(head: impl AsRef<[u8]>, token: &str) -> bool {
+    String::from_utf8_lossy(head.as_ref())
+        .to_lowercase()
+        .contains(&format!("\r\nx-wall-token: {token}\r\n"))
+}
+
 /// The accounts service as the manor service meets it.
 #[derive(Clone, Default)]
 struct Accounts {
     /// The manor account's address; none is no account.
     address: Arc<Mutex<Option<String>>>,
-    locked: Arc<Mutex<bool>>,
+    /// What the keyring says instead of giving the token.
+    keyring: Arc<Mutex<Option<&'static str>>>,
+    /// The saved token; none is `TOKEN`.
+    token: Arc<Mutex<Option<&'static str>>>,
     asked_for_token: Arc<AtomicUsize>,
 }
 
@@ -131,13 +151,26 @@ impl Accounts {
 
     fn credentials(&self, _id: String) -> zbus::fdo::Result<(String, String, String)> {
         self.asked_for_token.fetch_add(1, Ordering::SeqCst);
-        if *self.locked.lock().unwrap() {
-            return Err(zbus::fdo::Error::Failed(
-                "the keyring: the keyring is locked".to_owned(),
-            ));
+        if let Some(why) = *self.keyring.lock().unwrap() {
+            return Err(zbus::fdo::Error::Failed(why.to_owned()));
         }
-        Ok(("token".to_owned(), String::new(), TOKEN.to_owned()))
+        let token = self.token.lock().unwrap().unwrap_or(TOKEN);
+        Ok(("token".to_owned(), String::new(), token.to_owned()))
     }
+
+    #[zbus(signal)]
+    async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+/// Puts the fake accounts service on the bus.
+fn serve_accounts(address: &str, accounts: &Accounts) -> zbus::Connection {
+    block_on(
+        zbus::connection::Builder::address(address)
+            .name("org.autark.Accounts1")
+            .serve_at("/org/autark/Accounts1", accounts.clone())
+            .build(),
+    )
+    .unwrap()
 }
 
 /// A private bus with the fake accounts service on it, a fake wall, and a folder. The bus has no service folders,
@@ -148,7 +181,7 @@ struct World {
     address: String,
     wall: Wall,
     accounts: Accounts,
-    _accounts_connection: zbus::Connection,
+    accounts_connection: Mutex<zbus::Connection>,
 }
 
 impl World {
@@ -182,21 +215,35 @@ impl World {
         let wall = Wall::start();
         let accounts = Accounts::default();
         *accounts.address.lock().unwrap() = Some(wall.address.clone());
-        let connection = block_on(
-            zbus::connection::Builder::address(address.as_str())
-                .name("org.autark.Accounts1")
-                .serve_at("/org/autark/Accounts1", accounts.clone())
-                .build(),
-        )
-        .unwrap();
+        let connection = serve_accounts(&address, &accounts);
         Some(World {
             folder,
             bus,
             address,
             wall,
             accounts,
-            _accounts_connection: connection,
+            accounts_connection: Mutex::new(connection),
         })
+    }
+
+    /// The accounts service says something changed.
+    async fn accounts_changed(&self) {
+        let connection = self.accounts_connection.lock().unwrap().clone();
+        let served = connection
+            .object_server()
+            .interface::<_, Accounts>("/org/autark/Accounts1")
+            .await
+            .unwrap();
+        Accounts::accounts_changed(served.signal_emitter())
+            .await
+            .unwrap();
+    }
+
+    /// The accounts service goes and another takes its place.
+    fn restart_accounts(&self) {
+        let mut connection = self.accounts_connection.lock().unwrap();
+        block_on(connection.clone().close()).unwrap();
+        *connection = serve_accounts(&self.address, &self.accounts);
     }
 
     fn connect(&self) -> zbus::Connection {
@@ -429,6 +476,16 @@ fn stale_offline_and_bad_replies_keep_what_was_last_read() {
         })
         .await;
 
+        // Nor is more than a mebibyte read: that is a bad reply, not a wall that's gone.
+        world
+            .wall
+            .says(Answer::Reply(200, " ".repeat((1 << 20) + 1)));
+        until("the long reply is reported", async || {
+            let shown = snapshot(&manor).await;
+            shown.state == State::Bad && shown.problem.contains("too long")
+        })
+        .await;
+
         world.wall.says(Answer::Reply(200, SUMMARY.to_owned()));
         let back = reaches(&manor, State::Ok).await;
         assert!(back.problem.is_empty() && !back.summary.unwrap().stale);
@@ -551,7 +608,7 @@ fn a_refused_token_or_a_locked_keyring_waits_for_a_new_watcher() {
         assert_eq!(world.wall.asked(), 1);
 
         // The keyring is locked the next time the token is wanted: asked once, not again and again.
-        *world.accounts.locked.lock().unwrap() = true;
+        *world.accounts.keyring.lock().unwrap() = Some("the keyring: the keyring is locked");
         let second = world.connect();
         let other = ManorProxy::new(&second).await.unwrap();
         other.watch().await.unwrap();
@@ -561,7 +618,7 @@ fn a_refused_token_or_a_locked_keyring_waits_for_a_new_watcher() {
         assert_eq!(world.accounts.asked_for_token.load(Ordering::SeqCst), 2);
         assert_eq!(world.wall.asked(), 1);
 
-        *world.accounts.locked.lock().unwrap() = false;
+        *world.accounts.keyring.lock().unwrap() = None;
         world.wall.says(Answer::Reply(200, SUMMARY.to_owned()));
         let third = world.connect();
         ManorProxy::new(&third)
@@ -571,6 +628,115 @@ fn a_refused_token_or_a_locked_keyring_waits_for_a_new_watcher() {
             .await
             .unwrap();
         reaches(&manor, State::Ok).await;
+    });
+    service.stop();
+}
+
+/// Waits so long that only the accounts' signal can explain a read.
+fn patient(world: &World) -> Config {
+    Config {
+        interval: Duration::from_secs(60),
+        longest_retry: Duration::from_secs(60),
+        ..world.config()
+    }
+}
+
+#[test]
+fn a_change_in_the_accounts_is_taken_up_while_the_same_watcher_watches() {
+    let world = world!("changed");
+    *world.accounts.token.lock().unwrap() = Some("first-fixture-token");
+    world.wall.says(Answer::Only("second-fixture-token"));
+    let service = world.serve(patient(&world));
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        reaches(&manor, State::Refused).await;
+
+        // The token is put right.
+        *world.accounts.token.lock().unwrap() = Some("second-fixture-token");
+        world.accounts_changed().await;
+        reaches(&manor, State::Ok).await;
+
+        // Removed and added again at the same address: the old token is not used again.
+        let address = world.accounts.address.lock().unwrap().take();
+        world.accounts_changed().await;
+        reaches(&manor, State::Unconfigured).await;
+        *world.accounts.address.lock().unwrap() = address.clone();
+        *world.accounts.token.lock().unwrap() = Some("third-fixture-token");
+        world.wall.says(Answer::Only("third-fixture-token"));
+        let asked = world.wall.asked();
+        world.accounts_changed().await;
+        reaches(&manor, State::Ok).await;
+        assert!(sent(
+            &world.wall.requests.lock().unwrap()[asked],
+            "third-fixture-token"
+        ));
+
+        // The same with nobody watching: what was read goes at once, and so does the token.
+        manor.unwatch().await.unwrap();
+        assert!(world.state_file().exists());
+        *world.accounts.address.lock().unwrap() = None;
+        world.accounts_changed().await;
+        until("the cache is gone", async || !world.state_file().exists()).await;
+        *world.accounts.address.lock().unwrap() = address;
+        *world.accounts.token.lock().unwrap() = Some("fourth-fixture-token");
+        world.wall.says(Answer::Only("fourth-fixture-token"));
+        world.accounts_changed().await;
+        let asked = world.wall.asked();
+        pause(300).await;
+        assert_eq!(world.wall.asked(), asked);
+        manor.watch().await.unwrap();
+        reaches(&manor, State::Ok).await;
+        assert!(sent(
+            &world.wall.requests.lock().unwrap()[asked],
+            "fourth-fixture-token"
+        ));
+
+        // A locked keyring, then an unlocked one; the accounts service having restarted in between.
+        *world.accounts.keyring.lock().unwrap() = Some("the keyring: the keyring is locked");
+        world.accounts_changed().await;
+        reaches(&manor, State::Locked).await;
+        world.restart_accounts();
+        *world.accounts.keyring.lock().unwrap() = None;
+        world.accounts_changed().await;
+        reaches(&manor, State::Ok).await;
+    });
+    service.stop();
+}
+
+#[test]
+fn a_held_token_that_is_refused_is_asked_for_once_more() {
+    let world = world!("again");
+    *world.accounts.token.lock().unwrap() = Some("first-fixture-token");
+    world.wall.says(Answer::Only("first-fixture-token"));
+    let mut config = patient(&world);
+    config.interval = Duration::from_secs(1);
+    let service = world.serve(config);
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        reaches(&manor, State::Ok).await;
+
+        // Another token by now, and no word of it.
+        *world.accounts.token.lock().unwrap() = Some("second-fixture-token");
+        world.wall.says(Answer::Only("second-fixture-token"));
+        until("it reads with the new token", async || {
+            let requests = world.wall.requests.lock().unwrap();
+            sent(requests.last().unwrap(), "second-fixture-token")
+        })
+        .await;
+        reaches(&manor, State::Ok).await;
+        assert_eq!(world.accounts.asked_for_token.load(Ordering::SeqCst), 2);
+
+        // The same token, refused: asked for once more, not sent again, and then it rests.
+        let asked = world.wall.asked();
+        world.wall.says(Answer::Reply(401, "{}".to_owned()));
+        reaches(&manor, State::Refused).await;
+        pause(1500).await;
+        assert_eq!(world.accounts.asked_for_token.load(Ordering::SeqCst), 3);
+        assert_eq!(world.wall.asked(), asked + 1);
     });
     service.stop();
 }

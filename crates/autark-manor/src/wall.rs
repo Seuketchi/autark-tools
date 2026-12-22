@@ -77,6 +77,11 @@ pub fn fetch(
         .with_config()
         .limit(LIMIT)
         .read_to_string()
-        .map_err(no_answer)?;
+        .map_err(|err| match err {
+            ureq::Error::BodyExceedsLimit(_) => {
+                Failure::Bad("the manor's reply is too long".to_owned())
+            }
+            err => no_answer(err),
+        })?;
     Summary::from_wall(&body).map_err(Failure::Bad)
 }
