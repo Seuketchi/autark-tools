@@ -862,16 +862,40 @@ mod tests {
     /// Every label in the search index finds a row (or a heading) in its pane, so a result never just opens the top.
     /// Same harness as `every_pane_fits_the_window_at_both_text_sizes` (a throwaway HOME, a private session bus, no
     /// system bus, a display of its own). Services are not there, so a row that only a service fills in shows up as not
-    /// found: those go in `NEEDS_A_SERVICE`, anything else is a label to fix in `INDEX` or a row to name.
+    /// found: those go in `NEEDS_A_SERVICE`, anything else is a label to fix in `INDEX` or a row to name. Rows that
+    /// follow Wayfire's plugins are asked for in the throwaway HOME's `wayfire.ini`.
     #[test]
     #[ignore = "needs a display, a throwaway HOME and a private bus"]
     fn every_index_label_finds_a_row_in_its_pane() {
-        const NEEDS_A_SERVICE: &[&str] = &[];
+        const NEEDS_A_SERVICE: &[&str] = &[
+            // iwd lists the networks, and the device the hidden one is joined with.
+            "Known networks",
+            "Join a hidden network",
+            // networkctl (systemd-networkd) lists the links; without it the pane stops before DNS.
+            "Wired",
+            "IP address",
+            "Encrypted DNS",
+            // BlueZ: the adapter and what's near it.
+            "Nearby",
+            // autark-displays: the displays and what each can do.
+            "Resolution",
+            "Refresh rate",
+            "Scale",
+            "Brightness",
+            "Rotation",
+            // UPower: the battery.
+            "Battery health",
+        ];
         let home = std::env::var("HOME").unwrap_or_default();
         assert!(
             home.starts_with("/tmp"),
             "run in a throwaway HOME, not {home}"
         );
+        // The grid plugin's rows are there only when Wayfire has it on.
+        let ini = crate::wayfire::ini_path();
+        assert!(ini.starts_with("/tmp"), "not the real {}", ini.display());
+        std::fs::create_dir_all(ini.parent().expect("a folder")).expect("the config folder");
+        std::fs::write(&ini, "[core]\nplugins = grid\n").expect("wayfire.ini");
         gtk::init().expect("a display");
         crate::load_css();
         let mut missing = Vec::new();
@@ -889,6 +913,12 @@ mod tests {
                 }
             }
             holder.close();
+        }
+        for label in NEEDS_A_SERVICE {
+            assert!(
+                panes::INDEX.iter().any(|(indexed, _)| indexed == label),
+                "{label} isn't in INDEX any more"
+            );
         }
         println!("no row found for: {missing:#?}");
         assert!(missing.is_empty(), "no row found for: {missing:?}");
