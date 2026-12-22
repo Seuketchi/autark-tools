@@ -209,10 +209,14 @@ impl Window {
                 };
                 let terminal = splits.current();
                 this.window.set_title(Some(&title_of(&terminal)));
-                // Once the page is up, its own pane gets the keys, not the first one GTK finds, nor the tab's label.
+                // Once the page is up, the pane it was left in gets the keys, not the one GTK finds: by then the
+                // notebook may have given them to another of its panes, which made that one the current.
                 let this = this.clone();
                 glib::idle_add_local_once(move || {
-                    if this.current().as_ref() == Some(&terminal) {
+                    if this
+                        .current_tab()
+                        .is_some_and(|tab| tab.terminals().contains(&terminal))
+                    {
                         this.hand_keys(&terminal);
                     }
                 });
@@ -1176,6 +1180,25 @@ mod tests {
         let page = window.tabs()[0].clone();
         window.notebook.reorder_child(&page, Some(5));
         assert_eq!(strip(&window)[5], "a long enough name 0");
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_tab_come_back_to_has_the_keys_in_the_pane_it_was_left_in() {
+        let (window, first, _) = two_panes(&app());
+        window.act(Action::Focus(crate::split::Direction::Left));
+        settled();
+        window.act(Action::NewTab);
+        settled();
+        window.act(Action::PreviousTab);
+        settled();
+        assert!(window.current().as_ref() == Some(&first), "the other pane");
+        assert!(
+            gtk::prelude::GtkWindowExt::focus(&window.window).as_ref() == Some(first.upcast_ref()),
+            "the keys are elsewhere"
+        );
         window.closing.set(true);
         window.window.close();
     }

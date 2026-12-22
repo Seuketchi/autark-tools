@@ -288,6 +288,10 @@ impl Tabs {
                 let Some((page, moving)) = held.borrow().clone() else {
                     return;
                 };
+                // Its shell may have ended, and the tab with it, while it was held.
+                if this.notebook.page_num(&page).is_none() {
+                    return;
+                }
                 if !moving && !this.list.drag_check_threshold(0, 0, by as i32, 0) {
                     return;
                 }

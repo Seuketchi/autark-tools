@@ -184,6 +184,23 @@ wf drag $end $((y + 19)) $((end - 30)) $((y + 59))
 sleep 1
 [ "$(at x) $(at y)" != "$x $y" ] || fail "with twelve tabs, nothing left to drag the window by"
 
+# A held tab's shell that ends mid-drag takes the tab with it, and the drag goes on to nothing, quietly.
+x=$(at x)
+y=$(at y)
+keys '<alt> KEY_1'
+gone=$(tty_of leaving)
+wf move $((x + off + 40)) $((y + 19))
+wf call stipc/feed_button '{"combo": "BTN_LEFT", "mode": "press"}' >/dev/null
+wf type exit
+wf key KEY_ENTER
+sleep 1
+wf move $((x + off + 200)) $((y + 19))
+sleep 0.2
+wf call stipc/feed_button '{"combo": "BTN_LEFT", "mode": "release"}' >/dev/null
+sleep 1
+got=$(tty_of left)
+[ "$got" != "$gone" ] || fail "the held tab's shell did not end"
+
 # The window's buttons: maximize and back, minimize, close.
 button() {
   x=$(at x)
@@ -209,7 +226,7 @@ button minimize
 [ "$(field "v['minimized']")" = True ] || fail "minimize did not"
 wf call wm-actions/set-minimized "{\"view_id\": $(field "v['id']"), \"state\": false}" >/dev/null
 sleep 1
-# Twelve shells and nothing running in them: close asks nothing.
+# Eleven shells and nothing running in them: close asks nothing.
 button close
 [ "$(wf views | grep -c 'toplevel$' || true)" = 0 ] || fail "close left a window up"
 
