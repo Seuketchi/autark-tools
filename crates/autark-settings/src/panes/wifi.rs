@@ -249,7 +249,7 @@ impl Wifi {
                 );
             });
         });
-        power.update_property(&[gtk::accessible::Property::Label("Wi-Fi")]);
+        ui::name(&power, "Wi-Fi");
         power.set_widget_name("wifi:power");
         self.top.append(&ui::row("Wi-Fi", None, &power));
         if !device.powered {
@@ -301,6 +301,7 @@ impl Wifi {
                     });
                 });
                 disconnect.set_widget_name("wifi:disconnect");
+                ui::name(&disconnect, &format!("Disconnect from {}", network.name));
                 line.append(&disconnect);
                 self.top.append(&line);
             }
@@ -359,10 +360,7 @@ impl Wifi {
                         );
                     });
                 });
-                auto.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "Join {} automatically",
-                    known.name
-                ))]);
+                ui::name(&auto, &format!("Join {} automatically", known.name));
                 auto.set_widget_name(&format!("wifi:auto:{}", known.path));
                 line.append(&auto);
                 line.append(&self.forget_button(known.path.clone(), &known.name));
@@ -413,6 +411,7 @@ impl Wifi {
                     wifi.render();
                 });
                 cancel.set_widget_name(&format!("wifi:cancel:{path}"));
+                ui::name(&cancel, &format!("Cancel joining {}", network.name));
                 line.append(&cancel);
             }
             let join = self.join_button(path, &network.name, network.kind == "psk");
@@ -459,7 +458,7 @@ impl Wifi {
             );
         });
         forget.add_css_class("danger");
-        forget.update_property(&[gtk::accessible::Property::Label(&format!("Forget {name}"))]);
+        ui::name(&forget, &format!("Forget {name}"));
         forget.set_widget_name(&widget_name);
         forget
     }
@@ -514,9 +513,7 @@ impl Wifi {
                             .valign(gtk::Align::Center)
                             .build();
                         entry.add_css_class("field");
-                        entry.update_property(&[gtk::accessible::Property::Label(&format!(
-                            "Password for {label}"
-                        ))]);
+                        ui::name(&entry, &format!("Password for {label}"));
                         entry.set_widget_name(&format!("wifi:password:{path}"));
                         let (again, asked, label) = (wifi.clone(), path.clone(), label.clone());
                         entry.connect_activate(move |entry| {
@@ -534,7 +531,7 @@ impl Wifi {
                 }
             },
         );
-        button.update_property(&[gtk::accessible::Property::Label(&format!("Join {name}"))]);
+        ui::name(&button, &format!("Join {name}"));
         button.set_widget_name(&widget_name);
         button
     }
@@ -604,14 +601,14 @@ impl Wifi {
             .placeholder_text("Network name")
             .build();
         name.add_css_class("field");
-        name.update_property(&[gtk::accessible::Property::Label("Network name")]);
+        ui::name(&name, "Network name");
         column.append(&name);
         let password = gtk::PasswordEntry::builder()
             .placeholder_text("Password, if it has one")
             .show_peek_icon(true)
             .build();
         password.add_css_class("field");
-        password.update_property(&[gtk::accessible::Property::Label("Password")]);
+        ui::name(&password, "Password");
         column.append(&password);
         let problem = ui::note("");
         problem.add_css_class("error");
@@ -811,10 +808,13 @@ fn fan(bars: Option<u8>) -> gtk::DrawingArea {
         icon::stroke(cr, DOT, 18.0);
     });
     theme::redraw_on_change(&area);
-    area.update_property(&[gtk::accessible::Property::Label(&match bars {
-        Some(bars) => format!("Signal {bars} of 3"),
-        None => "Not in range".to_owned(),
-    })]);
+    ui::name(
+        &area,
+        &match bars {
+            Some(bars) => format!("Signal {bars} of 3"),
+            None => "Not in range".to_owned(),
+        },
+    );
     area
 }
 
@@ -840,7 +840,7 @@ fn name(text: &str, secured: bool, note: Option<&str>) -> gtk::Box {
             icon::stroke(cr, LOCK, 12.0);
         });
         theme::redraw_on_change(&lock);
-        lock.update_property(&[gtk::accessible::Property::Label("Secured")]);
+        ui::name(&lock, "Secured");
         line.append(&lock);
     }
     column.append(&line);

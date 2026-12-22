@@ -66,7 +66,7 @@ pub fn build() -> gtk::Widget {
         let switch = ui::switch(config::get_bool(&theme, key).unwrap_or(false), move |on| {
             appearance::write_theme(key, on.into(), &*report)
         });
-        switch.update_property(&[gtk::accessible::Property::Label(label)]);
+        ui::name(&switch, label);
         seeing.append(&ui::row(label, Some(note), &switch));
     }
 
@@ -140,14 +140,14 @@ fn magnifier(
         let report = report.clone();
         move |value| report(wayfire::set(&[("zoom/modifier", value.to_owned())]))
     });
-    keys.update_property(&[gtk::accessible::Property::Label("Key held to zoom")]);
+    ui::name(&keys, "Key held to zoom");
 
     let speed = option("zoom", "speed").unwrap_or_else(|| "0.01".into());
     let speeds = word_choice(&ZOOM_SPEEDS, &speed, same_number, {
         let report = report.clone();
         move |value| report(wayfire::set(&[("zoom/speed", value.to_owned())]))
     });
-    speeds.update_property(&[gtk::accessible::Property::Label("Zoom speed")]);
+    ui::name(&speeds, "Zoom speed");
 
     let switch = ui::switch(on, {
         let (keys, speeds) = (keys.clone(), speeds.clone());
@@ -160,7 +160,7 @@ fn magnifier(
             kept
         }
     });
-    switch.update_property(&[gtk::accessible::Property::Label("Zoom the screen")]);
+    ui::name(&switch, "Zoom the screen");
     keys.set_sensitive(on);
     speeds.set_sensitive(on);
     group.append(&ui::row(

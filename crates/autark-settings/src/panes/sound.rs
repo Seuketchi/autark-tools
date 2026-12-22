@@ -63,7 +63,7 @@ pub fn build() -> gtk::Widget {
         .content_height(14)
         .valign(gtk::Align::Center)
         .build();
-    level.update_property(&[gtk::accessible::Property::Label("Input level")]);
+    ui::name(&level, "Input level");
     let sound = Rc::new(Sound {
         column: column.clone(),
         volume,
@@ -89,18 +89,12 @@ pub fn build() -> gtk::Widget {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     line.append(&sound.volume);
     line.append(&sound.volume_value);
-    sound
-        .volume
-        .update_property(&[gtk::accessible::Property::Label("Output volume")]);
+    ui::name(&sound.volume, "Output volume");
     group.append(&ui::row("Output volume", None, &line));
     sound.mute.set_valign(gtk::Align::Center);
-    sound
-        .mute
-        .update_property(&[gtk::accessible::Property::Label("Mute")]);
+    ui::name(&sound.mute, "Mute");
     group.append(&ui::row("Mute", None, &sound.mute));
-    sound
-        .test
-        .update_property(&[gtk::accessible::Property::Label("Play a test sound")]);
+    ui::name(&sound.test, "Play a test sound");
     let test_row = ui::row("Test sound", Some(TEST_NOTE), &sound.test);
     *sound.test_note.borrow_mut() = test_row
         .first_child()
@@ -123,7 +117,7 @@ pub fn build() -> gtk::Widget {
             kept
         }
     });
-    effects.update_property(&[gtk::accessible::Property::Label("Play sound effects")]);
+    ui::name(&effects, "Play sound effects");
     group.append(&ui::row(
         "Play sound effects",
         Some("Alerts and the screenshot shutter"),
@@ -134,15 +128,11 @@ pub fn build() -> gtk::Widget {
 
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     line.append(&sound.level);
-    sound
-        .mic
-        .update_property(&[gtk::accessible::Property::Label("Input volume")]);
+    ui::name(&sound.mic, "Input volume");
     line.append(&sound.mic);
     sound.inputs.append(&ui::row("Input level", None, &line));
     sound.mic_mute.set_valign(gtk::Align::Center);
-    sound
-        .mic_mute
-        .update_property(&[gtk::accessible::Property::Label("Mute microphone")]);
+    ui::name(&sound.mic_mute, "Mute microphone");
     sound
         .inputs
         .append(&ui::row("Mute microphone", None, &sound.mic_mute));
@@ -420,7 +410,7 @@ fn rows(devices: &[Device], default: Option<u32>, input: bool, none: &str) -> Ve
                 .child(&line)
                 .css_classes(["row", "app-row", "pick"])
                 .build();
-            button.update_property(&[gtk::accessible::Property::Label(&device.nick)]);
+            ui::name(&button, &device.nick);
             button.update_state(&[gtk::accessible::State::Checked(if chosen {
                 gtk::AccessibleTristate::True
             } else {

@@ -1188,6 +1188,7 @@ fn app_access_list(
             }
         });
         dropdown.set_widget_name(&format!("net:app:{}", row.id));
+        ui::name(&dropdown, &format!("Network access for {}", row.name));
         let note = (!row.installed).then_some("Not installed");
         group.append(&ui::row(&row.name, note, &dropdown));
     }
@@ -1285,6 +1286,7 @@ fn private_address_section(body: &gtk::Box, backend: Rc<dyn PrivateAddress>, sta
                 }
             });
             switch.set_sensitive(usable);
+            ui::name(&switch, &format!("New random address for {}", row.ssid));
             group.append(&ui::row(&row.ssid, note, &switch));
         }
         body.append(&group);

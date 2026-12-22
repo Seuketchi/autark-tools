@@ -383,6 +383,7 @@ fn feature_row(
         }
     });
     button.set_sensitive(can_change);
+    ui::name(&button, &format!("{caption} {title}"));
     end.append(&button);
     let note = match (&feature.installed, line.is_empty()) {
         (Some(version), false) => format!("{line} · installed {version}"),

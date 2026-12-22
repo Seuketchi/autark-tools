@@ -212,7 +212,7 @@ pub fn build() -> gtk::Widget {
     let fonts = ui::choice(&FONTS, &look.theme.font, move |value| {
         set_value(&pane_for_font, "font", value.into());
     });
-    fonts.update_property(&[gtk::accessible::Property::Label("Font")]);
+    ui::name(&fonts, "Font");
     group.append(&ui::row("Font", None, &fonts));
     pane.choices.borrow_mut().push(("font", fonts));
     let frost = &pane.frost_group;
@@ -222,7 +222,7 @@ pub fn build() -> gtk::Widget {
         let switch = ui::switch(look.theme.blur, move |on| {
             set_value(&pane_for_switch, "blur", on.into())
         });
-        switch.update_property(&[gtk::accessible::Property::Label("Blur")]);
+        ui::name(&switch, "Blur");
         switch.set_sensitive(blur_available);
         switch
     };
@@ -243,7 +243,7 @@ pub fn build() -> gtk::Widget {
         let dropdown = ui::choice(&CONTROLS, current, move |value| {
             set_value(&pane_for_choice, "controls", value.into())
         });
-        dropdown.update_property(&[gtk::accessible::Property::Label("Window buttons")]);
+        ui::name(&dropdown, "Window buttons");
         dropdown
     };
     frost.append(&ui::row("Window buttons", None, &buttons));
@@ -260,7 +260,7 @@ pub fn build() -> gtk::Widget {
             config::get_bool(&document, key).unwrap_or(false),
             move |on| set_value(&pane_for_switch, key, on.into()),
         );
-        switch.update_property(&[gtk::accessible::Property::Label(label)]);
+        ui::name(&switch, label);
         group.append(&ui::row(label, Some(note), &switch));
         pane.switches.borrow_mut().push((key, switch));
     }
@@ -356,7 +356,7 @@ impl Appearance {
                     .css_classes(["dot"])
                     .tooltip_text(title(id))
                     .build();
-                button.update_property(&[gtk::accessible::Property::Label(&title(id))]);
+                ui::name(&button, &title(id));
                 let pane = Rc::downgrade(self);
                 button.connect_clicked(move |_| set(&pane, "accent", id));
                 self.accent_dots.append(&button);
@@ -380,7 +380,7 @@ pub(super) fn text_size_choice(current: i64, changed: impl Fn(i64) + 'static) ->
     let dropdown = ui::choice(&SIZES, &current.to_string(), move |value| {
         changed(value.parse().unwrap_or(100))
     });
-    dropdown.update_property(&[gtk::accessible::Property::Label("Text size")]);
+    ui::name(&dropdown, "Text size");
     dropdown
 }
 

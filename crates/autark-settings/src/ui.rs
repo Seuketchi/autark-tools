@@ -59,6 +59,21 @@ impl Slot<gtk::DropDown> {
     }
 }
 
+/// Gives `widget` the name a screen reader speaks. A button that shows words already has them as its name, and
+/// [`row`] names the control at its end after the row, so this is for what neither covers.
+pub fn name(widget: &(impl IsA<gtk::Accessible> + IsA<gtk::Widget>), label: &str) {
+    widget.update_property(&[gtk::accessible::Property::Label(label)]);
+    widget.add_css_class(NAMED);
+}
+
+/// Says more than the name does, spoken after it.
+pub fn describe(widget: &impl IsA<gtk::Accessible>, text: &str) {
+    widget.update_property(&[gtk::accessible::Property::Description(text)]);
+}
+
+/// Marks a widget [`name`] was given, so its row leaves that name alone.
+const NAMED: &str = "spoken";
+
 pub fn title(text: &str, note: Option<&str>) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let label = gtk::Label::new(Some(text));
@@ -81,6 +96,11 @@ pub fn section(
     aside: Option<&gtk::Label>,
     body: &impl IsA<gtk::Widget>,
 ) -> gtk::Box {
+    // Said before what is in it, so the touchpad's "Pointer speed" isn't taken for the mouse's.
+    if let Some(body) = body.upcast_ref().downcast_ref::<gtk::Box>() {
+        body.set_accessible_role(gtk::AccessibleRole::Group);
+        body.update_property(&[gtk::accessible::Property::Label(heading)]);
+    }
     let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let label = gtk::Label::new(Some(heading));
@@ -113,7 +133,34 @@ pub fn row(label: &str, note: Option<&str>, end: &impl IsA<gtk::Widget>) -> gtk:
     row.append(&row_label(label, note));
     end.set_valign(gtk::Align::Center);
     row.append(end);
+    name_for_row(end.upcast_ref(), label);
     row
+}
+
+/// Speaks for what is at a row's end with the row's words: a control that shows none is named after the row, and a
+/// button's own words ("Clear…") are followed by the row's, to say what they are about. One [`name`] was given keeps it.
+fn name_for_row(end: &gtk::Widget, label: &str) {
+    if end.has_css_class(NAMED) {
+        return;
+    }
+    if end.is::<gtk::Switch>()
+        || end.is::<gtk::DropDown>()
+        || end.is::<gtk::Scale>()
+        || end.is::<gtk::Entry>()
+        || end.is::<gtk::LevelBar>()
+        // A segmented pill is a group: its name is said before its buttons.
+        || end.has_css_class("segmented")
+    {
+        name(end, label);
+    } else if end.is::<gtk::Button>() {
+        describe(end, label);
+    } else {
+        let mut child = end.first_child();
+        while let Some(it) = child {
+            name_for_row(&it, label);
+            child = it.next_sibling();
+        }
+    }
 }
 
 /// Makes `widget` a row of a group, in Settings' name and the shared sheet's.
@@ -286,7 +333,10 @@ pub fn segmented<T>(
     current: &str,
     changed: impl Fn(&str) -> T + 'static,
 ) -> gtk::Box {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build();
     bar.add_css_class("segmented");
     bar.add_css_class("app-segmented");
     let changed = Rc::new(changed);
@@ -844,6 +894,196 @@ mod tests {
             entry.width_chars() >= wanted,
             "room for all {wanted} letters"
         );
+    }
+
+    /// Every control under `root` a screen reader would have no name for, as "Type .css .classes in "words"", in
+    /// tree order. Hidden ones count: they will be shown.
+    mod tree {
+        use gtk::prelude::*;
+
+        /// Whether anything inside `widget` shows words, which a button takes as its name.
+        fn has_words(widget: &gtk::Widget) -> bool {
+            std::iter::successors(widget.first_child(), |child| child.next_sibling()).any(|child| {
+                child
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.label().chars().any(char::is_alphanumeric))
+                    || has_words(&child)
+            })
+        }
+
+        /// Whether a screen reader has a name for this control: one it was given, or the words it shows.
+        fn spoken(widget: &gtk::Widget) -> bool {
+            // What GTK holds for the screen reader, however it was set.
+            if gtk::test_accessible_has_property(widget, gtk::AccessibleProperty::Label) {
+                return true;
+            }
+            let words = |label: Option<gtk::glib::GString>| {
+                label.is_some_and(|label| label.chars().any(char::is_alphanumeric))
+                    || has_words(widget)
+            };
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                return words(button.label());
+            }
+            if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
+                return words(check.label());
+            }
+            widget.is::<gtk::ListBoxRow>() && has_words(widget)
+        }
+
+        fn is_control(widget: &gtk::Widget) -> bool {
+            // A drawing that answers the pointer or the keys is a control too.
+            let drawn = widget.is::<gtk::DrawingArea>() && widget.is_focusable();
+            drawn
+                || widget.is::<gtk::Button>()
+                || widget.is::<gtk::MenuButton>()
+                || widget.is::<gtk::CheckButton>()
+                || widget.is::<gtk::SearchEntry>()
+                || widget.is::<gtk::Entry>()
+                || widget.is::<gtk::PasswordEntry>()
+                || widget.is::<gtk::TextView>()
+                || widget.is::<gtk::SpinButton>()
+                || widget.is::<gtk::Scale>()
+                || widget.is::<gtk::ProgressBar>()
+                || widget.is::<gtk::LevelBar>()
+                || widget.is::<gtk::Switch>()
+                || widget.is::<gtk::DropDown>()
+                || widget.is::<gtk::ListBoxRow>()
+        }
+
+        /// Controls whose children are GTK's own parts, which it names itself.
+        fn is_whole(widget: &gtk::Widget) -> bool {
+            widget.is::<gtk::WindowControls>()
+                || widget.is::<gtk::DropDown>()
+                || widget.is::<gtk::SearchEntry>()
+                || widget.is::<gtk::PasswordEntry>()
+                || widget.is::<gtk::SpinButton>()
+                || widget.is::<gtk::MenuButton>()
+        }
+
+        pub fn unnamed(root: &gtk::Widget) -> Vec<String> {
+            let mut found = Vec::new();
+            let mut walk = vec![root.clone()];
+            while let Some(widget) = walk.pop() {
+                if is_control(&widget) && !spoken(&widget) {
+                    found.push(format!(
+                        "{} .{} after {:?}",
+                        widget.type_().name(),
+                        widget.css_classes().join("."),
+                        words_before(&widget)
+                    ));
+                }
+                if is_whole(&widget) {
+                    continue;
+                }
+                let mut child = widget.last_child();
+                while let Some(it) = child {
+                    child = it.prev_sibling();
+                    walk.push(it);
+                }
+            }
+            found
+        }
+
+        /// The nearest words above `widget`, to tell which one a failure means.
+        fn words_before(widget: &gtk::Widget) -> Option<String> {
+            fn first(widget: &gtk::Widget) -> Option<String> {
+                if let Some(label) = widget.downcast_ref::<gtk::Label>()
+                    && !label.label().is_empty()
+                {
+                    return Some(label.label().to_string());
+                }
+                std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .find_map(|child| first(&child))
+            }
+            std::iter::successors(widget.parent(), |parent| parent.parent())
+                .find_map(|it| first(&it))
+        }
+    }
+
+    fn settle(ms: u64) {
+        let context = gtk::glib::MainContext::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            context.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// #82 G32. Opens the real window on every pane, so it only runs on a private Broadway display and refuses
+    /// anything else, the desktop you are sitting at included. It needs a throwaway HOME, a private session bus and
+    /// no system bus: `gtk4-broadwayd :7 &`, then `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config
+    /// DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 dbus-run-session --
+    /// cargo test -p autark-settings every_control -- --ignored`.
+    #[test]
+    #[ignore = "needs GDK_BACKEND=broadway"]
+    fn every_control_in_every_pane_has_a_name() {
+        assert_eq!(
+            std::env::var("GDK_BACKEND").as_deref(),
+            Ok("broadway"),
+            "this test opens windows: run it on a private Broadway display (see its doc comment)"
+        );
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
+        crate::load_css();
+        let app = gtk::Application::builder()
+            .application_id("org.autark.SettingsTreeTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).expect("register");
+        let shell = crate::window::Shell::new(&app);
+        shell.window.present();
+        let mut missing = Vec::new();
+        for pane in crate::panes::PANES {
+            shell.show(pane.id);
+            settle(400);
+            let found = tree::unnamed(shell.window.upcast_ref());
+            missing.extend(found.into_iter().map(|it| format!("{}: {it}", pane.id)));
+        }
+        // What is built later: the dialogs a button opens, and a new snippet's fields.
+        for (pane, button) in [
+            ("keyboard", "Add a layout…"),
+            ("keyboard", "Add a shortcut…"),
+            ("keyboard", "Set"),
+            ("users", "Add an account…"),
+            ("lock", "Change password…"),
+            ("launcher", "Add a snippet"),
+        ] {
+            shell.show(pane);
+            settle(400);
+            all_under(shell.window.upcast_ref())
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|it| it.label().is_some_and(|label| label == button))
+                .unwrap_or_else(|| panic!("no {button:?} button in {pane}"))
+                .emit_clicked();
+            settle(400);
+            let dialogs: Vec<gtk::Window> = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|top| top.downcast::<gtk::Window>().ok())
+                .filter(|top| top.is_visible() && top != shell.window.upcast_ref::<gtk::Window>())
+                .collect();
+            // The snippet is added to the pane; every other one opens a dialog.
+            assert_eq!(dialogs.len(), usize::from(pane != "launcher"), "{button}");
+            let root = dialogs.first().unwrap_or(shell.window.upcast_ref());
+            let found = tree::unnamed(root.upcast_ref());
+            missing.extend(
+                found
+                    .into_iter()
+                    .map(|it| format!("{pane}, {button}: {it}")),
+            );
+            for dialog in dialogs {
+                dialog.destroy();
+            }
+        }
+        // A kept pane stays in the window, so it is found again on each later pane: each once.
+        let mut seen = std::collections::HashSet::new();
+        missing.retain(|it| seen.insert(it.split_once(": ").map(|(_, what)| what.to_owned())));
+        assert!(missing.is_empty(), "controls with no name: {missing:#?}");
+        shell.window.close();
     }
 
     /// The widgets under `root`, depth first.
