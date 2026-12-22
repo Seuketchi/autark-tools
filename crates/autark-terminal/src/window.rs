@@ -771,7 +771,7 @@ fn title_of(terminal: &Terminal) -> String {
 use gdk as _;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -797,7 +797,7 @@ mod tests {
         })
     }
 
-    fn until(what: &str, done: impl Fn() -> bool) {
+    pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let start = Instant::now();
         while !done() {
@@ -808,7 +808,7 @@ mod tests {
     }
 
     /// Lets GTK and the shells get on with what they were given.
-    fn settled() {
+    pub(crate) fn settled() {
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(400) {
             glib::MainContext::default().iteration(false);
@@ -817,7 +817,7 @@ mod tests {
     }
 
     /// The one application of the display tests, which all run on one thread: a second would claim the same path on the bus.
-    fn app() -> gtk::Application {
+    pub(crate) fn app() -> gtk::Application {
         thread_local!(static APP: std::cell::OnceCell<gtk::Application> = const { std::cell::OnceCell::new() });
         APP.with(|app| {
             app.get_or_init(|| {

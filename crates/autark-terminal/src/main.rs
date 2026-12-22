@@ -5,13 +5,15 @@
 //! Ctrl+Shift+V copy and paste, Ctrl+Shift+F searches, Ctrl+plus, minus and 0 zoom. With the shell integration (bash,
 //! zsh and fish), Ctrl+Shift+Up and Down jump between prompts, Ctrl+Shift+Alt+C copies the last command's output, and a
 //! command that failed or took long is marked beside its line. `autark-terminal [folder]` opens
-//! in that folder, and `-e command…` runs that command in place of the shell. A right-click opens a menu. Closing a tab or a
+//! in that folder, and `-e command…` runs that command in place of the shell; `--drop-down` brings the drop-down window
+//! down or puts it away (see `drop.rs`). A right-click opens a menu. Closing a tab or a
 //! window with a program running in it asks first, and closing ends what ran in it. Dark mode and the accent follow `theme.toml`; the terminal's own font, colours and cursor are in
 //! `terminal.toml` (see `config.rs`).
 
 mod check;
 mod colors;
 mod config;
+mod drop;
 mod find;
 mod integration;
 mod keys;
@@ -33,7 +35,8 @@ fn main() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     app.connect_startup(|_| autark_common::app::install(include_str!("terminal.css")));
-    app.connect_command_line(|app, line| {
+    let drop_down = drop::DropDown::default();
+    app.connect_command_line(move |app, line| {
         let args: Vec<String> = line
             .arguments()
             .iter()
@@ -46,20 +49,33 @@ fn main() -> glib::ExitCode {
         let folder = folder
             .and_then(|folder| line.create_file_for_arg(folder).path())
             .filter(|path| path.is_dir());
-        window::Window::new(app, folder.as_deref(), command.as_deref())
-            .window
-            .present();
+        if asks_drop_down(&args) {
+            drop_down.toggle(app, folder.as_deref(), command.as_deref());
+        } else {
+            window::Window::new(app, folder.as_deref(), command.as_deref())
+                .window
+                .present();
+        }
         0.into()
     });
     app.run()
 }
 
+/// Whether `--drop-down` is among the terminal's own arguments, before any command.
+fn asks_drop_down(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| !starts_command(arg))
+        .any(|arg| arg == "--drop-down")
+}
+
+fn starts_command(arg: &str) -> bool {
+    matches!(arg, "-e" | "-x" | "--" | "--command")
+}
+
 /// `[folder] [-e command…]`: the folder, and the command to run in place of the shell. Everything after `-e` (or `-x`,
 /// `--`) is the command; a single word with spaces in it is split as a shell would.
 fn parse(args: &[String]) -> (Option<&str>, Option<Vec<String>>) {
-    let at = args
-        .iter()
-        .position(|arg| matches!(arg.as_str(), "-e" | "-x" | "--" | "--command"));
+    let at = args.iter().position(|arg| starts_command(arg));
     let (before, command) = match at {
         Some(at) => (&args[..at], Some(&args[at + 1..])),
         None => (args, None),
@@ -85,13 +101,22 @@ fn parse(args: &[String]) -> (Option<&str>, Option<Vec<String>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{asks_drop_down, parse};
 
     fn args(text: &str) -> Vec<String> {
         text.split(' ')
             .filter(|arg| !arg.is_empty())
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn the_drop_down_is_asked_for_ahead_of_a_command() {
+        assert!(asks_drop_down(&args("--drop-down")));
+        assert!(asks_drop_down(&args("src --drop-down -e top")));
+        assert!(!asks_drop_down(&args("src")));
+        assert!(!asks_drop_down(&args("-e grep --drop-down notes")));
+        assert_eq!(parse(&args("--drop-down src")), (Some("src"), None));
     }
 
     #[test]
