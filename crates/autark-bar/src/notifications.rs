@@ -7,6 +7,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::shared::Shared;
+use crate::speak;
 
 const SERVICE: &str = "org.autark.Notifications1";
 
@@ -71,6 +72,7 @@ pub fn view(source: &Shared<bool>) -> gtk::Button {
         .build();
     button.add_css_class("item");
     button.add_css_class("icon");
+    speak::name(&button, "Notification centre");
     button.connect_clicked(|_| {
         glib::spawn_future_local(async {
             let toggle = async {
