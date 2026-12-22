@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
+
 use crate::model::Summary;
 
 #[derive(Debug)]
@@ -17,6 +19,22 @@ pub enum Failure {
 /// The most of a reply that is read.
 const LIMIT: u64 = 1 << 20;
 
+/// Who may have signed the wall's certificate: the public roots, and whatever this computer trusts besides (a
+/// private CA added to it). Read at each request, so one added later needs no restart. `SSL_CERT_FILE` and
+/// `SSL_CERT_DIR`, when set, stand in for the computer's store.
+fn roots() -> RootCerts {
+    let system = rustls_native_certs::load_native_certs();
+    for err in &system.errors {
+        eprintln!("manor: the system's certificates: {err}");
+    }
+    let certificates: Vec<Certificate<'static>> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .chain(&system.certs)
+        .map(|der| Certificate::from_der(der).to_owned())
+        .collect();
+    RootCerts::new_with_certs(&certificates)
+}
+
 /// `GET <address>/manor/summary`, following no redirect: the token goes to the manor's address and nowhere else.
 pub fn fetch(
     address: &str,
@@ -28,6 +46,7 @@ pub fn fetch(
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .https_only(https_only)
+        .tls_config(TlsConfig::builder().root_certs(roots()).build())
         .max_redirects(0)
         .max_redirects_will_error(false)
         .build()

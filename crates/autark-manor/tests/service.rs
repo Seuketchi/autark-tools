@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -643,6 +643,145 @@ fn test_tries_an_address_and_token_once_and_keeps_nothing() {
         assert_eq!(world.accounts.asked_for_token.load(Ordering::SeqCst), 0);
     });
     service.stop();
+}
+
+/// A certificate authority and a wall certificate from it, for 127.0.0.1 only, made for one test. None without
+/// `openssl`.
+fn certificates(folder: &Path) -> Option<()> {
+    let openssl = |args: &str| {
+        Command::new("openssl")
+            .args("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1".split(' '))
+            .args(args.split(' '))
+            .current_dir(folder)
+            .stderr(Stdio::null())
+            .status()
+            .ok()
+            .map(|status| assert!(status.success(), "openssl {args}"))
+    };
+    openssl("-keyout ca.key -out ca.pem -subj /CN=test-ca -addext keyUsage=critical,keyCertSign")?;
+    openssl(
+        "-CA ca.pem -CAkey ca.key -keyout wall.key -out wall.pem -subj /CN=wall \
+         -addext subjectAltName=IP:127.0.0.1 -addext basicConstraints=CA:FALSE",
+    )
+}
+
+/// `openssl s_server` as a wall over TLS: it sends back the file named by the path asked for. Returns its port.
+fn tls_wall(folder: &Path) -> (Child, u16) {
+    std::fs::create_dir_all(folder.join("manor")).unwrap();
+    let body = r#"{"at":1,"groceries":["Rice"]}"#;
+    std::fs::write(
+        folder.join("manor/summary"),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .unwrap();
+    let mut server = Command::new("openssl")
+        .args("s_server -accept 127.0.0.1:0 -cert wall.pem -key wall.key -HTTP".split(' '))
+        .current_dir(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut said = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let port = said
+        .by_ref()
+        .map(|line| line.unwrap())
+        .find_map(|line| {
+            line.strip_prefix("ACCEPT ")?
+                .rsplit(':')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .expect("openssl s_server didn't say where it listens");
+    // It says a line for each request: read them, or it stops when the pipe is full.
+    std::thread::spawn(move || said.for_each(drop));
+    (server, port)
+}
+
+/// The program itself, trusting `trusted` as the computer's certificates (none: the computer's own).
+fn program(world: &World, trusted: Option<&Path>) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_autark-manor"));
+    command
+        .env_clear()
+        .env("DBUS_SESSION_BUS_ADDRESS", &world.address)
+        .env("XDG_STATE_HOME", world.folder.join("state"))
+        .env("HOME", &world.folder);
+    if let Some(trusted) = trusted {
+        command.env("SSL_CERT_FILE", trusted);
+    }
+    let child = command.spawn().unwrap();
+    block_on(async {
+        let connection = world.connect();
+        let bus = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+        let name = zbus::names::BusName::try_from(service::NAME).unwrap();
+        until("the program takes its name", async || {
+            bus.name_has_owner(name.clone()).await.unwrap()
+        })
+        .await;
+    });
+    child
+}
+
+fn end(world: &World, mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+    block_on(async {
+        let connection = world.connect();
+        let bus = zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+        let name = zbus::names::BusName::try_from(service::NAME).unwrap();
+        until("the name is free", async || {
+            !bus.name_has_owner(name.clone()).await.unwrap()
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_certificate_the_computer_trusts_is_accepted_and_no_other() {
+    let world = world!("tls");
+    if certificates(&world.folder).is_none() {
+        eprintln!("skipped: no openssl to make certificates");
+        return;
+    }
+    let (mut wall, port) = tls_wall(&world.folder);
+    let address = format!("https://127.0.0.1:{port}");
+    *world.accounts.address.lock().unwrap() = Some(address.clone());
+
+    // With the CA among the computer's certificates.
+    let trusting = program(&world, Some(&world.folder.join("ca.pem")));
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        assert_eq!(manor.test(&address, TOKEN).await.unwrap(), "reachable");
+        manor.watch().await.unwrap();
+        let shown = reaches(&manor, State::Ok).await;
+        assert_eq!(shown.summary.unwrap().groceries.unwrap()[0].title, "Rice");
+        // Trusting the signer isn't enough: the certificate has to be for the name asked.
+        let other_name = format!("https://localhost:{port}");
+        assert_eq!(manor.test(&other_name, TOKEN).await.unwrap(), "offline");
+    });
+    end(&world, trusting);
+    std::fs::remove_file(world.state_file()).unwrap();
+
+    // Without it: nothing is read, and it says why.
+    let doubting = program(&world, None);
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        assert_eq!(manor.test(&address, TOKEN).await.unwrap(), "offline");
+        manor.watch().await.unwrap();
+        let shown = reaches(&manor, State::Offline).await;
+        assert_eq!(shown.summary, None);
+        assert!(shown.problem.contains("certificate"), "{}", shown.problem);
+    });
+    end(&world, doubting);
+    let _ = wall.kill();
+    let _ = wall.wait();
 }
 
 #[test]
