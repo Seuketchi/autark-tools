@@ -203,6 +203,9 @@ impl Notifier {
 
 /// Takes the name and serves the calls on the main context, answering them with `handle` (on the main thread). A failure
 /// to get the name is only printed, since the launcher works without it.
+///
+/// A limit: nobody can take the name from a running launcher, but a program that takes it while none runs (during a
+/// restart, say) keeps it, and answers in the launcher's place.
 pub fn serve(notifier: &Notifier, handle: impl Fn(Request) + 'static) {
     HANDLER.with_borrow_mut(|handler| *handler = Some(Rc::new(handle)));
     let link = notifier.0.clone();

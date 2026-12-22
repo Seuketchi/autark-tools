@@ -1084,6 +1084,9 @@ impl State {
 /// (see [`private_file`]): a launcher that starts finds the copy still there, but not which window it was made in. It
 /// takes what is on the clipboard then for the same copy. If something else was copied while no launcher ran, that one
 /// is left out for nothing, which is better than keeping a password.
+///
+/// A limit: a copy made while no launcher ran is private only if a password manager's window is open when one starts. If
+/// that has closed by then, and another program holds the copy, it looks like any other.
 #[derive(Default)]
 struct Private {
     file: Option<PathBuf>,
