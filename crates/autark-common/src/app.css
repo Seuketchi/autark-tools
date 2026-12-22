@@ -421,7 +421,7 @@ popover levelbar block.filled.high {
 
 window.autark-app levelbar block.filled.full,
 popover levelbar block.filled.full {
-  background-color: @danger;
+  background-color: @sys_red;
 }
 
 /* Sliders */

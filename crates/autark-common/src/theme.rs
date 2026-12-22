@@ -2168,7 +2168,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
         };
         assert!(block(".filled").contains("background-color: @accent;"));
         assert!(block(".filled.high").contains("background-color: @warning;"));
-        assert!(block(".filled.full").contains("background-color: @danger;"));
+        assert!(block(".filled.full").contains("background-color: @sys_red;"));
         assert!(block(".empty").contains("alpha(@text, 0.32)"));
     }
 
