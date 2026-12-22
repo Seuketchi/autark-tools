@@ -89,9 +89,54 @@ vte-terminal.autark-terminal {
   color: @danger;
 }
 
-searchbar {
-  background-color: @sidebar;
-  border-bottom: 1px solid @border;
+/* The find bar, floating at the top right of its pane. Scoped to the window, so these win over the app sheet's fields and
+   buttons in Frost. */
+window.terminal-window .find-bar {
+  margin: 6px 10px;
+  padding: 4px;
+  background-color: @raised;
+  border: 1px solid @border;
+  border-radius: 10px;
+  box-shadow: 0 4px 14px alpha(black, 0.18);
+  color: @text;
+}
+
+window.terminal-window .find-bar entry {
+  min-height: 26px;
+  background-color: @surface;
+  border: 1px solid @border;
+  border-radius: 6px;
+  color: @text;
+}
+
+window.terminal-window .find-bar button {
+  min-width: 28px;
+  min-height: 26px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: @text2;
+}
+
+window.terminal-window .find-bar button:hover {
+  background-color: alpha(@text, 0.08);
+  color: @text;
+}
+
+window.terminal-window .find-bar button:checked {
+  background-color: alpha(@text, 0.14);
+  color: @text;
+}
+
+.find-bar .find-count {
+  color: @text2;
+}
+
+.find-bar .find-error {
+  padding: 0 6px 2px;
+  color: @danger;
 }
 
 /* Frost: the header is the app sheet's, on the terminal's own window colour (so a scheme of its own shows in it). */

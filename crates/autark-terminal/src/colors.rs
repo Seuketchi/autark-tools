@@ -79,7 +79,13 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
 {w} .tabstrip button.tab-add:hover {{ color: {text}; }}
 {w} .paste-warning {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .paste-warning label {{ color: {danger}; }}
-{w} searchbar {{ background-color: {sidebar}; border-bottom-color: {border}; }}
+{w} .find-bar {{ background-color: {raised}; border-color: {border}; color: {text}; }}
+{w} .find-bar entry {{ background-color: {surface}; border-color: {border}; color: {text}; }}
+{w} .find-bar button {{ color: {text2}; }}
+{w} .find-bar button:hover {{ background-color: alpha({text}, 0.08); color: {text}; }}
+{w} .find-bar button:checked {{ background-color: alpha({text}, 0.14); color: {text}; }}
+{w} .find-bar .find-count {{ color: {text2}; }}
+{w} .find-bar .find-error {{ color: {danger}; }}
 ",
         sidebar = p.sidebar,
         heading = p.heading,
@@ -88,6 +94,7 @@ pub fn chrome_css(p: &Palette, dots: bool) -> String {
         danger = p.danger,
         border = p.border,
         raised = p.raised,
+        surface = p.surface,
     )
 }
 
@@ -293,6 +300,58 @@ mod tests {
                             "{design:?} dark={dark} more={more} {selector}: {ratio:.2}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// The find bar in a scheme of the terminal's own: what it says and what is typed in it reads at 4.5:1.
+    #[test]
+    fn a_forced_schemes_find_bar_reads() {
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                let scheme_of = if dark { Scheme::Dark } else { Scheme::Light };
+                let (p, _) = scheme(&look(design, dark), &forced(scheme_of));
+                let css = chrome_css(&p, false);
+                let rule = |selector: &str| {
+                    let wanted = format!("window.terminal-window.scheme-override {selector} {{");
+                    css.lines()
+                        .find_map(|line| line.strip_prefix(&wanted))
+                        .unwrap_or_else(|| panic!("no rule for {selector}"))
+                        .trim_end_matches('}')
+                };
+                let value = |body: &str, name: &str| {
+                    body.split(';')
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(property, _)| property.trim() == name)
+                        .map(|(_, value)| value.trim().to_owned())
+                };
+                let bar = value(rule(".find-bar"), "background-color").expect("the bar has a fill");
+                for selector in [
+                    ".find-bar",
+                    ".find-bar entry",
+                    ".find-bar button",
+                    ".find-bar button:checked",
+                    ".find-bar .find-error",
+                ] {
+                    let body = rule(selector);
+                    let under = match value(body, "background-color") {
+                        Some(fill) => match fill
+                            .strip_prefix("alpha(")
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .and_then(|rest| rest.split_once(", "))
+                        {
+                            Some((hex, alpha)) => mix(hex, &bar, alpha.parse().expect("an alpha")),
+                            None => fill,
+                        },
+                        None => bar.clone(),
+                    };
+                    let ink = value(body, "color").expect("a colour");
+                    let ratio = contrast_ratio(&ink, &under);
+                    assert!(
+                        ratio >= 4.5,
+                        "{design:?} dark={dark} {selector}: {ratio:.2}"
+                    );
                 }
             }
         }
