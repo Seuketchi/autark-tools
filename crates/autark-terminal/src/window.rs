@@ -1,4 +1,5 @@
-//! The window: tabs of terminals, a search bar, and the confirmation bar for a paste the check finds risky.
+//! The window: tabs of terminals split into panes, a search bar, and the confirmation bar for a paste the check finds
+//! risky.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -13,10 +14,18 @@ use autark_common::theme::{self, Look};
 use crate::config::{self, Config, Scheme};
 use crate::keys::{self, Action};
 use crate::pane::Pane;
+use crate::split::{Axis, Splits};
 use crate::{check, colors, tab};
 
 /// PCRE2_CASELESS | PCRE2_UTF | PCRE2_MULTILINE, which VTE's search wants spelled out.
 const SEARCH_FLAGS: u32 = 0x0000_0008 | 0x0008_0000 | 0x0000_0400;
+
+/// What a yes to the question closes.
+enum Closing {
+    Window,
+    Tab(Splits),
+    Pane(Terminal),
+}
 
 pub struct Window {
     pub window: gtk::ApplicationWindow,
@@ -161,9 +170,9 @@ impl Window {
         this.window.connect_close_request({
             let this = this.clone();
             move |_| {
-                let running = this.running();
+                let running = running(&this.terminals());
                 if !this.closing.get() && !running.is_empty() {
-                    this.ask_to_close(&running, None);
+                    this.ask_to_close(&running, Closing::Window);
                     return glib::Propagation::Stop;
                 }
                 this.end_all();
@@ -190,9 +199,21 @@ impl Window {
         this.notebook.connect_switch_page({
             let this = this.clone();
             move |_, page, _| {
-                if let Some(pane) = Pane::of(page) {
-                    this.window.set_title(Some(&title_of(&pane.terminal)));
-                }
+                let Some(splits) = page.downcast_ref::<Splits>() else {
+                    return;
+                };
+                let terminal = splits.current();
+                this.window.set_title(Some(&title_of(&terminal)));
+                // Once the page is up, its own pane gets the keys, not the first one GTK finds, nor the tab's label.
+                let this = this.clone();
+                glib::idle_add_local_once(move || {
+                    if this.current().as_ref() == Some(&terminal)
+                        && gtk::prelude::GtkWindowExt::focus(&this.window)
+                            .is_none_or(|focus| !focus.is_ancestor(&this.search_bar))
+                    {
+                        terminal.grab_focus();
+                    }
+                });
             }
         });
         cancel.connect_clicked({
@@ -210,38 +231,26 @@ impl Window {
         // Enter finds the next one, as Ctrl+G does.
         this.search.connect_activate({
             let this = this.clone();
-            move |_| {
-                if let Some(terminal) = this.current() {
-                    terminal.search_find_next();
-                }
-            }
+            move |_| this.find(true)
         });
         // A closed search leaves no highlight behind.
         this.search_bar.connect_search_mode_enabled_notify({
             let this = this.clone();
             move |bar| {
-                if !bar.is_search_mode()
-                    && let Some(terminal) = this.current()
-                {
-                    terminal.search_set_regex(None, 0);
+                if !bar.is_search_mode() {
+                    for terminal in this.terminals() {
+                        terminal.search_set_regex(None, 0);
+                    }
                 }
             }
         });
         this.search.connect_next_match({
             let this = this.clone();
-            move |_| {
-                if let Some(terminal) = this.current() {
-                    terminal.search_find_next();
-                }
-            }
+            move |_| this.find(true)
         });
         this.search.connect_previous_match({
             let this = this.clone();
-            move |_| {
-                if let Some(terminal) = this.current() {
-                    terminal.search_find_previous();
-                }
-            }
+            move |_| this.find(false)
         });
         this.search.connect_stop_search({
             let this = this.clone();
@@ -257,20 +266,21 @@ impl Window {
         this
     }
 
-    /// What is running in each tab that closing would end, by name.
-    fn running(&self) -> Vec<String> {
-        self.terminals().iter().filter_map(tab::running).collect()
-    }
-
-    fn terminals(&self) -> Vec<Terminal> {
+    /// The tabs, in the order they are shown.
+    fn tabs(&self) -> Vec<Splits> {
         (0..self.notebook.n_pages())
-            .filter_map(|page| self.pane(Some(page)))
-            .map(|pane| pane.terminal)
+            .filter_map(|page| self.notebook.nth_page(Some(page)).and_downcast::<Splits>())
             .collect()
     }
 
-    fn pane(&self, page: Option<u32>) -> Option<Pane> {
-        Pane::of(&self.notebook.nth_page(page)?)
+    fn current_tab(&self) -> Option<Splits> {
+        self.notebook
+            .nth_page(self.notebook.current_page())
+            .and_downcast::<Splits>()
+    }
+
+    fn terminals(&self) -> Vec<Terminal> {
+        self.tabs().iter().flat_map(Splits::terminals).collect()
     }
 
     /// Ends every tab's programs and lets go of the tabs, so nothing goes on running without a window.
@@ -284,9 +294,14 @@ impl Window {
         }
     }
 
-    /// Asks before closing the window (`tab` None) or one tab, saying what would end; Close does it.
-    fn ask_to_close(self: &Rc<Self>, running: &[String], tab: Option<Terminal>) {
-        let (message, detail) = question(running, tab.is_none());
+    /// Asks before closing the window, a tab or a pane, saying what would end; Close does it.
+    fn ask_to_close(self: &Rc<Self>, running: &[String], closing: Closing) {
+        let what = match closing {
+            Closing::Window => "window",
+            Closing::Tab(_) => "tab",
+            Closing::Pane(_) => "pane",
+        };
+        let (message, detail) = question(running, what);
         let dialog = gtk::AlertDialog::builder()
             .message(message)
             .detail(detail)
@@ -303,22 +318,42 @@ impl Window {
                 if answer != Ok(1) {
                     return;
                 }
-                match &tab {
-                    Some(terminal) => this.close_tab(terminal),
-                    None => {
+                match &closing {
+                    Closing::Window => {
                         this.closing.set(true);
                         this.window.close();
                     }
+                    Closing::Tab(splits) => this.close_tab(splits),
+                    Closing::Pane(terminal) => this.close_pane(terminal),
                 }
             },
         );
     }
 
-    /// Closes a tab as its close button and Ctrl+Shift+W do: after a yes if a program is running in it.
-    fn ask_close_tab(self: &Rc<Self>, terminal: &Terminal) {
-        match tab::running(terminal) {
-            Some(name) => self.ask_to_close(&[name], Some(terminal.clone())),
-            None => self.close_tab(terminal),
+    /// Closes a tab as its close button does: after a yes if a program is running in any of its panes.
+    fn ask_close_tab(self: &Rc<Self>, splits: &Splits) {
+        let running = running(&splits.terminals());
+        if running.is_empty() {
+            self.close_tab(splits);
+        } else {
+            self.ask_to_close(&running, Closing::Tab(splits.clone()));
+        }
+    }
+
+    /// Closes the current pane as Ctrl+Shift+W does: after a yes if a program is running in it. The only pane of a tab is
+    /// the tab.
+    fn ask_close_pane(self: &Rc<Self>) {
+        let Some(splits) = self.current_tab() else {
+            return;
+        };
+        if splits.terminals().len() < 2 {
+            self.ask_close_tab(&splits);
+            return;
+        }
+        let terminal = splits.current();
+        match tab::running(&terminal) {
+            Some(name) => self.ask_to_close(&[name], Closing::Pane(terminal)),
+            None => self.close_pane(&terminal),
         }
     }
 
@@ -395,6 +430,8 @@ impl Window {
                 return;
             };
             click.set_state(gtk::EventSequenceState::Claimed);
+            // What the menu does, it does to the pane that was clicked.
+            terminal.grab_focus();
             let link = tab::link_at(&terminal, x, y);
             let enable = |name: &str, on: bool| {
                 if let Some(action) = this
@@ -415,9 +452,9 @@ impl Window {
         terminal.add_controller(click);
     }
 
+    /// The pane of the current tab that the keys go to.
     fn current(&self) -> Option<Terminal> {
-        self.pane(self.notebook.current_page())
-            .map(|pane| pane.terminal)
+        self.current_tab().map(|splits| splits.current())
     }
 
     fn current_folder(&self) -> Option<std::path::PathBuf> {
@@ -428,13 +465,65 @@ impl Window {
         self.notebook.set_show_tabs(self.notebook.n_pages() > 1);
     }
 
-    pub fn new_tab(self: &Rc<Self>, folder: Option<&Path>, command: Option<&[String]>) {
+    /// The tab's name, and the window's while the tab is up, are its current pane's.
+    fn retitle(&self, splits: &Splits) {
+        let text = title_of(&splits.current());
+        if let Some(label) = self
+            .notebook
+            .tab_label(splits)
+            .and_then(|label| label.first_child())
+            .and_downcast::<gtk::Label>()
+        {
+            label.set_label(&text);
+        }
+        if self.current_tab().as_ref() == Some(splits) {
+            self.window.set_title(Some(&text));
+        }
+    }
+
+    /// A pane for a tab of this window, running as `tab::new` says.
+    fn new_pane(self: &Rc<Self>, folder: Option<&Path>, command: Option<&[String]>) -> Pane {
         let terminal = tab::new(folder, command, {
             let this = self.clone();
-            move |terminal| this.close_tab(terminal)
+            move |terminal| this.close_pane(terminal)
         });
         terminal.set_font_scale(self.zoom.get());
         self.menu(&terminal);
+
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_enter({
+            let this = Rc::downgrade(self);
+            move |focus| {
+                if let Some(this) = this.upgrade()
+                    && let Some(terminal) = focus.widget().and_downcast::<Terminal>()
+                    && let Some(splits) = splits_of(&terminal)
+                {
+                    splits.set_current(&terminal);
+                    this.retitle(&splits);
+                }
+            }
+        });
+        terminal.add_controller(focus);
+        // VTE 0.78 wants this read as a "termprop"; the old way still works.
+        #[allow(deprecated)]
+        terminal.connect_window_title_notify({
+            let this = Rc::downgrade(self);
+            move |terminal| {
+                if let Some(this) = this.upgrade()
+                    && let Some(splits) = splits_of(terminal)
+                    && splits.current() == *terminal
+                {
+                    this.retitle(&splits);
+                }
+            }
+        });
+        Pane::new(terminal)
+    }
+
+    pub fn new_tab(self: &Rc<Self>, folder: Option<&Path>, command: Option<&[String]>) {
+        let pane = self.new_pane(folder, command);
+        let terminal = pane.terminal.clone();
+        let splits = Splits::new(pane);
 
         let title = gtk::Label::builder()
             .label("Terminal")
@@ -449,37 +538,57 @@ impl Window {
         label.append(&close);
         close.connect_clicked({
             let this = self.clone();
-            let terminal = terminal.clone();
-            move |_| this.ask_close_tab(&terminal)
-        });
-        // VTE 0.78 wants this read as a "termprop"; the old way still works.
-        #[allow(deprecated)]
-        terminal.connect_window_title_notify({
-            let this = self.clone();
-            let title = title.clone();
-            move |terminal| {
-                let text = title_of(terminal);
-                title.set_label(&text);
-                if this.current().as_ref() == Some(terminal) {
-                    this.window.set_title(Some(&text));
+            let splits = splits.downgrade();
+            move |_| {
+                if let Some(splits) = splits.upgrade() {
+                    this.ask_close_tab(&splits);
                 }
             }
         });
 
-        let pane = Pane::new(terminal.clone());
-        let page = self.notebook.append_page(&pane.overlay, Some(&label));
-        self.notebook.set_tab_reorderable(&pane.overlay, true);
+        let page = self.notebook.append_page(&splits, Some(&label));
+        self.notebook.set_tab_reorderable(&splits, true);
         self.notebook.set_current_page(Some(page));
         terminal.grab_focus();
     }
 
-    fn close_tab(&self, terminal: &Terminal) {
+    /// Makes the current pane two, with a shell in the new one where the old one is. A pane too small for that stays whole.
+    fn split(self: &Rc<Self>, axis: Axis) {
+        let Some(splits) = self.current_tab() else {
+            return;
+        };
+        if !splits.fits(axis) {
+            return;
+        }
+        let pane = self.new_pane(self.current_folder().as_deref(), None);
+        let terminal = pane.terminal.clone();
+        splits.split(axis, pane);
+        terminal.grab_focus();
+        self.retitle(&splits);
+    }
+
+    /// Ends what runs in a pane and takes it away, and its tab with it when it was the only one.
+    fn close_pane(&self, terminal: &Terminal) {
         tab::hang_up(terminal);
-        // Its pane is the page.
-        if let Some(page) = terminal
-            .parent()
-            .and_then(|overlay| self.notebook.page_num(&overlay))
-        {
+        // None once it has been taken away: its shell ends after that.
+        let Some(splits) = splits_of(terminal) else {
+            return;
+        };
+        if !splits.remove(terminal) {
+            self.close_tab(&splits);
+            return;
+        }
+        self.retitle(&splits);
+        if self.current_tab().as_ref() == Some(&splits) {
+            splits.current().grab_focus();
+        }
+    }
+
+    fn close_tab(&self, splits: &Splits) {
+        for terminal in splits.terminals() {
+            tab::hang_up(&terminal);
+        }
+        if let Some(page) = self.notebook.page_num(splits) {
             self.notebook.remove_page(Some(page));
         }
         if self.notebook.n_pages() == 0 {
@@ -512,6 +621,22 @@ impl Window {
                 terminal.search_find_next();
             }
             Err(error) => eprintln!("autark-terminal: search: {error}"),
+        }
+    }
+
+    /// The next match, or the one before, in the current pane.
+    fn find(&self, next: bool) {
+        let Some(terminal) = self.current() else {
+            return;
+        };
+        // The keys may have moved to a pane the search hasn't reached.
+        if terminal.search_get_regex().is_none() {
+            self.search_for(&self.search.text());
+        }
+        if next {
+            terminal.search_find_next();
+        } else {
+            terminal.search_find_previous();
         }
     }
 
@@ -585,11 +710,7 @@ impl Window {
     fn act(self: &Rc<Self>, action: Action) {
         match action {
             Action::NewTab => self.new_tab(self.current_folder().as_deref(), None),
-            Action::CloseTab => {
-                if let Some(terminal) = self.current() {
-                    self.ask_close_tab(&terminal);
-                }
-            }
+            Action::Close => self.ask_close_pane(),
             Action::NewWindow => {
                 if let Some(app) = self.window.application() {
                     Window::new(&app, self.current_folder().as_deref(), None)
@@ -618,13 +739,41 @@ impl Window {
                     self.notebook.set_current_page(Some(page));
                 }
             }
+            Action::Split(axis) => self.split(axis),
+            Action::Focus(toward) => {
+                if let Some(terminal) = self.current_tab().and_then(|tab| tab.neighbour(toward)) {
+                    terminal.grab_focus();
+                }
+            }
+            Action::Resize(toward) => {
+                if let Some(splits) = self.current_tab() {
+                    splits.resize(toward);
+                }
+            }
+            Action::ZoomPane => {
+                if let Some(splits) = self.current_tab() {
+                    splits.toggle_zoom();
+                    splits.current().grab_focus();
+                }
+            }
         }
     }
 }
 
-/// The question before closing, and what it says will end.
-fn question(running: &[String], window: bool) -> (String, String) {
-    let what = if window { "window" } else { "tab" };
+/// What is running in these panes that closing them would end, by name.
+fn running(terminals: &[Terminal]) -> Vec<String> {
+    terminals.iter().filter_map(tab::running).collect()
+}
+
+/// The tab a pane is in.
+fn splits_of(terminal: &Terminal) -> Option<Splits> {
+    terminal
+        .ancestor(Splits::static_type())
+        .and_downcast::<Splits>()
+}
+
+/// The question before closing `what`, and what it says will end.
+fn question(running: &[String], what: &str) -> (String, String) {
     let names = match running {
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
@@ -659,10 +808,10 @@ mod tests {
 
     #[test]
     fn the_question_names_what_would_end() {
-        let one = question(&["htop".to_owned()], true);
+        let one = question(&["htop".to_owned()], "window");
         assert_eq!(one.0, "Close this window?");
         assert_eq!(one.1, "htop is still running in it. Closing ends it.");
-        let two = question(&["vim".to_owned(), "make".to_owned()], false);
+        let two = question(&["vim".to_owned(), "make".to_owned()], "tab");
         assert_eq!(two.0, "Close this tab?");
         assert_eq!(
             two.1,
@@ -688,6 +837,20 @@ mod tests {
         }
     }
 
+    /// The one application of the display tests, which all run on one thread: a second would claim the same path on the bus.
+    fn app() -> gtk::Application {
+        thread_local!(static APP: std::cell::OnceCell<gtk::Application> = const { std::cell::OnceCell::new() });
+        APP.with(|app| {
+            app.get_or_init(|| {
+                let app = gtk::Application::new(None::<&str>, Default::default());
+                app.register(None::<&gio::Cancellable>)
+                    .expect("an application with no ID registers without a bus");
+                app
+            })
+            .clone()
+        })
+    }
+
     fn shell(window: &Window) -> Option<i32> {
         window
             .current()
@@ -698,9 +861,7 @@ mod tests {
     #[gtk::test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn closing_one_of_two_windows_ends_its_shell_and_asks_first_when_a_program_runs() {
-        let app = gtk::Application::new(None::<&str>, Default::default());
-        app.register(None::<&gio::Cancellable>)
-            .expect("an application with no ID registers without a bus");
+        let app = app();
         let first = Window::new(&app, None, None);
         let second = Window::new(&app, None, None);
         first.window.present();
@@ -736,5 +897,112 @@ mod tests {
         second.closing.set(true);
         second.window.close();
         until("sleep ends with the window", || !alive(kept));
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn three_panes_have_their_own_folder_and_size_and_a_busy_one_asks_before_closing() {
+        let app = app();
+        let out =
+            std::env::temp_dir().join(format!("autark-terminal-splits-{}", std::process::id()));
+        std::fs::create_dir_all(out.join("a/b")).expect("folders");
+        let window = Window::new(&app, Some(&out), None);
+        window.window.present();
+        let ready = |terminal: &Terminal| {
+            until("a shell starts", || tab::groups(terminal).is_some());
+        };
+        // What `command` writes, typed at the shell of `terminal`.
+        let ask = |terminal: &Terminal, command: &str, name: &str| {
+            let file = out.join(name);
+            terminal.feed_child(format!("{command} >'{}'\n", file.display()).as_bytes());
+            until(name, || {
+                std::fs::read_to_string(&file).is_ok_and(|text| text.ends_with('\n'))
+            });
+            std::fs::read_to_string(&file)
+                .expect("written")
+                .trim()
+                .to_owned()
+        };
+        let size = |terminal: &Terminal, name: &str| {
+            let text = ask(terminal, "stty size", name);
+            let (rows, columns) = text.split_once(' ').expect("rows and columns");
+            let number = |text: &str| text.parse::<i64>().expect("a number");
+            (number(rows), number(columns))
+        };
+        let settled = || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(400) {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let first = window.current().expect("a pane");
+        ready(&first);
+        settled();
+        let whole = size(&first, "whole");
+        ask(&first, "cd a && pwd", "pwd-first");
+        window.act(Action::Split(Axis::Across));
+        let second = window.current().expect("a pane");
+        ready(&second);
+        assert_eq!(
+            ask(&second, "echo $PWD", "pwd-second"),
+            out.join("a").display().to_string()
+        );
+        ask(&second, "cd b && pwd", "pwd-moved");
+        window.act(Action::Split(Axis::Down));
+        let third = window.current().expect("a pane");
+        ready(&third);
+        assert_eq!(
+            ask(&third, "echo $PWD", "pwd-third"),
+            out.join("a/b").display().to_string()
+        );
+        settled();
+        let sizes = [
+            size(&first, "size-first"),
+            size(&second, "size-second"),
+            size(&third, "size-third"),
+        ];
+        let [left, top, bottom] = sizes;
+        assert_eq!(left.0, whole.0, "the left pane keeps the height: {sizes:?}");
+        assert!(
+            left.1 + top.1 <= whole.1 && left.1 >= whole.1 / 3,
+            "{sizes:?}"
+        );
+        assert_eq!(top.1, bottom.1, "one above the other: {sizes:?}");
+        assert!(
+            top.0 + bottom.0 <= whole.0 && bottom.0 >= whole.0 / 3,
+            "{sizes:?}"
+        );
+
+        // Zoomed, the pane has the tab's size; the others hear nothing of it.
+        window.act(Action::ZoomPane);
+        settled();
+        assert_eq!(size(&third, "size-zoomed"), whole);
+        window.act(Action::ZoomPane);
+        settled();
+        assert_eq!(size(&third, "size-back"), bottom);
+
+        third.feed_child(b"sleep 300\n");
+        until("sleep runs", || {
+            tab::running(&third).as_deref() == Some("sleep")
+        });
+        let dialogs = || gtk::Window::list_toplevels().len();
+        let before = dialogs();
+        window.act(Action::Close);
+        settled();
+        assert_eq!(window.terminals().len(), 3, "closed without asking");
+        assert!(dialogs() > before, "nothing asked");
+
+        // A shell that ends takes its pane with it, and the tab stays.
+        second.feed_child(b"exit\n");
+        until("the pane goes", || window.terminals().len() == 2);
+        assert_eq!(window.notebook.n_pages(), 1);
+        window.closing.set(true);
+        window.window.close();
+        until("sleep ends with the window", || {
+            tab::groups(&third).is_none()
+        });
+        std::fs::remove_dir_all(out).expect("tidied");
     }
 }

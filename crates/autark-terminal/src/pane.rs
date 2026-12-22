@@ -1,4 +1,4 @@
-//! A pane: what a tab's page is. An overlay with the terminal as its child, so that things can be drawn over the
+//! A pane: one terminal of a tab. An overlay with the terminal as its child, so that things can be drawn over the
 //! terminal's rows without the terminal knowing of them.
 
 use std::cell::Cell;
@@ -10,7 +10,7 @@ use gtk::{gio, graphene};
 use vte::{Terminal, TerminalExt};
 
 pub struct Pane {
-    /// The notebook's page. Layers over the terminal are added here.
+    /// What the tab lays out. Layers over the terminal are added here.
     pub overlay: gtk::Overlay,
     pub terminal: Terminal,
 }
@@ -23,11 +23,13 @@ impl Pane {
         Self { overlay, terminal }
     }
 
-    /// The pane that a notebook page is.
-    pub fn of(page: &gtk::Widget) -> Option<Self> {
-        let overlay = page.downcast_ref::<gtk::Overlay>()?.clone();
-        let terminal = overlay.child().and_downcast::<Terminal>()?;
-        Some(Self { overlay, terminal })
+    /// The pane a terminal is in.
+    pub fn of(terminal: &Terminal) -> Option<Self> {
+        let overlay = terminal.parent().and_downcast::<gtk::Overlay>()?;
+        Some(Self {
+            overlay,
+            terminal: terminal.clone(),
+        })
     }
 
     /// Where the top of `row` is, in pixels from the top of the overlay, or None when the row is out of sight or gone from the
