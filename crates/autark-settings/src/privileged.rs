@@ -380,6 +380,92 @@ pub fn prompt_state() -> (Option<String>, bool) {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The last question [`confirm`] asked: its title, and its two buttons for the tests to press.
+    static ASKED: RefCell<Option<(String, gtk::Button, gtk::Button)>> = const { RefCell::new(None) };
+}
+
+/// In tests: the question asked since the last call, as `(title, ok, cancel)`.
+#[cfg(test)]
+pub fn take_question() -> Option<(String, gtk::Button, gtk::Button)> {
+    ASKED.with_borrow_mut(Option::take)
+}
+
+/// Asks before something is removed: `go` runs only when `ok` is pressed. Cancel, Escape and closing the window leave
+/// everything as it was. It asks whether or not a password is remembered.
+pub fn confirm(
+    from: &impl IsA<gtk::Widget>,
+    title: &str,
+    body: &str,
+    ok: &str,
+    go: impl FnOnce() + 'static,
+) {
+    let parent = from.root().and_downcast::<gtk::Window>();
+    let window = gtk::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .default_width(420)
+        .build();
+    window.set_transient_for(parent.as_ref());
+    window.set_application(parent.and_then(|parent| parent.application()).as_ref());
+    window.add_css_class("settings");
+    window.add_css_class("dialog");
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    column.add_css_class("page");
+    let heading = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    heading.add_css_class("title");
+    column.append(&heading);
+    column.append(&ui::note(body));
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let close = {
+        let window = window.downgrade();
+        move || {
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+        }
+    };
+    // First, so it has the focus: Enter straight away removes nothing.
+    let cancel = ui::button("Cancel", {
+        let close = close.clone();
+        move |_| close()
+    });
+    buttons.append(&cancel);
+    let go = Cell::new(Some(go));
+    let ok = ui::button(ok, move |_| {
+        if let Some(go) = go.take() {
+            close();
+            go();
+        }
+    });
+    ok.add_css_class("danger");
+    buttons.append(&ok);
+    column.append(&buttons);
+    window.set_child(Some(&column));
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed({
+        let window = window.downgrade();
+        move |_, key, _, _| match (key, window.upgrade()) {
+            (gtk::gdk::Key::Escape, Some(window)) => {
+                window.close();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(keys);
+    #[cfg(test)]
+    ASKED.with_borrow_mut(|asked| *asked = Some((title.to_owned(), ok.clone(), cancel.clone())));
+    window.present();
+}
+
 /// The dialog itself: `answered` gets each password typed (with the dialog, to close or say it was wrong), or
 /// nothing once when it's cancelled or closed.
 fn prompt(
@@ -485,6 +571,30 @@ fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_removal_happens_only_when_the_question_is_answered_with_it() {
+        gtk::init().expect("a display");
+        let here = ui::note("");
+        let gone = Rc::new(Cell::new(0));
+        let ask = |gone: &Rc<Cell<i32>>| {
+            let gone = gone.clone();
+            confirm(&here, "Forget it?", "It goes.", "Forget", move || {
+                gone.set(gone.get() + 1)
+            });
+            take_question().expect("a question")
+        };
+        let (title, ok, cancel) = ask(&gone);
+        assert_eq!((title.as_str(), gone.get()), ("Forget it?", 0));
+        cancel.emit_clicked();
+        ok.emit_clicked();
+        assert_eq!(gone.get(), 1, "a second press of the same question");
+        let (_, ok, _) = ask(&gone);
+        ok.emit_clicked();
+        ok.emit_clicked();
+        assert_eq!(gone.get(), 2, "once each");
+    }
 
     #[test]
     #[ignore = "needs a Wayland display"]

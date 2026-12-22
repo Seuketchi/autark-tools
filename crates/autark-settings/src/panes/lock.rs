@@ -283,25 +283,7 @@ impl Fingerprints {
         };
         ui::clear(&self.group);
         for finger in &enrolled {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            line.append(&glyph(20));
-            let name = label(finger);
-            let text = gtk::Label::new(Some(&name));
-            text.add_css_class("row-label");
-            text.set_xalign(0.0);
-            text.set_hexpand(true);
-            line.append(&text);
-            let fingerprints = self.clone();
-            let finger = finger.clone();
-            let delete = ui::button("Delete", move |_| {
-                let (fingerprints, finger) = (fingerprints.clone(), finger.clone());
-                glib::spawn_future_local(async move { fingerprints.delete(&finger).await });
-            });
-            delete.add_css_class("danger");
-            delete.update_property(&[gtk::accessible::Property::Label(&format!("Delete {name}"))]);
-            line.append(&delete);
-            self.group.append(&line);
+            self.group.append(&self.finger_row(finger));
         }
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
         ui::mark_row(&line);
@@ -320,6 +302,38 @@ impl Fingerprints {
         line.append(&add);
         line.append(&ui::note("Up to 10, read by fprintd"));
         self.group.append(&line);
+    }
+
+    /// An enrolled finger, with its Delete button.
+    fn finger_row(self: &Rc<Self>, finger: &str) -> gtk::Box {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
+        ui::mark_row(&line);
+        line.append(&glyph(20));
+        let name = label(finger);
+        let text = gtk::Label::new(Some(&name));
+        text.add_css_class("row-label");
+        text.set_xalign(0.0);
+        text.set_hexpand(true);
+        line.append(&text);
+        let fingerprints = self.clone();
+        let finger = finger.to_owned();
+        let called = name.clone();
+        let delete = ui::button("Delete", move |button| {
+            let (fingerprints, finger) = (fingerprints.clone(), finger.clone());
+            privileged::confirm(
+                button,
+                &format!("Delete {called}?"),
+                "That finger no longer unlocks the screen or sudo. You can add it again.",
+                "Delete",
+                move || {
+                    glib::spawn_future_local(async move { fingerprints.delete(&finger).await });
+                },
+            );
+        });
+        delete.add_css_class("danger");
+        delete.update_property(&[gtk::accessible::Property::Label(&format!("Delete {name}"))]);
+        line.append(&delete);
+        line
     }
 
     fn report(&self, error: Option<String>) {
@@ -624,5 +638,26 @@ mod tests {
     fn fingers_are_named() {
         assert_eq!(label("left-thumb"), "Left thumb");
         assert_eq!(label("some-new-finger"), "some new finger");
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn deleting_a_fingerprint_asks_first() {
+        gtk::init().expect("a display");
+        let fingerprints = Rc::new(Fingerprints {
+            group: ui::group(),
+            status: ui::note(""),
+            device: RefCell::default(),
+            user: "someone".to_owned(),
+            enrolling: RefCell::default(),
+            stage: Rc::default(),
+        });
+        let row = fingerprints.finger_row("left-thumb");
+        row.last_child()
+            .and_downcast::<gtk::Button>()
+            .expect("Delete")
+            .emit_clicked();
+        let (title, ..) = crate::privileged::take_question().expect("a question");
+        assert_eq!(title, "Delete Left thumb?");
     }
 }

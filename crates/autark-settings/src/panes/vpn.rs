@@ -15,7 +15,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use zeroize::Zeroizing;
 
-use crate::ui;
+use crate::{privileged, ui};
 
 struct Vpn {
     home: PathBuf,
@@ -232,12 +232,21 @@ impl Vpn {
                 if profile.login_saved {
                     let forget = ui::button("Forget", {
                         let (weak, name) = (Rc::downgrade(self), profile.name.clone());
-                        move |_| {
-                            if let Some(vpn) = weak.upgrade() {
-                                let forgot = client::forget_login(&vpn.home, &name);
-                                vpn.say(forgot.err());
-                                vpn.render();
-                            }
+                        move |button: &gtk::Button| {
+                            let (weak, name) = (weak.clone(), name.clone());
+                            privileged::confirm(
+                                button,
+                                &format!("Forget the login for {name}?"),
+                                "The saved name and password are removed. You're asked for them when you next connect.",
+                                "Forget",
+                                move || {
+                                    if let Some(vpn) = weak.upgrade() {
+                                        let forgot = client::forget_login(&vpn.home, &name);
+                                        vpn.say(forgot.err());
+                                        vpn.render();
+                                    }
+                                },
+                            );
                         }
                     });
                     forget.set_widget_name(&format!("forget:{}", profile.name));
