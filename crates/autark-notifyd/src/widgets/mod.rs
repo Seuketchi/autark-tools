@@ -3,6 +3,7 @@
 
 mod battery;
 mod clock;
+mod manor;
 mod note;
 mod resources;
 mod settings;
@@ -31,11 +32,14 @@ pub struct Sources {
     feed: Shared<Feed>,
     note: Rc<note::Source>,
     weather: Shared<Option<weather::Weather>>,
+    manor: manor::Feed,
     settings: Shared<Settings>,
     location: Option<Location>,
     /// Dropped to stop what runs while the widgets are shown.
     showing: RefCell<Option<async_channel::Sender<()>>>,
     weather_fetched: Cell<Option<Instant>>,
+    /// Dropped to stop watching the manor, which is what has the wall read.
+    manor_watch: RefCell<Option<async_channel::Sender<()>>>,
     _watch: RefCell<Option<autark_common::watch::Watch>>,
     me: Weak<Sources>,
 }
@@ -48,10 +52,12 @@ impl Sources {
             feed: Shared::new(Feed::Waiting),
             note: note::Source::new(config.note.clone()),
             weather: Shared::new(None),
+            manor: Shared::new(None),
             settings: Shared::new(Settings::load()),
             location: config.weather.clone(),
             showing: RefCell::default(),
             weather_fetched: Cell::new(None),
+            manor_watch: RefCell::default(),
             _watch: RefCell::default(),
             me: me.clone(),
         });
@@ -63,11 +69,31 @@ impl Sources {
                     let settings = Settings::load();
                     if settings != sources.settings.get() {
                         sources.settings.set(settings);
+                        sources.update_manor();
                     }
                 }
             },
         ));
+        manor::install_icons();
+        sources.update_manor();
         sources
+    }
+
+    /// Watches the manor while one of its cards can be on screen, in the centre or on the desktop, and not otherwise.
+    fn update_manor(&self) {
+        let settings = self.settings.get();
+        let on_screen = self.showing.borrow().is_some() || settings.desktop;
+        let wanted = on_screen
+            && manor::Kind::ALL
+                .iter()
+                .any(|kind| settings.shows(kind.key()));
+        if !wanted {
+            self.manor_watch.take();
+        } else if self.manor_watch.borrow().is_none() {
+            let (stop, stopped) = async_channel::bounded(1);
+            *self.manor_watch.borrow_mut() = Some(stop);
+            glib::spawn_future_local(manor::follow(self.manor.clone(), stopped));
+        }
     }
 
     /// Starts or stops reading for the centre's Widgets view.
@@ -75,6 +101,7 @@ impl Sources {
         if !shown {
             // Closing the channel ends every loop waiting on it.
             self.showing.take();
+            self.update_manor();
             return;
         }
         if self.showing.borrow().is_some() {
@@ -82,6 +109,7 @@ impl Sources {
         }
         let (stop, stopped) = async_channel::bounded(1);
         *self.showing.borrow_mut() = Some(stop);
+        self.update_manor();
         self.now.set(clock::local_now());
         self.note.reload();
         self.update_weather();
@@ -149,6 +177,7 @@ impl Sources {
         change(&mut settings);
         settings.save();
         self.settings.set(settings);
+        self.update_manor();
     }
 }
 
@@ -212,6 +241,12 @@ pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
     page.add_css_class("widgets");
     page.append(&clock);
+    page.append(&manor::column(
+        &manor::Kind::ALL,
+        &sources.manor,
+        &sources.now,
+        settings,
+    ));
     page.append(&pair);
     page.append(&weather);
     page.append(&note);
@@ -263,6 +298,7 @@ fn edit_popover(sources: &Rc<Sources>) -> gtk::Popover {
             .active(active)
             .valign(gtk::Align::Center)
             .build();
+        manor::speak(&switch, name);
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         line.add_css_class("edit-row");
         line.append(&label);
@@ -275,19 +311,26 @@ fn edit_popover(sources: &Rc<Sources>) -> gtk::Popover {
         });
         (line, switch)
     };
+    let toggle = |kind: &'static str| -> OnSwitch {
+        Box::new(move |sources, on| {
+            sources.change_settings(|settings| {
+                settings.hidden.retain(|hidden| hidden != kind);
+                if !on {
+                    settings.hidden.push(kind.to_owned());
+                }
+            })
+        })
+    };
     for (kind, name) in settings::KINDS {
-        let (line, _) = row(
-            name,
-            settings.shows(kind),
-            Box::new(move |sources, on| {
-                sources.change_settings(|settings| {
-                    settings.hidden.retain(|hidden| hidden != kind);
-                    if !on {
-                        settings.hidden.push(kind.to_owned());
-                    }
-                })
-            }),
-        );
+        let (line, _) = row(name, settings.shows(kind), toggle(kind));
+        list.append(&line);
+    }
+    for kind in manor::Kind::ALL {
+        let (line, _) = row(kind.name(), settings.shows(kind.key()), toggle(kind.key()));
+        // With no manor account there is nothing to switch.
+        sources.manor.watch(&line, |line, snapshot| {
+            line.set_visible(manor::has_account(snapshot.as_ref()));
+        });
         list.append(&line);
     }
     let (weather, switch) = row(
@@ -319,7 +362,8 @@ fn edit_popover(sources: &Rc<Sources>) -> gtk::Popover {
     popover
 }
 
-/// The desktop layer: the clock and the pinned note at the top left, under every window.
+/// The desktop layer: the clock and the pinned note at the top left, under every window, and the manor's cards in
+/// two columns beside them: in one they would not fit a screen.
 pub fn desktop(app: &gtk::Application, sources: &Rc<Sources>) -> gtk::ApplicationWindow {
     let window = gtk::ApplicationWindow::new(app);
     window.init_layer_shell();
@@ -345,12 +389,49 @@ pub fn desktop(app: &gtk::Application, sources: &Rc<Sources>) -> gtk::Applicatio
     });
     let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
     column.set_size_request(344, -1);
+    column.set_valign(gtk::Align::Start);
     column.append(&clock);
     column.append(&note);
-    window.set_child(Some(&column));
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    columns.append(&column);
+    use manor::Kind;
+    for kinds in [
+        &[Kind::ComingUp, Kind::Chores, Kind::Fridge, Kind::Power][..],
+        &[Kind::Meal, Kind::Groceries][..],
+    ] {
+        let cards = manor::column(kinds, &sources.manor, &sources.now, settings);
+        cards.set_size_request(344, -1);
+        cards.set_valign(gtk::Align::Start);
+        columns.append(&cards);
+    }
+    window.set_child(Some(&columns));
 
-    show_while(&window, settings, &sources.note.note, |settings, note| {
-        settings.desktop && (settings.shows("clock") || (settings.shows("note") && note.is_some()))
-    });
+    // Looked at again whenever the settings, the note or the manor change.
+    let shows = {
+        let (window, settings, note, feed) = (
+            window.downgrade(),
+            settings.clone(),
+            sources.note.note.clone(),
+            sources.manor.clone(),
+        );
+        Rc::new(move || {
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let manor = feed.with(|snapshot| manor::has_account(snapshot.as_ref()));
+            let visible = settings.with(|settings| {
+                settings.desktop
+                    && (settings.shows("clock")
+                        || (settings.shows("note") && note.with(|note| note.is_some()))
+                        || (manor && Kind::ALL.iter().any(|kind| settings.shows(kind.key()))))
+            });
+            window.set_visible(visible);
+        })
+    };
+    let again = shows.clone();
+    settings.watch(&window, move |_, _| again());
+    let again = shows.clone();
+    sources.note.note.watch(&window, move |_, _| again());
+    sources.manor.watch(&window, move |_, _| shows());
     window
 }
