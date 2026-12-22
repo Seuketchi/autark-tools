@@ -1053,7 +1053,7 @@ struct State {
     /// Whether the compositor has said yet what is on the clipboard.
     seen: bool,
     /// Whether the selection was made in a password manager's window.
-    private: bool,
+    private: Private,
     /// The number of a selection that emptied, until the main loop is told (see `State::tell_emptied`).
     emptied: Option<u64>,
 }
@@ -1075,6 +1075,44 @@ impl State {
         };
         if let Some(sender) = &self.sender {
             sender.send(change);
+        }
+    }
+}
+
+/// Whether the selection is private (see [`PASSWORD_MANAGERS`]). While it is, there is also an empty file that says so
+/// (see [`private_file`]): a launcher that starts finds the copy still there, but not which window it was made in. It
+/// takes what is on the clipboard then for the same copy. If something else was copied while no launcher ran, that one
+/// is left out for nothing, which is better than keeping a password.
+#[derive(Default)]
+struct Private {
+    file: Option<PathBuf>,
+    now: bool,
+}
+
+impl Private {
+    /// As the launcher before this one left it.
+    fn open(file: Option<PathBuf>) -> Self {
+        let now = file
+            .as_deref()
+            .is_some_and(|file| std::fs::symlink_metadata(file).is_ok());
+        Self { file, now }
+    }
+
+    /// There is another selection, or none.
+    fn set(&mut self, private: bool) {
+        if std::mem::replace(&mut self.now, private) == private {
+            return;
+        }
+        let Some(file) = &self.file else {
+            return;
+        };
+        let done = if private {
+            write_runtime(file, b"")
+        } else {
+            std::fs::remove_file(file)
+        };
+        if let Err(error) = done {
+            eprintln!("launcher: {}: {error}", file.display());
         }
     }
 }
@@ -1285,24 +1323,37 @@ impl Held {
     pub fn kept(&mut self, id: String) {
         if self.own
             && let Some(file) = &self.file
+            && let Err(error) = write_runtime(file, id.as_bytes())
         {
-            let written = file
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| write_private(file, id.as_bytes()));
-            if let Err(error) = written {
-                eprintln!("launcher: {}: {error}", file.display());
-            }
+            eprintln!("launcher: {}: {error}", file.display());
         }
         self.current = Some(id);
     }
 }
 
-/// Where [`Held`] keeps the id: `$XDG_RUNTIME_DIR/autark/clipboard-held`, in memory and gone after logout.
-pub fn held_file() -> Option<PathBuf> {
+/// A file in `$XDG_RUNTIME_DIR/autark`, in memory and gone after logout.
+fn runtime_file(name: &str) -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|dir| !dir.is_empty())
-        .map(|dir| PathBuf::from(dir).join("autark/clipboard-held"))
+        .map(|dir| PathBuf::from(dir).join("autark").join(name))
+}
+
+/// Writes a [`runtime_file`], at mode 0600.
+fn write_runtime(file: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_private(file, data)
+}
+
+/// Where [`Held`] keeps the id.
+pub fn held_file() -> Option<PathBuf> {
+    runtime_file("clipboard-held")
+}
+
+/// The file that is there while the selection is [`Private`].
+fn private_file() -> Option<PathBuf> {
+    runtime_file("clipboard-private")
 }
 
 /// What a thread has to hand over to the main loop, with a wake-up that is sent only when the main loop is not
@@ -1401,7 +1452,7 @@ impl Dispatch<wl_callback::WlCallback, Mutex<Option<Question>>> for State {
         _: &QueueHandle<Self>,
     ) {
         if let Some(answer) = question.lock().ok().and_then(|mut question| question.take()) {
-            answer(state.generation.load(Ordering::SeqCst), state.private);
+            answer(state.generation.load(Ordering::SeqCst), state.private.now);
         }
     }
 }
@@ -1439,6 +1490,7 @@ fn run(sender: Handoff, paused: Arc<AtomicBool>, selection: &Selection) -> Resul
     let mut state = State {
         sender: Some(sender),
         paused,
+        private: Private::open(private_file()),
         ..State::default()
     };
     queue
@@ -1782,15 +1834,15 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
         match event {
             zwlr_data_control_device_v1::Event::Selection { id: Some(offer) } => {
                 state.tell_emptied();
-                state.seen = true;
+                let first = !std::mem::replace(&mut state.seen, true);
                 let types = offer
                     .data::<Types>()
                     .and_then(|types| types.lock().ok().map(|types| types.clone()))
                     .unwrap_or_default();
                 let own = types.iter().any(|offered| offered == OWN_TYPE);
                 // What the launcher offers is from the history, whatever window is active.
-                let private = state.windows.copied() && !own;
-                state.private = private;
+                let private = (state.windows.copied() || first && state.private.now) && !own;
+                state.private.set(private);
                 let generation = state.generation.clone();
                 let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
                 let started = if own {
@@ -1816,7 +1868,7 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
             // The clipboard was emptied: reads of the copy before it are out of date.
             zwlr_data_control_device_v1::Event::Selection { id: None } => {
                 state.tell_emptied();
-                state.private = false;
+                state.private.set(false);
                 state.emptied = Some(state.generation.fetch_add(1, Ordering::SeqCst) + 1);
             }
             // A primary-selection offer (what's selected, not copied) isn't history.
@@ -3058,6 +3110,28 @@ mod tests {
         ] {
             assert!(copied_in(manager), "{manager}");
         }
+    }
+
+    #[test]
+    fn a_restarted_launcher_knows_that_the_selection_is_private() {
+        let dir = Dir::new();
+        let file = dir.0.join("run/clipboard-private");
+        let left = || Private::open(Some(file.clone())).now;
+        let mut private = Private::open(Some(file.clone()));
+        assert!(!private.now, "nothing was left behind");
+        private.set(true);
+        assert!(left());
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "it says no more than that");
+        private.set(true);
+        assert!(left(), "another one");
+        // Taken up by the next launcher, and gone with the copy.
+        let mut next = Private::open(Some(file.clone()));
+        next.set(true);
+        assert!(left());
+        next.set(false);
+        assert!(!left());
+        assert!(!file.exists());
     }
 
     #[test]

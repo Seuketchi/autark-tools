@@ -185,6 +185,23 @@ sleep 61
 kill "$APP"
 sleep 2
 check "d: and goes with it, however old" "" "$(paste)"
+app_copies bitwarden2 "a secret from before the restart"
+foot --app-id other sleep 100 2> /dev/null &
+OTHER=$!
+session_wait_view other > /dev/null
+sleep 1.5
+stop_launcher
+launcher
+sleep 1
+check "d: a password manager's copy is not kept by a launcher that starts later" no "$(history_has "a secret from before")"
+"$HOME/.local/bin/clipsend" --on-change < /dev/null
+check "d: nor sent" 0 "$(sent | grep -c "$(printf 'a secret from before the restart' | sum)")"
+kill "$APP"
+sleep 2
+check "d: nor put back when the password manager closes" "" "$(paste)"
+echo -n "ordinary again" | wl-copy
+check "d: the next copy is kept as ever" yes "$(until_is yes history_has "ordinary again")"
+kill "$OTHER"
 wl-copy --foreground --type x-autark-secret <<< "marked secret" & MARKED=$!
 sleep 1
 kill "$MARKED"
