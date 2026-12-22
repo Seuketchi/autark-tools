@@ -583,11 +583,15 @@ impl Summary {
 /// The id a player gives when there is no track: not one to seek in.
 const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
-/// Where a seek in the track `track_id` to `to_us` goes, kept within the track: nowhere when another track is shown by
-/// now, or the one shown cannot be moved.
+/// How far short of the end a seek stops: many players go to the next track when told to be at the very end.
+const SEEK_END_MARGIN_US: i64 = 1_000_000;
+
+/// Where a seek in the track `track_id` to `to_us` goes, kept within the track and short of its end: nowhere when
+/// another track is shown by now, or the one shown cannot be moved.
 pub fn seek_position(summary: &Summary, track_id: &str, to_us: i64) -> Option<i64> {
     let length = summary.length_us?;
-    (summary.seekable() && summary.track_id == track_id).then(|| to_us.clamp(0, length))
+    (summary.seekable() && summary.track_id == track_id)
+        .then(|| to_us.clamp(0, (length - SEEK_END_MARGIN_US).max(0)))
 }
 
 /// `1:23`, and `1:02:03` from an hour up.
@@ -1450,7 +1454,14 @@ mod tests {
         assert_eq!((s.track_id.as_str(), s.can_seek), ("/t/1", true));
         assert_eq!(seek_position(&s, "/t/1", 50_000_000), Some(50_000_000));
         assert_eq!(seek_position(&s, "/t/1", -5), Some(0));
-        assert_eq!(seek_position(&s, "/t/1", i64::MAX), Some(200_000_000));
+        assert_eq!(
+            seek_position(&s, "/t/1", i64::MAX),
+            Some(199_000_000),
+            "not the very end"
+        );
+        let mut short = s.clone();
+        short.length_us = Some(500_000);
+        assert_eq!(seek_position(&short, "/t/1", 400_000), Some(0));
         assert_eq!(seek_position(&s, "/t/2", 5), None, "another track by now");
 
         let not = |change: fn(&mut Summary)| {
@@ -1503,11 +1514,18 @@ mod tests {
         use futures_util::future::{Either, select};
 
         const NAME: &str = "org.mpris.MediaPlayer2.fake";
-        let mut child = std::process::Command::new("dbus-daemon")
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon");
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: no dbus-daemon to run a private bus with");
+                return;
+            }
+            Err(err) => panic!("dbus-daemon: {err}"),
+        };
         let mut address = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut address)
@@ -1537,17 +1555,17 @@ mod tests {
                 events,
                 volume_asks: Rc::default(),
             };
-            // A drag begun on a track that is gone sends nothing; past the end stops at the end.
+            // A drag begun on a track that is gone sends nothing; past the end stops short of it.
             hub.seek("/t/0", 1_000_000);
             hub.seek("/t/1", 999_000_000);
             assert_eq!(
                 heard.recv().await.unwrap(),
-                ("/t/1".to_owned(), 200_000_000)
+                ("/t/1".to_owned(), 199_000_000)
             );
             let Event::Position { owner, us } = told.recv().await.unwrap() else {
                 panic!("the position was not read again");
             };
-            assert_eq!((owner.as_str(), us), (":1.1", 199_999_999));
+            assert_eq!((owner.as_str(), us), (":1.1", 198_999_999));
             assert!(heard.is_empty(), "one seek only");
         };
         context

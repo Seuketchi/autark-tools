@@ -34,8 +34,11 @@ pub struct Page {
     seek: gtk::Scale,
     /// Where the listener dragged the slider to, until the player has had time to get there.
     seeking: RefCell<Option<Seeking>>,
-    /// Counts the moves of the slider: only the last of a drag is sent.
-    seeks: Cell<u64>,
+    /// The one timer of a drag, armed again by each move: it sends where the slider rests, then lets it go.
+    seek_timer: RefCell<Option<glib::SourceId>>,
+    /// The track the drag now going on began on, and whether the pointer is down on the slider.
+    drag: RefCell<Option<DragStart>>,
+    held: Cell<bool>,
     /// The player chosen in the menu, by its bus name; none is "Automatic". The same choice [`Hub::pick`] was told.
     chosen: RefCell<Option<String>>,
     position: gtk::Label,
@@ -89,8 +92,36 @@ pub struct Page {
     timer: RefCell<Option<glib::SourceId>>,
 }
 
+/// The track a drag of the seek slider began on, and its player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DragStart {
+    bus: String,
+    track: String,
+}
+
+impl DragStart {
+    fn of(shown: &Summary) -> DragStart {
+        DragStart {
+            bus: shown.bus.clone(),
+            track: shown.track_id.clone(),
+        }
+    }
+}
+
+/// Where a move of the slider seeks: nowhere when the track shown is no longer the one the drag began on.
+fn drag_target(start: &DragStart, shown: &Summary, seconds: f64) -> Option<Seeking> {
+    if *start != DragStart::of(shown) {
+        return None;
+    }
+    let to_us = mpris::seek_position(shown, &start.track, (seconds * 1e6) as i64)?;
+    Some(Seeking {
+        track: start.track.clone(),
+        to_us,
+    })
+}
+
 /// A move of the seek slider: in which track, and to where.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Seeking {
     track: String,
     to_us: i64,
@@ -603,7 +634,9 @@ impl Page {
             progress,
             seek,
             seeking: RefCell::default(),
-            seeks: Cell::new(0),
+            seek_timer: RefCell::default(),
+            drag: RefCell::default(),
+            held: Cell::new(false),
             chosen: RefCell::default(),
             position,
             remaining,
@@ -669,14 +702,49 @@ impl Page {
                 glib::Propagation::Proceed
             }
         });
-        // As for the volume: `change-value` is only ever the listener's move.
+        // As for the volume: `change-value` is only ever the listener's move. A move that seeks nothing does not move
+        // the slider either.
         page.seek.connect_change_value({
             let page = Rc::downgrade(&page);
-            move |_, _, seconds| {
+            move |_, scroll, seconds| {
+                if page
+                    .upgrade()
+                    .is_some_and(|page| page.drag_seek(scroll, seconds))
+                {
+                    glib::Propagation::Proceed
+                } else {
+                    glib::Propagation::Stop
+                }
+            }
+        });
+        // The press and the release, as they come: the slider's own gestures claim the pointer, so a gesture beside
+        // them would not hear the release.
+        let pointer = gtk::EventControllerLegacy::new();
+        pointer.set_propagation_phase(gtk::PropagationPhase::Capture);
+        pointer.connect_event({
+            let page = Rc::downgrade(&page);
+            move |_, event| {
+                use gtk::gdk::EventType;
                 if let Some(page) = page.upgrade() {
-                    page.drag_seek(seconds);
+                    match event.event_type() {
+                        EventType::ButtonPress | EventType::TouchBegin => page.press_seek(),
+                        EventType::ButtonRelease
+                        | EventType::TouchEnd
+                        | EventType::TouchCancel
+                        | EventType::GrabBroken => page.release_seek(),
+                        _ => {}
+                    }
                 }
                 glib::Propagation::Proceed
+            }
+        });
+        page.seek.add_controller(pointer);
+        page.seek.connect_unmap({
+            let page = Rc::downgrade(&page);
+            move |_| {
+                if let Some(page) = page.upgrade() {
+                    page.release_seek();
+                }
             }
         });
         page.none_button.connect_clicked({
@@ -777,42 +845,85 @@ impl Page {
         }
     }
 
-    /// The listener moved the seek slider: the times follow at once, and the player is told when the slider rests.
-    fn drag_seek(self: &Rc<Self>, seconds: f64) {
-        let seeking = {
-            let shown = self.shown.borrow();
-            mpris::seek_position(&shown, &shown.track_id, (seconds * 1e6) as i64).map(|to_us| {
-                Seeking {
-                    track: shown.track_id.clone(),
-                    to_us,
-                }
-            })
-        };
-        if seeking.is_none() {
+    /// The pointer went down on the seek slider: the drag is of the track shown now.
+    fn press_seek(&self) {
+        self.held.set(true);
+        *self.drag.borrow_mut() = Some(DragStart::of(&self.shown.borrow()));
+    }
+
+    /// The pointer let go. The drag is forgotten after this event, which the slider still has to see.
+    fn release_seek(self: &Rc<Self>) {
+        if !self.held.replace(false) {
             return;
         }
-        *self.seeking.borrow_mut() = seeking;
-        let serial = self.seeks.get() + 1;
-        self.seeks.set(serial);
-        self.tick();
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(SEEK_SEND_AFTER, move || {
-            let Some(page) = weak.upgrade() else { return };
-            let seeking = page.seeking.borrow().clone();
-            if page.seeks.get() == serial
-                && let Some(seeking) = seeking
+        glib::idle_add_local_once(move || {
+            if let Some(page) = weak.upgrade()
+                && !page.held.get()
             {
+                page.drag.take();
+            }
+        });
+    }
+
+    /// The listener moved the seek slider: the times follow at once, and the player is told when the slider rests. False
+    /// when the move seeks nothing.
+    fn drag_seek(self: &Rc<Self>, scroll: gtk::ScrollType, seconds: f64) -> bool {
+        let seeking = {
+            let shown = self.shown.borrow();
+            // A pointer's drag stays with the track it began on (seen at the press, or else at its first move); a key or
+            // a step is for the track shown.
+            let start = if self.held.get() || scroll == gtk::ScrollType::Jump {
+                self.drag
+                    .borrow_mut()
+                    .get_or_insert_with(|| DragStart::of(&shown))
+                    .clone()
+            } else {
+                DragStart::of(&shown)
+            };
+            drag_target(&start, &shown, seconds)
+        };
+        if seeking.is_none() {
+            return false;
+        }
+        *self.seeking.borrow_mut() = seeking;
+        self.tick();
+        self.arm_seek_send();
+        true
+    }
+
+    /// Sends the slider's position once it has rested; a move before then starts the wait again.
+    fn arm_seek_send(self: &Rc<Self>) {
+        if let Some(timer) = self.seek_timer.take() {
+            timer.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(SEEK_SEND_AFTER, move || {
+            let Some(page) = weak.upgrade() else { return };
+            // This timer is over: its id must not be removed again.
+            page.seek_timer.take();
+            let seeking = page.seeking.borrow().clone();
+            if let Some(seeking) = seeking {
                 page.hub.seek(&seeking.track, seeking.to_us);
             }
+            page.arm_seek_settle();
         });
+        self.seek_timer.replace(Some(timer));
+    }
+
+    /// After a seek was sent: the slider follows the clock again, and a drag that was let go of is over.
+    fn arm_seek_settle(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(SEEK_SETTLE_AFTER, move || {
+        let timer = glib::timeout_add_local_once(SEEK_SETTLE_AFTER - SEEK_SEND_AFTER, move || {
             let Some(page) = weak.upgrade() else { return };
-            if page.seeks.get() == serial {
-                page.seeking.take();
-                page.tick();
+            page.seek_timer.take();
+            page.seeking.take();
+            if !page.held.get() {
+                page.drag.take();
             }
+            page.tick();
         });
+        self.seek_timer.replace(Some(timer));
     }
 
     /// The slider where the track can be moved, else the plain bar. A move meant for another track is dropped.
@@ -1334,6 +1445,34 @@ mod tests {
         assert_eq!(source_text(&s), "Player");
         s.identity.clear();
         assert_eq!(source_text(&s), "Music");
+    }
+
+    #[test]
+    fn mpris_a_drag_that_began_on_one_track_does_not_seek_the_next() {
+        let track = |bus: &str, id: &str| Summary {
+            bus: bus.into(),
+            track_id: id.into(),
+            length_us: Some(200_000_000),
+            can_control: true,
+            can_seek: true,
+            ..summary(true)
+        };
+        let a = track("a", "/t/a");
+        let start = DragStart::of(&a);
+        assert_eq!(
+            drag_target(&start, &a, 50.0),
+            Some(Seeking {
+                track: "/t/a".into(),
+                to_us: 50_000_000
+            })
+        );
+        // The song ends under the pointer: the rest of the drag is for nothing.
+        let b = track("a", "/t/b");
+        assert_eq!(drag_target(&start, &b, 190.0), None);
+        // Another player with a track of the same id is another track too.
+        assert_eq!(drag_target(&start, &track("b", "/t/a"), 50.0), None);
+        // A new drag, or a key, starts from what is shown.
+        assert!(drag_target(&DragStart::of(&b), &b, 5.0).is_some());
     }
 
     #[test]

@@ -32,8 +32,9 @@ A button with nothing behind it is hidden, not drawn dead.
   Island's sign follow the same choice. "Automatic", the first line of the menu and the start, shows the player that
   plays. When the chosen one leaves, the player that plays is shown again. Nothing is remembered between runs.
 - **A seek is sent when the slider rests** (150 ms), not for every pixel of a drag; the times follow the slider at once.
-  It names the track it was meant for, so one dragged across a track change is dropped or starts over on the new track.
-  The position is then read once, as not every player says `Seeked`. Arrow keys move 5 s, the page keys 30 s.
+  A drag stays with the track it began on: when the track changes under the pointer, the rest of the drag seeks nothing.
+  A seek stops a second short of the end, so a drag to the end does not skip the track. The position is then read once,
+  as not every player says `Seeked`. Arrow keys move 5 s, the page keys 30 s.
 - **The output picker hides with one output.** PipeWire's list is watched only after the page has been shown once.
 - **Menus are surfaces of their own**, so while one is open the page sends `PageEvent::Hold(true)` and the Island does not
   close itself four seconds after the pointer left the card. (`pages/mod.rs`: the Now Playing adapter now passes the page
