@@ -1,0 +1,59 @@
+{
+ "menu": [
+  [
+   "Sun",
+   "Porridge",
+   "Sandwich",
+   "Soup Sun"
+  ],
+  [
+   "Mon",
+   "Porridge",
+   "Sandwich",
+   "Soup Mon"
+  ],
+  [
+   "Tue",
+   "Porridge",
+   "Sandwich",
+   "Soup Tue"
+  ],
+  [
+   "Wed",
+   "Porridge",
+   "Sandwich",
+   "Soup Wed"
+  ],
+  [
+   "Thu",
+   "Porridge",
+   "Sandwich",
+   "Soup Thu"
+  ],
+  [
+   "Fri",
+   "Porridge",
+   "Sandwich",
+   "Soup Fri"
+  ],
+  [
+   "Sat",
+   "Porridge",
+   "Sandwich",
+   "Soup Sat"
+  ]
+ ],
+ "batch": [
+  "private-batch"
+ ],
+ "market": {
+  "Sunday": [
+   [
+    "private-item",
+    987654.25,
+    "1 kg"
+   ]
+  ]
+ },
+ "budget": 987654.25
+}
