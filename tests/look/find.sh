@@ -69,7 +69,9 @@ shot() {
 
 session_run autark-terminal "$HOME"
 session_wait_view org.autark.Terminal || fail "no window"
-sleep 1
+# Listed is not yet taking keys, and on a busy machine a Ctrl+Shift+F sent too soon is lost: what follows would be typed
+# into the shell.
+sleep 4
 
 keys '<ctrl> <shift> KEY_F'
 wf type needle
