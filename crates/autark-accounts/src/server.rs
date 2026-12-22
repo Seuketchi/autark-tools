@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use futures_util::lock::Mutex as AsyncMutex;
 use serde_json::Value;
 use zbus::message::Header;
 
@@ -36,6 +37,9 @@ pub fn may_ask(program: &str, account: &Account) -> bool {
 pub struct Accounts {
     /// Access tokens made from refresh tokens, until a minute before they stop working.
     tokens: Mutex<HashMap<String, (String, Instant)>>,
+    /// Held while the accounts file is changed. Calls run side by side and may wait on the keyring in between,
+    /// so without it two could pick one id, or one could save over the other.
+    writing: AsyncMutex<()>,
 }
 
 impl Default for Accounts {
@@ -48,6 +52,7 @@ impl Accounts {
     pub fn new() -> Self {
         Accounts {
             tokens: Mutex::new(HashMap::new()),
+            writing: AsyncMutex::new(()),
         }
     }
 
@@ -166,6 +171,7 @@ impl Accounts {
                     .map_err(failed)?
             }
         };
+        let _writing = self.writing.lock().await;
         // Read the file again: it may have changed while the browser was open.
         let mut file = model::load();
         if let Some(existing) = file.account.iter().find(|account| {
@@ -234,6 +240,7 @@ impl Accounts {
                 "an account needs a mail server or a contacts address".to_owned(),
             ));
         }
+        let _writing = self.writing.lock().await;
         let mut file = model::load();
         account.id = model::make_id(&file, &provider, &email);
         secrets::store(
@@ -260,6 +267,7 @@ impl Accounts {
     ) -> zbus::fdo::Result<String> {
         let token = model::manor_token(&token).map_err(failed)?;
         let mut account = model::manor(&address, token.is_some()).map_err(failed)?;
+        let _writing = self.writing.lock().await;
         account.id = model::make_id(&model::load(), model::MANOR, &account.name);
         if let Some(token) = token {
             let label = format!("{} (Autark)", account.name);
@@ -267,7 +275,7 @@ impl Accounts {
                 .await
                 .map_err(failed)?;
         }
-        // Read after the keyring: the file may have changed while it asked for its password.
+        // Read after the keyring: the file may have been edited while it asked for its password.
         let mut file = model::load();
         let id = account.id.clone();
         file.account.push(account);
@@ -275,26 +283,35 @@ impl Accounts {
         Ok(id)
     }
 
+    /// The secret goes before the account: if the keyring can't remove it (not running, or left locked), the
+    /// account stays, to be removed again. An account with nothing in the keyring needs none.
     async fn remove(
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
         id: String,
     ) -> zbus::fdo::Result<()> {
-        let mut file = model::load();
-        let Some(at) = file.account.iter().position(|account| account.id == id) else {
+        let _writing = self.writing.lock().await;
+        let Some(auth) = model::load()
+            .account
+            .iter()
+            .find(|account| account.id == id)
+            .map(|account| account.auth)
+        else {
             return Err(failed(format!("no account called “{id}”")));
         };
-        let gone = file.account.remove(at);
+        if auth != Auth::Anonymous {
+            secrets::remove(connection, &id)
+                .await
+                .map_err(|why| failed(format!("“{id}” was not removed: {why}")))?;
+        }
+        let mut file = model::load();
+        file.account.retain(|account| account.id != id);
         model::save(&file).map_err(failed)?;
         self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
-        // Nothing was kept for it, so it can be removed where there is no keyring.
-        if gone.auth == Auth::Anonymous {
-            return Ok(());
-        }
-        secrets::remove(connection, &id).await.map_err(failed)
+        Ok(())
     }
 
     async fn unlock(

@@ -6,21 +6,34 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use autark_accounts::client::AccountsProxy;
 use autark_accounts::model::{Account, Auth};
+use zbus::object_server::SignalEmitter;
 use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_autark-accounts");
 const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
 const TOKEN: &str = "fixture-token-not-real";
+const PROMPT: &str = "/org/freedesktop/secrets/prompt/1";
 
 /// What the fake keyring holds: each item's path, attributes and secret.
 type Items = Arc<Mutex<HashMap<String, (HashMap<String, String>, Vec<u8>)>>>;
 
-struct Service(Items);
+/// How the fake keyring behaves.
+#[derive(Default)]
+struct Mood {
+    locked: AtomicBool,
+    /// Its prompts are closed without an answer.
+    dismisses: AtomicBool,
+    /// Deleting an item shows a prompt first.
+    confirms: AtomicBool,
+}
+
+struct Service(Items, Arc<Mood>);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
 impl Service {
@@ -36,7 +49,11 @@ impl Service {
             .filter(|(_, (has, _))| wanted.iter().all(|(k, v)| has.get(k) == Some(v)))
             .map(|(item, _)| path(item))
             .collect();
-        (found, vec![])
+        if self.1.locked.load(Ordering::SeqCst) {
+            (vec![], found)
+        } else {
+            (found, vec![])
+        }
     }
 
     fn open_session(
@@ -55,11 +72,40 @@ impl Service {
     }
 
     fn unlock(&self, objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
-        (objects, path("/"))
+        if self.1.locked.load(Ordering::SeqCst) {
+            (vec![], path(PROMPT))
+        } else {
+            (objects, path("/"))
+        }
     }
 }
 
-struct Collection(Items);
+struct Prompt(Arc<Mood>);
+
+#[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
+impl Prompt {
+    async fn prompt(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        _window: String,
+    ) -> zbus::fdo::Result<()> {
+        let dismissed = self.0.dismisses.load(Ordering::SeqCst);
+        if !dismissed {
+            self.0.locked.store(false, Ordering::SeqCst);
+        }
+        Self::completed(&emitter, dismissed, Variant::from("")).await?;
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn completed(
+        emitter: &SignalEmitter<'_>,
+        dismissed: bool,
+        result: Variant<'_>,
+    ) -> zbus::Result<()>;
+}
+
+struct Collection(Items, Arc<Mood>);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Collection")]
 impl Collection {
@@ -75,19 +121,24 @@ impl Collection {
             .unwrap();
         let attributes = HashMap::<String, String>::try_from(attributes).unwrap();
         let item = format!("{COLLECTION}/{}", attributes["account"].replace('-', "_"));
+        // Slow enough that two adds made together overlap here.
+        async_io::Timer::after(Duration::from_millis(100)).await;
         self.0
             .lock()
             .unwrap()
             .insert(item.clone(), (attributes, secret.2));
         server
-            .at(item.as_str(), Item(self.0.clone(), item.clone()))
+            .at(
+                item.as_str(),
+                Item(self.0.clone(), item.clone(), self.1.clone()),
+            )
             .await
             .unwrap();
         (path(&item), path("/"))
     }
 }
 
-struct Item(Items, String);
+struct Item(Items, String, Arc<Mood>);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Item")]
 impl Item {
@@ -97,6 +148,9 @@ impl Item {
     }
 
     fn delete(&self) -> OwnedObjectPath {
+        if self.2.confirms.load(Ordering::SeqCst) {
+            return path(PROMPT);
+        }
         self.0.lock().unwrap().remove(&self.1);
         path("/")
     }
@@ -286,10 +340,15 @@ fn manor_accounts_are_added_listed_and_removed_and_only_the_manor_reads_them() {
         assert!(listed().await.is_empty());
 
         let items = Items::default();
-        let _keyring = zbus::connection::Builder::address(world.address.as_str())
+        let mood = Arc::new(Mood::default());
+        let keyring = zbus::connection::Builder::address(world.address.as_str())
             .name("org.freedesktop.secrets")
-            .serve_at("/org/freedesktop/secrets", Service(items.clone()))
-            .serve_at(COLLECTION, Collection(items.clone()))
+            .serve_at(
+                "/org/freedesktop/secrets",
+                Service(items.clone(), mood.clone()),
+            )
+            .serve_at(COLLECTION, Collection(items.clone(), mood.clone()))
+            .serve_at(PROMPT, Prompt(mood.clone()))
             .build()
             .await
             .unwrap();
@@ -350,9 +409,59 @@ fn manor_accounts_are_added_listed_and_removed_and_only_the_manor_reads_them() {
         );
         accounts.remove(&mail).await.unwrap();
 
+        // A locked keyring left locked: the account and its token both stay, and it says so.
+        mood.locked.store(true, Ordering::SeqCst);
+        mood.dismisses.store(true, Ordering::SeqCst);
+        let why = world.run(&["remove", &locked], "").unwrap_err();
+        assert!(
+            why.contains("was not removed") && autark_accounts::secrets::is_locked(&why),
+            "{why}"
+        );
+        assert_eq!(listed().await.len(), 1);
+        assert_eq!(items.lock().unwrap().len(), 1);
+        // Unlocked at its prompt: both go.
+        mood.dismisses.store(false, Ordering::SeqCst);
         world.run(&["remove", &locked], "").unwrap();
+        assert!(!mood.locked.load(Ordering::SeqCst));
         assert!(listed().await.is_empty());
         assert!(items.lock().unwrap().is_empty());
+
+        // Two added together get an id and a token each. `AUTARK_ACCOUNT_TOKEN` gives the third.
+        let (one, two) = futures_util::future::join(
+            accounts.add_manor("https://wall.example.org/one", "token-one"),
+            accounts.add_manor("https://wall.example.org/two", "token-two"),
+        )
+        .await;
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_ne!(one, two);
+        assert_eq!(listed().await.len(), 2);
+        assert_eq!(world.ask("autark-manor", &one), "token||token-one");
+        assert_eq!(world.ask("autark-manor", &two), "token||token-two");
+        let done = world
+            .accounts()
+            .args(["add-manor", "https://other.example.org"])
+            .env("AUTARK_ACCOUNT_TOKEN", TOKEN)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
+        let three = String::from_utf8(done.stdout).unwrap().trim().to_owned();
+        assert_eq!(world.ask("autark-manor", &three), format!("token||{TOKEN}"));
+        accounts.remove(&two).await.unwrap();
+        accounts.remove(&three).await.unwrap();
+
+        // A prompt to delete that is dismissed is a failure too.
+        mood.confirms.store(true, Ordering::SeqCst);
+        mood.dismisses.store(true, Ordering::SeqCst);
+        assert!(accounts.remove(&one).await.is_err());
+        assert_eq!(listed().await.len(), 1);
+        assert_eq!(items.lock().unwrap().len(), 1);
+
+        // No keyring running: an account with a secret stays.
+        keyring.close().await.unwrap();
+        let why = accounts.remove(&one).await.unwrap_err().to_string();
+        assert!(why.contains("was not removed"), "{why}");
+        assert_eq!(listed().await.len(), 1);
 
         // Addresses that aren't https, or that could put a secret in the file, add nothing and keep nothing.
         for address in [
@@ -367,7 +476,7 @@ fn manor_accounts_are_added_listed_and_removed_and_only_the_manor_reads_them() {
                 "{why}"
             );
         }
-        assert!(listed().await.is_empty());
-        assert!(items.lock().unwrap().is_empty());
+        assert_eq!(listed().await.len(), 1);
+        assert_eq!(items.lock().unwrap().len(), 1);
     });
 }

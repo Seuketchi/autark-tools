@@ -1,6 +1,6 @@
 //! `autark-accounts`: the accounts service (`org.autark.Accounts1`), and a small command line for it:
 //! `autark-accounts list`, `add-google`, `add-outlook`, `add-manor <https-address>` (the token, if it asks for one, from
-//! `AUTARK_ACCOUNT_TOKEN`, else the first line on standard input, empty for none), `unlock` (asks the keyring to unlock, with its own prompt), `add <provider> <email> [json]` (the password from
+//! `AUTARK_ACCOUNT_TOKEN` when set, else typed unseen or the first line on standard input; empty for none), `unlock` (asks the keyring to unlock, with its own prompt), `add <provider> <email> [json]` (the password from
 //! `AUTARK_ACCOUNT_PASSWORD`, else the first line on standard input; `json` overrides servers: `{"carddav":"https://…"}`), `remove <id>`.
 
 use std::io::{BufRead, IsTerminal};
@@ -42,6 +42,27 @@ fn secret(name: &str) -> Result<String, String> {
     }
 }
 
+/// A manor's token: `AUTARK_ACCOUNT_TOKEN` when it is set (empty for none), else asked for on a terminal without
+/// showing it, or the first line piped in.
+fn manor_token() -> Result<String, String> {
+    const NAME: &str = "AUTARK_ACCOUNT_TOKEN";
+    if let Some(token) = std::env::var_os(NAME) {
+        return token.into_string().map_err(|_| format!("{NAME} isn't text"));
+    }
+    if !std::io::stdin().is_terminal() {
+        return secret(NAME);
+    }
+    let echo = |mode: &str| std::process::Command::new("stty").arg(mode).status().is_ok_and(|status| status.success());
+    if !echo("-echo") {
+        return Err(format!("can't hide what you type: set {NAME}, or pipe the token in"));
+    }
+    eprint!("Token (empty for none): ");
+    let token = secret(NAME);
+    echo("echo");
+    eprintln!();
+    token
+}
+
 async fn command(args: &[String]) -> Result<(), String> {
     let connection = zbus::Connection::session()
         .await
@@ -71,12 +92,7 @@ async fn command(args: &[String]) -> Result<(), String> {
             let password = secret("AUTARK_ACCOUNT_PASSWORD")?;
             println!("{}", accounts.add_password(provider, email, password.trim_end(), rest.first().copied().unwrap_or_default()).await.map_err(said)?);
         }
-        ["add-manor", address] => {
-            if std::io::stdin().is_terminal() {
-                eprint!("Token (empty for none): ");
-            }
-            println!("{}", accounts.add_manor(address, &secret("AUTARK_ACCOUNT_TOKEN")?).await.map_err(said)?);
-        }
+        ["add-manor", address] => println!("{}", accounts.add_manor(address, &manor_token()?).await.map_err(said)?),
         ["remove", id] => accounts.remove(id).await.map_err(said)?,
         _ => return Err("usage: autark-accounts [daemon | list | add-google | add-outlook | add-manor <https-address> | unlock | add <provider> <email> [json] | remove <id>]".to_owned()),
     }

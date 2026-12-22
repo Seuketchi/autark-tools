@@ -197,8 +197,29 @@ pub fn preset(provider: &str, email: &str) -> Result<Account, String> {
     })
 }
 
-/// A new manor account at `address`, which must be `https://host`, with an optional port and path. A name and
-/// password, a query or a fragment are refused: they could put a secret in the accounts file. It has no mail or
+/// Whether `host` is an IPv6 address in brackets, or a name (or IPv4 address) of letters, digits, `-`, `_` and
+/// dots.
+fn plain_host(host: &str) -> bool {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest
+            .strip_suffix(']')
+            .is_some_and(|address| address.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        })
+}
+
+/// A new manor account at `address`, which must be `https://host`, with an optional port and path, in visible
+/// ASCII (an international name as punycode, other characters percent-encoded). A name and password, a query or
+/// a fragment are refused: they could put a secret in the accounts file. It has no mail or
 /// contacts servers, so Mail and Contacts pass it by. The error never repeats the address.
 pub fn manor(address: &str, has_token: bool) -> Result<Account, String> {
     let refused = || {
@@ -206,18 +227,27 @@ pub fn manor(address: &str, has_token: bool) -> Result<Account, String> {
             .to_owned()
     };
     let address = address.trim();
+    // Nothing that is invisible or reorders text when the address is shown.
     if address.len() > 2048
-        || address.contains(|c: char| c.is_whitespace() || c.is_control() || "#\\".contains(c))
+        || !address.bytes().all(|byte| byte.is_ascii_graphic())
+        || address.contains(['#', '\\'])
     {
         return Err(refused());
     }
     let uri: ureq::http::Uri = address.parse().map_err(|_| refused())?;
     let authority = uri.authority().ok_or_else(refused)?;
-    let bad_port = authority.as_str() != authority.host() && authority.port_u16().is_none();
+    // What surrounds the host: nothing, or a port. A name before it (`ada@`) is neither.
+    let good_port = match authority.as_str().strip_prefix(authority.host()) {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix(':').is_some_and(|port| {
+            port.bytes().all(|byte| byte.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port != 0)
+        }),
+        None => false,
+    };
     if uri.scheme_str() != Some("https")
-        || authority.as_str().contains('@')
-        || authority.host().is_empty()
-        || bad_port
+        || !plain_host(authority.host())
+        || !good_port
         || uri.query().is_some()
     {
         return Err(refused());
@@ -316,7 +346,25 @@ mod tests {
             ("https://[::1]:8443/wall", Auth::Token)
         );
         for address in [
+            "https://192.0.2.1",
+            "https://wall.example.org./a%20b",
+            "https://my_wall:65535",
+        ] {
+            assert!(manor(address, false).is_ok(), "{address}");
+        }
+        for address in [
             "",
+            "https://[zz]",
+            "https://[::1",
+            "https://$(x)",
+            "https://a;b",
+            "https://a..b",
+            "https://-wall.example.org",
+            "https://wall.example.org:0",
+            "https://wall.example.org:+1",
+            "https://wall.example.org/\u{202e}gpj.exe",
+            "https://wall.example.org/a\u{7}",
+            "https://w\u{e4}ll.example.org",
             "wall.example.org",
             "http://wall.example.org",
             "https://",
