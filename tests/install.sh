@@ -231,8 +231,16 @@ for g in /usr/lib/systemd/user-environment-generators/30-systemd-environment-d-g
 done
 if [ -n "$GEN" ]; then
   # what the user manager would start its units with, from a bare environment (its default PATH), with no stopgap file of the owner's
-  svc_path=$(env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin "$GEN" | sed -n 's/^PATH=//p')
-  case $svc_path in "$HOME/.local/bin:"*/usr/bin) ok "install: a unit started by the user manager gets PATH=$HOME/.local/bin first" ;;
+  # and none of this machine's: a file of the same name in ~/.config/environment.d that links to /dev/null masks a system one (Ubuntu
+  # sets a PATH in /etc/environment, read as 99-environment.conf). Done in a HOME of its own, so the installed one stays as it is.
+  GH=$TMP/home.generator; mkdir -p "$GH/.config/environment.d"
+  for f in /etc/environment.d/*.conf /run/environment.d/*.conf /usr/local/lib/environment.d/*.conf /usr/lib/environment.d/*.conf; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    ln -sfn /dev/null "$GH/.config/environment.d/$(basename "$f")"
+  done
+  rm -f "$GH/.config/environment.d/10-autark-path.conf"; cp "$ENVF" "$GH/.config/environment.d/"
+  svc_path=$(env -i HOME="$GH" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin "$GEN" | sed -n 's/^PATH=//p')
+  case $svc_path in "$GH/.local/bin:"*/usr/bin) ok "install: a unit started by the user manager gets PATH=~/.local/bin first" ;;
     *) bad "install: the user manager's PATH is [$svc_path]" ;; esac
 else ok "install: no user environment generator here, so the PATH check is skipped"; fi
 check "install: builds nothing (the programs come from --root)" "" "$(cat "$STUB_LOG/cargo.log")"
