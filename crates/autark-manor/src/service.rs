@@ -18,6 +18,7 @@ use zbus::object_server::SignalEmitter;
 
 use crate::cache::{self, Cache};
 use crate::model::{Snapshot, State, Summary};
+use crate::old;
 use crate::wall::{self, Failure};
 
 pub const NAME: &str = "org.autark.Manor1";
@@ -27,7 +28,7 @@ pub const PATH: &str = "/org/autark/Manor1";
 pub struct Config {
     /// Between two reads of a wall that answers.
     pub interval: Duration,
-    /// The longest one read may take.
+    /// The longest one request may take; the summary and the board are given three times that.
     pub timeout: Duration,
     /// After a failure the wait starts here and doubles up to `longest_retry`.
     pub first_retry: Duration,
@@ -156,6 +157,8 @@ struct Link {
     failures: u32,
     /// When the wall was last found to have no `/manor/summary`.
     no_summary: Option<Instant>,
+    /// Which old pages failed at the last read, so each is logged when it starts and not every minute.
+    failing: [bool; 5],
 }
 
 /// Why the token wasn't given: what to show, and how long to wait.
@@ -259,8 +262,11 @@ impl Link {
             )
         })
         .await?;
-        if reading.old && ask_summary {
-            self.no_summary = Some(Instant::now());
+        if ask_summary {
+            self.no_summary = reading.old.then(Instant::now);
+        }
+        for line in started_failing(&mut self.failing, &reading.failures) {
+            eprintln!("manor: {line}");
         }
         Ok(reading.summary)
     }
@@ -558,9 +564,49 @@ pub async fn run(connection: zbus::Connection, config: Config) -> Result<(), Str
     Ok(())
 }
 
+/// The lines to log: one for each page that has started to fail since the read before.
+fn started_failing(failing: &mut [bool; 5], failures: &[Option<Failure>; 5]) -> Vec<String> {
+    let lines = old::PAGES
+        .iter()
+        .zip(failures)
+        .zip(failing.iter())
+        .filter_map(|((path, failure), was)| {
+            // The kind of failure and our own words for it: nothing the wall sent.
+            let why = failure.as_ref().filter(|_| !was)?;
+            Some(format!("{path}: {why:?}"))
+        })
+        .collect();
+    *failing = failures.each_ref().map(Option::is_some);
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_page_is_logged_once_each_time_it_starts() {
+        let failures = |pages: &[usize]| {
+            std::array::from_fn(|page| {
+                pages
+                    .contains(&page)
+                    .then(|| Failure::Offline("timeout".to_owned()))
+            })
+        };
+        let mut failing = [false; 5];
+        assert_eq!(
+            started_failing(&mut failing, &failures(&[1])),
+            [r#"/kitchen/plan: Offline("timeout")"#]
+        );
+        // Still failing: no more of it. Another one starting is said.
+        assert_eq!(
+            started_failing(&mut failing, &failures(&[0, 1])),
+            [r#"/alfred: Offline("timeout")"#]
+        );
+        assert!(started_failing(&mut failing, &failures(&[])).is_empty());
+        // Back and gone again: said again.
+        assert_eq!(started_failing(&mut failing, &failures(&[1])).len(), 1);
+    }
 
     #[test]
     fn what_the_keyring_says_is_told_apart() {

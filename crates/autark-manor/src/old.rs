@@ -34,7 +34,7 @@ pub(crate) const PAGES: [&str; 5] = [
 /// taken to be this computer's. Only what a tile shows is taken from a page.
 pub(crate) fn summary(pages: [Option<Value>; 5], now: DateTime<FixedOffset>) -> Summary {
     let [board, plan, fridge, hour, day] = pages;
-    let midnight = now.timestamp() - i64::from(now.num_seconds_from_midnight());
+    let midnight = midnight(now);
     let power = power(hour.as_ref(), day.as_ref(), now.timestamp(), midnight);
     let board = board.as_ref();
     Summary {
@@ -51,51 +51,88 @@ pub(crate) fn summary(pages: [Option<Value>; 5], now: DateTime<FixedOffset>) -> 
 
 /// A page that failed (`failed`, in the order of `PAGES`) leaves what it gave last time, and the summary says that is
 /// old.
-pub(crate) fn keep(read: &mut Summary, last: &Summary, failed: [bool; 5]) {
+pub(crate) fn keep(
+    read: &mut Summary,
+    last: &Summary,
+    failed: [bool; 5],
+    now: DateTime<FixedOffset>,
+) {
     let [board, plan, fridge, hour, day] = failed;
     let before = read.clone();
     if board {
-        read.calendar.clone_from(&last.calendar);
+        read.calendar = last.calendar.as_ref().and_then(|kept| {
+            let mut events = kept.clone();
+            drop_past(&mut events, now);
+            // None left of some: what comes next isn't known, which is not the same as nothing.
+            (!events.is_empty() || kept.is_empty()).then_some(events)
+        });
         read.chores.clone_from(&last.chores);
         read.groceries.clone_from(&last.groceries);
     }
     if plan {
-        read.meal.clone_from(&last.meal);
+        let today = now.format("%a").to_string();
+        read.meal = last.meal.clone().filter(|meal| meal.day == today);
     }
     if fridge {
         read.fridge.clone_from(&last.fridge);
     }
     if (hour || day)
-        && let Some(last) = &last.power
+        && let Some(kept) = &last.power
     {
-        let power = read.power.get_or_insert_default();
-        if hour {
-            (power.watts, power.at) = (last.watts, last.at);
+        let mut power = read.power.clone().unwrap_or_default();
+        // The day's log may have given a reading as new as the one kept, or newer.
+        if hour && kept.at > power.at {
+            (power.watts, power.at) = (kept.watts, kept.at);
+            // Whether it ran goes with the reading.
+            if let (Some(fridge), Some(kept)) = (&mut read.fridge, &last.fridge) {
+                fridge.running = kept.running;
+            }
         }
-        if day {
-            (power.peak_w, power.peak_at) = (last.peak_w, last.peak_at);
-            power.hourly_w.clone_from(&last.hourly_w);
+        if day && kept.peak_at.is_some_and(|at| at >= midnight(now)) {
+            (power.peak_w, power.peak_at) = (kept.peak_w, kept.peak_at);
+            power.hourly_w.clone_from(&kept.hourly_w);
         }
-    }
-    // Whether the fridge runs comes from the last hour of the log.
-    if hour && let (Some(fridge), Some(last)) = (&mut read.fridge, &last.fridge) {
-        fridge.running = last.running;
+        if power != Power::default() {
+            read.power = Some(power);
+        }
     }
     read.stale |= *read != before;
 }
 
-/// The next events: today's that are still to come or last all day, and later ones.
-fn calendar(board: &Value, now: DateTime<FixedOffset>) -> Option<Vec<Event>> {
-    if !board["cal_error"].is_null() {
-        return None;
+/// Whether the wall takes `value` as something said: its server tests an error by its truth, not its presence.
+pub(crate) fn said(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(yes) => *yes,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(list) => !list.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
     }
+}
+
+/// When the day of `now` began, in Unix seconds.
+fn midnight(now: DateTime<FixedOffset>) -> i64 {
+    now.timestamp() - i64::from(now.num_seconds_from_midnight())
+}
+
+/// Leaves today's events that are still to come or last all day, and later ones.
+fn drop_past(events: &mut Vec<Event>, now: DateTime<FixedOffset>) {
     let today = now.format("%Y-%m-%d").to_string();
     let time = now.format("%H:%M").to_string();
-    let mut events = list(&board["cal"], event, usize::MAX)?;
     events.retain(|event| {
         let to_come = event.allday || event.time.as_ref().is_some_and(|at| *at >= time);
         event.date > today || (event.date == today && to_come)
     });
+}
+
+/// The next events: the first of those not yet over.
+fn calendar(board: &Value, now: DateTime<FixedOffset>) -> Option<Vec<Event>> {
+    if said(&board["cal_error"]) {
+        return None;
+    }
+    let mut events = list(&board["cal"], event, usize::MAX)?;
+    drop_past(&mut events, now);
     events.sort_by(|a, b| (&a.date, &a.time).cmp(&(&b.date, &b.time)));
     events.truncate(EVENTS);
     Some(events)
@@ -143,7 +180,9 @@ fn fridge_tile(page: &Value, power: Option<&Power>, now: i64) -> Option<Fridge> 
     })
 }
 
-/// The reading now from the last hour of the log, and today's peak and hours from the day of it.
+/// The last reading from the last hour of the log, or from the day of it when that hour has none, and today's peak
+/// and hours from the day. The wall only gives its log averaged, so `peak_w` is the highest of those averages (each
+/// of up to about 7 minutes) and can be lower than the highest reading.
 fn power(hour: Option<&Value>, day: Option<&Value>, now: i64, midnight: i64) -> Option<Power> {
     // (when, watts). A point stands for a span and is stamped at its middle, which may be yet to come.
     let points = |page: Option<&Value>| -> Vec<(i64, f64)> {
@@ -153,11 +192,9 @@ fn power(hour: Option<&Value>, day: Option<&Value>, now: i64, midnight: i64) -> 
             .filter_map(|point| Some((seconds(&point[0])?.min(now), point[1].as_f64()?)))
             .collect()
     };
-    let last = points(hour).pop();
     let logged = points(day);
-    if last.is_none() && logged.is_empty() {
-        return None;
-    }
+    // Neither has one: there is no log to speak of.
+    let (last_at, last_watts) = points(hour).pop().or_else(|| logged.last().copied())?;
     let mut hours = [(0.0, 0u32); 24];
     let mut peak: Option<(i64, f64)> = None;
     for &(at, watts) in logged.iter().filter(|(at, _)| *at >= midnight) {
@@ -171,8 +208,8 @@ fn power(hour: Option<&Value>, day: Option<&Value>, now: i64, midnight: i64) -> 
     let average =
         |&(sum, n): &(f64, u32)| (n > 0).then(|| (sum / f64::from(n) * 10.0).round() / 10.0);
     Some(Power {
-        watts: last.map(|(_, watts)| watts),
-        at: last.map(|(at, _)| at),
+        watts: Some(last_watts),
+        at: Some(last_at),
         peak_w: peak.map(|(_, watts)| watts),
         peak_at: peak.map(|(at, _)| at),
         hourly_w: (!logged.is_empty()).then(|| hours.iter().map(average).collect()),
@@ -306,43 +343,114 @@ mod tests {
         assert_eq!(old.fridge.unwrap().running, None);
         // A stamp no clock could give is only an old one.
         assert_eq!(with(json!([[-1e19, 61.5]])).fridge.unwrap().running, None);
-        let none = with(json!([])).power.unwrap();
-        assert_eq!(
-            (none.watts, none.at, none.peak_w),
-            (None, None, Some(300.0))
-        );
+        // With none in the last hour, the day's log has the last one, whatever its age.
+        let mut quiet = pages();
+        quiet[3] = Some(json!({"points": []}));
+        quiet[4] = Some(json!({"points": [[now - 7200, 48.0]]}));
+        let power = summary(quiet, nine()).power.unwrap();
+        assert_eq!((power.watts, power.at), (Some(48.0), Some(now - 7200)));
+    }
+
+    /// What is read when the pages in `failed` are gone at `now`, with `last` to fall back on.
+    fn without(failed: [bool; 5], last: &Summary, now: DateTime<FixedOffset>) -> Summary {
+        let mut pages = pages();
+        for (page, failed) in pages.iter_mut().zip(failed) {
+            if failed {
+                *page = None;
+            }
+        }
+        let mut read = summary(pages, now);
+        keep(&mut read, last, failed, now);
+        read
     }
 
     #[test]
     fn a_failed_page_keeps_what_it_gave_last() {
         let last = summary(pages(), nine());
-        // What is read when the pages in `failed` are gone, with `last` to fall back on.
-        let without = |failed: [bool; 5], last: &Summary| {
-            let mut pages = pages();
-            for (page, failed) in pages.iter_mut().zip(failed) {
-                if failed {
-                    *page = None;
-                }
-            }
-            let mut read = summary(pages, nine());
-            keep(&mut read, last, failed);
-            read
-        };
         let stale = Summary {
             stale: true,
             ..last.clone()
         };
-        for page in 0..5 {
+        for page in [0, 1, 2, 4] {
             let mut failed = [false; 5];
             failed[page] = true;
-            assert_eq!(without(failed, &last), stale, "{}", PAGES[page]);
+            assert_eq!(without(failed, &last, nine()), stale, "{}", PAGES[page]);
         }
-        assert_eq!(without([false, false, false, true, true], &last), stale);
-        assert_eq!(without([false; 5], &last), last);
+        // The day's log has the same reading as the last hour's, so nothing old is shown.
+        assert_eq!(
+            without([false, false, false, true, false], &last, nine()),
+            last
+        );
+        assert_eq!(
+            without([false, false, false, true, true], &last, nine()),
+            stale
+        );
+        assert_eq!(without([false; 5], &last, nine()), last);
+        // A newer reading than the day's log gives is kept, and whether it ran with it.
+        let mut newer = last.clone();
+        newer.power.as_mut().unwrap().at = Some(MIDNIGHT + 32_399);
+        newer.power.as_mut().unwrap().watts = Some(0.4);
+        newer.fridge.as_mut().unwrap().running = Some(false);
+        let read = without([false, false, false, true, false], &newer, nine());
+        assert!(read.stale);
+        assert_eq!(read.power.unwrap().watts, Some(0.4));
+        assert_eq!(read.fridge.unwrap().running, Some(false));
         // With nothing from before, the tiles are missing and nothing is called old.
-        let none = without([true, true, true, false, false], &Summary::default());
+        let none = without(
+            [true, true, true, false, false],
+            &Summary::default(),
+            nine(),
+        );
         assert!(!none.stale && none.calendar.is_none() && none.meal.is_none());
         assert_eq!(none.fridge, None);
+    }
+
+    #[test]
+    fn what_is_over_is_not_kept() {
+        let last = summary(pages(), nine());
+        let gone = [true, true, false, false, false];
+        let at = |time: &str| DateTime::parse_from_rfc3339(time).unwrap();
+        // Later that day: the dentist is over, and it is still Tuesday's dinner.
+        let read = without(gone, &last, at("2026-12-22T15:00:00+08:00"));
+        let titles: Vec<_> = read.calendar.iter().flatten().map(|e| &e.title).collect();
+        assert_eq!(titles, ["Holiday", "Standup"]);
+        assert_eq!(read.meal, last.meal);
+        // Days later every event kept is over, which is not the same as there being none; nor is that dinner today's.
+        let read = without(gone, &last, at("2026-12-25T09:00:00+08:00"));
+        assert_eq!((read.calendar, read.meal), (None, None));
+        let empty = Summary {
+            calendar: Some(Vec::new()),
+            ..last.clone()
+        };
+        let read = without(gone, &empty, at("2026-12-25T09:00:00+08:00"));
+        assert_eq!(read.calendar, Some(Vec::new()));
+        // Nor is yesterday's peak today's.
+        let read = without(
+            [false, false, false, true, true],
+            &last,
+            at("2026-12-23T00:05:00+08:00"),
+        );
+        let power = read.power.unwrap();
+        assert_eq!(
+            (power.watts, power.peak_w, power.hourly_w),
+            (Some(61.5), None, None)
+        );
+    }
+
+    #[test]
+    fn an_error_is_one_only_when_something_is_said() {
+        for (error, read) in [
+            (json!(null), true),
+            (json!(""), true),
+            (json!(false), true),
+            (json!(0), true),
+            (json!("timed out"), false),
+            (json!(true), false),
+        ] {
+            let mut pages = pages();
+            pages[0].as_mut().unwrap()["cal_error"] = error.clone();
+            assert_eq!(summary(pages, nine()).calendar.is_some(), read, "{error}");
+        }
     }
 
     #[test]

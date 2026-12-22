@@ -587,6 +587,15 @@ fn a_page_that_fails_costs_only_its_own_tiles() {
         })
         .await;
         let good = snapshot(&manor).await.summary.unwrap();
+        // An "error" that says nothing is none.
+        let board = old_pages()[0].2.replacen('{', r#"{"error":"","#, 1);
+        world.wall.says(old_pages_but("/alfred", 200, &board));
+        let asked = world.wall.asked_for("/alfred");
+        until("that board is read", async || {
+            world.wall.asked_for("/alfred") > asked + 1
+        })
+        .await;
+        assert_eq!(snapshot(&manor).await.state, State::Ok);
         for (page, status, body) in [
             ("/alfred", 200, "<html>not json"),
             ("/alfred", 200, r#"{"error":"ssh timed out"}"#),
@@ -640,6 +649,22 @@ fn the_board_is_waited_for_longer_than_other_pages() {
         manor.watch().await.unwrap();
         let summary = reaches(&manor, State::Ok).await.summary.unwrap();
         assert!(summary.calendar.is_some() && summary.chores.is_some());
+    });
+    service.stop();
+}
+
+#[test]
+fn the_summary_is_waited_for_as_long_as_the_board() {
+    let world = world!("slow-summary");
+    let config = world.config();
+    *world.wall.slow.lock().unwrap() = Some(("/manor/summary", config.timeout * 8 / 5));
+    let service = world.serve(config);
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        let summary = reaches(&manor, State::Ok).await.summary.unwrap();
+        assert_eq!(summary.meal.unwrap().dinner.as_deref(), Some("Adobo"));
     });
     service.stop();
 }

@@ -21,6 +21,8 @@ pub enum Failure {
 /// The most of a reply that is read.
 const LIMIT: u64 = 1 << 20;
 
+const SUMMARY: &str = "/manor/summary";
+
 const NEEDS_UPDATING: &str = "the manor has no /manor/summary: its server needs updating";
 
 /// Who may have signed the wall's certificate: the public roots, and whatever this computer trusts besides (a
@@ -44,6 +46,8 @@ pub struct Reading {
     pub summary: Summary,
     /// Made from the old pages: the wall has no `/manor/summary`, or it was not asked for it.
     pub old: bool,
+    /// Why each old page failed, in the order of `old::PAGES`; none for one that was read.
+    pub failures: [Option<Failure>; 5],
 }
 
 /// The wall's summary. A wall that has no `/manor/summary` yet (404) has it made from its old pages, as has one not
@@ -71,15 +75,15 @@ pub fn fetch(
         token,
         timeout,
     };
-    if ask_summary && let Some(body) = wall.get("/manor/summary")? {
+    if ask_summary && let Some(body) = wall.get(SUMMARY)? {
         let summary = Summary::from_wall(&body).map_err(Failure::Bad)?;
         return Ok(Reading {
             summary,
             old: false,
+            failures: Default::default(),
         });
     }
-    let summary = wall.old_pages(last)?;
-    Ok(Reading { summary, old: true })
+    wall.old_pages(last)
 }
 
 struct Wall<'a> {
@@ -99,8 +103,9 @@ impl Wall<'_> {
         if let Some(token) = self.token {
             request = request.header("X-Wall-Token", token);
         }
-        // A board nobody asked for lately takes seconds; the wall itself gives its read of it 25 s.
-        if path == old::BOARD {
+        // A board nobody asked for lately takes seconds, and the summary is made from it: the wall itself gives its
+        // read of it 25 s.
+        if path == old::BOARD || path == SUMMARY {
             let longer = self.timeout * 3;
             request = request.config().timeout_global(Some(longer)).build();
         }
@@ -137,7 +142,7 @@ impl Wall<'_> {
         let page: Value = serde_json::from_str(&body)
             .map_err(|_| Failure::Bad("the reply isn't JSON".to_owned()))?;
         // The wall couldn't make it: its board, when alfred doesn't answer.
-        if !page["error"].is_null() {
+        if old::said(&page["error"]) {
             return Err(Failure::Offline(
                 "the manor answered with an error".to_owned(),
             ));
@@ -147,7 +152,7 @@ impl Wall<'_> {
 
     /// The summary made from the old pages. A page that fails leaves its tiles as `last` had them, marked stale; only
     /// when all of them fail is it the read that failed.
-    fn old_pages(&self, last: Option<&Summary>) -> Result<Summary, Failure> {
+    fn old_pages(&self, last: Option<&Summary>) -> Result<Reading, Failure> {
         // Together, so a slow or silent wall costs one timeout and not one for each page.
         let replies = std::thread::scope(|scope| {
             old::PAGES
@@ -159,13 +164,24 @@ impl Wall<'_> {
         {
             return Err(failure);
         }
-        // A failed page isn't logged: the stale or missing tile says so, and this is read every minute.
-        let failed = replies.each_ref().map(Result::is_err);
-        let now = chrono::Local::now().fixed_offset();
-        let mut summary = old::summary(replies.map(Result::ok), now);
-        if let Some(last) = last {
-            old::keep(&mut summary, last, failed);
+        let mut failures: [Option<Failure>; 5] = Default::default();
+        let mut pages: [Option<Value>; 5] = Default::default();
+        for ((reply, page), failure) in replies.into_iter().zip(&mut pages).zip(&mut failures) {
+            match reply {
+                Ok(read) => *page = Some(read),
+                Err(why) => *failure = Some(why),
+            }
         }
-        Ok(summary)
+        let now = chrono::Local::now().fixed_offset();
+        let mut summary = old::summary(pages, now);
+        if let Some(last) = last {
+            let failed = failures.each_ref().map(Option::is_some);
+            old::keep(&mut summary, last, failed, now);
+        }
+        Ok(Reading {
+            summary,
+            old: true,
+            failures,
+        })
     }
 }
