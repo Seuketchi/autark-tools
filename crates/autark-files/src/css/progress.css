@@ -16,7 +16,7 @@ window:not(.frost) .progress-strip progressbar {
 window:not(.frost) .progress-strip button.cancel {
   padding: 0 8px;
   border-radius: 6px;
-  color: @accent;
+  color: @accent_text;
   font-size: 12px;
   font-weight: 600;
 }
@@ -44,11 +44,12 @@ window.files.frost .progress-strip button.cancel {
   min-height: 22px;
   padding: 0 var(--space-2);
   background: none;
-  color: @accent;
+  color: @accent_text;
   font-size: 11px;
   font-weight: 600;
 }
 
 window.files.frost .progress-strip button.cancel:hover {
   background-color: @control;
+  color: @text;
 }

@@ -123,6 +123,7 @@ impl Grid {
         );
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search modules"));
+        crate::island::speak::name(&search, "Search modules");
         search.set_hexpand(true);
         search.add_css_class("island-search");
         let page = Rc::new(Grid {
@@ -264,6 +265,7 @@ impl Grid {
             for position in 0..nav.positions() {
                 let dot = gtk::Button::new();
                 dot.add_css_class("island-restdot");
+                crate::island::speak::name(&dot, &format!("Scroll to row {}", position + 1));
                 if position == nav.top() {
                     dot.add_css_class("on");
                 }

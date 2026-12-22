@@ -17,6 +17,7 @@ use super::state::Tile;
 use super::tile::TileView;
 use crate::menu;
 use crate::shared::Shared;
+use crate::speak;
 
 /// The panel's page for what a tunnel asks.
 pub const PAGE: &str = "vpn";
@@ -162,6 +163,25 @@ pub fn lock() -> gtk::Image {
         }
     });
     image
+}
+
+/// The VPN tile's prompt page as it asks for a login, for the screen-reader name test.
+#[cfg(test)]
+pub fn sample_prompt() -> gtk::Widget {
+    let stack = gtk::Stack::new();
+    stack.add_named(
+        &gtk::Box::new(gtk::Orientation::Vertical, 0),
+        Some(super::MAIN),
+    );
+    let tile = VpnTile::new(&stack, gtk::Button::with_label("Back"), || {});
+    tile.build_prompt(&Prompt {
+        name: "Work".into(),
+        kind: "password".into(),
+        prompt: String::new(),
+        fields: vec!["username".into(), "password".into()],
+        echo: false,
+    });
+    stack.upcast()
 }
 
 /// The Control Center's VPN tile, with its prompt page and a line for what went wrong.
@@ -383,7 +403,7 @@ impl VpnTile {
                 gtk::Entry::new().upcast()
             };
             entry.set_hexpand(true);
-            entry.update_property(&[gtk::accessible::Property::Label(input.label)]);
+            speak::name(&entry, input.label);
             if let Some(entry) = entry.dynamic_cast_ref::<gtk::Entry>() {
                 entry.set_placeholder_text(Some(input.label));
             } else if let Some(entry) = entry.dynamic_cast_ref::<gtk::PasswordEntry>() {

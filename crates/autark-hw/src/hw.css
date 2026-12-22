@@ -84,12 +84,12 @@ window:not(.frost) .card {
 
 .chip.ok {
   background-color: alpha(@good, 0.16);
-  color: @good;
+  color: mix(@good, @text, 0.35);
 }
 
 .chip.warn {
   background-color: alpha(@warning, 0.18);
-  color: @warning;
+  color: mix(@warning, @text, 0.35);
 }
 
 .chip.bad {
@@ -99,7 +99,7 @@ window:not(.frost) .card {
 
 .chip.quiet {
   background-color: alpha(@text, 0.07);
-  color: @text3;
+  color: @text2;
 }
 
 window:not(.frost) button.plain {
@@ -126,7 +126,7 @@ window:not(.frost) button.choice {
 
 window:not(.frost) button.choice:checked {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) switch {
@@ -161,6 +161,11 @@ window:not(.frost) switch slider {
 
 /* Frost: what the sheet doesn't know about. */
 
+/* The title starts 16 px in, as Files' and Notes' do (Linen's 14px 16px above is the same inset). */
+window.hw.frost .app-header.app-header {
+  padding-left: var(--space-4);
+}
+
 window.hw.frost .page {
   padding: var(--space-2) var(--space-6) var(--space-6);
 }
@@ -169,8 +174,10 @@ window.hw.frost .heading {
   margin: var(--space-4) var(--space-1) 0;
 }
 
+/* A row is as tall as the sheet's (44 px), whatever it holds; two lines of text make it taller. */
 window.hw.frost .line {
-  padding: 10px var(--space-4);
+  min-height: 44px;
+  padding: var(--space-2) var(--space-4);
 }
 
 window.hw.frost .group {

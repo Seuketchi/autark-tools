@@ -12,7 +12,7 @@ The Rust tools behind [Autark](https://github.com/Seuketchi/autark): the desktop
 | `autark-launcher` | Spotlight-style launcher and clipboard history (Super+V) |
 | `autark-notifyd` | Notification centre and `org.freedesktop.Notifications` service, with widgets |
 | `autark-lock` | Lock screen using `ext-session-lock` and PAM |
-| `autark-accounts` | Accounts: Google, iCloud, Fastmail and other mail and contact accounts signed in once (`org.autark.Accounts1`); passwords and OAuth refresh tokens live in the keyring, and only Autark's own apps are handed credentials |
+| `autark-accounts` | Accounts: Google, iCloud, Fastmail and other mail and contact accounts signed in once (`org.autark.Accounts1`), and manor accounts (an https address and an optional token); passwords and tokens live in the keyring, only Autark's own apps are handed credentials, and a manor's go to `autark-manor` alone |
 | `autark-pim` | Mail and contacts over open protocols: vCard, CardDAV, IMAP and SMTP, for the Contacts and Mail apps |
 | `autark-contacts` | Contacts: people from every account's CardDAV address books, searchable and grouped by letter, with an editor; serves `org.autark.Contacts1` (search, create, delete) for Mail's address completion while it runs |
 | `autark-stats` | System metrics service over D-Bus; polls only while something displays the numbers |

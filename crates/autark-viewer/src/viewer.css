@@ -72,7 +72,7 @@ window:not(.frost) .top button.tool:hover {
   border-radius: 10px;
   background-image: none;
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
   font-weight: 500;
 }
 

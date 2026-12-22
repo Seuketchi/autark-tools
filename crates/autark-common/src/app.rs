@@ -2,9 +2,10 @@
 //! (`app.css`, its classes listed at its top), the window's own classes, and one header row.
 //!
 //! An app loads its stylesheet with [`install`] instead of `theme::install`: the same tokens, lengths and window
-//! buttons, with the app sheet before the app's own CSS while the look is Frost. Under Linen the sheet isn't loaded,
-//! so Linen draws what it always did. [`adopt`] puts `autark-app` on each window and dialog and keeps `frost` and
-//! `dark` on it in step with the look; [`Header`] builds the toolbar row with the window buttons in their place.
+//! buttons, with the app sheet before the app's own CSS while the look is Frost. Under Linen only the search field's
+//! ring and the disk bars are shared (`app-linen.css`, `levelbar.css`). [`adopt`] puts `autark-app` on each window and
+//! dialog and keeps `frost` and `dark` on it in step with the look; [`Header`] builds the toolbar row with the window
+//! buttons in their place.
 //!
 //! Only apps call this. The sheet styles nodes an app can't put a class on (`tooltip`, `popover`,
 //! `window.dialog.alert`) without a scope, which is safe only because no shell process (the bar, the dock, the
@@ -15,17 +16,20 @@ use gtk::prelude::*;
 use crate::theme::{self, Design, Look};
 
 /// The Frost app sheet; see its first comment for the classes.
-const CSS: &str = include_str!("app.css");
+const CSS: &str = concat!(include_str!("app.css"), include_str!("levelbar.css"));
 
-/// The app sheet for `design`: `app.css` in Frost, nothing in Linen.
+/// What Linen's apps share: the search field's ring and the disk bars.
+const LINEN: &str = concat!(include_str!("app-linen.css"), include_str!("levelbar.css"));
+
+/// The app sheet for `design`: `app.css` in Frost, the few rules of `app-linen.css` in Linen; the disk bars in both.
 pub(crate) fn sheet(design: Design) -> &'static str {
     match design {
         Design::Frost => CSS,
-        Design::Linen => "",
+        Design::Linen => LINEN,
     }
 }
 
-/// Loads an app's `css` for the whole display with the theme's tokens and the app sheet (in Frost), and keeps it
+/// Loads an app's `css` for the whole display with the theme's tokens and the look's app sheet, and keeps it
 /// current as the theme changes. Call it once, before the first window is shown.
 pub fn install(css: &'static str) {
     theme::install_sheet(css, theme::Sheet::App);
@@ -422,11 +426,19 @@ mod tests {
         );
         let linen = theme::text(own, &look(Design::Linen, false), Sheet::App);
         assert!(!linen.contains(".app-header"), "Linen apps don't");
+        let shell = theme::text(own, &look(Design::Linen, false), Sheet::Shell);
         assert_eq!(
-            linen,
-            theme::text(own, &look(Design::Linen, false), Sheet::Shell),
-            "Linen is exactly what it was"
+            linen.replacen(LINEN, "", 1),
+            shell,
+            "Linen has its own few rules and nothing else"
         );
+        for shared in [
+            "entry.search:focus-within {",
+            "levelbar block.filled.high,",
+            "levelbar block.filled.full,",
+        ] {
+            assert!(linen.contains(shared), "{shared}");
+        }
         let shell = theme::text(own, &look(Design::Frost, true), Sheet::Shell);
         assert!(!shell.contains(".app-header"), "the shell never does");
     }

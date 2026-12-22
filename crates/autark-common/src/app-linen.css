@@ -1,0 +1,7 @@
+/* What Linen's apps share: the ring round a focused search field, as Frost's sheet (app.css) draws it. Linen's own
+   sheets take GTK's outline off their search fields, so without this nothing shows where the keyboard is. `:not(.frost)`
+   is always true here; it lets the rule win over `window.settings:not(.frost) entry.search` and the like. */
+window.autark-app:not(.frost) entry.search:focus-within {
+  outline: none;
+  box-shadow: 0 0 0 2px @accent_text;
+}

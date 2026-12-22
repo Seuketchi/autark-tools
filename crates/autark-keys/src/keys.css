@@ -89,3 +89,17 @@ window.keys.frost .heading {
 window.keys.frost .cap {
   background-color: @control;
 }
+
+/* What is wrong with a shortcut: the same keys on two things, a program that isn't there. */
+.mark {
+  color: @danger;
+  font-size: 12px;
+}
+
+.search {
+  margin: var(--space-3, 12px) 24px 0;
+}
+
+.foot button {
+  min-height: 0;
+}

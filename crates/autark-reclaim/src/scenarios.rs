@@ -670,7 +670,8 @@ fn a_contract_with_a_problem_holds_a_real_run_back_to_a_dry_run() {
         "[[entry]]\nid = \"x\"\npath = \"~/.cache/x\"\nmin_age_day = 1\n",
     )
     .unwrap();
-    let (entries, problems) = contract::load(&contract::folders(&home.temp.0));
+    let folders = contract::folders_under(&home.temp.0.join("root"), &home.temp.0);
+    let (entries, problems) = contract::load(&folders);
     assert!(entries.is_empty() && problems.len() == 1);
     run::note(&home.env, "held back");
     assert!(

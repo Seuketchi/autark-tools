@@ -223,6 +223,12 @@ pub fn row(text: &str, current: bool) -> gtk::Button {
     content.append(&check);
     let row = gtk::Button::builder().child(&content).build();
     row.add_css_class("row");
+    // The check mark is there on every row, only drawn clear, so the row's own words would say it on each.
+    if current {
+        crate::speak::name(&row, &format!("{text}, in use"));
+    } else {
+        crate::speak::name(&row, text);
+    }
     row
 }
 

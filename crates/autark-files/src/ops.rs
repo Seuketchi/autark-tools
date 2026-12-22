@@ -34,12 +34,18 @@ pub enum Clash {
     Replace,
     /// Leave the new one out.
     Skip,
+    /// A folder goes into the folder of that name, and what is in it goes in with it; a file that is already there
+    /// is replaced as under `Replace` (the old one goes to the Trash). Anything that isn't a folder on both sides is
+    /// replaced.
+    Merge,
 }
 
 /// How a run behaves: set per call.
 #[derive(Default)]
 pub struct Options<'a> {
     pub clash: Clash,
+    /// What to do with particular sources, instead of `clash`: the answers to "already exists", one for each.
+    pub choices: &'a [(PathBuf, Clash)],
     /// Stops the run, between files and between chunks of a big one, when set.
     pub cancel: Option<&'a AtomicBool>,
     /// Told how far it has got, a few times a second.
@@ -239,13 +245,18 @@ pub fn run(op: Op) -> Done {
 pub fn run_with(op: Op, options: Options) -> Done {
     let Options {
         clash,
+        choices,
         cancel,
         progress,
         home_trash,
     } = options;
     let mut tracker = Tracker::new(cancel, progress);
     let home = home_trash.map_or_else(files::home_trash, Path::to_path_buf);
-    let plan = Plan { clash, home: &home };
+    let plan = Plan {
+        clash,
+        choices,
+        home: &home,
+    };
     let mut done = Done::default();
     let mut results = Vec::new();
     let (succeeded, message) = match op {
@@ -523,8 +534,67 @@ fn too_big_for_fat(path: &Path) -> Option<PathBuf> {
 /// How a copy or move deals with names that are taken, and where the old files go.
 struct Plan<'a> {
     clash: Clash,
+    /// Sources with an answer of their own.
+    choices: &'a [(PathBuf, Clash)],
     /// The home Trash: a replaced file goes there.
     home: &'a Path,
+}
+
+/// Whether `path` is a folder itself, not a link to one.
+fn is_folder(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Puts what is in the folder `from` into the folder `to`, which has the name already: a folder in both is merged
+/// in turn, a file in both is replaced (the old one to the Trash, so Undo brings it back). A move takes the
+/// original folder away once it is empty; if something stayed (an error, a cancel) it stays too.
+fn merge(
+    from: &Path,
+    to: &Path,
+    moving: bool,
+    plan: &Plan,
+    tracker: &mut Tracker,
+    done: &mut Done,
+) {
+    let verb = if moving { "move" } else { "copy" };
+    let children = match std::fs::read_dir(from) {
+        Ok(entries) => entries
+            .filter_map(|entry| match entry {
+                Ok(entry) => Some(entry.path()),
+                Err(err) => {
+                    fail(done, verb, from, &err);
+                    None
+                }
+            })
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            fail(done, verb, from, &err);
+            return;
+        }
+    };
+    let inner = Plan {
+        clash: Clash::Merge,
+        choices: &[],
+        home: plan.home,
+    };
+    let (errors, skipped) = (done.errors.len(), tracker.skipped.len());
+    // What is made inside is not a result of its own: the folder is.
+    transfer(
+        &children,
+        to,
+        moving,
+        &inner,
+        tracker,
+        done,
+        &mut Vec::new(),
+    );
+    let whole =
+        done.errors.len() == errors && tracker.skipped.len() == skipped && !tracker.cancelled;
+    if moving && whole {
+        // Only an empty folder goes (`remove_dir`); the permissions and times of the old one go with it.
+        let _ = std::fs::remove_dir(from);
+    }
 }
 
 /// Local time as the Trash spec wants it.
@@ -573,15 +643,24 @@ fn transfer(
             let policy = if !moving && target == *path {
                 Clash::KeepBoth
             } else {
-                plan.clash
+                plan.choices
+                    .iter()
+                    .find_map(|(source, clash)| (source == path).then_some(*clash))
+                    .unwrap_or(plan.clash)
             };
+            if policy == Clash::Merge && is_folder(path) && is_folder(&target) {
+                merge(path, &target, moving, plan, tracker, done);
+                results.push(target);
+                continue;
+            }
             match policy {
                 Clash::KeepBoth => target = files::free_name_os(into, file_name),
                 Clash::Skip => {
                     done.clashed.push(path.clone());
                     continue;
                 }
-                Clash::Replace => {
+                // A merge that isn't of two folders is a replace.
+                Clash::Replace | Clash::Merge => {
                     if files::is_within(path, &target) {
                         fail(done, verb, path, &"it is inside what it would replace");
                         continue;
@@ -699,6 +778,7 @@ fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn archives_are_known_by_name() {
@@ -894,6 +974,7 @@ mod tests {
                 Options {
                     clash,
                     home_trash: Some(&trash),
+                    choices: &[],
                     ..Options::default()
                 },
             )
@@ -918,6 +999,186 @@ mod tests {
         let names = std::fs::read_dir(dir.join("into")).unwrap().count();
         assert_eq!(names, 2, "nothing is left of the old one");
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F39: two folders of one name become one, instead of the old one being swapped for the new.
+    fn two_folders(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        for folder in ["src/d/sub", "into/d/sub"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        for (file, text) in [
+            ("src/d/a", "new a"),
+            ("src/d/sub/x", "new x"),
+            ("into/d/a", "old a"),
+            ("into/d/b", "old b"),
+            ("into/d/sub/y", "old y"),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        dir
+    }
+
+    fn text(dir: &Path, file: &str) -> Option<String> {
+        std::fs::read_to_string(dir.join(file)).ok()
+    }
+
+    #[test]
+    fn a_copy_that_merges_keeps_what_the_folder_already_held() {
+        let dir = two_folders("merge-copy");
+        let trash = dir.join("Trash");
+        let done = run_with(
+            Op::Copy(vec![dir.join("src/d")], dir.join("into")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.results, vec![dir.join("into/d")]);
+        let held = |file| text(&dir, file);
+        assert_eq!(
+            held("into/d/a").as_deref(),
+            Some("new a"),
+            "a clash is replaced"
+        );
+        assert_eq!(
+            held("into/d/b").as_deref(),
+            Some("old b"),
+            "the rest is kept"
+        );
+        assert_eq!(held("into/d/sub/y").as_deref(), Some("old y"));
+        assert_eq!(
+            held("into/d/sub/x").as_deref(),
+            Some("new x"),
+            "a folder in both is merged too"
+        );
+        assert_eq!(
+            held("src/d/a").as_deref(),
+            Some("new a"),
+            "a copy leaves the original"
+        );
+        let names = std::fs::read_dir(dir.join("into/d")).unwrap().count();
+        assert_eq!(names, 3, "no hidden leftovers: {names}");
+        // The replaced file is in the Trash, and Undo can bring it back.
+        assert!(
+            done.undo.iter().any(
+                |undo| matches!(undo, Undo::Trashed(item) if item.original == dir.join("into/d/a"))
+            ),
+            "{:?}",
+            done.undo
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_merges_empties_the_original_folder() {
+        let dir = two_folders("merge-move");
+        let trash = dir.join("Trash");
+        let done = run_with(
+            Op::Move(vec![dir.join("src/d")], dir.join("into")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.results, vec![dir.join("into/d")]);
+        assert!(!dir.join("src/d").exists(), "nothing is left to move");
+        assert_eq!(text(&dir, "into/d/sub/x").as_deref(), Some("new x"));
+        assert_eq!(text(&dir, "into/d/sub/y").as_deref(), Some("old y"));
+        assert_eq!(text(&dir, "into/d/a").as_deref(), Some("new a"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_merge_that_leaves_something_behind_keeps_the_original_folder() {
+        let dir = two_folders("merge-stuck");
+        // A file that can't be moved: its folder is read only, so the move fails and the file stays.
+        std::fs::set_permissions(
+            dir.join("src/d/sub"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let done = run_with(
+            Op::Move(vec![dir.join("src/d")], dir.join("into")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        std::fs::set_permissions(
+            dir.join("src/d/sub"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // Running as root nothing is refused: then there is nothing to see.
+        if !done.errors.is_empty() {
+            assert!(dir.join("src/d/sub/x").exists(), "what couldn't go stays");
+            assert!(dir.join("src/d").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_merge_of_a_folder_and_a_file_is_a_replace() {
+        let dir = scratch("merge-kinds");
+        std::fs::create_dir_all(dir.join("src/n")).unwrap();
+        std::fs::create_dir_all(dir.join("into")).unwrap();
+        std::fs::write(dir.join("src/n/inside"), "in").unwrap();
+        std::fs::write(dir.join("into/n"), "a file").unwrap();
+        let done = run_with(
+            Op::Copy(vec![dir.join("src/n")], dir.join("into")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/n/inside").as_deref(), Some("in"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_clash_can_have_its_own_answer() {
+        let dir = scratch("choices");
+        std::fs::create_dir_all(dir.join("into")).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(name), format!("new {name}")).unwrap();
+            std::fs::write(dir.join("into").join(name), format!("old {name}")).unwrap();
+        }
+        let sources: Vec<_> = ["a", "b", "c"].iter().map(|name| dir.join(name)).collect();
+        let choices = [
+            (dir.join("a"), Clash::Skip),
+            (dir.join("b"), Clash::Replace),
+        ];
+        let done = run_with(
+            Op::Copy(sources, dir.join("into")),
+            Options {
+                choices: &choices,
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/a").as_deref(), Some("old a"), "skipped");
+        assert_eq!(text(&dir, "into/b").as_deref(), Some("new b"), "replaced");
+        assert_eq!(
+            text(&dir, "into/c").as_deref(),
+            Some("old c"),
+            "the default keeps both…"
+        );
+        assert_eq!(
+            text(&dir, "into/c 2").as_deref(),
+            Some("new c"),
+            "…side by side"
+        );
+        assert_eq!(done.clashed, vec![dir.join("a")]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -959,6 +1220,7 @@ mod tests {
             Options {
                 clash: Clash::Replace,
                 home_trash: Some(&dir.join("trash")),
+                choices: &[],
                 ..Options::default()
             },
         );
@@ -1062,6 +1324,7 @@ mod tests {
                 cancel: Some(&flag),
                 progress: Some(&mut watch),
                 home_trash: Some(&trash),
+                choices: &[],
             },
         );
         assert!(done.errors.is_empty(), "{:?}", done.errors);
@@ -1096,6 +1359,7 @@ mod tests {
             Options {
                 clash: Clash::Replace,
                 home_trash: Some(&trash),
+                choices: &[],
                 ..Options::default()
             },
         );
@@ -1235,6 +1499,7 @@ mod tests {
         std::fs::write(dir.join(&odd), "payload").unwrap();
         let options = || Options {
             home_trash: Some(&trash),
+            choices: &[],
             ..Options::default()
         };
 
@@ -1274,6 +1539,7 @@ mod tests {
             Op::Trash(vec![dir.join("f")], "2026-10-17T18:30:00".into()),
             Options {
                 home_trash: Some(&home),
+                choices: &[],
                 ..Options::default()
             },
         );

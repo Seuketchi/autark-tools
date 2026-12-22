@@ -13,6 +13,7 @@ mod emoji;
 mod finder;
 mod search;
 mod snippets;
+mod speak;
 mod url_clean;
 mod windows;
 
@@ -124,6 +125,8 @@ struct Launcher {
     window: gtk::ApplicationWindow,
     dialog: gtk::Box,
     entry: gtk::Entry,
+    /// The button beside the field: to the Apps view and back.
+    browse: gtk::Button,
     results: gtk::Box,
     scroller: gtk::ScrolledWindow,
     /// Every installed app, shown in place of the results while `browsing`.
@@ -192,9 +195,10 @@ impl Launcher {
         search_icon.set_pixel_size(20);
         search_icon.add_css_class("search-icon");
         let entry = gtk::Entry::builder()
-            .placeholder_text("Search apps, files and actions")
+            .placeholder_text(SEARCH_NAME)
             .hexpand(true)
             .build();
+        speak::name(&entry, SEARCH_NAME);
         let esc = gtk::Label::new(Some("esc"));
         esc.add_css_class("key");
         esc.set_valign(gtk::Align::Center);
@@ -205,6 +209,7 @@ impl Launcher {
         browse.add_css_class("browse");
         browse.set_valign(gtk::Align::Center);
         browse.set_tooltip_text(Some("All apps"));
+        speak::name(&browse, BROWSE_NAME);
         header.append(&entry);
         header.append(&browse);
         header.append(&esc);
@@ -261,6 +266,7 @@ impl Launcher {
             window,
             dialog: dialog.clone(),
             entry,
+            browse: browse.clone(),
             results,
             scroller,
             grid,
@@ -756,6 +762,7 @@ impl Launcher {
         if !self.clipping.get() {
             return;
         }
+        speak::name(&self.entry, "Search the clipboard history");
         self.entry
             .set_placeholder_text(Some(if self.clips.borrow().paused() {
                 "History paused: new copies are not kept · ^P pin · ^D forget"
@@ -767,8 +774,8 @@ impl Launcher {
     /// Back to searching apps, files and actions.
     fn leave_clipboard(&self) {
         if self.clipping.replace(false) {
-            self.entry
-                .set_placeholder_text(Some("Search apps, files and actions"));
+            self.entry.set_placeholder_text(Some(SEARCH_NAME));
+            speak::name(&self.entry, SEARCH_NAME);
         }
     }
 
@@ -998,6 +1005,7 @@ impl Launcher {
         self.dialog.add_css_class("browsing");
         self.scroller.set_visible(false);
         self.grid.root.set_visible(true);
+        speak::name(&self.browse, "Back to search");
         self.reshape();
         self.entry.grab_focus();
     }
@@ -1019,6 +1027,7 @@ impl Launcher {
         self.dialog.remove_css_class("browsing");
         self.grid.root.set_visible(false);
         self.scroller.set_visible(true);
+        speak::name(&self.browse, BROWSE_NAME);
         self.reshape();
     }
 
@@ -1229,6 +1238,12 @@ impl Launcher {
         text.set_valign(gtk::Align::Center);
         text.append(&title);
         text.append(&detail);
+        let spoken = row_name(
+            hit,
+            asked.map_or(hit.detail.as_str(), |action| action.question()),
+            asked.is_some(),
+            self.can_paste,
+        );
         let open = gtk::Label::new(Some(match hit.target {
             Target::Clip(_) | Target::Copy(_) => "↵ copy",
             Target::Insert { .. } if self.can_paste => "↵ paste",
@@ -1239,7 +1254,13 @@ impl Launcher {
         }));
         open.add_css_class("open");
 
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        // A button to a screen reader, which can name it; the role is set as the box is made.
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .accessible_role(gtk::AccessibleRole::Button)
+            .build();
+        speak::name(&row, &spoken);
         row.add_css_class("row");
         row.append(&icon);
         row.append(&text);
@@ -1733,6 +1754,29 @@ fn chip_label(group: search::Group) -> &'static str {
         Group::Files => "Files",
         Group::Actions => "Actions",
         Group::Clipboard => "Clipboard",
+    }
+}
+
+/// The field's name while it searches, and its placeholder.
+const SEARCH_NAME: &str = "Search apps, files and actions";
+/// The name of the button beside the field while it leads to the Apps view.
+const BROWSE_NAME: &str = "Show all apps";
+
+/// A result row as spoken: what Enter does with it, its title (the start of a long one) and the line under it.
+fn row_name(hit: &Hit, detail: &str, asked: bool, can_paste: bool) -> String {
+    let does = match hit.target {
+        Target::Clip(_) | Target::Copy(_) => "Copy",
+        Target::Insert { .. } if can_paste => "Paste",
+        Target::Insert { .. } => "Copy",
+        Target::Window(_) => "Switch to",
+        Target::Action(_) if asked => "Confirm",
+        _ => "Open",
+    };
+    let title: String = hit.title.chars().take(80).collect();
+    if detail.is_empty() {
+        format!("{does} {title}")
+    } else {
+        format!("{does} {title}, {detail}")
     }
 }
 

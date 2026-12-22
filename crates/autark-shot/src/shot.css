@@ -51,7 +51,7 @@ window.shot-overlay {
   margin-left: 2px;
   padding: 0 16px;
   background-color: @accent;
-  color: white;
+  color: @on_accent;
   font-weight: 600;
 }
 
@@ -113,7 +113,7 @@ popover.shot-popover:not(.frost) > arrow {
   border: none;
   background: none;
   box-shadow: none;
-  color: @accent;
+  color: @accent_text;
   -gtk-icon-source: none;
 }
 

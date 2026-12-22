@@ -86,12 +86,12 @@ window:not(.frost) button.action {
 
 window:not(.frost) button.action.primary {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) button.action.danger {
   background-color: @danger;
-  color: @surface;
+  color: @on_danger;
 }
 
 window:not(.frost) button.action.plain {
@@ -191,7 +191,7 @@ window:not(.frost) button.day {
 
 window:not(.frost) button.day:checked {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 .problem {
@@ -254,6 +254,11 @@ window.clock.frost entry.field {
   background-color: @control;
   box-shadow: none;
   color: @text;
+}
+
+/* The ring of the app sheet, which `box-shadow: none` above would hide. */
+window.clock.frost entry.field:focus-within {
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 window.clock.frost spinbutton.digits {
