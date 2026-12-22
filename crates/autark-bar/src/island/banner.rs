@@ -1,18 +1,21 @@
 //! The Island's banners: a notification that `autark-notifyd` hands over (the `Banner` signal of `org.autark.Notifications1`,
 //! sent while the Island is on the bus) shown as a wide strip that grows out of the notch, with the app's icon, the summary,
-//! the body in two lines and the action buttons. A click on the words opens the notification, a button runs its action,
-//! Escape or a swipe puts the banner away (the notification stays in the centre), and the pointer on it holds it.
+//! the body in two lines, the action buttons and a close button. A click on the words opens the notification, a button runs
+//! its action, the close button, Escape or a swipe puts the banner away (the notification stays in the centre), and the
+//! pointer on it holds it.
 //!
 //! [`Queue`] is the decisions and holds no widgets and no clock: the time comes in with each call, and [`Queue::deadline`]
 //! says when [`Queue::tick`] is next needed. Banners that arrive close together wait their turn and the one shown says how
 //! many ("+2"); one with the id of a banner already there replaces it; a critical one (or one that asked for no expiry) stays
-//! until it is dismissed. While the queue is [blocked](Queue::set_blocked) (the card is open, or a full-screen window has the
-//! screen) nothing shows and nothing counts down: the banners wait, and the one that was shown starts again when it lifts.
+//! until it is dismissed, but when others wait behind it, it gives the notch up after [`CRITICAL_TURN`] and comes back after
+//! them. While the queue is [blocked](Queue::set_blocked) (the card is open, or a full-screen window has the screen) nothing
+//! shows and nothing counts down: the banners wait, and the one that was shown starts again when it lifts; [`AWAY_MIN`] or
+//! more that came meanwhile are replaced by one line, "12 while you were away", and the critical ones stay as they are.
 //!
 //! [`Banners`] is the widget, and [`follow`] listens to the bus. Nothing here has a timer: the one the Island sets is the
 //! queue's deadline, and the signal match is a rule in the bus, not a poll.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -28,12 +31,23 @@ use super::pages::notifications::{self, Item};
 pub const WIDTH: f64 = 460.0;
 /// How long a banner stays after the pointer leaves it, so that one being read is not taken away at once.
 pub const AFTER_HOVER: Duration = Duration::from_millis(1500);
-/// How many banners wait their turn; the oldest waiting one is dropped beyond this.
+/// How many banners wait their turn; the oldest waiting one that is not critical is dropped beyond this.
 pub const QUEUE: usize = 20;
 /// The most action buttons a banner shows.
 pub const BUTTONS: usize = 3;
 /// A notification's urgency, as the `Banner` signal gives it.
 pub const CRITICAL: u8 = 2;
+/// How long a critical banner holds the notch, from when it shows, while others wait behind it; then it goes to the back of
+/// the line (it stays until it is dismissed, but it does not keep later news off the notch). News that comes behind it later
+/// waits at least [`AFTER_HOVER`] from its arrival, and the pointer on it holds it, so a banner being read is not pulled away.
+pub const CRITICAL_TURN: Duration = Duration::from_secs(20);
+/// The id of the one banner that is not a notification: "12 while you were away" (never an id `notifyd` hands out).
+pub const AWAY_ID: u32 = u32::MAX;
+/// How many banners that came while the notch was blocked make a single "while you were away" line instead of a replay;
+/// fewer than this show one by one.
+pub const AWAY_MIN: usize = 3;
+/// How long the "while you were away" line stays.
+pub const AWAY_STAY: Duration = Duration::from_secs(6);
 
 /// One banner, as `notifyd` described it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +98,13 @@ pub struct Queue {
     waiting: VecDeque<Notice>,
     hover: bool,
     blocked: bool,
+    /// When the critical banner shown gives the notch to what waits behind it (see [`CRITICAL_TURN`]).
+    turn: Option<Instant>,
+    /// The ids of the banners (not critical ones) that came while blocked: what "while you were away" counts, also the ones
+    /// the queue was too short to keep.
+    missed: HashSet<u32>,
+    /// How many the "while you were away" line in the queue stands for.
+    away: usize,
 }
 
 impl Queue {
@@ -104,24 +125,54 @@ impl Queue {
             && shown.id == banner.id
         {
             *until = banner.stays().map(|stay| now + stay);
+            // Its turn starts over if it is critical now, and there is none if it is not.
+            self.turn = (banner.urgency == CRITICAL).then(|| now + CRITICAL_TURN);
             *shown = banner;
             return;
         }
         if let Some(waiting) = self.waiting.iter_mut().find(|b| b.id == banner.id) {
+            if self.blocked {
+                // A banner that came back critical is not one that can be folded into the count, and the other way round.
+                if banner.urgency == CRITICAL {
+                    self.missed.remove(&banner.id);
+                } else if banner.id != AWAY_ID {
+                    self.missed.insert(banner.id);
+                }
+            }
             *waiting = banner;
             return;
         }
-        self.waiting.push_back(banner);
-        while self.waiting.len() > QUEUE {
-            self.waiting.pop_front();
+        if self.blocked && banner.urgency != CRITICAL && banner.id != AWAY_ID {
+            self.missed.insert(banner.id);
         }
+        self.waiting.push_back(banner);
+        self.trim();
         if self.current.is_none() {
             self.advance(now);
+        } else if let Some(turn) = &mut self.turn {
+            // News came behind a critical banner: it is read a moment more, then it gives the notch up.
+            *turn = (*turn).max(now + AFTER_HOVER);
+        }
+    }
+
+    /// Keeps the line to [`QUEUE`]: the oldest waiting banner that is not critical goes first (the "while you were away"
+    /// line last of those, it carries a count), and a critical one only when nothing else is left to drop. A banner dropped
+    /// while blocked stays in the count of the away line (its id is in `missed`); the notification itself stays in the centre.
+    fn trim(&mut self) {
+        while self.waiting.len() > QUEUE {
+            let at = self
+                .waiting
+                .iter()
+                .position(|b| b.urgency != CRITICAL && b.id != AWAY_ID)
+                .or_else(|| self.waiting.iter().position(|b| b.urgency != CRITICAL))
+                .unwrap_or(0);
+            self.waiting.remove(at);
         }
     }
 
     /// The notification of a banner is gone: its banner goes, shown or waiting.
     pub fn close(&mut self, id: u32, now: Instant) {
+        self.missed.remove(&id);
         self.waiting.retain(|b| b.id != id);
         if self.current.as_ref().is_some_and(|(b, _)| b.id == id) {
             self.advance(now);
@@ -138,34 +189,71 @@ impl Queue {
     /// The pointer is on the banner, or has left it.
     pub fn set_hover(&mut self, on: bool, now: Instant) {
         self.hover = on;
-        if !on && let Some((_, Some(until))) = &mut self.current {
-            *until = (*until).max(now + AFTER_HOVER);
+        if !on {
+            if let Some((_, Some(until))) = &mut self.current {
+                *until = (*until).max(now + AFTER_HOVER);
+            }
+            if let Some(turn) = &mut self.turn {
+                *turn = (*turn).max(now + AFTER_HOVER);
+            }
         }
     }
 
-    /// Nothing shows while blocked, and the banner that was shown waits at the front and starts again after.
+    /// Nothing shows while blocked, and the banner that was shown waits at the front and starts again after. The ones that
+    /// came meanwhile, if there are [`AWAY_MIN`] or more, come back as one line, "12 while you were away", not one by one.
     pub fn set_blocked(&mut self, blocked: bool, now: Instant) {
         if self.blocked == blocked {
             return;
         }
         self.blocked = blocked;
         if blocked {
+            self.missed.clear();
             if let Some((banner, _)) = self.current.take() {
                 self.waiting.push_front(banner);
             }
+            self.turn = None;
         } else {
+            self.fold_missed();
             self.advance(now);
         }
     }
 
-    /// Time passed: a banner that has stayed its time goes, unless the pointer is on it.
+    /// Replaces the banners that came while blocked (all but the critical ones, which are never folded away) by the one
+    /// line that counts them, when there are enough of them to be a replay.
+    fn fold_missed(&mut self) {
+        let missed = std::mem::take(&mut self.missed);
+        if missed.len() < AWAY_MIN {
+            return;
+        }
+        self.waiting
+            .retain(|b| b.urgency == CRITICAL || !missed.contains(&b.id));
+        // A line from an earlier absence that was never seen is counted in.
+        let before = self.waiting.iter().position(|b| b.id == AWAY_ID);
+        let earlier = before.map_or(0, |at| {
+            self.waiting.remove(at);
+            self.away
+        });
+        self.away = earlier + missed.len();
+        self.waiting.push_back(away_notice(self.away));
+    }
+
+    /// Time passed: a banner that has stayed its time goes, unless the pointer is on it; a critical one that others wait
+    /// behind gives the notch up when its turn is over and goes to the back.
     pub fn tick(&mut self, now: Instant) {
-        if !self.hover
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|(_, until)| until.is_some_and(|until| until <= now))
+        if self.hover {
+            return;
+        }
+        let Some((banner, until)) = &self.current else {
+            return;
+        };
+        if until.is_some_and(|until| until <= now) {
+            self.advance(now);
+        } else if banner.urgency == CRITICAL
+            && !self.waiting.is_empty()
+            && self.turn.is_some_and(|turn| turn <= now)
+            && let Some((banner, _)) = self.current.take()
         {
+            self.waiting.push_back(banner);
             self.advance(now);
         }
     }
@@ -175,7 +263,14 @@ impl Queue {
         if self.hover {
             return None;
         }
-        self.current.as_ref().and_then(|(_, until)| *until)
+        let (banner, until) = self.current.as_ref()?;
+        let turn = (banner.urgency == CRITICAL && !self.waiting.is_empty())
+            .then_some(self.turn)
+            .flatten();
+        match (*until, turn) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn advance(&mut self, now: Instant) {
@@ -187,6 +282,25 @@ impl Queue {
                 (next, until)
             })
         };
+        self.turn = self
+            .current
+            .as_ref()
+            .filter(|(banner, _)| banner.urgency == CRITICAL)
+            .map(|_| now + CRITICAL_TURN);
+    }
+}
+
+/// The line that stands for `count` banners that came while the notch could not show them.
+fn away_notice(count: usize) -> Notice {
+    Notice {
+        id: AWAY_ID,
+        app: "Notifications".to_owned(),
+        icon: String::new(),
+        summary: format!("{count} while you were away"),
+        body: String::new(),
+        actions: Vec::new(),
+        urgency: 1,
+        timeout: Some(AWAY_STAY),
     }
 }
 
@@ -416,6 +530,8 @@ impl Banners {
             more.add_css_class("island-chip");
             head.append(&more);
         }
+        let handlers = self.handlers.clone();
+        head.append(&close_button(move || (handlers.dismiss)()));
         text.append(&head);
         let summary = gtk::Label::builder()
             .label(&banner.summary)
@@ -443,7 +559,14 @@ impl Banners {
         top.append(&text);
         let click = gtk::GestureClick::new();
         let (handlers, id) = (self.handlers.clone(), banner.id);
-        click.connect_released(move |_, _, _, _| (handlers.open)(id));
+        // The "while you were away" line is no notification: a click on it only puts it away.
+        click.connect_released(move |_, _, _, _| {
+            if id == AWAY_ID {
+                (handlers.dismiss)();
+            } else {
+                (handlers.open)(id);
+            }
+        });
         top.add_controller(click);
         self.root.append(&top);
 
@@ -461,6 +584,20 @@ impl Banners {
             self.root.append(&row);
         }
     }
+}
+
+/// The button that puts a banner away (the notification stays in the centre), for a pointer that has no swipe and an
+/// Island that has no keyboard for Escape. It is labelled for the screen reader and by a tooltip.
+pub fn close_button(on_close: impl Fn() + 'static) -> gtk::Button {
+    let button = gtk::Button::from_icon_name("window-close-symbolic");
+    button.add_css_class("island-step");
+    button.add_css_class("island-banner-close");
+    button.set_valign(gtk::Align::Center);
+    button.set_focus_on_click(false);
+    button.set_tooltip_text(Some("Dismiss"));
+    button.update_property(&[gtk::accessible::Property::Label("Dismiss banner")]);
+    button.connect_clicked(move |_| on_close());
+    button
 }
 
 /// Whether a swipe of this velocity (px/s) is a flick that puts the banner away: mostly sideways, or up toward the top edge,
@@ -642,6 +779,269 @@ mod tests {
         ];
         let keys: Vec<&str> = b.buttons().iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["reply", "mute", "a"]);
+    }
+
+    #[test]
+    fn a_critical_banner_does_not_keep_later_ones_waiting_and_comes_back_after_them() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(banner(1, CRITICAL, None), t);
+        // Nobody waits: it stays, with nothing to wake for.
+        assert_eq!(q.deadline(), None);
+        q.tick(t + secs(3600));
+        assert_eq!(shown(&q), Some(1));
+        // News comes an hour in: the critical one is read a moment more, then the news has its turn.
+        let later = t + secs(3600);
+        q.push(normal(2), later);
+        assert_eq!(shown(&q), Some(1));
+        assert_eq!(q.deadline(), Some(later + AFTER_HOVER));
+        q.tick(later + AFTER_HOVER);
+        let view = q.view().unwrap();
+        assert_eq!((view.banner.id, view.more), (2, 1), "the critical one waits behind");
+        // The news goes after its time and the critical one is back, for good this time.
+        q.tick(later + AFTER_HOVER + secs(5));
+        assert_eq!(shown(&q), Some(1));
+        assert_eq!(q.deadline(), None);
+        // Dismissing it is what ends it.
+        q.dismiss(later + secs(30));
+        assert_eq!(shown(&q), None);
+    }
+
+    #[test]
+    fn a_critical_banner_that_others_wait_behind_gives_up_the_notch_after_its_turn() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(banner(1, CRITICAL, None), t);
+        q.push(normal(2), t);
+        assert_eq!(q.deadline(), Some(t + CRITICAL_TURN));
+        q.tick(t + CRITICAL_TURN - secs(1));
+        assert_eq!(shown(&q), Some(1));
+        q.tick(t + CRITICAL_TURN);
+        assert_eq!(shown(&q), Some(2));
+        q.tick(t + CRITICAL_TURN + secs(5));
+        assert_eq!(shown(&q), Some(1));
+        // Two critical ones take turns until they are dismissed; neither is lost.
+        let mut q = Queue::default();
+        q.push(banner(1, CRITICAL, None), t);
+        q.push(banner(2, CRITICAL, None), t);
+        q.tick(t + CRITICAL_TURN);
+        assert_eq!(shown(&q), Some(2));
+        q.tick(t + 2 * CRITICAL_TURN);
+        assert_eq!(shown(&q), Some(1));
+        q.dismiss(t + 2 * CRITICAL_TURN);
+        assert_eq!(shown(&q), Some(2));
+    }
+
+    #[test]
+    fn the_pointer_on_a_critical_banner_holds_it_even_with_news_waiting() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(banner(1, CRITICAL, None), t);
+        q.push(normal(2), t);
+        q.set_hover(true, t + secs(5));
+        assert_eq!(q.deadline(), None);
+        q.tick(t + secs(600));
+        assert_eq!(shown(&q), Some(1));
+        q.set_hover(false, t + secs(600));
+        assert_eq!(q.deadline(), Some(t + secs(600) + AFTER_HOVER));
+        q.tick(t + secs(602));
+        assert_eq!(shown(&q), Some(2));
+    }
+
+    #[test]
+    fn banners_that_came_while_blocked_return_as_one_line_that_counts_them() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        for id in 1..=12 {
+            q.push(normal(id), t + secs(id.into()));
+        }
+        assert_eq!(shown(&q), None);
+        q.set_blocked(false, t + secs(600));
+        let view = q.view().unwrap();
+        assert_eq!((view.banner.id, view.more), (AWAY_ID, 0));
+        assert_eq!(view.banner.summary, "12 while you were away");
+        assert_eq!(q.deadline(), Some(t + secs(600) + AWAY_STAY));
+        q.tick(t + secs(600) + AWAY_STAY);
+        assert_eq!(shown(&q), None);
+    }
+
+    #[test]
+    fn the_count_includes_the_ones_the_queue_was_too_short_to_keep() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        for id in 0..40 {
+            q.push(normal(id), t);
+        }
+        q.set_blocked(false, t + secs(60));
+        assert_eq!(q.view().unwrap().banner.summary, "40 while you were away");
+        assert_eq!(q.view().unwrap().more, 0, "not 20 replays behind it");
+    }
+
+    #[test]
+    fn the_banner_that_was_on_comes_back_first_and_a_critical_one_is_not_folded_away() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(normal(1), t);
+        q.set_blocked(true, t + secs(1));
+        for id in 10..15 {
+            q.push(normal(id), t + secs(2));
+        }
+        q.push(banner(99, CRITICAL, None), t + secs(3));
+        q.set_blocked(false, t + secs(60));
+        assert_eq!(shown(&q), Some(1));
+        q.dismiss(t + secs(61));
+        assert_eq!(shown(&q), Some(99));
+        q.dismiss(t + secs(62));
+        let view = q.view().unwrap();
+        assert_eq!(view.banner.summary, "5 while you were away");
+        q.dismiss(t + secs(63));
+        assert_eq!(shown(&q), None);
+    }
+
+    #[test]
+    fn a_few_banners_that_came_while_blocked_still_show_one_by_one() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        q.push(normal(1), t);
+        q.push(normal(2), t);
+        q.set_blocked(false, t + secs(60));
+        let view = q.view().unwrap();
+        assert_eq!((view.banner.id, view.more), (1, 1));
+    }
+
+    #[test]
+    fn a_notification_cleared_while_blocked_is_not_counted_as_missed() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        for id in 1..=4 {
+            q.push(normal(id), t);
+        }
+        q.close(1, t + secs(1));
+        q.set_blocked(false, t + secs(60));
+        // Three are left: still a line, and it says 3.
+        assert_eq!(q.view().unwrap().banner.summary, "3 while you were away");
+    }
+
+    #[test]
+    fn a_line_nobody_saw_is_counted_into_the_next_one() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        for id in 1..=3 {
+            q.push(normal(id), t);
+        }
+        q.set_blocked(false, t + secs(10));
+        assert_eq!(q.view().unwrap().banner.summary, "3 while you were away");
+        q.set_blocked(true, t + secs(11));
+        for id in 4..=7 {
+            q.push(normal(id), t + secs(12));
+        }
+        q.set_blocked(false, t + secs(20));
+        let view = q.view().unwrap();
+        assert_eq!(view.banner.summary, "7 while you were away");
+        assert_eq!(view.more, 0, "one line, not two");
+    }
+
+    #[test]
+    fn a_full_line_drops_the_oldest_banner_that_is_not_critical_never_a_waiting_critical_one() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(normal(0), t);
+        q.push(banner(500, CRITICAL, None), t);
+        for id in 1..=30 {
+            q.push(normal(id), t);
+        }
+        assert_eq!(q.view().unwrap().more, QUEUE);
+        q.dismiss(t);
+        assert_eq!(shown(&q), Some(500), "the critical one kept its place at the front");
+        q.dismiss(t);
+        assert_eq!(shown(&q), Some(12), "the oldest normal ones went");
+    }
+
+    #[test]
+    fn a_critical_banner_that_came_first_while_blocked_survives_a_flood_and_the_flood_is_counted() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        q.push(banner(500, CRITICAL, None), t);
+        for id in 1..=30 {
+            q.push(normal(id), t);
+        }
+        q.set_blocked(false, t + secs(60));
+        assert_eq!(shown(&q), Some(500));
+        q.dismiss(t + secs(61));
+        let view = q.view().unwrap();
+        assert_eq!(view.banner.summary, "30 while you were away");
+        assert_eq!(view.more, 0);
+    }
+
+    #[test]
+    fn criticals_among_a_flood_of_normal_banners_all_stay_and_only_all_critical_lines_lose_the_oldest() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(normal(0), t);
+        for id in 100..110 {
+            q.push(banner(id, CRITICAL, None), t);
+            q.push(normal(id - 90), t);
+            q.push(normal(id - 50), t);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..QUEUE + 1 {
+            if let Some(id) = shown(&q) {
+                seen.push(id);
+            }
+            q.dismiss(t);
+        }
+        assert!((100..110).all(|id| seen.contains(&id)), "every critical one was shown: {seen:?}");
+        // Nothing but critical ones: the oldest goes at last.
+        let mut q = Queue::default();
+        for id in 1..=25 {
+            q.push(banner(id, CRITICAL, None), t);
+        }
+        assert_eq!(shown(&q), Some(1));
+        assert_eq!(q.view().unwrap().more, QUEUE);
+        q.dismiss(t);
+        assert_eq!(shown(&q), Some(6));
+    }
+
+    #[test]
+    fn a_banner_shown_that_is_replaced_by_a_critical_one_takes_its_turn_from_then_and_by_a_normal_one_none() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(normal(1), t);
+        let later = t + secs(100);
+        q.push(banner(1, CRITICAL, None), later);
+        q.push(normal(2), later);
+        assert_eq!(q.deadline(), Some(later + CRITICAL_TURN));
+        q.tick(later + CRITICAL_TURN);
+        assert_eq!(shown(&q), Some(2), "it does not pin the notch");
+        let mut q = Queue::default();
+        q.push(banner(1, CRITICAL, None), t);
+        q.push(banner(1, 1, Some(secs(5))), t + secs(1));
+        q.push(normal(2), t + secs(1));
+        assert_eq!(q.deadline(), Some(t + secs(6)));
+        q.tick(t + secs(6));
+        assert_eq!(shown(&q), Some(2));
+    }
+
+    #[test]
+    fn a_banner_that_comes_back_critical_while_blocked_is_not_counted_as_missed() {
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.set_blocked(true, t);
+        for id in 1..=3 {
+            q.push(normal(id), t);
+        }
+        q.push(banner(3, CRITICAL, None), t + secs(1));
+        q.set_blocked(false, t + secs(60));
+        let view = q.view().unwrap();
+        assert_eq!((view.banner.id, view.more), (1, 2), "two are too few to fold");
+    }
+
+    /// Needs a display, so it is left out of the plain run: `cargo test -p autark-bar -- --ignored close_button` on a private
+    /// headless one.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_close_button_is_labelled_and_puts_the_banner_away() {
+        gtk::init().expect("a display");
+        let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let button = close_button({
+            let closed = closed.clone();
+            move || closed.set(closed.get() + 1)
+        });
+        assert_eq!(button.tooltip_text().as_deref(), Some("Dismiss"));
+        button.emit_clicked();
+        assert_eq!(closed.get(), 1);
     }
 
     #[test]

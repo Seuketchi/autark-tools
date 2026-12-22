@@ -957,8 +957,12 @@ fn render(ui: &Rc<Ui>) {
         .clone()
         .or_else(|| live.text(core.registry.strip_text(), hold));
     // At rest the notch says nothing in words, only with its signs.
-    let words = if view.mode == Mode::Rest || banner.is_some() {
+    // While a banner hangs under the head, the strip's own notice still shows there (it expires on its own clock and would
+    // go unseen); the rest of the strip's words wait for the banner to leave.
+    let words = if view.mode == Mode::Rest {
         None
+    } else if banner.is_some() {
+        view.notice.as_deref()
     } else {
         line.as_deref()
     };
