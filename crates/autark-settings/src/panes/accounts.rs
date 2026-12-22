@@ -298,22 +298,23 @@ impl Accounts {
 
     fn other_mail(self: &Rc<Self>) {
         let (window, column) = dialog(self.list.root(), "Add a mail account");
+        let fields = fields();
         let labels: Vec<&str> = PRESETS.iter().map(|preset| preset.label).collect();
         let provider = gtk::DropDown::from_strings(&labels);
         provider.add_css_class("choice");
         provider.set_widget_name("accounts:provider");
-        column.append(&field("Provider", &provider));
+        fields.append(&field("Provider", &provider));
         let email = entry("accounts:email", "ada@example.org");
-        column.append(&field("Email address", &email));
+        fields.append(&field("Email address", &email));
         let password = secret("accounts:password", true);
-        column.append(&field("Password or app password", &password));
-        column.append(&ui::note(
+        fields.append(&field("Password or app password", &password));
+        fields.append(&ui::note(
             "iCloud, Fastmail and Yahoo want an app password, made in your account's security settings.",
         ));
         let imap = entry("accounts:imap", "imap.example.org:993");
-        column.append(&field("Incoming mail server (IMAP)", &imap));
+        fields.append(&field("Incoming mail server (IMAP)", &imap));
         let smtp = entry("accounts:smtp", "smtp.example.org:465");
-        column.append(&field("Outgoing mail server (SMTP)", &smtp));
+        fields.append(&field("Outgoing mail server (SMTP)", &smtp));
         provider.connect_selected_notify({
             let (imap, smtp) = (imap.clone(), smtp.clone());
             move |provider| {
@@ -335,22 +336,36 @@ impl Accounts {
                 Ok(Adding::Mail { new, password })
             }
         };
-        self.finish_form(&window, &column, &[&password], submit);
+        self.finish_form(&window, &column, fields, &[&password], submit);
     }
 
     fn manor(self: &Rc<Self>) {
         let (window, column) = dialog(self.list.root(), "Add a manor");
+        let fields = fields();
         let address = entry("accounts:address", "https://wall.example.org");
-        column.append(&field("Address", &address));
+        fields.append(&field("Address", &address));
         // No peek: a token is never shown.
         let token = secret("accounts:token", false);
-        column.append(&field("Token, if it asks for one", &token));
-        let answer = ui::note(if MANOR_CAN_TEST {
-            ""
-        } else {
-            "Testing the connection isn't available yet."
-        });
+        fields.append(&field("Token, if it asks for one", &token));
+        // The answer is about what was asked: an edit clears it, and one still on its way is dropped.
+        let answer = ui::note("");
         answer.set_widget_name("accounts:answer");
+        // No empty line while there is nothing to say.
+        answer.set_visible(false);
+        answer.connect_label_notify(|answer| answer.set_visible(!answer.label().is_empty()));
+        let asked = Rc::new(Cell::new(0u32));
+        let edited = {
+            let (answer, asked) = (answer.clone(), asked.clone());
+            move || {
+                asked.set(asked.get() + 1);
+                answer.set_label("");
+            }
+        };
+        address.connect_changed({
+            let edited = edited.clone();
+            move |_| edited()
+        });
+        token.connect_changed(move |_| edited());
         let test = ui::button("Test", {
             let (pane, address, token, answer) = (
                 Rc::downgrade(self),
@@ -360,21 +375,24 @@ impl Accounts {
             );
             move |_| {
                 let Some(pane) = pane.upgrade() else { return };
+                asked.set(asked.get() + 1);
                 let token = Zeroizing::new(token.text().to_string());
                 let address = match manor_address(&address.text(), &token) {
                     Ok(address) => address,
                     Err(why) => return answer.set_label(&why),
                 };
                 answer.set_label("Asking the manor…");
-                let answer = answer.clone();
+                let (answer, asked, mine) = (answer.clone(), asked.clone(), asked.get());
                 glib::spawn_future_local(async move {
                     let text = match pane.connection().await {
                         Ok(connection) => test_manor(&connection, &address, token.trim())
                             .await
-                            .map_or_else(said, |word| verdict(&word)),
+                            .map_or_else(untested, |word| verdict(&word)),
                         Err(why) => why,
                     };
-                    answer.set_label(&text);
+                    if asked.get() == mine {
+                        answer.set_label(&text);
+                    }
                 });
             }
         });
@@ -382,8 +400,11 @@ impl Accounts {
         test.set_sensitive(MANOR_CAN_TEST);
         ui::name(&test, "Test the connection to the manor");
         test.set_halign(gtk::Align::Start);
-        column.append(&test);
-        column.append(&answer);
+        fields.append(&test);
+        if !MANOR_CAN_TEST {
+            fields.append(&ui::note("Testing the connection isn't available yet."));
+        }
+        fields.append(&answer);
         let submit = {
             let (address, token) = (address.clone(), token.clone());
             move || {
@@ -392,31 +413,49 @@ impl Accounts {
                 Ok(Adding::Manor { address, token })
             }
         };
-        self.finish_form(&window, &column, &[&token], submit);
+        self.finish_form(&window, &column, fields, &[&token], submit);
     }
 
-    /// Adds the error line and the buttons to a form. `submit` reads the form; what is wrong with it, or what the
-    /// service says, stays in the form. The secrets are wiped from their entries when the window goes.
+    /// Adds a form's fields, its error line and its buttons. `submit` reads the form; what is wrong with it, or what
+    /// the service says, stays in the form. While the service adds, the form takes nothing more and stays open: the
+    /// account can't be called back. The secrets are wiped from their entries when the window goes.
     fn finish_form(
         self: &Rc<Self>,
         window: &gtk::Window,
         column: &gtk::Box,
+        fields: gtk::Box,
         secrets: &[&gtk::PasswordEntry],
         submit: impl Fn() -> Result<Adding, String> + 'static,
     ) {
+        column.append(&fields);
+        let progress = ui::note("");
+        progress.set_visible(false);
+        column.append(&progress);
         let error = ui::note("");
         error.add_css_class("error");
-        error.set_widget_name("accounts:error");
         error.set_visible(false);
         column.append(&error);
         let add = gtk::Button::with_label("Add account");
         add.add_css_class("small");
         add.add_css_class("suggested-action");
         add.set_widget_name("accounts:confirm");
+        let secrets: Vec<gtk::PasswordEntry> = secrets.iter().map(|&entry| entry.clone()).collect();
+        // Not the button's sensitivity alone: Enter in a field emits `clicked` on an insensitive button too.
+        let busy = Rc::new(Cell::new(false));
         add.connect_clicked({
-            let (pane, window, error) = (Rc::downgrade(self), window.downgrade(), error.clone());
+            let (pane, window, error, progress, busy) = (
+                Rc::downgrade(self),
+                window.downgrade(),
+                error.clone(),
+                progress.clone(),
+                busy.clone(),
+            );
+            let secrets = secrets.clone();
             move |button| {
                 let Some(pane) = pane.upgrade() else { return };
+                if busy.get() {
+                    return;
+                }
                 let adding = match submit() {
                     Ok(adding) => adding,
                     Err(why) => {
@@ -425,15 +464,23 @@ impl Accounts {
                         return;
                     }
                 };
-                error.set_visible(false);
+                busy.set(true);
+                fields.set_sensitive(false);
                 button.set_sensitive(false);
+                error.set_visible(false);
+                progress.set_label("Adding the account…");
+                progress.set_visible(true);
                 pane.say(None);
-                let (window, error, button) = (window.clone(), error.clone(), button.clone());
+                let (window, fields, button) = (window.clone(), fields.clone(), button.clone());
+                let (error, progress, busy) = (error.clone(), progress.clone(), busy.clone());
+                let secret = secrets.first().cloned();
                 glib::spawn_future_local(async move {
                     let done = match pane.proxy().await {
                         Ok(proxy) => adding.add(&proxy).await.map_err(said),
                         Err(why) => Err(why),
                     };
+                    busy.set(false);
+                    progress.set_visible(false);
                     let open = window.upgrade().filter(|window| window.is_visible());
                     match (done, open) {
                         (Ok(()), Some(window)) => window.close(),
@@ -441,9 +488,14 @@ impl Accounts {
                         (Err(why), Some(_)) => {
                             error.set_label(&why);
                             error.set_visible(true);
+                            fields.set_sensitive(true);
                             button.set_sensitive(true);
+                            // Going insensitive dropped the focus.
+                            if let Some(secret) = secret {
+                                secret.grab_focus();
+                            }
                         }
-                        // The form was closed while the keyring was asking.
+                        // The window was taken away with Settings' own.
                         (Err(why), None) => pane.failed("The account wasn't added.", &why),
                     }
                     pane.refresh();
@@ -454,12 +506,16 @@ impl Accounts {
         buttons.append(&cancel(window));
         buttons.append(&add);
         column.append(&buttons);
-        let secrets: Vec<gtk::PasswordEntry> = secrets.iter().map(|&entry| entry.clone()).collect();
         for entry in &secrets {
             let add = add.clone();
             entry.connect_activate(move |_| add.emit_clicked());
         }
         window.connect_close_request(move |_| {
+            // Cancel, Escape and the close button all come here.
+            if busy.get() {
+                progress.set_label("Still adding the account. Answer the keyring if it is asking.");
+                return glib::Propagation::Stop;
+            }
             for entry in &secrets {
                 entry.set_text("");
             }
@@ -678,6 +734,14 @@ async fn keyring_locked(connection: &zbus::Connection) -> Option<bool> {
 
 const LOCKED: &str = "The keyring is locked.";
 
+/// Why the manor couldn't be asked, naming the manor's service and not the accounts'.
+fn untested(error: zbus::Error) -> String {
+    format!(
+        "Couldn't test the manor. {}",
+        sentence(&bus::message(error, "Manor"))
+    )
+}
+
 /// A failed call in plain words.
 fn said(error: zbus::Error) -> String {
     plain_error(&bus::message(error, "Accounts"))
@@ -831,11 +895,18 @@ fn buttons() -> gtk::Box {
 
 fn cancel(window: &gtk::Window) -> gtk::Button {
     let window = window.downgrade();
-    ui::button("Cancel", move |_| {
+    let cancel = ui::button("Cancel", move |_| {
         if let Some(window) = window.upgrade() {
             window.close();
         }
-    })
+    });
+    cancel.set_widget_name("accounts:cancel");
+    cancel
+}
+
+/// The box of a form's fields, which go insensitive together while the form is being sent.
+fn fields() -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Vertical, 12)
 }
 
 /// A form's label over its control, which the label also names.
@@ -1106,6 +1177,15 @@ mod tests {
         }
     }
 
+    struct FakeManor;
+
+    #[zbus::interface(name = "org.autark.Manor1")]
+    impl FakeManor {
+        fn test(&self, _address: String, _token: String) -> String {
+            "refused".to_owned()
+        }
+    }
+
     struct FakeSecrets;
 
     #[zbus::interface(name = "org.freedesktop.Secret.Service")]
@@ -1288,7 +1368,7 @@ mod tests {
         .unwrap();
         manor.id = "manor".to_owned();
         *fake.accounts.lock().unwrap() = vec![google, other, manor];
-        let (_server, client) = glib::MainContext::default().block_on(async {
+        let (server, client) = glib::MainContext::default().block_on(async {
             let server = bus
                 .connect()
                 .name("org.autark.Accounts1")
@@ -1335,8 +1415,26 @@ mod tests {
         password.set_text("hunter2");
         named::<gtk::Entry>(&form, "accounts:imap").set_text("i.x.org");
         named::<gtk::Entry>(&form, "accounts:smtp").set_text("s.x.org");
-        click(&form, "accounts:confirm");
+        // Enter twice, the second before the first is answered: one account.
+        password.emit_by_name::<()>("activate", &[]);
+        assert!(!password.is_sensitive(), "the fields are off while adding");
+        password.emit_by_name::<()>("activate", &[]);
+        // Cancel and closing the window wait for the answer: the account can't be called back.
+        click(&form, "accounts:cancel");
+        form.close();
+        assert!(form.is_visible());
+        assert!(words(&form).contains("Still adding the account"));
+        assert_eq!(password.text(), "hunter2");
         until("the new account", || listed("new@x.org · Mail"));
+        spin();
+        let adds = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.starts_with("add_password"))
+            .count();
+        assert_eq!(adds, 1, "Enter twice adds once");
         assert!(fake.called(
             r#"add_password generic new@x.org hunter2 {"imap":"i.x.org:993","smtp":"s.x.org:465"}"#
         ));
@@ -1388,9 +1486,42 @@ mod tests {
         let test: gtk::Button = named(&form, "accounts:test");
         assert_eq!(test.is_sensitive(), MANOR_CAN_TEST);
         assert!(words(&form).contains("isn't available yet"));
-        named::<gtk::Entry>(&form, "accounts:address").set_text("https://wall.example.org");
+        let address: gtk::Entry = named(&form, "accounts:address");
+        address.set_text("https://wall.example.org");
         let token: gtk::PasswordEntry = named(&form, "accounts:token");
         assert!(!token.shows_peek_icon());
+        token.set_text("s3cret");
+
+        // What the Test button will do once it is on (`emit_clicked` reaches it while off).
+        let answer: gtk::Label = named(&form, "accounts:answer");
+        test.emit_clicked();
+        until("no manor service", || {
+            answer.text() == "Couldn't test the manor. Manor isn't running."
+        });
+        glib::MainContext::default().block_on(async {
+            server
+                .object_server()
+                .at("/org/autark/Manor1", FakeManor)
+                .await
+                .expect("the fake manor");
+            server
+                .request_name("org.autark.Manor1")
+                .await
+                .expect("its name");
+        });
+        test.emit_clicked();
+        until("the verdict", || answer.text().starts_with("Refused"));
+        address.set_text("https://other.example.org");
+        assert_eq!(answer.text(), "", "an edit clears the verdict");
+        test.emit_clicked();
+        token.set_text("s3cret2");
+        spin();
+        assert_eq!(
+            answer.text(),
+            "",
+            "a late answer about old words is dropped"
+        );
+        address.set_text("https://wall.example.org");
         token.set_text("s3cret");
         click(&form, "accounts:confirm");
         until("the manor", || {
