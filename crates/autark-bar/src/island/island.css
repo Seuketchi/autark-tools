@@ -294,16 +294,16 @@ window.island {
 }
 
 /* Frost: the same notch with Frost's corners, and with quiet window buttons no accent: the dot and a lit button are plain
-   white. Under `.frost` only (frost.rs); `@on_accent` is the look's white. */
+   white. Under `.frost` only (frost.rs); not `@on_accent`, which is near-black on a light accent, and this is on black. */
 
 .island-stage.frost.quiet .island-dot {
-  background-color: @on_accent;
+  background-color: white;
 }
 
 .island-stage.frost.quiet button.island-quick.on,
 .island-stage.frost.quiet button.island-choice.on {
-  background-color: alpha(@on_accent, 0.3);
-  color: @on_accent;
+  background-color: alpha(white, 0.3);
+  color: white;
 }
 
 /* The AI Agents page: cards of a little white on the black, a scrolling column, bars and a map drawn in white at different
@@ -351,13 +351,14 @@ window.island {
   color: #ffffff;
 }
 
+/* The accent, lightened: the Island is black in the light look too, where the accents are the deep ones. */
 .island-working {
-  color: @accent;
+  color: mix(@accent, white, 0.35);
 }
 
 /* A reading that is old is drawn quieter. */
 .stale {
-  opacity: 0.55;
+  opacity: 0.8;
 }
 
 .island-agents progressbar trough,
@@ -366,7 +367,7 @@ window.island {
 }
 
 .island-stage.frost.quiet .island-working {
-  color: @on_accent;
+  color: white;
 }
 
 /* The module grid: tiles in the Island's own black and white, with a tint on the icon of some modules. The page it was

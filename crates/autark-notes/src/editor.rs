@@ -1041,9 +1041,9 @@ fn tag_colours(
         colours.push((name, Paint::Background, shade(&palette.accent_soft)));
     }
     for (name, colour) in [
-        ("marker", &palette.faint),
+        ("marker", &palette.text3),
         ("bullet", &palette.accent),
-        ("checkbox", &palette.accent),
+        ("checkbox", &palette.accent_text),
         ("done", &palette.text3),
     ] {
         colours.push((name, Paint::Foreground, shade(colour)));

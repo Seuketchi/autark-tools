@@ -63,7 +63,7 @@ window:not(.frost) button.place .glyph {
 
 window:not(.frost) button.place .note {
   font-size: 11px;
-  color: @text3;
+  color: @text2;
 }
 
 /* A section's heading is a button so the keyboard reaches it; it looks like the label it is, with a ring on focus. */
@@ -104,7 +104,7 @@ window:not(.frost) .crumbs {
 }
 
 window:not(.frost) .crumbs .separator {
-  color: @faint;
+  color: @text3;
 }
 
 window:not(.frost) button.crumb {
@@ -196,7 +196,7 @@ window:not(.frost) gridview.icons .name {
 
 window:not(.frost) gridview.icons > child:selected .name {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 /* Something in the themes pads plain boxes inside grid items; the icon holders stay tight. */
@@ -211,7 +211,7 @@ window:not(.frost) .badge {
   padding: 1px 5px;
   border-radius: 4px;
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -245,7 +245,7 @@ window:not(.frost) columnview.rows listview > row {
 
 window:not(.frost) columnview.rows listview > row:selected {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) columnview.rows listview > row > cell {
@@ -257,7 +257,7 @@ window:not(.frost) columnview.rows .sub {
 }
 
 window:not(.frost) columnview.rows listview > row:selected .sub {
-  color: @accent_soft;
+  color: @on_accent;
 }
 
 /* Info pane */
@@ -293,7 +293,7 @@ window:not(.frost) button.open {
   margin-top: 6px;
   border-radius: 8px;
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
   font-weight: 600;
 }
 
@@ -342,7 +342,7 @@ window:not(.frost) .status {
 window:not(.frost) button.undo {
   padding: 0 8px;
   border-radius: 6px;
-  color: @accent;
+  color: @accent_text;
   font-size: 12px;
   font-weight: 600;
 }
@@ -376,7 +376,7 @@ window:not(.frost) popover.menu modelbutton {
 window:not(.frost) popover.menu modelbutton:hover,
 window:not(.frost) popover.menu modelbutton:selected {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) popover.menu separator {
@@ -410,7 +410,7 @@ window:not(.frost) .page-icon {
 
 /* On a selected row the folder would vanish into the accent, so it turns light. */
 window:not(.frost) columnview.rows listview > row:selected .folder-icon {
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) .branch-mark {
@@ -671,7 +671,7 @@ window.files.frost columnview.rows .sub {
 }
 
 window.files.frost columnview.rows listview > row:selected .sub {
-  color: alpha(@on_accent, 0.8);
+  color: @on_accent;
 }
 
 /* The info pane and the status bar */
@@ -751,13 +751,14 @@ window.files.frost button.undo {
   min-height: 22px;
   padding: 0 var(--space-2);
   background: none;
-  color: @accent;
+  color: @accent_text;
   font-size: 11px;
   font-weight: 600;
 }
 
 window.files.frost button.undo:hover {
   background-color: @control;
+  color: @text;
 }
 
 window.files.frost popover entry selection,

@@ -320,7 +320,7 @@ button.small:disabled {
 
 .monitor-size {
   font-size: 11px;
-  color: @text2;
+  color: @text;
 }
 
 /* Appearance */
@@ -385,7 +385,7 @@ button.row.pick:hover {
 }
 
 button.row.pick .mark {
-  color: @accent;
+  color: @accent_text;
   font-weight: 700;
 }
 

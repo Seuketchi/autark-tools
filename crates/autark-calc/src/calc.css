@@ -90,7 +90,7 @@ window.calc:not(.frost) button.key.operator {
 
 window.calc:not(.frost) button.key.equals {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
   font-size: 24px;
   font-weight: 500;
 }
@@ -134,6 +134,10 @@ window.calc.frost button.key.operator:hover {
 window.calc.frost button.key.operator {
   color: @accent_text;
   font-size: 24px;
+}
+
+window.calc.frost button.key.operator:hover {
+  color: @text;
 }
 
 window.calc.frost button.key.equals {

@@ -25,7 +25,7 @@ window {
 .logo {
   min-width: 32px;
   padding: 0;
-  color: @accent;
+  color: @accent_text;
 }
 
 .app-name {
@@ -103,7 +103,7 @@ popover.panel .row:hover {
 }
 
 popover.panel .check {
-  color: @accent;
+  color: @accent_text;
 }
 
 popover.panel scale trough {
@@ -288,7 +288,7 @@ popover.panel.frost scale slider {
   margin: -6px;
   border: none;
   border-radius: var(--radius-capsule);
-  background-color: @on_accent;
+  background-color: white;
   box-shadow: 0 1px 3px alpha(@shadow, 0.35);
 }
 

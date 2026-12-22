@@ -62,6 +62,11 @@ window.mail:not(.frost) .messages .snippet {
   font-size: 12px;
 }
 
+window.mail:not(.frost) .messages row:selected .date,
+window.mail:not(.frost) .messages row:selected .snippet {
+  color: @accent_text;
+}
+
 window.mail:not(.frost) .reader {
   padding: 20px 28px;
 }
@@ -200,10 +205,6 @@ window.mail.frost .messages row .date {
 
 window.mail.frost .messages row:not(:selected) .date {
   color: @text3;
-}
-
-window.mail.frost .messages row:selected .date {
-  opacity: 0.85;
 }
 
 window.mail.frost .messages entry.app-search {

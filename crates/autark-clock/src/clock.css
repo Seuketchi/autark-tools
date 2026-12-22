@@ -86,12 +86,12 @@ window:not(.frost) button.action {
 
 window:not(.frost) button.action.primary {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 window:not(.frost) button.action.danger {
   background-color: @danger;
-  color: @surface;
+  color: @on_danger;
 }
 
 window:not(.frost) button.action.plain {
@@ -191,7 +191,7 @@ window:not(.frost) button.day {
 
 window:not(.frost) button.day:checked {
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 .problem {
