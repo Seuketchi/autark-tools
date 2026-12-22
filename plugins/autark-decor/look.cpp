@@ -280,34 +280,34 @@ look_t look_t::load()
     {
         look.bar   = hex("#1E1E1E");
         look.text  = hex("#F5F5F7");
-        look.text2 = hex(contrast ? "#D1D1D6" : "#A1A1A6");
-        look.text3 = hex(contrast ? "#AEAEB2" : "#8E8E93");
+        look.text2 = hex(contrast ? "#D1D1D6" : "#B3B3B7");
+        look.text3 = hex(contrast ? "#AEAEB2" : "#A5A5AA");
         look.border = hex(contrast ? "#636366" : "#3D3C3B");
-        look.danger = hex("#FF4245");
+        look.danger = hex("#FF9597");
     } else if (look.frost)
     {
         look.bar   = hex("#ECECEC");
         look.text  = hex("#1D1D1F");
-        look.text2 = hex(contrast ? "#48484A" : "#6E6E73");
-        look.text3 = hex(contrast ? "#636366" : "#8E8E93");
+        look.text2 = hex(contrast ? "#3A3A3C" : "#4F4F54");
+        look.text3 = hex(contrast ? "#55555A" : "#5F5F63");
         look.border = hex(contrast ? "#B5B5BA" : "#D8D8D8");
-        look.danger = hex("#FF383C");
+        look.danger = hex("#AB2528");
     } else if (look.dark)
     {
         look.bar   = hex("#201E1A");
         look.text  = hex("#ECE8E1");
-        look.text2 = hex(contrast ? "#CFC8BD" : "#A8A196");
-        look.text3 = hex(contrast ? "#B3AC9F" : "#8A8378");
+        look.text2 = hex(contrast ? "#CFC8BD" : "#B6B0A7");
+        look.text3 = hex(contrast ? "#B3AC9F" : "#A5A097");
         look.border = hex(contrast ? "#5A554D" : "#3A3731");
-        look.danger = hex("#E5806B");
+        look.danger = hex("#EB9C8C");
     } else
     {
         look.bar   = hex("#EFECE5");
         look.text  = hex("#24221E");
-        look.text2 = hex(contrast ? "#4A453F" : "#68625A");
-        look.text3 = hex(contrast ? "#57524B" : "#7A736A");
+        look.text2 = hex(contrast ? "#4A453F" : "#5A544D");
+        look.text3 = hex(contrast ? "#57524B" : "#666158");
         look.border = hex(contrast ? "#C2BAAC" : "#E2DDD3");
-        look.danger = hex("#C4503C");
+        look.danger = hex("#973E2F");
     }
 
     look.dot_close    = hex("#EC6765");
@@ -630,7 +630,8 @@ cairo_surface_t *draw_bar(const look_t& look, const metrics_t& m, const bar_layo
             }
         } else
         {
-            // chrome.rs CSS: no plate until hovered (text at 8 %, 14 % held), close turning red with a white symbol.
+            // chrome.rs CSS: no plate until hovered (text at 8 %, 14 % held), close turning red with
+            // its symbol in on_danger: near-black in the dark looks, whose danger is a light red.
             rgba_t glyph = state.active ? look.text2 : look.text3;
             if (hovered)
             {
@@ -643,7 +644,7 @@ cairo_surface_t *draw_bar(const look_t& look, const metrics_t& m, const bar_layo
                     }
 
                     set(cr, plate);
-                    glyph = hex("#FFFFFF");
+                    glyph = hex(look.dark ? "#1D1D1F" : "#FFFFFF");
                 } else
                 {
                     set(cr, with_alpha(look.text, pressed ? 0.14 : 0.08));

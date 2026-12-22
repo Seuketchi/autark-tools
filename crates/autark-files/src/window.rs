@@ -4,7 +4,7 @@
 //! menu items, and keeping its own state on the window with `Window::part`.
 
 use std::any::{Any, TypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -20,7 +20,7 @@ use crate::info::Info;
 use crate::nav::{self, Location};
 use crate::picker::Pick;
 use crate::views::{self, Hooks};
-use crate::{App, edit, features, listing, menus, picker};
+use crate::{App, edit, features, listing, menus, picker, speak};
 
 /// What a window is for.
 #[derive(Clone)]
@@ -84,7 +84,13 @@ pub struct Window {
     /// The window buttons, the toolbar they sit in under Linen and the sidebar's top row they sit in under Frost.
     controls: gtk::WindowControls,
     toolbar: gtk::Box,
+    /// Whether the look puts the buttons in the sidebar (Frost), and whether it draws them as dots, once it is known.
+    look: Cell<Option<(bool, bool)>>,
     sidebar_head: gtk::Box,
+    /// The sidebar with its scroller, which gives way when the window is narrow.
+    side_holder: gtk::ScrolledWindow,
+    /// What the window's width leaves room for (see `room_for`).
+    pub room: Cell<Room>,
     /// Each module's own state, by type (see `part`).
     parts: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
     pub me: Weak<Window>,
@@ -111,13 +117,14 @@ impl Window {
         );
         let this = Rc::new_cyclic(|me: &Weak<Window>| Self::build(app, shared, mode, me.clone()));
         this.connect();
+        this.watch_width();
         for feature in this.mode.features() {
             (feature.install)(&this);
         }
         features::check(&this);
         let has = |name: &str| this.window.lookup_action(name).is_some();
         this.forward.set_visible(has("forward"));
-        this.info_toggle.set_visible(has("toggle-info"));
+        this.info_toggle.set_visible(has("toggle-info") && this.room.get().info);
         this.dress(&theme::look());
         let me = Rc::downgrade(&this);
         theme::on_change(move |look| {
@@ -210,14 +217,25 @@ impl Window {
         let back = gtk::Button::from_icon_name("go-previous-symbolic");
         back.add_css_class("back");
         back.set_tooltip_text(Some("Back (Alt+Left)"));
+        speak::name(&back, "Back");
         let forward = gtk::Button::from_icon_name("go-next-symbolic");
         forward.add_css_class("forward");
         forward.set_tooltip_text(Some("Forward (Alt+Right)"));
+        speak::name(&forward, "Forward");
         forward.set_action_name(Some("win.forward"));
         forward.set_visible(false);
         let crumbs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         crumbs.add_css_class("crumbs");
+        speak::group(&crumbs, "Path");
         crumbs.set_hexpand(true);
+        // A long path doesn't hold the window wide: the path bar scrolls, and stays at the end, which is where you are.
+        let crumbs_holder = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hexpand(true)
+            .child(&crumbs)
+            .build();
+        crumbs_holder.hadjustment().connect_changed(|bar| bar.set_value(bar.upper() - bar.page_size()));
         let empty_trash = gtk::Button::with_label("Empty Trash");
         empty_trash.add_css_class("empty-trash");
         empty_trash.set_action_name(Some("win.empty-trash"));
@@ -229,11 +247,13 @@ impl Window {
             .visible(false)
             .build();
         info_toggle.add_css_class("info-toggle");
+        speak::name(&info_toggle, "Info pane");
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search")
             .width_chars(18)
             .build();
         search.add_css_class("search");
+        speak::name(&search, "Search files");
         search.add_css_class("app-search");
         let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         toolbar.add_css_class("files-toolbar");
@@ -249,7 +269,7 @@ impl Window {
         for widget in [
             back.upcast_ref::<gtk::Widget>(),
             forward.upcast_ref(),
-            crumbs.upcast_ref(),
+            crumbs_holder.upcast_ref(),
             empty_trash.upcast_ref(),
             switch.upcast_ref(),
             info_toggle.upcast_ref(),
@@ -279,7 +299,7 @@ impl Window {
         body.append(&over);
         body.append(
             &gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
+                .hscrollbar_policy(gtk::PolicyType::External)
                 .propagate_natural_width(true)
                 .child(&info.root)
                 // `info` shows it as it was last left; a window that picks goes without.
@@ -294,8 +314,16 @@ impl Window {
         main.append(&timeline_slot);
         main.append(&body);
         main.append(&status_bar);
+        // Both side panes ask for no width of their own from the window, so a narrow window can go below what they
+        // would need; `fit` takes them away, the preview first, when there isn't room.
+        let side_holder = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(true)
+            .child(&side)
+            .build();
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        content.append(&side);
+        content.append(&side_holder);
         content.append(&main);
         window.set_child(Some(&content));
 
@@ -334,6 +362,9 @@ impl Window {
             controls,
             toolbar,
             sidebar_head,
+            side_holder,
+            room: Cell::new(Room::ALL),
+            look: Cell::new(None),
             parts: RefCell::default(),
             me,
         }
@@ -347,15 +378,87 @@ impl Window {
         }
         let frost = look.theme.design == Design::Frost;
         self.sidebar_head.set_visible(frost);
+        self.look.set(Some((frost, look.theme.dots())));
+        self.place_window_buttons();
+    }
+
+    /// Frost's window buttons sit at the top of the sidebar; with the sidebar gone they go first in the toolbar.
+    fn place_window_buttons(&self) {
+        let Some((frost, dots)) = self.look.get() else {
+            return;
+        };
+        let in_sidebar = frost && self.room.get().sidebar;
         place_controls(
             &self.controls,
-            if frost {
+            if in_sidebar {
                 &self.sidebar_head
             } else {
                 &self.toolbar
             },
-            !frost && !look.theme.dots(),
+            !frost && !dots,
         );
+    }
+
+    #[cfg(test)]
+    pub fn side_holder_visible(&self) -> bool {
+        self.side_holder.is_visible()
+    }
+
+    /// Whether the window buttons are somewhere on screen.
+    #[cfg(test)]
+    pub fn controls_in_window(&self) -> bool {
+        self.controls.is_ancestor(&self.window) && self.controls.is_visible()
+    }
+
+    /// Takes the preview away when the window is too narrow for it, then the sidebar, and puts them back when it
+    /// is wide enough again. What the user chose with Info stays what they chose.
+    fn fit(&self) {
+        let width = self.window.width();
+        if width <= 0 {
+            return;
+        }
+        let min = |widget: &gtk::Widget| widget.measure(gtk::Orientation::Horizontal, -1).0;
+        // The window buttons are in the sidebar's head, and not in the toolbar's width, while the sidebar is there.
+        let buttons = if self.controls.parent().as_ref() == Some(self.sidebar_head.upcast_ref()) {
+            min(self.controls.upcast_ref())
+        } else {
+            0
+        };
+        let main = min(self.views.upcast_ref())
+            .max(min(self.toolbar.upcast_ref()) + buttons)
+            .max(min(self.status.upcast_ref()));
+        let room = room_for(width, main);
+        if room == self.room.replace(room) {
+            return;
+        }
+        self.side_holder.set_visible(room.sidebar);
+        self.place_window_buttons();
+        let has_info = self.window.lookup_action("toggle-info");
+        if let Some(action) = has_info.and_downcast_ref::<gio::SimpleAction>() {
+            action.set_enabled(room.info);
+        }
+        self.info_toggle.set_visible(has_info.is_some() && room.info);
+        crate::info::fit(self);
+    }
+
+    /// Watches the window's width, for `fit`.
+    fn watch_width(&self) {
+        let me = self.me.clone();
+        self.window.connect_realize(move |window| {
+            let me = me.clone();
+            let Some(surface) = window.surface() else {
+                return;
+            };
+            surface.connect_layout(move |_, _, _| {
+                let me = me.clone();
+                // After the window has taken the new size.
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = me.upgrade() {
+                        this.fit();
+                    }
+                });
+            });
+        });
     }
 
     /// What every window does whatever modules it has: the views' own keys, and letting go of it when it closes.
@@ -465,6 +568,33 @@ impl Window {
     }
 }
 
+/// How wide the sidebar is, and the preview pane beside the views.
+const SIDEBAR_WIDTH: i32 = 216;
+const INFO_WIDTH: i32 = 248;
+
+/// Which side panes a window has room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub sidebar: bool,
+    pub info: bool,
+}
+
+impl Room {
+    pub const ALL: Room = Room {
+        sidebar: true,
+        info: true,
+    };
+}
+
+/// What `width` leaves room for when the views, toolbar and status bar need `main` between them. The preview
+/// goes first, then the sidebar, so the main part is never squeezed.
+pub fn room_for(width: i32, main: i32) -> Room {
+    Room {
+        sidebar: width >= SIDEBAR_WIDTH + main,
+        info: width >= SIDEBAR_WIDTH + main + INFO_WIDTH,
+    }
+}
+
 /// Puts the window buttons in `bar`, first, or last when `last` (Linen's own buttons go at the right).
 fn place_controls(controls: &gtk::WindowControls, bar: &gtk::Box, last: bool) {
     if controls.parent().as_ref() != Some(bar.upcast_ref()) {
@@ -494,6 +624,33 @@ fn header_align(design: Design) -> gtk::Align {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_preview_goes_first_and_then_the_sidebar() {
+        // The views need 565, the toolbar a little more: the main part needs 600.
+        let main = 600;
+        assert_eq!(room_for(1200, main), Room::ALL);
+        // Half of a 1920 px screen: Files was 1020 wide at least, and now fits.
+        assert_eq!(
+            room_for(960, main),
+            Room {
+                sidebar: true,
+                info: false
+            }
+        );
+        assert_eq!(
+            room_for(640, main),
+            Room {
+                sidebar: false,
+                info: false
+            }
+        );
+        // The edges: exactly enough keeps the pane.
+        assert!(room_for(SIDEBAR_WIDTH + main + INFO_WIDTH, main).info);
+        assert!(!room_for(SIDEBAR_WIDTH + main + INFO_WIDTH - 1, main).info);
+        assert!(room_for(SIDEBAR_WIDTH + main, main).sidebar);
+        assert!(!room_for(SIDEBAR_WIDTH + main - 1, main).sidebar);
+    }
 
     #[test]
     fn frost_centres_the_header_items_and_linen_stretches_them() {

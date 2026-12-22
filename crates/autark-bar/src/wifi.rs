@@ -17,6 +17,7 @@ use gtk::prelude::*;
 
 use crate::menu;
 use crate::shared::Shared;
+use crate::speak;
 
 #[derive(Clone, Default, PartialEq)]
 pub enum Wifi {
@@ -224,11 +225,38 @@ impl Source {
     }
 }
 
+/// A made-up backend with a connected network and one not joined yet, for the screen-reader name test.
+#[cfg(test)]
+pub fn sample() -> Source {
+    let network = |id: &str, bars, known, connected| Network {
+        id: id.into(),
+        name: id.into(),
+        bars,
+        secured: true,
+        known,
+        connected,
+    };
+    let mut state = State::default();
+    state.apply(Update::Status(Wifi::Connected {
+        name: "Home".into(),
+        bars: 3,
+    }));
+    state.apply(Update::Networks(vec![
+        network("Home", 3, true, true),
+        network("Cafe", 1, false, false),
+    ]));
+    Source {
+        state: Shared::new(state),
+        commands: async_channel::unbounded().0,
+    }
+}
+
 /// The Wi-Fi page of the Control Center: the switch, and the networks to join (a password asked under a secured one that was
 /// not joined before). It follows the backend for as long as it exists; [`Source::scan`] looks again when it is shown.
 pub fn panel(source: &Source) -> gtk::Box {
     let commands = source.commands.clone();
     let power = gtk::Switch::builder().valign(gtk::Align::Center).build();
+    speak::name(&power, "Wi-Fi");
     // Set while the switch is moved to match the backend, so that isn't sent back as a change.
     let syncing = Rc::new(std::cell::Cell::new(false));
     power.connect_state_set({
@@ -371,7 +399,25 @@ fn network_row(network: &Network) -> gtk::Button {
     content.append(&check);
     let row = gtk::Button::builder().child(&content).build();
     row.add_css_class("row");
+    speak::name(&row, &network_name(network));
     row
+}
+
+/// A network's row as spoken: its strength, lock and check mark are only drawn.
+fn network_name(network: &Network) -> String {
+    let mut name = network.name.clone();
+    if network.connected {
+        name.push_str(", connected");
+    }
+    if network.secured {
+        name.push_str(", secured");
+    }
+    name.push_str(match network.bars {
+        0 | 1 => ", weak signal",
+        2 => ", fair signal",
+        _ => ", strong signal",
+    });
+    name
 }
 
 /// The password field shown under a secured network that hasn't been joined before, or whose join failed; for one
@@ -391,6 +437,7 @@ impl Join {
             .hexpand(true)
             .build();
         entry.set_placeholder_text(Some("Password"));
+        speak::name(&entry, "Password");
         let button = gtk::Button::with_label("Join");
         button.add_css_class("join");
         let forget = gtk::Button::with_label("Forget");
@@ -462,6 +509,7 @@ impl Join {
             *self.network.borrow_mut() = Some(network.id.clone());
         }
         self.forget.set_visible(network.known);
+        speak::name(&self.entry, &format!("Password for {}", network.name));
         if let Some(list) = row.parent().and_downcast::<gtk::Box>() {
             list.insert_child_after(&self.widget, Some(row));
             if focus {

@@ -37,7 +37,7 @@ window.player picture {
   padding: 8px 18px;
   border-radius: 10px;
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
   font-weight: 500;
 }
 
@@ -107,7 +107,7 @@ window:not(.frost) .controls button.control.primary {
   padding: 8px;
   border-radius: 999px;
   background-color: @accent;
-  color: @surface;
+  color: @on_accent;
 }
 
 .controls .time {

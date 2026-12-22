@@ -208,8 +208,9 @@ pub fn is_night() -> bool {
 const GTK_FONT_POINTS: f64 = 11.0;
 
 /// Passes the theme on to other GTK apps through `gtk-3.0` and `gtk-4.0`'s `settings.ini`: dark or not, the
-/// font and its size. Other keys and lines in those files stay. GTK reads them as an app starts, so it's
-/// apps opened afterwards that follow.
+/// font and its size, animations or none. Other keys and lines in those files stay. GTK reads them as an app
+/// starts, so it's apps opened afterwards that follow. GNOME's own settings, which GTK 3 on Wayland reads over
+/// those files, are told about dark and animations.
 pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -234,6 +235,10 @@ pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
         ("gtk-font-name", format!("{font} {points}")),
         // Where the window buttons go: Frost's dots at the left, Autark's quiet ones at the right.
         ("gtk-decoration-layout", gtk_decoration_layout(theme).into()),
+        (
+            "gtk-enable-animations",
+            u8::from(!theme.reduce_motion).to_string(),
+        ),
     ];
     for version in ["gtk-3.0", "gtk-4.0"] {
         let path = config.join(version).join("settings.ini");
@@ -256,6 +261,14 @@ pub fn write_gtk_settings(theme: &Theme) -> std::io::Result<()> {
             } else {
                 "default"
             },
+        ])
+        .output();
+    let _ = std::process::Command::new("gsettings")
+        .args([
+            "set",
+            "org.gnome.desktop.interface",
+            "enable-animations",
+            if theme.reduce_motion { "false" } else { "true" },
         ])
         .output();
     write_gtk_css(&config.join("gtk-4.0"), theme)
@@ -338,7 +351,9 @@ fn gtk_css_text(theme: &Theme) -> String {
 @define-color accent_fg_color {on_accent};
 @define-color accent_color {accent_text};
 @define-color destructive_bg_color {danger};
+@define-color destructive_fg_color {on_danger};
 @define-color error_bg_color {danger};
+@define-color error_fg_color {on_danger};
 
 {buttons}",
         surface = p.surface,
@@ -350,6 +365,7 @@ fn gtk_css_text(theme: &Theme) -> String {
         on_accent = p.on_accent,
         accent_text = p.accent_text,
         danger = p.danger,
+        on_danger = p.on_danger,
     )
 }
 
@@ -375,12 +391,13 @@ windowcontrols:not(.autark-controls) button:hover {{
 
 windowcontrols:not(.autark-controls) button.close:hover {{
   background-color: {danger};
-  color: #FFFFFF;
+  color: {on_danger};
 }}
 ",
         text = p.text,
         text2 = p.text2,
         danger = p.danger,
+        on_danger = p.on_danger,
     )
 }
 
@@ -527,8 +544,10 @@ const FROST_ALIASES: [(&str, &str); 4] = [
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
 /// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
-/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. Linen has the same tokens
-/// with its present, nearly opaque values, so shared CSS works in both looks.
+/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_app` is the fill under
+/// app text (sidebars, popovers, alerts, tooltips): app windows aren't blurred, so it is nearly opaque
+/// (`frost_app_text_reads_over_unblurred_content`). Linen has the same tokens with its present, nearly opaque values,
+/// so shared CSS works in both looks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub ground: String,
@@ -553,6 +572,8 @@ pub struct Palette {
     /// Cards a shade off the surface.
     pub raised: String,
     pub danger: String,
+    /// Text and icons on a `danger` fill: white where it reads, else near-black (the dark looks' danger is a light red).
+    pub on_danger: String,
     /// Things to look at soon: an app busy for minutes, power draw.
     pub warning: String,
     /// Good news whatever the accent: connected, healthy.
@@ -563,8 +584,10 @@ pub struct Palette {
     pub glass_thin: String,
     /// Drop-downs, Control Center, notifications, Spotlight, the switcher, the Island expanded.
     pub glass: String,
-    /// The Settings sidebar, lock-screen cards, the OSD.
+    /// Lock-screen cards, the OSD, notification cards, the polkit dialog.
     pub glass_thick: String,
+    /// Glass under an app's own text.
+    pub glass_app: String,
     /// Grouped rows inside a glass panel.
     pub card_on_glass: String,
     /// A 1 px highlight just inside a glass edge.
@@ -597,6 +620,45 @@ pub struct Palette {
     pub sys_gray: String,
 }
 
+/// The text on a filled accent, and the fill: `on` if it reads at 4.5:1 on `fill`, else white on a fill darkened by
+/// at most a fifth (the accent stays itself), else near-black text on `fill` as it is. So white on Apple's green
+/// (2.2:1) becomes dark text, and white on blue (4.0:1) a slightly deeper blue.
+fn readable_fill(fill: &str, on: &str) -> (String, String) {
+    const READABLE: f64 = 4.5;
+    const DARK: &str = "#1D1D1F";
+    if contrast_ratio(fill, on) >= READABLE {
+        return (fill.to_owned(), on.to_owned());
+    }
+    for percent in 0..=20 {
+        let deeper = mix("#000000", fill, f64::from(percent) / 100.0);
+        if contrast_ratio(&deeper, "#FFFFFF") >= READABLE {
+            return (deeper, "#FFFFFF".to_owned());
+        }
+    }
+    if contrast_ratio(fill, DARK) >= READABLE {
+        return (fill.to_owned(), DARK.to_owned());
+    }
+    (fill.to_owned(), on.to_owned())
+}
+
+/// The relative luminance of a `#RRGGBB` colour (WCAG 2).
+fn luminance(hex: &str) -> f64 {
+    let [r, g, b] = rgb(hex).map(|c| {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// The WCAG 2 contrast ratio of two `#RRGGBB` colours, 1 to 21: text needs 4.5.
+pub fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// `hex` with `alpha`, as `rgba(r, g, b, a)`.
 fn rgba(hex: &str, alpha: f64) -> String {
     let [r, g, b] = channels(hex);
@@ -624,12 +686,14 @@ impl Palette {
             bar: String::new(),
             raised: String::new(),
             danger: String::new(),
+            on_danger: String::new(),
             warning: String::new(),
             good: String::new(),
             shadow: String::new(),
             glass_thin: String::new(),
             glass: String::new(),
             glass_thick: String::new(),
+            glass_app: String::new(),
             card_on_glass: String::new(),
             glass_edge: String::new(),
             glass_line: String::new(),
@@ -685,6 +749,8 @@ impl Palette {
             .find(|(name, ..)| *name == accent)
             .copied()
             .unwrap_or(ACCENTS[0]);
+        let (dark_hex, on_dark) = readable_fill(dark_hex, on_dark);
+        let (light_hex, on_light) = readable_fill(light_hex, "#FFFFFF");
         let mut palette = if dark {
             let surface = "#26241F";
             Self {
@@ -693,18 +759,18 @@ impl Palette {
                 sidebar: "#201E1A".into(),
                 border: "#3A3731".into(),
                 text: "#ECE8E1".into(),
-                text2: "#A8A196".into(),
-                text3: "#8A8378".into(),
+                text2: "#B6B0A7".into(),
+                text3: "#A5A097".into(),
                 heading: "#D9D3C9".into(),
                 faint: "#5C574F".into(),
-                accent: dark_hex.into(),
-                on_accent: on_dark.into(),
-                accent_soft: mix(dark_hex, surface, 0.22),
-                accent_text: mix(dark_hex, "#FFFFFF", 0.82),
+                accent: dark_hex.clone(),
+                on_accent: on_dark,
+                accent_soft: mix(&dark_hex, surface, 0.22),
+                accent_text: mix(&dark_hex, "#FFFFFF", 0.82),
                 wall: "#1F1D19".into(),
                 bar: "rgba(38, 36, 31, 0.78)".into(),
                 raised: "#2E2B26".into(),
-                danger: "#E5806B".into(),
+                danger: "#EB9C8C".into(),
                 warning: "#E3B866".into(),
                 good: "#7FB89A".into(),
                 shadow: "#000000".into(),
@@ -716,8 +782,8 @@ impl Palette {
                 ("#E1EDE6".to_owned(), "#336650".to_owned())
             } else {
                 (
-                    mix(light_hex, "#FFFFFF", 0.14),
-                    mix(light_hex, "#000000", 0.84),
+                    mix(&light_hex, "#FFFFFF", 0.14),
+                    mix(&light_hex, "#000000", 0.84),
                 )
             };
             Self {
@@ -726,19 +792,19 @@ impl Palette {
                 sidebar: "#EFECE5".into(),
                 border: "#E2DDD3".into(),
                 text: "#24221E".into(),
-                text2: "#68625A".into(),
-                text3: "#7A736A".into(),
+                text2: "#5A544D".into(),
+                text3: "#666158".into(),
                 heading: "#3E3A34".into(),
                 faint: "#C9C2B6".into(),
-                accent: light_hex.into(),
-                on_accent: "#FFFFFF".into(),
+                accent: light_hex,
+                on_accent: on_light,
                 accent_soft: soft,
                 accent_text: text,
                 wall: "#E7E1D6".into(),
                 bar: "rgba(255, 253, 249, 0.75)".into(),
                 raised: "#FBFAF7".into(),
-                danger: "#C4503C".into(),
-                warning: "#A9741E".into(),
+                danger: "#973E2F".into(),
+                warning: "#8E6119".into(),
                 good: "#336650".into(),
                 shadow: "#463A28".into(),
                 ..Self::system(false)
@@ -748,6 +814,7 @@ impl Palette {
         palette.glass_thin = palette.bar.clone();
         palette.glass = rgba(&palette.surface, 0.94);
         palette.glass_thick = rgba(&palette.sidebar, 0.94);
+        palette.glass_app = palette.glass_thick.clone();
         palette.card_on_glass = palette.raised.clone();
         palette.glass_edge = "transparent".into();
         palette.glass_line = rgba(&palette.text, 0.10);
@@ -755,6 +822,8 @@ impl Palette {
         palette.control_hover = rgba(&palette.text, 0.12);
         palette.track = rgba(&palette.text, 0.12);
         palette.selection_inactive = rgba(&palette.text, 0.08);
+        palette.legible_accent_text(dark);
+        palette.set_on_danger();
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#CFC8BD", "#B3AC9F", "#5A554D", "#7D776C")
@@ -788,7 +857,9 @@ impl Palette {
             0.0
         };
         let glass = |hex: &str, alpha: f64| rgba(hex, alpha.max(floor));
-        let accent_hex = if dark { dark_hex } else { light_hex };
+        // The soft shade is mixed from the accent as drawn; the fill under white or dark text may be a shade deeper.
+        let designed = if dark { dark_hex } else { light_hex };
+        let (accent_hex, on_accent) = readable_fill(designed, on_accent);
         // Blue's text shades are measured; the others are mixed the same way.
         let accent_text = match (name, dark) {
             ("blue", false) => "#0062CC".to_owned(),
@@ -797,37 +868,38 @@ impl Palette {
             (_, true) => mix(dark_hex, "#FFFFFF", 0.74),
         };
         let mut palette = if dark {
-            let surface = "#2A2928";
+            let surface = "#2A2A2C";
             let glass_thin = glass("#1E1E1E", 0.34);
             Self {
                 ground: "#1E1E1E".into(),
                 surface: surface.into(),
-                sidebar: "#2C2A28".into(),
+                sidebar: "#2C2C2E".into(),
                 border: "#3D3C3B".into(),
                 text: "#F5F5F7".into(),
-                text2: "#A1A1A6".into(),
-                text3: "#8E8E93".into(),
+                text2: "#B3B3B7".into(),
+                text3: "#A5A5AA".into(),
                 heading: "#E5E5EA".into(),
                 faint: "#48484A".into(),
-                accent: accent_hex.into(),
-                on_accent: on_accent.into(),
-                accent_soft: mix(accent_hex, surface, 0.22),
+                accent: accent_hex.clone(),
+                on_accent,
+                accent_soft: mix(designed, surface, 0.22),
                 accent_text,
                 wall: "#1C1C1E".into(),
                 bar: glass_thin.clone(),
                 raised: "#292929".into(),
-                danger: "#FF4245".into(),
+                danger: "#FF9597".into(),
                 warning: "#FF9230".into(),
                 good: "#30D158".into(),
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#181818", 0.74),
-                glass_thick: glass("#2C2A28", 0.84),
+                glass_thick: glass("#2C2C2E", 0.84),
+                glass_app: glass("#2B2B2D", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.07),
                 glass_edge: rgba("#FFFFFF", 0.10),
                 glass_line: rgba("#000000", 0.55),
-                control: "#434343".into(),
-                control_hover: "#4D4D4D".into(),
+                control: "#3A3A3C".into(),
+                control_hover: "#444446".into(),
                 track: "#484847".into(),
                 selection_inactive: "#464646".into(),
                 ..Self::system(true)
@@ -841,24 +913,25 @@ impl Palette {
                 sidebar: "#E8E8E8".into(),
                 border: "#D8D8D8".into(),
                 text: "#1D1D1F".into(),
-                text2: "#6E6E73".into(),
-                text3: "#8E8E93".into(),
+                text2: "#4F4F54".into(),
+                text3: "#5F5F63".into(),
                 heading: "#1D1D1F".into(),
                 faint: "#C7C7CC".into(),
-                accent: accent_hex.into(),
-                on_accent: on_accent.into(),
-                accent_soft: mix(accent_hex, surface, 0.16),
+                accent: accent_hex.clone(),
+                on_accent,
+                accent_soft: mix(designed, surface, 0.16),
                 accent_text,
                 wall: "#D9DEE6".into(),
                 bar: glass_thin.clone(),
                 raised: "#F5F5F7".into(),
-                danger: "#FF383C".into(),
-                warning: "#C76E00".into(),
-                good: "#248A3D".into(),
+                danger: "#AB2528".into(),
+                warning: "#9B5600".into(),
+                good: "#1F7734".into(),
                 shadow: "#000000".into(),
                 glass_thin,
                 glass: glass("#F6F6F6", 0.72),
                 glass_thick: glass("#ECECEC", 0.84),
+                glass_app: glass("#ECECEC", 0.95),
                 card_on_glass: rgba("#FFFFFF", 0.55),
                 glass_edge: rgba("#FFFFFF", 0.55),
                 glass_line: rgba("#000000", 0.12),
@@ -869,16 +942,53 @@ impl Palette {
                 ..Self::system(false)
             }
         };
+        palette.legible_accent_text(dark);
+        palette.set_on_danger();
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#D1D1D6", "#AEAEB2", "#636366", "#7C7C80")
             } else {
-                ("#48484A", "#636366", "#B5B5BA", "#A1A1A6")
+                ("#3A3A3C", "#55555A", "#B5B5BA", "#A1A1A6")
             };
             (palette.text2, palette.text3, palette.border, palette.faint) =
                 (text2.into(), text3.into(), border.into(), faint.into());
         }
         palette
+    }
+
+    /// `on_danger`: white where it reads on `danger` at 4.5:1, else near-black. The dark looks' danger is a light red
+    /// (so that it reads as text), and white on it is under 3:1.
+    fn set_on_danger(&mut self) {
+        self.on_danger = if contrast_ratio(&self.danger, "#FFFFFF") >= 4.5 {
+            "#FFFFFF"
+        } else {
+            "#1D1D1F"
+        }
+        .into();
+    }
+
+    /// Moves `accent_text` toward black (light) or white (dark), a percent at a time, until it reads at 4.5:1 on
+    /// every ground it can sit on and on `accent_soft`: the accent's own shade is only a start, and a light
+    /// accent like yellow or green has no dark-enough shade of itself.
+    fn legible_accent_text(&mut self, dark: bool) {
+        let grounds = [
+            &self.ground,
+            &self.surface,
+            &self.sidebar,
+            &self.raised,
+            &self.accent_soft,
+        ];
+        let toward = if dark { "#FFFFFF" } else { "#000000" };
+        let start = self.accent_text.clone();
+        let reads = |hex: &str| {
+            grounds
+                .iter()
+                .all(|ground| contrast_ratio(hex, ground) >= 4.55)
+        };
+        self.accent_text = (0..=100)
+            .map(|percent| mix(toward, &start, f64::from(percent) / 100.0))
+            .find(|hex| reads(hex))
+            .unwrap_or(start);
     }
 
     /// GTK CSS `@define-color` lines, so stylesheets say `@accent` instead of a hex value.
@@ -889,7 +999,7 @@ impl Palette {
             .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); 45] {
+    pub fn tokens(&self) -> [(&'static str, &str); 47] {
         [
             ("ground", &self.ground),
             ("surface", &self.surface),
@@ -908,12 +1018,14 @@ impl Palette {
             ("bar", &self.bar),
             ("raised", &self.raised),
             ("danger", &self.danger),
+            ("on_danger", &self.on_danger),
             ("warning", &self.warning),
             ("good", &self.good),
             ("shadow", &self.shadow),
             ("glass_thin", &self.glass_thin),
             ("glass", &self.glass),
             ("glass_thick", &self.glass_thick),
+            ("glass_app", &self.glass_app),
             ("card_on_glass", &self.card_on_glass),
             ("glass_edge", &self.glass_edge),
             ("glass_line", &self.glass_line),
@@ -1309,13 +1421,12 @@ mod style {
 
     /// Loads `css` for the whole display with the theme's tokens, and keeps it current. This is the shell's way
     /// (the bar, the dock, the launcher...); an app window loads its stylesheet with [`crate::app::install`], which
-    /// adds the shared app sheet under Frost.
+    /// adds the look's shared app sheet.
     pub fn install(css: &'static str) {
         install_sheet(css, Sheet::Shell);
     }
 
-    /// Whose stylesheet it is: the shell's, or an app's, which gets the shared app sheet (`app.css`) while the look
-    /// is Frost.
+    /// Whose stylesheet it is: the shell's, or an app's, which gets the look's shared app sheet (`crate::app::sheet`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Sheet {
         Shell,
@@ -1557,7 +1668,11 @@ mod tests {
             (frost.accent.as_str(), frost.font.as_str()),
             ("blue", "Inter")
         );
-        assert_eq!(frost.palette().accent, "#007AFF");
+        assert_eq!(
+            frost.palette().accent,
+            "#0071ED",
+            "blue, a shade deeper for white text"
+        );
         // Said out loud, they stay: sage in Frost is green.
         let said: Theme =
             toml::from_str("look = \"frost\"\naccent = \"sage\"\nfont = \"Geist\"\n").unwrap();
@@ -1653,8 +1768,10 @@ mod tests {
 @define-color accent_bg_color #3F7A5F;
 @define-color accent_fg_color #FFFFFF;
 @define-color accent_color #336650;
-@define-color destructive_bg_color #C4503C;
-@define-color error_bg_color #C4503C;
+@define-color destructive_bg_color #973E2F;
+@define-color destructive_fg_color #FFFFFF;
+@define-color error_bg_color #973E2F;
+@define-color error_fg_color #FFFFFF;
 
 windowcontrols:not(.autark-controls) button {
   min-width: 28px;
@@ -1665,7 +1782,7 @@ windowcontrols:not(.autark-controls) button {
   border-radius: 8px;
   box-shadow: none;
   background: none;
-  color: #68625A;
+  color: #5A544D;
 }
 
 windowcontrols:not(.autark-controls) button:hover {
@@ -1674,7 +1791,7 @@ windowcontrols:not(.autark-controls) button:hover {
 }
 
 windowcontrols:not(.autark-controls) button.close:hover {
-  background-color: #C4503C;
+  background-color: #973E2F;
   color: #FFFFFF;
 }
 ";
@@ -1754,22 +1871,23 @@ windowcontrols:not(.autark-controls) button.close:hover {
         let dark = Palette::frost(true, "blue", false, true);
         for (name, want_light, want_dark) in [
             ("ground", "#ECECEC", "#1E1E1E"),
-            ("surface", "#FFFFFF", "#2A2928"),
-            ("sidebar", "#E8E8E8", "#2C2A28"),
+            ("surface", "#FFFFFF", "#2A2A2C"),
+            ("sidebar", "#E8E8E8", "#2C2C2E"),
             ("border", "#D8D8D8", "#3D3C3B"),
             ("text", "#1D1D1F", "#F5F5F7"),
-            ("text2", "#6E6E73", "#A1A1A6"),
-            ("text3", "#8E8E93", "#8E8E93"),
+            ("text2", "#4F4F54", "#B3B3B7"),
+            ("text3", "#5F5F63", "#A5A5AA"),
             ("heading", "#1D1D1F", "#E5E5EA"),
             ("faint", "#C7C7CC", "#48484A"),
-            ("accent", "#007AFF", "#0A84FF"),
+            ("accent", "#0071ED", "#0975E3"),
             ("on_accent", "#FFFFFF", "#FFFFFF"),
-            ("accent_text", "#0062CC", "#4DA3FF"),
+            ("accent_text", "#0062CC", "#5DABFF"),
             ("wall", "#D9DEE6", "#1C1C1E"),
             ("raised", "#F5F5F7", "#292929"),
-            ("danger", "#FF383C", "#FF4245"),
-            ("warning", "#C76E00", "#FF9230"),
-            ("good", "#248A3D", "#30D158"),
+            ("danger", "#AB2528", "#FF9597"),
+            ("on_danger", "#FFFFFF", "#1D1D1F"),
+            ("warning", "#9B5600", "#FF9230"),
+            ("good", "#1F7734", "#30D158"),
             ("shadow", "#000000", "#000000"),
             (
                 "glass_thin",
@@ -1785,7 +1903,12 @@ windowcontrols:not(.autark-controls) button.close:hover {
             (
                 "glass_thick",
                 "rgba(236, 236, 236, 0.84)",
-                "rgba(44, 42, 40, 0.84)",
+                "rgba(44, 44, 46, 0.84)",
+            ),
+            (
+                "glass_app",
+                "rgba(236, 236, 236, 0.95)",
+                "rgba(43, 43, 45, 0.95)",
             ),
             (
                 "card_on_glass",
@@ -1798,8 +1921,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "rgba(255, 255, 255, 0.10)",
             ),
             ("glass_line", "rgba(0, 0, 0, 0.12)", "rgba(0, 0, 0, 0.55)"),
-            ("control", "rgba(0, 0, 0, 0.05)", "#434343"),
-            ("control_hover", "rgba(0, 0, 0, 0.09)", "#4D4D4D"),
+            ("control", "rgba(0, 0, 0, 0.05)", "#3A3A3C"),
+            ("control_hover", "rgba(0, 0, 0, 0.09)", "#444446"),
             ("track", "#D1D1D6", "#484847"),
             ("selection_inactive", "#DCDCDC", "#464646"),
             ("dot_close", "#EC6765", "#EC6765"),
@@ -1823,7 +1946,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
         }
         // The soft accent shade is mixed from the surface, as Linen does it.
         assert_eq!(light.accent_soft, mix("#007AFF", "#FFFFFF", 0.16));
-        assert_eq!(dark.accent_soft, mix("#0A84FF", "#2A2928", 0.22));
+        assert_eq!(dark.accent_soft, mix("#0A84FF", "#2A2A2C", 0.22));
     }
 
     #[test]
@@ -1840,13 +1963,13 @@ windowcontrols:not(.autark-controls) button.close:hover {
             assert_eq!(accent(false, linen), accent(false, frost), "{linen}");
             assert_eq!(accent(true, linen), accent(true, frost), "{linen}");
         }
+        // Light accents keep their colour and get dark text; the ones white nearly reads on are a shade deeper.
         assert_eq!(accent(false, "orange"), "#FF8D28");
-        assert_eq!(accent(true, "pink"), "#FF375F");
         assert_eq!(accent(false, "yellow"), "#FFCC00");
-        assert_eq!(accent(false, "graphite"), "#8E8E93");
+        assert_eq!(accent(true, "pink"), "#DE3053");
         assert_eq!(
             accent(false, "nonsense"),
-            "#007AFF",
+            "#0071ED",
             "Frost's own default is blue"
         );
         // Yellow is too light for white text.
@@ -1880,6 +2003,97 @@ windowcontrols:not(.autark-controls) button.close:hover {
         }
     }
 
+    /// The colour of an `rgba(r, g, b, a)` or `#RRGGBB` token as painted over `under`.
+    fn painted(value: &str, under: [f64; 3]) -> [f64; 3] {
+        if value.starts_with('#') {
+            return channels(value);
+        }
+        let parts: Vec<f64> = value
+            .strip_prefix("rgba(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not a colour: {value}"))
+            .split(',')
+            .map(|part| part.trim().parse().unwrap())
+            .collect();
+        std::array::from_fn(|at| parts[at] * parts[3] + under[at] * (1.0 - parts[3]))
+    }
+
+    /// WCAG's contrast ratio between two colours in sRGB channels.
+    fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let luminance = |colour: [f64; 3]| {
+            let [r, g, b] = colour.map(|channel| {
+                let c = channel / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Nothing behind an app's glass is blurred, so it is checked bare, over the two ends of what can be there: black
+    /// and white. Any other content lies between them.
+    #[test]
+    fn frost_app_text_reads_over_unblurred_content() {
+        const BACKDROPS: [[f64; 3]; 2] = [[0.0; 3], [255.0; 3]];
+        // The sidebar's section labels, as `app.css` colours them.
+        const LABEL: f64 = 0.8;
+        assert!(include_str!("app.css").contains(&format!(
+            ".app-sidebar .app-section {{\n  color: alpha(@text, {LABEL});"
+        )));
+        for dark in [false, true] {
+            for (accent, ..) in FROST_ACCENTS {
+                for (contrast, blur) in [(false, true), (true, true), (false, false), (true, false)]
+                {
+                    let p = Palette::frost(dark, accent, contrast, blur);
+                    let case = format!("dark {dark}, {accent}, contrast {contrast}, blur {blur}");
+                    let glass = BACKDROPS.map(|under| painted(&p.glass_app, under));
+                    // What is behind shows as no more than a faint texture: its own black and white text ends up
+                    // this close together. Text behind is read at a lower ratio on a light fill than on a dark one.
+                    let ghost = ratio(glass[0], glass[1]);
+                    let most = if dark { 1.20 } else { 1.15 };
+                    assert!(
+                        ghost <= most,
+                        "what is behind shows at {ghost:.2}:1 ({case})"
+                    );
+                    for fill in glass {
+                        let label = painted(&rgba(&p.text, LABEL), fill);
+                        let hover = painted(&p.control, fill);
+                        let card = painted(&p.card_on_glass, fill);
+                        for (name, text, ground) in [
+                            ("text", &p.text, fill),
+                            ("heading", &p.heading, fill),
+                            ("text on a hovered row", &p.text, hover),
+                            ("text on a card", &p.text, card),
+                        ] {
+                            let got = ratio(channels(text), ground);
+                            assert!(got >= 4.5, "{name} is {got:.2}:1 ({case})");
+                        }
+                        let got = ratio(label, fill);
+                        assert!(got >= 4.5, "section label is {got:.2}:1 ({case})");
+                        // For the rows apps draw in it.
+                        let got = ratio(channels(&p.text2), fill);
+                        assert!(got >= 4.5, "text2 is {got:.2}:1 ({case})");
+                    }
+                    // The shell's thinner fills: their main text holds too, blurred or not.
+                    for (name, shell) in [("glass", &p.glass), ("glass_thick", &p.glass_thick)] {
+                        for under in BACKDROPS {
+                            let fill = painted(shell, under);
+                            for ground in [fill, painted(&p.card_on_glass, fill)] {
+                                let got = ratio(channels(&p.text), ground);
+                                assert!(got >= 4.5, "text on {name} is {got:.2}:1 ({case})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn frost_contrast_raises_the_quiet_greys() {
         let plain = Palette::frost(false, "blue", false, true);
@@ -1888,6 +2102,222 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert_ne!(more.text3, plain.text3);
         assert_ne!(more.border, plain.border);
         assert_ne!(more.faint, plain.faint);
+    }
+
+    /// Every look, light and dark, every accent of either palette, with and without more contrast: text reads at
+    /// 4.5:1 on the grounds it sits on, and on the accent (a primary button) and its soft shade.
+    #[test]
+    fn text_reads_at_4_5_in_every_look_mode_and_accent() {
+        const WANTED: f64 = 4.5;
+        let accents: Vec<&str> = ACCENTS
+            .iter()
+            .map(|a| a.0)
+            .chain(FROST_ACCENTS.iter().map(|a| a.0))
+            .collect();
+        let mut failures = Vec::new();
+        let mut rings = Vec::new();
+        for design in [Design::Linen, Design::Frost] {
+            for mode in [Mode::Light, Mode::Dark] {
+                for accent in &accents {
+                    for contrast in [false, true] {
+                        let theme = Theme {
+                            design,
+                            theme: mode,
+                            accent: (*accent).into(),
+                            contrast,
+                            ..Theme::default()
+                        };
+                        let p = theme.palette();
+                        let mut check = |what: &str, fg: &str, bg: &str| {
+                            let ratio = contrast_ratio(fg, bg);
+                            if ratio < WANTED {
+                                failures.push(format!(
+                                    "{design:?} {mode:?} {accent} contrast={contrast}: {what} {fg} on {bg} is {ratio:.2}"
+                                ));
+                            }
+                        };
+                        for (ground_name, ground) in [
+                            ("ground", &p.ground),
+                            ("surface", &p.surface),
+                            ("sidebar", &p.sidebar),
+                            ("raised", &p.raised),
+                        ] {
+                            for (name, text) in [
+                                ("text", &p.text),
+                                ("text2", &p.text2),
+                                ("text3", &p.text3),
+                                ("heading", &p.heading),
+                                ("danger", &p.danger),
+                                ("warning", &p.warning),
+                                ("good", &p.good),
+                                ("accent_text", &p.accent_text),
+                            ] {
+                                check(&format!("{name} on {ground_name}"), text, ground);
+                            }
+                        }
+                        check("on_accent on accent", &p.on_accent, &p.accent);
+                        check("on_danger on danger", &p.on_danger, &p.danger);
+                        // A button's fill is translucent (Linen, Frost light) or opaque (Frost dark): what the
+                        // text sits on is the fill over each ground. Text on a button is text, text2 or danger
+                        // (.destructive); text3 is the placeholder in a field, which has the resting fill.
+                        for (ground_name, ground) in [
+                            ("ground", &p.ground),
+                            ("surface", &p.surface),
+                            ("sidebar", &p.sidebar),
+                            ("raised", &p.raised),
+                        ] {
+                            for (fill_name, fill) in
+                                [("control", &p.control), ("control_hover", &p.control_hover)]
+                            {
+                                let under = over(fill, ground);
+                                let mut greys = vec![
+                                    ("text", &p.text),
+                                    ("text2", &p.text2),
+                                    ("danger", &p.danger),
+                                ];
+                                if fill_name == "control" {
+                                    greys.push(("text3", &p.text3));
+                                }
+                                for (name, text) in greys {
+                                    check(
+                                        &format!("{name} on {fill_name} over {ground_name}"),
+                                        text,
+                                        &under,
+                                    );
+                                }
+                            }
+                            // The focus ring (accent_text, see app.css) against what it is drawn on: 3:1.
+                            let ring = contrast_ratio(&p.accent_text, ground);
+                            if ring < 3.0 {
+                                rings.push(format!(
+                                    "{design:?} {mode:?} {accent} contrast={contrast}: focus ring {} on {ground_name} is {ring:.2}",
+                                    p.accent_text
+                                ));
+                            }
+                        }
+                        check("accent_text on accent_soft", &p.accent_text, &p.accent_soft);
+                    }
+                }
+            }
+        }
+        failures.extend(rings);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A fill (`#RRGGBB` or `rgba(r, g, b, a)`) over an opaque ground, as `#RRGGBB`.
+    fn over(fill: &str, ground: &str) -> String {
+        match fill.strip_prefix("rgba(") {
+            None => fill.to_owned(),
+            Some(rest) => {
+                let parts: Vec<f64> = rest
+                    .trim_end_matches(')')
+                    .split(',')
+                    .map(|part| part.trim().parse().unwrap())
+                    .collect();
+                let hex = format!(
+                    "#{:02X}{:02X}{:02X}",
+                    parts[0] as u8, parts[1] as u8, parts[2] as u8
+                );
+                mix(&hex, ground, parts[3])
+            }
+        }
+    }
+
+    #[test]
+    fn a_translucent_fill_is_laid_over_its_ground() {
+        assert_eq!(over("#434343", "#FFFFFF"), "#434343");
+        assert_eq!(over("rgba(0, 0, 0, 0.50)", "#FFFFFF"), "#808080");
+    }
+
+    /// The focus ring is `accent_text`, not the accent: a light accent (yellow, green) is under 3:1 on white.
+    #[test]
+    fn the_focus_ring_is_drawn_in_the_text_shade_of_the_accent() {
+        let sheet = include_str!("app.css");
+        let ring = "box-shadow: 0 0 0 2px @accent_text;";
+        for selector in ["\nentry:focus-within {", "entry.app-search:focus-within,"] {
+            let at = sheet
+                .find(selector)
+                .unwrap_or_else(|| panic!("no rule {selector}"));
+            let rest = &sheet[at..];
+            assert!(rest[..rest.find('}').unwrap()].contains(ring), "{selector}");
+        }
+        let yellow = Palette::frost(false, "yellow", false, true);
+        assert!(
+            contrast_ratio(&yellow.accent, &yellow.surface) < 3.0,
+            "the accent itself would not do"
+        );
+        assert!(contrast_ratio(&yellow.accent_text, &yellow.surface) >= 3.0);
+    }
+
+    #[test]
+    fn contrast_ratio_is_wcag() {
+        assert!((contrast_ratio("#000000", "#FFFFFF") - 21.0).abs() < 1e-9);
+        assert!((contrast_ratio("#FFFFFF", "#FFFFFF") - 1.0).abs() < 1e-9);
+        // The case from the field: white on Apple's green.
+        assert!((contrast_ratio("#34C759", "#FFFFFF") - 2.22).abs() < 0.01);
+    }
+
+    /// Light accents get dark text, not white; a nearly-readable one gets a deeper fill; the rest stay as they are.
+    #[test]
+    fn a_light_accent_gets_dark_text_and_a_pale_blue_a_deeper_fill() {
+        let green = Palette::frost(false, "green", false, true);
+        assert_eq!(green.accent, "#34C759", "the green is the green");
+        assert_eq!(green.on_accent, "#1D1D1F");
+        let blue = Palette::frost(false, "blue", false, true);
+        assert_eq!(blue.on_accent, "#FFFFFF");
+        assert_ne!(blue.accent, "#007AFF", "a shade deeper for white text");
+        assert!(contrast_ratio(&blue.accent, "#FFFFFF") >= 4.5);
+        let sage = Palette::linen(false, "sage", false);
+        assert_eq!(sage.accent, "#3F7A5F", "Linen's already read");
+    }
+
+    /// The app sheet's disk bars: the accent, amber (`high`, from 80 %) and red (`full`, from 90 %).
+    #[test]
+    fn the_app_sheet_draws_a_level_bar_in_the_accent_amber_and_red() {
+        let sheet = include_str!("levelbar.css");
+        let block = |class: &str| {
+            let selector = format!("window.autark-app levelbar block{class},");
+            let at = sheet
+                .find(&selector)
+                .unwrap_or_else(|| panic!("no rule for {class}"));
+            let rest = &sheet[at..];
+            rest[..rest.find('}').unwrap()].to_owned()
+        };
+        assert!(block(".filled").contains("background-color: @accent;"));
+        assert!(block(".filled.high").contains("background-color: @warning;"));
+        assert!(block(".filled.full").contains("background-color: @sys_red;"));
+        assert!(block(".empty").contains("alpha(@text, 0.32)"));
+    }
+
+    /// G26 and V11: a focused search field shows the accent ring, and a row with a note has room above and below.
+    #[test]
+    fn a_focused_search_shows_its_ring_and_a_row_has_room() {
+        let sheet = include_str!("app.css");
+        let rule = |selector: &str| {
+            let at = sheet
+                .find(selector)
+                .unwrap_or_else(|| panic!("no rule {selector}"));
+            let rest = &sheet[at..];
+            rest[..rest.find('}').unwrap()].to_owned()
+        };
+        let focused = rule("entry.app-search:focus-within,");
+        assert!(
+            focused.contains("box-shadow: 0 0 0 2px @accent_text;"),
+            "{focused}"
+        );
+        assert!(!focused.contains("box-shadow: none"));
+        // 28 px of content and 8 above and below is the 44 px a row had; min-height 44 would make it 60.
+        for selector in [".app-group > .app-row {", "\n.app-row {"] {
+            let row = rule(selector);
+            assert!(row.contains("min-height: 28px;"), "{row}");
+            assert!(
+                row.contains("padding: var(--space-2) var(--space-4);"),
+                "{row}"
+            );
+        }
+        // GTK's search field is an `entry` with the class `search` (there is no `searchentry` node).
+        assert!(!sheet.contains("searchentry"));
+        assert!(sheet.contains("window.autark-app entry.search:focus-within"));
     }
 
     #[test]
@@ -1930,7 +2360,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 45);
+        assert_eq!(tokens.len(), 47);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();

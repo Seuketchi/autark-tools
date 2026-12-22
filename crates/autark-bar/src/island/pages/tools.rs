@@ -18,7 +18,7 @@ use super::{ModulePage, PageEvent};
 use crate::island::quick;
 
 /// The tools, in their default order.
-const TOOLS: [TileDef; 9] = [
+pub(super) const TOOLS: [TileDef; 9] = [
     TileDef {
         id: "keep-awake",
         title: "Keep awake",
@@ -122,6 +122,7 @@ impl Tools {
         widget.append(&rail.widget);
         widget.set_visible(false);
         let edit = gtk::Button::with_label("Edit");
+        crate::island::speak::name(&edit, "Edit the tools");
         edit.add_css_class("island-step");
         edit.set_visible(false);
         Tools {
@@ -171,6 +172,14 @@ impl Tools {
     fn set_editing(&self, editing: bool) {
         self.rail.set_editing(editing);
         self.edit.set_label(if editing { "Done" } else { "Edit" });
+        crate::island::speak::name(
+            &self.edit,
+            if editing {
+                "Done editing the tools"
+            } else {
+                "Edit the tools"
+            },
+        );
     }
 
     /// What a tile does.
@@ -238,6 +247,18 @@ impl ModulePage for Tools {
     fn keep_awake_changed(&self, on: bool) {
         self.rail.set_on("keep-awake", on);
     }
+}
+
+/// The page and its Edit button, for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample() -> gtk::Widget {
+    let page = page().expect("the tools page");
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    root.append(&page.widget());
+    if let Some(extra) = page.title_extra() {
+        root.append(&extra);
+    }
+    root.upcast()
 }
 
 #[cfg(test)]

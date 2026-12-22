@@ -4,10 +4,11 @@ window.island {
 
 /* The notch: a solid black pill in the bar's row, hanging from the top edge, in both looks and in light mode too. The
    black is #000000 and nothing else: no `alpha()`, no `opacity`, no glass, so a test (mod.rs) reads this file and fails on
-   anything that would let the bar or the wallpaper show through. Everything on it is white. */
+   anything that would let the bar or the wallpaper show through. Everything on it is white. Its corners are not here:
+   stage.rs rounds the bottom two as it draws it, more as the card opens, so that they move with the size. */
 .island-pill {
   border: none;
-  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
+  border-radius: 0;
   background-color: #000000;
   box-shadow: none;
 }
@@ -24,10 +25,6 @@ window.island {
    Frost's 24), so it reads as a notch of the bar and not as something floating under it. Its width is not here: the stage
    (stage.rs) draws it at the size motion.rs says (200 px at rest, 280 as a strip, 360 as the card) and moves it between
    them, because a size set in CSS would resize the layer surface on every frame of a move. */
-.island-pill.rest {
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
-}
-
 /* The padding is the content's: the stage lays the pill out itself. */
 .island-content {
   padding: 0 10px;
@@ -78,7 +75,7 @@ window.island {
 }
 
 .island-rec {
-  color: @danger;
+  color: @sys_red;
 }
 
 .island-text {
@@ -230,6 +227,14 @@ window.island {
   box-shadow: none;
 }
 
+/* The seek slider takes the place of the thin progress bar: no more padding than its knob needs, so the card does not
+   grow by the theme's. */
+.island-stage scale.island-seek {
+  min-height: 0;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+
 /* A slider that moves nothing (a player with no volume, or one that keeps its own and has no stream) is dimmed, so it does
    not pretend. */
 .island-stage scale:disabled {
@@ -289,20 +294,16 @@ window.island {
 }
 
 /* Frost: the same notch with Frost's corners, and with quiet window buttons no accent: the dot and a lit button are plain
-   white. Under `.frost` only (frost.rs); `@on_accent` is the look's white. */
-
-.island-pill.frost.expanded {
-  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
-}
+   white. Under `.frost` only (frost.rs); not `@on_accent`, which is near-black on a light accent, and this is on black. */
 
 .island-stage.frost.quiet .island-dot {
-  background-color: @on_accent;
+  background-color: white;
 }
 
 .island-stage.frost.quiet button.island-quick.on,
 .island-stage.frost.quiet button.island-choice.on {
-  background-color: alpha(@on_accent, 0.3);
-  color: @on_accent;
+  background-color: alpha(white, 0.3);
+  color: white;
 }
 
 /* The AI Agents page: cards of a little white on the black, a scrolling column, bars and a map drawn in white at different
@@ -345,18 +346,19 @@ window.island {
   padding: 0 6px;
   border-radius: 8px;
   background-color: rgba(255, 255, 255, 0.16);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   color: #ffffff;
 }
 
+/* The accent, lightened: the Island is black in the light look too, where the accents are the deep ones. */
 .island-working {
-  color: @accent;
+  color: mix(@accent, white, 0.35);
 }
 
 /* A reading that is old is drawn quieter. */
 .stale {
-  opacity: 0.55;
+  opacity: 0.8;
 }
 
 .island-agents progressbar trough,
@@ -365,7 +367,7 @@ window.island {
 }
 
 .island-stage.frost.quiet .island-working {
-  color: @on_accent;
+  color: white;
 }
 
 /* The module grid: tiles in the Island's own black and white, with a tint on the icon of some modules. The page it was
@@ -384,6 +386,19 @@ window.island {
   background-image: none;
   box-shadow: none;
   color: #ffffff;
+}
+
+/* The ring round the field being typed in is the green accent, not the toolkit's blue outline (I26): the outline is
+   taken off the field and its text, and a box shadow draws the ring instead. */
+.island-stage entry.island-search:focus-within,
+.island-stage searchentry.island-search:focus-within {
+  outline: none;
+  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
+}
+
+.island-stage entry.island-search text,
+.island-stage searchentry.island-search text {
+  outline: none;
 }
 
 .island-stage button.island-tile {
@@ -414,7 +429,7 @@ window.island {
   padding: 0 5px;
   border-radius: 5px;
   background-color: rgba(255, 255, 255, 0.12);
-  font-size: 9px;
+  font-size: 11px;
   color: rgba(255, 255, 255, 0.6);
 }
 
@@ -464,4 +479,28 @@ window.island {
 .island-banner-body {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.75);
+}
+
+/* The close button in a banner's head (T7): a small round cross on the black, which is black in light and in dark mode
+   alike, so the same white at a quiet strength serves both; the hover lifts it. */
+.island-stage button.island-banner-close {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 11px;
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.island-stage button.island-banner-close:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.island-stage button.island-banner-close:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
 }

@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gtk::glib;
 use gtk::prelude::*;
@@ -32,6 +32,54 @@ const THUMB_PX: i32 = 208;
 /// The page, or `None` while it is not built.
 pub fn page() -> Option<Rc<dyn ModulePage>> {
     Some(Page::new())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A recording that is going on: what the strip says of it, and its Stop. `autark-shot` keeps `record.pid` in the runtime
+// folder, written once as the recording starts, and finishes when `record.stop` appears beside it (see `recording.rs`,
+// which says whether one is going on).
+
+fn runtime() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("autark")
+}
+
+/// How long the recording whose pid file is in `folder` has been going, at `now`.
+fn elapsed_in(folder: &Path, now: SystemTime) -> Option<Duration> {
+    let started = std::fs::metadata(folder.join("record.pid"))
+        .and_then(|file| file.modified())
+        .ok()?;
+    Some(now.duration_since(started).unwrap_or_default())
+}
+
+/// `Recording · 1:23`, or `Recording` when its start cannot be read.
+fn recording_line(elapsed: Option<Duration>) -> String {
+    match elapsed {
+        Some(time) => format!(
+            "Recording · {}",
+            crate::mpris::clock(i64::try_from(time.as_micros()).unwrap_or(i64::MAX))
+        ),
+        None => "Recording".to_owned(),
+    }
+}
+
+/// What the strip says of the recording going on.
+pub fn recording_words() -> String {
+    recording_line(elapsed_in(&runtime(), SystemTime::now()))
+}
+
+fn stop_in(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(folder.join("record.stop"), b"")
+}
+
+/// Asks the recording to finish.
+pub fn stop_recording() {
+    if let Err(err) = stop_in(&runtime()) {
+        eprintln!("island: stopping the recording: {err}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -223,6 +271,7 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     button.add_css_class("island-quick");
     button.add_css_class("island-cap-button");
     button.set_tooltip_text(Some(tip));
+    crate::island::speak::name(&button, tip);
     button.set_focusable(false);
     button
 }
@@ -530,6 +579,12 @@ impl Page {
             }
         });
         thumb.add_controller(click);
+        let file = capture.path.file_name().map_or_else(
+            || capture.path.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        crate::island::speak::group(&thumb, &format!("Preview of {file}"));
+        crate::island::speak::describe(&thumb, "Click to open");
         card.append(&thumb);
 
         let kind = gtk::Label::new(Some(match capture.kind {
@@ -559,6 +614,7 @@ impl Page {
 
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         let open = icon_button("lucide-folder-open-symbolic", "Open");
+        crate::island::speak::name(&open, &format!("Open {file}"));
         buttons.append(&open);
         open.connect_clicked({
             let (page, path) = (Rc::downgrade(self), capture.path.clone());
@@ -570,6 +626,7 @@ impl Page {
         });
         if capture.kind == Kind::Screenshot {
             let copy = icon_button("lucide-copy-symbolic", "Copy the picture");
+            crate::island::speak::name(&copy, &format!("Copy the picture {file}"));
             copy.connect_clicked({
                 let (page, path) = (Rc::downgrade(self), capture.path.clone());
                 move |_| {
@@ -581,6 +638,7 @@ impl Page {
             buttons.append(&copy);
         }
         let delete = icon_button("lucide-trash-2-symbolic", "Move to the trash");
+        crate::island::speak::name(&delete, &format!("Move {file} to the trash"));
         delete.connect_clicked({
             let (page, path) = (Rc::downgrade(self), capture.path.clone());
             move |_| {
@@ -695,6 +753,25 @@ impl ModulePage for Page {
     }
 }
 
+/// The page with a screenshot and a recording (which need not exist), for the screen-reader name test.
+#[cfg(test)]
+pub(crate) fn sample(dir: &Path) -> gtk::Widget {
+    let page = Page::new();
+    page.show(vec![
+        Found {
+            path: dir.join("shot.png"),
+            kind: Kind::Screenshot,
+            at: 1,
+        },
+        Found {
+            path: dir.join("film.mp4"),
+            kind: Kind::Recording,
+            at: 2,
+        },
+    ]);
+    page.widget.clone().upcast()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,6 +815,32 @@ mod tests {
             .iter()
             .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_recording_says_how_long_it_has_gone_from_its_pid_file_and_stop_leaves_the_stop_file() {
+        let folder =
+            std::env::temp_dir().join(format!("autark-captures-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(elapsed_in(&folder, SystemTime::now()), None);
+        assert_eq!(recording_line(None), "Recording");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("record.pid"), "7").unwrap();
+        let started = std::fs::metadata(folder.join("record.pid"))
+            .and_then(|file| file.modified())
+            .unwrap();
+        let after = |secs| elapsed_in(&folder, started + Duration::from_secs(secs));
+        assert_eq!(recording_line(after(0)), "Recording · 0:00");
+        assert_eq!(recording_line(after(83)), "Recording · 1:23");
+        assert_eq!(recording_line(after(3723)), "Recording · 1:02:03");
+        // A clock set back counts as no time, not as an error.
+        assert_eq!(
+            elapsed_in(&folder, started - Duration::from_secs(5)),
+            Some(Duration::ZERO)
+        );
+        stop_in(&folder).unwrap();
+        assert!(folder.join("record.stop").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

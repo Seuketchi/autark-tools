@@ -92,7 +92,7 @@ impl Pick {
     /// The window shows another place.
     pub(crate) fn moved(&self, win: &Window) {
         if let Some(dialog) = &self.dialog {
-            dialog.moved(win);
+            dialog.update(win);
         }
     }
 

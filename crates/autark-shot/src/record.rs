@@ -1,7 +1,7 @@
 //! Screen recording: the screen, or an area of it, captured through wlr-screencopy about 30 times a second,
 //! encoded as VP8 and written as WebM to `~/Videos/Screen Recordings`. It runs until `autark-shot record` is
 //! run again, which asks it to stop through a file in the runtime folder. What's playing on the output is recorded
-//! with it as Opus, unless `record_audio` is off in shot.toml.
+//! with it as Opus, unless Sound is off in the options menu's RECORD section (`record_audio` in shot.toml).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -141,6 +141,27 @@ pub fn run(
     pointer: bool,
     audio: bool,
 ) -> Result<PathBuf, String> {
+    let mut announced = false;
+    let result = run_to(output, area, pointer, audio, &mut announced);
+    // Once the recording has begun it says how it ended itself; a failure before that has said nothing.
+    if let Err(error) = &result
+        && !announced
+    {
+        notify(
+            "Couldn't record the screen",
+            &glib::markup_escape_text(error),
+        );
+    }
+    result
+}
+
+fn run_to(
+    output: Option<&str>,
+    area: Option<(i32, i32, i32, i32)>,
+    pointer: bool,
+    audio: bool,
+    announced: &mut bool,
+) -> Result<PathBuf, String> {
     let mut session = Session::open(output)?;
     let mut data = Vec::new();
     let layout = session.grab(pointer, &mut data)?;
@@ -151,7 +172,15 @@ pub fn run(
     let _ = std::fs::remove_file(stop_file());
     std::fs::write(pid_file(), std::process::id().to_string())
         .map_err(|error| format!("{}: {error}", pid_file().display()))?;
-    let result = record(&mut session, &mut data, layout, region, pointer, audio);
+    let result = record(
+        &mut session,
+        &mut data,
+        layout,
+        region,
+        pointer,
+        audio,
+        announced,
+    );
     let _ = std::fs::remove_file(pid_file());
     let _ = std::fs::remove_file(stop_file());
     result
@@ -164,6 +193,7 @@ fn record(
     region: Region,
     pointer: bool,
     audio: bool,
+    announced: &mut bool,
 ) -> Result<PathBuf, String> {
     let folder = folder();
     std::fs::create_dir_all(&folder).map_err(|error| format!("{}: {error}", folder.display()))?;
@@ -197,6 +227,7 @@ fn record(
     let mut next = start;
     let mut first = true;
     let mut failure: Option<String> = None;
+    *announced = true;
     notify(
         "Recording the screen",
         "Run the recording shortcut again to stop.",
@@ -335,7 +366,7 @@ impl Sound {
 }
 
 /// `~/Videos/…` for a path in the home folder.
-fn display(path: &Path) -> String {
+pub(crate) fn display(path: &Path) -> String {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     path.strip_prefix(&home).map_or_else(
         |_| path.display().to_string(),
@@ -345,9 +376,13 @@ fn display(path: &Path) -> String {
 
 /// A notification through `org.freedesktop.Notifications`; a recording shouldn't fail for want of one.
 pub(crate) fn notify(summary: &str, body: &str) {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
-        return;
-    };
+    if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        notify_on(&bus, summary, body);
+    }
+}
+
+/// [`notify`] on a given connection, which the tests point at a stand-in for the notification daemon.
+pub(crate) fn notify_on(bus: &gio::DBusConnection, summary: &str, body: &str) {
     let args = (
         "autark-shot",
         0u32,

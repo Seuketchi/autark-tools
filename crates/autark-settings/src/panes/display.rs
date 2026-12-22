@@ -10,7 +10,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::{bus, ui};
+use crate::{bus, config, ui};
 
 #[zbus::proxy(
     interface = "org.autark.Displays1",
@@ -806,6 +806,7 @@ impl Display {
             .collect();
         rates.sort_by_key(|offered| std::cmp::Reverse(offered.refresh));
         rates.dedup_by_key(|offered| offered.refresh);
+        let saves = head.internal() && saves_at_60(&rates);
         if rates.len() > 1 {
             let values: Vec<String> = rates.iter().map(|rate| rate.refresh.to_string()).collect();
             let labels: Vec<String> = rates.iter().map(Mode::hertz).collect();
@@ -831,6 +832,9 @@ impl Display {
                 display.change(|head| head.mode = Some(chosen));
             });
             group.append(&ui::row("Refresh rate", None, &refresh));
+        }
+        if saves {
+            group.append(&self.battery_row());
         }
 
         let mut scales: Vec<f64> = SCALES.to_vec();
@@ -890,6 +894,34 @@ impl Display {
         }
     }
 
+    /// "60 Hz on battery": `battery_60hz` in displays.toml, which the daemon reads again when it changes.
+    fn battery_row(self: &Rc<Self>) -> gtk::Box {
+        let on = config::get_bool(&config::read("displays"), BATTERY_60HZ).unwrap_or(false);
+        let display = Rc::downgrade(self);
+        let switch = ui::switch(on, move |on| {
+            ui::kept(
+                config::edit("displays", |document| {
+                    config::set_in(document, BATTERY_60HZ, on)
+                }),
+                |result| {
+                    let Some(display) = display.upgrade() else {
+                        return;
+                    };
+                    match result {
+                        Ok(()) => display.status.set_visible(false),
+                        Err(error) => display.fail(&error),
+                    }
+                },
+            )
+        });
+        ui::name(&switch, "60 Hz on battery");
+        ui::row(
+            "60 Hz on battery",
+            Some("Saves power. The full rate returns when plugged in."),
+            &switch,
+        )
+    }
+
     /// Turns the chosen monitor on, to the right of the others at its preferred mode, or off.
     fn switched(self: &Rc<Self>, on: bool) {
         let right = self
@@ -916,6 +948,16 @@ impl Display {
             }
         });
     }
+}
+
+const BATTERY_60HZ: &str = "battery_60hz";
+
+/// Whether the panel has both a 60 Hz mode and a faster one, so running at 60 Hz on battery means something.
+fn saves_at_60(rates: &[Mode]) -> bool {
+    rates
+        .iter()
+        .any(|mode| (mode.refresh - 60_000).abs() <= 500)
+        && rates.iter().any(|mode| mode.refresh > 60_500)
 }
 
 /// Moves the monitors right of or below `index` by as much as it grew or shrank from `before` (its old
@@ -1059,6 +1101,22 @@ mod tests {
         heads[1].scale = 2.0;
         assert!(repack(&mut heads, 1, before).is_empty());
         assert_eq!(heads[0].x, 0);
+    }
+
+    #[test]
+    fn the_battery_switch_shows_only_where_60_hz_is_slower() {
+        let rates = |hertz: &[i32]| -> Vec<Mode> {
+            hertz
+                .iter()
+                .map(|hertz| Mode {
+                    refresh: *hertz,
+                    ..Mode::default()
+                })
+                .collect()
+        };
+        assert!(saves_at_60(&rates(&[165_000, 60_002])));
+        assert!(!saves_at_60(&rates(&[60_000])));
+        assert!(!saves_at_60(&rates(&[165_000, 120_000])));
     }
 
     #[test]

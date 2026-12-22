@@ -34,7 +34,7 @@ pub fn open(parent: Option<&gtk::Window>) {
             .placeholder_text(label)
             .build();
         entry.add_css_class("field");
-        entry.update_property(&[gtk::accessible::Property::Label(label)]);
+        ui::name(&entry, label);
         column.append(&entry);
         entry
     };

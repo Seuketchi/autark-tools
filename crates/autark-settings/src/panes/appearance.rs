@@ -11,13 +11,27 @@ use autark_common::wallpaper::{self, SCENES};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
-use crate::{config, ui};
+use crate::{config, ui, wayfire};
 
 /// The theme cards' colours: ground, bar and window, as in the design.
 const LIGHT_CARD: [&str; 3] = ["#F6F4EF", "#E2DDD3", "#FFFFFF"];
 const DARK_CARD: [&str; 3] = ["#1A1916", "#26241F", "#2E2B26"];
 const THEMES: [(&str, &str); 3] = [("light", "Light"), ("dark", "Dark"), ("auto", "Auto")];
 const SIZES: [(&str, &str); 3] = [("100", "Default"), ("115", "Larger"), ("130", "Largest")];
+pub(super) const SIZE_NOTE: &str = "For Autark and other GTK apps";
+/// The switches Appearance and Accessibility both show: key in `theme.toml`, name and note.
+pub(super) const SWITCHES: [(&str, &str, &str); 2] = [
+    (
+        "reduce_motion",
+        "Reduce motion",
+        "No magnifying dock, sliding panels, fades or window effects",
+    ),
+    (
+        "contrast",
+        "Increase contrast",
+        "A high-contrast Linen: darker text and borders",
+    ),
+];
 const FONTS: [(&str, &str); 2] = [("Geist", "Geist"), ("Inter", "Inter")];
 const LOOKS: [(&str, &str); 2] = [("linen", "Linen"), ("frost", "Frost")];
 const CONTROLS: [(&str, &str); 2] = [
@@ -153,10 +167,22 @@ pub fn build() -> gtk::Widget {
         }
     });
 
+    // Cards wrap onto another line when the window is narrow, instead of making it wider.
     let row = |cards: &[(&str, gtk::Button)], spacing: i32| {
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, spacing);
+        let line = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .max_children_per_line(16)
+            .column_spacing(spacing as u32)
+            .row_spacing(10)
+            .halign(gtk::Align::Start)
+            .build();
         for (_, button) in cards {
             line.append(button);
+            // The button is what takes focus, not its wrapper.
+            if let Some(wrapper) = button.parent() {
+                wrapper.set_focusable(false);
+            }
         }
         line
     };
@@ -174,40 +200,29 @@ pub fn build() -> gtk::Widget {
 
     let group = ui::group();
     let document = config::read("theme");
-    let size = config::get_int(&document, "text_size")
-        .unwrap_or(100)
-        .to_string();
+    let size = config::get_int(&document, "text_size").unwrap_or(100);
+    let pane_for_size = Rc::downgrade(&pane);
+    let sizes = text_size_choice(size, move |size| {
+        set_value(&pane_for_size, "text_size", size.into());
+    });
+    group.append(&ui::row("Text size", Some(SIZE_NOTE), &sizes));
+    pane.choices.borrow_mut().push(("text_size", sizes));
     // Each look has its own default font, which the theme works out.
-    let font = look.theme.font.clone();
-    for (key, label, options, current) in [
-        ("text_size", "Text size", &SIZES[..], size),
-        ("font", "Font", &FONTS[..], font),
-    ] {
-        let pane_for_choice = Rc::downgrade(&pane);
-        let dropdown = ui::choice(options, &current, move |value| {
-            let value = value.to_owned();
-            if key == "text_size" {
-                set_value(
-                    &pane_for_choice,
-                    key,
-                    value.parse::<i64>().unwrap_or(100).into(),
-                );
-            } else {
-                set_value(&pane_for_choice, key, value.as_str().into());
-            }
-        });
-        dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
-        group.append(&ui::row(label, None, &dropdown));
-        pane.choices.borrow_mut().push((key, dropdown));
-    }
+    let pane_for_font = Rc::downgrade(&pane);
+    let fonts = ui::choice(&FONTS, &look.theme.font, move |value| {
+        set_value(&pane_for_font, "font", value.into());
+    });
+    ui::name(&fonts, "Font");
+    group.append(&ui::row("Font", None, &fonts));
+    pane.choices.borrow_mut().push(("font", fonts));
     let frost = &pane.frost_group;
-    let blur_available = crate::wayfire::has_plugin("blur");
+    let blur_available = wayfire::has_plugin("blur");
     let blur = {
         let pane_for_switch = Rc::downgrade(&pane);
         let switch = ui::switch(look.theme.blur, move |on| {
             set_value(&pane_for_switch, "blur", on.into())
         });
-        switch.update_property(&[gtk::accessible::Property::Label("Blur")]);
+        ui::name(&switch, "Blur");
         switch.set_sensitive(blur_available);
         switch
     };
@@ -228,7 +243,7 @@ pub fn build() -> gtk::Widget {
         let dropdown = ui::choice(&CONTROLS, current, move |value| {
             set_value(&pane_for_choice, "controls", value.into())
         });
-        dropdown.update_property(&[gtk::accessible::Property::Label("Window buttons")]);
+        ui::name(&dropdown, "Window buttons");
         dropdown
     };
     frost.append(&ui::row("Window buttons", None, &buttons));
@@ -239,24 +254,13 @@ pub fn build() -> gtk::Widget {
         frost,
     ));
 
-    for (key, label, note) in [
-        (
-            "reduce_motion",
-            "Reduce motion",
-            "No magnifying dock, sliding panels or fades",
-        ),
-        (
-            "contrast",
-            "Increase contrast",
-            "A high-contrast Linen: darker text and borders",
-        ),
-    ] {
+    for (key, label, note) in SWITCHES {
         let pane_for_switch = Rc::downgrade(&pane);
         let switch = ui::switch(
             config::get_bool(&document, key).unwrap_or(false),
             move |on| set_value(&pane_for_switch, key, on.into()),
         );
-        switch.update_property(&[gtk::accessible::Property::Label(label)]);
+        ui::name(&switch, label);
         group.append(&ui::row(label, Some(note), &switch));
         pane.switches.borrow_mut().push((key, switch));
     }
@@ -352,7 +356,7 @@ impl Appearance {
                     .css_classes(["dot"])
                     .tooltip_text(title(id))
                     .build();
-                button.update_property(&[gtk::accessible::Property::Label(&title(id))]);
+                ui::name(&button, &title(id));
                 let pane = Rc::downgrade(self);
                 button.connect_clicked(move |_| set(&pane, "accent", id));
                 self.accent_dots.append(&button);
@@ -369,6 +373,15 @@ impl Appearance {
             self.status.set_label(&error);
         }
     }
+}
+
+/// The text size control, the same one in Appearance and Accessibility.
+pub(super) fn text_size_choice(current: i64, changed: impl Fn(i64) + 'static) -> gtk::DropDown {
+    let dropdown = ui::choice(&SIZES, &current.to_string(), move |value| {
+        changed(value.parse().unwrap_or(100))
+    });
+    ui::name(&dropdown, "Text size");
+    dropdown
 }
 
 /// A card: its face in a rounded frame with the label below, ringed in the accent when chosen.
@@ -686,7 +699,7 @@ fn set(pane: &std::rc::Weak<Appearance>, key: &'static str, value: &str) {
     set_value(pane, key, value.into());
 }
 
-/// Writes `key` to `theme.toml` unless it's already so, then passes the theme on to GTK's settings. The
+/// Writes `key` to `theme.toml` unless it's already so, then passes the theme on (see [`write_theme`]). The
 /// pane catches up when the file's watch says it changed.
 /// Says whether the change went through (or was not needed).
 fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_edit::Value) -> bool {
@@ -710,12 +723,56 @@ fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_ed
     if same {
         return true;
     }
-    let written = config::edit("theme", |document| config::set_in(document, key, value));
-    let written = written.and_then(|()| {
-        theme::write_gtk_settings(&Theme::load())
-            .map_err(|error| format!("GTK’s settings.ini: {error}"))
-    });
-    ui::kept(written, |result| pane.report(result))
+    write_theme(key, value, |result| pane.report(result))
+}
+
+/// Writes `key` to `theme.toml` and passes the theme on: to other GTK apps and, for Reduce motion, to Wayfire.
+/// Appearance and Accessibility both change it through here. False only when `theme.toml` couldn't be written, so
+/// a control keeps showing what the file says even when passing it on failed (which is reported).
+pub(super) fn write_theme(
+    key: &str,
+    value: toml_edit::Value,
+    report: impl Fn(Result<(), String>),
+) -> bool {
+    if let Err(error) = config::edit("theme", |document| config::set_in(document, key, value)) {
+        report(Err(error));
+        return false;
+    }
+    let theme = Theme::load();
+    let gtk =
+        theme::write_gtk_settings(&theme).map_err(|error| format!("GTK’s settings.ini: {error}"));
+    let windows = if key == "reduce_motion" {
+        window_effects(!theme.reduce_motion)
+    } else {
+        Ok(())
+    };
+    report(gtk.and(windows));
+    true
+}
+
+/// Wayfire's open and close effects, its `animate` plugin, on or off.
+fn window_effects(on: bool) -> Result<(), String> {
+    if wayfire::plugin_in_ini("animate").is_some() {
+        return wayfire::set_plugin("animate", on);
+    }
+    // The file lists no plugins, so Wayfire runs a list of its own: that one is written, changed. `set_plugin`
+    // would write a list of `animate` alone. Without a Wayfire to ask there is nothing to change.
+    match wayfire::get("core/plugins") {
+        Some(running) => wayfire::set(&[("core/plugins", with_animate(&running, on))]),
+        None => Ok(()),
+    }
+}
+
+/// Wayfire's plugin list with `animate` in it or not.
+fn with_animate(plugins: &str, on: bool) -> String {
+    let mut names: Vec<&str> = plugins
+        .split_whitespace()
+        .filter(|name| *name != "animate")
+        .collect();
+    if on {
+        names.push("animate");
+    }
+    names.join(" ")
 }
 
 /// Switches the look in `theme.toml`, like [`set_value`] for the one key that moves another with it.
@@ -919,6 +976,91 @@ mod tests {
             choose_look(&mut file, Design::Frost);
             assert_eq!(config::get_str(&file, "accent").as_deref(), Some(frost));
         }
+    }
+
+    /// S26, G28: what a change in either pane writes. It runs again in a child process with its own HOME, where
+    /// `gsettings` is a script that notes what it was asked and there is no Wayfire to talk to, so nothing of the
+    /// person's is touched.
+    #[test]
+    fn a_theme_change_reaches_other_apps_and_wayfire() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "AUTARK_THEME_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+            let home = std::env::temp_dir().join(format!("autark-theme-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            let gsettings = home.join("bin/gsettings");
+            std::fs::write(&gsettings, "#!/bin/sh\necho \"$@\" >> \"$HOME/asked\"\n").unwrap();
+            std::fs::set_permissions(&gsettings, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "panes::appearance::tests::a_theme_change_reaches_other_apps_and_wayfire",
+                ])
+                .env(CHILD, &home)
+                .env("HOME", &home)
+                .env("PATH", home.join("bin"))
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("WAYFIRE_CONFIG_FILE", home.join("wayfire.ini"))
+                .env_remove("WAYFIRE_SOCKET")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        };
+
+        let ini = home.join("wayfire.ini");
+        let read = |path: &str| std::fs::read_to_string(home.join(path)).unwrap_or_default();
+        let change = |key: &str, value: toml_edit::Value| {
+            assert!(write_theme(key, value, |result| result.unwrap()), "{key}");
+        };
+        std::fs::write(&ini, "[core]\nplugins = animate grid\n").unwrap();
+        for (reduce, flag, word, plugins) in [
+            (true, "0", "false", "grid"),
+            (false, "1", "true", "grid animate"),
+        ] {
+            std::fs::write(home.join("asked"), "").unwrap();
+            change("reduce_motion", reduce.into());
+            for version in ["gtk-3.0", "gtk-4.0"] {
+                let settings = read(&format!(".config/{version}/settings.ini"));
+                let line = format!("gtk-enable-animations={flag}");
+                assert!(settings.lines().any(|l| l == line), "{version}: {settings}");
+            }
+            let asked = read("asked");
+            let line = format!("set org.gnome.desktop.interface enable-animations {word}");
+            assert!(asked.lines().any(|l| l == line), "{asked}");
+            assert_eq!(
+                read("wayfire.ini"),
+                format!("[core]\nplugins = {plugins}\n")
+            );
+        }
+
+        change("text_size", 130.into());
+        let settings = read(".config/gtk-4.0/settings.ini");
+        assert!(
+            settings
+                .lines()
+                .any(|l| l.starts_with("gtk-font-name=") && l.ends_with(" 14")),
+            "{settings}"
+        );
+
+        // A file that lists no plugins leaves Wayfire on its own list; one of just `animate` would replace it.
+        std::fs::write(&ini, "[core]\nvwidth = 3\n").unwrap();
+        change("reduce_motion", true.into());
+        change("reduce_motion", false.into());
+        assert_eq!(read("wayfire.ini"), "[core]\nvwidth = 3\n");
+    }
+
+    #[test]
+    fn the_running_plugin_list_gains_or_loses_only_animate() {
+        assert_eq!(with_animate("ipc animate grid", false), "ipc grid");
+        assert_eq!(with_animate("ipc grid", true), "ipc grid animate");
+        assert_eq!(with_animate("ipc animate grid", true), "ipc grid animate");
     }
 
     #[test]

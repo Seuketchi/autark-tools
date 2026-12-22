@@ -97,6 +97,8 @@ pub struct Props {
     pub volume: Option<f64>,
     /// `Shuffle`: whether the player plays its list in a random order (a player that cannot says nothing).
     pub shuffle: Option<bool>,
+    /// `CanSeek`: whether the position in the track can be moved.
+    pub can_seek: Option<bool>,
 }
 
 fn text(value: &OwnedVariant) -> Option<String> {
@@ -216,6 +218,7 @@ pub fn parse_props(map: &HashMap<String, OwnedVariant>) -> Props {
         can_previous: map.get("CanGoPrevious").and_then(flag),
         volume: map.get("Volume").and_then(|v| v.downcast_ref::<f64>().ok()),
         shuffle: map.get("Shuffle").and_then(flag),
+        can_seek: map.get("CanSeek").and_then(flag),
     }
 }
 
@@ -259,6 +262,7 @@ pub struct Player {
     pub volume_ignored: bool,
     /// Whether it shuffles; nothing when it has no such property.
     pub shuffle: Option<bool>,
+    pub can_seek: bool,
     /// The player's own list of tracks, when it has one.
     pub queue: Vec<QueueItem>,
     /// Where the track was, in microseconds, at `anchor`.
@@ -371,6 +375,7 @@ impl Model {
                     volume: None,
                     volume_ignored: false,
                     shuffle: None,
+                    can_seek: false,
                     queue: Vec::new(),
                     base_us: 0,
                     anchor: now,
@@ -424,6 +429,7 @@ impl Model {
                     p.can_previous = props.can_previous.unwrap_or(p.can_previous);
                     p.volume = props.volume.or(p.volume);
                     p.shuffle = props.shuffle.or(p.shuffle);
+                    p.can_seek = props.can_seek.unwrap_or(p.can_seek);
                     p.reanchor(base, now);
                 }
             }
@@ -492,6 +498,8 @@ impl Model {
                 volume: p.volume.map(volume_percent),
                 volume_ignored: p.volume_ignored,
                 shuffle: p.shuffle,
+                track_id: p.track.id.clone(),
+                can_seek: p.can_seek,
                 lyrics: p.track.lyrics.clone(),
                 up_next: up_next(&p.queue, &p.track.id),
                 players: self
@@ -532,6 +540,10 @@ pub struct Summary {
     pub volume_ignored: bool,
     /// Whether the player shuffles; nothing when it has no such setting (and the page shows no toggle).
     pub shuffle: Option<bool>,
+    /// `mpris:trackid` of the track: a seek names the track it is meant for.
+    pub track_id: String,
+    /// The player says the position can be moved (`CanSeek`).
+    pub can_seek: bool,
     /// The lyrics of the track, when the player gives them.
     pub lyrics: String,
     /// The titles that come after the track in the player's own list; none when it has no list.
@@ -551,10 +563,35 @@ impl Summary {
         }
     }
 
+    /// Whether the position in the track shown can be moved: the player takes it, the track has a length, and it has an
+    /// id that `SetPosition` can name.
+    pub fn seekable(&self) -> bool {
+        self.present
+            && self.can_control
+            && self.can_seek
+            && self.length_us.is_some_and(|length| length > 0)
+            && self.track_id != NO_TRACK
+            && zbus::ObjectPath::try_from(self.track_id.as_str()).is_ok()
+    }
+
     /// What the island's strip says: only while something plays.
     pub fn glance(&self) -> Option<String> {
         (self.present && self.playing).then(|| self.text())
     }
+}
+
+/// The id a player gives when there is no track: not one to seek in.
+const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
+
+/// How far short of the end a seek stops: many players go to the next track when told to be at the very end.
+const SEEK_END_MARGIN_US: i64 = 1_000_000;
+
+/// Where a seek in the track `track_id` to `to_us` goes, kept within the track and short of its end: nowhere when
+/// another track is shown by now, or the one shown cannot be moved.
+pub fn seek_position(summary: &Summary, track_id: &str, to_us: i64) -> Option<i64> {
+    let length = summary.length_us?;
+    (summary.seekable() && summary.track_id == track_id)
+        .then(|| to_us.clamp(0, (length - SEEK_END_MARGIN_US).max(0)))
 }
 
 /// `1:23`, and `1:02:03` from an hour up.
@@ -577,6 +614,8 @@ pub enum Command {
     Volume(u8),
     /// Turns the player's shuffle on or off.
     Shuffle(bool),
+    /// Moves to this position, in microseconds, in the track shown (see [`Hub::seek`]).
+    Seek(i64),
 }
 
 #[zbus::proxy(
@@ -587,6 +626,7 @@ trait Remote {
     fn play_pause(&self) -> zbus::Result<()>;
     fn next(&self) -> zbus::Result<()>;
     fn previous(&self) -> zbus::Result<()>;
+    fn set_position(&self, track_id: &zbus::ObjectPath<'_>, position: i64) -> zbus::Result<()>;
     #[zbus(property)]
     fn set_volume(&self, volume: f64) -> zbus::Result<()>;
     #[zbus(property)]
@@ -914,9 +954,23 @@ impl Hub {
         }
     }
 
+    /// Seeks in the track `track_id`, if it is still the one shown (see [`seek_position`]).
+    pub fn seek(&self, track_id: &str, to_us: i64) {
+        if let Some(to_us) = seek_position(&self.summary.get(), track_id, to_us) {
+            self.command(Command::Seek(to_us));
+        }
+    }
+
     /// Sends a command to the player shown.
     pub fn command(&self, command: Command) {
-        let bus = self.summary.get().bus;
+        let summary = self.summary.get();
+        let owner = self
+            .model
+            .borrow()
+            .current()
+            .map(|p| p.owner.clone())
+            .unwrap_or_default();
+        let bus = summary.bus.clone();
         let Some(connection) = self.connection.borrow().clone() else {
             return;
         };
@@ -942,12 +996,47 @@ impl Hub {
                         Ok(())
                     }
                     Command::Shuffle(on) => proxy.set_shuffle(on).await,
+                    Command::Seek(to_us) => {
+                        let Some(to_us) = seek_position(&summary, &summary.track_id, to_us) else {
+                            return Ok(());
+                        };
+                        let track = zbus::ObjectPath::try_from(summary.track_id.as_str())?;
+                        let sent = proxy.set_position(&track, to_us).await;
+                        // Not every player says `Seeked`, and one may refuse: the clock is set from what it says.
+                        read_position_later(&connection, &bus, owner, &events).await;
+                        sent
+                    }
                 }
             };
             if let Err(err) = send.await {
                 eprintln!("mpris: {command:?}: {err}");
             }
         });
+    }
+}
+
+/// How long after a seek the player is asked where it is.
+const POSITION_READ_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Reads the position again a moment after a seek and tells the model, for the player of `owner` at `bus`.
+async fn read_position_later(
+    connection: &zbus::Connection,
+    bus: &str,
+    owner: String,
+    events: &async_channel::Sender<Event>,
+) {
+    gtk::glib::timeout_future(POSITION_READ_AFTER).await;
+    let read = async {
+        let proxy = PropsProxy::builder(connection)
+            .destination(bus.to_owned())
+            .build()
+            .await?;
+        proxy.get(PLAYER, "Position").await
+    };
+    if let Ok(read) = read.await
+        && let Some(us) = number(&read)
+    {
+        let _ = events.send(Event::Position { owner, us }).await;
     }
 }
 
@@ -1011,12 +1100,10 @@ pub fn view(hub: &Rc<Hub>) -> gtk::Button {
             "lucide-play-symbolic"
         }));
         label.set_label(&summary.text());
-        let tip = format!(
-            "{} · {}",
-            summary.identity,
-            if summary.playing { "Pause" } else { "Play" }
-        );
-        button.set_tooltip_text(Some(&tip));
+        let click = if summary.playing { "Pause" } else { "Play" };
+        button.set_tooltip_text(Some(&format!("{} · {click}", summary.identity)));
+        // The words shown are the track's, not what a click does.
+        crate::speak::name(button, &format!("{click} {}", summary.text()));
     });
     button
 }
@@ -1322,6 +1409,172 @@ mod tests {
         assert_eq!(s.text(), "Song");
         s.artist = "Band".into();
         assert_eq!(s.text(), "Band – Song");
+    }
+
+    /// A model with one player at `bus` playing the track `id`, 200 s long, that says it can seek.
+    fn seekable_model(bus: &str, id: &str) -> Model {
+        let now = Instant::now();
+        let mut model = Model::default();
+        model.apply(
+            Event::Appeared {
+                owner: ":1.1".into(),
+                bus: bus.into(),
+            },
+            now,
+        );
+        model.apply(
+            Event::Props {
+                owner: ":1.1".into(),
+                props: Props {
+                    can_control: Some(true),
+                    can_seek: Some(true),
+                    track: Some(Track {
+                        id: id.into(),
+                        length_us: Some(200_000_000),
+                        ..Track::default()
+                    }),
+                    ..Props::default()
+                },
+            },
+            now,
+        );
+        model
+    }
+
+    #[test]
+    fn mpris_a_seek_is_only_for_the_track_shown_and_stays_within_it() {
+        let mut map = HashMap::new();
+        map.insert("CanSeek".to_owned(), value(true));
+        assert_eq!(parse_props(&map).can_seek, Some(true));
+
+        let s = seekable_model("org.mpris.MediaPlayer2.a", "/t/1").summary();
+        assert!(s.seekable());
+        assert_eq!((s.track_id.as_str(), s.can_seek), ("/t/1", true));
+        assert_eq!(seek_position(&s, "/t/1", 50_000_000), Some(50_000_000));
+        assert_eq!(seek_position(&s, "/t/1", -5), Some(0));
+        assert_eq!(
+            seek_position(&s, "/t/1", i64::MAX),
+            Some(199_000_000),
+            "not the very end"
+        );
+        let mut short = s.clone();
+        short.length_us = Some(500_000);
+        assert_eq!(seek_position(&short, "/t/1", 400_000), Some(0));
+        assert_eq!(seek_position(&s, "/t/2", 5), None, "another track by now");
+
+        let not = |change: fn(&mut Summary)| {
+            let mut s = s.clone();
+            change(&mut s);
+            assert!(!s.seekable(), "{s:?}");
+            assert_eq!(seek_position(&s, &s.track_id, 5), None, "{s:?}");
+        };
+        not(|s| s.can_seek = false);
+        not(|s| s.can_control = false);
+        not(|s| s.length_us = None);
+        not(|s| s.track_id = String::new());
+        not(|s| s.track_id = "spotify:track:1".into());
+        not(|s| s.track_id = NO_TRACK.into());
+    }
+
+    /// A bus daemon of the test's own, stopped when dropped.
+    struct Daemon(std::process::Child);
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A player that notes what it was asked to seek to, and then says it is one microsecond short of it.
+    struct Fake {
+        asked: async_channel::Sender<(String, i64)>,
+        position: i64,
+    }
+
+    #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+    impl Fake {
+        fn set_position(&mut self, track_id: zbus::ObjectPath<'_>, position: i64) {
+            self.position = position - 1;
+            let _ = self.asked.try_send((track_id.to_string(), position));
+        }
+
+        #[zbus(property)]
+        fn position(&self) -> i64 {
+            self.position
+        }
+    }
+
+    #[test]
+    fn mpris_a_seek_sends_set_position_and_reads_where_the_player_went() {
+        use std::io::BufRead;
+
+        use futures_util::future::{Either, select};
+
+        const NAME: &str = "org.mpris.MediaPlayer2.fake";
+        let child = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: no dbus-daemon to run a private bus with");
+                return;
+            }
+            Err(err) => panic!("dbus-daemon: {err}"),
+        };
+        let mut address = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let _daemon = Daemon(child);
+        let address = address.trim();
+
+        let context = gtk::glib::MainContext::new();
+        let run = async {
+            let (asked, heard) = async_channel::unbounded();
+            let _player = zbus::connection::Builder::address(address)
+                .name(NAME)
+                .serve_at("/org/mpris/MediaPlayer2", Fake { asked, position: 0 })
+                .build()
+                .await
+                .unwrap();
+            let connection = zbus::connection::Builder::address(address)
+                .build()
+                .await
+                .unwrap();
+            let (events, told) = async_channel::unbounded();
+            let model = seekable_model(NAME, "/t/1");
+            let hub = Hub {
+                summary: Shared::new(model.summary()),
+                model: RefCell::new(model),
+                connection: RefCell::new(Some(connection)),
+                events,
+                volume_asks: Rc::default(),
+            };
+            // A drag begun on a track that is gone sends nothing; past the end stops short of it.
+            hub.seek("/t/0", 1_000_000);
+            hub.seek("/t/1", 999_000_000);
+            assert_eq!(
+                heard.recv().await.unwrap(),
+                ("/t/1".to_owned(), 199_000_000)
+            );
+            let Event::Position { owner, us } = told.recv().await.unwrap() else {
+                panic!("the position was not read again");
+            };
+            assert_eq!((owner.as_str(), us), (":1.1", 198_999_999));
+            assert!(heard.is_empty(), "one seek only");
+        };
+        context
+            .with_thread_default(|| {
+                context.block_on(async {
+                    let limit = gtk::glib::timeout_future_seconds(10);
+                    let done = select(Box::pin(run), limit).await;
+                    assert!(matches!(done, Either::Left(_)), "no answer in ten seconds");
+                })
+            })
+            .unwrap();
     }
 
     #[test]
