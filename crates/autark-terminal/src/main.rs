@@ -2,7 +2,9 @@
 //! opens a tab (in the folder the current one is in), Ctrl+Shift+N a window, Ctrl+Shift+D and E split a pane side by
 //! side or one above the other, Ctrl+Alt+arrows move between panes and with Shift resize them, Ctrl+Shift+Enter gives a
 //! pane the whole tab, Ctrl+Shift+W closes a pane (the tab, when it is the only one), Ctrl+Shift+C and
-//! Ctrl+Shift+V copy and paste, Ctrl+Shift+F searches, Ctrl+plus, minus and 0 zoom. `autark-terminal [folder]` opens
+//! Ctrl+Shift+V copy and paste, Ctrl+Shift+F searches, Ctrl+plus, minus and 0 zoom. With the shell integration (bash,
+//! zsh and fish), Ctrl+Shift+Up and Down jump between prompts, Ctrl+Shift+Alt+C copies the last command's output, and a
+//! command that failed or took long is marked beside its line. `autark-terminal [folder]` opens
 //! in that folder, and `-e command…` runs that command in place of the shell; `--drop-down` brings the drop-down window
 //! down or puts it away (see `drop.rs`). A right-click opens a menu. Closing a tab or a
 //! window with a program running in it asks first, and closing ends what ran in it. Dark mode and the accent follow `theme.toml`; the terminal's own font, colours and cursor are in
@@ -13,7 +15,9 @@ mod colors;
 mod config;
 mod drop;
 mod find;
+mod integration;
 mod keys;
+mod marks;
 mod pane;
 mod presets;
 mod split;

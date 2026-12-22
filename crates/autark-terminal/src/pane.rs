@@ -4,10 +4,15 @@
 use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
+use std::time::Duration;
 
+use autark_common::theme;
 use gtk::prelude::*;
-use gtk::{gio, graphene};
+use gtk::{gdk, gio, graphene};
 use vte::{Terminal, TerminalExt};
+
+use crate::integration;
+use crate::marks::Mark;
 
 pub struct Pane {
     /// What the tab lays out. Layers over the terminal are added here.
@@ -20,6 +25,9 @@ impl Pane {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&terminal));
         remember_top(&terminal);
+        if integration::attached(&terminal) {
+            gutter(&overlay, &terminal);
+        }
         Self { overlay, terminal }
     }
 
@@ -36,7 +44,6 @@ impl Pane {
     /// scrollback. Rows are counted as `cursor_position` counts them: from the first the terminal ever had, however many have
     /// been dropped since. A row is `terminal.char_height()` pixels tall, and one partly in sight can start above the
     /// terminal's first.
-    #[allow(dead_code)] // Nothing is drawn over the rows yet.
     pub fn row_y(&self, row: i64) -> Option<f64> {
         let adjustment = self.terminal.vadjustment()?;
         let oldest = oldest_row(&self.terminal, adjustment.upper() as i64);
@@ -62,6 +69,109 @@ impl Pane {
         self.terminal
             .compute_point(&self.overlay, &graphene::Point::new(0.0, y as f32))
             .map(|point| f64::from(point.y()))
+    }
+}
+
+/// The strip in the terminal's left padding where a command that failed or took long has its mark, beside the line it
+/// was typed on. Pointing at a mark says what happened.
+fn gutter(overlay: &gtk::Overlay, terminal: &Terminal) {
+    let strip = gtk::DrawingArea::builder()
+        .halign(gtk::Align::Start)
+        .margin_start(4)
+        .width_request(10)
+        .has_tooltip(true)
+        .can_focus(false)
+        .build();
+    let weak = terminal.downgrade();
+    strip.set_draw_func({
+        let weak = weak.clone();
+        move |strip, context, _, _| {
+            let Some(terminal) = weak.upgrade() else {
+                return;
+            };
+            for (mark, top, height) in placed(&terminal) {
+                let color = if mark.failed() {
+                    gdk::RGBA::parse(theme::look().palette.danger.as_str()).ok()
+                } else {
+                    None
+                };
+                // A long command that went well is marked in the text's colour, faintly.
+                let color = color.unwrap_or_else(|| strip.color().with_alpha(0.35));
+                context.set_source_rgba(
+                    color.red().into(),
+                    color.green().into(),
+                    color.blue().into(),
+                    color.alpha().into(),
+                );
+                context.rectangle(0.0, top + 2.0, 4.0, height - 4.0);
+                // Nothing to do about a mark that can't be drawn.
+                let _ = context.fill();
+            }
+        }
+    });
+    strip.connect_query_tooltip({
+        let weak = weak.clone();
+        move |_, _, y, _, tooltip| {
+            let y = f64::from(y);
+            let Some((mark, ..)) = weak.upgrade().and_then(|terminal| {
+                placed(&terminal)
+                    .into_iter()
+                    .find(|&(_, top, height)| y >= top && y < top + height)
+            }) else {
+                return false;
+            };
+            tooltip.set_text(Some(&describe(&mark)));
+            true
+        }
+    });
+    let redraw = {
+        let strip = strip.downgrade();
+        move || {
+            if let Some(strip) = strip.upgrade() {
+                strip.queue_draw();
+            }
+        }
+    };
+    theme::on_fade(&strip, redraw.clone());
+    terminal.connect_contents_changed({
+        let redraw = redraw.clone();
+        move |_| redraw()
+    });
+    if let Some(adjustment) = terminal.vadjustment() {
+        adjustment.connect_value_changed(move |_| redraw());
+    }
+    overlay.add_overlay(&strip);
+}
+
+/// The marks in view, each with the top and height of its row in the overlay.
+fn placed(terminal: &Terminal) -> Vec<(Mark, f64, f64)> {
+    let Some(pane) = Pane::of(terminal) else {
+        return Vec::new();
+    };
+    let height = terminal.char_height() as f64;
+    integration::shown(terminal)
+        .into_iter()
+        .filter_map(|mark| Some((mark, pane.row_y(mark.row)?, height)))
+        .collect()
+}
+
+/// What a mark's tooltip says.
+fn describe(mark: &Mark) -> String {
+    let took = mark.took.filter(|_| mark.long()).map(spell);
+    match (mark.status.filter(|&status| status != 0), took) {
+        (Some(status), Some(took)) => format!("Failed with status {status} after {took}"),
+        (Some(status), None) => format!("Failed with status {status}"),
+        (None, Some(took)) => format!("Took {took}"),
+        (None, None) => String::new(),
+    }
+}
+
+fn spell(time: Duration) -> String {
+    let seconds = time.as_secs();
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, seconds) => format!("{minutes} min {seconds} s"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
     }
 }
 
@@ -99,7 +209,7 @@ fn remember_top(terminal: &Terminal) {
 /// the blank rows at the start of each differ by the distance between the two starts. With no text held at all, a whole
 /// screen is taken to be one just cleared, with the cursor at its top, and less than that to end at the cursor: a
 /// program that moves the cursor over an empty screen gets a wrong answer until it writes something.
-fn oldest_row(terminal: &Terminal, held: i64) -> i64 {
+pub(crate) fn oldest_row(terminal: &Terminal, held: i64) -> i64 {
     let cursor = terminal.cursor_position().1;
     let screen = terminal.row_count();
     let columns = terminal.column_count();
@@ -213,6 +323,21 @@ mod tests {
     }
 
     #[test]
+    fn a_marks_tooltip_says_how_the_command_ended_and_how_long_a_long_one_took() {
+        let said = |status, seconds| {
+            describe(&Mark {
+                row: 0,
+                status: Some(status),
+                took: Some(Duration::from_secs(seconds)),
+            })
+        };
+        assert_eq!(said(1, 2), "Failed with status 1");
+        assert_eq!(said(130, 75), "Failed with status 130 after 1 min 15 s");
+        assert_eq!(said(0, 6), "Took 6 s");
+        assert_eq!(said(0, 7260), "Took 2 h 1 min");
+    }
+
+    #[test]
     fn blank_rows_are_counted_up_to_the_first_text() {
         let count = |pieces: &[&[u8]]| {
             let mut blank = Blank::new(4);
@@ -249,6 +374,8 @@ mod tests {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        // Before any terminal of the test run: VTE takes our termprops only then.
+        integration::install();
         let pane = Pane::new(Terminal::new());
         let terminal = &pane.terminal;
         // Taller rows and larger letters, as line_height and zoom make them.
