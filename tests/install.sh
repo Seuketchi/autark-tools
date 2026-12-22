@@ -26,7 +26,7 @@ S=$TMP/stubs; mkdir -p "$S"
 cat > "$S/cargo" << 'EOS'
 #!/bin/bash
 # Logs its arguments and where it ran. Builds the --bin names it is given, else $STUB_BINS, into $CARGO_TARGET_DIR/release (default ./target).
-echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target})" >> "$STUB_LOG/cargo.log"
+echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target}), jobs ${CARGO_BUILD_JOBS:-unset}" >> "$STUB_LOG/cargo.log"
 [ -z "${STUB_CARGO_FAIL:-}" ] || { echo "error: could not compile" >&2; exit 101; }
 bins=()
 args=("$@")
@@ -86,6 +86,10 @@ cat > "$S/ninja" << 'EOS'
 echo "ninja $*" >> "$STUB_LOG/meson.log"
 [ "$1" = -C ] && printf '\177ELF libautark-decor.so v%s\n' "${STUB_VER:-1}" > "$2/libautark-decor.so"
 EOS
+cat > "$S/nproc" << 'EOS'
+#!/bin/bash
+echo "${STUB_NPROC:-12}"
+EOS
 cat > "$S/su" << 'EOS'
 #!/bin/bash
 # su - -c CMD  (root: never called by the tests but for logging) and  su -s SHELL USER -c CMD  (the owner's bundle)
@@ -102,7 +106,7 @@ EOS
 chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE CARGO_BUILD_JOBS STUB_NPROC
 export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy autark-files autark-files-picker"
 
 # ---- the repository ------------------------------------------------------------------------------------------------------------
@@ -642,6 +646,10 @@ sr=$(cat "$STUB_LOG/systemd-run.log")
 for prop in DynamicUser=yes NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes CapabilityBoundingSet= StateDirectory=autark-tools-build; do
   has "root run: the sandbox has $prop" "$sr" "--property=$prop"
 done
+# the build can't eat the machine: it is capped, and runs behind everything else
+for prop in MemoryHigh=60% MemoryMax=70% Nice=10 IOSchedulingClass=idle; do
+  has "root run: the build unit has $prop" "$sr" "--property=$prop"
+done
 check "root run: the unpacked source is cleaned up" "" "$(ls -d "$RFS"/var/lib/autark-tools/src.* 2> /dev/null)"
 absent "root run: the build output is cleaned up" "$RFS/var/lib/private/autark-tools-build"
 RS=$RFS/var/lib/autark-tools
@@ -688,6 +696,25 @@ for p in usr/share/xdg-desktop-portal/portals/autark.portal usr/share/dbus-1/ser
 done
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
 check "root rollback: a run is undone once" 1 "$rc"
+
+# cargo's jobs: min(CPUs, MemAvailable / 3 GB), at least 1. meminfo "-" is a system where it cannot be read.
+jobs_case() { # <cpus> <MemAvailable kB | -> <jobs> <what>
+  rm -rf "$RFS"; mkdir -p "$RFS/proc"
+  [ "$2" = - ] || printf 'MemTotal:       99999999 kB\nMemFree:        1 kB\nMemAvailable:   %s kB\n' "$2" > "$RFS/proc/meminfo"
+  : > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemd-run.log"
+  out=$(export STUB_NPROC=$1; runroot); rc=$?
+  check "jobs ($4): the root run exits 0" 0 "$rc"
+  has "jobs ($4): cargo gets $3" "$(cat "$STUB_LOG/cargo.log")" ", jobs $3"
+  has "jobs ($4): the systemd-run line sets it" "$(cat "$STUB_LOG/systemd-run.log")" "--setenv=CARGO_BUILD_JOBS=$3 "
+  has "jobs ($4): and it is printed" "$out" "building with CARGO_BUILD_JOBS=$3"
+}
+RFS=$TMP/rootfs-jobs
+jobs_case 12 12421428 3 "memory is the limit"
+jobs_case 12 9437184 3 "exactly 9 GB"
+jobs_case 12 9437183 2 "just under 9 GB"
+jobs_case 4 67108864 4 "CPUs are the limit"
+jobs_case 12 2097152 1 "less than 3 GB"
+jobs_case 12 - 1 "no meminfo"
 
 # /usr/bin: a copy that a user could write is replaced even when its bytes match, an old build is backed up and comes back on rollback
 RFS=$TMP/rootfs2; rm -rf "$RFS"; mkdir -p "$RFS/usr/bin"

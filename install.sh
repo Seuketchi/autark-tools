@@ -47,7 +47,9 @@
 #      rust-toolchain*, or any link;
 #   3. runs THAT copy of this script with --root-apply, which builds every program but autark-init from that tree in a systemd-run sandbox
 #      (a throwaway user, no capabilities, only /tmp writable; the network stays on for crates.io, and Cargo.lock with --locked pins
-#      every crate by checksum), checks that the sandbox's output is ELF, and installs:
+#      every crate by checksum). So that the build cannot freeze the machine, it runs one cargo job for each 3 GB of memory available
+#      (at most one per CPU, at least one), is slowed above 60% of RAM and stopped above 70%, and runs at low CPU and disk priority.
+#      It then checks that the sandbox's output is ELF, and installs:
 #        /usr/libexec/autark-hw-helper, /usr/libexec/autark-vpn-helper, /usr/libexec/autark-stats-power, /usr/libexec/autark/autark-settings-helper
 #        /usr/bin/autark-*, every other program         (root:root 0755; a copy with the same bytes but another owner, group or mode,
 #                                                       or a link, is replaced; a path that is not a file or a link stops the run)
@@ -73,7 +75,7 @@
 # Not installed by either side: autark-fingerprint-sudo and the other configs and examples under crates/*/data.
 #
 # Test settings (tests/install.sh; AUTARK_INSTALL_TEST=1, refused as root): AUTARK_INSTALL_ROOT=<dir> is put in front of every
-# system path that --root-apply writes, and the build output folder is under it. Nothing else is configurable.
+# system path that --root-apply writes and of the /proc/meminfo it reads, and the build output folder is under it. Nothing else is configurable.
 set -euo pipefail
 umask 022
 
@@ -373,6 +375,18 @@ EOS
   } > "$1"
 }
 
+# How many cargo jobs: one for each 3 GB of memory now available, no more than the CPUs, at least 1. With fat LTO and one codegen
+# unit (Cargo.toml) a job can take that much, and one per CPU has filled a 23 GB laptop and frozen it.
+build_jobs() {
+  local kb n cpus
+  kb=$(sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\).*/\1/p' "$ROOT_FS/proc/meminfo" 2> /dev/null) || kb=
+  cpus=$(nproc)
+  n=$((${kb:-0} / (3 * 1024 * 1024)))
+  [ "$n" -le "$cpus" ] || n=$cpus
+  [ "$n" -ge 1 ] || n=1
+  printf '%s\n' "$n"
+}
+
 do_root_apply() {
   local sha=$APPLY_SHA line kind src dest f p ts dir n idx tmp new old built path mode ui_swapped=0 bin_swapped=0
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "--root-apply needs the commit sha"
@@ -392,14 +406,17 @@ do_root_apply() {
 
   # Build in a sandbox. Its output folder (the unit's StateDirectory) is the only thing root reads back.
   rm -rf "$BUILD_OUT"
-  local bins; bins=$(root_bins)
+  local bins jobs; bins=$(root_bins); jobs=$(build_jobs)
   say "building every program but autark-init from $sha in a sandbox (this takes a while)"
+  say "building with CARGO_BUILD_JOBS=$jobs; the sandbox is held to 70% of RAM and runs at low CPU and disk priority"
   chmod -R go+rX "$HERE" 2> /dev/null || true
   systemd-run --wait --pipe --quiet \
     --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
     --property=PrivateTmp=yes --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
     --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
+    --property=MemoryHigh=60% --property=MemoryMax=70% --property=Nice=10 --property=IOSchedulingClass=idle \
+    --setenv=CARGO_BUILD_JOBS="$jobs" \
     --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
     --setenv=AUTARK_BINS="$bins" \
     /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
