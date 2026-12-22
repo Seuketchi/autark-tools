@@ -294,6 +294,18 @@ impl Level {
     }
 }
 
+/// The visible name at the end of a level's row, the same width as the output's name in the group.
+fn trailing_word(group: &gtk::SizeGroup, text: &str) -> gtk::Label {
+    let word = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(14)
+        .build();
+    group.add_widget(&word);
+    word
+}
+
 /// The card of the music that plays.
 struct MusicCard {
     card: gtk::Box,
@@ -350,6 +362,8 @@ impl Controls {
         mute.add_css_class("island-flat");
         mute.set_tooltip_text(Some("Mute"));
         crate::island::speak::name(&mute, "Mute");
+        // The word at the end of each level's row (the output's name, the light's name) shares one width, so they line up.
+        let trailing = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
         let output = gtk::Button::with_label("Output");
         output.add_css_class("island-flat");
         output.set_tooltip_text(Some("Choose the output"));
@@ -358,6 +372,7 @@ impl Controls {
             label.set_ellipsize(gtk::pango::EllipsizeMode::End);
             label.set_max_width_chars(14);
         }
+        trailing.add_widget(&output);
         volume.row.append(&mute);
         volume.row.append(&volume.scale);
         volume.row.append(&output);
@@ -375,12 +390,16 @@ impl Controls {
             level.row.append(&level.icon);
             level.row.append(&level.scale);
             level.row.append(&display);
+            level.row.append(&trailing_word(&trailing, "Brightness"));
             level
         });
         let keys = keyboard_light().map(|light| {
             let level = Rc::new(Level::new("lucide-keyboard-symbolic", "Keyboard light"));
             level.row.append(&level.icon);
             level.row.append(&level.scale);
+            level
+                .row
+                .append(&trailing_word(&trailing, "Keyboard light"));
             (light, level)
         });
 
