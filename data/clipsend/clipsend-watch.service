@@ -3,6 +3,8 @@ Description=clipsend: Universal Clipboard, every copy also goes to your online p
 # With the desktop, as autark-launcher is: Wayfire's [autostart] starts graphical-session.target once WAYLAND_DISPLAY is known.
 After=graphical-session.target
 PartOf=graphical-session.target
+# Nothing to do without a list of machines to send to.
+ConditionPathExists=%h/.config/clipsend/peers
 
 [Service]
 ExecStart=%h/.local/bin/clipsend --watch

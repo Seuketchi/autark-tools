@@ -26,8 +26,9 @@
 #   ~/.local/share/autark-tools/installed.toml        the commit sha and the files of the last run (--list reads it)
 #   ~/.config/systemd/user                            user units (their Exec lines name /usr/bin, as shipped)
 #   ~/.local/bin/clipsend                             the script that sends the clipboard to your other machines (data/clipsend; its two
-#                                                     units run it from there). An older one is replaced, and so is the older
-#                                                     clipsend-watch.service; yours are in the backup.
+#                                                     units run it from there). An older version is replaced, and so is that
+#                                                     of clipsend-watch.service, with the old in the backup; one you
+#                                                     changed is left as it is.
 #   ~/.config/environment.d                           10-autark-path.conf: ~/.local/bin on the user manager's PATH (so services find it)
 #   ~/.config/xdg-desktop-portal                      wayfire-portals.conf: file dialogs of other apps are Autark's (only that; what
 #                                                     shares the screen and the rest stay as the system has them). Not written when
@@ -138,9 +139,9 @@ SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
 # Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
 SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service"
 
-# Units of an earlier version that are brought up to date where they are found, as <name>:<sha256>; any other unit that is there is
-# left as it is. clipsend-watch started at login (default.target), before there was a desktop to watch, and then waited 5 minutes.
-SUPERSEDED="clipsend-watch.service:ed61ccb25e6d64591fdc90bef924c047891dcbad8ec5a6cd4164cf811435ffba"
+# Files of an earlier version that are brought up to date where they are found, as <name>:<sha256>; anything else that is there is left
+# as it is. clipsend is the script from before it was in this repository; clipsend-watch started at login (default.target), before there was a desktop to watch, and then waited 5 minutes.
+SUPERSEDED="clipsend:9df565fd6479e6700c24f86d1535f9f688efaf5eb59f50388b58ce24be1a664e clipsend-watch.service:ed61ccb25e6d64591fdc90bef924c047891dcbad8ec5a6cd4164cf811435ffba"
 
 pkg_name() { # <crate dir>
   local n
@@ -648,7 +649,7 @@ repointable() {
 repointed() {
   sed -e "1s|Exec points at .*|Exec points at /usr/bin.|" -e "s|^\(Exec[A-Za-z]*=\)$BIN_DIR/|\1/usr/bin/|" "$1"
 }
-# Is <file> a unit as an earlier version had it (under our first line or not), which this one replaces?
+# Is <file> as an earlier version had it (a unit under our first line or not), which this one replaces?
 superseded() {
   local sha
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
@@ -662,8 +663,14 @@ with_header() { # <src>
   printf '# Installed by autark-tools install.sh (commit %s)%s.\n' "$COMMIT" "$at"
   cat "$1"
 }
-# Is <dest> a file (or a link to one) that differs from <src>, the script to put there?
-replaceable() { [ -f "$2" ] && [ "$(sha_of "$1")" != "$(sha_of "$2")" ]; }
+# Is <dest> another version of the script <src>, and not one of the owner's making: the known old one, or one a run of this put there?
+replaceable() {
+  local sha
+  [ -f "$2" ] && [ ! -L "$2" ] || return 1
+  sha=$(sha_of "$2")
+  [ "$sha" != "$(sha_of "$1")" ] || return 1
+  superseded "$2" || grep -qsF "$(printf 'bin\t%s\t%s\t' "$(basename "$2")" "$sha")" "$BACKUPS"/*/manifest
+}
 # Files of yours that may start a program by its ~/.local/bin path: the user units, the session D-Bus files, the compositor's
 # config and the autostart entries. (Units and D-Bus files this script installed are pointed at /usr/bin instead; see repointable.)
 callers() {
@@ -775,7 +782,11 @@ do_install() {
           FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
           say "updated   $(tilde "$dest") (yours is in $(tilde "$dir")/data/$k)"
         else
-          say "kept      $(tilde "$dest") (already there)"
+          kept='already there'
+          if [ "$kind" = script ] && [ "$(sha_of "$src")" != "$(sha_of "$dest" 2> /dev/null)" ]; then
+            kept="yours, and not the one here: move it away and run ./install.sh again to get that"
+          fi
+          say "kept      $(tilde "$dest") ($kept)"
         fi
         continue
       fi

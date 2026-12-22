@@ -570,6 +570,13 @@ for line in After=graphical-session.target PartOf=graphical-session.target Wante
   check "clipsend: the watcher's unit has $line" 1 "$(grep -cx "$line" "$W")"
 done
 lacks "clipsend: and nothing starts it at login" "$(cat "$W")" "default.target"
+# --enable turns them on for everyone who has this script: each does nothing where there is nothing for it to do
+check "clipsend: the watcher only runs with machines to send to" 1 "$(grep -cx 'ConditionPathExists=%h/.config/clipsend/peers' "$W")"
+cond=$(sed -n "s/^ExecCondition=\/bin\/sh -c '\(.*\)'$/\1/p" "$ROOT/data/clipsend/clipsend-receive.service")
+mkdir -p "$TMP/has.tailscale" "$TMP/no.tailscale"; printf '#!/bin/sh\n' > "$TMP/has.tailscale/tailscale"; chmod 755 "$TMP/has.tailscale/tailscale"
+check "clipsend: the receiver runs with Tailscale" 0 "$([ -n "$cond" ] && PATH=$TMP/has.tailscale /bin/sh -c "$cond"; echo $?)"
+r=$([ -n "$cond" ] && PATH=$TMP/no.tailscale /bin/sh -c "$cond"; echo $?)
+check "clipsend: and is skipped, not failed, without (exit 1 to 254)" yes "$([ "$r" -ge 1 ] && [ "$r" -le 254 ] && echo yes || echo no)"
 SD=; for f in /usr/lib/systemd/systemd /lib/systemd/systemd; do [ -x "$f" ] && { SD=$f; break; }; done
 # what a user manager would start for <target>, from a HOME and a runtime folder of its own (--test starts nothing, and needs no bus)
 starts() { env -i PATH=/usr/bin:/bin HOME="$UH" XDG_CONFIG_HOME="$UH/.config" XDG_RUNTIME_DIR="$UH/run" timeout 20 "$SD" --user --test --unit="$1" 2> /dev/null | tr -d '\0'; }
@@ -605,7 +612,10 @@ done
 # the owner's copy from before it was in the repository, and a unit they changed
 newhome clip2; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
 mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
-echo 'old clipsend' > "$C"; chmod 755 "$C"; echo 'my unit' > "$HOME/.config/systemd/user/clipsend-watch.service"
+# a stand-in for the old script, which the copy of install.sh here is told to know; the real one's sha256 is in install.sh
+echo 'old clipsend' > "$C"; chmod 755 "$C"
+sed -i "s/^SUPERSEDED=\"/&clipsend:$(sha256sum < "$C" | cut -d' ' -f1) /" "$R/install.sh"
+echo 'my unit' > "$HOME/.config/systemd/user/clipsend-watch.service"
 has "clipsend: dry-run says it would replace the owner's" "$(inst --dry-run)" "replace  script   ~/.local/bin/clipsend"
 out=$(inst); rc=$?
 check "clipsend: exits 0 over the owner's copy" 0 "$rc"
@@ -618,6 +628,19 @@ sleep 1
 out=$(inst)
 has "clipsend: a second install leaves it" "$out" "kept      ~/.local/bin/clipsend (already there)"
 inst --rollback > /dev/null
+# a later version of ours replaces ours; one the owner changed stays
+echo '# next version' >> "$R/data/clipsend/clipsend"; sleep 1
+out=$(inst)
+has "clipsend: a later version replaces the one a run put there" "$out" "replaced  ~/.local/bin/clipsend"
+check "clipsend: with the new one" "$(sha256sum < "$R/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+inst --rollback > /dev/null; sleep 1
+echo '# my change' >> "$C"; mine=$(sha256sum < "$C")
+has "clipsend: dry-run would keep one the owner changed" "$(inst --dry-run)" "keep     script   ~/.local/bin/clipsend"
+out=$(inst)
+check "clipsend: one the owner changed is left alone" "$mine" "$(sha256sum < "$C")"
+has "clipsend: and it says how to get this one" "$out" "kept      ~/.local/bin/clipsend (yours, and not the one here: move it away"
+inst --rollback > /dev/null
+cp "$ROOT/data/clipsend/clipsend" "$R/data/clipsend/clipsend"; cp "$ROOT/data/clipsend/clipsend" "$C"
 check "clipsend: undoing the second install changes nothing" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
 inst --rollback > /dev/null
 check "clipsend: undoing the first brings the owner's back" "old clipsend" "$(cat "$C")"
