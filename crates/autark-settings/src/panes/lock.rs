@@ -129,9 +129,7 @@ pub fn build() -> gtk::Widget {
             )
         }
     });
-    unlock.update_property(&[gtk::accessible::Property::Label(
-        "Unlock the screen with a fingerprint",
-    )]);
+    ui::name(&unlock, "Unlock the screen with a fingerprint");
     unlocking.append(&ui::row(
         "Unlock the screen with a fingerprint",
         None,
@@ -156,7 +154,7 @@ pub fn build() -> gtk::Widget {
             }));
         }
     });
-    idle_choice.update_property(&[gtk::accessible::Property::Label("Lock when idle for")]);
+    ui::name(&idle_choice, "Lock when idle for");
     locking.append(&ui::row(
         "Lock when idle for",
         Some("Even when the screen stays on"),
@@ -178,9 +176,7 @@ pub fn build() -> gtk::Widget {
             }));
         }
     });
-    choice.update_property(&[gtk::accessible::Property::Label(
-        "Lock after the screen turns off",
-    )]);
+    ui::name(&choice, "Lock after the screen turns off");
     locking.append(&ui::row("Lock after the screen turns off", None, &choice));
     let sleep = ui::switch(config::get_bool(&lock, "lock_on_sleep").unwrap_or(true), {
         let report = report.clone();
@@ -193,9 +189,7 @@ pub fn build() -> gtk::Widget {
             )
         }
     });
-    sleep.update_property(&[gtk::accessible::Property::Label(
-        "Lock the screen before the laptop sleeps",
-    )]);
+    ui::name(&sleep, "Lock the screen before the laptop sleeps");
     locking.append(&ui::row(
         "Lock before the laptop sleeps",
         Some("Sleeping from the lid, the power button or the timer"),
@@ -215,9 +209,7 @@ pub fn build() -> gtk::Widget {
             }
         },
     );
-    texts.update_property(&[gtk::accessible::Property::Label(
-        "Show notification text on the lock screen",
-    )]);
+    ui::name(&texts, "Show notification text on the lock screen");
     locking.append(&ui::row(
         "Show notification text on the lock screen",
         None,
@@ -331,7 +323,7 @@ impl Fingerprints {
             );
         });
         delete.add_css_class("danger");
-        delete.update_property(&[gtk::accessible::Property::Label(&format!("Delete {name}"))]);
+        ui::name(&delete, &format!("Delete {name}"));
         line.append(&delete);
         line
     }
@@ -561,9 +553,7 @@ fn sudo_switch(report: impl Fn(Result<(), String>) + Clone + 'static) -> gtk::Sw
     let switch = gtk::Switch::new();
     switch.set_active(sudo_on());
     switch.set_valign(gtk::Align::Center);
-    switch.update_property(&[gtk::accessible::Property::Label(
-        "Use a fingerprint for sudo",
-    )]);
+    ui::name(&switch, "Use a fingerprint for sudo");
     if !std::path::Path::new(HELPER).exists() {
         switch.set_sensitive(false);
         switch.set_tooltip_text(Some("autark-fingerprint-sudo isn’t installed"));

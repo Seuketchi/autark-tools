@@ -914,7 +914,7 @@ impl Display {
                 },
             )
         });
-        switch.update_property(&[gtk::accessible::Property::Label("60 Hz on battery")]);
+        ui::name(&switch, "60 Hz on battery");
         ui::row(
             "60 Hz on battery",
             Some("Saves power. The full rate returns when plugged in."),

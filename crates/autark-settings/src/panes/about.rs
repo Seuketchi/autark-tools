@@ -103,7 +103,7 @@ pub fn build() -> gtk::Widget {
         }
     });
     entry_slot.set(&entry);
-    entry.update_property(&[gtk::accessible::Property::Label("Computer name")]);
+    ui::name(&entry, "Computer name");
     name_group.append(&ui::row(
         "Computer name",
         Some("How it appears on the network"),

@@ -91,6 +91,7 @@ impl Shell {
             .build();
         search.add_css_class("search");
         search.add_css_class("app-search");
+        ui::name(&search, "Search settings");
 
         // Under Frost's dots the search starts below them.
         let dots_gap = gtk::Box::new(gtk::Orientation::Vertical, 0);

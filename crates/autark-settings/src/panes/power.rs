@@ -229,9 +229,7 @@ pub fn build() -> gtk::Widget {
             } else {
                 "plugged in"
             };
-            dropdown.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{label}, {place}"
-            ))]);
+            ui::name(&dropdown, &format!("{label}, {place}"));
             group.append(&ui::row(label, None, &dropdown));
         }
         group
@@ -267,9 +265,7 @@ pub fn build() -> gtk::Widget {
             )
         }
     });
-    switch.update_property(&[gtk::accessible::Property::Label(
-        "Show the battery percentage in the top bar",
-    )]);
+    ui::name(&switch, "Show the battery percentage in the top bar");
     more.append(&ui::row(
         "Show the percentage in the top bar",
         None,
@@ -303,9 +299,7 @@ pub fn build() -> gtk::Widget {
             }));
         })
     };
-    warn.update_property(&[gtk::accessible::Property::Label(
-        "Warn when the battery is low",
-    )]);
+    ui::name(&warn, "Warn when the battery is low");
     more.append(&ui::row("Warn when the battery is low", None, &warn));
     let critical = words(
         &document,
@@ -449,7 +443,7 @@ fn lid(dropin: &str, report: impl Fn(Result<(), String>) + Clone + 'static) -> g
         }
     });
     let _ = this.set(dropdown.downgrade());
-    dropdown.update_property(&[gtk::accessible::Property::Label("Closing the lid")]);
+    ui::name(&dropdown, "Closing the lid");
     dropdown
 }
 
@@ -480,7 +474,7 @@ fn words(
             }))
         },
     );
-    dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
+    ui::name(&dropdown, label);
     dropdown
 }
 
@@ -516,9 +510,7 @@ fn processor(
             )
         }
     });
-    boost.update_property(&[gtk::accessible::Property::Label(
-        "Give the app you are using more processor time",
-    )]);
+    ui::name(&boost, "Give the app you are using more processor time");
     group.append(&ui::row(
         "Favour the app in front",
         Some("It gets more processor time than background apps"),
@@ -562,9 +554,7 @@ fn processor(
             }
         },
     );
-    profiles.update_property(&[gtk::accessible::Property::Label(
-        "Change the power mode with the power source",
-    )]);
+    ui::name(&profiles, "Change the power mode with the power source");
     on_battery.set_sensitive(profiles.is_active());
     plugged_in.set_sensitive(profiles.is_active());
     let rows = [

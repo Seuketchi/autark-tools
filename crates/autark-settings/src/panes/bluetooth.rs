@@ -314,7 +314,7 @@ impl Bluetooth {
                 );
             });
         });
-        power.update_property(&[gtk::accessible::Property::Label("Bluetooth")]);
+        ui::name(&power, "Bluetooth");
         power.set_widget_name("bt:power");
         let name = if adapter.alias.is_empty() {
             "this laptop".to_owned()
@@ -361,6 +361,14 @@ impl Bluetooth {
             );
             action.set_sensitive(!busy);
             action.set_widget_name(&format!("bt:connect:{}", device.path));
+            ui::name(
+                &action,
+                &format!(
+                    "{} {}",
+                    if connected { "Disconnect" } else { "Connect" },
+                    device.name
+                ),
+            );
             line.append(&action);
             line.append(&self.forget_button(
                 adapter.path.clone(),
@@ -403,15 +411,13 @@ impl Bluetooth {
             });
             action.set_sensitive(!waiting);
             action.set_widget_name(&format!("bt:pair:{}", device.path));
-            action.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{label} {}",
-                device.name
-            ))]);
+            ui::name(&action, &format!("{label} {}", device.name));
             if this.is_some() {
                 let bluetooth = self.clone();
                 let path = device.path.to_string();
                 let cancel = ui::button("Cancel", move |_| bluetooth.cancel_pairing(path.clone()));
                 cancel.set_widget_name(&format!("bt:cancel:{}", device.path));
+                ui::name(&cancel, &format!("Cancel pairing {}", device.name));
                 line.append(&cancel);
             }
             line.append(&action);
@@ -456,7 +462,7 @@ impl Bluetooth {
         });
         forget.add_css_class("danger");
         forget.set_widget_name(&widget_name);
-        forget.update_property(&[gtk::accessible::Property::Label(&format!("Forget {name}"))]);
+        ui::name(&forget, &format!("Forget {name}"));
         forget
     }
 

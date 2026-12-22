@@ -93,7 +93,7 @@ pub fn build() -> gtk::Widget {
         let keyboard = keyboard.clone();
         move |caps| keyboard.set_caps(caps)
     });
-    caps.update_property(&[gtk::accessible::Property::Label("Caps Lock key")]);
+    ui::name(&caps, "Caps Lock key");
     typing.append(&ui::row("Caps Lock key", None, &caps));
     column.append(&typing);
 
@@ -578,7 +578,7 @@ impl Keyboard {
             });
             remove.add_css_class("danger");
             remove.set_sensitive(layouts.len() > 1);
-            remove.update_property(&[gtk::accessible::Property::Label(&format!("Remove {name}"))]);
+            ui::name(&remove, &format!("Remove {name}"));
             line.append(&remove);
             self.layouts.append(&line);
         }
@@ -632,7 +632,7 @@ impl Keyboard {
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search layouts")
             .build();
-        search.update_property(&[gtk::accessible::Property::Label("Search layouts")]);
+        ui::name(&search, "Search layouts");
         column.append(&search);
         let list = gtk::ListBox::new();
         list.add_css_class("choices");
@@ -652,7 +652,7 @@ impl Keyboard {
             line.append(&label);
             row.set_child(Some(&line));
             row.set_widget_name(&format!("{layout}\t{variant}"));
-            row.update_property(&[gtk::accessible::Property::Label(name)]);
+            ui::name(&row, name);
             list.append(&row);
         }
         let names: Rc<Vec<String>> = Rc::new(
@@ -721,7 +721,7 @@ impl Keyboard {
             .placeholder_text("Search shortcuts")
             .hexpand(true)
             .build();
-        search.update_property(&[gtk::accessible::Property::Label("Search shortcuts")]);
+        ui::name(&search, "Search shortcuts");
         search.connect_search_changed({
             let keyboard = self.clone();
             move |search| {
@@ -734,9 +734,7 @@ impl Keyboard {
             let keyboard = self.clone();
             move |button| keyboard.add_custom(button.root().and_downcast::<gtk::Window>().as_ref())
         });
-        add.update_property(&[gtk::accessible::Property::Label(
-            "Add a shortcut that runs a command",
-        )]);
+        ui::name(&add, "Add a shortcut that runs a command");
         bar.append(&add);
         body.append(&bar);
         body.append(&self.shortcuts);
@@ -802,11 +800,14 @@ impl Keyboard {
             let change = gtk::Button::builder().child(&caps).build();
             change.add_css_class("flat");
             change.set_tooltip_text(Some("Change"));
-            change.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Change {} for {}",
-                shortcuts::caps(&set.combo).join("+"),
-                row.label.to_lowercase()
-            ))]);
+            ui::name(
+                &change,
+                &format!(
+                    "Change {} for {}",
+                    shortcuts::caps(&set.combo).join("+"),
+                    row.label.to_lowercase()
+                ),
+            );
             let (keyboard, row) = (self.clone(), row.clone());
             change.connect_clicked(move |button| {
                 keyboard.capture(
@@ -832,11 +833,14 @@ impl Keyboard {
                     );
                 }
             });
-            add.update_property(&[gtk::accessible::Property::Label(&if row.is_set() {
-                format!("Add another shortcut for {}", row.label.to_lowercase())
-            } else {
-                format!("Set a shortcut for {}", row.label.to_lowercase())
-            })]);
+            ui::name(
+                &add,
+                &if row.is_set() {
+                    format!("Add another shortcut for {}", row.label.to_lowercase())
+                } else {
+                    format!("Set a shortcut for {}", row.label.to_lowercase())
+                },
+            );
             line.append(&add);
         }
         if row.resettable() && !row.at_default() {
@@ -846,10 +850,13 @@ impl Keyboard {
                     keyboard.reset(button.root().and_downcast::<gtk::Window>().as_ref(), &row);
                 }
             });
-            reset.update_property(&[gtk::accessible::Property::Label(&format!(
-                "Reset the shortcuts for {} to what Autark ships",
-                row.label.to_lowercase()
-            ))]);
+            ui::name(
+                &reset,
+                &format!(
+                    "Reset the shortcuts for {} to what Autark ships",
+                    row.label.to_lowercase()
+                ),
+            );
             line.append(&reset);
         }
         line
@@ -1063,10 +1070,10 @@ impl Keyboard {
                 },
             );
             off.add_css_class("danger");
-            off.update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} {combo}",
-                if many { "Remove" } else { "Turn off" },
-            ))]);
+            ui::name(
+                &off,
+                &format!("{} {combo}", if many { "Remove" } else { "Turn off" },),
+            );
             buttons.append(&off);
         }
         let cancel = ui::button("Cancel", {
@@ -1109,7 +1116,7 @@ impl Keyboard {
                             problem.set_label(&message);
                             problem.set_visible(true);
                             replace.set_label(&words);
-                            replace.update_property(&[gtk::accessible::Property::Label(&words)]);
+                            ui::name(&replace, &words);
                             replace.set_visible(true);
                             *pending.borrow_mut() = Some(binding);
                         }
@@ -1134,12 +1141,12 @@ impl Keyboard {
             .placeholder_text("a command, such as my-script --now")
             .activates_default(false)
             .build();
-        command.update_property(&[gtk::accessible::Property::Label("Command to run")]);
+        ui::name(&command, "Command to run");
         column.append(&command);
         let armed = Rc::new(Cell::new(false));
         let keys = gtk::Button::with_label("Press the keys…");
         keys.set_halign(gtk::Align::Start);
-        keys.update_property(&[gtk::accessible::Property::Label("Choose the keys")]);
+        ui::describe(&keys, "Choose the keys");
         column.append(&keys);
         let problem = ui::note("");
         problem.add_css_class("error");

@@ -196,6 +196,7 @@ impl Vpn {
                 });
                 switch.set_widget_name(&format!("vpn:{}", profile.name));
                 switch.set_sensitive(self.reachable.get());
+                ui::name(&switch, &format!("Connect {}", profile.name));
                 // A tunnel that's up keeps its name: the helper knows it by that, and the switch must still reach it.
                 let end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 for (label, rename) in [("Rename…", true), ("Remove…", false)] {
@@ -209,6 +210,10 @@ impl Vpn {
                             }
                         }
                     });
+                    ui::name(
+                        &button,
+                        &format!("{} {}", label.trim_end_matches('…'), profile.name),
+                    );
                     let which = if rename { "rename" } else { "remove" };
                     button.set_widget_name(&format!("{which}:{}", profile.name));
                     button.set_sensitive(!on);
@@ -228,6 +233,7 @@ impl Vpn {
                     }
                 });
                 save.set_widget_name(&format!("save:{}", profile.name));
+                ui::name(&save, &format!("Save a login for {}", profile.name));
                 buttons.append(&save);
                 if profile.login_saved {
                     let forget = ui::button("Forget", {
@@ -250,6 +256,7 @@ impl Vpn {
                         }
                     });
                     forget.set_widget_name(&format!("forget:{}", profile.name));
+                    ui::name(&forget, &format!("Forget the login for {}", profile.name));
                     buttons.append(&forget);
                 }
                 let note = if profile.login_saved {
@@ -533,6 +540,7 @@ fn dialog(
             gtk::Entry::new().upcast()
         };
         entry.add_css_class("field");
+        ui::name(&entry, label);
         line.append(&entry);
         entries.push(entry.downcast().expect("an entry is editable"));
         column.append(&line);
