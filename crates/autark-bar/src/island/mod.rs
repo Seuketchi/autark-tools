@@ -30,6 +30,7 @@ pub mod pages;
 pub mod pulse;
 pub mod quick;
 pub mod registry;
+pub mod screen;
 pub mod signs;
 pub mod stage;
 pub mod state;
@@ -216,8 +217,7 @@ fn perform(act: Act) {
 /// The widgets of the card, made once.
 struct Card {
     title: gtk::Label,
-    /// Opens the module grid; the back button leaves it for the page it was opened from.
-    grid_button: gtk::Button,
+    /// Leaves the module grid (the satellite opens it) for the page it was opened from.
     back: gtk::Button,
     /// What a page puts in the top row beside the title, by page.
     extras: Vec<(&'static str, gtk::Widget)>,
@@ -281,6 +281,10 @@ struct Ui {
     banners: RefCell<banner::Queue>,
     banner: banner::Banners,
     banner_timer: RefCell<Option<glib::SourceId>>,
+    /// The connector of the screen in use, as the compositor last said (see [`screen`]); the Island goes there.
+    screen: RefCell<Option<String>>,
+    /// The handler of the display's list of screens, which is let go of with the window.
+    screens: RefCell<Option<(gtk::gio::ListModel, glib::SignalHandlerId)>>,
     /// Out of sight while a full-screen window covers the screen (see [`cover`]), and whether the pointer is on the notch.
     cover: Cell<cover::Cover>,
     pointer_in: Cell<bool>,
@@ -392,6 +396,9 @@ fn teardown(ui: &Rc<Ui>) {
         && let Some(app) = ui.window.application()
     {
         app.disconnect(id);
+    }
+    if let Some((screens, id)) = ui.screens.take() {
+        screens.disconnect(id);
     }
     stop_keep_awake(ui);
     {
@@ -580,6 +587,8 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
         banners: RefCell::default(),
         banner,
         banner_timer: RefCell::new(None),
+        screen: RefCell::default(),
+        screens: RefCell::default(),
         cover: Cell::default(),
         pointer_in: Cell::new(false),
         outside: RefCell::new(None),
@@ -618,6 +627,15 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
                 ui.root.set_class("banner", false);
             }
             let mode = ui.core.borrow().island.view().mode;
+            if mode != Mode::Expanded {
+                // Not from inside the frame: moving the window makes its surface again.
+                let weak = Rc::downgrade(&ui);
+                glib::idle_add_local_once(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        follow_screen(&ui);
+                    }
+                });
+            }
             if mode == Mode::Expanded {
                 remember_height(&ui);
                 // The page has had its time to fill in: the card is sized to what it holds now, not to the height it
@@ -720,6 +738,7 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     watch_music(&ui);
     serve_bus(&ui);
     watch_banners(&ui);
+    watch_screen(&ui);
     let weak = Rc::downgrade(&ui);
     OWNER.with(|owner| *owner.borrow_mut() = Some(ui));
     weak
@@ -804,6 +823,58 @@ fn watch_banners(ui: &Rc<Ui>) {
         }
     });
     ui.tasks.borrow_mut().extend([following, handling]);
+}
+
+/// Keeps the Island on the screen in use (see [`screen`]), also as screens are unplugged and plugged in again.
+fn watch_screen(ui: &Rc<Ui>) {
+    let (sender, receiver) = async_channel::unbounded();
+    let following = screen::follow(sender);
+    let weak = Rc::downgrade(ui);
+    let handling = glib::spawn_future_local(async move {
+        // Held as long as the task: aborting it hangs up.
+        let _following = following;
+        while let Ok(name) = receiver.recv().await {
+            let Some(ui) = weak.upgrade() else { break };
+            *ui.screen.borrow_mut() = Some(name);
+            follow_screen(&ui);
+        }
+    });
+    ui.tasks.borrow_mut().push(handling);
+    // A screen that is plugged in may be named as in use before GTK knows it.
+    let screens = gtk::prelude::WidgetExt::display(&ui.window).monitors();
+    let weak = Rc::downgrade(ui);
+    let id = screens.connect_items_changed(move |_, _, _, _| {
+        let weak = weak.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(ui) = weak.upgrade() {
+                follow_screen(&ui);
+            }
+        });
+    });
+    *ui.screens.borrow_mut() = Some((screens, id));
+}
+
+/// Moves the window to the screen in use. Not under an open card: it is moved once the card has closed.
+fn follow_screen(ui: &Ui) {
+    if ui.core.borrow().island.view().mode == Mode::Expanded {
+        return;
+    }
+    let monitors: Vec<gdk::Monitor> = gtk::prelude::WidgetExt::display(&ui.window)
+        .monitors()
+        .iter::<gdk::Monitor>()
+        .filter_map(Result::ok)
+        .collect();
+    let connectors: Vec<Option<String>> = monitors
+        .iter()
+        .map(|monitor| monitor.connector().map(String::from))
+        .collect();
+    let Some(at) = screen::pick(ui.screen.borrow().as_deref(), &connectors) else {
+        return;
+    };
+    if ui.window.monitor().as_ref() != Some(&monitors[at]) {
+        ui.window.set_monitor(Some(&monitors[at]));
+        ui.root.queue_allocate();
+    }
 }
 
 fn notice(ui: &Rc<Ui>, key: &str, text: &str) {
@@ -1117,6 +1188,13 @@ fn render(ui: &Rc<Ui>) {
     let acting = in_strip && (strip.act.is_some() || !strip.rows.is_empty());
     set_record_timer(ui, live.recording && in_strip);
     ui.root.set_class("live", live.any());
+    let head = head_shown(view.mode, live.any(), &strip.words);
+    // The head comes back as a card with none closes: the body would drop by its height while it fades, so it goes at once.
+    if head && !ui.head.is_visible() && view.mode != Mode::Expanded {
+        ui.body_fade.set(0.0);
+    }
+    ui.head.set_visible(head);
+    ui.body.set_margin_top(if head { 0 } else { BARE_TOP });
     ui.signs.apply(&live.slots());
     if live.media {
         ui.signs.set_app(&core.media.desktop, &core.media.identity);
@@ -1162,6 +1240,15 @@ fn render(ui: &Rc<Ui>) {
         }
     }
     set_hold_timer(ui, state::hold_timer_needed(holding, view.mode));
+}
+
+/// The room over the open card's top row when there is no head above it: the row is not against the screen's edge.
+const BARE_TOP: i32 = 10;
+
+/// Whether the head (the signs and one line) is there. The closed notch is the head; the open card has it only with
+/// something to show, else it is an empty row over the card.
+fn head_shown(mode: Mode, live: bool, words: &str) -> bool {
+    mode != Mode::Expanded || live || !words.is_empty()
 }
 
 /// What a live thing says in the strip, and its action. A recording's time is said only in the strip (`timed`), where it
@@ -1240,10 +1327,11 @@ fn sync_outside(ui: &Rc<Ui>, mode: Mode) {
             let weak = Rc::downgrade(ui);
             let (width, rects) = ui.root.taking();
             // On the Island's screen, not the one that has the keyboard.
-            let monitor = ui
-                .window
-                .surface()
-                .and_then(|surface| surface.display().monitor_at_surface(&surface));
+            // The one it was moved to; before any move, the one the compositor put it on.
+            let monitor = ui.window.monitor().or_else(|| {
+                let surface = ui.window.surface()?;
+                surface.display().monitor_at_surface(&surface)
+            });
             *outside = Some(outside::Catcher::new(
                 move || {
                     let weak = weak.clone();
@@ -1445,14 +1533,10 @@ fn build_card(
 ) -> (gtk::Box, Card, Vec<gtk::Widget>) {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    // The top row: back (in the grid), the title, the grid's search, what a page puts there, and the grid button.
+    // The top row: back (in the grid), the title, the grid's search and what a page puts there.
     let back = gtk::Button::from_icon_name("lucide-chevron-left-symbolic");
     back.set_tooltip_text(Some("Back"));
-    let grid_button = gtk::Button::from_icon_name("lucide-layout-grid-symbolic");
-    grid_button.set_tooltip_text(Some("All modules"));
-    for button in [&back, &grid_button] {
-        button.add_css_class("island-step");
-    }
+    back.add_css_class("island-step");
     let title = gtk::Label::builder().hexpand(true).xalign(0.0).build();
     title.add_css_class("island-title");
     let grid = Grid::new();
@@ -1474,7 +1558,6 @@ fn build_card(
             extras.push((*id, extra));
         }
     }
-    header.append(&grid_button);
     body.append(&header);
     body.append(&lines);
     for (_, page) in &pages {
@@ -1519,7 +1602,6 @@ fn build_card(
     }
     let card = Card {
         title,
-        grid_button,
         back,
         extras,
         lines,
@@ -1545,14 +1627,17 @@ fn hold_text(seconds: u64) -> String {
 
 /// Connects the card's buttons, once.
 fn wire_card(ui: &Rc<Ui>) {
-    ui.card.grid_button.connect_clicked({
+    // A click on the title closes the card, as one on the head does: the head is not there with nothing live.
+    let close = gtk::GestureClick::new();
+    close.connect_released({
         let ui = Rc::downgrade(ui);
-        move |_| {
+        move |_, _, _, _| {
             if let Some(ui) = ui.upgrade() {
-                show_grid(&ui);
+                dispatch(&ui, Input::Click);
             }
         }
     });
+    ui.card.title.add_controller(close);
     ui.card.back.connect_clicked({
         let ui = Rc::downgrade(ui);
         move |_| {
@@ -1577,9 +1662,8 @@ fn wire_card(ui: &Rc<Ui>) {
                 Action::Grid => show_grid(&ui),
                 Action::Page(id) => open_page(&ui, id),
                 Action::Settings => {
-                    // Settings takes no pane to open on, so it opens on its first one.
                     dispatch(&ui, Input::Escape);
-                    pages::tiles::run_after_hide(&None, &[quick::SETTINGS]);
+                    pages::tiles::run_after_hide(&None, quick::SETTINGS);
                 }
             }
         });
@@ -1624,7 +1708,6 @@ fn update_card(ui: &Rc<Ui>, core: &Core) {
     let grid = ui.grid_open.get();
     let selected = core.registry.selected();
     let shown = if grid { None } else { selected.map(|p| p.id) };
-    card.grid_button.set_visible(!grid);
     card.back.set_visible(grid);
     card.title.set_visible(!grid);
     card.grid.search.set_visible(grid);
@@ -1942,6 +2025,17 @@ mod tests {
     }
 
     #[test]
+    fn the_open_card_has_no_empty_head_over_it() {
+        use super::{Mode, head_shown};
+        assert!(!head_shown(Mode::Expanded, false, ""));
+        assert!(head_shown(Mode::Expanded, true, ""), "a sign");
+        assert!(head_shown(Mode::Expanded, false, "Keep awake off"), "words");
+        // Closed, the head is the notch itself, with or without anything on it.
+        assert!(head_shown(Mode::Rest, false, ""));
+        assert!(head_shown(Mode::Strip, false, ""));
+    }
+
+    #[test]
     fn what_is_on_the_pill_is_white_so_light_mode_reads_too() {
         let base = rules(CSS)
             .into_iter()
@@ -1978,15 +2072,16 @@ mod tests {
             .into_iter()
             .find(|(selector, _)| selector == ".island-pill")
             .unwrap();
-        assert!(base.1.contains("border-radius: 0 0 "), "{}", base.1);
+        // The stage rounds the bottom corners, by how far open the card is (see `stage::outline`).
+        assert!(base.1.contains("border-radius: 0;"), "{}", base.1);
         // Linen's bar is 31 px and a 1 px line; Frost's is 24 px (bar.css). The pill is 4 px longer than the bar.
         assert_eq!(height_of(".island-head") - (31 + 1), 4);
         assert_eq!(height_of(".island-stage.frost .island-head") - 24, 4);
         for (selector, body) in pill_rules() {
-            if body.contains("border-radius") {
+            if selector != ".island-pill" {
                 assert!(
-                    body.contains("border-radius: 0 0 "),
-                    "`{selector}` rounds the top corners: the notch is joined to the bar"
+                    !body.contains("border-radius"),
+                    "`{selector}` sets a radius, which would jump at a move's start: the stage draws the corners"
                 );
             }
             assert!(

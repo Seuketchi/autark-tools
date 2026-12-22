@@ -4,10 +4,11 @@ window.island {
 
 /* The notch: a solid black pill in the bar's row, hanging from the top edge, in both looks and in light mode too. The
    black is #000000 and nothing else: no `alpha()`, no `opacity`, no glass, so a test (mod.rs) reads this file and fails on
-   anything that would let the bar or the wallpaper show through. Everything on it is white. */
+   anything that would let the bar or the wallpaper show through. Everything on it is white. Its corners are not here:
+   stage.rs rounds the bottom two as it draws it, more as the card opens, so that they move with the size. */
 .island-pill {
   border: none;
-  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
+  border-radius: 0;
   background-color: #000000;
   box-shadow: none;
 }
@@ -24,14 +25,6 @@ window.island {
    Frost's 24), so it reads as a notch of the bar and not as something floating under it. Its width is not here: the stage
    (stage.rs) draws it at the size motion.rs says (200 px at rest, 280 as a strip, 360 as the card) and moves it between
    them, because a size set in CSS would resize the layer surface on every frame of a move. */
-/* The small radius belongs to the notch while it is small: at rest and as a strip. The class that says which size it is
-   changes on the first frame of a move, while the size is still the old one and moves by springs (stage.rs), so a radius
-   that came with the class jumped; the strip keeps the rest's radius, and only the open card has the large one (I25). */
-.island-pill.rest,
-.island-pill.strip {
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
-}
-
 /* The padding is the content's: the stage lays the pill out itself. */
 .island-content {
   padding: 0 10px;
@@ -302,10 +295,6 @@ window.island {
 
 /* Frost: the same notch with Frost's corners, and with quiet window buttons no accent: the dot and a lit button are plain
    white. Under `.frost` only (frost.rs); `@on_accent` is the look's white. */
-
-.island-pill.frost.expanded {
-  border-radius: 0 0 var(--radius-panel) var(--radius-panel);
-}
 
 .island-stage.frost.quiet .island-dot {
   background-color: @on_accent;
