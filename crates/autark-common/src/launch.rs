@@ -149,7 +149,9 @@ pub fn parse_scope_name(unit: &str) -> Option<ScopeName> {
 
 // ---- Starting an app in its scope ----
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -507,13 +509,18 @@ pub async fn launch_on(
 
 /// Whether the program is a file the app will find: a path from its folder, or a name on its `PATH`.
 fn has_program(request: &Request) -> bool {
-    let Some(program) = request.argv.first() else {
-        return false;
-    };
+    locate(request, Metadata::is_file).is_some()
+}
+
+/// Where the app will find the program, as `sh` would write it: the path it was asked for by, or the first file of that
+/// name on the app's `PATH` that `accept` takes. Relative paths are from the app's folder.
+fn locate(request: &Request, accept: impl Fn(&Metadata) -> bool) -> Option<PathBuf> {
+    let program = request.argv.first()?;
     let path = std::path::Path::new(program);
+    let base = request.cwd.clone().unwrap_or_else(|| ".".into());
+    let is_it = |found: &PathBuf| base.join(found).metadata().is_ok_and(|file| accept(&file));
     if path.components().count() > 1 || program.as_encoded_bytes().contains(&b'/') {
-        let base = request.cwd.clone().unwrap_or_else(|| ".".into());
-        return base.join(path).is_file();
+        return Some(path.to_path_buf()).filter(is_it);
     }
     // `sh` falls back to its own default PATH when the app's environment has none.
     let dirs = match &request.env {
@@ -524,7 +531,9 @@ fn has_program(request: &Request) -> bool {
             .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
         None => std::env::var_os("PATH").unwrap_or_default(),
     };
-    std::env::split_paths(&dirs).any(|dir| dir.join(path).is_file())
+    std::env::split_paths(&dirs)
+        .map(|dir| dir.join(path))
+        .find(is_it)
 }
 
 /// A child that waits to be told to run. It is killed when dropped before [`Stopped::resume`].
@@ -537,17 +546,41 @@ struct Stopped {
 }
 
 /// What the held `sh` runs: wait for `run` on its input, which is the pipe, and exec the program with the input the
-/// app is meant to have. `--` for a program whose name starts with `-`.
-const HOLD: &str = "read go && [ \"$go\" = run ] || exit 1; exec -- \"$0\" \"$@\" </dev/null";
+/// app is meant to have. No `--` after `exec`: dash has none, so the program is given as [`exec_word`] writes it.
+const HOLD: &str = "read go && [ \"$go\" = run ] || exit 1; exec \"$0\" \"$@\" </dev/null";
+
+/// The program as the held `sh` is to be given it. `exec` in bash and busybox reads a word that starts with `-` as an
+/// option, and dash has no `--` to end them, so such a program is given as a path that does not start with one.
+fn exec_word(request: &Request) -> OsString {
+    let program = request.argv.first().cloned().unwrap_or_default();
+    if !program.as_encoded_bytes().starts_with(b"-") {
+        return program;
+    }
+    let runs = |file: &Metadata| file.is_file() && file.permissions().mode() & 0o111 != 0;
+    let found = locate(request, runs).map_or(program, PathBuf::into_os_string);
+    if !found.as_encoded_bytes().starts_with(b"-") {
+        return found;
+    }
+    let mut here = OsString::from("./");
+    here.push(found);
+    here
+}
 
 impl Stopped {
     fn spawn(request: &Request) -> Result<Self, Error> {
+        Self::spawn_in(&["sh".as_ref()], request)
+    }
+
+    /// As [`Stopped::spawn`], with the `sh` named: `shell` is its program and any words before `-c`.
+    fn spawn_in(shell: &[&OsStr], request: &Request) -> Result<Self, Error> {
         let (reader, writer) = std::io::pipe().map_err(Error::Spawn)?;
-        let mut command = Command::new("sh");
+        let mut command = Command::new(shell[0]);
         command
+            .args(&shell[1..])
             .arg("-c")
             .arg(HOLD)
-            .args(&request.argv)
+            .arg(exec_word(request))
+            .args(request.argv.iter().skip(1))
             .stdin(Stdio::from(reader))
             .process_group(0);
         if let Some(env) = &request.env {
@@ -1636,6 +1669,102 @@ mod tests {
         )]);
         run(&rig, &request, 1000).unwrap();
         assert!(appears(&rig.mark));
+    }
+
+    /// The `sh`s to try the held command with, each as its program and the words before `-c`: this system's `sh`, and
+    /// dash's and busybox's where they are installed.
+    fn shells() -> Vec<Vec<OsString>> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = |name: &str| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|program| program.is_file())
+                .map(PathBuf::into_os_string)
+        };
+        let mut shells = vec![vec![OsString::from("sh")]];
+        shells.extend(found("dash").map(|dash| vec![dash]));
+        shells.extend(found("busybox").map(|busybox| vec![busybox, "sh".into()]));
+        shells
+    }
+
+    /// Runs programs, some with names that start with `-`, through the held command in `shell`, with `env` added, and
+    /// checks that each gets its arguments as they are and `/dev/null` to read.
+    fn runs_programs_unchanged(name: &str, shell: &[OsString], env: &[(&str, &Path)]) {
+        let rig = futures_lite::future::block_on(rig(name, None, "done", false));
+        let shell: Vec<&OsStr> = shell.iter().map(OsString::as_os_str).collect();
+        let args = ["-n", "--", "-c", "a b", "$HOME", "'q' \"r\"", "*", ""];
+        // (the program as asked for, where its file is, the app's PATH)
+        for (program, file, path) in [
+            ("plain", "bin/plain", "bin"),
+            ("-weird", "bin/-weird", "bin"),
+            ("--", "bin/--", "bin"),
+            ("-rel/prog", "-rel/prog", ""),
+            ("-here", "-here", ""),
+        ] {
+            let file = rig.dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&rig.mark);
+            std::fs::write(
+                &file,
+                "#!/bin/sh\n{ printf '%s\\n' \"$@\"; [ /dev/stdin -ef /dev/null ] && echo null; } > ran.tmp && /bin/mv ran.tmp ran\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            // An empty entry in PATH is the app's folder.
+            let path = if path.is_empty() {
+                ":/usr/bin:/bin".to_string()
+            } else {
+                format!("{}:/usr/bin:/bin", rig.dir.join(path).display())
+            };
+            let mut vars: Vec<(OsString, OsString)> = vec![("PATH".into(), path.into())];
+            vars.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+            let request = Request {
+                app: "test".into(),
+                argv: std::iter::once(program)
+                    .chain(args)
+                    .map(OsString::from)
+                    .collect(),
+                env: Some(vars),
+                cwd: Some(rig.dir.clone()),
+            };
+            Stopped::spawn_in(&shell, &request)
+                .unwrap()
+                .resume()
+                .unwrap();
+            assert!(appears(&rig.mark), "{shell:?}: {program} never ran");
+            assert_eq!(
+                std::fs::read_to_string(&rig.mark).unwrap(),
+                format!("{}\nnull\n", args.join("\n")),
+                "{shell:?}: {program}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_sh_here_runs_a_program_with_its_arguments_unchanged() {
+        for (n, shell) in shells().iter().enumerate() {
+            runs_programs_unchanged(&format!("sh{n}"), shell, &[]);
+        }
+    }
+
+    /// dash has no `--` for `exec`, and bash and busybox read a word starting with `-` as an option of it. So the held
+    /// command must give `exec` no such word. This needs no dash: bash reads `BASH_ENV` first, and its `exec` there
+    /// refuses one.
+    #[test]
+    fn the_held_command_gives_exec_no_word_that_starts_with_a_dash() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("launch-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let strict = dir.join("strict-exec");
+        std::fs::write(
+            &strict,
+            "exec() { case $1 in -*) echo \"exec: $1: not found\" >&2; exit 127 ;; esac; builtin exec \"$@\"; }\n",
+        )
+        .unwrap();
+        runs_programs_unchanged("strict", &["bash".into()], &[("BASH_ENV", &strict)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
