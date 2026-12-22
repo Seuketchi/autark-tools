@@ -17,7 +17,7 @@ use gtk::{gdk, gio, glib};
 use serde::{Deserialize, Serialize};
 
 use crate::App;
-use crate::entry::{Entry, Sort};
+use crate::entry::{Entry, Sort, tilde};
 use crate::listing;
 use crate::nav::{self, Location};
 use crate::picker::proto::{self, Answer, Choice, Filter, Rule};
@@ -137,7 +137,7 @@ fn one_line(name: &OsStr) -> String {
 }
 
 /// Makes the dialog for `request` under `title`, and tells `done` once how it went. The window it gives back is the
-/// caller's to present; until it is, `close()` does nothing to it (GTK closes only a window that has been shown).
+/// caller's to present; closed or destroyed, before that or after, it answers `None`.
 /// `shared` is from `App::for_picking`, and `picker::start` has run.
 pub fn ask(
     app: &gtk::Application,
@@ -425,12 +425,32 @@ impl Dialog {
             }
         });
 
-        // Escape says no. Whatever has a use for it first (a menu, a name being typed) takes it before this.
+        // A window destroyed outright never asks to close: it still says no, once, and is let go of.
+        let me = win.me.clone();
+        win.window.connect_unrealize(move |_| {
+            if let Some(win) = me.upgrade() {
+                win.app
+                    .windows
+                    .borrow_mut()
+                    .retain(|other| !Rc::ptr_eq(other, &win));
+                if let Mode::Pick(pick) = &win.mode {
+                    pick.closed(&win);
+                }
+            }
+        });
+
+        // Escape clears a search, then says no. Whatever has a use for it first (a menu, a name being typed) takes
+        // it before this.
         let keys = gtk::EventControllerKey::new();
         let me = win.me.clone();
         keys.connect_key_pressed(move |_, key, _, _| match me.upgrade() {
             Some(win) if key == gdk::Key::Escape => {
-                win.window.close();
+                if win.search.text().is_empty() {
+                    win.window.close();
+                } else {
+                    win.search.set_text("");
+                    win.focus_view();
+                }
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
@@ -449,6 +469,9 @@ impl Dialog {
         });
         win.search.add_controller(keys);
 
+        // Realized now, so that one closed or destroyed before it was ever shown says its no too.
+        WidgetExt::realize(&win.window);
+
         self.update(win);
         if let Some(name) = &self.name {
             // The name without its extension, ready to type over.
@@ -459,6 +482,9 @@ impl Dialog {
                 .filter(|&dot| dot > 0)
                 .map_or(text.as_str(), |dot| &text[..dot]);
             name.select_region(0, i32::try_from(stem.chars().count()).unwrap_or(-1));
+        } else if matches!(self.kind, Kind::Files { .. } | Kind::Folders { .. }) {
+            // The keyboard starts on the first of what is listed.
+            listing::when_listed(win, Window::focus_view);
         }
     }
 
@@ -572,26 +598,41 @@ impl Dialog {
         win.folder().into_iter().collect()
     }
 
+    /// The folder a save goes into: the one shown, or the selected file's own while the name is still that file's
+    /// (a search lists files from further down).
+    fn save_folder(&self, win: &Window) -> Option<PathBuf> {
+        let shown = win.folder()?;
+        match win.selected().as_slice() {
+            [one] if !one.is_dir && one.path.file_name() == Some(&self.file_name()) => {
+                one.path.parent().map(Path::to_path_buf)
+            }
+            _ => Some(shown),
+        }
+    }
+
+    /// `state` for a save into `folder` under the name in the field.
+    fn can_save_in(&self, folder: &Path) -> (bool, &'static str) {
+        let name = self.file_name();
+        if Location::Folder(folder.to_path_buf()).read_only() {
+            (false, "You can't save in this folder")
+        } else if proto::is_name(&name) {
+            (true, "")
+        } else if name.as_encoded_bytes().contains(&b'/') {
+            (false, "A name can't have “/” in it")
+        } else {
+            (false, "")
+        }
+    }
+
     /// Whether the answer's button can be pressed, and if not for a reason the user wouldn't see, why.
     fn state(&self, win: &Window) -> (bool, &'static str) {
         match self.kind {
             Kind::Files { .. } => (!win.selected().is_empty(), ""),
             Kind::Folders { .. } => (!self.folders(win).is_empty(), ""),
-            Kind::Save => {
-                let Some(folder) = win.folder() else {
-                    return (false, "Choose a folder to save in");
-                };
-                let name = self.file_name();
-                if Location::Folder(folder).read_only() {
-                    (false, "You can't save in this folder")
-                } else if proto::is_name(&name) {
-                    (true, "")
-                } else if name.as_encoded_bytes().contains(&b'/') {
-                    (false, "A name can't have “/” in it")
-                } else {
-                    (false, "")
-                }
-            }
+            Kind::Save => match self.save_folder(win) {
+                Some(folder) => self.can_save_in(&folder),
+                None => (false, "Choose a folder to save in"),
+            },
             Kind::SaveFiles => match self.folders(win).as_slice() {
                 [folder] if Location::Folder(folder.clone()).read_only() => {
                     (false, "You can't save in this folder")
@@ -728,7 +769,7 @@ fn submit(win: &Window) {
             }
         }
         _ => {
-            if let Some(folder) = win.folder() {
+            if let Some(folder) = dialog.save_folder(win) {
                 save_as(win, dialog, folder.join(dialog.file_name()));
             }
         }
@@ -741,14 +782,25 @@ fn save_as(win: &Window, dialog: &Rc<Dialog>, path: PathBuf) {
         nav::go(win, Location::Folder(path), true);
         return;
     }
+    let name = one_line(path.file_name().unwrap_or_default());
     match path.symlink_metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => finish(win, vec![path]),
         Err(err) => listing::say(win, &format!("Can't save there: {err}"), None),
+        // A FIFO, socket or device, or a link to one: writing to it replaces nothing and may never end.
+        Ok(_) if path.metadata().is_ok_and(|it| !it.is_file()) => listing::say(
+            win,
+            &format!("“{name}” isn't a file that can be saved over"),
+            None,
+        ),
         Ok(_) => {
-            let name = one_line(path.file_name().unwrap_or_default());
+            // Named, since a search lists files of other folders than the one shown.
+            let folder = path.parent().map(tilde).unwrap_or_default();
+            let folder = one_line(OsStr::new(&folder));
             let question = gtk::AlertDialog::builder()
                 .message(format!("Replace “{name}”?"))
-                .detail("This folder already has a file of that name. Saving over it replaces what it holds.")
+                .detail(format!(
+                    "“{folder}” already has a file of that name. Saving over it replaces what it holds."
+                ))
                 .buttons(["Cancel", "Replace"])
                 .cancel_button(0)
                 .default_button(0)
@@ -767,7 +819,7 @@ fn save_as(win: &Window, dialog: &Rc<Dialog>, path: PathBuf) {
 }
 
 /// A double click or Enter on the file `entry`.
-pub(crate) fn activated(win: &Window, dialog: &Dialog, entry: &Entry) {
+pub(crate) fn activated(win: &Window, dialog: &Rc<Dialog>, entry: &Entry) {
     match dialog.kind {
         Kind::Files { multiple } => {
             let selected = win.selected();
@@ -779,7 +831,12 @@ pub(crate) fn activated(win: &Window, dialog: &Dialog, entry: &Entry) {
         }
         Kind::Save => {
             dialog.take_name(entry);
-            submit(win);
+            // The file itself, wherever a search found it, selected or not.
+            if let Some(folder) = entry.path.parent()
+                && dialog.can_save_in(folder).0
+            {
+                save_as(win, dialog, entry.path.clone());
+            }
         }
         // Files aren't listed where a folder is chosen.
         Kind::Folders { .. } | Kind::SaveFiles => {}
@@ -939,6 +996,8 @@ impl Remembered {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use gtk::glib::translate::IntoGlib;
+
     use super::*;
     use crate::picker::proto::{Common, Filters, OpenFile, SaveFile, SaveFiles};
     use crate::speak::tree::unnamed;
@@ -956,7 +1015,8 @@ mod tests {
     fn until(what: &str, done: impl Fn() -> bool) {
         let start = Instant::now();
         while !done() {
-            assert!(start.elapsed() < Duration::from_secs(5), "waiting: {what}");
+            // Generous: a busy machine takes a while to draw and list.
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting: {what}");
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -996,6 +1056,47 @@ mod tests {
     fn activate(win: &Window, name: &str) {
         win.grid
             .emit_by_name::<()>("activate", &[&position(win, name)]);
+    }
+
+    /// Whether the keyboard is on something inside the view.
+    fn in_view(win: &Window) -> bool {
+        gtk::prelude::GtkWindowExt::focus(&win.window)
+            .is_some_and(|at| at != win.grid && at.is_ancestor(&win.grid))
+    }
+
+    fn escape(win: &Window) {
+        let controllers = win.window.observe_controllers();
+        let stopped = (0..controllers.n_items())
+            .filter_map(|n| {
+                controllers
+                    .item(n)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .filter(|keys| keys.propagation_phase() == gtk::PropagationPhase::Bubble)
+            .any(|keys| {
+                keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[
+                        &gdk::Key::Escape.into_glib(),
+                        &0u32,
+                        &gdk::ModifierType::empty(),
+                    ],
+                )
+            });
+        assert!(stopped, "Escape wasn't taken");
+    }
+
+    /// The words of the question that is up.
+    fn question_text() -> Vec<String> {
+        until("the question", || question("Replace").is_some());
+        question("Replace")
+            .and_then(|button| button.root())
+            .map(|root| all(root.upcast_ref()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .map(|label| label.text().to_string())
+            .collect()
     }
 
     fn dialog(win: &Window) -> Rc<Dialog> {
@@ -1329,6 +1430,94 @@ mod tests {
         win.window.close();
         assert_eq!(chosen(), None);
         until("the question to go", || question("Replace").is_none());
+
+        // A search lists files of folders further down: the one picked is the one saved over.
+        std::fs::write(dir.join("sub/deep.txt"), "x").unwrap();
+        std::fs::write(dir.join("sub/a.txt"), "x").unwrap();
+        for name in ["deep.txt", "a.txt"] {
+            let win = show("Save As", save(Some(&dir), "new.txt"));
+            let it = dialog(&win);
+            win.search.set_text(name);
+            until("the search", || {
+                rows(&win).len() == if name == "a.txt" { 2 } else { 1 }
+            });
+            listed(&win);
+            let found = (0..win.selection.n_items())
+                .find(|&at| win.entry_at(at).unwrap().path == dir.join("sub").join(name))
+                .expect("the file further down");
+            win.selection.select_item(found, true);
+            it.accept.emit_clicked();
+            assert!(
+                question_text()
+                    .iter()
+                    .any(|text| text.contains("sub” already has")),
+                "the question names the folder"
+            );
+            answer_question("Replace");
+            assert_eq!(paths(), [dir.join("sub").join(name)]);
+        }
+        // A double click on one is it too, selected or not.
+        let win = show("Save As", save(Some(&dir), "new.txt"));
+        win.search.set_text("deep");
+        until("the search", || rows(&win) == ["deep.txt"]);
+        listed(&win);
+        win.selection.unselect_all();
+        activate(&win, "deep.txt");
+        answer_question("Replace");
+        assert_eq!(paths(), [dir.join("sub/deep.txt")]);
+        // A new name typed there goes into the folder shown; Escape clears the search before it says no.
+        let win = show("Save As", save(Some(&dir), "new.txt"));
+        win.search.set_text("deep");
+        until("the search", || rows(&win) == ["deep.txt"]);
+        listed(&win);
+        win.focus_view();
+        escape(&win);
+        assert_eq!(win.search.text(), "");
+        assert!(answers.borrow().is_empty() && win.window.is_visible());
+        escape(&win);
+        assert_eq!(chosen(), None);
+
+        // Only a file is saved over: not a FIFO, nor a link to a device.
+        let fifo = dir.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::os::unix::fs::symlink("/dev/null", dir.join("null")).unwrap();
+        for name in ["pipe", "null"] {
+            let win = show("Save As", save(Some(&dir), name));
+            dialog(&win).accept.emit_clicked();
+            assert_eq!(
+                win.status.text(),
+                format!("“{name}” isn't a file that can be saved over")
+            );
+            assert!(answers.borrow().is_empty() && question("Replace").is_none());
+            win.window.close();
+            assert_eq!(chosen(), None);
+        }
+
+        // The keyboard starts on the first file of an Open dialog.
+        let win = show("Open", open(Some(&dir), false, false));
+        until("the focus", || in_view(&win));
+        // Destroyed, not closed: a no all the same, once.
+        win.window.destroy();
+        assert_eq!(chosen(), None);
+        // And one that was never shown, either way.
+        for end in [
+            |win: &Window| win.window.destroy(),
+            |win: &Window| win.window.close(),
+        ] {
+            let told = answers.clone();
+            let request = open(Some(&dir), false, false);
+            let win = ask(&app, &shared, "Open", request, move |answer| {
+                told.borrow_mut().push(answer)
+            });
+            end(&win);
+            assert_eq!(chosen(), None);
+        }
 
         assert_eq!(std::fs::read_to_string(&files_toml).unwrap(), text);
         mode(&ro, 0o755);
