@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
+use zeroize::Zeroizing;
 
 pub use crate::manager::State;
 use crate::manager::profiles_dir;
@@ -469,11 +470,15 @@ pub fn name_for(stem: &str) -> String {
     }
 }
 
-/// Whether an OpenVPN or a WireGuard profile has `name`: the two share the names.
+/// Whether an OpenVPN or a WireGuard profile has `name`: the two share the names. A WireGuard folder without its
+/// `.conf`, as an import that was cut short leaves, is free.
 fn taken(home: &Path, name: &str) -> bool {
-    [profiles_dir(home), wg_profile::profiles_dir(home)]
-        .iter()
-        .any(|base| std::fs::symlink_metadata(base.join(name)).is_ok())
+    let wireguard = wg_profile::profiles_dir(home).join(name);
+    let free = match std::fs::symlink_metadata(&wireguard) {
+        Ok(meta) => meta.is_dir() && !wireguard.join(format!("{name}.conf")).is_file(),
+        Err(_) => true,
+    };
+    !free || std::fs::symlink_metadata(profiles_dir(home).join(name)).is_ok()
 }
 
 /// `wanted`, or, if a profile has that name, the first of `wanted-2`, `wanted-3`, … that's free: names are cut to 10
@@ -707,7 +712,7 @@ pub async fn import_wireguard(
     if !meta.is_file() || meta.len() > wg_profile::MAX_BYTES {
         return Err(format!("{} isn't a WireGuard profile.", source.display()));
     }
-    let text = std::fs::read_to_string(&original).map_err(at_source)?;
+    let text = Zeroizing::new(std::fs::read_to_string(&original).map_err(at_source)?);
     let unusable = |why: String| format!("This profile can't be used: {why}.");
     let conf = wg_profile::parse(&text).map_err(unusable)?;
     if conf.private_key.is_none() {
@@ -729,16 +734,18 @@ pub async fn import_wireguard(
         .mode(0o700)
         .create(&base)
         .map_err(failed)?;
+    // The folder of an import that was cut short is used again.
     std::fs::DirBuilder::new()
+        .recursive(true)
         .mode(0o700)
         .create(&folder)
         .map_err(failed)?;
+    // Under another name until it's whole, as the profile is listed by this one.
+    let temporary = folder.join("new");
+    let _ = std::fs::remove_file(&temporary);
     let kept = async {
         wg_keys::store(connection, &profile_name, &conf).await?;
-        // Under another name until it's whole, as the profile is listed by this one.
-        let temporary = folder.join("new");
-        let file = folder.join(format!("{profile_name}.conf"));
-        std::fs::OpenOptions::new()
+        let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
@@ -747,14 +754,17 @@ pub async fn import_wireguard(
                 out.write_all(wg_profile::render(&conf).as_bytes())?;
                 out.sync_all()
             })
-            .and_then(|()| std::fs::rename(&temporary, &file))
-            .map_err(failed)
+            .and_then(|()| std::fs::rename(&temporary, folder.join(format!("{profile_name}.conf"))));
+        match written {
+            Ok(()) => Ok(()),
+            Err(error) => Err(wg_keys::take_back(connection, &profile_name, failed(error)).await),
+        }
     }
     .await;
     if let Err(error) = kept {
-        // Both made a moment ago, so they hold nothing but this import's half.
-        let _ = wg_keys::remove(connection, &profile_name).await;
-        let _ = std::fs::remove_dir_all(&folder);
+        let _ = std::fs::remove_file(&temporary);
+        // Only if that leaves it empty.
+        let _ = std::fs::remove_dir(&folder);
         return Err(error);
     }
     Ok(WireguardImport {
@@ -1239,7 +1249,7 @@ mod tests {
             assert_eq!(mode(&folder.join("office.conf")), 0o600);
             assert_eq!(wireguard_profiles(home), ["office"]);
             let text = std::fs::read_to_string(folder.join("office.conf")).unwrap();
-            let conf = wg_profile::parse(&text).unwrap();
+            let conf = wg_profile::parse_stored(&text).unwrap();
             let keys = wg_keys::load(&keyring.client, "office", &conf).await.unwrap();
             assert_eq!(keys.private.as_str(), PRIVATE);
             assert_eq!(keys.preshared[0].as_ref().unwrap().as_str(), PRESHARED);
@@ -1330,6 +1340,45 @@ mod tests {
             assert!(wg_keys::is_locked(&why), "{why}");
             assert_eq!(wireguard_profiles(home), ["work"]);
             assert_eq!(filed(&keyring), 2);
+        });
+    }
+
+    #[test]
+    fn a_folder_without_a_profile_is_free() {
+        async_io::block_on(async {
+            let keyring = Keyring::start().await;
+            let (root, source) = downloaded("work.conf", "");
+            let home = root.path();
+            // What an import that was cut short leaves.
+            let folder = home.join(".config/wireguard/work");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("new"), "half").unwrap();
+            let imported = import_wireguard(&keyring.client, home, &source).await.unwrap();
+            assert_eq!(imported.name, "work");
+            assert_eq!(wireguard_profiles(home), ["work"]);
+            assert!(!folder.join("new").exists());
+        });
+    }
+
+    #[test]
+    fn a_failure_after_the_keys_are_filed_takes_them_back() {
+        async_io::block_on(async {
+            let keyring = Keyring::start().await;
+            let (root, source) = downloaded("work.conf", "");
+            let home = root.path();
+            // The stored copy can't take its name: a folder has it.
+            let folder = home.join(".config/wireguard/work");
+            std::fs::create_dir_all(folder.join("work.conf")).unwrap();
+            assert!(import_wireguard(&keyring.client, home, &source).await.is_err());
+            assert_eq!(filed(&keyring), 0);
+            assert!(!folder.join("new").exists() && source.exists());
+
+            // Locked half way, so what was filed can't be taken back: said.
+            std::fs::remove_dir_all(&folder).unwrap();
+            keyring.ring.lock().unwrap().locks_after = Some(1);
+            let why = import_wireguard(&keyring.client, home, &source).await.unwrap_err();
+            assert!(wg_keys::is_locked(&why) && why.contains("may still be in the keyring"), "{why}");
+            assert!(!folder.exists());
         });
     }
 

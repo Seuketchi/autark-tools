@@ -12,6 +12,7 @@ blocking = "1.7.0"
 futures-util = "0.3.34"
 rustix = { version = "1.1.5", features = ["fs", "process"] }
 zbus = "6.0.0"
+zeroize = "1.9.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"

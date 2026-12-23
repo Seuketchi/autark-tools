@@ -709,6 +709,7 @@ dependencies = [
  "rustix",
  "tempfile",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

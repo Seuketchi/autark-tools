@@ -7,9 +7,11 @@
 use std::collections::HashMap;
 
 use futures_util::StreamExt;
+use futures_util::future::{Either, select};
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+use zeroize::Zeroizing;
 
-use crate::wg_profile::{Conf, Key};
+use crate::wg_profile::{Conf, Key, Preshared};
 
 /// What every message about a locked keyring says.
 pub const LOCKED: &str = "the keyring is locked";
@@ -32,7 +34,8 @@ const ROOT: &str = "/org/freedesktop/secrets";
 const PRIVATE: &str = "private-key";
 const PRESHARED: &str = "preshared-key";
 
-/// Files the keys `conf` holds under `profile`, replacing any there. A locked keyring is reported, not prompted for.
+/// Files the keys `conf` holds under `profile`, in place of everything filed under it before. A locked keyring is
+/// reported, not prompted for. If it fails, what it filed is taken back, or the error says it may still be there.
 pub async fn store(connection: &zbus::Connection, profile: &str, conf: &Conf) -> Result<(), String> {
     let private = conf
         .private_key
@@ -40,16 +43,20 @@ pub async fn store(connection: &zbus::Connection, profile: &str, conf: &Conf) ->
         .ok_or("[Interface] has no PrivateKey")?;
     let mut keys = vec![(attributes(profile, PRIVATE, None), "private", private)];
     keys.extend(conf.peers.iter().filter_map(|peer| {
-        let preshared = peer.preshared_key.as_ref()?;
+        let Preshared::Given(preshared) = &peer.preshared_key else {
+            return None;
+        };
         let attributes = attributes(profile, PRESHARED, Some(peer.public_key.as_str()));
         Some((attributes, "preshared", preshared))
     }));
-    said(async {
+    let mut filed = 0;
+    let done = said(async {
         let service = service(connection).await?;
         let collection = default_collection(&service).await?;
         if is_shut(connection, &collection).await? {
             return Err(locked());
         }
+        forget(connection, &service, profile).await?;
         let collection = proxy(connection, collection.as_str(), "org.freedesktop.Secret.Collection").await?;
         let session = open(&service).await?;
         let filed = async {
@@ -63,6 +70,7 @@ pub async fn store(connection: &zbus::Connection, profile: &str, conf: &Conf) ->
                 let (_, prompt): (OwnedObjectPath, OwnedObjectPath) =
                     collection.call("CreateItem", &(properties, secret, true)).await?;
                 prompted(connection, &prompt, "the key was not saved").await?;
+                filed += 1;
             }
             Ok(())
         }
@@ -70,7 +78,19 @@ pub async fn store(connection: &zbus::Connection, profile: &str, conf: &Conf) ->
         close(connection, &session).await;
         filed
     })
-    .await
+    .await;
+    match done {
+        Err(why) if filed > 0 => Err(take_back(connection, profile, why).await),
+        done => done,
+    }
+}
+
+/// `why`, after a failure that left keys filed under `profile`: they're removed, or that they weren't is added.
+pub(crate) async fn take_back(connection: &zbus::Connection, profile: &str, why: String) -> String {
+    match remove(connection, profile).await {
+        Ok(()) => why,
+        Err(_) => format!("{why}; its keys may still be in the keyring"),
+    }
 }
 
 /// The keys filed for `profile`, whose stored copy is `conf`.
@@ -84,8 +104,15 @@ pub async fn load(connection: &zbus::Connection, profile: &str, conf: &Conf) -> 
                 .ok_or_else(|| failure(&format!("no private key is saved for {profile}")))?;
             let mut preshared = Vec::new();
             for peer in &conf.peers {
+                if peer.preshared_key == Preshared::Absent {
+                    preshared.push(None);
+                    continue;
+                }
                 let wanted = attributes(profile, PRESHARED, Some(peer.public_key.as_str()));
-                preshared.push(read(connection, &service, &session, wanted).await?);
+                let key = read(connection, &service, &session, wanted)
+                    .await?
+                    .ok_or_else(|| failure("the preshared key for a peer is missing"))?;
+                preshared.push(Some(key));
             }
             Ok(Keys { private, preshared })
         }
@@ -100,21 +127,33 @@ pub async fn load(connection: &zbus::Connection, profile: &str, conf: &Conf) -> 
 pub async fn remove(connection: &zbus::Connection, profile: &str) -> Result<(), String> {
     said(async {
         let service = service(connection).await?;
-        let wanted = HashMap::from([("application", "autark-wireguard"), ("profile", profile)]);
-        for item in search(connection, &service, wanted).await? {
-            let item = proxy(connection, item.as_str(), "org.freedesktop.Secret.Item").await?;
-            let prompt: OwnedObjectPath = item.call("Delete", &()).await?;
-            prompted(connection, &prompt, "the key was not removed").await?;
-        }
-        Ok(())
+        forget(connection, &service, profile).await
     })
     .await
+}
+
+async fn forget(
+    connection: &zbus::Connection,
+    service: &zbus::Proxy<'_>,
+    profile: &str,
+) -> zbus::Result<()> {
+    let wanted = HashMap::from([("application", "autark-wireguard"), ("profile", profile)]);
+    for item in search(connection, service, wanted).await? {
+        let item = proxy(connection, item.as_str(), "org.freedesktop.Secret.Item").await?;
+        let prompt: OwnedObjectPath = item.call("Delete", &()).await?;
+        prompted(connection, &prompt, "the key was not removed").await?;
+    }
+    Ok(())
 }
 
 /// An error as it's told to a person.
 async fn said<T>(work: impl Future<Output = zbus::Result<T>>) -> Result<T, String> {
     work.await.map_err(|error| match error {
         zbus::Error::Failure(why) => why,
+        // Locked between the look at it and the change to it.
+        zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.Secret.Error.IsLocked" => {
+            LOCKED.to_owned()
+        }
         other => format!("the keyring: {other}"),
     })
 }
@@ -182,10 +221,15 @@ async fn search(
     let (unlocked, shut): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
         service.call("SearchItems", &(wanted,)).await?;
     // A locked keyring may list nothing at all, so an empty answer is checked.
-    if !shut.is_empty()
-        || (unlocked.is_empty() && is_shut(connection, &default_collection(service).await?).await?)
-    {
+    if !shut.is_empty() {
         return Err(locked());
+    }
+    if unlocked.is_empty() {
+        // With no default keyring there's nothing locked to have missed.
+        let default: OwnedObjectPath = service.call("ReadAlias", &("default",)).await?;
+        if default.as_str() != "/" && is_shut(connection, &default).await? {
+            return Err(locked());
+        }
     }
     Ok(unlocked)
 }
@@ -215,6 +259,7 @@ async fn read(
     let item = proxy(connection, item.as_str(), "org.freedesktop.Secret.Item").await?;
     let (_, _, secret, _): (OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
         item.call("GetSecret", &(session,)).await?;
+    let secret = Zeroizing::new(secret);
     std::str::from_utf8(&secret)
         .ok()
         .and_then(Key::parse)
@@ -222,7 +267,8 @@ async fn read(
         .ok_or_else(|| failure("a saved key isn't a WireGuard key"))
 }
 
-/// Shows the keyring's prompt, if a change to it needs one, and waits for it; `refused` when it was dismissed.
+/// Shows the keyring's prompt, if a change to it needs one, and waits for it; `refused` when it was dismissed, or the
+/// keyring left without answering.
 async fn prompted(
     connection: &zbus::Connection,
     prompt: &OwnedObjectPath,
@@ -233,8 +279,15 @@ async fn prompted(
     }
     let prompt = proxy(connection, prompt.as_str(), "org.freedesktop.Secret.Prompt").await?;
     let mut completed = prompt.receive_signal("Completed").await?;
+    let bus = zbus::fdo::DBusProxy::new(connection).await?;
+    let mut owner = bus
+        .receive_name_owner_changed_with_args(&[(0, SERVICE)])
+        .await?;
     prompt.call::<_, _, ()>("Prompt", &("",)).await?;
-    let message = completed.next().await.ok_or_else(|| failure(refused))?;
+    let message = match select(completed.next(), owner.next()).await {
+        Either::Left((Some(message), _)) => message,
+        _ => return Err(failure(refused)),
+    };
     let (dismissed, _): (bool, OwnedVariant) = message.body().deserialize()?;
     if dismissed {
         return Err(failure(refused));
@@ -260,6 +313,14 @@ pub(crate) mod fake {
         pub locked: bool,
         /// How many more items it will take before it fails.
         pub room: Option<usize>,
+        /// How many more items it will take before it locks, and says so.
+        pub locks_after: Option<usize>,
+        /// There's no default keyring.
+        pub no_default: bool,
+        /// Deleting an item asks first, and the prompt is never answered.
+        pub confirms: bool,
+        /// Whether that prompt was shown.
+        pub prompted: bool,
         pub items: BTreeMap<String, (HashMap<String, String>, Vec<u8>)>,
         made: usize,
     }
@@ -300,7 +361,30 @@ pub(crate) mod fake {
         }
 
         fn read_alias(&self, _name: String) -> OwnedObjectPath {
+            if self.0.lock().unwrap().no_default {
+                return path("/");
+            }
             path(COLLECTION)
+        }
+    }
+
+    #[derive(zbus::DBusError, Debug)]
+    #[zbus(prefix = "org.freedesktop.Secret.Error")]
+    enum Refusal {
+        #[zbus(error)]
+        ZBus(zbus::Error),
+        IsLocked(String),
+    }
+
+    const PROMPT: &str = "/org/freedesktop/secrets/prompt/1";
+
+    /// A prompt nobody answers.
+    struct Prompt(Shared);
+
+    #[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
+    impl Prompt {
+        fn prompt(&self, _window: String) {
+            self.0.lock().unwrap().prompted = true;
         }
     }
 
@@ -319,17 +403,24 @@ pub(crate) mod fake {
             mut properties: HashMap<String, OwnedVariant>,
             secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
             replace: bool,
-        ) -> zbus::fdo::Result<(OwnedObjectPath, OwnedObjectPath)> {
+        ) -> Result<(OwnedObjectPath, OwnedObjectPath), Refusal> {
             let attributes = properties
                 .remove("org.freedesktop.Secret.Item.Attributes")
                 .unwrap();
             let attributes = HashMap::<String, String>::try_from(attributes).unwrap();
             let item = {
                 let mut ring = self.0.lock().unwrap();
-                if ring.locked || ring.room == Some(0) {
-                    return Err(zbus::fdo::Error::Failed("no".to_owned()));
+                if ring.locks_after == Some(0) {
+                    ring.locked = true;
+                }
+                if ring.locked {
+                    return Err(Refusal::IsLocked("it's locked".to_owned()));
+                }
+                if ring.room == Some(0) {
+                    return Err(Refusal::ZBus(zbus::Error::Failure("no".to_owned())));
                 }
                 ring.room = ring.room.map(|room| room - 1);
+                ring.locks_after = ring.locks_after.map(|left| left - 1);
                 let same = ring.items.iter().find(|(_, (has, _))| replace && *has == attributes);
                 let item = match same {
                     Some((item, _)) => item.clone(),
@@ -356,7 +447,11 @@ pub(crate) mod fake {
         }
 
         fn delete(&self) -> OwnedObjectPath {
-            self.0.lock().unwrap().items.remove(&self.1);
+            let mut ring = self.0.lock().unwrap();
+            if ring.confirms {
+                return path(PROMPT);
+            }
+            ring.items.remove(&self.1);
             path("/")
         }
     }
@@ -377,15 +472,18 @@ pub(crate) mod fake {
         pub ring: Shared,
         /// The connection to use it with.
         pub client: zbus::Connection,
-        _server: zbus::Connection,
-        daemon: Child,
+        pub server: zbus::Connection,
+        _daemon: Daemon,
         _folder: tempfile::TempDir,
     }
 
-    impl Drop for Keyring {
+    /// The bus, stopped when this drops, also when setting up the rest of a test fails.
+    struct Daemon(Child);
+
+    impl Drop for Daemon {
         fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 
@@ -394,14 +492,16 @@ pub(crate) mod fake {
             let folder = tempfile::tempdir().unwrap();
             let file = folder.path().join("bus.conf");
             std::fs::write(&file, config(folder.path())).unwrap();
-            let mut daemon = Command::new("dbus-daemon")
-                .arg(format!("--config-file={}", file.display()))
-                .args(["--nofork", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .expect("dbus-daemon");
+            let mut daemon = Daemon(
+                Command::new("dbus-daemon")
+                    .arg(format!("--config-file={}", file.display()))
+                    .args(["--nofork", "--print-address=1"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("dbus-daemon"),
+            );
             let mut address = String::new();
-            std::io::BufReader::new(daemon.stdout.take().unwrap())
+            std::io::BufReader::new(daemon.0.stdout.take().unwrap())
                 .read_line(&mut address)
                 .unwrap();
             // Nothing of the bus's may be outside the test's own folder.
@@ -411,6 +511,7 @@ pub(crate) mod fake {
                 .name("org.freedesktop.secrets")
                 .serve_at("/org/freedesktop/secrets", Service(ring.clone()))
                 .serve_at(COLLECTION, Collection(ring.clone()))
+                .serve_at(PROMPT, Prompt(ring.clone()))
                 .build()
                 .await
                 .unwrap();
@@ -421,8 +522,8 @@ pub(crate) mod fake {
             Keyring {
                 ring,
                 client,
-                _server: server,
-                daemon,
+                server,
+                _daemon: daemon,
                 _folder: folder,
             }
         }
@@ -432,7 +533,7 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wg_profile;
+    use crate::wg_profile::{self, Preshared};
 
     const PRIVATE: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
     const PUBLIC: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
@@ -450,7 +551,7 @@ mod tests {
     }
 
     fn stored() -> Conf {
-        wg_profile::parse(&wg_profile::render(&conf())).unwrap()
+        wg_profile::parse_stored(&wg_profile::render(&conf())).unwrap()
     }
 
     fn filed() -> Keys {
@@ -478,6 +579,82 @@ mod tests {
             assert_eq!(keyring.ring.lock().unwrap().items.len(), 2);
             // Nothing filed is nothing to remove.
             remove(bus, "work").await.unwrap();
+        });
+    }
+
+    /// `conf()` as a provider's next file might be: the same peers, no preshared key.
+    fn without_preshared() -> Conf {
+        let mut conf = conf();
+        for peer in &mut conf.peers {
+            peer.preshared_key = Preshared::Absent;
+        }
+        conf
+    }
+
+    #[test]
+    fn filing_keys_forgets_what_the_name_had() {
+        async_io::block_on(async {
+            let keyring = fake::Keyring::start().await;
+            let bus = &keyring.client;
+            store(bus, "work", &conf()).await.unwrap();
+            store(bus, "work", &without_preshared()).await.unwrap();
+            assert_eq!(keyring.ring.lock().unwrap().items.len(), 1);
+            // The profile that goes with what's filed now has none; the old one isn't answered with the old key.
+            let text = wg_profile::render(&without_preshared());
+            let now = wg_profile::parse_stored(&text).unwrap();
+            assert_eq!(load(bus, "work", &now).await.unwrap().preshared, [None, None]);
+            let why = load(bus, "work", &stored()).await.unwrap_err();
+            assert_eq!(why, "the preshared key for a peer is missing");
+        });
+    }
+
+    #[test]
+    fn a_keyring_that_locks_half_way_is_said_to_maybe_hold_keys() {
+        async_io::block_on(async {
+            let keyring = fake::Keyring::start().await;
+            let bus = &keyring.client;
+            // Before anything is filed: locked, and nothing of ours is in it.
+            keyring.ring.lock().unwrap().locks_after = Some(0);
+            let why = store(bus, "work", &conf()).await.unwrap_err();
+            assert!(is_locked(&why) && !why.contains("still be"), "{why}");
+            keyring.ring.lock().unwrap().locked = false;
+            // After the private key.
+            keyring.ring.lock().unwrap().locks_after = Some(1);
+            let why = store(bus, "work", &conf()).await.unwrap_err();
+            assert!(is_locked(&why), "{why}");
+            assert!(why.contains("may still be in the keyring"), "{why}");
+        });
+    }
+
+    #[test]
+    fn a_keyring_with_no_default_has_nothing_to_remove() {
+        async_io::block_on(async {
+            let keyring = fake::Keyring::start().await;
+            keyring.ring.lock().unwrap().no_default = true;
+            assert_eq!(remove(&keyring.client, "work").await, Ok(()));
+            assert!(store(&keyring.client, "work", &conf()).await.unwrap_err().contains("no default keyring"));
+        });
+    }
+
+    #[test]
+    fn a_prompt_whose_keyring_goes_away_isnt_waited_for() {
+        use futures_util::future::{Either, join, select};
+        async_io::block_on(async {
+            let keyring = fake::Keyring::start().await;
+            store(&keyring.client, "work", &conf()).await.unwrap();
+            keyring.ring.lock().unwrap().confirms = true;
+            let gone = async {
+                while !keyring.ring.lock().unwrap().prompted {
+                    async_io::Timer::after(std::time::Duration::from_millis(10)).await;
+                }
+                keyring.server.release_name(SERVICE).await.unwrap();
+            };
+            let both = std::pin::pin!(join(remove(&keyring.client, "work"), gone));
+            let patience = async_io::Timer::after(std::time::Duration::from_secs(5));
+            match select(both, patience).await {
+                Either::Left(((removed, ()), _)) => assert!(removed.is_err(), "{removed:?}"),
+                Either::Right(_) => panic!("still waiting for a keyring that's gone"),
+            }
         });
     }
 

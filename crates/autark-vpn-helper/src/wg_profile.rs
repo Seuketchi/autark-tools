@@ -7,12 +7,14 @@ use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroizing;
+
 /// Longer than any profile a provider hands out; more is some other file.
 pub const MAX_BYTES: u64 = 64 * 1024;
 
 /// A WireGuard key in its base64 form. It prints as `Key(..)`, so a key never reaches a log by way of `{:?}`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Key(String);
+pub struct Key(Zeroizing<String>);
 
 impl Key {
     /// `text` as a key: 32 bytes of base64, as `wg genkey` prints it.
@@ -24,7 +26,7 @@ impl Key {
             && bytes[..43].iter().all(letter)
             && b"AEIMQUYcgkosw048".contains(&bytes[42])
             && bytes[43] == b'=';
-        canonical.then(|| Key(text.to_owned()))
+        canonical.then(|| Key(Zeroizing::new(text.to_owned())))
     }
 
     pub fn as_str(&self) -> &str {
@@ -68,8 +70,7 @@ pub struct Conf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub public_key: Key,
-    /// Absent in the stored copy.
-    pub preshared_key: Option<Key>,
+    pub preshared_key: Preshared,
     pub allowed_ips: Vec<Cidr>,
     /// `host:port`, an IPv6 host in brackets.
     pub endpoint: Option<String>,
@@ -77,13 +78,36 @@ pub struct Peer {
     pub keepalive: Option<u16>,
 }
 
+/// A peer's preshared key, as far as a profile tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preshared {
+    /// The peer has none.
+    Absent,
+    Given(Key),
+    /// The stored copy of a peer that has one: it's in the keyring.
+    InKeyring,
+}
+
+/// What the stored copy says in a preshared key's place. Not a key, so an import of such a file is refused.
+const IN_KEYRING: &str = "(keyring)";
+
 /// `~/.config/wireguard`, a folder for each profile.
 pub fn profiles_dir(home: &Path) -> PathBuf {
     home.join(".config/wireguard")
 }
 
-/// Reads a profile, or says which line can't be used and why. No message repeats a value, which could be a key.
+/// Reads a profile as it's imported, or says which line can't be used and why. No message repeats a value, which
+/// could be a key.
 pub fn parse(text: &str) -> Result<Conf, String> {
+    read(text, false)
+}
+
+/// Reads the stored copy, which marks the peers whose preshared key is in the keyring.
+pub fn parse_stored(text: &str) -> Result<Conf, String> {
+    read(text, true)
+}
+
+fn read(text: &str, stored: bool) -> Result<Conf, String> {
     let mut conf = Conf::default();
     let mut interface = false;
     // Each [Peer] as far as it's read, with the line it starts on; its public key is checked once it's all read.
@@ -106,8 +130,8 @@ pub fn parse(text: &str) -> Result<Conf, String> {
                 in_peer = Some(false);
             } else if line.eq_ignore_ascii_case("[Peer]") {
                 let peer = Peer {
-                    public_key: Key(String::new()),
-                    preshared_key: None,
+                    public_key: Key(Zeroizing::default()),
+                    preshared_key: Preshared::Absent,
                     allowed_ips: Vec::new(),
                     endpoint: None,
                     keepalive: None,
@@ -172,7 +196,13 @@ pub fn parse(text: &str) -> Result<Conf, String> {
                 }
             }
             (Some(true), "publickey", Some((_, public, _))) => *public = Some(key()?),
-            (Some(true), "presharedkey", Some((.., peer))) => peer.preshared_key = Some(key()?),
+            (Some(true), "presharedkey", Some((.., peer))) => {
+                peer.preshared_key = if stored && value == IN_KEYRING {
+                    Preshared::InKeyring
+                } else {
+                    Preshared::Given(key()?)
+                };
+            }
             (Some(true), "allowedips", Some((.., peer))) => peer.allowed_ips.extend(cidrs()?),
             (Some(true), "endpoint", Some((.., peer))) => {
                 let endpoint = endpoint(value)
@@ -266,7 +296,8 @@ fn endpoint(value: &str) -> Option<String> {
     host_is_right.then(|| format!("{host}:{port}"))
 }
 
-/// The stored copy: `conf` without its private and preshared keys, and without the comments, which could hold one.
+/// The stored copy: `conf` without its private and preshared keys (a mark says which peers have one), and without
+/// the comments, which could hold one.
 pub fn render(conf: &Conf) -> String {
     fn list(out: &mut String, name: &str, items: impl Iterator<Item = String>) {
         let items: Vec<String> = items.collect();
@@ -282,6 +313,9 @@ pub fn render(conf: &Conf) -> String {
     list(&mut out, "ListenPort", conf.listen_port.iter().map(u16::to_string));
     for peer in &conf.peers {
         out.push_str(&format!("\n[Peer]\nPublicKey = {}\n", peer.public_key.as_str()));
+        if peer.preshared_key != Preshared::Absent {
+            out.push_str(&format!("PresharedKey = {IN_KEYRING}\n"));
+        }
         list(&mut out, "AllowedIPs", peer.allowed_ips.iter().map(Cidr::to_string));
         list(&mut out, "Endpoint", peer.endpoint.iter().cloned());
         list(&mut out, "PersistentKeepalive", peer.keepalive.iter().map(u16::to_string));
@@ -331,14 +365,14 @@ mod tests {
                 peers: vec![
                     Peer {
                         public_key: Key::parse(PUBLIC).unwrap(),
-                        preshared_key: Key::parse(PRESHARED),
+                        preshared_key: Preshared::Given(Key::parse(PRESHARED).unwrap()),
                         allowed_ips: vec![cidr("0.0.0.0", 0), cidr("::", 0)],
                         endpoint: Some("vpn.example.com:51820".into()),
                         keepalive: Some(25),
                     },
                     Peer {
                         public_key: Key::parse(PUBLIC_2).unwrap(),
-                        preshared_key: None,
+                        preshared_key: Preshared::Absent,
                         allowed_ips: vec![cidr("192.168.5.1", 32)],
                         endpoint: Some("[2001:db8::1]:443".into()),
                         keepalive: None,
@@ -352,12 +386,19 @@ mod tests {
     fn the_stored_copy_says_all_but_the_keys() {
         let mut conf = parse(&full()).unwrap();
         let text = render(&conf);
-        for secret in [PRIVATE, PRESHARED, "PrivateKey", "PresharedKey", "office's"] {
+        for secret in [PRIVATE, PRESHARED, "PrivateKey", "office's"] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
+        // Which peer had a preshared key is recorded, for the reader of the stored copy alone.
+        assert_eq!(text.matches("PresharedKey = (keyring)").count(), 1, "{text}");
         conf.private_key = None;
-        conf.peers[0].preshared_key = None;
-        assert_eq!(parse(&text), Ok(conf));
+        conf.peers[0].preshared_key = Preshared::InKeyring;
+        assert_eq!(parse_stored(&text), Ok(conf.clone()));
+        assert_eq!(render(&conf), text);
+        let why = parse(&text).unwrap_err();
+        assert!(why.contains("isn't a WireGuard key"), "{why}");
+        // The mark is the only thing the two readers differ in.
+        assert!(parse_stored(&text.replace("(keyring)", "keyring")).is_err());
     }
 
     fn minimal(interface: &str, peer: &str) -> String {
