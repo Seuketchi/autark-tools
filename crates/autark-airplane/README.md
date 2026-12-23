@@ -3,7 +3,7 @@
 Airplane mode: every radio soft-blocked through `/dev/rfkill`, and only the ones that were on switched back.
 
 ```text
-autark-airplane on [--yes] | off | status | keep
+autark-airplane on [--yes] | off | status | keep | forget <radio>
 ```
 
 - `on` saves which radios are on, arms a revert, then blocks every radio, Bluetooth included.
@@ -26,8 +26,11 @@ while the radio blocks stay; the login unit then reverts, with no graphical sess
 ## When a radio does not come back
 
 A radio counts as switched only once sysfs says so. One that did not switch, or is not there, stays saved and is tried
-again: by the revert every 10 s, and by every later command. `status` lists it and exits 1. A state file that can't be
-read switches every radio on.
+again by every later command, and by the revert or the login unit where one is running: 10 s after a radio would not
+switch; with only radios that aren't there left, when the radios change, or else every 5 minutes. `status` lists them
+and exits 1. For one that is gone for good: `autark-airplane forget <radio>`.
+
+A state file that can't be read switches every radio on, once there is one.
 
 ## Limits
 

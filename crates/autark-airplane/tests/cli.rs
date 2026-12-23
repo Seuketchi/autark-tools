@@ -112,12 +112,21 @@ fn a_radio_that_is_gone_is_reported_as_waiting() {
     let (code, text) = run(dir.path(), &["status"], false);
     assert_eq!(code, 1, "the login unit tries again: {text}");
     assert!(text.starts_with("Airplane mode: off\n") && text.contains("Waiting to switch back on: phy0"), "{text}");
+    assert!(text.contains("autark-airplane forget"), "{text}");
+    // What the login unit runs.
+    assert_eq!(run(dir.path(), &["recover"], false).0, 1);
+
+    assert_eq!(run(dir.path(), &["forget", "hci9"], false).0, 1);
+    let (code, text) = run(dir.path(), &["forget", "phy0"], false);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(run(dir.path(), &["recover"], false).0, 0);
+    assert_eq!(run(dir.path(), &["status"], false).0, 0);
 }
 
 #[test]
 fn anything_else_is_a_usage_error_that_changes_nothing() {
     let dir = laptop();
-    for args in [&[][..], &["toggle"], &["on", "--force"], &["off", "--yes"], &["revert"]] {
+    for args in [&[][..], &["toggle"], &["on", "--force"], &["off", "--yes"], &["revert"], &["forget"]] {
         let (code, text) = run(dir.path(), args, false);
         assert!(code == 2 && text.contains("usage:"), "{args:?}: {code} {text}");
     }

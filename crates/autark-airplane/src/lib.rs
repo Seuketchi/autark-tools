@@ -16,7 +16,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod remote;
 mod rfkill;
@@ -24,6 +24,9 @@ mod timer;
 
 pub use rfkill::{DevRfkill, FakeRfkill, Rfkill};
 pub use timer::{FileTimer, SystemdTimer, Timer};
+
+/// What is pending when the state can't say which radios and none is there yet.
+const EVERY_RADIO: &str = "every radio";
 
 /// How long airplane mode lasts unless it is kept.
 pub const TRIAL_SECONDS: u64 = 120;
@@ -74,6 +77,9 @@ pub enum Error {
     /// Why this looks like a remote session.
     Remote(Vec<String>),
     NotOn,
+    NoRadios,
+    /// A radio asked to be forgotten that is not waiting to be switched back on.
+    NotWaiting(String),
     /// The revert could not be armed, so nothing was blocked.
     Timer(String),
     /// Radios that were on and are not there to switch back. What to restore is still saved.
@@ -88,6 +94,8 @@ impl std::fmt::Display for Error {
         match self {
             Error::Remote(why) => write!(f, "this looks like a remote session: {}", why.join("; ")),
             Error::NotOn => write!(f, "airplane mode is not on"),
+            Error::NoRadios => write!(f, "there is no radio to switch off"),
+            Error::NotWaiting(name) => write!(f, "{name} is not waiting to be switched back on"),
             Error::Timer(why) => write!(f, "couldn't arm the revert, so nothing was switched off: {why}"),
             Error::Missing(names) => write!(f, "not there to switch back on: {}", names.join(", ")),
             Error::Stuck(names) => write!(f, "did not switch: {}", names.join(", ")),
@@ -235,7 +243,11 @@ impl Airplane {
             return Ok(Status { on: false, trial_left: None, pending: Vec::new() });
         };
         if saved.restoring {
-            let pending = saved.radios.into_iter().filter(|radio| radio.on).map(|radio| radio.name).collect();
+            let mut pending: Vec<String> =
+                saved.radios.iter().filter(|radio| radio.on).map(|radio| radio.name.clone()).collect();
+            if saved.radios.is_empty() {
+                pending.push(EVERY_RADIO.to_owned());
+            }
             return Ok(Status { on: false, trial_left: None, pending });
         }
         let trial_left = match &saved.trial {
@@ -252,6 +264,9 @@ impl Airplane {
         self.recover_what_can_be()?;
         let old = self.load()?;
         let radios = self.radios()?;
+        if radios.is_empty() {
+            return Err(Error::NoRadios);
+        }
         if old.as_ref().is_some_and(|old| !old.restoring) && radios.iter().all(|radio| radio.soft_blocked) {
             return Ok(On::Already);
         }
@@ -276,13 +291,10 @@ impl Airplane {
             boot: self.boot(),
         };
         let saved = Saved { restoring: false, trial: Some(trial.clone()), radios: before };
-        // The new timer first, then the state that names it, and only then the earlier one goes: whatever fails, the state
-        // on disk has its timer.
+        // The new timer first, then the state that names it, and only then the earlier one goes. A save can fail after the
+        // state is in place, so both timers stay then: whichever the state on disk names has its own.
         self.timer.arm(&trial.name, TRIAL_SECONDS).map_err(|error| Error::Timer(error.to_string()))?;
-        if let Err(error) = self.save(&saved) {
-            self.timer.disarm(&trial.name);
-            return Err(error.into());
-        }
+        self.save(&saved)?;
         if let Some(earlier) = old.and_then(|old| old.trial) {
             self.timer.disarm(&earlier.name);
         }
@@ -346,6 +358,46 @@ impl Airplane {
         self.recover_locked()
     }
 
+    /// Stops waiting for a radio that is not coming back. False when it is not one that is waited for.
+    pub fn forget_radio(&self, name: &str) -> Result<bool, Error> {
+        let _lock = self.lock()?;
+        let Some(mut saved) = self.load()?.filter(|saved| saved.restoring) else { return Ok(false) };
+        let mut found = false;
+        for radio in saved.radios.iter_mut().filter(|radio| radio.on && radio.name == name) {
+            radio.on = false;
+            found = true;
+        }
+        if !found {
+            return Ok(false);
+        }
+        if saved.radios.iter().any(|radio| radio.on) {
+            self.save(&saved)?;
+        } else {
+            self.forget()?;
+            if let Some(trial) = &saved.trial {
+                self.timer.disarm(&trial.name);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Returns once a radio in `names` is there or the radios change, and after `longest` at the latest. It holds no
+    /// lock: for a retry that has nothing to do until then.
+    pub fn wait_for_radios(&self, names: &[String], longest: Duration, step: Duration) {
+        let present = || -> Vec<String> {
+            self.radios().unwrap_or_default().into_iter().map(|radio| radio.name).collect()
+        };
+        let (before, from) = (present(), Instant::now());
+        loop {
+            let now = present();
+            let left = longest.saturating_sub(from.elapsed());
+            if left.is_zero() || now != before || now.iter().any(|name| names.contains(name)) {
+                return;
+            }
+            std::thread::sleep(step.min(left));
+        }
+    }
+
     fn recover_locked(&self) -> Result<bool, Error> {
         let Some(saved) = self.load()? else { return Ok(false) };
         let due = match &saved.trial {
@@ -370,6 +422,11 @@ impl Airplane {
     /// Ends airplane mode. The state and the timer go once every radio that was on is on again; until then only those
     /// still off stay marked. Returns the ones that are not there, which with `all` is an error, so that it is retried.
     fn finish(&self, saved: &Saved, all: bool) -> Result<Vec<String>, Error> {
+        // A state that can't be read, before any radio has registered: not done until there is one to switch on.
+        if saved.radios.is_empty() {
+            let every = vec![EVERY_RADIO.to_owned()];
+            return if all { Err(Error::Missing(every)) } else { Ok(every) };
+        }
         let radios = self.radios()?;
         let mut device = self.device.open()?;
         let known = |radio: &Radio| saved.radios.iter().any(|before| before.is(radio));

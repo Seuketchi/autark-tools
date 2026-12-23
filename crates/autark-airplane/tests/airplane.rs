@@ -479,11 +479,81 @@ fn a_second_on_that_cannot_save_leaves_the_first_trials_timer_in_charge() {
     assert!(matches!(laptop.air.on(false), Err(Error::Io(_))));
     let second = laptop.trial();
     assert_ne!(first, second);
-    assert_eq!(laptop.calls.borrow().disarmed, [second], "only the one that has no state");
+    assert!(laptop.calls.borrow().disarmed.is_empty(), "a save can fail after the state is in place: keep both");
     assert_eq!(laptop.kernel(), []);
 
     assert!(laptop.air.revert(&first).unwrap());
     assert_eq!(laptop.kernel(), [(1, false), (2, false)]);
+}
+
+#[test]
+fn state_that_cannot_be_read_waits_for_radios_that_are_not_there_yet() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    laptop.kernel();
+    put(laptop.root(), "state/airplane", "radio on wla");
+    for index in 0..3 {
+        unplug(&laptop, index);
+    }
+    assert!(matches!(laptop.air.recover(), Err(Error::Missing(_))));
+    assert_eq!(laptop.air.off().unwrap(), ["every radio"]);
+    assert_eq!(laptop.air.status().unwrap().pending, ["every radio"]);
+    assert!(laptop.saved());
+
+    radio(laptop.root(), 1, "wlan", "phy0", true);
+    assert!(laptop.air.recover().unwrap());
+    assert_eq!(laptop.blocked(), Vec::<String>::new());
+    assert!(!laptop.saved());
+}
+
+#[test]
+fn a_laptop_with_no_radio_is_not_put_in_airplane_mode() {
+    let laptop = laptop();
+    for index in 0..3 {
+        unplug(&laptop, index);
+    }
+    assert!(matches!(laptop.air.on(false), Err(Error::NoRadios)));
+    assert!(laptop.calls.borrow().armed.is_empty() && !laptop.saved());
+}
+
+#[test]
+fn a_radio_gone_for_good_can_be_forgotten() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    laptop.kernel();
+    assert!(!laptop.air.forget_radio("wwan0").unwrap(), "nothing is waiting while airplane mode is on");
+    unplug(&laptop, 1);
+    unplug(&laptop, 2);
+    assert!(laptop.air.revert(&laptop.trial()).is_err());
+    assert!(!laptop.air.forget_radio("hci0").unwrap(), "not one that is waiting");
+    assert!(laptop.air.forget_radio("wwan0").unwrap());
+    assert_eq!(laptop.air.status().unwrap().pending, ["phy0"]);
+    assert!(laptop.calls.borrow().disarmed.is_empty());
+    assert!(laptop.air.forget_radio("phy0").unwrap());
+    assert!(!laptop.saved());
+    assert_eq!(laptop.calls.borrow().disarmed, [laptop.trial()]);
+}
+
+#[test]
+fn waiting_for_a_radio_ends_when_it_shows_or_in_the_end() {
+    use std::time::{Duration, Instant};
+    let laptop = laptop();
+    let (short, long, step) = (Duration::from_millis(40), Duration::from_secs(20), Duration::from_millis(5));
+    let waited = |names: &[&str], longest| {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let from = Instant::now();
+        laptop.air.wait_for_radios(&names, longest, step);
+        from.elapsed()
+    };
+    assert!(waited(&["gone"], short) >= short, "nothing changed");
+    assert!(waited(&["phy0"], long) < long, "it is there already");
+    let root = laptop.root().to_owned();
+    let plug = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        radio(&root, 9, "wlan", "gone", true);
+    });
+    assert!(waited(&["gone"], long) < long, "plugged in while waiting");
+    plug.join().unwrap();
 }
 
 #[test]

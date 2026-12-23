@@ -1,12 +1,16 @@
-//! `autark-airplane on [--yes] | off | status | keep`: see the library for the two guards. `revert <trial>` is what the
-//! timer runs.
+//! `autark-airplane on [--yes] | off | status | keep | forget <radio>`: see the library for the two guards.
+//! `revert <trial>` is what the timer runs, and `recover` what the login unit runs.
 
 use std::io::Write;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use autark_airplane::{Airplane, Error, On, TRIAL_SECONDS};
 
-const USAGE: &str = "usage: autark-airplane on [--yes] | off | status | keep";
+const USAGE: &str = "usage: autark-airplane on [--yes] | off | status | keep | forget <radio>";
+/// How long a unit waits for a radio that isn't there before it fails and is started again.
+const MISSING_WAIT: Duration = Duration::from_secs(5 * 60);
+const MISSING_LOOK: Duration = Duration::from_secs(10);
 
 /// Not `println!`: after `on` over SSH the terminal can be gone, and that must not stop the program.
 fn say(text: &str) {
@@ -20,7 +24,7 @@ fn complain(text: &str) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if !matches!(args[..], ["on"] | ["on", "--yes"] | ["off" | "status" | "keep"] | ["revert", _]) {
+    if !matches!(args[..], ["on"] | ["on", "--yes"] | ["off" | "status" | "keep" | "recover"] | ["revert" | "forget", _]) {
         complain(USAGE);
         return ExitCode::from(2);
     }
@@ -52,8 +56,13 @@ fn main() -> ExitCode {
 
 fn run(air: &Airplane, args: &[&str]) -> Result<(), Error> {
     match args {
-        ["revert", trial] => {
-            air.revert(trial)?;
+        ["revert", trial] => patiently(air, air.revert(trial))?,
+        ["recover"] => patiently(air, air.recover())?,
+        ["forget", radio] => {
+            if !air.forget_radio(radio)? {
+                return Err(Error::NotWaiting((*radio).to_owned()));
+            }
+            say(&format!("No longer waiting for {radio}."));
         }
         ["off"] => match air.off() {
             Ok(missing) => {
@@ -88,6 +97,17 @@ fn run(air: &Airplane, args: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The units are started again seconds after they fail, which suits a radio that would not switch. With only radios
+/// that aren't there left, this fails later, or as soon as one shows.
+fn patiently(air: &Airplane, result: Result<bool, Error>) -> Result<(), Error> {
+    if let Err(Error::Missing(names)) = &result
+        && std::env::var_os("AUTARK_AIRPLANE_ROOT").is_none()
+    {
+        air.wait_for_radios(names, MISSING_WAIT, MISSING_LOOK);
+    }
+    result.map(drop)
+}
+
 fn on(air: &Airplane, confirmed: bool) -> Result<(), Error> {
     // Said before anything goes: afterwards there may be nobody to read it.
     if !air.status()?.on || air.radios()?.iter().any(|radio| !radio.soft_blocked) {
@@ -115,6 +135,7 @@ fn status(air: &Airplane) -> Result<(), Error> {
     });
     if !status.pending.is_empty() {
         say(&format!("Waiting to switch back on: {}", status.pending.join(", ")));
+        say("Gone for good? autark-airplane forget <radio>");
     }
     for radio in air.radios()? {
         let state = match (radio.hard_blocked, radio.soft_blocked) {

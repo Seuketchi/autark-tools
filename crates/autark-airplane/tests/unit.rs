@@ -9,9 +9,11 @@ fn the_login_unit_reverts_without_a_graphical_session_and_never_gives_up() {
         "WantedBy=default.target",
         "StartLimitIntervalSec=0",
         "Restart=on-failure",
-        "ExecStart=/usr/bin/autark-airplane status",
+        "ExecStart=/usr/bin/autark-airplane recover",
     ] {
         assert!(lines.contains(&wanted), "{wanted}");
     }
     assert!(!lines.iter().any(|line| line.contains("graphical-session")), "{lines:?}");
+    // It can wait minutes for a radio, and `default.target` must not wait with it.
+    assert!(!lines.contains(&"Type=oneshot"), "{lines:?}");
 }
