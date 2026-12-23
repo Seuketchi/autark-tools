@@ -114,13 +114,14 @@ unpack() {
   (cd "$dir/files" && find . ! -type d | sed 's|^\./||') >"$db/$1.files"
   local d; for d in $(deps "$1"); do [ -e "$db/$d" ] || unpack "$d"; done
 }
-outdated() { local n; for n in $(installed); do [ "$(cat "$db/$n")" = "$(version "$n")" ] || echo "$n"; done; }
+outdated() { local n; for n in $(installed); do [ -e "$FAKE/dropped/$n" ] || [ "$(cat "$db/$n")" = "$(version "$n")" ] || echo "$n"; done; }
 case $op in
   -Sy) ;;
   -Si) v=$(version "${names[0]}"); printf 'Repository      : extra\nName            : %s\nVersion         : %s\n' "${names[0]}" "$v" ;;
   -Syuw) for n in "${names[@]}" $(outdated); do download "$n"; done ;;
   -Sddp) file "${names[0]}" ;;
-  -Su) for n in $(outdated) "${names[@]}"; do unpack "$n"; done ;;
+  -Su) for n in $(installed); do [ ! -e "$FAKE/dropped/$n" ] || take "$n"; done
+    for n in $(outdated) "${names[@]}"; do unpack "$n"; done ;;
   -Q) [ -e "$db/${names[0]}" ] || exit 1; echo "${names[0]} $(cat "$db/${names[0]}")" ;;
   -Qlq) sed "s|^|$ARCHDIR/root/|" "$db/${names[0]}.files" ;;
   -D|-Sc) ;;
@@ -278,6 +279,9 @@ impl System {
     fn not_installed(&self, name: &str, why: &str) {
         let said = self.refused(&["-y", "install", name]);
         assert!(said.contains(why), "{name}: no {why:?} in {said}");
+        if why.starts_with("set") || why == "service" || why == "driver" {
+            assert!(said.contains("--no-arch"), "how to build it instead: {said}");
+        }
         assert!(!self.wrapper(name).exists() || why.contains("already exists"), "{name}");
         assert!(!self.log().contains(&format!("-Su --noconfirm -- {name}")), "{}", self.log());
         assert!(!self.ok(&["list"]).contains(name));
@@ -333,8 +337,17 @@ fn a_wrapper_never_replaces_an_existing_command() {
     assert!(system.wrapper("tool").exists());
     assert!(!system.wrapper("strings").exists());
 
+}
+
+/// A library is no command-line tool: it is left to the source build, as before.
+#[test]
+fn a_package_with_no_command_is_left_to_the_source_build() {
+    let system = System::new("library");
     system.package("libfoo", "1-1", &[("usr/lib/libfoo.so", 0o755)]);
-    system.not_installed("libfoo", "no command");
+    let said = system.refused(&["-y", "install", "libfoo"]);
+    assert!(said.contains("no command"), "{said}");
+    assert!(said.contains("no recipe named libfoo"), "{said}");
+    assert!(!system.log().contains("-Su "), "{}", system.log());
 }
 
 /// A dependency may ship setuid programs (util-linux does); in the private root they would be a way for anyone to
@@ -475,6 +488,59 @@ fn a_binary_is_not_taken_for_a_source_package() {
     assert!(system.wrapper("jq").exists());
 }
 
+/// An install cut short can leave a setuid file behind a closed root: it must not be opened to everyone as it is.
+#[test]
+fn a_root_left_closed_is_cleaned_before_it_is_opened() {
+    let system = System::new("interrupted");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let left = system.arch().join("root/usr/bin/left");
+    put(&left, "", 0o4755);
+    std::fs::set_permissions(system.arch(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    system.refused(&["-y", "install", "nosuch"]);
+    assert_eq!(std::fs::metadata(left).unwrap().permissions().mode() & 0o7777, 0o755);
+    assert_eq!(std::fs::metadata(system.arch()).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+/// The wrappers need Autark's pacman to be upgraded and removed, so it cannot go from under them.
+#[test]
+fn autark_s_pacman_stays_while_a_binary_is_installed() {
+    let system = System::new("needs-pacman");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let record = system.root.join("var/lib/autark/pkg/pacman");
+    put(&record.join("info.toml"), "name = \"pacman\"\nversion = \"7.1.0-1\"\nmode = \"staged\"\ninstalled = 0\n", 0o644);
+    let said = system.refused(&["remove", "pacman"]);
+    assert!(said.contains("needed by jq"), "{said}");
+    system.ok(&["remove", "pacman", "jq"]);
+    assert_eq!(system.ok(&["list"]), "");
+    assert!(!system.arch().exists());
+}
+
+#[test]
+fn a_package_arch_dropped_loses_its_wrappers_at_the_upgrade() {
+    let system = System::new("dropped");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    put(&system.dir.join("dropped/jq"), "", 0o644);
+    let said = system.ok(&["upgrade"]);
+    assert!(said.contains("no longer"), "{said}");
+    assert!(!system.wrapper("jq").exists());
+    assert_eq!(system.ok(&["list"]), "");
+}
+
+/// The record and the wrappers go even when the private root has been deleted by hand.
+#[test]
+fn remove_works_without_the_private_root() {
+    let system = System::new("gone");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    std::fs::remove_dir_all(system.arch()).unwrap();
+    system.ok(&["remove", "jq"]);
+    assert!(!system.wrapper("jq").exists());
+    assert_eq!(system.ok(&["list"]), "");
+}
+
 #[test]
 fn a_tool_runs_in_the_private_root_with_home_the_network_and_no_privileges() {
     let runner = Runner::new("run-home");
@@ -524,6 +590,32 @@ fn a_system_folder_as_the_working_folder_is_refused() {
     assert!(out.status.success(), "{}", text(&out));
     assert!(asked.contains("--chdir / "), "{asked}");
     assert!(!asked.contains("--bind / "), "{asked}");
+}
+
+#[test]
+fn the_system_s_library_settings_stay_outside_and_an_ignored_interrupt_stays_ignored() {
+    let runner = Runner::new("run-env");
+    let asked = runner.dir.join("asked");
+    let out = Command::new("env")
+        .arg("--ignore-signal=INT")
+        .arg(env!("CARGO_BIN_EXE_autark-arch-run"))
+        .arg("--root")
+        .arg(runner.dir.join("root"))
+        .arg("ffmpeg")
+        .current_dir(&runner.home)
+        .env("HOME", "/")
+        .env("LD_LIBRARY_PATH", "/opt/lib")
+        .env("LC_TIME", "de_DE.UTF-8")
+        .env("PATH", path_with(&runner.dir.join("bin")))
+        .env("ASKED", &asked)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let asked = std::fs::read_to_string(asked).unwrap().replace('\n', " ");
+    assert!(asked.contains("--unsetenv LD_LIBRARY_PATH "), "{asked}");
+    assert!(asked.contains("--unsetenv LC_TIME "), "{asked}");
+    assert!(asked.contains("--default-signal=QUIT /usr/bin/ffmpeg"), "{asked}");
+    assert!(!asked.contains("--bind / "), "a home of / is not the whole system: {asked}");
 }
 
 #[test]

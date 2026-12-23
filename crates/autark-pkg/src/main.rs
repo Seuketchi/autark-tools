@@ -646,13 +646,13 @@ fn remove(config: &Config, names: &[String], options: &Options) -> Result<()> {
         .iter()
         .cloned()
         .partition(|name| installed[name].is_arch());
-    built
-        .iter()
-        .try_for_each(|name| ops::remove(config, &db, name))?;
+    // Arch's first: removing them takes Autark's pacman, which may be going too.
     if !arch.is_empty() {
         archbin::remove(config, &db, &arch)?;
     }
-    Ok(())
+    built
+        .iter()
+        .try_for_each(|name| ops::remove(config, &db, name))
 }
 
 /// The installed packages a recipe can depend on: Arch's binaries are in their own root, out of its reach.

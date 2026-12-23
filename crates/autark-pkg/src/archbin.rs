@@ -68,8 +68,18 @@ pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<
     wanted.extend(&takes);
     // Always with the whole root brought up to date: Arch supports nothing else.
     root.run(Net::On, &with(&["pacman", "-Syuw", "--noconfirm", "--"], &wanted))?;
-    for name in &takes {
-        inspect(config, db, &root, name)?;
+    let mut tools = Vec::new();
+    for name in takes {
+        if inspect(config, db, &root, name)? {
+            tools.push(name);
+        } else {
+            println!("{name} has no command in usr/bin, so it is no command-line tool: building it from source instead");
+            rest.push(name.to_owned());
+        }
+    }
+    let takes = tools;
+    if takes.is_empty() {
+        return Ok(rest);
     }
     if first {
         root.apply(&["pacman", "-Su", "--noconfirm", "--", "pacman"])?;
@@ -151,14 +161,12 @@ fn remove_wrappers(config: &Config, items: &[Item]) -> Result<()> {
 }
 
 /// Refuses a downloaded package, before anything of it is unpacked, when it is more than a command-line tool or its
-/// command would replace one that is there.
-fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
+/// command would replace one that is there. False for one with no command at all, such as a library.
+fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<bool> {
     let file = root.required(&["pacman", "-Sddp", "--print-format", "%f", "--", name])?;
     let commands = commands_of(&root.dir.join("cache").join(file.trim()), name)?;
     if commands.is_empty() {
-        return fail(format!(
-            "{name} has no command in usr/bin: only command-line tools are installed from Arch's binaries"
-        ));
+        return Ok(false);
     }
     let owners = db.owners()?;
     let there: Vec<String> = commands
@@ -170,7 +178,7 @@ fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
     if let Some(path) = own.or_else(|| there.first().filter(|_| there.len() == commands.len()).cloned()) {
         return fail(format!("{name}: {path} already exists, and is not replaced with Arch's"));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The commands of a package file, refusing what a command-line tool does not ship.
@@ -189,7 +197,8 @@ fn commands_of(path: &Path, name: &str) -> Result<Vec<String>> {
         let member = member.trim_start_matches("./");
         if let Some(why) = unwanted(member, mode) {
             return fail(format!(
-                "{name} {why} ({member}): only command-line tools are installed from Arch's binaries"
+                "{name} {why} ({member}): only command-line tools are installed from Arch's binaries. To build it from \
+                 source: `autark-pkg arch {name}`, then `autark-pkg --no-arch install {name}`"
             ));
         }
         if let Some(command) = member.strip_prefix("usr/bin/")
@@ -265,7 +274,8 @@ fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
     let installed = Installed {
         name: name.to_owned(),
         version: version.clone(),
-        depends: Vec::new(),
+        // Upgrading and removing it take Autark's pacman, so that one cannot be removed from under it.
+        depends: vec!["pacman".into()],
         mode: db::ARCH.into(),
         installed: db::now(),
         archive: None,
@@ -413,7 +423,6 @@ impl<'a> Root<'a> {
             std::os::unix::fs::lchown(&dir, Some(uid), Some(gid)).ctx(&dir)?;
         }
         let root = Self { config, dir, owner };
-        root.open_to_all(true)?;
         let made = root
             .as_owner("mkdir")
             .arg("-p")
@@ -423,6 +432,8 @@ impl<'a> Root<'a> {
         if !made.success() {
             return fail(format!("can't make the folders of {}", root.dir.display()));
         }
+        // A run cut short leaves the root closed, maybe with a setuid file in it: clean it before opening it.
+        root.seal()?;
         root.keyring(db)?;
         Ok(root)
     }
@@ -570,6 +581,12 @@ impl<'a> Root<'a> {
     fn apply(&self, args: &[&str]) -> Result<()> {
         self.open_to_all(false)?;
         let done = self.run(Net::Off, args);
+        self.seal()?;
+        done
+    }
+
+    /// Takes off setuid bits and others' write bits, then opens the root to everyone.
+    fn seal(&self) -> Result<()> {
         let [gnupg, dev, proc] = ["gnupg", "root/dev", "root/proc"].map(|name| format!("{ARCHDIR}/{name}"));
         self.run(
             Net::Off,
@@ -578,7 +595,6 @@ impl<'a> Root<'a> {
                 "-prune", "-o", "!", "-type", "l", "-perm", "/6022", "-exec", "chmod", "ug-s,go-w", "{}", "+",
             ],
         )?;
-        self.open_to_all(true)?;
-        done
+        self.open_to_all(true)
     }
 }
