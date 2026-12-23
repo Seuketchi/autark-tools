@@ -10,3 +10,4 @@ pub mod mgmt;
 pub mod name;
 pub mod profile;
 pub mod trust;
+pub mod wg_profile;
