@@ -1,6 +1,6 @@
 # autark-vpn-helper
 
-Root helper that connects a user's own OpenVPN profiles for the GUI. `org.autark.Vpn1` on the system bus, started by
+Root helper that connects a user's own OpenVPN and WireGuard profiles for the GUI. `org.autark.Vpn1` on the system bus, started by
 D-Bus on demand (`data/autark-vpn-helper.service`); it exits after a minute with no calls and no tunnel up. The client
 the GUI uses is [`client.rs`](src/client.rs).
 
@@ -8,13 +8,15 @@ the GUI uses is [`client.rs`](src/client.rs).
 
 - **List** → `a(ssb)`: the caller's profiles, as autark-vpn.sh keeps them (`~/.config/openvpn/<name>/<name>.ovpn`):
   name, state (`disconnected`, `connecting`, `needs-input`, `connected`, `reconnecting`, `disconnecting`), and whether
-  a login is saved (`~/.config/openvpn/<name>/auth`, written by `autark-vpn login`).
+  a login is saved (`~/.config/openvpn/<name>/auth`, written by `autark-vpn login`). WireGuard profiles are listed
+  with them, with no saved login (see [WireGuard](#wireguard)).
 - **Connect(name)**: after polkit agrees (`org.autark.vpn.connect`: an administrator's password, kept for a few
   minutes for the session at the machine (`auth_admin_keep`); asked every time otherwise).
   Called while the profile waits for an answer, it sends the question again, to the new caller.
 - **NeedsInput(name, kind, prompt, fields, echo)**: to the caller of Connect alone. `kind` is `login`, `challenge` or
   `private-key`; `fields` come from `username`, `password` and `code`; `echo` says whether the code may be shown.
-  A saved login answers the username and the password itself, so only a 2FA code is asked for.
+  A saved login answers the username and the password itself, so only a 2FA code is asked for. A WireGuard tunnel's
+  `private-key` and `keep` questions are described below.
 - **Answer(name, values)**: the values for those fields, in their order.
 - **Disconnect(name)**.
 - **StateChanged(name, state, detail)**: to the tunnel owner's own bus names (every name that user has called the
@@ -22,6 +24,30 @@ the GUI uses is [`client.rs`](src/client.rs).
 
 Only the user who connected a tunnel can answer for it or stop it. Tunnel names (`vpn-<name>`) are global, so
 another user's `vpn-<name>` that is up is refused.
+
+## WireGuard
+
+A profile is `~/.config/wireguard/<name>/<name>.conf`, without its keys: `client::import_wireguard` files those in the
+keyring ([`wg_keys.rs`](src/wg_keys.rs)) and keeps the rest ([`wg_profile.rs`](src/wg_profile.rs), which refuses
+hooks, `SaveConfig` and every key it doesn't know). The helper refuses a stored profile that holds a key. An OpenVPN
+profile of the same name comes first.
+
+- **Connect** asks `NeedsInput` of kind `private-key`, fields `private-key` and then one `preshared-key` for each
+  peer that has one, in the profile's order. The client answers from the keyring. (An OpenVPN key's passphrase has the
+  same kind, with the field `password`.)
+- The helper resolves the endpoints, writes a `.netdev`, a `.network` and the key files (root:systemd-network, 0640)
+  as `05-autark-wg-vpn-<name>.*` in `/run/systemd/network`, and has `networkctl` reload, which rereads all of
+  networkd's configuration ([`wg_net.rs`](src/wg_net.rs)).
+- Two policy rules steer the traffic, both after Tailscale's (5210–5270): 5280, the main table for everything but its
+  default routes, so the LAN stays local; 5290, the tunnel's table for every packet without WireGuard's firewall mark
+  (51820). The `.network` has `KeepConfiguration=yes`, or networkd would drop the rules it didn't make, Tailscale's
+  among them, as it set the link up.
+- It's `connected` once the interface has received something, which only a peer holding the keys can cause.
+- **A full tunnel while someone is connected remotely** (SSH, or anything to the Tailscale address) asks `NeedsInput`
+  of kind `keep`, with no fields: unless `Answer(name, [])` comes within 2 minutes, the tunnel is taken down.
+  Connect again asks again.
+- Disconnecting, a failure, the helper stopping (`--cleanup`) and the helper starting all remove the files and then the
+  link. `<link>.up` is made first and removed last, so what a helper that died left behind is found by name.
 
 ## What root runs
 
@@ -60,6 +86,11 @@ another user's `vpn-<name>` that is up is refused.
   systemd-resolved it would fall back to writing `/etc/resolv.conf`, which `ProtectSystem=strict` forbids, so DNS
   quietly isn't set; openvpn logs "setting DNS failed".
 - **N6, homes come from /etc/passwd only.** LDAP or systemd-homed users get "no home folder".
+- **WireGuard hasn't run against the real networkd.** What it does with the policy rules (keeping others' with
+  `KeepConfiguration=yes`, dropping the tunnel's once its `.network` is gone) was read in systemd 261's source, and the
+  tests have a script in `networkctl`'s place ([`tests/fake_networkctl.sh`](tests/fake_networkctl.sh)).
+- **A full tunnel nobody answers holds the traffic.** It stays `connecting`, with everything routed into it, until it's
+  disconnected; only the remote case above ends by itself.
 - **Secrets aren't zeroized.** A login or a code is held in an ordinary `String` until it's written to the socket, and
   the saved login for as long as the tunnel lives.
 - **The helper's own D-Bus layer is untested.** The tests drive the manager directly ([`tests/e2e.rs`](tests/e2e.rs),

@@ -1,6 +1,7 @@
 //! The VPN helper as the GUIs see it, for their tests and shots: `org.autark.Vpn1` on a private session bus, with the
-//! real manager behind it driving examples/fake_openvpn, and the caller's profiles read from `$HOME`. Settings and the
-//! bar look for it there when `AUTARK_VPN_BUS=session`.
+//! real manager behind it driving examples/fake_openvpn, and the caller's profiles read from `$HOME`. WireGuard ones
+//! are built by tests/fake_networkctl.sh in a folder of its own: no interface is made and nothing is sent. Settings
+//! and the bar look for it there when `AUTARK_VPN_BUS=session`.
 //!
 //!   fake_vpn --private-bus [connected]
 //!
@@ -12,9 +13,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use autark_vpn_helper::client::{Error, NAME, PATH, polkit_verdict};
+use autark_vpn_helper::client::{self, Error, NAME, PATH, polkit_verdict};
 use autark_vpn_helper::manager::{Config, Event, Manager};
+use autark_vpn_helper::wg_net::Host;
 use zbus::message::Header;
 
 /// Whether the session bus is the live one: no address, or the user's own `$XDG_RUNTIME_DIR/bus`.
@@ -49,6 +52,31 @@ fn polkit(action: &str) -> Result<(), Error> {
 
 /// The answer `--connected` gives its own tunnel's prompt.
 const PRECONNECT: &str = "fake-vpn:preconnect";
+
+/// What `--connected` answers a WireGuard tunnel with: a key's shape, and nothing's key.
+const FAKE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// The system a WireGuard tunnel is built on, all of it in `folder`: a peer that answers at once.
+fn fake_network(folder: &Path) -> std::io::Result<Host> {
+    for part in ["units", "net", "proc"] {
+        std::fs::create_dir(folder.join(part))?;
+    }
+    std::fs::write(folder.join("answers"), "")?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_networkctl.sh");
+    std::os::unix::fs::symlink(script, folder.join("networkctl"))?;
+    Ok(Host {
+        networkctl: folder.join("networkctl"),
+        trust: any_openvpn,
+        units: folder.join("units"),
+        group: Some(rustix::process::getgid().as_raw()),
+        sys_net: folder.join("net"),
+        proc_net: folder.join("proc"),
+        resolve: |_| Ok(([192, 0, 2, 1], 51820).into()),
+        probe: Arc::new(|_| {}),
+        trial: Duration::from_secs(120),
+        appear: Duration::from_secs(10),
+    })
+}
 
 struct Fake {
     manager: Arc<Manager>,
@@ -128,7 +156,8 @@ fn signals(
                     name,
                     request,
                 } if listener == PRECONNECT => {
-                    let values = vec!["000000".to_owned(); request.fields.len()];
+                    let value = if request.kind == "private-key" { FAKE_KEY } else { "000000" };
+                    let values = vec![value.to_owned(); request.fields.len()];
                     if let Err(error) = manager.answer(uid, &name, &values) {
                         eprintln!("fake_vpn: {name} wasn't answered: {error}");
                     }
@@ -207,12 +236,10 @@ fn main() {
         .iter()
         .any(|arg| arg == "connected")
         .then(|| {
-            autark_vpn_helper::client::profiles(&home)
-                .into_iter()
-                .next()
+            let openvpn = client::profiles(&home).into_iter().next().map(|profile| profile.name);
+            openvpn.or_else(|| client::wireguard_profiles(&home).into_iter().next())
         })
-        .flatten()
-        .map(|profile| profile.name);
+        .flatten();
     let openvpn = std::env::current_exe()
         .expect("own path")
         .with_file_name("fake_openvpn");
@@ -221,6 +248,7 @@ fn main() {
         .prefix("fv")
         .tempdir()
         .expect("a run folder");
+    let network = fake_network(run.path()).expect("a fake network");
 
     let result = async_io::block_on(async {
         let (send, receive) = std::sync::mpsc::channel();
@@ -231,6 +259,7 @@ fn main() {
                 run_dir: run.path().to_owned(),
                 dns_updown: PathBuf::from("/bin/sh"),
                 trust_openvpn: any_openvpn,
+                wireguard: network,
             },
             move |event| {
                 let _ = send.lock().unwrap().send(event);

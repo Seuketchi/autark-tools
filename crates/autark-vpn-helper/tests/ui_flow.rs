@@ -46,9 +46,10 @@ impl Drop for Killed {
     }
 }
 
+/// The bus's socket goes in the folder put for `FOLDER`, the test's own.
 const CONFIG: &str = r#"<busconfig>
   <type>session</type>
-  <listen>unix:tmpdir=/tmp</listen>
+  <listen>unix:dir=FOLDER</listen>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -71,7 +72,8 @@ impl Bus {
     fn new() -> Bus {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("bus.conf");
-        std::fs::write(&config, CONFIG).unwrap();
+        let socket_in = root.path().display().to_string();
+        std::fs::write(&config, CONFIG.replace("FOLDER", &socket_in)).unwrap();
         let mut daemon = Command::new("dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
             .args(["--nofork", "--print-address=1"])
@@ -246,6 +248,40 @@ fn connect_asks_for_the_code_and_the_answer_connects() {
 }
 
 #[test]
+fn a_wireguard_profile_is_listed_asks_for_its_keys_and_connects() {
+    const KEY: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+    let bus = Bus::new();
+    let folder = bus.home().join(".config/wireguard/lab");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("lab.conf"),
+        format!(
+            "[Interface]\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {KEY}\nPresharedKey = (keyring)\n\
+             AllowedIPs = 10.1.0.0/16\nEndpoint = vpn.example.com:51820\n"
+        ),
+    )
+    .unwrap();
+    let connection = bus.connection();
+    let updates = follow(&connection);
+    let vpn = async_io::block_on(client::proxy(&connection)).unwrap();
+    let _fake = bus.fake("", &[]);
+    wait_for(&updates, "a list", |u| matches!(u, Update::All(_)));
+    let listed = call(vpn.list()).unwrap();
+    assert!(listed.contains(&("lab".into(), "disconnected".into(), false)), "{listed:?}");
+
+    call(vpn.connect("lab")).unwrap();
+    let Update::Asks(prompt) = wait_for(&updates, "a prompt", |u| matches!(u, Update::Asks(_))) else {
+        unreachable!()
+    };
+    assert_eq!(prompt.kind, "private-key");
+    assert_eq!(prompt.fields, ["private-key", "preshared-key"]);
+    call(vpn.answer("lab", &[KEY, KEY])).unwrap();
+    wait_for(&updates, "connected", one("lab", State::Connected));
+    call(vpn.disconnect("lab")).unwrap();
+    wait_for(&updates, "disconnected", one("lab", State::Disconnected));
+}
+
+#[test]
 fn a_closed_password_prompt_is_not_a_refusal() {
     let bus = Bus::new();
     let connection = bus.connection();
@@ -280,6 +316,29 @@ fn no_helper_is_said_plainly() {
     let connection = bus.connection();
     let vpn = async_io::block_on(client::proxy(&connection)).unwrap();
     assert_eq!(call(vpn.connect("work")), Err(Failure::Unavailable));
+}
+
+#[test]
+fn a_shot_can_start_with_a_wireguard_tunnel_up() {
+    let bus = Bus::new();
+    std::fs::remove_dir_all(bus.home().join(".config/openvpn")).unwrap();
+    let folder = bus.home().join(".config/wireguard/lab");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("lab.conf"),
+        "[Interface]\nAddress = 10.0.0.2\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n\
+         AllowedIPs = 10.1.0.0/16\n",
+    )
+    .unwrap();
+    let _fake = bus.fake("", &["connected"]);
+    let connection = bus.connection();
+    owned(&connection, true);
+    let updates = follow(&connection);
+    let up = |u: &Update| match u {
+        Update::All(all) => all.contains(&("lab".into(), State::Connected)),
+        other => one("lab", State::Connected)(other),
+    };
+    wait_for(&updates, "the tunnel up", up);
 }
 
 #[test]

@@ -12,4 +12,5 @@ pub mod name;
 pub mod profile;
 pub mod trust;
 pub mod wg_keys;
+pub mod wg_net;
 pub mod wg_profile;

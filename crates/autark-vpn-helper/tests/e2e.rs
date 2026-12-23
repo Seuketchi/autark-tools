@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use autark_vpn_helper::manager::{Config, Event, Manager, State};
 use autark_vpn_helper::trust;
+use autark_vpn_helper::wg_net::Host;
 
 fn fake_openvpn() -> PathBuf {
     // target/debug/deps/e2e-… → target/debug/examples/fake_openvpn, which `cargo test` builds.
@@ -78,6 +79,19 @@ fn setup_with(
             run_dir: run.clone(),
             dns_updown: dns_updown.to_owned(),
             trust_openvpn,
+            // No WireGuard profile here (tests/wireguard.rs has those): nothing of the system's is named.
+            wireguard: Host {
+                networkctl: root.path().join("no-networkctl"),
+                trust: any_openvpn,
+                units: root.path().join("units"),
+                group: None,
+                sys_net: root.path().join("net"),
+                proc_net: root.path().join("proc"),
+                resolve: |endpoint| Err(format!("{endpoint} isn't looked up here")),
+                probe: Arc::new(|_| {}),
+                trial: Duration::ZERO,
+                appear: Duration::ZERO,
+            },
         },
         move |event| {
             let _ = send.lock().unwrap().send(event);
