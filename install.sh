@@ -139,8 +139,9 @@ SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
 # Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
 SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service"
 
-# Files of an earlier version that are brought up to date where they are found, as <name>:<sha256>; anything else that is there is left
-# as it is. clipsend is the script from before it was in this repository; clipsend-watch started at login (default.target), before there was a desktop to watch, and then waited 5 minutes.
+# Files of an earlier version that are brought up to date where they are found, as <name>:<sha256>; anything else that is
+# there is left as it is. clipsend is the script from before it was in this repository; clipsend-watch started at login
+# (default.target), before there was a desktop to watch, and then waited 5 minutes.
 SUPERSEDED="clipsend:9df565fd6479e6700c24f86d1535f9f688efaf5eb59f50388b58ce24be1a664e clipsend-watch.service:ed61ccb25e6d64591fdc90bef924c047891dcbad8ec5a6cd4164cf811435ffba"
 
 pkg_name() { # <crate dir>
@@ -663,7 +664,8 @@ with_header() { # <src>
   printf '# Installed by autark-tools install.sh (commit %s)%s.\n' "$COMMIT" "$at"
   cat "$1"
 }
-# Is <dest> another version of the script <src>, and not one of the owner's making: the known old one, or one a run of this put there?
+# Is <dest> another version of the script <src>, and not one of the owner's making: the known old one, or one that a run of
+# this put there?
 replaceable() {
   local sha
   [ -f "$2" ] && [ ! -L "$2" ] || return 1
