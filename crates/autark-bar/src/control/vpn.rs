@@ -25,6 +25,9 @@ use crate::speak;
 /// The panel's page for what a tunnel asks.
 pub const PAGE: &str = "vpn";
 
+/// Where the longer lines here wrap, in characters: without it a label asks for its whole line and the panel stretches.
+const WRAP: i32 = 40;
+
 /// What the helper says, shared by every monitor's bar.
 struct Hub {
     /// Every tunnel that isn't disconnected.
@@ -274,6 +277,7 @@ impl VpnTile {
         let note = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .max_width_chars(WRAP)
             .visible(false)
             .build();
         note.add_css_class("control-vpn-note");
@@ -472,6 +476,7 @@ impl VpnTile {
                 .label(&prompt.prompt)
                 .xalign(0.0)
                 .wrap(true)
+                .max_width_chars(WRAP)
                 .build();
             text.add_css_class("control-vpn-note");
             self.page.append(&text);
@@ -499,6 +504,7 @@ impl VpnTile {
         let error = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .max_width_chars(WRAP)
             .visible(false)
             .build();
         error.add_css_class("control-vpn-note");
@@ -714,7 +720,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display"]
-    fn keeping_a_tunnel_takes_a_click() {
+    fn a_question_wraps_and_keeping_a_tunnel_takes_a_click() {
         gtk::init().expect("a display");
         let stack = gtk::Stack::new();
         stack.add_named(&gtk::Box::new(gtk::Orientation::Vertical, 0), Some(super::super::MAIN));
@@ -722,6 +728,14 @@ mod tests {
         // Where the focus goes: not on the button that keeps it.
         let first = tile.build_prompt(&asked("keep", &[])).and_downcast::<gtk::Button>();
         assert_eq!(first.and_then(|button| button.label()).as_deref(), Some("Disconnect"));
+        // A long question wraps, rather than stretching the panel across the screen.
+        let mut long = asked("keep", &[]);
+        long.prompt = "All traffic now goes through this VPN, and someone is connected to this computer remotely. \
+                       It disconnects in 2 minutes unless you keep it."
+            .into();
+        tile.build_prompt(&long);
+        let (_, natural, ..) = tile.page.measure(gtk::Orientation::Horizontal, -1);
+        assert!(natural < 500, "{natural}");
     }
 
     #[test]
