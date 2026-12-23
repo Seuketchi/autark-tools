@@ -448,8 +448,8 @@ mod tests {
         let letters = "A".repeat(43) + "=";
         for line in [
             format!("PrivateKe {PRIVATE}"),
-            format!("{PRIVATE}"),
-            format!("{letters}"),
+            PRIVATE.to_owned(),
+            letters.clone(),
             format!("PrivateKey {PRIVATE}"),
             format!("PrivateKey = {body}"),
             format!("MTU = {PRIVATE}"),
