@@ -7,17 +7,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use autark_airplane::{Airplane, Error, On, TRIAL_SECONDS, Timer};
+use autark_airplane::{Airplane, DevRfkill, Error, FakeRfkill, On, Rfkill, TRIAL_SECONDS, Timer};
 
 #[derive(Default)]
 struct Calls {
     /// Trial name and seconds of every arm, in order.
     armed: Vec<(String, u64)>,
     disarmed: Vec<String>,
-    /// What the rfkill device held, and whether the state file was there, when the last arm was asked for.
+    /// What the rfkill device held when the last arm was asked for.
     device_at_arm: Vec<u8>,
-    state_at_arm: bool,
     refuse: bool,
+    /// Arming works, and writing the state right after it doesn't.
+    break_save: bool,
 }
 
 struct FakeTimer {
@@ -29,7 +30,9 @@ impl Timer for FakeTimer {
     fn arm(&self, trial: &str, seconds: u64) -> io::Result<()> {
         let mut calls = self.calls.borrow_mut();
         calls.device_at_arm = fs::read(self.root.join("dev/rfkill")).unwrap();
-        calls.state_at_arm = self.root.join("state/airplane").exists();
+        if calls.break_save {
+            fs::create_dir(self.root.join("state/airplane.new")).unwrap();
+        }
         if calls.refuse {
             return Err(io::Error::other("Failed to connect to bus"));
         }
@@ -42,9 +45,58 @@ impl Timer for FakeTimer {
     }
 }
 
+#[derive(Default)]
+struct Faults {
+    /// Radios that take the event and don't change.
+    deaf: Vec<u32>,
+    /// A radio and a direction (blocked) whose write fails.
+    fail: Option<(u32, bool)>,
+    /// A radio's folder that goes away as it is written to: unplugged.
+    unplugs: Option<PathBuf>,
+}
+
+/// The fake kernel, with things going wrong on request.
+struct Flaky {
+    kernel: FakeRfkill,
+    faults: Rc<RefCell<Faults>>,
+}
+
+impl Rfkill for Flaky {
+    fn open(&self) -> io::Result<Box<dyn io::Write>> {
+        Ok(Box::new(FlakyDevice { device: self.kernel.open()?, faults: self.faults.clone() }))
+    }
+}
+
+struct FlakyDevice {
+    device: Box<dyn io::Write>,
+    faults: Rc<RefCell<Faults>>,
+}
+
+impl io::Write for FlakyDevice {
+    fn write(&mut self, event: &[u8]) -> io::Result<usize> {
+        let index = u32::from_ne_bytes(event[..4].try_into().unwrap());
+        let faults = self.faults.borrow();
+        if faults.fail == Some((index, event[6] == 1)) {
+            return Err(io::Error::other("Input/output error"));
+        }
+        if let Some(folder) = faults.unplugs.as_ref().filter(|folder| folder.ends_with(format!("rfkill{index}"))) {
+            let _ = fs::remove_dir_all(folder);
+        }
+        if faults.deaf.contains(&index) {
+            return Ok(event.len());
+        }
+        self.device.write(event)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Laptop {
     dir: tempfile::TempDir,
     calls: Rc<RefCell<Calls>>,
+    faults: Rc<RefCell<Faults>>,
     air: Airplane,
 }
 
@@ -69,15 +121,17 @@ fn laptop() -> Laptop {
     put(root, "proc/sys/kernel/random/boot_id", "boot-one\n");
     put(root, "dev/rfkill", "");
     let calls = Rc::new(RefCell::new(Calls::default()));
+    let faults = Rc::new(RefCell::new(Faults::default()));
+    let kernel = FakeRfkill { device: root.join("dev/rfkill"), sys: root.join("sys") };
     let air = Airplane {
         sys: root.join("sys"),
         proc: root.join("proc"),
-        device: root.join("dev/rfkill"),
+        device: Box::new(Flaky { kernel, faults: faults.clone() }),
         state: root.join("state"),
         ssh: false,
         timer: Box::new(FakeTimer { root: root.to_owned(), calls: calls.clone() }),
     };
-    Laptop { dir, calls, air }
+    Laptop { dir, calls, faults, air }
 }
 
 fn radio(root: &Path, index: u32, kind: &str, name: &str, blocked: bool) {
@@ -93,8 +147,7 @@ impl Laptop {
         self.dir.path()
     }
 
-    /// What the kernel would do with the events written to the device since the last call. Returns them as
-    /// (index, blocked).
+    /// The events written to the device since the last call, as (index, blocked).
     fn kernel(&self) -> Vec<(u32, bool)> {
         let bytes = fs::read(self.root().join("dev/rfkill")).unwrap();
         fs::write(self.root().join("dev/rfkill"), "").unwrap();
@@ -104,8 +157,6 @@ impl Laptop {
             .map(|event| {
                 let index = u32::from_ne_bytes(event[..4].try_into().unwrap());
                 assert_eq!((event[4], event[5], event[7]), (0, 2, 0), "a change to one radio's soft block");
-                let soft = self.root().join(format!("sys/class/rfkill/rfkill{index}/soft"));
-                fs::write(soft, if event[6] == 1 { "1\n" } else { "0\n" }).unwrap();
                 (index, event[6] == 1)
             })
             .collect()
@@ -124,9 +175,13 @@ impl Laptop {
         self.root().join("state/airplane").exists()
     }
 
-    fn connection(&self, table: &str, local: &str, state: &str) {
-        let line = format!("{HEADER}   0: {local} 00000000:C000 {state} 00000000:00000000 00:00000000 00000000  1000        0 1 1\n");
-        put(self.root(), &format!("proc/net/{table}"), &line);
+    /// A connection table with these (local address, state) rows.
+    fn connections(&self, table: &str, rows: &[(&str, &str)]) {
+        let mut text = HEADER.to_owned();
+        for (local, state) in rows {
+            text += &format!("   0: {local} 00000000:C000 {state} 00000000:00000000 00:00000000 00000000  1000        0 1 1\n");
+        }
+        put(self.root(), &format!("proc/net/{table}"), &text);
     }
 }
 
@@ -156,7 +211,6 @@ fn the_revert_is_armed_before_anything_is_blocked() {
     laptop.air.on(false).unwrap();
     let calls = laptop.calls.borrow();
     assert_eq!(calls.device_at_arm, b"", "nothing written to rfkill when the timer was asked for");
-    assert!(calls.state_at_arm, "what to restore is on disk before the timer can run");
     assert_eq!(calls.armed.len(), 1);
     assert_eq!(calls.armed[0].1, TRIAL_SECONDS);
     assert_eq!(TRIAL_SECONDS, 120);
@@ -176,7 +230,7 @@ fn no_revert_no_block() {
 #[test]
 fn a_device_that_cannot_be_written_arms_nothing() {
     let mut laptop = laptop();
-    laptop.air.device = laptop.root().join("dev/absent");
+    laptop.air.device = Box::new(DevRfkill(laptop.root().join("dev/absent")));
     assert!(matches!(laptop.air.on(false), Err(Error::Io(_))));
     assert!(laptop.calls.borrow().armed.is_empty());
     assert!(!laptop.saved());
@@ -297,31 +351,152 @@ fn a_second_on_that_cannot_arm_leaves_the_first_as_it_was() {
     assert_eq!(laptop.blocked(), Vec::<String>::new());
 }
 
+fn unplug(laptop: &Laptop, index: u32) {
+    fs::remove_dir_all(laptop.root().join(format!("sys/class/rfkill/rfkill{index}"))).unwrap();
+}
+
 #[test]
 fn a_radio_that_has_not_come_back_keeps_the_revert_waiting() {
     let laptop = laptop();
     laptop.air.on(false).unwrap();
     laptop.kernel();
-    let gone = laptop.root().join("sys/class/rfkill/rfkill1");
-    fs::remove_dir_all(&gone).unwrap();
+    unplug(&laptop, 1);
     let error = laptop.air.revert(&laptop.trial()).unwrap_err();
     assert!(matches!(&error, Error::Missing(names) if names == &["phy0"]), "{error}");
     assert_eq!(laptop.kernel(), [(2, false)]);
-    assert!(laptop.saved(), "the next start tries again");
+    let status = laptop.air.status().unwrap();
+    assert!(!status.on && status.trial_left.is_none(), "{status:?}");
+    assert_eq!(status.pending, ["phy0"]);
+    assert!(laptop.calls.borrow().disarmed.is_empty(), "the timer's retries go on");
+
+    // What was switched back since is left to the owner: only the missing one is retried.
+    radio(laptop.root(), 2, "wwan", "wwan0", true);
     radio(laptop.root(), 1, "wlan", "phy0", true);
     assert!(laptop.air.revert(&laptop.trial()).unwrap());
-    laptop.kernel();
-    assert_eq!(laptop.blocked(), ["hci0"]);
+    assert_eq!(laptop.kernel(), [(1, false)]);
+    assert_eq!(laptop.blocked(), ["hci0", "wwan0"]);
+    assert!(!laptop.saved());
+    assert_eq!(laptop.calls.borrow().disarmed, [laptop.trial()]);
 }
 
 #[test]
-fn off_reports_a_radio_that_is_gone_and_is_done() {
+fn off_keeps_a_radio_that_is_gone_as_pending() {
     let laptop = laptop();
     laptop.air.on(false).unwrap();
     laptop.kernel();
-    fs::remove_dir_all(laptop.root().join("sys/class/rfkill/rfkill2")).unwrap();
+    laptop.air.keep().unwrap();
+    unplug(&laptop, 2);
     assert_eq!(laptop.air.off().unwrap(), ["wwan0"]);
+    laptop.kernel();
+    assert_eq!(laptop.air.status().unwrap().pending, ["wwan0"]);
+    assert_eq!(laptop.air.off().unwrap(), ["wwan0"]);
+    assert_eq!(laptop.kernel(), [], "the ones already back are not touched again");
+
+    radio(laptop.root(), 2, "wwan", "wwan0", true);
+    assert!(laptop.air.recover().unwrap(), "the next start");
+    assert_eq!(laptop.kernel(), [(2, false)]);
     assert!(!laptop.saved());
+}
+
+#[test]
+fn airplane_mode_still_works_while_a_radio_is_pending() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    laptop.kernel();
+    unplug(&laptop, 2);
+    assert!(laptop.air.revert(&laptop.trial()).is_err());
+    laptop.kernel();
+    assert!(matches!(laptop.air.keep(), Err(Error::NotOn)), "it is off, and says no more than that");
+
+    assert_eq!(laptop.air.on(false).unwrap(), On::Armed);
+    laptop.air.keep().unwrap();
+    let status = laptop.air.status().unwrap();
+    assert!(status.on && status.pending.is_empty(), "{status:?}");
+    radio(laptop.root(), 2, "wwan", "wwan0", true);
+    laptop.kernel();
+    assert!(laptop.air.off().unwrap().is_empty());
+    assert_eq!(laptop.kernel(), [(1, false), (2, false)], "the pending one still comes back");
+}
+
+#[test]
+fn a_radio_that_does_not_switch_back_is_not_restored() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    laptop.kernel();
+    laptop.faults.borrow_mut().deaf = vec![1];
+    let error = laptop.air.revert(&laptop.trial()).unwrap_err();
+    assert!(matches!(&error, Error::Stuck(names) if names == &["phy0"]), "{error}");
+    assert_eq!(laptop.air.status().unwrap().pending, ["phy0"]);
+    assert!(matches!(laptop.air.off(), Err(Error::Stuck(_))));
+    assert!(laptop.calls.borrow().disarmed.is_empty());
+
+    laptop.faults.borrow_mut().deaf.clear();
+    assert!(laptop.air.revert(&laptop.trial()).unwrap());
+    assert_eq!(laptop.blocked(), ["hci0"]);
+    assert!(!laptop.saved());
+}
+
+#[test]
+fn a_radio_that_goes_as_it_is_switched_back_is_still_pending() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    laptop.kernel();
+    laptop.faults.borrow_mut().unplugs = Some(laptop.root().join("sys/class/rfkill/rfkill1"));
+    assert_eq!(laptop.air.off().unwrap(), ["phy0"]);
+    assert_eq!(laptop.air.status().unwrap().pending, ["phy0"]);
+}
+
+#[test]
+fn a_radio_that_does_not_block_undoes_the_whole_on() {
+    let laptop = laptop();
+    laptop.faults.borrow_mut().deaf = vec![1];
+    let error = laptop.air.on(false).unwrap_err();
+    assert!(matches!(&error, Error::Stuck(names) if names == &["phy0"]), "{error}");
+    assert_eq!(laptop.blocked(), ["hci0"]);
+    assert!(!laptop.saved());
+    assert_eq!(laptop.calls.borrow().disarmed, [laptop.trial()]);
+}
+
+#[test]
+fn a_write_that_fails_half_way_puts_the_blocked_ones_back() {
+    let laptop = laptop();
+    laptop.faults.borrow_mut().fail = Some((2, true));
+    assert!(matches!(laptop.air.on(false), Err(Error::Io(_))));
+    assert_eq!(laptop.kernel(), [(0, true), (1, true), (1, false), (2, false)]);
+    assert_eq!(laptop.blocked(), ["hci0"]);
+    assert!(!laptop.saved());
+    assert_eq!(laptop.calls.borrow().disarmed, [laptop.trial()]);
+}
+
+#[test]
+fn a_second_on_that_cannot_save_leaves_the_first_trials_timer_in_charge() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    laptop.kernel();
+    let first = laptop.trial();
+    radio(laptop.root(), 0, "bluetooth", "hci0", false);
+    laptop.calls.borrow_mut().break_save = true;
+    assert!(matches!(laptop.air.on(false), Err(Error::Io(_))));
+    let second = laptop.trial();
+    assert_ne!(first, second);
+    assert_eq!(laptop.calls.borrow().disarmed, [second], "only the one that has no state");
+    assert_eq!(laptop.kernel(), []);
+
+    assert!(laptop.air.revert(&first).unwrap());
+    assert_eq!(laptop.kernel(), [(1, false), (2, false)]);
+}
+
+#[test]
+fn state_that_cannot_be_read_switches_every_radio_on() {
+    for by in [Airplane::recover as fn(&Airplane) -> Result<bool, Error>, |air| air.off().map(|_| true)] {
+        let laptop = laptop();
+        laptop.air.on(false).unwrap();
+        laptop.kernel();
+        put(laptop.root(), "state/airplane", "radio on wla");
+        assert!(by(&laptop.air).unwrap());
+        assert_eq!(laptop.blocked(), Vec::<String>::new());
+        assert!(!laptop.saved());
+    }
 }
 
 #[test]
@@ -332,7 +507,9 @@ fn a_radio_that_came_back_under_another_name_is_restored() {
     fs::remove_dir_all(laptop.root().join("sys/class/rfkill/rfkill1")).unwrap();
     radio(laptop.root(), 7, "wlan", "phy1", true);
     assert!(laptop.air.off().unwrap().is_empty());
-    assert_eq!(laptop.kernel(), [(2, false), (7, false)]);
+    let mut switched = laptop.kernel();
+    switched.sort();
+    assert_eq!(switched, [(2, false), (7, false)]);
 }
 
 #[test]
@@ -340,7 +517,7 @@ fn a_restore_that_cannot_write_keeps_the_revert_armed() {
     let mut laptop = laptop();
     laptop.air.on(false).unwrap();
     laptop.kernel();
-    laptop.air.device = laptop.root().join("dev/absent");
+    laptop.air.device = Box::new(DevRfkill(laptop.root().join("dev/absent")));
     assert!(matches!(laptop.air.off(), Err(Error::Io(_))));
     assert!(laptop.saved());
     assert!(laptop.calls.borrow().disarmed.is_empty());
@@ -378,19 +555,46 @@ const ESTABLISHED: &str = "01";
 const LISTEN: &str = "0A";
 
 #[test]
-fn an_open_connection_from_afar_is_refused() {
-    for (table, local, says) in [
-        ("tcp", format!("{LAN}:0016"), "port 22"),
-        ("tcp6", format!("{MAPPED_LAN}:0016"), "port 22"),
-        ("tcp", format!("{TAILNET}:1F90"), "100.72.101.5"),
-        ("tcp6", format!("{TAILNET6}:1F90"), "fd7a:115c:a1e0:"),
-        ("tcp6", format!("0000000000000000FFFF0000{TAILNET}:1F90"), "100.72.101.5"),
+fn an_incoming_connection_from_afar_is_refused() {
+    let mapped = format!("0000000000000000FFFF0000{TAILNET}:1F90");
+    let any = "00000000:1F90";
+    for (table, rows, says) in [
+        ("tcp", vec![(format!("{LAN}:0016"), ESTABLISHED)], "port 22"),
+        ("tcp6", vec![(format!("{MAPPED_LAN}:0016"), ESTABLISHED)], "port 22"),
+        ("tcp", vec![(any.to_owned(), LISTEN), (format!("{TAILNET}:1F90"), ESTABLISHED)], "100.72.101.5"),
+        (
+            "tcp6",
+            vec![(format!("{TAILNET6}:1F90"), LISTEN), (format!("{TAILNET6}:1F90"), ESTABLISHED)],
+            "fd7a:115c:a1e0:",
+        ),
+        ("tcp6", vec![(mapped.clone(), LISTEN), (mapped.clone(), ESTABLISHED)], "100.72.101.5"),
     ] {
         let laptop = laptop();
-        laptop.connection(table, &local, ESTABLISHED);
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(local, state)| (local.as_str(), *state)).collect();
+        laptop.connections(table, &rows);
         let why = refused(&laptop);
-        assert!(why.len() == 1 && why[0].contains(says), "{local}: {why:?}");
+        assert!(why.len() == 1 && why[0].contains(says), "{rows:?}: {why:?}");
     }
+}
+
+#[test]
+fn a_listener_in_one_table_counts_for_a_connection_in_the_other() {
+    let laptop = laptop();
+    laptop.connections("tcp6", &[("00000000000000000000000000000000:1F90", LISTEN)]);
+    laptop.connections("tcp", &[(&format!("{TAILNET}:1F90"), ESTABLISHED)]);
+    assert!(!refused(&laptop).is_empty());
+}
+
+#[test]
+fn a_connection_to_a_tailnet_peer_is_warned_about_and_not_refused() {
+    let laptop = laptop();
+    assert!(!laptop.air.drops().contains("tailnet peers"));
+    // An outgoing one: nothing listens on the port it has here.
+    laptop.connections("tcp", &[("00000000:0016", LISTEN), (&format!("{TAILNET}:C350"), ESTABLISHED)]);
+    assert!(laptop.air.remote().is_empty(), "{:?}", laptop.air.remote());
+    let drops = laptop.air.drops();
+    assert!(drops.contains("Connections to tailnet peers will drop."), "{drops}");
+    assert_eq!(laptop.air.on(false).unwrap(), On::Armed);
 }
 
 #[test]
@@ -404,7 +608,7 @@ fn listening_and_ordinary_connections_are_not_remote() {
         ("01008064:C350".to_owned(), ESTABLISHED),
     ] {
         let laptop = laptop();
-        laptop.connection("tcp", &local, state);
+        laptop.connections("tcp", &[(&local, state)]);
         assert!(laptop.air.remote().is_empty(), "{local} {state}");
     }
 }

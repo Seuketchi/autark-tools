@@ -4,11 +4,14 @@
 //! It can cut the only way into the machine, so two guards come with it, and [`Airplane::on`] enforces both for every
 //! caller:
 //!
-//! - a session that looks remote ([`Airplane::remote`]) is refused until the caller confirms;
+//! - a session from afar ([`Airplane::remote`]) is refused until the caller confirms;
 //! - a dead man's switch: a systemd user timer that puts the radios back after [`TRIAL_SECONDS`] is armed before
 //!   anything is blocked, and only [`Airplane::keep`] stops it. No timer, no block. Blocks outlive a reboot and the timer
-//!   does not, so [`Airplane::recover`] reverts such a trial at the next start: a program that shows airplane mode calls
-//!   it as it comes up.
+//!   does not, so the login unit must be enabled and the user must linger, or the timer refuses to arm;
+//!   [`Airplane::recover`] then reverts such a trial at the next start.
+//!
+//! A radio only counts as switched once sysfs says so. One that is not there, or does not switch, stays saved and is
+//! tried again.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -16,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod remote;
+mod rfkill;
 mod timer;
 
+pub use rfkill::{DevRfkill, FakeRfkill, Rfkill};
 pub use timer::{FileTimer, SystemdTimer, Timer};
 
 /// How long airplane mode lasts unless it is kept.
@@ -51,6 +56,8 @@ pub struct Status {
     pub on: bool,
     /// Seconds until an unkept airplane mode reverts.
     pub trial_left: Option<u64>,
+    /// Radios still to be switched back after airplane mode ended: not there yet, or they would not switch.
+    pub pending: Vec<String>,
 }
 
 /// What [`Airplane::on`] did.
@@ -71,6 +78,8 @@ pub enum Error {
     Timer(String),
     /// Radios that were on and are not there to switch back. What to restore is still saved.
     Missing(Vec<String>),
+    /// Radios that did not switch when told to.
+    Stuck(Vec<String>),
     Io(io::Error),
 }
 
@@ -81,6 +90,7 @@ impl std::fmt::Display for Error {
             Error::NotOn => write!(f, "airplane mode is not on"),
             Error::Timer(why) => write!(f, "couldn't arm the revert, so nothing was switched off: {why}"),
             Error::Missing(names) => write!(f, "not there to switch back on: {}", names.join(", ")),
+            Error::Stuck(names) => write!(f, "did not switch: {}", names.join(", ")),
             Error::Io(error) => write!(f, "{error}"),
         }
     }
@@ -97,6 +107,8 @@ impl From<io::Error> for Error {
 /// What is saved while airplane mode is on.
 #[derive(Clone)]
 struct Saved {
+    /// Airplane mode is over, and the radios still marked on are to be switched back.
+    restoring: bool,
     /// Set while the revert is still to be kept or run.
     trial: Option<Trial>,
     radios: Vec<Before>,
@@ -131,7 +143,7 @@ pub struct Airplane {
     /// `/proc`
     pub proc: PathBuf,
     /// `/dev/rfkill`
-    pub device: PathBuf,
+    pub device: Box<dyn Rfkill>,
     /// `~/.local/state/autark`
     pub state: PathBuf,
     /// Whether `SSH_CONNECTION` is set.
@@ -148,7 +160,7 @@ impl Airplane {
             return Ok(Airplane {
                 sys: root.join("sys"),
                 proc: root.join("proc"),
-                device: root.join("dev/rfkill"),
+                device: Box::new(FakeRfkill { device: root.join("dev/rfkill"), sys: root.join("sys") }),
                 state: root.join("state"),
                 ssh,
                 timer: Box::new(FileTimer(root.join("timer"))),
@@ -160,7 +172,7 @@ impl Airplane {
         Ok(Airplane {
             sys: "/sys".into(),
             proc: "/proc".into(),
-            device: "/dev/rfkill".into(),
+            device: Box::new(DevRfkill("/dev/rfkill".into())),
             // Not `XDG_STATE_HOME`: the timer runs with systemd's environment, and both must find the same file.
             state: PathBuf::from(home).join(".local/state/autark"),
             ssh,
@@ -193,9 +205,9 @@ impl Airplane {
         Ok(radios)
     }
 
-    /// Why this looks like a session from afar, which switching the radios off would cut. Empty when it does not.
+    /// The sessions coming in from afar, which switching the radios off would cut. Empty when there are none.
     pub fn remote(&self) -> Vec<String> {
-        remote::reasons(self.ssh, &self.proc)
+        remote::connections(self.ssh, &self.proc).incoming
     }
 
     /// What turning airplane mode on takes away, to show before asking for a yes.
@@ -208,39 +220,48 @@ impl Airplane {
             .map(|radio| format!("{} ({})", radio.label(), radio.name))
             .collect();
         let radios = if on.is_empty() { "no radio that is on".to_owned() } else { on.join(", ") };
-        format!(
+        let mut drops = format!(
             "Airplane mode switches off {radios}. Bluetooth keyboards, mice and headphones disconnect, and this laptop \
              leaves the tailnet unless it has a wired connection."
-        )
+        );
+        if remote::connections(self.ssh, &self.proc).outgoing {
+            drops += " Connections to tailnet peers will drop.";
+        }
+        drops
     }
 
     pub fn status(&self) -> Result<Status, Error> {
-        let saved = self.load()?;
-        let trial = saved.as_ref().and_then(|saved| saved.trial.as_ref());
-        let trial_left = match trial {
+        let Some(saved) = self.load()? else {
+            return Ok(Status { on: false, trial_left: None, pending: Vec::new() });
+        };
+        if saved.restoring {
+            let pending = saved.radios.into_iter().filter(|radio| radio.on).map(|radio| radio.name).collect();
+            return Ok(Status { on: false, trial_left: None, pending });
+        }
+        let trial_left = match &saved.trial {
             Some(trial) => Some(trial.deadline.saturating_sub(self.uptime()?)),
             None => None,
         };
-        Ok(Status { on: saved.is_some(), trial_left })
+        Ok(Status { on: true, trial_left, pending: Vec::new() })
     }
 
     /// Saves which radios are on, arms the revert, and only then soft-blocks every radio. `confirmed` goes ahead with a
-    /// session that looks remote.
+    /// session from afar.
     pub fn on(&self, confirmed: bool) -> Result<On, Error> {
         let _lock = self.lock()?;
-        self.recover_locked()?;
+        self.recover_what_can_be()?;
         let old = self.load()?;
         let radios = self.radios()?;
-        if old.is_some() && radios.iter().all(|radio| radio.soft_blocked) {
+        if old.as_ref().is_some_and(|old| !old.restoring) && radios.iter().all(|radio| radio.soft_blocked) {
             return Ok(On::Already);
         }
         let why = self.remote();
         if !confirmed && !why.is_empty() {
             return Err(Error::Remote(why));
         }
-        let mut device = self.open_device()?;
+        let mut device = self.device.open()?;
 
-        // A radio that was on before an earlier `on`, or has been switched on since, comes back.
+        // A radio that was on before an earlier `on`, is still to be switched back, or has been switched on since, comes back.
         let mut before = old.as_ref().map(|saved| saved.radios.clone()).unwrap_or_default();
         for radio in &radios {
             let on = !radio.soft_blocked;
@@ -254,29 +275,39 @@ impl Airplane {
             deadline: self.uptime()? + TRIAL_SECONDS,
             boot: self.boot(),
         };
-        let saved = Saved { trial: Some(trial.clone()), radios: before };
-        self.save(&saved)?;
-        if let Err(error) = self.timer.arm(&trial.name, TRIAL_SECONDS) {
-            match &old {
-                Some(old) => self.save(old)?,
-                None => self.forget()?,
-            }
-            return Err(Error::Timer(error.to_string()));
+        let saved = Saved { restoring: false, trial: Some(trial.clone()), radios: before };
+        // The new timer first, then the state that names it, and only then the earlier one goes: whatever fails, the state
+        // on disk has its timer.
+        self.timer.arm(&trial.name, TRIAL_SECONDS).map_err(|error| Error::Timer(error.to_string()))?;
+        if let Err(error) = self.save(&saved) {
+            self.timer.disarm(&trial.name);
+            return Err(error.into());
         }
         if let Some(earlier) = old.and_then(|old| old.trial) {
             self.timer.disarm(&earlier.name);
         }
         for radio in &radios {
-            if let Err(error) = switch(&mut device, radio.index, true) {
+            if let Err(error) = switch(device.as_mut(), radio.index, true) {
                 // Half on is not on: put it back now. If that fails too, the timer is still there to try.
                 let _ = self.finish(&saved, true);
                 return Err(error.into());
             }
         }
+        let still_on: Vec<String> = self
+            .radios()?
+            .into_iter()
+            .filter(|now| !now.soft_blocked && radios.iter().any(|radio| radio.index == now.index))
+            .map(|radio| radio.name)
+            .collect();
+        if !still_on.is_empty() {
+            let _ = self.finish(&saved, true);
+            return Err(Error::Stuck(still_on));
+        }
         Ok(On::Armed)
     }
 
-    /// Switches back the radios that were on. Returns the names of any that are no longer there.
+    /// Switches back the radios that were on. Returns the names of any that are not there: they stay saved, and are
+    /// switched back when they are.
     pub fn off(&self) -> Result<Vec<String>, Error> {
         let _lock = self.lock()?;
         let saved = self.load()?.ok_or(Error::NotOn)?;
@@ -286,8 +317,8 @@ impl Airplane {
     /// Keeps airplane mode on: the revert is called off.
     pub fn keep(&self) -> Result<(), Error> {
         let _lock = self.lock()?;
-        self.recover_locked()?;
-        let mut saved = self.load()?.ok_or(Error::NotOn)?;
+        self.recover_what_can_be()?;
+        let mut saved = self.load()?.filter(|saved| !saved.restoring).ok_or(Error::NotOn)?;
         if let Some(trial) = saved.trial.take() {
             self.save(&saved)?;
             self.timer.disarm(&trial.name);
@@ -295,11 +326,12 @@ impl Airplane {
         Ok(())
     }
 
-    /// What the timer runs: reverts `trial` if it is still waiting. False when it was kept, or has ended already.
+    /// What the timer runs: reverts `trial` if it is still waiting, or tries the radios that are still to be switched
+    /// back. False when there is nothing left to do.
     pub fn revert(&self, trial: &str) -> Result<bool, Error> {
         let _lock = self.lock()?;
         match self.load()? {
-            Some(saved) if saved.trial.as_ref().is_some_and(|pending| pending.name == trial) => {
+            Some(saved) if saved.restoring || saved.trial.as_ref().is_some_and(|pending| pending.name == trial) => {
                 self.finish(&saved, true)?;
                 Ok(true)
             }
@@ -307,7 +339,8 @@ impl Airplane {
         }
     }
 
-    /// Reverts a trial whose timer can no longer do it: the laptop has rebooted since, or it is past its time.
+    /// Reverts a trial whose timer can no longer do it (the laptop has rebooted since, or it is past its time), and tries
+    /// the radios that are still to be switched back.
     pub fn recover(&self) -> Result<bool, Error> {
         let _lock = self.lock()?;
         self.recover_locked()
@@ -315,53 +348,85 @@ impl Airplane {
 
     fn recover_locked(&self) -> Result<bool, Error> {
         let Some(saved) = self.load()? else { return Ok(false) };
-        let Some(trial) = &saved.trial else { return Ok(false) };
-        if trial.boot == self.boot() && self.uptime()? < trial.deadline {
-            return Ok(false);
+        let due = match &saved.trial {
+            _ if saved.restoring => true,
+            Some(trial) => trial.boot != self.boot() || self.uptime()? >= trial.deadline,
+            None => false,
+        };
+        if due {
+            self.finish(&saved, true)?;
         }
-        self.finish(&saved, true)?;
-        Ok(true)
+        Ok(due)
     }
 
-    /// Ends airplane mode. The saved state and the timer go only once the radios are switched back; with `all`, a radio
-    /// that is not there (yet) keeps both, so that the revert is tried again.
+    /// For `on` and `keep`, which a radio that is not back yet must not stand in the way of.
+    fn recover_what_can_be(&self) -> Result<(), Error> {
+        match self.recover_locked() {
+            Err(Error::Missing(_) | Error::Stuck(_)) => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    /// Ends airplane mode. The state and the timer go once every radio that was on is on again; until then only those
+    /// still off stay marked. Returns the ones that are not there, which with `all` is an error, so that it is retried.
     fn finish(&self, saved: &Saved, all: bool) -> Result<Vec<String>, Error> {
         let radios = self.radios()?;
-        let mut device = self.open_device()?;
+        let mut device = self.device.open()?;
         let known = |radio: &Radio| saved.radios.iter().any(|before| before.is(radio));
-        let present = |before: &Before| radios.iter().any(|radio| before.is(radio));
-        // A radio under a new name (a reloaded driver makes `phy1` of `phy0`) stands in for the one of its kind that went.
-        for radio in &radios {
-            let on = match saved.radios.iter().find(|before| before.is(radio)) {
-                Some(before) => before.on,
-                None => saved.radios.iter().any(|before| before.on && before.kind == radio.kind && !present(before)),
-            };
-            if on {
-                switch(&mut device, radio.index, false)?;
-            }
-        }
-        let missing: Vec<String> = saved
+        // Each saved radio to bring back, with the radios that stand for it now. One under a new name (a reloaded driver
+        // makes `phy1` of `phy0`) stands in for the one of its kind that went.
+        let wanted: Vec<(usize, Vec<u32>)> = saved
             .radios
             .iter()
-            .filter(|before| before.on && !present(before))
-            .filter(|before| !radios.iter().any(|radio| radio.kind == before.kind && !known(radio)))
-            .map(|before| before.name.clone())
+            .enumerate()
+            .filter(|(_, before)| before.on)
+            .map(|(at, before)| {
+                let mut now: Vec<&Radio> = radios.iter().filter(|radio| before.is(radio)).collect();
+                if now.is_empty() {
+                    now = radios.iter().filter(|radio| radio.kind == before.kind && !known(radio)).collect();
+                }
+                (at, now.iter().map(|radio| radio.index).collect())
+            })
             .collect();
+        for index in wanted.iter().flat_map(|(_, indices)| indices) {
+            switch(device.as_mut(), *index, false)?;
+        }
+
+        // Only what sysfs shows as on is done.
+        let after = self.radios()?;
+        let (mut missing, mut stuck, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, indices) in &wanted {
+            let now: Vec<&Radio> = after.iter().filter(|radio| indices.contains(&radio.index)).collect();
+            if now.is_empty() {
+                missing.push(saved.radios[*at].name.clone());
+            } else if now.iter().any(|radio| radio.soft_blocked) {
+                let off = now.iter().filter(|radio| radio.soft_blocked);
+                stuck.extend(off.map(|radio| radio.name.clone()));
+            } else {
+                continue;
+            }
+            left.push(*at);
+        }
+        if left.is_empty() {
+            self.forget()?;
+            if let Some(trial) = &saved.trial {
+                self.timer.disarm(&trial.name);
+            }
+        } else {
+            let mut rest = saved.clone();
+            rest.restoring = true;
+            for (at, radio) in rest.radios.iter_mut().enumerate() {
+                radio.on = left.contains(&at);
+            }
+            self.save(&rest)?;
+        }
+        if !stuck.is_empty() {
+            return Err(Error::Stuck(stuck));
+        }
         if all && !missing.is_empty() {
             return Err(Error::Missing(missing));
         }
-        self.forget()?;
-        if let Some(trial) = &saved.trial {
-            self.timer.disarm(&trial.name);
-        }
         Ok(missing)
-    }
-
-    fn open_device(&self) -> io::Result<File> {
-        OpenOptions::new()
-            .append(true)
-            .open(&self.device)
-            .map_err(|error| context(error, &self.device))
     }
 
     /// Seconds since boot, asleep or not.
@@ -392,38 +457,33 @@ impl Airplane {
         Ok(file)
     }
 
-    /// The state file: a `trial <name> <deadline> <boot>` line while one is waiting, and `radio <on|off> <kind> <name>`
-    /// for each radio.
+    /// The state file: a `restoring` line once airplane mode is over, a `trial <name> <deadline> <boot>` line while one
+    /// is waiting, and `radio <on|off> <kind> <name>` for each radio. One that can't be understood counts as every radio
+    /// to be switched on: better that than a laptop left without them.
     fn load(&self) -> io::Result<Option<Saved>> {
         let path = self.state.join("airplane");
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => String::new(),
             Err(error) => return Err(context(error, &path)),
         };
-        let mut saved = Saved { trial: None, radios: Vec::new() };
-        for line in text.lines() {
-            let fields: Vec<&str> = line.splitn(4, ' ').collect();
-            match fields[..] {
-                ["trial", name, deadline, boot] if deadline.parse::<u64>().is_ok() => {
-                    saved.trial = Some(Trial {
-                        name: name.to_owned(),
-                        deadline: deadline.parse().unwrap_or_default(),
-                        boot: boot.to_owned(),
-                    });
-                }
-                ["radio", on @ ("on" | "off"), kind, name] => {
-                    saved.radios.push(Before { on: on == "on", kind: kind.to_owned(), name: name.to_owned() });
-                }
-                _ => return Err(context(io::ErrorKind::InvalidData.into(), &path)),
+        match parse(&text) {
+            Some(saved) => Ok(Some(saved)),
+            None => {
+                let radios = self.radios()?;
+                let radios = radios.into_iter().map(|radio| Before { on: true, kind: radio.kind, name: radio.name });
+                Ok(Some(Saved { restoring: true, trial: None, radios: radios.collect() }))
             }
         }
-        Ok(Some(saved))
     }
 
     /// On disk before anything relies on it: whole, or not at all.
     fn save(&self, saved: &Saved) -> io::Result<()> {
         let mut text = String::new();
+        if saved.restoring {
+            text += "restoring\n";
+        }
         if let Some(trial) = &saved.trial {
             text += &format!("trial {} {} {}\n", trial.name, trial.deadline, trial.boot);
         }
@@ -444,8 +504,31 @@ impl Airplane {
     }
 }
 
+/// None when the state file is not one that `save` wrote.
+fn parse(text: &str) -> Option<Saved> {
+    let mut saved = Saved { restoring: false, trial: None, radios: Vec::new() };
+    for line in text.lines() {
+        let fields: Vec<&str> = line.splitn(4, ' ').collect();
+        match fields[..] {
+            ["restoring"] => saved.restoring = true,
+            ["trial", name, deadline, boot] => {
+                saved.trial = Some(Trial {
+                    name: name.to_owned(),
+                    deadline: deadline.parse().ok()?,
+                    boot: boot.to_owned(),
+                });
+            }
+            ["radio", on @ ("on" | "off"), kind, name] => {
+                saved.radios.push(Before { on: on == "on", kind: kind.to_owned(), name: name.to_owned() });
+            }
+            _ => return None,
+        }
+    }
+    (!saved.radios.is_empty()).then_some(saved)
+}
+
 /// Soft-blocks or unblocks one radio, as `rfkill` does: one 8-byte event.
-fn switch(device: &mut File, index: u32, blocked: bool) -> io::Result<()> {
+fn switch(device: &mut dyn Write, index: u32, blocked: bool) -> io::Result<()> {
     // struct rfkill_event { __u32 idx; __u8 type; __u8 op; __u8 soft; __u8 hard; }, op RFKILL_OP_CHANGE = 2.
     let mut event = [0u8; 8];
     event[..4].copy_from_slice(&index.to_ne_bytes());

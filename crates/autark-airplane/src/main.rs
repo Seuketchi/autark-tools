@@ -59,17 +59,18 @@ fn run(air: &Airplane, args: &[&str]) -> Result<(), Error> {
             Ok(missing) => {
                 say("Airplane mode is off.");
                 if !missing.is_empty() {
-                    say(&format!("No longer there to switch on: {}", missing.join(", ")));
+                    say(&format!("Not there now, and switched on when back: {}", missing.join(", ")));
                 }
             }
             Err(Error::NotOn) => say("Airplane mode is not on."),
             Err(error) => return Err(error),
         },
         _ => {
-            // A trial left over from before comes first; `status` still reports if it can't be reverted.
+            // What is left over from before comes first. `status` fails if it can't be finished, so that the login unit
+            // tries again; `on` and `keep` go on without it.
             let recovered = air.recover();
             if matches!(recovered, Ok(true)) {
-                say("An airplane mode nobody kept is over: the radios are switched back.");
+                say("Radios that airplane mode left off are switched back.");
             }
             match args {
                 ["status"] => {
@@ -77,14 +78,10 @@ fn run(air: &Airplane, args: &[&str]) -> Result<(), Error> {
                     recovered?;
                 }
                 ["keep"] => {
-                    recovered?;
                     air.keep()?;
                     say("Airplane mode stays on. To end it: autark-airplane off");
                 }
-                _ => {
-                    recovered?;
-                    on(air, args.contains(&"--yes"))?;
-                }
+                _ => on(air, args.contains(&"--yes"))?,
             }
         }
     }
@@ -116,6 +113,9 @@ fn status(air: &Airplane) -> Result<(), Error> {
         (true, Some(left)) => format!("Airplane mode: on, reverts in {left} s unless kept"),
         (true, None) => "Airplane mode: on".to_owned(),
     });
+    if !status.pending.is_empty() {
+        say(&format!("Waiting to switch back on: {}", status.pending.join(", ")));
+    }
     for radio in air.radios()? {
         let state = match (radio.hard_blocked, radio.soft_blocked) {
             (true, _) => "off (hardware switch)",

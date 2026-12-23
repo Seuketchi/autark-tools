@@ -1,12 +1,11 @@
 # For the autark repo: config/systemd/user/autark-airplane.service
 # Radio blocks outlive a reboot and the two-minute revert timer does not. This ends an airplane mode that was never kept:
-# every autark-airplane command does, so `status` at login is enough. A kept one is left alone.
+# every autark-airplane command does, so `status` is enough. A kept one is left alone.
+# autark-airplane refuses to block anything unless this is enabled and the user lingers, so it runs at every boot.
 [Unit]
 Description=Revert an airplane mode that nobody kept
-After=graphical-session.target
-# A radio that is not there yet is tried again, a dozen times.
-StartLimitIntervalSec=600
-StartLimitBurst=12
+# /dev/rfkill opens to us only once our session is on the seat, which can be after this first runs: keep trying.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
@@ -15,4 +14,4 @@ Restart=on-failure
 RestartSec=10
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

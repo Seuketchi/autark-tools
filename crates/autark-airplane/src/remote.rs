@@ -5,11 +5,23 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-pub fn reasons(ssh: bool, proc: &Path) -> Vec<String> {
+pub struct Connections {
+    /// Why someone is (or may be) coming in from afar.
+    pub incoming: Vec<String>,
+    /// This laptop has connections of its own to tailnet addresses.
+    pub outgoing: bool,
+}
+
+/// Incoming is `SSH_CONNECTION`, an established connection to port 22, or one to a Tailscale address of ours on a port
+/// something listens on. An established connection from a Tailscale address of ours on any other port is outgoing.
+pub fn connections(ssh: bool, proc: &Path) -> Connections {
     let mut reasons = Vec::new();
     if ssh {
         reasons.push("this is an SSH session (SSH_CONNECTION is set)".to_owned());
     }
+    // A listener in either table can own a connection in the other (`::` takes IPv4 too), so both are read first.
+    let mut listening = Vec::new();
+    let mut established = Vec::new();
     for table in ["net/tcp", "net/tcp6"] {
         let text = match fs::read_to_string(proc.join(table)) {
             Ok(text) => text,
@@ -23,25 +35,36 @@ pub fn reasons(ssh: bool, proc: &Path) -> Vec<String> {
         };
         for line in text.lines().skip(1) {
             let mut fields = line.split_whitespace().skip(1);
-            let (Some(local), Some(peer), Some("01")) = (fields.next(), fields.next(), fields.next()) else {
-                continue; // not established
-            };
-            let (Some((local, port)), Some((peer, _))) = (address(local), address(peer)) else {
+            let (Some(local), Some(peer), Some(state)) = (fields.next(), fields.next(), fields.next()) else {
                 continue;
             };
-            let reason = if port == 22 {
-                format!("an SSH connection from {peer} is open (port 22)")
-            } else if tailnet(local) {
-                format!("a connection to this laptop's Tailscale address {local} is open")
-            } else {
+            let (Some(local), Some(peer)) = (address(local), address(peer)) else {
                 continue;
             };
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
+            match state {
+                "01" => established.push((local, peer.0)),
+                "0A" => listening.push(local.1),
+                _ => {}
             }
         }
     }
-    reasons
+    let mut outgoing = false;
+    for ((local, port), peer) in established {
+        let reason = if port == 22 {
+            format!("an SSH connection from {peer} is open (port 22)")
+        } else if !tailnet(local) {
+            continue;
+        } else if listening.contains(&port) {
+            format!("a connection to this laptop's Tailscale address {local} is open (port {port})")
+        } else {
+            outgoing = true;
+            continue;
+        };
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    Connections { incoming: reasons, outgoing }
 }
 
 /// `0100007F:0016` as an address and port: the kernel prints each 32-bit word of the address as a number in the

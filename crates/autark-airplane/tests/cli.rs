@@ -69,7 +69,7 @@ fn on_status_keep_off() {
     assert!(text.contains("tailnet"), "warned even with nobody connected: {text}");
     let (_, text) = status();
     assert!(text.starts_with("Airplane mode: on, reverts in 120 s unless kept\n"), "{text}");
-    assert!(text.contains("Wi-Fi (phy0)"), "{text}");
+    assert!(text.contains("Wi-Fi (phy0): off"), "{text}");
 
     let (code, text) = run(dir.path(), &["keep"], false);
     assert_eq!(code, 0, "{text}");
@@ -99,6 +99,19 @@ fn the_timers_command_reverts_and_so_does_the_next_start_after_a_reboot() {
     let (code, text) = run(dir.path(), &["status"], false);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("switched back") && text.contains("Airplane mode: off"), "{text}");
+}
+
+#[test]
+fn a_radio_that_is_gone_is_reported_as_waiting() {
+    let dir = laptop();
+    run(dir.path(), &["on"], false);
+    fs::remove_dir_all(dir.path().join("sys/class/rfkill/rfkill1")).unwrap();
+    let (code, text) = run(dir.path(), &["off"], false);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("phy0"), "{text}");
+    let (code, text) = run(dir.path(), &["status"], false);
+    assert_eq!(code, 1, "the login unit tries again: {text}");
+    assert!(text.starts_with("Airplane mode: off\n") && text.contains("Waiting to switch back on: phy0"), "{text}");
 }
 
 #[test]
