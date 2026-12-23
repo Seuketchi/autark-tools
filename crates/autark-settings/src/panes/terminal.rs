@@ -318,7 +318,7 @@ pub fn build() -> gtk::Widget {
     });
     custom.append(&ui::row(
         "Custom colours",
-        Some("terminal.toml has colours of its own, used in place of the theme's"),
+        Some("terminal.toml has colours of its own, used in place of the colour theme's"),
         &reset,
     ));
     let chooser = gtk::Box::new(gtk::Orientation::Vertical, 14);
