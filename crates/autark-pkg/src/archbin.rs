@@ -11,6 +11,7 @@
 //! read-only except to pacman-key. Setuid bits are taken off afterwards, and the root is closed to everyone else until
 //! they are.
 
+use std::collections::HashMap;
 use std::fs::Permissions;
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +33,8 @@ const ARCHDIR: &str = "/var/lib/autark/arch";
 const PACMAN: &str = "/usr/lib/autark/pacman";
 const WRAPPERS: &str = "/usr/local/bin";
 const RUNNER: &str = "/usr/bin/autark-arch-run";
+/// Where a command of this name may already be.
+const COMMANDS_IN: [&str; 6] = [WRAPPERS, "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin"];
 /// Which keyring pacman's keys were last filled from.
 const KEYRING_NOTE: &str = ".arch-keyring";
 
@@ -65,6 +68,9 @@ pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<
     wanted.extend(&takes);
     // Always with the whole root brought up to date: Arch supports nothing else.
     root.run(Net::On, &with(&["pacman", "-Syuw", "--noconfirm", "--"], &wanted))?;
+    for name in &takes {
+        inspect(config, db, &root, name)?;
+    }
     if first {
         root.apply(&["pacman", "-Su", "--noconfirm", "--", "pacman"])?;
     }
@@ -77,15 +83,109 @@ pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<
     Ok(rest)
 }
 
+/// Refuses a downloaded package, before anything of it is unpacked, when it is more than a command-line tool or its
+/// command would replace one that is there.
+fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
+    let file = root.required(&["pacman", "-Sddp", "--print-format", "%f", "--", name])?;
+    let commands = commands_of(&root.dir.join("cache").join(file.trim()), name)?;
+    if commands.is_empty() {
+        return fail(format!(
+            "{name} has no command in usr/bin: only command-line tools are installed from Arch's binaries"
+        ));
+    }
+    let owners = db.owners()?;
+    let there: Vec<String> = commands
+        .iter()
+        .filter_map(|command| taken(config, &owners, name, command))
+        .collect();
+    // Without its own command, or any, what is left is not what was asked for.
+    let own = taken(config, &owners, name, name).filter(|_| commands.iter().any(|command| command == name));
+    if let Some(path) = own.or_else(|| there.first().filter(|_| there.len() == commands.len()).cloned()) {
+        return fail(format!("{name}: {path} already exists, and is not replaced with Arch's"));
+    }
+    Ok(())
+}
+
+/// The commands of a package file, refusing what a command-line tool does not ship.
+fn commands_of(path: &Path, name: &str) -> Result<Vec<String>> {
+    let file = std::fs::File::open(path).ctx(path)?;
+    let mut archive = tar::Archive::new(zstd::Decoder::new(file).ctx(path)?);
+    let mut commands = Vec::new();
+    for entry in archive.entries().ctx(path)? {
+        let entry = entry.ctx(path)?;
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let mode = entry.header().mode().ctx(path)?;
+        let member = entry.path().ctx(path)?.to_string_lossy().into_owned();
+        let member = member.trim_start_matches("./");
+        if let Some(why) = unwanted(member, mode) {
+            return fail(format!(
+                "{name} {why} ({member}): only command-line tools are installed from Arch's binaries"
+            ));
+        }
+        if let Some(command) = member.strip_prefix("usr/bin/")
+            && is_command(command)
+            && (kind.is_symlink() || kind.is_hard_link() || mode & 0o111 != 0)
+        {
+            commands.push(command.to_owned());
+        }
+    }
+    Ok(commands)
+}
+
+/// Why a package with this file is more than a command-line tool.
+fn unwanted(path: &str, mode: u32) -> Option<&'static str> {
+    let under = |dirs: &[&str]| dirs.iter().any(|dir| path.starts_with(dir));
+    if mode & 0o4000 != 0 {
+        Some("ships a setuid program")
+    } else if mode & 0o2000 != 0 {
+        Some("ships a setgid program")
+    } else if under(&["usr/share/dbus-1/services/", "usr/share/dbus-1/system-services/"])
+        || (under(&["usr/lib/systemd/system/", "usr/lib/systemd/user/", "etc/systemd/"])
+            && [".service", ".socket", ".timer", ".path"].iter().any(|end| path.ends_with(end)))
+    {
+        Some("ships a service")
+    } else if under(&["usr/lib/modules/"]) || (under(&["usr/src/"]) && path.ends_with("/dkms.conf")) {
+        Some("ships kernel modules")
+    } else if under(&[
+        "usr/lib/dri/",
+        "usr/lib/firmware/",
+        "usr/lib/modprobe.d/",
+        "usr/lib/modules-load.d/",
+        "usr/lib/udev/",
+        "usr/lib/xorg/modules/",
+        "usr/share/vulkan/icd.d/",
+    ]) {
+        Some("ships a driver or device rules")
+    } else {
+        None
+    }
+}
+
+/// The command of this name that someone other than `package` already put on the system.
+fn taken(config: &Config, owners: &HashMap<String, String>, package: &str, command: &str) -> Option<String> {
+    COMMANDS_IN.iter().map(|dir| format!("{dir}/{command}")).find(|path| match owners.get(path) {
+        Some(owner) => owner != package,
+        None => std::fs::symlink_metadata(config.path(path)).is_ok(),
+    })
+}
+
 /// Gives an installed package its wrappers and its entry in the database.
 fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
     let version = root.required(&["pacman", "-Q", "--", name])?;
     let version = version.split_whitespace().nth(1).unwrap_or_default().to_owned();
     let files = root.required(&["pacman", "-Qlq", "--", name])?;
     let prefix = format!("{ARCHDIR}/root/usr/bin/");
+    let owners = db.owners()?;
     let mut items = Vec::new();
     for command in files.lines().filter_map(|line| line.strip_prefix(&prefix)) {
         if !is_command(command) || !runs(&root.dir.join("root/usr/bin").join(command)) {
+            continue;
+        }
+        if let Some(path) = taken(config, &owners, name, command) {
+            println!("   {command}: {path} already exists, so no wrapper for it");
             continue;
         }
         let script = wrapper(config, name, command)?;

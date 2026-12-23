@@ -225,6 +225,7 @@ fn install_takes_arch_s_binary_and_puts_a_wrapper_for_each_of_its_commands() {
             "off ro pacman -Si -- ffmpeg",
             "off ro pacman -Q -- pacman",
             "on ro pacman -Syuw --noconfirm -- pacman ffmpeg",
+            "off ro pacman -Sddp --print-format %f -- ffmpeg",
             "off ro pacman -Su --noconfirm -- pacman",
             "off ro pacman -Su --noconfirm -- ffmpeg",
             "off ro pacman -D --asexplicit -- ffmpeg",
@@ -270,6 +271,86 @@ fn autark_s_own_recipes_and_no_arch_never_take_a_binary() {
     system.run(&["-y", "-n", "install", "jq"]);
     system.run(&["-y", "--no-arch", "install", "nosuch"]);
     assert_eq!(system.log(), "");
+}
+
+impl System {
+    /// Refused, with no wrapper, no record, and nothing of it unpacked.
+    fn not_installed(&self, name: &str, why: &str) {
+        let said = self.refused(&["-y", "install", name]);
+        assert!(said.contains(why), "{name}: no {why:?} in {said}");
+        assert!(!self.wrapper(name).exists() || why.contains("already exists"), "{name}");
+        assert!(!self.log().contains(&format!("-Su --noconfirm -- {name}")), "{}", self.log());
+        assert!(!self.ok(&["list"]).contains(name));
+    }
+}
+
+#[test]
+fn a_package_with_services_setuid_programs_modules_or_drivers_is_refused() {
+    let system = System::new("kinds");
+    let cases: [(&str, &str, u32, &str); 7] = [
+        ("earlyoom", "usr/lib/systemd/system/earlyoom.service", 0o644, "service"),
+        ("syncer", "usr/share/dbus-1/services/org.example.Sync.service", 0o644, "service"),
+        ("opendoas", "usr/bin/opendoas", 0o4755, "setuid"),
+        ("grouped", "usr/lib/grouped/helper", 0o2755, "setgid"),
+        ("vbox", "usr/lib/modules/6.1-arch/extra/vbox.ko.zst", 0o644, "kernel module"),
+        ("vbox-dkms", "usr/src/vbox-1/dkms.conf", 0o644, "kernel module"),
+        ("ddc", "usr/lib/udev/rules.d/60-ddc.rules", 0o644, "driver"),
+    ];
+    for (name, file, mode, why) in cases {
+        let command = format!("usr/bin/{name}");
+        let mut files = vec![(command.as_str(), 0o755)];
+        files.retain(|(path, _)| *path != file);
+        files.push((file, mode));
+        system.package(name, "1-1", &files);
+        system.not_installed(name, why);
+    }
+}
+
+/// pacman checks every package's signature; what it rejects does not get a wrapper.
+#[test]
+fn a_package_pacman_does_not_trust_is_refused() {
+    let system = System::new("untrusted");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.dir.join("repo/jq/untrusted"), "", 0o644);
+    system.not_installed("jq", "failed");
+}
+
+#[test]
+fn a_wrapper_never_replaces_an_existing_command() {
+    let system = System::new("taken");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    for taken in ["usr/bin/jq", "usr/local/bin/jq", "usr/sbin/jq"] {
+        put(&system.root.join(taken), "mine", 0o755);
+        system.not_installed("jq", "already exists");
+        assert_eq!(std::fs::read_to_string(system.root.join(taken)).unwrap(), "mine");
+        std::fs::remove_file(system.root.join(taken)).unwrap();
+    }
+    // A command beside the package's own that is taken is left out; the rest are installed.
+    system.package("tool", "1-1", &[("usr/bin/tool", 0o755), ("usr/bin/strings", 0o755)]);
+    put(&system.root.join("usr/bin/strings"), "mine", 0o755);
+    let said = system.ok(&["-y", "install", "tool"]);
+    assert!(said.contains("strings") && said.contains("already exists"), "{said}");
+    assert!(system.wrapper("tool").exists());
+    assert!(!system.wrapper("strings").exists());
+
+    system.package("libfoo", "1-1", &[("usr/lib/libfoo.so", 0o755)]);
+    system.not_installed("libfoo", "no command");
+}
+
+/// A dependency may ship setuid programs (util-linux does); in the private root they would be a way for anyone to
+/// become its owner and change the tools.
+#[test]
+fn setuid_and_writable_bits_are_taken_off_after_an_install() {
+    let system = System::new("setuid");
+    system.package("util-linux", "2-1", &[("usr/bin/su", 0o4755), ("usr/share/shared", 0o666)]);
+    system.package("ffmpeg", "7.1-1", &[("usr/bin/ffmpeg", 0o755)]);
+    put(&system.dir.join("repo/ffmpeg/depends"), "util-linux\n", 0o644);
+    system.ok(&["-y", "install", "ffmpeg"]);
+    for (file, mode) in [("usr/bin/su", 0o755), ("usr/share/shared", 0o644)] {
+        let meta = std::fs::metadata(system.arch().join("root").join(file)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, mode, "{file}");
+    }
+    assert_eq!(std::fs::metadata(system.arch()).unwrap().permissions().mode() & 0o777, 0o755);
 }
 
 #[test]
