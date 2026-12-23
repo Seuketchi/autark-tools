@@ -193,19 +193,24 @@ popover.panel.control-center .join {
   color: #000000;
 }
 
-/* The VPN tile's line for what went wrong, and the page that asks for its code or login. */
-popover.panel.control-center .control-vpn-note {
+/* The VPN tile's line for what went wrong, and the page that asks for its code or login. Airplane mode's line under
+   the tiles, and the page that asks before the radios go off, look the same. */
+popover.panel.control-center .control-vpn-note,
+popover.panel.control-center .control-airplane-line {
   padding: 0 4px;
   font-size: 12px;
   color: rgba(255, 255, 255, 0.75);
 }
 
-popover.panel.control-center .control-vpn-prompt {
+popover.panel.control-center .control-vpn-prompt,
+popover.panel.control-center .control-airplane-page {
   padding: 0 4px 4px;
 }
 
 popover.panel.control-center button.control-vpn-cancel,
-popover.panel.control-center.frost button.control-vpn-cancel {
+popover.panel.control-center.frost button.control-vpn-cancel,
+popover.panel.control-center button.control-airplane-button,
+popover.panel.control-center.frost button.control-airplane-button {
   border: none;
   background-color: rgba(255, 255, 255, 0.1);
   background-image: none;
@@ -214,6 +219,8 @@ popover.panel.control-center.frost button.control-vpn-cancel {
 }
 
 popover.panel.control-center button.control-vpn-cancel:hover,
-popover.panel.control-center.frost button.control-vpn-cancel:hover {
+popover.panel.control-center.frost button.control-vpn-cancel:hover,
+popover.panel.control-center button.control-airplane-button:hover,
+popover.panel.control-center.frost button.control-airplane-button:hover {
   background-color: rgba(255, 255, 255, 0.16);
 }

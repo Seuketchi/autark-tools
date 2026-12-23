@@ -156,6 +156,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "autark-airplane"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "autark-archive"
 version = "0.0.0"
 dependencies = [
@@ -169,6 +176,7 @@ version = "0.0.0"
 dependencies = [
  "async-channel",
  "autark-accounts",
+ "autark-airplane",
  "autark-common",
  "autark-manor",
  "autark-vpn-helper",
@@ -178,6 +186,7 @@ dependencies = [
  "gtk4-layer-shell",
  "serde",
  "serde_json",
+ "tempfile",
  "zbus",
 ]
 
@@ -605,6 +614,7 @@ version = "0.0.0"
 dependencies = [
  "async-channel",
  "autark-accounts",
+ "autark-airplane",
  "autark-common",
  "autark-pkg",
  "autark-reclaim",
@@ -616,6 +626,7 @@ dependencies = [
  "pam-client",
  "serde",
  "serde_json",
+ "tempfile",
  "toml",
  "toml_edit",
  "zbus",
