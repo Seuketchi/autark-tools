@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use zbus::object_server::ObjectServer;
+use zbus::object_server::{ObjectServer, SignalEmitter};
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
@@ -22,6 +22,8 @@ pub struct Ring {
     pub confirms: bool,
     /// Whether that prompt was shown.
     pub prompted: bool,
+    /// Unlocking asks first, and the prompt is dismissed: it stays locked.
+    pub refuses: bool,
     /// While set, it takes no item: whoever files one waits.
     pub holds: bool,
     /// Whether someone is waiting so.
@@ -65,9 +67,13 @@ impl Service {
         )
     }
 
-    /// Unlocks at once, with no prompt.
+    /// Unlocks at once, with no prompt, unless `refuses`.
     fn unlock(&self, objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
-        self.0.lock().unwrap().locked = false;
+        let mut ring = self.0.lock().unwrap();
+        if ring.refuses {
+            return (vec![], path(PROMPT));
+        }
+        ring.locked = false;
         (objects, path("/"))
     }
 
@@ -89,14 +95,24 @@ enum Refusal {
 
 const PROMPT: &str = "/org/freedesktop/secrets/prompt/1";
 
-/// A prompt nobody answers.
+/// A prompt nobody answers, or with `refuses` one that is dismissed.
 struct Prompt(Shared);
 
 #[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
 impl Prompt {
-    fn prompt(&self, _window: String) {
-        self.0.lock().unwrap().prompted = true;
+    async fn prompt(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>, _window: String) {
+        let refuses = {
+            let mut ring = self.0.lock().unwrap();
+            ring.prompted = true;
+            ring.refuses
+        };
+        if refuses {
+            Self::completed(&emitter, true, Variant::from("")).await.unwrap();
+        }
     }
+
+    #[zbus(signal)]
+    async fn completed(emitter: &SignalEmitter<'_>, dismissed: bool, result: Variant<'_>) -> zbus::Result<()>;
 }
 
 struct Collection(Shared);

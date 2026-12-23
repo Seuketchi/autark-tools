@@ -611,8 +611,8 @@ fn a_tunnel_that_takes_every_lookup_over_a_remote_session_is_on_trial_too() {
 }
 
 /// Set once the lookup of the slow server has begun, and to let it end: a pair for each test that uses one.
-static LOOKING: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
-static FOUND: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static LOOKING: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+static FOUND: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 fn slow<const TEST: usize>(endpoint: &str) -> Result<SocketAddr, String> {
     if endpoint == "192.0.2.99:51820" {
@@ -645,6 +645,23 @@ fn a_tunnel_stopped_during_its_lookup_is_never_built() {
     assert_eq!(answer.join().unwrap(), Ok(()));
     assert_eq!(ended(&events), "");
     assert!(manager.idle() && fake.asked().is_empty(), "{}", fake.asked());
+    fake.nothing_left();
+}
+
+#[test]
+fn a_tunnel_stopped_during_a_lookup_that_fails_says_nothing() {
+    let fake = Fake::new();
+    fake.profile("far", &split().replace("192.0.2.7", "192.0.2.99"));
+    let fails = |endpoint: &str| slow::<2>(endpoint).and_then(|_| Err("no such name".to_owned()));
+    let (manager, events) = fake.manager_on(Host { resolve: fails, ..fake.host() });
+    manager.connect(fake.uid, &fake.home(), "far", ":1.1").unwrap();
+    let (answering, uid) = (manager.clone(), fake.uid);
+    let answer = std::thread::spawn(move || answering.answer(uid, "far", &keys(&[PRIVATE])));
+    until(&LOOKING[2]);
+    manager.disconnect(fake.uid, "far").unwrap();
+    FOUND[2].store(true, Ordering::SeqCst);
+    assert_eq!(answer.join().unwrap(), Ok(()));
+    assert_eq!(ended(&events), "");
     fake.nothing_left();
 }
 

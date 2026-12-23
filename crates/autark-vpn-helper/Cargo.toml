@@ -16,4 +16,5 @@ zbus = "6.0.0"
 zeroize = "1.9.1"
 
 [dev-dependencies]
+autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
 tempfile = "3.27.0"

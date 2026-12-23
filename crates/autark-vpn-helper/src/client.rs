@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 pub use crate::manager::State;
 use crate::manager::profiles_dir;
-use crate::{name, profile, wg_keys, wg_profile};
+use crate::{manager, name, profile, wg_keys, wg_profile};
 
 /// The bus name and the path the helper serves at.
 pub const NAME: &str = "org.autark.Vpn1";
@@ -300,6 +300,14 @@ impl Prompt {
     }
 }
 
+/// Whether the helper refused because the tunnel isn't asking any more: it was stopped, or answered elsewhere. There's
+/// nothing to say then, and nothing to stop.
+fn moved_on(error: &zbus::Error) -> bool {
+    let why = Failure::of(error).message().unwrap_or_default();
+    let why = why.trim_end_matches('.');
+    [manager::NOT_CONNECTED, manager::NOT_ASKING].iter().any(|said| why.ends_with(said))
+}
+
 /// Answers a WireGuard tunnel's question for its keys, from the keyring on `session`. With the keyring locked, what to
 /// ask the user instead; with no usable keys, the tunnel is stopped and why is said.
 pub async fn answer_from_keyring(
@@ -324,21 +332,57 @@ pub async fn answer_from_keyring(
                 .chain(keys.preshared.iter().flatten())
                 .map(|key| key.as_str())
                 .collect();
-            vpn.answer(name, &values)
-                .await
-                .map_err(|error| Failure::of(&error).message().unwrap_or_default())?;
-            Ok(None)
+            let Err(error) = vpn.answer(name, &values).await else {
+                return Ok(None);
+            };
+            if moved_on(&error) {
+                return Ok(None);
+            }
+            // Turned down: it would wait for an answer that never comes.
+            let _ = vpn.disconnect(name).await;
+            Err(Failure::of(&error).message().unwrap_or_default())
         }
         Err(why) if wg_keys::is_locked(&why) => {
             // Not for a tunnel that has been stopped meanwhile.
             let waiting = |(of, state): &(String, State)| of == name && *state == State::NeedsInput;
             Ok(listed(vpn).await.iter().any(waiting).then(|| Prompt::unlock(name)))
         }
-        Err(why) => {
-            // It would wait for an answer that never comes.
-            let _ = vpn.disconnect(name).await;
-            Err(sentence(&format!("Can't connect {name}: {why}")))
-        }
+        // It would wait for an answer that never comes.
+        Err(why) => match vpn.disconnect(name).await {
+            // Stopped while the keys were read.
+            Err(error) if moved_on(&error) => Ok(None),
+            _ => Err(sentence(&format!("Can't connect {name}: {why}"))),
+        },
+    }
+}
+
+/// What to say when the keyring didn't unlock, `why` being `autark_accounts::secrets::unlock`'s error: nothing when
+/// its prompt was dismissed.
+pub fn unlock_refusal(why: &str) -> Option<String> {
+    if why.contains("the keyring was not unlocked") {
+        return None;
+    }
+    // "the keyring: the keyring …" names it once.
+    let once = why.strip_prefix("the keyring: ").filter(|rest| rest.starts_with("the keyring"));
+    Some(once.unwrap_or(why).to_owned())
+}
+
+/// `answer_from_keyring` once `unlocked` says how asking for the keyring to be unlocked went. If it wasn't, the tunnel
+/// is stopped: it would wait for its keys forever.
+pub async fn answer_unlocked(
+    vpn: &VpnProxy<'_>,
+    session: &zbus::Connection,
+    home: &Path,
+    prompt: &Prompt,
+    unlocked: Result<(), String>,
+) -> Result<Option<Prompt>, String> {
+    let Err(why) = unlocked else {
+        return answer_from_keyring(vpn, session, home, prompt).await;
+    };
+    let _ = vpn.disconnect(&prompt.name).await;
+    match unlock_refusal(&why) {
+        Some(why) => Err(sentence(&format!("The VPN wasn't connected: {why}"))),
+        None => Ok(None),
     }
 }
 
@@ -349,6 +393,7 @@ pub fn is_wireguard_file(path: &Path) -> bool {
         .and_then(|file| file.take(wg_profile::MAX_BYTES).read_to_string(&mut text));
     read.is_ok()
         && text
+            .trim_start_matches('\u{feff}')
             .lines()
             .any(|line| line.split('#').next().unwrap_or_default().trim().eq_ignore_ascii_case("[interface]"))
 }
@@ -1062,6 +1107,15 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_unlock_says_nothing_and_the_keyring_is_named_once() {
+        assert_eq!(unlock_refusal("the keyring: the keyring was not unlocked"), None);
+        let said = unlock_refusal("the keyring: the keyring is gone");
+        assert_eq!(said.as_deref(), Some("the keyring is gone"));
+        let none = "the keyring: there is no default keyring; create one first";
+        assert_eq!(unlock_refusal(none).as_deref(), Some(none));
+    }
+
+    #[test]
     fn a_wireguard_file_is_told_from_an_openvpn_one() {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("x.conf");
@@ -1070,6 +1124,8 @@ mod tests {
             is_wireguard_file(&file)
         };
         assert!(is("# office\n\n [interface]  # mine\nAddress = 10.0.0.2\n"));
+        // As Windows editors save it, with a byte order mark.
+        assert!(is("\u{feff}[Interface]\nAddress = 10.0.0.2\n"));
         assert!(!is("client\nremote a 1\n# [Interface]\n"));
         assert!(!is("client\n<ca>\nTUlJ\n</ca>\n"));
         assert!(!is_wireguard_file(&folder.path().join("nothere.conf")));

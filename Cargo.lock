@@ -705,6 +705,7 @@ name = "autark-vpn-helper"
 version = "0.0.0"
 dependencies = [
  "async-io",
+ "autark-accounts",
  "blocking",
  "futures-util",
  "rustix",

@@ -8,7 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use autark_accounts::secrets;
@@ -187,7 +187,7 @@ impl Vpn {
                 }
                 self.states.borrow_mut().insert(name, (state, detail));
             }
-            Update::Asks(prompt) if prompt.ask() == Ask::Keys => self.answer_keys(prompt),
+            Update::Asks(prompt) if prompt.ask() == Ask::Keys => self.answer_keys(prompt, Ok(())),
             Update::Asks(prompt) => self.ask(prompt),
         }
         // Tunnels that aren't up any more go, so a new connect starts clean.
@@ -416,14 +416,7 @@ impl Vpn {
                 vpn.prompts.borrow_mut().remove(&prompt.name);
                 if prompt.ask() == Ask::Unlock {
                     let prompt = prompt.clone();
-                    vpn.unlock(move |vpn, unlocked| match unlocked {
-                        Ok(()) => vpn.answer_keys(prompt),
-                        Err(why) => {
-                            // In this order: flipping the switch clears the message.
-                            vpn.flip(prompt.name, false);
-                            vpn.say(Some(format!("The VPN wasn't connected: {why}.")));
-                        }
-                    });
+                    vpn.unlock(move |vpn, unlocked| vpn.answer_keys(prompt, unlocked));
                     return Ok(());
                 }
                 let name = prompt.name.clone();
@@ -468,14 +461,14 @@ impl Vpn {
     }
 
     /// Answers a WireGuard tunnel's question for its keys from the keyring, asking for it to be unlocked if need be.
-    fn answer_keys(self: &Rc<Self>, prompt: Prompt) {
+    fn answer_keys(self: &Rc<Self>, prompt: Prompt, unlocked: Result<(), String>) {
         let Some(proxy) = self.proxy.borrow().clone() else {
             return;
         };
         let vpn = self.clone();
         glib::spawn_future_local(async move {
             let answered = match zbus::Connection::session().await {
-                Ok(session) => client::answer_from_keyring(&proxy, &session, &vpn.home, &prompt).await,
+                Ok(session) => client::answer_unlocked(&proxy, &session, &vpn.home, &prompt, unlocked).await,
                 Err(error) => {
                     let _ = proxy.disconnect(&prompt.name).await;
                     Err(format!("The keyring can't be reached: {error}."))
@@ -515,7 +508,10 @@ impl Vpn {
                 if let (Some(vpn), Some(then)) = (weak.upgrade(), then.take()) {
                     vpn.unlock(move |vpn, unlocked| match unlocked {
                         Ok(()) => then(vpn),
-                        Err(why) => vpn.say(Some(format!("Nothing was changed: {why}."))),
+                        Err(why) => {
+                            let why = client::unlock_refusal(&why);
+                            vpn.say(why.map(|why| format!("Nothing was changed: {why}.")));
+                        }
                     });
                 }
                 Ok(())
@@ -555,12 +551,7 @@ impl Vpn {
 
     fn offer_delete(self: &Rc<Self>, imported: WireguardImport) {
         let weak = Rc::downgrade(self);
-        let body = format!(
-            "{} is imported, and its keys are in your keyring. {} still holds them as plain text. Deleting it removes \
-             the file; copies elsewhere, in backups or on the disk, may remain.",
-            imported.name,
-            imported.original.display()
-        );
+        let body = delete_question(&imported.name, &imported.original);
         privileged::confirm(&self.page, "Delete the original file?", &body, "Delete", move || {
             if let Some(vpn) = weak.upgrade() {
                 vpn.say(imported.delete_original().err());
@@ -710,6 +701,15 @@ impl Vpn {
             },
         );
     }
+}
+
+/// What deleting the file a profile was imported from asks first.
+fn delete_question(name: &str, original: &Path) -> String {
+    format!(
+        "{name} is imported, and its keys are in your keyring. {} still holds them as plain text. Deleting it removes \
+         the file; copies elsewhere, in backups or on the disk, may remain. This can't be undone.",
+        original.display()
+    )
 }
 
 /// A small modal form: `fields` are (label, hidden), `buttons` the words that go on and give up. `submit` gets what was
@@ -876,6 +876,14 @@ mod tests {
         assert!(vpn.prompts.borrow().contains_key("lab"));
         vpn.heard(moved(State::Disconnecting));
         assert!(!vpn.prompts.borrow().contains_key("lab"));
+    }
+
+    #[test]
+    fn deleting_the_original_says_it_cant_be_undone() {
+        let body = delete_question("lab", Path::new("/home/a/lab.conf"));
+        assert!(body.contains("This can't be undone.") && body.contains("/home/a/lab.conf"), "{body}");
+        // Nor is the key promised to be gone for good.
+        assert!(body.contains("may remain"), "{body}");
     }
 
     #[test]

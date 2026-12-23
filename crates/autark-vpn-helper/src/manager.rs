@@ -20,6 +20,10 @@ use crate::wg_keys::Keys;
 use crate::wg_profile::{self, Conf, Key, Preshared};
 use crate::{name, profile, trust, wg_net};
 
+/// What a call for a tunnel that isn't there, or has nothing to answer, is refused with; the client goes by these.
+pub(crate) const NOT_CONNECTED: &str = "isn't connected";
+pub(crate) const NOT_ASKING: &str = "isn't asking for anything";
+
 /// Where things are; `Config::system()` in the helper, somewhere else in a test.
 #[derive(Clone)]
 pub struct Config {
@@ -326,7 +330,7 @@ impl Manager {
             .get(profile_name)
             .filter(|tunnel| tunnel.uid == uid)
             .cloned()
-            .ok_or_else(|| format!("{profile_name} isn't connected"))
+            .ok_or_else(|| format!("{profile_name} {NOT_CONNECTED}"))
     }
 
     /// Starts `profile_name` from `uid`'s profiles in `home`. What the tunnel asks for goes to `listener`; asked
@@ -470,7 +474,7 @@ impl Manager {
             state,
             detail,
         };
-        let nothing_asked = || format!("{profile_name} isn't asking for anything");
+        let nothing_asked = || format!("{profile_name} {NOT_ASKING}");
         let (conf, table, keys) = {
             let mut inner = tunnel.inner.lock().unwrap();
             let now = inner.state;
@@ -510,7 +514,8 @@ impl Manager {
                 _ => String::new(),
             };
             self.emit(vec![state(State::Disconnected, detail)]);
-            return built.map(drop);
+            // Stopped by its owner: whatever else went wrong is nothing to tell them.
+            return if stopping { Ok(()) } else { built.map(drop) };
         }
         // A peer that never answers would leave all traffic, or every lookup, with nowhere to go.
         if (wg_net::is_full(&conf) || !conf.dns.is_empty()) && wg_net::remote(&host.proc_net) {
@@ -908,7 +913,7 @@ impl Manager {
         let pending = inner
             .pending
             .take()
-            .ok_or_else(|| format!("{profile_name} isn't asking for anything"))?;
+            .ok_or_else(|| format!("{profile_name} {NOT_ASKING}"))?;
         let lines = match mgmt::answer(&pending, inner.saved.as_ref(), values) {
             Ok(lines) => lines,
             Err(error) => {

@@ -103,21 +103,21 @@ impl Hub {
                 }
                 self.tunnels.set(moved(self.tunnels.get(), &name, state));
             }
-            Update::Asks(prompt) if prompt.ask() == Ask::Keys => self.answer_keys(prompt),
+            Update::Asks(prompt) if prompt.ask() == Ask::Keys => self.answer_keys(prompt, Ok(())),
             Update::Asks(prompt) => self.prompt.set(Some(prompt)),
         }
     }
 
     /// Answers a WireGuard tunnel's question for its keys from the keyring; if it's locked, the panel asks for it to be
-    /// unlocked.
-    fn answer_keys(self: &Rc<Self>, prompt: Prompt) {
+    /// unlocked. `unlocked` says how that went, when it was asked for.
+    fn answer_keys(self: &Rc<Self>, prompt: Prompt, unlocked: Result<(), String>) {
         let Some(proxy) = self.proxy.borrow().clone() else {
             return;
         };
         let hub = self.clone();
         glib::spawn_future_local(async move {
             let answered = match zbus::Connection::session().await {
-                Ok(session) => client::answer_from_keyring(&proxy, &session, &home(), &prompt).await,
+                Ok(session) => client::answer_unlocked(&proxy, &session, &home(), &prompt, unlocked).await,
                 Err(error) => {
                     let _ = proxy.disconnect(&prompt.name).await;
                     Err(format!("The keyring can't be reached: {error}."))
@@ -139,16 +139,7 @@ impl Hub {
                 Ok(session) => secrets::unlock(&session).await,
                 Err(error) => Err(error.to_string()),
             };
-            match unlocked {
-                Ok(()) => hub.answer_keys(prompt),
-                Err(why) => {
-                    let proxy = hub.proxy.borrow().clone();
-                    if let Some(proxy) = proxy {
-                        let _ = proxy.disconnect(&prompt.name).await;
-                    }
-                    hub.failed.set(Some(format!("The VPN wasn't connected: {why}.")));
-                }
-            }
+            hub.answer_keys(prompt, unlocked);
         });
     }
 
@@ -515,7 +506,8 @@ impl VpnTile {
         let cancel = gtk::Button::with_label(give_up);
         cancel.add_css_class("control-vpn-cancel");
         let connect = gtk::Button::with_label(go);
-        connect.add_css_class("join");
+        // Bright, but never to keep a tunnel: that would ask for the click.
+        connect.add_css_class(if prompt.ask() == Ask::Keep { "control-vpn-cancel" } else { "join" });
         buttons.append(&cancel);
         buttons.append(&connect);
         self.page.append(&buttons);
@@ -728,6 +720,11 @@ mod tests {
         // Where the focus goes: not on the button that keeps it.
         let first = tile.build_prompt(&asked("keep", &[])).and_downcast::<gtk::Button>();
         assert_eq!(first.and_then(|button| button.label()).as_deref(), Some("Disconnect"));
+        // And keeping it isn't what the eye is drawn to: a bright button asks to be clicked.
+        let keep = tile.page.last_child().and_then(|buttons| buttons.last_child());
+        let keep = keep.and_downcast::<gtk::Button>().expect("the second button");
+        assert_eq!(keep.label().as_deref(), Some("Keep connected"));
+        assert!(!keep.has_css_class("join"), "{:?}", keep.css_classes());
         // A long question wraps, rather than stretching the panel across the screen.
         let mut long = asked("keep", &[]);
         long.prompt = "All traffic now goes through this VPN, and someone is connected to this computer remotely. \

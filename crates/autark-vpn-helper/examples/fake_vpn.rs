@@ -3,11 +3,11 @@
 //! are built by tests/fake_networkctl.sh in a folder of its own: no interface is made and nothing is sent. Settings
 //! and the bar look for it there when `AUTARK_VPN_BUS=session`.
 //!
-//!   fake_vpn --private-bus [connected] [locked] [keyless] [remote]
+//!   fake_vpn --private-bus [connected] [locked] [refuses] [keyless] [remote]
 //!
 //! It also stands in for the keyring (tests/common/secrets.rs), with keys filed for each WireGuard profile: `locked`
-//! has it locked until it's asked to unlock, `keyless` files nothing. `remote` has someone connected over SSH, so a
-//! tunnel that takes all traffic is on trial.
+//! has it locked until it's asked to unlock, `refuses` has that prompt dismissed, `keyless` files nothing. `remote`
+//! has someone connected over SSH, so a tunnel that takes all traffic is on trial.
 //!
 //! `connected` connects the first profile at the start, answering its code itself, so a shot can begin with a tunnel
 //! up (the look harness passes it for `FAKES=vpn-connected`).
@@ -312,7 +312,11 @@ fn main() {
         {
             eprintln!("fake_vpn: the keys weren't filed: {error}");
         }
-        ring.lock().unwrap().locked = asked("locked");
+        {
+            let mut ring = ring.lock().unwrap();
+            ring.locked = asked("locked");
+            ring.refuses = asked("refuses");
+        }
         connection.request_name(NAME).await?;
         let signalling = connection.clone();
         let signalled = manager.clone();

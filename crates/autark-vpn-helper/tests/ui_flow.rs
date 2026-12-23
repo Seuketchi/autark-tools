@@ -333,6 +333,11 @@ impl Gui {
         async_io::block_on(client::answer_from_keyring(&self.vpn, &self.connection, &self.bus.home(), prompt))
     }
 
+    fn answer_unlocked(&self, prompt: &Prompt, unlocked: Result<(), String>) -> Result<Option<Prompt>, String> {
+        let home = self.bus.home();
+        async_io::block_on(client::answer_unlocked(&self.vpn, &self.connection, &home, prompt, unlocked))
+    }
+
     fn state(&self) -> String {
         let listed = call(self.vpn.list()).unwrap();
         listed.into_iter().find(|(name, ..)| name == "lab").unwrap().1
@@ -369,11 +374,63 @@ fn a_locked_keyring_is_asked_to_unlock_before_the_keys_are_given() {
 }
 
 #[test]
+fn a_dismissed_unlock_drops_the_tunnel_and_says_nothing() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &["locked", "refuses"]);
+    let locked = gui.answer_from_keyring(&prompt).unwrap().expect("something to ask");
+    let unlocked = async_io::block_on(autark_accounts::secrets::unlock(&gui.connection));
+    assert!(unlocked.is_err(), "{unlocked:?}");
+    assert_eq!(gui.answer_unlocked(&locked, unlocked), Ok(None));
+    wait_for(&gui.updates, "disconnected", one("lab", State::Disconnected));
+}
+
+#[test]
+fn a_failed_unlock_drops_the_tunnel_and_says_why() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &["locked"]);
+    let locked = gui.answer_from_keyring(&prompt).unwrap().expect("something to ask");
+    let why = "the keyring: there is no default keyring; create one first".to_owned();
+    assert_eq!(
+        gui.answer_unlocked(&locked, Err(why)),
+        Err("The VPN wasn't connected: the keyring: there is no default keyring; create one first.".to_owned())
+    );
+    wait_for(&gui.updates, "disconnected", one("lab", State::Disconnected));
+}
+
+#[test]
 fn a_tunnel_whose_key_isnt_in_the_keyring_is_dropped_and_said_why() {
     let (gui, prompt) = Gui::connecting("10.1.0.0/16", &["keyless"]);
     let why = gui.answer_from_keyring(&prompt).unwrap_err();
     assert!(why.contains("private key") && why.ends_with('.'), "{why}");
     wait_for(&gui.updates, "disconnected", one("lab", State::Disconnected));
+}
+
+#[test]
+fn keys_the_helper_turns_down_drop_the_tunnel() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &[]);
+    // As read now, the profile gives one key fewer than the helper asked for.
+    let file = gui.bus.home().join(".config/wireguard/lab/lab.conf");
+    let text = std::fs::read_to_string(&file).unwrap().replace("PresharedKey = (keyring)\n", "");
+    std::fs::write(&file, text).unwrap();
+    let why = gui.answer_from_keyring(&prompt).unwrap_err();
+    assert!(why.ends_with('.'), "{why}");
+    wait_for(&gui.updates, "disconnected", one("lab", State::Disconnected));
+}
+
+#[test]
+fn a_tunnel_stopped_while_its_keys_are_read_is_left_quietly() {
+    for fake in [&[][..], &["keyless"]] {
+        let (gui, prompt) = Gui::connecting("10.1.0.0/16", fake);
+        call(gui.vpn.disconnect("lab")).unwrap();
+        assert_eq!(gui.answer_from_keyring(&prompt), Ok(None), "{fake:?}");
+    }
+}
+
+#[test]
+fn a_question_already_answered_leaves_its_tunnel_alone() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &[]);
+    assert_eq!(gui.answer_from_keyring(&prompt), Ok(None));
+    assert_eq!(gui.answer_from_keyring(&prompt), Ok(None));
+    wait_for(&gui.updates, "connected", one("lab", State::Connected));
+    assert_eq!(gui.state(), "connected");
 }
 
 #[test]
