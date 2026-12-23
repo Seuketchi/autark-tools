@@ -13,17 +13,26 @@ window.terminal-window:not(.frost) .titlebar {
   box-shadow: none;
 }
 
-/* 38 px with its line, as Frost's compact header is. */
+/* 38 px with its line, as Frost's compact header is. The title bar's and the tabs' colours are the body's, which
+   colors.rs writes, as are the status bar's and the lines' between panes. */
 window:not(.frost) .terminal-titlebar {
   min-height: 37px;
-  padding: 0 8px 0 14px;
+  padding: 0 8px;
   border-bottom: 1px solid alpha(@text, 0.06);
+}
+
+/* The bar's two sides are padded alike, so that its title is in the window's middle; the strip brings its own space. */
+window:not(.frost) .tabstrip {
+  margin-left: 6px;
+}
+
+window.terminal-window.frost .app-header.terminal-titlebar {
+  padding: 0 8px;
 }
 
 .terminal-titlebar .window-title {
   font-size: 13px;
   font-weight: 500;
-  color: @heading;
 }
 
 /* The tabs, in the title bar: the current one a filled pill. The margin keeps some bar to drag the window by when
@@ -36,17 +45,6 @@ window.terminal-window .tabstrip .tab {
   min-height: 26px;
   padding: 0 3px 0 12px;
   border-radius: 999px;
-  color: @text2;
-}
-
-window.terminal-window .tabstrip .tab:hover {
-  background-color: alpha(@text, 0.06);
-  color: @text;
-}
-
-window.terminal-window .tabstrip .tab.active {
-  background-color: alpha(@text, 0.12);
-  color: @text;
 }
 
 window.terminal-window .tabstrip button {
@@ -60,18 +58,9 @@ window.terminal-window .tabstrip button {
   color: inherit;
 }
 
-window.terminal-window .tabstrip button:hover {
-  background-color: alpha(@text, 0.1);
-}
-
 window.terminal-window .tabstrip button.tab-add {
   min-width: 26px;
   min-height: 26px;
-  color: @text2;
-}
-
-window.terminal-window .tabstrip button.tab-add:hover {
-  color: @text;
 }
 
 vte-terminal.autark-terminal {
@@ -147,28 +136,9 @@ window.terminal-window .status-bar {
   padding: 3px 14px 4px;
   border-top: 1px solid alpha(@text, 0.06);
   font-size: 12px;
-  color: @text2;
 }
 
-window.terminal-window .status-bar .failed {
-  color: @danger;
-}
-
-/* Frost: the header is the app sheet's, on the terminal's own window colour (so a scheme of its own shows in it). */
-window.terminal-window.frost .app-header {
-  background-color: transparent;
-}
-
-/* While the body lets the desktop through, the window has no fill of its own, and the title bar brings one. It stays
-   last: the rules that clear the bar weigh the same. */
+/* While the body lets the desktop through, the window has no fill of its own; its bars have one all along. */
 window.terminal-window.translucent {
   background-color: transparent;
-}
-
-window.terminal-window.translucent .terminal-titlebar {
-  background-color: @sidebar;
-}
-
-window.terminal-window.translucent .status-bar {
-  background-color: @sidebar;
 }

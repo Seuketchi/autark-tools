@@ -2,7 +2,10 @@
 //!
 //! ```toml
 //! scheme = "follow"      # "follow" the desktop's light or dark, or force "light" or "dark" for the terminal's body
-//! preset = "warm"        # the sixteen colours: "warm", "vivid" or "cool", each with a light and a dark set
+//! preset = "warm"        # the sixteen colours: "warm", "vivid", "cool" or "iterm2", each with a light and a dark set;
+//!                        # "iterm2" also has iTerm2's black (or white) body, text and cursor, in place of the theme's
+//! tabs = "auto"          # the tab strip in the title bar: "auto" for two tabs or more (one has its title there), or
+//!                        # "always"
 //! opacity = 1.0          # 0.5 to 1.0; below 1.0 the desktop shows through the body, unless blur is off (in theme.toml, or
 //!                        # Wayfire's plugin not on) or contrast on
 //! font = "Geist Mono"
@@ -43,11 +46,28 @@ pub enum Cursor {
     Underline,
 }
 
+/// `tabs` in `terminal.toml`: when the title bar has the strip of tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShowTabs {
+    #[default]
+    Auto,
+    Always,
+}
+
+impl ShowTabs {
+    /// Whether the strip is up in a window of `pages` tabs.
+    pub fn strip_up(self, pages: u32) -> bool {
+        self == Self::Always || pages > 1
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub scheme: Scheme,
     pub preset: Preset,
+    pub tabs: ShowTabs,
     pub opacity: f64,
     pub font: String,
     pub font_size: f64,
@@ -67,6 +87,7 @@ impl Default for Config {
         Self {
             scheme: Scheme::Follow,
             preset: Preset::default(),
+            tabs: ShowTabs::Auto,
             opacity: 1.0,
             font: "Geist Mono".to_owned(),
             font_size: 13.0,
@@ -177,9 +198,30 @@ mod tests {
             ("warm", Preset::Warm),
             ("vivid", Preset::Vivid),
             ("cool", Preset::Cool),
+            ("iterm2", Preset::Iterm2),
         ] {
             let map = MapDeserializer::<_, Error>::new([("preset", name)].into_iter());
             assert_eq!(Config::deserialize(map).expect("a config").preset, preset);
+        }
+    }
+
+    #[test]
+    fn the_tab_strip_is_for_several_tabs_unless_asked_to_stay() {
+        assert_eq!(Config::default().tabs, ShowTabs::Auto);
+        for (name, tabs) in [("auto", ShowTabs::Auto), ("always", ShowTabs::Always)] {
+            let map = MapDeserializer::<_, Error>::new([("tabs", name)].into_iter());
+            assert_eq!(Config::deserialize(map).expect("a config").tabs, tabs);
+        }
+        let map = MapDeserializer::<_, Error>::new([("tabs", "never")].into_iter());
+        assert!(Config::deserialize(map).is_err());
+        // Up with several tabs; with one only when asked.
+        for (pages, tabs, up) in [
+            (1, ShowTabs::Auto, false),
+            (2, ShowTabs::Auto, true),
+            (1, ShowTabs::Always, true),
+            (2, ShowTabs::Always, true),
+        ] {
+            assert_eq!(tabs.strip_up(pages), up, "{tabs:?} with {pages}");
         }
     }
 }

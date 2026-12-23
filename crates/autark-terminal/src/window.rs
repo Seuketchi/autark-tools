@@ -9,6 +9,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use vte::{Terminal, TerminalExt};
 
+use autark_common::app::HeaderRow;
 use autark_common::theme::{self, Look};
 
 use crate::config::{self, Config, Scheme};
@@ -32,7 +33,7 @@ pub struct Window {
     /// The tabs' pages; the title bar's strip shows their tabs.
     notebook: gtk::Notebook,
     tabs: Rc<Tabs>,
-    /// The window's title in the title bar, up while there is one tab and no strip.
+    /// The window's title in the middle of the title bar, up while there is no strip.
     heading: gtk::Label,
     find: Rc<Find>,
     status: Rc<Status>,
@@ -96,7 +97,8 @@ impl Window {
             .build();
         window.add_css_class("terminal-window");
 
-        // When the terminal's own scheme (terminal.toml) isn't the desktop's, the window's chrome follows the terminal, not the desktop.
+        // The title and status bars and the lines between panes are in the body's colours; and when the terminal's own scheme
+        // (terminal.toml) isn't the desktop's, the rest of the window's chrome follows the terminal, not the desktop.
         let chrome = gtk::CssProvider::new();
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
@@ -114,14 +116,10 @@ impl Window {
                 colors::mark_translucent(&window, look, config);
                 if config.scheme == Scheme::Follow {
                     window.remove_css_class("scheme-override");
-                    chrome.load_from_string("");
                 } else {
                     window.add_css_class("scheme-override");
-                    chrome.load_from_string(&colors::chrome_css(
-                        &colors::scheme(look, config).0,
-                        look.theme.dots(),
-                    ));
                 }
+                chrome.load_from_string(&colors::chrome_css(look, config));
                 true
             })
         };
@@ -137,7 +135,8 @@ impl Window {
             move |config| restyle(&theme::look(), config)
         });
 
-        // The title bar: the tabs, or with only one the window's title, which the shell changes as it goes.
+        // The title bar: the tabs, or with only one (unless terminal.toml keeps the strip up) the window's title, which the
+        // shell changes as it goes.
         autark_common::app::adopt(&window);
         let top = autark_common::app::Header::new("Terminal")
             .compact()
@@ -145,6 +144,7 @@ impl Window {
             .start(&tabs.strip)
             .install(&window);
         top.title.add_css_class("window-title");
+        centre_title(&top);
         window
             .bind_property("title", &top.title, "label")
             .sync_create()
@@ -190,11 +190,11 @@ impl Window {
         });
         this.notebook.connect_page_added({
             let this = this.clone();
-            move |_, _, _| this.show_tabs_if_several()
+            move |_, _, _| this.show_tabs()
         });
         this.notebook.connect_page_removed({
             let this = this.clone();
-            move |_, _, _| this.show_tabs_if_several()
+            move |_, _, _| this.show_tabs()
         });
         this.notebook.connect_switch_page({
             let this = this.clone();
@@ -232,7 +232,11 @@ impl Window {
             move |_| this.paste_held()
         });
         this.shortcuts();
-        this.show_tabs_if_several();
+        config::on_change({
+            let this = Rc::downgrade(&this);
+            move |_| this.upgrade().inspect(|this| this.show_tabs()).is_some()
+        });
+        this.show_tabs();
         this.new_tab(folder, command);
         this
     }
@@ -430,10 +434,11 @@ impl Window {
         self.current().and_then(|terminal| tab::folder(&terminal))
     }
 
-    fn show_tabs_if_several(&self) {
-        let several = self.notebook.n_pages() > 1;
-        self.tabs.strip.set_visible(several);
-        self.heading.set_visible(!several);
+    /// The strip of tabs when there are several, or with one when `terminal.toml` asks for it; else the one tab's title.
+    fn show_tabs(&self) {
+        let up = config::current().tabs.strip_up(self.notebook.n_pages());
+        self.tabs.strip.set_visible(up);
+        self.heading.set_visible(!up);
     }
 
     /// The tab's name, and the window's while the tab is up, are its current pane's.
@@ -727,6 +732,27 @@ impl Window {
             }
         }
     }
+}
+
+/// What the title leaves free at each side of the bar: the window's buttons are at one of them, at either, and the title
+/// is in the middle of the whole bar, not of what they leave of it.
+const TITLE_SIDE: i32 = 110;
+
+/// Takes the header's title out of its row, where it starts, and lays it over the middle of the bar.
+fn centre_title(header: &HeaderRow) {
+    let title = &header.title;
+    let row = header.handle.child();
+    title.unparent();
+    header.handle.set_child(None::<&gtk::Widget>);
+    let over = gtk::Overlay::new();
+    over.set_child(row.as_ref());
+    title.set_halign(gtk::Align::Center);
+    title.set_margin_start(TITLE_SIDE);
+    title.set_margin_end(TITLE_SIDE);
+    // The bar under it is what is dragged.
+    title.set_can_target(false);
+    over.add_overlay(title);
+    header.handle.set_child(Some(&over));
 }
 
 /// What is running in these panes that closing them would end, by name.
@@ -1024,11 +1050,10 @@ pub(crate) mod tests {
             let palette = colors::scheme(&look, &config).0;
             if scheme == Scheme::Follow {
                 window.window.remove_css_class("scheme-override");
-                chrome.load_from_string("");
             } else {
                 window.window.add_css_class("scheme-override");
-                chrome.load_from_string(&colors::chrome_css(&palette, look.theme.dots()));
             }
+            chrome.load_from_string(&colors::chrome_css(&look, &config));
             for terminal in [&first, &second] {
                 colors::apply(terminal, &look, &config);
             }
@@ -1179,6 +1204,166 @@ pub(crate) mod tests {
         close.emit_clicked();
         assert_eq!(strip(&window).len(), 1);
         assert!(!window.tabs.strip.is_visible() && window.heading.is_visible());
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    /// The widgets under `widget`, itself among them.
+    fn all_under(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![widget.clone()];
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            found.extend(all_under(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn one_tabs_title_is_centred_in_the_window_and_clear_of_its_buttons() {
+        autark_common::app::install(include_str!("terminal.css"));
+        let window = Window::new(&app(), None, None);
+        window.window.present();
+        let terminal = window.current().expect("a tab");
+        until("the shell starts", || shell(&window).is_some());
+        settled();
+        let bar = window
+            .heading
+            .ancestor(gtk::WindowHandle::static_type())
+            .expect("in the title bar");
+        for name in ["vim", &"a long title ".repeat(30)] {
+            terminal.feed(format!("\x1b]0;{name}\x07").as_bytes());
+            settled();
+            let heading = window.heading.compute_bounds(&bar).expect("laid out");
+            let middle = heading.x() + heading.width() / 2.0;
+            assert!(
+                (middle - bar.width() as f32 / 2.0).abs() <= 1.0,
+                "{name}: the title's middle is at {middle} of {}",
+                bar.width()
+            );
+            let buttons: Vec<_> = all_under(&bar)
+                .into_iter()
+                .filter(|widget| widget.is::<gtk::WindowControls>() && widget.is_visible())
+                .filter_map(|widget| widget.compute_bounds(&bar))
+                .filter(|bounds| bounds.width() > 0.0)
+                .collect();
+            assert!(!buttons.is_empty(), "no window buttons");
+            for buttons in buttons {
+                assert!(
+                    heading.x() >= buttons.x() + buttons.width()
+                        || heading.x() + heading.width() <= buttons.x(),
+                    "{name}: the title is under the window's buttons"
+                );
+            }
+        }
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    /// The sealed session's `terminal.toml`, for a test to write.
+    fn terminal_toml() -> std::path::PathBuf {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "this writes terminal.toml, so it runs only in the sealed session, not with HOME={home:?}"
+        );
+        let file = glib::user_config_dir().join("autark/terminal.toml");
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("made");
+        file
+    }
+
+    /// Painted as they are in the window, under the body's colours: not the desktop's.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_status_bar_and_the_line_between_panes_are_painted_in_the_bodys_colours() {
+        let file = terminal_toml();
+        autark_common::app::install(include_str!("terminal.css"));
+        let (window, first, second) = two_panes(&app());
+        std::fs::write(
+            &file,
+            "preset = \"iterm2\"\nscheme = \"dark\"\nstatus_bar = true\n",
+        )
+        .expect("written");
+        until("the status bar is up", || window.status.bar.is_visible());
+        settled();
+        // The colour the window's own rules give the line.
+        let css = colors::chrome_css(&theme::look(), &config::current());
+        let line = css
+            .lines()
+            .find(|line| line.contains("separator"))
+            .and_then(|line| line.split_once("background-color: #"))
+            .and_then(|(_, rest)| rest.get(..6))
+            .map(|hex| {
+                let part = |at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex");
+                [part(4), part(2), part(0), 255]
+            })
+            .expect("a rule for the lines between panes");
+        let pixel = |x: f32, y: f32| {
+            let (pixels, stride) = rendered(&window.window);
+            let at = (y as usize * stride + x as usize) * 4;
+            pixels[at..at + 4].to_vec()
+        };
+        let bounds = |widget: &gtk::Widget| {
+            widget
+                .compute_bounds(&window.window)
+                .expect("in the window")
+        };
+        let status = bounds(window.status.bar.upcast_ref());
+        // Under its text, clear of the window's corners.
+        assert_eq!(
+            pixel(status.x() + status.width() / 2.0, status.y() + 2.0),
+            [0, 0, 0, 255],
+            "the status bar"
+        );
+        let (left, right) = (bounds(first.upcast_ref()), bounds(second.upcast_ref()));
+        let between = left.x() + left.width();
+        assert!(between < right.x(), "a line between the panes");
+        assert_eq!(
+            pixel(between, left.y() + left.height() / 2.0),
+            line,
+            "the line between the panes"
+        );
+        std::fs::remove_file(file).expect("tidied");
+        settled();
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    /// The title bar is as `terminal.toml` has it, as it's saved: the strip stays up with one tab when asked, and the bar
+    /// is painted in the body's colour.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_title_bar_follows_terminal_toml() {
+        let file = terminal_toml();
+        autark_common::app::install(include_str!("terminal.css"));
+        let window = Window::new(&app(), None, None);
+        window.window.present();
+        until("the shell starts", || shell(&window).is_some());
+        settled();
+        let strip_up = || window.tabs.strip.is_visible() && !window.heading.is_visible();
+        let title_up = || !window.tabs.strip.is_visible() && window.heading.is_visible();
+        assert!(title_up());
+
+        std::fs::write(
+            &file,
+            "tabs = \"always\"\npreset = \"iterm2\"\nscheme = \"dark\"\n",
+        )
+        .expect("written");
+        until("the strip is up", strip_up);
+        assert_eq!(strip(&window).len(), 1);
+        // The bar's fill, over the strip and the title: black, as iterm2's dark body is.
+        until("the bar is black", || {
+            settled();
+            let (pixels, stride) = rendered(&window.window);
+            let at = (3 * stride + stride / 2) * 4;
+            pixels[at..at + 4] == [0, 0, 0, 255]
+        });
+
+        std::fs::write(&file, "tabs = \"auto\"\n").expect("written");
+        until("the title is back", title_up);
+        std::fs::remove_file(file).expect("tidied");
+        settled();
         window.closing.set(true);
         window.window.close();
     }
