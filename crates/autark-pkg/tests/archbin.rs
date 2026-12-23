@@ -63,6 +63,215 @@ impl Runner {
     }
 }
 
+/// `autark-pkg` on a system folder that has Autark's pacman, with a `bwrap` that plays Arch: `repo/<name>/` is a
+/// package (its `version`, `depends` and `files/`), and every command pacman gets is written to `log`.
+struct System {
+    dir: PathBuf,
+    root: PathBuf,
+}
+
+const FAKE_BWRAP: &str = r#"#!/bin/bash
+set -eu
+ARCHDIR=/var/lib/autark/arch
+arch= net=on keyring=ro
+all=("$@")
+for ((i = 0; i < ${#all[@]}; i++)); do
+  case ${all[i]} in
+    --unshare-net) net=off ;;
+    --bind)
+      [ "${all[i+2]}" != $ARCHDIR ] || arch=${all[i+1]}
+      [ "${all[i+2]}" != $ARCHDIR/gnupg ] || keyring=rw ;;
+    LANG=C.UTF-8) cmd=("${all[@]:i+1}"); break ;;
+  esac
+done
+echo "$net $keyring ${cmd[*]}" >>"$FAKE/log"
+case ${cmd[0]} in
+  pacman-key) [ "${cmd[1]}" != --init ] || : >"$arch/gnupg/pubring.gpg"; exit 0 ;;
+  find) args=(); for a in "${cmd[@]:1}"; do args+=("${a/#$ARCHDIR/$arch}"); done; exec find "${args[@]}" ;;
+esac
+[ "${cmd[0]}" = pacman ] || { echo "unknown command ${cmd[*]}" >&2; exit 1; }
+op=${cmd[1]} names=()
+for a in "${cmd[@]:2}"; do [[ $a == -* || $a == %f ]] || names+=("$a"); done
+db=$arch/db/fake
+mkdir -p "$db"
+repo() { [ -d "$FAKE/repo/$1" ] || { echo "error: target not found: $1" >&2; exit 1; }; echo "$FAKE/repo/$1"; }
+version() { local dir; dir=$(repo "$1"); cat "$dir/version"; }
+file() { local v; v=$(version "$1"); echo "$1-$v-x86_64.pkg.tar.zst"; }
+deps() { cat "$FAKE/repo/$1/depends" 2>/dev/null || true; }
+installed() { ls "$db" | grep -v '\.files$' || true; }
+download() {
+  local dir; dir=$(repo "$1")
+  [ ! -e "$dir/untrusted" ] || { echo "error: $1: signature is unknown trust; invalid or corrupted package" >&2; exit 1; }
+  (cd "$dir/files" && bsdtar --zstd -cf "$arch/cache/$(file "$1")" *)
+  local d; for d in $(deps "$1"); do download "$d"; done
+}
+take() { [ ! -e "$db/$1.files" ] || while read -r f; do rm -f "$arch/root/$f"; done <"$db/$1.files"; rm -f "$db/$1" "$db/$1.files"; }
+unpack() {
+  local dir; dir=$(repo "$1")
+  take "$1"
+  bsdtar -xpf "$arch/cache/$(file "$1")" -C "$arch/root"
+  version "$1" >"$db/$1"
+  (cd "$dir/files" && find . ! -type d | sed 's|^\./||') >"$db/$1.files"
+  local d; for d in $(deps "$1"); do [ -e "$db/$d" ] || unpack "$d"; done
+}
+outdated() { local n; for n in $(installed); do [ "$(cat "$db/$n")" = "$(version "$n")" ] || echo "$n"; done; }
+case $op in
+  -Sy) ;;
+  -Si) v=$(version "${names[0]}"); printf 'Repository      : extra\nName            : %s\nVersion         : %s\n' "${names[0]}" "$v" ;;
+  -Syuw) for n in "${names[@]}" $(outdated); do download "$n"; done ;;
+  -Sddp) file "${names[0]}" ;;
+  -Su) for n in $(outdated) "${names[@]}"; do unpack "$n"; done ;;
+  -Q) [ -e "$db/${names[0]}" ] || exit 1; echo "${names[0]} $(cat "$db/${names[0]}")" ;;
+  -Qlq) sed "s|^|$ARCHDIR/root/|" "$db/${names[0]}.files" ;;
+  -D|-Sc) ;;
+  -Rns) for n in "${names[@]}"; do take "$n"; done ;;
+  *) echo "unknown pacman ${cmd[*]}" >&2; exit 1 ;;
+esac
+"#;
+
+impl System {
+    fn new(name: &str) -> Self {
+        let dir = scratch(name);
+        let root = dir.join("root");
+        put(&root.join("usr/lib/autark/pacman/pacman"), "", 0o755);
+        std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        std::fs::create_dir_all(dir.join("recipes")).unwrap();
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        put(&dir.join("bin/bwrap"), FAKE_BWRAP, 0o755);
+        let system = Self { dir, root };
+        system.package("pacman", "7.1.0-1", &[("usr/bin/pacman", 0o755), ("usr/bin/vercmp", 0o755)]);
+        system
+    }
+
+    /// A package in Arch's repositories, replacing an earlier version.
+    fn package(&self, name: &str, version: &str, files: &[(&str, u32)]) {
+        let dir = self.dir.join("repo").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        put(&dir.join("version"), &format!("{version}\n"), 0o644);
+        for (path, mode) in files {
+            put(&dir.join("files").join(path), &format!("{name} {version}\n"), *mode);
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_autark-pkg"))
+            .arg("--root")
+            .arg(&self.root)
+            .arg("--recipes")
+            .arg(self.dir.join("recipes"))
+            .args(args)
+            .env("PATH", path_with(&self.dir.join("bin")))
+            .env("FAKE", &self.dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        text(&out)
+    }
+
+    fn refused(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(!out.status.success(), "{args:?} went through: {}", text(&out));
+        text(&out)
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+    }
+
+    fn wrapper(&self, name: &str) -> PathBuf {
+        self.root.join("usr/local/bin").join(name)
+    }
+
+    fn arch(&self) -> PathBuf {
+        self.root.join("var/lib/autark/arch")
+    }
+}
+
+#[test]
+fn install_takes_arch_s_binary_and_puts_a_wrapper_for_each_of_its_commands() {
+    let system = System::new("install");
+    system.package("ffmpeg", "7.1-1", &[("usr/bin/ffmpeg", 0o755), ("usr/bin/ffprobe", 0o755), ("usr/lib/libav.so", 0o755)]);
+    let said = system.ok(&["-y", "install", "ffmpeg"]);
+    assert!(said.contains("signed binary"), "says which and why: {said}");
+
+    for command in ["ffmpeg", "ffprobe"] {
+        let wrapper = std::fs::read_to_string(system.wrapper(command)).unwrap();
+        assert!(wrapper.starts_with("#!/bin/sh\n"), "{wrapper}");
+        assert!(wrapper.contains("autark-arch-run"), "{wrapper}");
+        assert!(wrapper.contains(&format!("{command} \"$@\"")), "{wrapper}");
+        let mode = std::fs::metadata(system.wrapper(command)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+    assert!(!system.wrapper("libav.so").exists());
+    assert_eq!(system.ok(&["list"]), "ffmpeg 7.1-1\n");
+    assert_eq!(system.ok(&["files", "ffmpeg"]), "/usr/local/bin/ffmpeg\n/usr/local/bin/ffprobe\n");
+    assert!(system.ok(&["info", "ffmpeg"]).contains("Arch"), "info says where it is from");
+    assert_eq!(std::fs::metadata(system.arch()).unwrap().permissions().mode() & 0o777, 0o755);
+
+    // Downloads have the network; nothing of a package runs with it, and only pacman-key writes the keyring.
+    let log = system.log();
+    let lines: Vec<&str> = log.lines().filter(|line| !line.contains(" find ")).collect();
+    assert_eq!(
+        lines,
+        [
+            "off rw pacman-key --init",
+            "off rw pacman-key --populate archlinux",
+            "on ro pacman -Sy --noconfirm",
+            "off ro pacman -Si -- ffmpeg",
+            "off ro pacman -Q -- pacman",
+            "on ro pacman -Syuw --noconfirm -- pacman ffmpeg",
+            "off ro pacman -Su --noconfirm -- pacman",
+            "off ro pacman -Su --noconfirm -- ffmpeg",
+            "off ro pacman -D --asexplicit -- ffmpeg",
+            "off ro pacman -Q -- ffmpeg",
+            "off ro pacman -Qlq -- ffmpeg",
+        ],
+        "{log}"
+    );
+    assert!(system.ok(&["install", "ffmpeg"]).contains("already installed"));
+}
+
+#[test]
+fn without_autark_s_pacman_or_an_arch_package_the_source_path_is_taken() {
+    let system = System::new("source");
+    let said = system.refused(&["-y", "install", "nosuch"]);
+    assert!(said.contains("no recipe named nosuch"), "{said}");
+
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    std::fs::remove_file(system.root.join("usr/lib/autark/pacman/pacman")).unwrap();
+    std::fs::remove_file(system.dir.join("log")).unwrap();
+    let said = system.refused(&["-y", "install", "jq"]);
+    assert!(said.contains("autark-pkg install pacman"), "how to get the binaries: {said}");
+    assert!(said.contains("no recipe named jq"), "{said}");
+    assert_eq!(system.log(), "", "no private root without pacman");
+}
+
+#[test]
+fn a_binary_is_not_installed_without_a_yes() {
+    let system = System::new("ask");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    let said = system.refused(&["install", "jq"]);
+    assert!(said.contains("-y"), "{said}");
+    assert!(!system.wrapper("jq").exists());
+    assert!(!system.log().contains("-Su"), "{}", system.log());
+}
+
+/// A hand-written recipe is Autark's own, built here; `--no-arch` asks for no Arch at all.
+#[test]
+fn autark_s_own_recipes_and_no_arch_never_take_a_binary() {
+    let system = System::new("own");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.dir.join("recipes/jq.sh"), "name=jq\nversion=1.7\nrelease=1\nmode=staged\nbuild() { :; }\n", 0o644);
+    system.run(&["-y", "-n", "install", "jq"]);
+    system.run(&["-y", "--no-arch", "install", "nosuch"]);
+    assert_eq!(system.log(), "");
+}
+
 #[test]
 fn a_tool_runs_in_the_private_root_with_home_the_network_and_no_privileges() {
     let runner = Runner::new("run-home");

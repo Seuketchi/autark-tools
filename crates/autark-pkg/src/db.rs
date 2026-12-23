@@ -34,6 +34,15 @@ pub struct Installed {
     pub held: bool,
 }
 
+/// The `mode` of a package that is Arch's binary in the private Arch root: it owns only its wrappers.
+pub const ARCH: &str = "arch";
+
+impl Installed {
+    pub fn is_arch(&self) -> bool {
+        self.mode == ARCH
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     File(Option<String>),
@@ -160,6 +169,15 @@ impl Db {
             &dir.join("info.toml"),
             toml::to_string(info).ctx("info.toml")?.as_bytes(),
         )
+    }
+
+    /// Something remembered beside the packages, such as which keyring the private Arch root last took.
+    pub fn note(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.dir.join(name)).ok()
+    }
+
+    pub fn set_note(&self, name: &str, text: &str) -> Result<()> {
+        write_atomically(&self.dir.join(name), text.as_bytes())
     }
 
     pub fn delete(&self, name: &str) -> Result<()> {

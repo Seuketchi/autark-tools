@@ -1,6 +1,7 @@
 //! Autark's package manager: signed packages from recipes, with install, remove, upgrade, search and rollback.
 
 mod arch;
+mod archbin;
 mod archive;
 mod build;
 mod config;
@@ -57,6 +58,10 @@ options:
   --no-repo            don't look for prebuilt packages in the `repo` setting
   --key <file>         the release secret key, for publish
   --password-file <f>  read the release key's password from a file instead of asking
+
+With Autark's pacman installed, `install` offers Arch's signed binary of a command-line tool Autark has no recipe of
+its own for, before building anything: it goes into a private Arch root (/var/lib/autark/arch), not /usr, its
+commands get wrappers in /usr/local/bin, and `upgrade` brings that whole root up to date.
 
 A package with no recipe is imported from Arch Linux by `install` and `build` (asking first); the recipes it makes are
 kept apart, in the `imported` setting, and the hand-written ones win a name both have.";
@@ -441,12 +446,14 @@ fn info(config: &Config, name: &str) -> Result<()> {
                 },
                 db.files(name)?.len()
             );
-            println!(
-                "  from:        {}",
+            let from = if info.is_arch() {
+                "Arch Linux's signed binary, in the private Arch root"
+            } else {
                 info.archive
                     .as_deref()
                     .unwrap_or("the phase scripts (imported)")
-            );
+            };
+            println!("  from:        {from}");
         }
         None => println!("  installed:   no"),
     }
@@ -474,7 +481,56 @@ fn list(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Arch's signed binary comes before a source build, for a name Autark has no recipe of its own for. Returns the
+/// names left to build.
+fn from_arch(config: &Config, names: &[String], options: &Options) -> Result<Vec<String>> {
+    let recipes = load_recipes(config)?;
+    // A system that never installed anything has no database to read.
+    let db = if options.dry_run && !config.db.exists() {
+        None
+    } else {
+        Some(Db::open_for(config, options.dry_run)?)
+    };
+    let installed = match &db {
+        Some(db) => db.all()?,
+        None => BTreeMap::new(),
+    };
+    let (mut rest, mut candidates) = (Vec::new(), Vec::new());
+    for name in names {
+        match installed.get(name) {
+            Some(info) if info.is_arch() => println!(
+                "{name} {} is already installed, as Arch's binary (`upgrade` brings it up to date)",
+                info.version
+            ),
+            None if !options.no_arch && recipes.get(name).is_none_or(|recipe| recipe.imported) => {
+                candidates.push(name.clone());
+            }
+            _ => rest.push(name.clone()),
+        }
+    }
+    let Some(db) = db.filter(|_| !candidates.is_empty()) else {
+        rest.extend(candidates);
+        return Ok(rest);
+    };
+    if !archbin::available(config) {
+        println!("for Arch's signed binaries instead of a source build: autark-pkg install pacman");
+        rest.extend(candidates);
+    } else if options.dry_run {
+        println!(
+            "would install Arch's signed binary, where Arch has one: {}",
+            candidates.join(", ")
+        );
+    } else {
+        rest.extend(archbin::install(config, &db, &candidates, options.yes)?);
+    }
+    Ok(rest)
+}
+
 fn install(config: &Config, names: &[String], options: &Options) -> Result<()> {
+    let names = &from_arch(config, names, options)?;
+    if names.is_empty() {
+        return Ok(());
+    }
     let recipes = recipes_for(config, names, options)?;
     if options.dry_run && names.iter().any(|name| !recipes.contains_key(name)) && !options.no_arch {
         return Ok(()); // recipes_for has said which would be imported; the rest of the plan needs them
