@@ -2127,7 +2127,9 @@ mod tests {
         ok.emit_clicked();
         wait_for(|| status.is_visible() && switch.is_sensitive());
         assert!(status.label().contains("systemctl --user enable"), "{}", status.label());
-        assert!(status.label().starts_with("Couldn't") && status.label().ends_with('.'), "{}", status.label());
+        // It ends with the command to copy, with nothing after it.
+        assert!(status.label().starts_with("Couldn't"), "{}", status.label());
+        assert!(status.label().ends_with("enable autark-airplane.service"), "{}", status.label());
         assert!(!switch.is_active());
         assert_eq!(std::fs::read(dir.path().join("dev/rfkill")).unwrap().len(), 0);
     }

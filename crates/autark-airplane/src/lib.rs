@@ -105,13 +105,15 @@ pub enum Error {
 }
 
 impl Error {
-    /// The message with a capital and a full stop, as a window shows it.
+    /// The message with a capital and a full stop, as a window shows it. One that ends with a command to run gets no
+    /// stop, which would be copied with it.
     pub fn sentence(&self) -> String {
         let why = self.to_string();
         let mut chars = why.chars();
         let first = chars.next().into_iter().flat_map(char::to_uppercase);
         let mut out: String = first.chain(chars).collect();
-        if !out.ends_with(['.', '!', '?']) {
+        // Every command in these messages follows "Run: " and ends them.
+        if !out.ends_with(['.', '!', '?']) && !out.contains("Run: ") {
             out.push('.');
         }
         out

@@ -545,7 +545,8 @@ mod tests {
         wait_for("the reason", || tile.problem.is_visible() && tile.view.button.is_sensitive());
         let why = tile.problem.label();
         assert!(why.contains("systemctl --user enable"), "{why}");
-        assert!(why.starts_with("Couldn't") && why.ends_with('.'), "{why}");
+        // It ends with the command to copy, with nothing after it.
+        assert!(why.starts_with("Couldn't") && why.ends_with("enable autark-airplane.service"), "{why}");
         assert_eq!((page(&stack).as_str(), written(dir.path())), (PAGE, 0));
         // Asked again, the old reason is gone.
         tile.cancel.emit_clicked();

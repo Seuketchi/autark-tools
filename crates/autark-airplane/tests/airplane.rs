@@ -735,6 +735,10 @@ fn an_error_reads_as_a_sentence_in_a_window() {
     // One that brings its own stop doesn't get a second.
     let error = Error::Timer("Is it running?".to_owned());
     assert_eq!(error.sentence(), "Couldn't arm the revert, so nothing was switched off: Is it running?");
+    // A command at the end is there to be copied: a stop after it would be copied too.
+    let command = "systemctl --user enable autark-airplane.service";
+    let error = Error::Timer(format!("nothing would revert after a reboot. Run: {command}"));
+    assert!(error.sentence().ends_with(command), "{}", error.sentence());
 }
 
 #[test]
