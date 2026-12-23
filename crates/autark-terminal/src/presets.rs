@@ -1,6 +1,6 @@
-//! The sixteen colours programs paint with, as named pairs: one for a light theme, one for a dark one. A preset is only
-//! these. The body's text, background, cursor and selection are the theme's own tokens (colors.rs), whichever preset is
-//! picked.
+//! The sixteen colours programs paint with, as named pairs: one for a light theme, one for a dark one. The body's text,
+//! background and cursor are the theme's own tokens (colors.rs), except with `iterm2`, which brings its own; the
+//! selection is the theme's whichever preset is picked.
 
 use serde::Deserialize;
 
@@ -15,9 +15,21 @@ pub enum Preset {
     Vivid,
     /// Slate greys and quiet blues.
     Cool,
+    /// iTerm2's own: its colours as it comes, on black, and its Light Background.
+    Iterm2,
 }
 
 impl Preset {
+    /// The text, background and cursor of a preset that has a body of its own, for a light or a dark theme. The others
+    /// take the theme's.
+    pub fn body(self, dark: bool) -> Option<[&'static str; 3]> {
+        match (self, dark) {
+            (Self::Iterm2, false) => Some(["#000000", "#FFFFFF", "#000000"]),
+            (Self::Iterm2, true) => Some(["#C7C7C7", "#000000", "#C7C7C7"]),
+            (Self::Warm | Self::Vivid | Self::Cool, _) => None,
+        }
+    }
+
     /// Black … white then the bright ones, for a light or a dark theme.
     pub fn sixteen(self, dark: bool) -> &'static [&'static str; 16] {
         match (self, dark) {
@@ -27,11 +39,30 @@ impl Preset {
             (Self::Vivid, true) => &VIVID_DARK,
             (Self::Cool, false) => &COOL_LIGHT,
             (Self::Cool, true) => &COOL_DARK,
+            (Self::Iterm2, false) => &ITERM2_LIGHT,
+            (Self::Iterm2, true) => &ITERM2_DARK,
         }
     }
 }
 
-// Each reads at 4.5:1 on either look's background (the tests below). A light set's normal colours are no deeper than
+// iTerm2's, as they are in sRGB: its Light and Dark Background share the sixteen and differ in the body. Not all of them
+// read at 4.5:1 there (its dark blue on black stands 2.2:1); the tests below list which.
+
+const ITERM2_LIGHT: [&str; 16] = [
+    "#000000", "#C91B00", "#00C200", "#C7C400", "#0225C7", "#C930C7", "#00C5C7",
+    "#C7C7C7", // black … white
+    "#676767", "#FF6E67", "#5FFA68", "#FFFC67", "#6871FF", "#FF77FF", "#60FDFF",
+    "#FFFFFF", // bright
+];
+
+const ITERM2_DARK: [&str; 16] = [
+    "#000000", "#C91B00", "#00C200", "#C7C400", "#0225C7", "#C930C7", "#00C5C7",
+    "#C7C7C7", // black … white
+    "#676767", "#FF6E67", "#5FFA68", "#FFFC67", "#6871FF", "#FF77FF", "#60FDFF",
+    "#FFFFFF", // bright
+];
+
+// Each of the others reads at 4.5:1 on either look's background (the tests below). A light set's normal colours are no deeper than
 // that and its black is near black, as programs write dark text on them (`ls`); its bright colours are the deeper
 // ones, which is how they stand apart.
 
@@ -85,6 +116,8 @@ mod tests {
     use crate::colors::body;
     use crate::config::Config;
 
+    /// The presets made for the theme's own body. iTerm2's colours are as iTerm2 has them, on a body of their own, and
+    /// have their own test.
     const ALL: [Preset; 3] = [Preset::Warm, Preset::Vivid, Preset::Cool];
 
     /// Every preset, in both looks and both modes, with and without more contrast: the body's text, the selection's,
@@ -179,7 +212,7 @@ mod tests {
 
     #[test]
     fn a_light_sets_bright_colours_stand_apart_from_the_normal_ones() {
-        for preset in ALL {
+        for preset in ALL.into_iter().chain([Preset::Iterm2]) {
             let sixteen = preset.sixteen(false);
             for index in 1..7 {
                 let apart = contrast_ratio(sixteen[index], sixteen[index + 8]);
@@ -188,8 +221,56 @@ mod tests {
         }
     }
 
+    /// `iterm2` brings its own body, whose text and cursor read at 4.5:1 in both modes. Of its sixteen, iTerm2's own
+    /// values are kept where they don't: these are the exceptions, and nothing else may join them. The paper's end is
+    /// painted behind the text, as with the others.
+    #[test]
+    fn iterm2s_colours_read_on_its_own_body_but_for_the_ones_iterm2_has_faint() {
+        // Dark, on black: red (3.6), blue (2.2) and bright black (3.7). Light, on white: green, yellow, magenta (4.4),
+        // cyan and the bright red, green, yellow, blue, magenta and cyan.
+        let faint: [(bool, &[usize]); 2] = [
+            (true, &[1, 4, 8]),
+            (false, &[2, 3, 5, 6, 9, 10, 11, 12, 13, 14]),
+        ];
+        for (dark, faint) in faint {
+            let palette = Palette::linen(dark, "blue", false);
+            let look = Look {
+                theme: Theme::default(),
+                dark,
+                palette,
+            };
+            let config = Config {
+                preset: Preset::Iterm2,
+                ..Config::default()
+            };
+            let body = body(&look, &config, &|hex| hex.to_owned());
+            for (what, ink) in [("text", &body.foreground), ("cursor", &body.cursor)] {
+                let ratio = contrast_ratio(ink, &body.background);
+                assert!(ratio >= 4.5, "dark={dark} {what}: {ratio:.2}");
+            }
+            let paper: &[usize] = if dark { &[0] } else { &[7, 15] };
+            let under: Vec<usize> = (0..16)
+                .filter(|index| {
+                    let hex = Preset::Iterm2.sixteen(dark)[*index];
+                    let (ink, ground) = if paper.contains(index) {
+                        (body.foreground.as_str(), hex)
+                    } else {
+                        (hex, body.background.as_str())
+                    };
+                    contrast_ratio(ink, ground) < 4.5
+                })
+                .collect();
+            assert_eq!(under, faint, "dark={dark}");
+        }
+    }
+
     #[test]
     fn each_preset_is_its_own_pair() {
+        // iTerm2's two share the sixteen: it is the body that is light or dark.
+        for preset in ALL {
+            assert_ne!(Preset::Iterm2.sixteen(true), preset.sixteen(true));
+            assert_ne!(Preset::Iterm2.sixteen(false), preset.sixteen(false));
+        }
         for (index, preset) in ALL.iter().enumerate() {
             assert_ne!(preset.sixteen(false), preset.sixteen(true), "{preset:?}");
             for other in &ALL[index + 1..] {
