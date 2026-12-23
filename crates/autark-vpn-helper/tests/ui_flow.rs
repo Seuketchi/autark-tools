@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use autark_vpn_helper::client::{self, Failure, Prompt, State, Update};
+use autark_vpn_helper::client::{self, Ask, Failure, Prompt, State, Update};
 
 fn example(name: &str) -> PathBuf {
     // `cargo test` builds the examples into target/<profile>/examples. The test program sits in
@@ -279,6 +279,123 @@ fn a_wireguard_profile_is_listed_asks_for_its_keys_and_connects() {
     wait_for(&updates, "connected", one("lab", State::Connected));
     call(vpn.disconnect("lab")).unwrap();
     wait_for(&updates, "disconnected", one("lab", State::Disconnected));
+}
+
+const PUBLIC: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+
+/// A WireGuard profile `lab` letting `allowed` through, a preshared key and all.
+fn wireguard(bus: &Bus, allowed: &str) {
+    let folder = bus.home().join(".config/wireguard/lab");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("lab.conf"),
+        format!(
+            "[Interface]\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {PUBLIC}\nPresharedKey = (keyring)\n\
+             AllowedIPs = {allowed}\nEndpoint = vpn.example.com:51820\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// The next question.
+fn question(updates: &Receiver<Update>) -> Prompt {
+    let Update::Asks(prompt) = wait_for(updates, "a question", |u| matches!(u, Update::Asks(_))) else {
+        unreachable!()
+    };
+    prompt
+}
+
+/// A GUI on a bus with the fake helper and keyring on it, having asked it to connect `lab`.
+struct Gui {
+    bus: Bus,
+    connection: zbus::Connection,
+    updates: Receiver<Update>,
+    vpn: client::VpnProxy<'static>,
+    _fake: Killed,
+}
+
+impl Gui {
+    fn connecting(allowed: &str, fake: &[&str]) -> (Gui, Prompt) {
+        let bus = Bus::new();
+        wireguard(&bus, allowed);
+        let connection = bus.connection();
+        let updates = follow(&connection);
+        let vpn = async_io::block_on(client::proxy(&connection)).unwrap();
+        let _fake = bus.fake("", fake);
+        wait_for(&updates, "a list", |u| matches!(u, Update::All(_)));
+        call(vpn.connect("lab")).unwrap();
+        let prompt = question(&updates);
+        (Gui { bus, connection, updates, vpn, _fake }, prompt)
+    }
+
+    /// The keyring is on the same private bus as the helper.
+    fn answer_from_keyring(&self, prompt: &Prompt) -> Result<Option<Prompt>, String> {
+        async_io::block_on(client::answer_from_keyring(&self.vpn, &self.connection, &self.bus.home(), prompt))
+    }
+
+    fn state(&self) -> String {
+        let listed = call(self.vpn.list()).unwrap();
+        listed.into_iter().find(|(name, ..)| name == "lab").unwrap().1
+    }
+}
+
+#[test]
+fn a_wireguard_tunnels_keys_come_from_the_keyring_with_nothing_asked() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &[]);
+    assert_eq!(prompt.ask(), Ask::Keys);
+    assert_eq!(gui.answer_from_keyring(&prompt), Ok(None));
+    wait_for(&gui.updates, "connected", one("lab", State::Connected));
+}
+
+#[test]
+fn a_locked_keyring_is_asked_to_unlock_before_the_keys_are_given() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &["locked"]);
+    let locked = gui.answer_from_keyring(&prompt).unwrap().expect("something to ask");
+    assert_eq!(locked.ask(), Ask::Unlock);
+    assert_eq!((locked.title().as_str(), locked.buttons()), ("Unlock your keyring", ("Unlock", "Cancel")));
+    assert!(locked.prompt.contains("lab") && locked.fields.is_empty(), "{locked:?}");
+    assert_eq!(gui.state(), "needs-input");
+    // Unlocked, as `secrets::unlock` has the service do.
+    async_io::block_on(gui.connection.call_method(
+        Some("org.freedesktop.secrets"),
+        "/org/freedesktop/secrets",
+        Some("org.freedesktop.Secret.Service"),
+        "Unlock",
+        &(Vec::<zbus::ObjectPath>::new(),),
+    ))
+    .unwrap();
+    assert_eq!(gui.answer_from_keyring(&locked), Ok(None));
+    wait_for(&gui.updates, "connected", one("lab", State::Connected));
+}
+
+#[test]
+fn a_tunnel_whose_key_isnt_in_the_keyring_is_dropped_and_said_why() {
+    let (gui, prompt) = Gui::connecting("10.1.0.0/16", &["keyless"]);
+    let why = gui.answer_from_keyring(&prompt).unwrap_err();
+    assert!(why.contains("private key") && why.ends_with('.'), "{why}");
+    wait_for(&gui.updates, "disconnected", one("lab", State::Disconnected));
+}
+
+#[test]
+fn keeping_a_tunnel_is_the_users_own_answer() {
+    let (gui, prompt) = Gui::connecting("0.0.0.0/0", &["remote"]);
+    assert_eq!(gui.answer_from_keyring(&prompt), Ok(None));
+    let keep = question(&gui.updates);
+    assert_eq!(keep.ask(), Ask::Keep);
+    assert_eq!(keep.title(), "Keep lab connected?");
+    assert_eq!(keep.buttons(), ("Keep connected", "Disconnect"));
+    // It stays asked while the tunnel is up, and goes with it.
+    for up in [State::Connecting, State::Connected, State::Reconnecting] {
+        assert!(keep.still_asked(up), "{up:?}");
+    }
+    for gone in [State::Disconnecting, State::Disconnected] {
+        assert!(!keep.still_asked(gone), "{gone:?}");
+    }
+    wait_for(&gui.updates, "connected", one("lab", State::Connected));
+    // Nothing but the user's own click answers it: not the keyring's answer by mistake.
+    assert!(gui.answer_from_keyring(&keep).is_err());
+    assert_eq!(gui.state(), "connected");
+    call(gui.vpn.answer("lab", &[])).unwrap();
 }
 
 #[test]

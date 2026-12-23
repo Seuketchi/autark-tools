@@ -5,7 +5,7 @@
 //! change together. Nothing here runs as root.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -199,9 +199,62 @@ pub struct Prompt {
     pub echo: bool,
 }
 
+/// How a GUI deals with a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ask {
+    /// The user fills in the fields.
+    Form,
+    /// A WireGuard tunnel's keys: `answer_from_keyring`, with no dialog.
+    Keys,
+    /// Keep the tunnel, or let it be taken down. Only the user's own click answers it.
+    Keep,
+    /// The keyring is locked: unlock it (`autark_accounts::secrets::unlock`), then `answer_from_keyring` again.
+    Unlock,
+}
+
 impl Prompt {
+    pub fn ask(&self) -> Ask {
+        match self.kind.as_str() {
+            "keep" => Ask::Keep,
+            "unlock" => Ask::Unlock,
+            // openvpn's passphrase for a key has this kind too, with a `password` field.
+            "private-key" if self.fields.first().is_some_and(|field| field == "private-key") => Ask::Keys,
+            _ => Ask::Form,
+        }
+    }
+
+    /// What to ask when `name`'s keys can't be read for the keyring being locked.
+    fn unlock(name: &str) -> Prompt {
+        Prompt {
+            name: name.to_owned(),
+            kind: "unlock".to_owned(),
+            prompt: format!("The keys of {name} are in your keyring, which is locked. Unlock it to connect."),
+            fields: Vec::new(),
+            echo: false,
+        }
+    }
+
+    /// The words on the button that goes on with it, and on the one that doesn't.
+    pub fn buttons(&self) -> (&'static str, &'static str) {
+        match self.ask() {
+            Ask::Keep => ("Keep connected", "Disconnect"),
+            Ask::Unlock => ("Unlock", "Cancel"),
+            Ask::Form | Ask::Keys => ("Connect", "Cancel"),
+        }
+    }
+
+    /// Whether it still stands with its tunnel in `state`: keeping is asked of one that's already up.
+    pub fn still_asked(&self, state: State) -> bool {
+        match self.ask() {
+            Ask::Keep => is_on(state),
+            _ => state == State::NeedsInput,
+        }
+    }
+
     pub fn title(&self) -> String {
         match self.kind.as_str() {
+            "keep" => format!("Keep {} connected?", self.name),
+            "unlock" => "Unlock your keyring".to_owned(),
             "challenge" => format!("Code for {}", self.name),
             "private-key" => format!("Unlock {}'s key", self.name),
             _ => format!("Log in to {}", self.name),
@@ -245,6 +298,59 @@ impl Prompt {
         }
         Ok(())
     }
+}
+
+/// Answers a WireGuard tunnel's question for its keys, from the keyring on `session`. With the keyring locked, what to
+/// ask the user instead; with no usable keys, the tunnel is stopped and why is said.
+pub async fn answer_from_keyring(
+    vpn: &VpnProxy<'_>,
+    session: &zbus::Connection,
+    home: &Path,
+    prompt: &Prompt,
+) -> Result<Option<Prompt>, String> {
+    if !matches!(prompt.ask(), Ask::Keys | Ask::Unlock) {
+        return Err("That isn't a question the keyring answers.".to_owned());
+    }
+    let name = prompt.name.as_str();
+    let keys = async {
+        let file = wg_profile::profiles_dir(home).join(name).join(format!("{name}.conf"));
+        let text = std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+        wg_keys::load(session, name, &wg_profile::parse_stored(&text)?).await
+    }
+    .await;
+    match keys {
+        Ok(keys) => {
+            let values: Vec<&str> = std::iter::once(&keys.private)
+                .chain(keys.preshared.iter().flatten())
+                .map(|key| key.as_str())
+                .collect();
+            vpn.answer(name, &values)
+                .await
+                .map_err(|error| Failure::of(&error).message().unwrap_or_default())?;
+            Ok(None)
+        }
+        Err(why) if wg_keys::is_locked(&why) => {
+            // Not for a tunnel that has been stopped meanwhile.
+            let waiting = |(of, state): &(String, State)| of == name && *state == State::NeedsInput;
+            Ok(listed(vpn).await.iter().any(waiting).then(|| Prompt::unlock(name)))
+        }
+        Err(why) => {
+            // It would wait for an answer that never comes.
+            let _ = vpn.disconnect(name).await;
+            Err(sentence(&format!("Can't connect {name}: {why}")))
+        }
+    }
+}
+
+/// Whether the file at `path` is a WireGuard profile rather than an OpenVPN one: it has an `[Interface]` section.
+pub fn is_wireguard_file(path: &Path) -> bool {
+    let mut text = String::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(wg_profile::MAX_BYTES).read_to_string(&mut text));
+    read.is_ok()
+        && text
+            .lines()
+            .any(|line| line.split('#').next().unwrap_or_default().trim().eq_ignore_ascii_case("[interface]"))
 }
 
 /// The bus the helper is on: the system bus, or the session bus when `AUTARK_VPN_BUS=session`, which is how the look
@@ -939,6 +1045,34 @@ mod tests {
             fields: fields.iter().map(|f| f.to_string()).collect(),
             echo,
         }
+    }
+
+    #[test]
+    fn each_question_is_dealt_with_in_its_own_way() {
+        // openvpn's passphrase for a key has the same kind as WireGuard's keys, and another field.
+        let passphrase = prompt("private-key", &["password"], false);
+        assert_eq!(passphrase.ask(), Ask::Form);
+        assert_eq!(passphrase.buttons(), ("Connect", "Cancel"));
+        assert_eq!(prompt("private-key", &["private-key"], false).ask(), Ask::Keys);
+        assert_eq!(prompt("keep", &[], false).ask(), Ask::Keep);
+        assert_eq!(prompt("login", &["username", "password"], false).ask(), Ask::Form);
+        // What is filled in is only asked while the tunnel waits for it.
+        assert!(passphrase.still_asked(State::NeedsInput));
+        assert!(!passphrase.still_asked(State::Connecting) && !passphrase.still_asked(State::Disconnected));
+    }
+
+    #[test]
+    fn a_wireguard_file_is_told_from_an_openvpn_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("x.conf");
+        let is = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            is_wireguard_file(&file)
+        };
+        assert!(is("# office\n\n [interface]  # mine\nAddress = 10.0.0.2\n"));
+        assert!(!is("client\nremote a 1\n# [Interface]\n"));
+        assert!(!is("client\n<ca>\nTUlJ\n</ca>\n"));
+        assert!(!is_wireguard_file(&folder.path().join("nothere.conf")));
     }
 
     #[test]
