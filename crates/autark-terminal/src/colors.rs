@@ -1,6 +1,7 @@
 //! The terminal's colours: the theme's own tokens for the background, the text, the cursor and the selection, or the
 //! preset's own where it has them, and for what programs paint the sixteen of the preset asked for (presets.rs). The
-//! title bar is in the body's colours. The background can let the desktop through.
+//! title bar, the status bar and the lines between panes are in the body's colours. The background can let the desktop
+//! through.
 
 use autark_common::shortcuts;
 use autark_common::theme::{Design, Look, Palette, contrast_ratio, mix};
@@ -35,8 +36,8 @@ pub fn scheme(look: &Look, config: &Config) -> (Palette, bool) {
     }
 }
 
-/// Everything a window's own stylesheet says over the desktop's: the title bar, with its tabs, in the body's colours, and
-/// the rest of the window in the terminal's scheme when that is its own.
+/// Everything a window's own stylesheet says over the desktop's: the title bar with its tabs, the status bar and the
+/// lines between panes in the body's colours, and the rest of the window in the terminal's scheme when that is its own.
 pub fn chrome_css(look: &Look, config: &Config) -> String {
     let (palette, _) = scheme(look, config);
     // The colours as they end up: GTK's transitions fade the bar with the desktop.
@@ -48,17 +49,17 @@ pub fn chrome_css(look: &Look, config: &Config) -> String {
     css
 }
 
-/// What the title bar is painted in, as `#RRGGBB`: the body's background, and shades between it and the body's
-/// foreground that read on it.
+/// What the title bar, the status bar and the lines between panes are painted in, as `#RRGGBB`: the body's background,
+/// and shades between it and the body's foreground that read on it.
 struct Bar {
     background: String,
     /// The title's, and a button's under the pointer.
     ink: String,
-    /// A tab's name, and the buttons'.
+    /// A tab's name, the buttons' and the status bar's.
     quiet: String,
     hover: String,
     on_hover: String,
-    /// The current tab's pill.
+    /// The current tab's pill, and the lines between panes.
     active: String,
     on_active: String,
 }
@@ -112,8 +113,8 @@ impl Bar {
     }
 }
 
-/// The title bar's rules. With `dots`, Frost's window dots keep their own colours; only the grey they take behind
-/// another window is the bar's, as the theme's could be lost on the body's.
+/// The rules for what is in the body's colours. With `dots`, Frost's window dots keep their own colours; only the grey
+/// they take behind another window is the bar's, as the theme's could be lost on the body's.
 fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
     let w = "window.terminal-window";
     let Bar {
@@ -137,6 +138,11 @@ fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
             on_danger = p.on_danger,
         )
     };
+    // A failed command's red, with only as much of the ink in it as reads on the body.
+    let failed = (0..=100)
+        .map(|percent| mix(ink, &p.danger, f64::from(percent) / 100.0))
+        .find(|red| contrast_ratio(red, background) >= 4.5)
+        .unwrap_or_else(|| ink.clone());
     format!(
         "{w} .terminal-titlebar {{ background-color: {background}; color: {ink}; border-bottom-color: alpha({ink}, 0.12); }}
 {w} .terminal-titlebar .window-title {{ color: {ink}; }}
@@ -146,21 +152,21 @@ fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
 {w} .tabstrip button:hover {{ background-color: alpha(currentColor, 0.15); }}
 {w} .tabstrip button.tab-add {{ color: {quiet}; }}
 {w} .tabstrip button.tab-add:hover {{ color: {ink}; }}
+{w} .status-bar {{ background-color: {background}; color: {quiet}; border-top-color: alpha({ink}, 0.12); }}
+{w} .status-bar .failed {{ color: {failed}; }}
+{w} notebook > stack > widget > separator {{ background-color: {active}; }}
 {buttons}"
     )
 }
 
-/// The rest of the window, its bars, in `palette`, for a window marked `scheme-override`. The desktop's stylesheet gives
-/// the window the desktop's colours; when the terminal's own scheme is the other one, these rules (as literal colours,
-/// since the named ones are the desktop's) win over them.
+/// What floats over the body, and the window itself, in `palette`, for a window marked `scheme-override`. The desktop's
+/// stylesheet gives the window the desktop's colours; when the terminal's own scheme is the other one, these rules (as
+/// literal colours, since the named ones are the desktop's) win over them.
 fn scheme_css(p: &Palette) -> String {
     let w = "window.terminal-window.scheme-override";
     format!(
         "{w} {{ background-color: {sidebar}; color: {heading}; }}
 {w}.translucent {{ background-color: transparent; }}
-{w}.translucent .status-bar {{ background-color: {sidebar}; }}
-{w} .status-bar {{ color: {text2}; border-top-color: alpha({text}, 0.06); }}
-{w} .status-bar .failed {{ color: {danger}; }}
 {w} .paste-warning {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .paste-warning label {{ color: {danger}; }}
 {w} .find-bar {{ background-color: {raised}; border-color: {border}; color: {text}; }}
@@ -528,6 +534,42 @@ mod tests {
                     Some(wanted),
                     "{name}: {selector} {property}"
                 );
+            }
+        }
+    }
+
+    /// The status bar is the body's colour as the title bar is, its text reads at 4.5:1, a failed command's still red
+    /// where that reads, and the lines between panes stand 3:1 off the body.
+    #[test]
+    fn the_status_bar_and_the_pane_lines_take_the_bodys_colours() {
+        for (name, look, config) in bodies() {
+            let body = body(&look, &config, &|hex| hex.to_owned());
+            let background = hex(&body.background);
+            let css = chrome_css(&look, &config);
+            let colour = |selector: &str, property: &str| {
+                said(&css, selector, property).unwrap_or_else(|| panic!("{selector} {property}"))
+            };
+            assert_eq!(
+                colour(".status-bar", "background-color"),
+                background,
+                "{name}"
+            );
+            let failed = colour(".status-bar .failed", "color");
+            for (what, ink, floor) in [
+                ("status", colour(".status-bar", "color"), 4.5),
+                ("failed", failed.clone(), 4.5),
+                (
+                    "pane line",
+                    colour("notebook > stack > widget > separator", "background-color"),
+                    3.0,
+                ),
+            ] {
+                let ratio = contrast_ratio(&ink, &background);
+                assert!(ratio >= floor, "{name}: {what} {ratio:.2}");
+            }
+            let (palette, _) = scheme(&look, &config);
+            if contrast_ratio(&palette.danger, &background) >= 4.5 {
+                assert_eq!(rgba(&failed), rgba(&palette.danger), "{name}");
             }
         }
     }

@@ -14,7 +14,7 @@ window.terminal-window:not(.frost) .titlebar {
 }
 
 /* 38 px with its line, as Frost's compact header is. The title bar's and the tabs' colours are the body's, which
-   colors.rs writes. */
+   colors.rs writes, as are the status bar's and the lines' between panes. */
 window:not(.frost) .terminal-titlebar {
   min-height: 37px;
   padding: 0 8px;
@@ -136,18 +136,9 @@ window.terminal-window .status-bar {
   padding: 3px 14px 4px;
   border-top: 1px solid alpha(@text, 0.06);
   font-size: 12px;
-  color: @text2;
 }
 
-window.terminal-window .status-bar .failed {
-  color: @danger;
-}
-
-/* While the body lets the desktop through, the window has no fill of its own; the title bar has one all along. */
+/* While the body lets the desktop through, the window has no fill of its own; its bars have one all along. */
 window.terminal-window.translucent {
   background-color: transparent;
-}
-
-window.terminal-window.translucent .status-bar {
-  background-color: @sidebar;
 }

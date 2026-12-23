@@ -97,8 +97,8 @@ impl Window {
             .build();
         window.add_css_class("terminal-window");
 
-        // The title bar is in the body's colours; and when the terminal's own scheme (terminal.toml) isn't the desktop's, the
-        // rest of the window's chrome follows the terminal, not the desktop.
+        // The title and status bars and the lines between panes are in the body's colours; and when the terminal's own scheme
+        // (terminal.toml) isn't the desktop's, the rest of the window's chrome follows the terminal, not the desktop.
         let chrome = gtk::CssProvider::new();
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(
@@ -1261,11 +1261,8 @@ pub(crate) mod tests {
         window.window.close();
     }
 
-    /// The title bar is as `terminal.toml` has it, as it's saved: the strip stays up with one tab when asked, and the bar
-    /// is painted in the body's colour.
-    #[gtk::test]
-    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
-    fn the_title_bar_follows_terminal_toml() {
+    /// The sealed session's `terminal.toml`, for a test to write.
+    fn terminal_toml() -> std::path::PathBuf {
         let home = glib::home_dir();
         assert!(
             home.starts_with("/tmp"),
@@ -1273,6 +1270,72 @@ pub(crate) mod tests {
         );
         let file = glib::user_config_dir().join("autark/terminal.toml");
         std::fs::create_dir_all(file.parent().expect("a folder")).expect("made");
+        file
+    }
+
+    /// Painted as they are in the window, under the body's colours: not the desktop's.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_status_bar_and_the_line_between_panes_are_painted_in_the_bodys_colours() {
+        let file = terminal_toml();
+        autark_common::app::install(include_str!("terminal.css"));
+        let (window, first, second) = two_panes(&app());
+        std::fs::write(
+            &file,
+            "preset = \"iterm2\"\nscheme = \"dark\"\nstatus_bar = true\n",
+        )
+        .expect("written");
+        until("the status bar is up", || window.status.bar.is_visible());
+        settled();
+        // The colour the window's own rules give the line.
+        let css = colors::chrome_css(&theme::look(), &config::current());
+        let line = css
+            .lines()
+            .find(|line| line.contains("separator"))
+            .and_then(|line| line.split_once("background-color: #"))
+            .and_then(|(_, rest)| rest.get(..6))
+            .map(|hex| {
+                let part = |at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex");
+                [part(4), part(2), part(0), 255]
+            })
+            .expect("a rule for the lines between panes");
+        let pixel = |x: f32, y: f32| {
+            let (pixels, stride) = rendered(&window.window);
+            let at = (y as usize * stride + x as usize) * 4;
+            pixels[at..at + 4].to_vec()
+        };
+        let bounds = |widget: &gtk::Widget| {
+            widget
+                .compute_bounds(&window.window)
+                .expect("in the window")
+        };
+        let status = bounds(window.status.bar.upcast_ref());
+        // Under its text, clear of the window's corners.
+        assert_eq!(
+            pixel(status.x() + status.width() / 2.0, status.y() + 2.0),
+            [0, 0, 0, 255],
+            "the status bar"
+        );
+        let (left, right) = (bounds(first.upcast_ref()), bounds(second.upcast_ref()));
+        let between = left.x() + left.width();
+        assert!(between < right.x(), "a line between the panes");
+        assert_eq!(
+            pixel(between, left.y() + left.height() / 2.0),
+            line,
+            "the line between the panes"
+        );
+        std::fs::remove_file(file).expect("tidied");
+        settled();
+        window.closing.set(true);
+        window.window.close();
+    }
+
+    /// The title bar is as `terminal.toml` has it, as it's saved: the strip stays up with one tab when asked, and the bar
+    /// is painted in the body's colour.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_title_bar_follows_terminal_toml() {
+        let file = terminal_toml();
         autark_common::app::install(include_str!("terminal.css"));
         let window = Window::new(&app(), None, None);
         window.window.present();
