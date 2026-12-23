@@ -168,6 +168,7 @@ name = "autark-bar"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "autark-accounts",
  "autark-common",
  "autark-manor",
  "autark-vpn-helper",
