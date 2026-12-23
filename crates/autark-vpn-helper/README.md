@@ -35,6 +35,10 @@ profile of the same name comes first.
 - **Connect** asks `NeedsInput` of kind `private-key`, fields `private-key` and then one `preshared-key` for each
   peer that has one, in the profile's order. The client answers from the keyring. (An OpenVPN key's passphrase has the
   same kind, with the field `password`.)
+- An `Address` gets no route for its network (`AddPrefixRoute=no`): that route would be in the main table, where a
+  profile's `/24` could take the LAN, and `tailscaled`'s packets, into the tunnel. Only what `AllowedIPs` says goes in,
+  the address's own network included. An IPv4 `Address` wider than `/8` is refused.
+- A profile with `DNS` sends every lookup to those servers while it's up.
 - The helper resolves the endpoints, writes a `.netdev`, a `.network` and the key files (root:systemd-network, 0640)
   as `05-autark-wg-vpn-<name>.*` in `/run/systemd/network`, and has `networkctl` reload, which rereads all of
   networkd's configuration ([`wg_net.rs`](src/wg_net.rs)).
@@ -42,10 +46,12 @@ profile of the same name comes first.
   default routes, so the LAN stays local; 5290, the tunnel's table for every packet without WireGuard's firewall mark
   (51820). The `.network` has `KeepConfiguration=yes`, or networkd would drop the rules it didn't make, Tailscale's
   among them, as it set the link up.
-- It's `connected` once the interface has received something, which only a peer holding the keys can cause.
-- **A full tunnel while someone is connected remotely** (SSH, or anything to the Tailscale address) asks `NeedsInput`
-  of kind `keep`, with no fields: unless `Answer(name, [])` comes within 2 minutes, the tunnel is taken down.
-  Connect again asks again.
+- It's `connected` once the interface has received something, which only a peer holding the keys can cause. Until then
+  the helper sends a packet by the tunnel's interface every 2 s, for WireGuard to greet the peer with.
+- **A full tunnel, or one with `DNS`, while someone is connected remotely** asks `NeedsInput` of kind `keep`, with no
+  fields: unless `Answer(name, [])` comes within 2 minutes, the tunnel is taken down. Connect again asks again. Remotely
+  means a connection to port 22 from another machine, or to a port that listens on the Tailscale address, as
+  `autark-airplane` has it; if `/proc/net/tcp` can't be read, it counts too.
 - Disconnecting, a failure, the helper stopping (`--cleanup`) and the helper starting all remove the files and then the
   link. `<link>.up` is made first and removed last, so what a helper that died left behind is found by name.
 
@@ -89,8 +95,13 @@ profile of the same name comes first.
 - **WireGuard hasn't run against the real networkd.** What it does with the policy rules (keeping others' with
   `KeepConfiguration=yes`, dropping the tunnel's once its `.network` is gone) was read in systemd 261's source, and the
   tests have a script in `networkctl`'s place ([`tests/fake_networkctl.sh`](tests/fake_networkctl.sh)).
-- **A full tunnel nobody answers holds the traffic.** It stays `connecting`, with everything routed into it, until it's
-  disconnected; only the remote case above ends by itself.
+- **A tunnel nobody answers holds what it was given.** It stays `connecting` until it's disconnected: a full tunnel
+  with all traffic routed into it, one with `DNS` with every lookup going to a server that isn't reached, so names stop
+  resolving. Only the remote case above ends by itself.
+- **`connected` isn't watched.** A tunnel whose peer goes silent afterwards still says `connected`.
+- **Endpoints are looked up once**, at connect. A server that changes its address needs a reconnect.
+- **The main table comes first.** A network in `AllowedIPs` that overlaps a route already there, the LAN's or a work
+  VPN's, is reached that way and not through the tunnel.
 - **Secrets aren't zeroized.** A login or a code is held in an ordinary `String` until it's written to the socket, and
   the saved login for as long as the tunnel lives.
 - **The helper's own D-Bus layer is untested.** The tests drive the manager directly ([`tests/e2e.rs`](tests/e2e.rs),

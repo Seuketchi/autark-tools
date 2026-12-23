@@ -195,12 +195,17 @@ fn keys_from(conf: &Conf, values: &[String]) -> Result<Keys, String> {
     }
 }
 
-fn keep_request() -> Request {
+fn keep_request(conf: &Conf) -> Request {
+    let what = if wg_net::is_full(conf) {
+        "All traffic now goes through this VPN"
+    } else {
+        "Every name is now looked up through this VPN"
+    };
     Request {
         kind: "keep".to_owned(),
-        prompt: "All traffic now goes through this VPN, and someone is connected to this computer remotely. It \
-                 disconnects in 2 minutes unless you keep it."
-            .to_owned(),
+        prompt: format!(
+            "{what}, and someone is connected to this computer remotely. It disconnects in 2 minutes unless you keep it."
+        ),
         fields: Vec::new(),
         echo: false,
     }
@@ -346,7 +351,7 @@ impl Manager {
                 let mut inner = tunnel.inner.lock().unwrap();
                 let request = match (&inner.wireguard, inner.state, &inner.pending) {
                     (Some(wireguard), ..) if inner.stopping || wireguard.built => {
-                        (!inner.stopping && wireguard.trial.is_some()).then(keep_request)
+                        (!inner.stopping && wireguard.trial.is_some()).then(|| keep_request(&wireguard.conf))
                     }
                     (Some(wireguard), ..) => Some(keys_request(profile_name, &wireguard.conf)),
                     (None, State::NeedsInput, Some(pending)) => mgmt::ask(pending, inner.saved.as_ref()),
@@ -488,10 +493,11 @@ impl Manager {
         self.emit(vec![state(State::Connecting, String::new())]);
         let host = &self.config.wireguard;
         let link = name::tunnel(profile_name);
-        let built = {
+        // The lookups first: they may take long, and others shouldn't wait for them.
+        let built = wg_net::resolved(host, &conf).and_then(|conf| {
             let _one = self.networkd.lock().unwrap();
             wg_net::up(host, &link, table, &conf, &keys)
-        };
+        });
         if let Err(why) = built {
             self.tunnels.lock().unwrap().remove(profile_name);
             let stopping = tunnel.inner.lock().unwrap().stopping;
@@ -499,7 +505,8 @@ impl Manager {
             self.emit(vec![state(State::Disconnected, detail)]);
             return Err(why);
         }
-        if wg_net::is_full(&conf) && wg_net::remote(&host.proc_net) {
+        // A peer that never answers would leave all traffic, or every lookup, with nowhere to go.
+        if (wg_net::is_full(&conf) || !conf.dns.is_empty()) && wg_net::remote(&host.proc_net) {
             let listener = {
                 let mut inner = tunnel.inner.lock().unwrap();
                 if let Some(wireguard) = inner.wireguard.as_mut() {
@@ -510,7 +517,7 @@ impl Manager {
             self.emit(vec![Event::NeedsInput {
                 listener,
                 name: profile_name.to_owned(),
-                request: keep_request(),
+                request: keep_request(&conf),
             }]);
         }
         let manager = self.clone();
@@ -545,7 +552,7 @@ impl Manager {
                     inner.state = State::Disconnecting;
                     drop(inner);
                     self.emit(vec![state(State::Disconnecting)]);
-                    break "it carried all traffic with someone connected remotely, and wasn't kept".to_owned();
+                    break "someone was connected remotely, and it wasn't kept".to_owned();
                 }
                 inner.state == State::Connected
             };
@@ -565,7 +572,7 @@ impl Manager {
                             self.emit(vec![state(State::Connected)]);
                         }
                     } else if !connected && probed.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
-                        probes.iter().for_each(|&address| (host.probe)(address));
+                        probes.iter().for_each(|&address| (host.probe)(&link, address));
                         probed = Some(Instant::now());
                     }
                 }
@@ -574,7 +581,8 @@ impl Manager {
         };
         let removed = {
             let _one = self.networkd.lock().unwrap();
-            let removed = wg_net::down(host, &link);
+            // This thread built it, so it goes even if the files saying so are gone.
+            let removed = wg_net::remove(host, &link);
             self.tunnels.lock().unwrap().remove(profile_name);
             removed
         };
@@ -916,7 +924,6 @@ impl Manager {
         Ok(())
     }
 
-    /// Stops `profile_name`, if it's the caller's.
     /// Removes what's left of WireGuard tunnels this helper doesn't have: a helper that died left them.
     pub fn sweep(&self) {
         let host = &self.config.wireguard;
@@ -933,6 +940,7 @@ impl Manager {
         }
     }
 
+    /// Stops `profile_name`, if it's the caller's.
     pub fn disconnect(&self, uid: u32, profile_name: &str) -> Result<(), String> {
         let tunnel = self.mine(uid, profile_name)?;
         let mut inner = tunnel.inner.lock().unwrap();

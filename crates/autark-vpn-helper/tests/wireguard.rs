@@ -5,6 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,7 +53,7 @@ fn trusted(path: &Path) -> Result<PathBuf, String> {
 struct Fake {
     root: tempfile::TempDir,
     uid: u32,
-    probed: Arc<Mutex<Vec<SocketAddr>>>,
+    probed: Arc<Mutex<Vec<(String, SocketAddr)>>>,
 }
 
 impl Fake {
@@ -67,6 +68,7 @@ impl Fake {
             root.path().join("networkctl"),
         )
         .unwrap();
+        std::fs::write(root.path().join("proc/tcp"), "  sl  local_address rem_address   st\n").unwrap();
         let uid = std::fs::metadata(root.path()).unwrap().uid();
         Fake {
             root,
@@ -109,13 +111,17 @@ impl Fake {
             sys_net: self.at("net"),
             proc_net: self.at("proc"),
             resolve,
-            probe: Arc::new(move |address| probed.lock().unwrap().push(address)),
+            probe: Arc::new(move |link, address| probed.lock().unwrap().push((link.to_owned(), address))),
             trial: Duration::from_millis(600),
             appear: Duration::from_millis(600),
         }
     }
 
     fn manager(&self) -> (Arc<Manager>, Receiver<Event>) {
+        self.manager_on(self.host())
+    }
+
+    fn manager_on(&self, host: Host) -> (Arc<Manager>, Receiver<Event>) {
         let (send, events) = channel();
         let send = Mutex::new(send);
         let config = Config {
@@ -123,7 +129,7 @@ impl Fake {
             run_dir: self.at("run"),
             dns_updown: PathBuf::from("/bin/sh"),
             trust_openvpn: trusted,
-            wireguard: self.host(),
+            wireguard: host,
         };
         let manager = Manager::new(config, move |event| {
             let _ = send.lock().unwrap().send(event);
@@ -223,8 +229,10 @@ fn the_units_say_every_setting() {
         "# Written by autark-vpn-helper, and removed with the tunnel.\n\
          [Match]\nName=vpn-work\n\n\
          [Link]\nRequiredForOnline=no\n\n\
-         [Network]\nAddress=10.0.0.2/32\nAddress=fd00::2/128\nDNS=10.0.0.1\nDomains=corp.example.com ~.\n\
+         [Network]\nDNS=10.0.0.1\nDomains=corp.example.com ~.\n\
          DNSDefaultRoute=yes\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nKeepConfiguration=yes\n\n\
+         [Address]\nAddress=10.0.0.2/32\nAddPrefixRoute=no\n\n\
+         [Address]\nAddress=fd00::2/128\nAddPrefixRoute=no\n\n\
          [RoutingPolicyRule]\nFamily=both\nTable=main\nSuppressPrefixLength=0\nPriority=5280\n\n\
          [RoutingPolicyRule]\nFamily=both\nFirewallMark=51820\nInvertRule=yes\nTable=51821\nPriority=5290\n"
     );
@@ -236,6 +244,35 @@ fn the_units_say_every_setting() {
     for absent in ["MTUBytes", "ListenPort", "Preshared", "PersistentKeepalive"] {
         assert!(!netdev.contains(absent), "{absent}: {netdev}");
     }
+}
+
+#[test]
+fn an_address_puts_no_route_of_its_own_in_the_main_table() {
+    // A /24 like the LAN's would otherwise take the LAN, and tailscaled's packets, into the tunnel.
+    let wide = split().replace("10.0.0.2/32", "192.168.1.50/24");
+    let expected = |address: &str| {
+        format!(
+            "# Written by autark-vpn-helper, and removed with the tunnel.\n\
+             [Match]\nName=vpn-work\n\n\
+             [Link]\nRequiredForOnline=no\n\n\
+             [Network]\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nKeepConfiguration=yes\n\n\
+             [Address]\nAddress={address}\nAddPrefixRoute=no\n\n\
+             [RoutingPolicyRule]\nFamily=both\nTable=main\nSuppressPrefixLength=0\nPriority=5280\n\n\
+             [RoutingPolicyRule]\nFamily=both\nFirewallMark=51820\nInvertRule=yes\nTable=51820\nPriority=5290\n"
+        )
+    };
+    let mut conf = parsed(&wide);
+    assert_eq!(wg_net::network("vpn-work", &conf, 51820), expected("192.168.1.50/24"));
+    // Half of everything: the parser refuses it, and the unit would add no route for it either.
+    conf.addresses[0].ip = "172.16.0.2".parse().unwrap();
+    conf.addresses[0].prefix = 1;
+    assert_eq!(wg_net::network("vpn-work", &conf, 51820), expected("172.16.0.2/1"));
+    let fake = Fake::new();
+    fake.profile("work", &split().replace("10.0.0.2/32", "172.16.0.2/1"));
+    let (manager, _events) = fake.manager();
+    let said = manager.connect(fake.uid, &fake.home(), "work", ":1.1").unwrap_err();
+    assert!(said.contains("/8"), "{said}");
+    fake.nothing_left();
 }
 
 #[test]
@@ -264,31 +301,49 @@ fn all_traffic_is_told_from_a_few_networks() {
 fn a_remote_session_is_seen_in_proc_net() {
     let proc = tempfile::tempdir().unwrap();
     let head = "  sl  local_address rem_address   st\n";
-    let write = |file: &str, line: &str| {
-        std::fs::write(proc.path().join(file), format!("{head}{line}\n")).unwrap();
+    let write = |file: &str, lines: &[&str]| {
+        std::fs::write(proc.path().join(file), format!("{head}{}\n", lines.join("\n"))).unwrap();
     };
-    assert!(!wg_net::remote(proc.path()));
-    // Listening for SSH, SSH from this machine, and a connection to a web server: nobody.
+    // Not knowing is not the same as nobody there.
+    assert!(wg_net::remote(proc.path()), "no table");
+    std::fs::create_dir(proc.path().join("tcp")).unwrap();
+    assert!(wg_net::remote(proc.path()), "a table that can't be read");
+    std::fs::remove_dir(proc.path().join("tcp")).unwrap();
+    // Listening for SSH, SSH from this machine, a connection to a web server, and one going out from this machine's
+    // tailnet address (100.101.102.103) to a peer: nobody. No IPv6, no table of it.
     for line in [
         "0: 00000000:0016 00000000:0000 0A",
         "0: 0100007F:0016 0100007F:C350 01",
         "0: 0B01A8C0:C350 08080808:01BB 01",
+        "0: 67666564:C350 01004064:01BB 01",
     ] {
-        write("tcp", line);
+        write("tcp", &[line]);
         assert!(!wg_net::remote(proc.path()), "{line}");
     }
-    // SSH from another machine; anything at this one's tailnet address (100.101.102.103), in either family.
-    for (file, line) in [
-        ("tcp", "0: 0B01A8C0:0016 0C01A8C0:C350 01"),
-        ("tcp", "0: 67666564:1F90 01004064:C350 01"),
-        ("tcp6", "0: 0000000000000000FFFF000067666564:0016 0000000000000000FFFF000001004064:C350 01"),
-        ("tcp6", "0: 5C117AFD0000E0A10000000001000000:0D3D 5C117AFD0000E0A10000000002000000:C350 01"),
+    std::fs::create_dir(proc.path().join("tcp6")).unwrap();
+    assert!(wg_net::remote(proc.path()), "a table of IPv6 that can't be read");
+    std::fs::remove_dir(proc.path().join("tcp6")).unwrap();
+    // SSH from another machine; anything to a port that listens on the tailnet address, in either family.
+    let tailnet6 = "5C117AFD0000E0A10000000001000000";
+    let six = [
+        format!("0: {tailnet6}:0D3D 00000000000000000000000000000000:0000 0A"),
+        format!("1: {tailnet6}:0D3D 5C117AFD0000E0A10000000002000000:C350 01"),
+    ];
+    for (file, lines) in [
+        ("tcp", &["0: 0B01A8C0:0016 0C01A8C0:C350 01"][..]),
+        ("tcp", &["0: 00000000:1F90 00000000:0000 0A", "1: 67666564:1F90 01004064:C350 01"][..]),
+        ("tcp6", &["0: 0000000000000000FFFF000067666564:0016 0000000000000000FFFF000001004064:C350 01"][..]),
+        ("tcp6", &[six[0].as_str(), six[1].as_str()][..]),
     ] {
-        let _ = std::fs::remove_file(proc.path().join("tcp"));
+        write("tcp", &[]);
         let _ = std::fs::remove_file(proc.path().join("tcp6"));
-        write(file, line);
-        assert!(wg_net::remote(proc.path()), "{line}");
+        write(file, lines);
+        assert!(wg_net::remote(proc.path()), "{lines:?}");
     }
+    // What listens in one table can own a connection in the other: `::` takes IPv4 too.
+    write("tcp", &["0: 67666564:1F90 01004064:C350 01"]);
+    write("tcp6", &["0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A"]);
+    assert!(wg_net::remote(proc.path()));
 }
 
 #[test]
@@ -356,7 +411,8 @@ fn connect_asks_for_the_keys_and_is_connected_once_the_peer_answers() {
         assert!(Instant::now() < deadline, "nothing was sent");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(fake.probed.lock().unwrap()[0].ip(), "10.1.0.1".parse::<IpAddr>().unwrap());
+    let (link, to) = fake.probed.lock().unwrap()[0].clone();
+    assert_eq!((link.as_str(), to.ip()), ("vpn-work", "10.1.0.1".parse::<IpAddr>().unwrap()));
     assert_eq!(manager.list(fake.uid, &home), listed("connecting"));
     fake.answer_on("vpn-work");
     wait_for(&events, "connected", state_is(State::Connected));
@@ -530,6 +586,97 @@ fn only_all_traffic_and_only_remotely_is_on_trial() {
         assert!(events.try_iter().next().is_none(), "remote {remote}");
         manager.disconnect(fake.uid, "work").unwrap();
         ended(&events);
+    }
+}
+
+#[test]
+fn a_tunnel_that_takes_every_lookup_over_a_remote_session_is_on_trial_too() {
+    let fake = Fake::new();
+    fake.profile("work", &split().replace("[Peer]", "DNS = 10.1.0.1\n[Peer]"));
+    fake.set("answers");
+    fake.remote();
+    let (manager, events) = fake.manager();
+    manager.connect(fake.uid, &fake.home(), "work", ":1.1").unwrap();
+    question(&events);
+    manager.answer(fake.uid, "work", &keys(&[PRIVATE])).unwrap();
+    let warning = wait_for(&events, "the warning", |e| matches!(e, Event::NeedsInput { .. }));
+    let Event::NeedsInput { request, .. } = warning else {
+        unreachable!()
+    };
+    assert_eq!(request.kind, "keep");
+    assert!(request.prompt.contains("name") && !request.prompt.contains("All traffic"), "{request:?}");
+    assert!(ended(&events).contains("wasn't kept"));
+    fake.nothing_left();
+}
+
+/// Set once the lookup of the slow server has begun, and to let it end.
+static LOOKING: AtomicBool = AtomicBool::new(false);
+static FOUND: AtomicBool = AtomicBool::new(false);
+
+fn slow(endpoint: &str) -> Result<SocketAddr, String> {
+    if endpoint == "192.0.2.99:51820" {
+        LOOKING.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !FOUND.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    resolve(endpoint)
+}
+
+#[test]
+fn a_slow_lookup_holds_up_no_other_tunnel() {
+    let fake = Fake::new();
+    fake.profile("far", &split().replace("192.0.2.7", "192.0.2.99"));
+    fake.profile("work", &split());
+    fake.set("answers");
+    let (manager, events) = fake.manager_on(Host { resolve: slow, ..fake.host() });
+    let answer = |name: &'static str| {
+        manager.connect(fake.uid, &fake.home(), name, ":1.1").unwrap();
+        let (manager, uid) = (manager.clone(), fake.uid);
+        std::thread::spawn(move || manager.answer(uid, name, &keys(&[PRIVATE])).unwrap())
+    };
+    let far = answer("far");
+    while !LOOKING.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    answer("work").join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "it waited for the other's lookup");
+    FOUND.store(true, Ordering::SeqCst);
+    far.join().unwrap();
+    for name in ["far", "work"] {
+        manager.disconnect(fake.uid, name).unwrap();
+        ended(&events);
+    }
+    fake.nothing_left();
+}
+
+#[test]
+fn a_trial_takes_the_link_down_whatever_else_fails() {
+    for broken in ["network", "up"] {
+        let fake = Fake::new();
+        fake.profile("work", &full());
+        fake.set("answers");
+        fake.remote();
+        let (manager, events) = fake.manager();
+        manager.connect(fake.uid, &fake.home(), "work", ":1.1").unwrap();
+        manager.answer(fake.uid, "work", &keys(&[PRIVATE])).unwrap();
+        wait_for(&events, "connected", state_is(State::Connected));
+        let file = fake.at("units").join(format!("05-autark-wg-vpn-work.{broken}"));
+        std::fs::remove_file(&file).unwrap();
+        if broken == "network" {
+            // A folder in its place, which can't be removed as a file.
+            std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+        }
+        let why = ended(&events);
+        assert_eq!(fake.names("net"), Vec::<String>::new(), "{broken}: {why}");
+        if broken == "network" {
+            assert!(why.contains("couldn't be removed"), "{why}");
+            assert_eq!(fake.names("units"), ["05-autark-wg-vpn-work.network", "05-autark-wg-vpn-work.up"]);
+        } else {
+            fake.nothing_left();
+        }
     }
 }
 

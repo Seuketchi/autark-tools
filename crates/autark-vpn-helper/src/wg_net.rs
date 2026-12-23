@@ -8,12 +8,14 @@
 
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
+
+use socket2::{Domain, Socket, Type};
 
 use crate::trust;
 use crate::wg_keys::Keys;
@@ -26,6 +28,9 @@ const MAIN_PRIORITY: u32 = 5280;
 const TUNNEL_PRIORITY: u32 = 5290;
 const PREFIX: &str = "05-autark-wg-";
 const HEADER: &str = "# Written by autark-vpn-helper, and removed with the tunnel.\n";
+
+/// Sends something to an address by the link of that name.
+pub type Probe = Arc<dyn Fn(&str, SocketAddr) + Send + Sync>;
 
 /// Where things are and what is asked of the system: `Host::system()` in the helper, somewhere else in a test.
 #[derive(Clone)]
@@ -43,8 +48,8 @@ pub struct Host {
     pub proc_net: PathBuf,
     /// An endpoint's `host:port` to an address, before the tunnel takes the traffic the lookup would need.
     pub resolve: fn(&str) -> Result<SocketAddr, String>,
-    /// Sends a packet towards `address`, so WireGuard has something to start a handshake for.
-    pub probe: Arc<dyn Fn(SocketAddr) + Send + Sync>,
+    /// Sends a packet to `address` by the link, so WireGuard has something to start a handshake for.
+    pub probe: Probe,
     /// How long a tunnel that could cut a remote session stays up unless it's kept.
     pub trial: Duration,
     /// How long networkd has to make the interface.
@@ -84,14 +89,13 @@ fn look_up(endpoint: &str) -> Result<SocketAddr, String> {
     addresses.first().copied().ok_or_else(unknown)
 }
 
-fn send_towards(address: SocketAddr) {
-    let from: IpAddr = if address.is_ipv4() {
-        Ipv4Addr::UNSPECIFIED.into()
-    } else {
-        Ipv6Addr::UNSPECIFIED.into()
-    };
+fn send_towards(link: &str, address: SocketAddr) {
+    // By the link or not at all: by the routing table it could leave another way, a work VPN's say, and greet nobody.
     // Whether it gets there is of no account.
-    let _ = UdpSocket::bind((from, 0)).and_then(|socket| socket.send_to(&[], address));
+    let _ = Socket::new(Domain::for_address(address), Type::DGRAM, None).and_then(|socket| {
+        socket.bind_device(Some(link.as_bytes()))?;
+        socket.send_to(&[], &address.into())
+    });
 }
 
 /// Where to send, for each peer that can be greeted, so that WireGuard does.
@@ -164,9 +168,6 @@ pub fn netdev(link: &str, conf: &Conf, units: &Path, table: u32) -> String {
 /// The `.network` of `link`.
 pub fn network(link: &str, conf: &Conf, table: u32) -> String {
     let mut out = format!("{HEADER}[Match]\nName={link}\n\n[Link]\nRequiredForOnline=no\n\n[Network]\n");
-    for address in &conf.addresses {
-        out += &format!("Address={address}\n");
-    }
     for server in &conf.dns {
         out += &format!("DNS={server}\n");
     }
@@ -184,6 +185,11 @@ pub fn network(link: &str, conf: &Conf, table: u32) -> String {
     // KeepConfiguration: without it networkd, as it sets this link up, drops every rule it didn't make itself,
     // Tailscale's among them.
     out += "LinkLocalAddressing=no\nIPv6AcceptRA=no\nKeepConfiguration=yes\n";
+    // No route for an address's network: it would be in the main table, ahead of the LAN and of the way out. What
+    // goes into the tunnel is what AllowedIPs says, by the tunnel's table.
+    for address in &conf.addresses {
+        out += &format!("\n[Address]\nAddress={address}\nAddPrefixRoute=no\n");
+    }
     out += &format!(
         "\n[RoutingPolicyRule]\nFamily=both\nTable=main\nSuppressPrefixLength=0\nPriority={MAIN_PRIORITY}\n\
          \n[RoutingPolicyRule]\nFamily=both\nFirewallMark={MARK}\nInvertRule=yes\nTable={table}\n\
@@ -228,23 +234,40 @@ fn is_tailnet(address: IpAddr) -> bool {
     }
 }
 
-/// Whether someone is connected to this computer from elsewhere: an open connection to its SSH port from another
-/// machine, or any to its tailnet address.
+/// Whether someone may be connected to this computer from elsewhere: an open connection to its SSH port from another
+/// machine, or to a port that listens on its tailnet address, or no telling. As `autark-airplane` has it.
 pub fn remote(proc_net: &Path) -> bool {
-    ["tcp", "tcp6"].iter().any(|file| {
-        let table = std::fs::read_to_string(proc_net.join(file)).unwrap_or_default();
-        table.lines().skip(1).any(|line| {
+    // A listener in either table can own a connection in the other (`::` takes IPv4 too), so both are read first.
+    let mut listening = Vec::new();
+    let mut established = Vec::new();
+    for file in ["tcp", "tcp6"] {
+        let table = match std::fs::read_to_string(proc_net.join(file)) {
+            Ok(table) => table,
+            // No IPv6, no table of it.
+            Err(error) if file == "tcp6" && error.kind() == std::io::ErrorKind::NotFound => continue,
+            // Not knowing is not the same as nobody there.
+            Err(_) => return true,
+        };
+        for line in table.lines().skip(1) {
             let mut fields = line.split_whitespace().skip(1);
-            let (Some(local), Some(_), Some("01")) = (fields.next(), fields.next(), fields.next()) else {
-                return false;
+            let (Some(local), Some(_), Some(state)) = (fields.next(), fields.next(), fields.next()) else {
+                continue;
             };
             let Some((address, port)) = local.split_once(':') else {
-                return false;
+                continue;
             };
-            proc_address(address).is_some_and(|address| {
-                !address.is_loopback() && (port == "0016" || is_tailnet(address))
-            })
-        })
+            let (Some(address), Ok(port)) = (proc_address(address), u16::from_str_radix(port, 16)) else {
+                continue;
+            };
+            match state {
+                "01" => established.push((address, port)),
+                "0A" => listening.push(port),
+                _ => {}
+            }
+        }
+    }
+    established.into_iter().any(|(address, port)| {
+        !address.is_loopback() && (port == 22 || is_tailnet(address) && listening.contains(&port))
     })
 }
 
@@ -283,18 +306,23 @@ fn write(path: &Path, bytes: &[u8], mode: u32, group: Option<u32>) -> Result<(),
         .map_err(failed)
 }
 
-/// Builds `link`. If anything fails, nothing is left.
-pub fn up(host: &Host, link: &str, table: u32, conf: &Conf, keys: &Keys) -> Result<(), String> {
-    if std::fs::symlink_metadata(host.sys_net.join(link)).is_ok() {
-        return Err(format!("there's already an interface called {link}"));
-    }
-    let group = host.group.ok_or("there's no systemd-network group, so networkd couldn't read the keys")?;
+/// `conf` with its endpoints as addresses. It can take long, and has to be done while the network is as it was.
+pub fn resolved(host: &Host, conf: &Conf) -> Result<Conf, String> {
     let mut conf = conf.clone();
     for peer in &mut conf.peers {
         if let Some(endpoint) = &peer.endpoint {
             peer.endpoint = Some((host.resolve)(endpoint)?.to_string());
         }
     }
+    Ok(conf)
+}
+
+/// Builds `link`, `conf`'s endpoints being `resolved` ones. If anything fails, nothing is left.
+pub fn up(host: &Host, link: &str, table: u32, conf: &Conf, keys: &Keys) -> Result<(), String> {
+    if std::fs::symlink_metadata(host.sys_net.join(link)).is_ok() {
+        return Err(format!("there's already an interface called {link}"));
+    }
+    let group = host.group.ok_or("there's no systemd-network group, so networkd couldn't read the keys")?;
     if !host.units.is_dir() {
         let failed = |error: std::io::Error| format!("{}: {error}", host.units.display());
         std::fs::DirBuilder::new().recursive(true).create(&host.units).map_err(failed)?;
@@ -311,8 +339,8 @@ pub fn up(host: &Host, link: &str, table: u32, conf: &Conf, keys: &Keys) -> Resu
                 key(&format!("psk{number}"), preshared.as_str())?;
             }
         }
-        write(&file("netdev"), netdev(link, &conf, &host.units, table).as_bytes(), 0o644, None)?;
-        write(&file("network"), network(link, &conf, table).as_bytes(), 0o644, None)?;
+        write(&file("netdev"), netdev(link, conf, &host.units, table).as_bytes(), 0o644, None)?;
+        write(&file("network"), network(link, conf, table).as_bytes(), 0o644, None)?;
         networkctl(host, &["reload"])
     })();
     built.inspect_err(|_| {
@@ -339,12 +367,16 @@ fn made(units: &Path) -> Vec<(String, String)> {
 
 /// Removes `link` and everything made for it; fine if there's nothing. An interface no helper made is left alone.
 pub fn down(host: &Host, link: &str) -> Result<(), String> {
-    let ends: Vec<String> = made(&host.units)
-        .into_iter()
-        .filter(|(of, _)| of == link)
-        .map(|(_, end)| end)
-        .collect();
-    let remove = |end: &str| {
+    if !made(&host.units).iter().any(|(of, end)| of == link && end == "up") {
+        return Ok(());
+    }
+    remove(host, link)
+}
+
+/// Removes `link`, which the caller knows a helper made, and its files. Every step is tried, whatever fails before it,
+/// and the first failure is told afterwards; the `.up` file then stays, for another try.
+pub fn remove(host: &Host, link: &str) -> Result<(), String> {
+    let delete = |end: &str| {
         let path = unit(&host.units, link, end);
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -353,20 +385,20 @@ pub fn down(host: &Host, link: &str) -> Result<(), String> {
             _ => Ok(()),
         }
     };
-    if !ends.iter().any(|end| end == "up") {
-        return Ok(());
-    }
-    for end in ends.iter().filter(|end| *end != "up") {
-        remove(end)?;
-    }
-    // Without its .network the link is nobody's to networkd, which takes its rules away; then the link goes, and
-    // its routes with it. It goes even if the reload failed: the `.up` file then stays, for another try.
+    let files: Vec<Result<(), String>> = made(&host.units)
+        .iter()
+        .filter(|(of, end)| of == link && end != "up")
+        .map(|(_, end)| delete(end))
+        .collect();
+    // Without its .network the link is nobody's to networkd, which takes its rules away; then the link goes, and its
+    // routes with it.
     let reloaded = networkctl(host, &["reload"]);
-    if std::fs::symlink_metadata(host.sys_net.join(link)).is_ok() {
-        networkctl(host, &["delete", link])?;
-    }
-    reloaded?;
-    remove("up")
+    let gone = match std::fs::symlink_metadata(host.sys_net.join(link)) {
+        Ok(_) => networkctl(host, &["delete", link]),
+        Err(_) => Ok(()),
+    };
+    files.into_iter().chain([reloaded, gone]).collect::<Result<(), String>>()?;
+    delete("up")
 }
 
 /// The links a helper made and didn't remove.
@@ -386,6 +418,18 @@ pub fn heard(host: &Host, link: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_packet_leaves_by_the_link_it_is_meant_for_alone() {
+        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        let to = listener.local_addr().unwrap();
+        // Were it sent by the routing table, this would arrive: a route elsewhere, as a work VPN has, would take it.
+        super::send_towards("nosuchlink0", to);
+        assert!(listener.recv(&mut [0]).is_err(), "sent by another way");
+        super::send_towards("lo", to);
+        assert_eq!(listener.recv(&mut [0]).unwrap(), 0);
+    }
+
     #[test]
     fn a_group_is_found_by_its_name() {
         let groups = "root:x:0:\nsystemd-network:x:76:\nbad:x:\n";

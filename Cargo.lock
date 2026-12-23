@@ -707,6 +707,7 @@ dependencies = [
  "blocking",
  "futures-util",
  "rustix",
+ "socket2",
  "tempfile",
  "zbus",
  "zeroize",

@@ -181,7 +181,13 @@ fn read(text: &str, stored: bool) -> Result<Conf, String> {
         let peer = peers.last_mut();
         match (in_peer, setting.as_str(), peer) {
             (Some(false), "privatekey", _) => conf.private_key = Some(key()?),
-            (Some(false), "address", _) => conf.addresses.extend(cidrs()?),
+            (Some(false), "address", _) => {
+                let addresses = cidrs()?;
+                if addresses.iter().any(|address| address.ip.is_ipv4() && address.prefix < 8) {
+                    return Err(refused(format!("{name} has an IPv4 address wider than /8")));
+                }
+                conf.addresses.extend(addresses);
+            }
             (Some(false), "mtu", _) => conf.mtu = Some(number(576)?),
             (Some(false), "listenport", _) => conf.listen_port = Some(number(1)?),
             (Some(false), "dns", _) => {
@@ -462,6 +468,17 @@ mod tests {
         {
             assert!(parse(&text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn an_ipv4_address_is_no_wider_than_a_slash_8() {
+        for wide in ["172.16.0.2/1", "10.0.0.2/7", "10.0.0.2/0", "10.9.9.9/32, 172.16.0.2/1"] {
+            let why = parse(&minimal(&format!("Address = {wide}"), "")).unwrap_err();
+            assert!(why.contains("/8") && !why.contains("172.16"), "{wide}: {why}");
+            assert!(parse_stored(&format!("[Interface]\nAddress = {wide}\n")).is_err());
+        }
+        // IPv6 has no such limit, and AllowedIPs may be anything.
+        assert!(parse(&minimal("Address = 10.0.0.3/8, fd00::2/7", "AllowedIPs = 0.0.0.0/0")).is_ok());
     }
 
     #[test]

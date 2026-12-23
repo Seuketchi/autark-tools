@@ -62,6 +62,8 @@ fn fake_network(folder: &Path) -> std::io::Result<Host> {
         std::fs::create_dir(folder.join(part))?;
     }
     std::fs::write(folder.join("answers"), "")?;
+    // Nobody is connected from elsewhere: no table at all would read as someone.
+    std::fs::write(folder.join("proc/tcp"), "  sl  local_address rem_address   st\n")?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_networkctl.sh");
     std::os::unix::fs::symlink(script, folder.join("networkctl"))?;
     Ok(Host {
@@ -72,7 +74,7 @@ fn fake_network(folder: &Path) -> std::io::Result<Host> {
         sys_net: folder.join("net"),
         proc_net: folder.join("proc"),
         resolve: |_| Ok(([192, 0, 2, 1], 51820).into()),
-        probe: Arc::new(|_| {}),
+        probe: Arc::new(|_, _| {}),
         trial: Duration::from_secs(120),
         appear: Duration::from_secs(10),
     })

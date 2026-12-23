@@ -88,7 +88,7 @@ fn setup_with(
                 sys_net: root.path().join("net"),
                 proc_net: root.path().join("proc"),
                 resolve: |endpoint| Err(format!("{endpoint} isn't looked up here")),
-                probe: Arc::new(|_| {}),
+                probe: Arc::new(|_, _| {}),
                 trial: Duration::ZERO,
                 appear: Duration::ZERO,
             },
