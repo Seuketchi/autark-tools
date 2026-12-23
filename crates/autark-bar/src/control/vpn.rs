@@ -155,11 +155,14 @@ pub fn lock() -> gtk::Image {
     image.add_css_class("icon");
     image.add_css_class("vpn-lock");
     image.set_valign(gtk::Align::Center);
+    speak::name(&image, "VPN is connected");
     hub().tunnels.watch(&image, |image, tunnels| {
         let name = locked(tunnels);
         image.set_visible(name.is_some());
         if let Some(name) = name {
-            image.set_tooltip_text(Some(&format!("VPN: {name} is connected")));
+            let says = format!("VPN: {name} is connected");
+            image.set_tooltip_text(Some(&says));
+            speak::name(image, &says);
         }
     });
     image

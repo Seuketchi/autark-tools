@@ -758,19 +758,6 @@ fn airplane_row(status: &airplane::Status, on_anyway: &[String]) -> AirplaneRow 
     }
 }
 
-/// What is asked before the radios go off: what drops, who that cuts off, and that it comes back unless kept.
-fn airplane_question(drops: &str, why: &[String]) -> String {
-    let mut asked = drops.to_owned();
-    if !why.is_empty() {
-        asked += &format!(
-            "\n\nThis looks like a remote session, so you will be cut off:\n• {}",
-            why.join("\n• ")
-        );
-    }
-    let minutes = airplane::TRIAL_SECONDS / 60;
-    asked + &format!("\n\nThe radios come back in {minutes} minutes unless you keep airplane mode on.")
-}
-
 /// The airplane row's parts. The widgets are held weakly, as their own handlers hold this.
 #[derive(Clone)]
 struct AirplaneView {
@@ -812,7 +799,7 @@ impl AirplaneView {
                 stop.set_visible(row.stop);
                 self.switch.put_back(|switch| switch.set_active(row.on));
             }
-            Err(error) => note.set_label(&error.to_string()),
+            Err(error) => note.set_label(&error.sentence()),
         }
     }
 
@@ -859,7 +846,7 @@ impl AirplaneView {
             return;
         };
         let why = self.air.remote();
-        let question = airplane_question(&self.air.drops(), &why);
+        let question = airplane::question(&self.air.drops(), &why);
         let confirmed = !why.is_empty();
         let view = self.clone();
         privileged::confirm(&anchor, "Turn on airplane mode?", &question, "Turn on", move || {
@@ -868,7 +855,7 @@ impl AirplaneView {
                 |view, result| match result {
                     // Someone connected while the question was up: ask again, with that in it.
                     Err(airplane::Error::Remote(_)) => view.ask(),
-                    result => view.done(result.err().map(|error| error.to_string())),
+                    result => view.done(result.err().map(|error| error.sentence())),
                 },
             );
         });
@@ -877,35 +864,28 @@ impl AirplaneView {
     fn turn_off(&self) {
         self.run(airplane::Airplane::off, |view, result| {
             view.done(match result {
-                Ok(missing) if missing.is_empty() => None,
-                Ok(missing) => Some(format!("Not there now, and switched on when back: {}", missing.join(", "))),
-                Err(airplane::Error::NotOn) => None,
-                Err(error) => Some(error.to_string()),
+                // Radios that are not there are said by the row, as waited for.
+                Ok(_) | Err(airplane::Error::NotOn) => None,
+                Err(error) => Some(error.sentence()),
             });
         });
     }
 
     fn keep_on(&self) {
-        self.run(airplane::Airplane::keep, |view, result| view.done(result.err().map(|error| error.to_string())));
+        self.run(airplane::Airplane::keep, |view, result| view.done(result.err().map(|error| error.sentence())));
     }
 
     /// Gives up on every radio that is waited for.
     fn stop_waiting(&self) {
-        let forget = |air: &airplane::Airplane| -> Result<(), airplane::Error> {
-            for name in air.status()?.pending {
-                air.forget_radio(&name)?;
-            }
-            Ok(())
-        };
-        self.run(forget, |view, result| view.done(result.err().map(|error| error.to_string())));
+        self.run(airplane::Airplane::stop_waiting, |view, result| view.done(result.err().map(|error| error.sentence())));
     }
 
     /// Ends a trial whose timer can't fire any more, and retries what is waited for.
     fn recover(&self) {
         self.run(airplane::Airplane::recover, |view, result| match result {
-            Err(error) => view.done(Some(error.to_string())),
-            // The error line may be saying something else of the pane's.
-            Ok(_) => view.show(),
+            // The row says which radios are waited for. And the error line may be saying something else of the pane's.
+            Ok(_) | Err(airplane::Error::Missing(_)) => view.show(),
+            Err(error) => view.done(Some(error.sentence())),
         });
     }
 }
@@ -2043,15 +2023,6 @@ mod tests {
         assert!(trial.note.contains("Wi-Fi (phy9)") && trial.note.contains("in 95 s"), "{trial:?}");
     }
 
-    #[test]
-    fn the_airplane_question_says_what_drops_and_who_is_cut_off() {
-        let asked = airplane_question("Airplane mode switches off Wi-Fi.", &[]);
-        assert!(asked.starts_with("Airplane mode switches off Wi-Fi."), "{asked}");
-        assert!(asked.contains("2 minutes") && !asked.contains("remote"), "{asked}");
-        let asked = airplane_question("Off.", &["an SSH connection is open".to_owned()]);
-        assert!(asked.contains("cut off") && asked.contains("an SSH connection is open"), "{asked}");
-    }
-
     /// A fake laptop with Wi-Fi on and Bluetooth off: nothing here reaches a radio or systemd.
     fn fake_laptop(root: &std::path::Path, ssh: bool) -> Arc<airplane::Airplane> {
         let put = |path: &str, content: &str| {
@@ -2156,6 +2127,7 @@ mod tests {
         ok.emit_clicked();
         wait_for(|| status.is_visible() && switch.is_sensitive());
         assert!(status.label().contains("systemctl --user enable"), "{}", status.label());
+        assert!(status.label().starts_with("Couldn't") && status.label().ends_with('.'), "{}", status.label());
         assert!(!switch.is_active());
         assert_eq!(std::fs::read(dir.path().join("dev/rfkill")).unwrap().len(), 0);
     }
@@ -2264,13 +2236,20 @@ mod tests {
         assert!(shows(&section, "still switched on: Wi-Fi (phy9)"));
         assert!(!button(section.upcast_ref(), "Stop waiting").get_visible());
 
-        // Wi-Fi is gone when airplane mode ends.
+        // Wi-Fi is gone when airplane mode ends: the row says it is waited for, and says it once.
+        let switch: gtk::Switch = found(section.upcast_ref()).expect("a switch");
+        wait_for(|| switch.is_sensitive() && switch.is_active());
         std::fs::remove_dir_all(dir.path().join("sys/class/rfkill/rfkill1")).unwrap();
-        air.off().unwrap();
+        switch.set_active(false);
+        wait_for(|| switch.is_sensitive() && !air.status().unwrap().on);
+        assert!(shows(&section, "switch back on: Wi-Fi (phy9)"));
+        assert!(!status.is_visible(), "{}", status.label());
         let section = airplane_section(air.clone(), &status).expect("one is waited for");
         let stop = button(section.upcast_ref(), "Stop waiting");
-        wait_for(|| stop.is_sensitive() && status.is_visible());
+        wait_for(|| stop.is_sensitive());
         assert!(shows(&section, "switch back on: Wi-Fi (phy9)"));
+        // The row says it already: the pane's error line does not repeat it.
+        assert!(!status.is_visible(), "{}", status.label());
         assert!(stop.get_visible());
         stop.emit_clicked();
         wait_for(|| stop.is_sensitive() && !stop.get_visible());

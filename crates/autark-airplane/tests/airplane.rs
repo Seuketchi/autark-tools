@@ -728,3 +728,39 @@ fn waiting_for_every_radio_can_be_stopped_too() {
     assert!(laptop.air.forget_radio("every radio").unwrap());
     assert!(!laptop.saved());
 }
+
+#[test]
+fn an_error_reads_as_a_sentence_in_a_window() {
+    assert_eq!(Error::NotOn.sentence(), "Airplane mode is not on.");
+    // One that brings its own stop doesn't get a second.
+    let error = Error::Timer("Is it running?".to_owned());
+    assert_eq!(error.sentence(), "Couldn't arm the revert, so nothing was switched off: Is it running?");
+}
+
+#[test]
+fn the_question_says_what_drops_who_is_cut_off_and_that_the_radios_come_back() {
+    assert_eq!(
+        autark_airplane::question("Wi-Fi goes.", &[]),
+        "Wi-Fi goes.\n\nThe radios come back in 2 minutes unless you keep airplane mode on."
+    );
+    let why = ["SSH is open".to_owned(), "so is 22".to_owned()];
+    assert_eq!(
+        autark_airplane::question("Wi-Fi goes.", &why),
+        "Wi-Fi goes.\n\nThis looks like a remote session, so you will be cut off:\n• SSH is open\n• so is 22\n\n\
+         The radios come back in 2 minutes unless you keep airplane mode on."
+    );
+}
+
+#[test]
+fn every_wait_can_be_stopped_at_once() {
+    let laptop = laptop();
+    laptop.air.on(false).unwrap();
+    unplug(&laptop, 1);
+    unplug(&laptop, 2);
+    laptop.air.off().unwrap();
+    assert_eq!(laptop.air.status().unwrap().pending, ["phy0", "wwan0"]);
+    laptop.air.stop_waiting().unwrap();
+    assert!(laptop.air.status().unwrap().pending.is_empty() && !laptop.saved());
+    // With nothing waited for there is nothing to do.
+    laptop.air.stop_waiting().unwrap();
+}

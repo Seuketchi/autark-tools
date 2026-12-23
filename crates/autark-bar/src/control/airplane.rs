@@ -18,6 +18,7 @@ use gtk::{gio, glib};
 use super::state;
 use super::tile::TileView;
 use crate::shared::Shared;
+use crate::speak;
 
 /// The panel's page that asks before the radios go off.
 pub const PAGE: &str = "airplane";
@@ -115,14 +116,17 @@ pub fn glyph(hub: Option<&Rc<Hub>>) -> gtk::Image {
     image.add_css_class("icon");
     image.set_valign(gtk::Align::Center);
     image.set_visible(false);
+    speak::name(&image, "Airplane mode is on");
     let Some(hub) = hub else { return image };
     hub.status.watch(&image, |image, status| {
         image.set_visible(status.on);
-        image.set_tooltip_text(Some(if status.trial_left.is_some() {
+        let says = if status.trial_left.is_some() {
             "Airplane mode is on; the radios come back unless you keep it"
         } else {
             "Airplane mode is on"
-        }));
+        };
+        image.set_tooltip_text(Some(says));
+        speak::name(image, says);
     });
     image
 }
@@ -237,8 +241,8 @@ impl AirplaneTile {
         on_click(&self.view.button, Self::clicked);
         on_click(&self.turn_on, Self::turn_on);
         on_click(&self.cancel, |tile| tile.leave_page());
-        on_click(&self.keep, |tile| tile.act(Airplane::keep, |result| result.err().map(|err| err.to_string())));
-        on_click(&self.stop, |tile| tile.act(stop_waiting, |result| result.err().map(|err| err.to_string())));
+        on_click(&self.keep, |tile| tile.act(Airplane::keep, |result| result.err().map(|err| err.sentence())));
+        on_click(&self.stop, |tile| tile.act(Airplane::stop_waiting, |result| result.err().map(|err| err.sentence())));
 
         let weak = Rc::downgrade(self);
         self.hub.status.watch(&self.view.button, move |_, status| {
@@ -263,16 +267,15 @@ impl AirplaneTile {
             return;
         }
         self.act(Airplane::off, |result| match result {
-            Ok(missing) if missing.is_empty() => None,
-            Ok(missing) => Some(format!("Not there now, and switched on when back: {}", missing.join(", "))),
-            Err(Error::NotOn) => None,
-            Err(err) => Some(err.to_string()),
+            // Radios that are not there are said by the line, as waited for.
+            Ok(_) | Err(Error::NotOn) => None,
+            Err(err) => Some(err.sentence()),
         });
     }
 
     fn ask(self: &Rc<Self>) {
         let why = self.hub.air.remote();
-        self.question.set_label(&state::airplane_question(&self.hub.air.drops(), &why));
+        self.question.set_label(&autark_airplane::question(&self.hub.air.drops(), &why));
         self.warned.set(!why.is_empty());
         self.problem.set_visible(false);
         if let Some(stack) = self.stack.upgrade() {
@@ -302,7 +305,7 @@ impl AirplaneTile {
                     // Someone connected while the question was up: ask again, with that in it.
                     Err(Error::Remote(_)) => tile.ask(),
                     Err(err) => {
-                        tile.problem.set_label(&err.to_string());
+                        tile.problem.set_label(&err.sentence());
                         tile.problem.set_visible(true);
                     }
                 }
@@ -387,14 +390,6 @@ impl AirplaneTile {
             self.error.take();
         }
     }
-}
-
-/// Gives up on every radio that is waited for.
-fn stop_waiting(air: &Airplane) -> Result<(), Error> {
-    for name in air.status()?.pending {
-        air.forget_radio(&name)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -548,7 +543,9 @@ mod tests {
         tile.view.button.emit_clicked();
         tile.turn_on.emit_clicked();
         wait_for("the reason", || tile.problem.is_visible() && tile.view.button.is_sensitive());
-        assert!(tile.problem.label().contains("systemctl --user enable"), "{}", tile.problem.label());
+        let why = tile.problem.label();
+        assert!(why.contains("systemctl --user enable"), "{why}");
+        assert!(why.starts_with("Couldn't") && why.ends_with('.'), "{why}");
         assert_eq!((page(&stack).as_str(), written(dir.path())), (PAGE, 0));
         // Asked again, the old reason is gone.
         tile.cancel.emit_clicked();
@@ -597,9 +594,15 @@ mod tests {
         elsewhere.on(false).unwrap();
         wait_for("the plane", || plane.get_visible() && tile.view.button.has_css_class("on"));
 
+        assert_eq!(
+            crate::speak::tree::name_of(&plane).as_deref(),
+            Some("Airplane mode is on; the radios come back unless you keep it")
+        );
+
+        // Off from the tile with Wi-Fi gone: the line says it is waited for, and says it once.
         std::fs::remove_dir_all(root.join("sys/class/rfkill/rfkill1")).unwrap();
-        elsewhere.off().unwrap();
-        wait_for("the plane to go", || !plane.get_visible() && tile.stop.get_visible());
+        tile.view.button.emit_clicked();
+        wait_for("the plane to go", || !plane.get_visible() && tile.stop.get_visible() && tile.view.button.is_sensitive());
         assert_eq!(tile.line.label(), "Waiting to switch back on: Wi-Fi (phy9).");
         assert!(tile.under.is_visible() && !tile.keep.get_visible());
 

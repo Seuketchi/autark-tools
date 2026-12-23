@@ -31,6 +31,17 @@ const EVERY_RADIO: &str = "every radio";
 /// How long airplane mode lasts unless it is kept.
 pub const TRIAL_SECONDS: u64 = 120;
 
+/// What a window asks before the radios go off: what goes ([`Airplane::drops`]), who that cuts off if this looks like a
+/// session from afar ([`Airplane::remote`]), and that they come back unless kept.
+pub fn question(drops: &str, why: &[String]) -> String {
+    let mut asked = drops.to_owned();
+    if !why.is_empty() {
+        asked += &format!("\n\nThis looks like a remote session, so you will be cut off:\n• {}", why.join("\n• "));
+    }
+    let minutes = TRIAL_SECONDS / 60;
+    asked + &format!("\n\nThe radios come back in {minutes} minutes unless you keep airplane mode on.")
+}
+
 /// A radio as `/sys/class/rfkill` lists it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Radio {
@@ -91,6 +102,20 @@ pub enum Error {
     /// Radios that did not switch when told to.
     Stuck(Vec<String>),
     Io(io::Error),
+}
+
+impl Error {
+    /// The message with a capital and a full stop, as a window shows it.
+    pub fn sentence(&self) -> String {
+        let why = self.to_string();
+        let mut chars = why.chars();
+        let first = chars.next().into_iter().flat_map(char::to_uppercase);
+        let mut out: String = first.chain(chars).collect();
+        if !out.ends_with(['.', '!', '?']) {
+            out.push('.');
+        }
+        out
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -393,6 +418,14 @@ impl Airplane {
             }
         }
         Ok(true)
+    }
+
+    /// Gives up on every radio that is waited for.
+    pub fn stop_waiting(&self) -> Result<(), Error> {
+        for name in self.status()?.pending {
+            self.forget_radio(&name)?;
+        }
+        Ok(())
     }
 
     /// Returns once a radio in `names` is there or the radios change, and after `longest` at the latest. It holds no

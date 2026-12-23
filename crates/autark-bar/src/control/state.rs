@@ -1,7 +1,7 @@
 //! What each part of the Control Center says for the state it is given. No widgets here: the tiles, the sliders and
 //! the strip only show these, so the words and the rules are tested without a display.
 
-use autark_airplane::{Status, TRIAL_SECONDS};
+use autark_airplane::Status;
 use autark_common::theme::Mode;
 
 use super::bluetooth::Bluetooth;
@@ -79,17 +79,6 @@ pub fn airplane_note(status: &Status, on_anyway: &[String]) -> Option<String> {
         .map(|left| format!("The radios come back in {left} s unless you keep airplane mode on."));
     let lines: Vec<String> = still.into_iter().chain(trial).collect();
     (!lines.is_empty()).then(|| lines.join(" "))
-}
-
-/// What the page asks before the radios go off: what goes, why it looks like a remote session if it does, and when
-/// they come back.
-pub fn airplane_question(drops: &str, why: &[String]) -> String {
-    let mut asked = drops.to_owned();
-    if !why.is_empty() {
-        asked += &format!("\n\nThis looks like a remote session, so you will be cut off:\n• {}", why.join("\n• "));
-    }
-    let minutes = TRIAL_SECONDS / 60;
-    asked + &format!("\n\nThe radios come back in {minutes} minutes unless you keep airplane mode on.")
 }
 
 /// Do Not Disturb is the notification daemon's Focus.
@@ -267,21 +256,6 @@ mod tests {
         assert_eq!(
             note(airplane(true, Some(5), &[]), &["Wi-Fi (phy0)"]).as_deref(),
             Some("Still switched on: Wi-Fi (phy0). The radios come back in 5 s unless you keep airplane mode on.")
-        );
-    }
-
-    #[test]
-    fn the_airplane_question_warns_a_remote_session_and_always_says_the_radios_come_back() {
-        let local = airplane_question("Wi-Fi goes.", &[]);
-        assert_eq!(
-            local,
-            "Wi-Fi goes.\n\nThe radios come back in 2 minutes unless you keep airplane mode on."
-        );
-        let remote = airplane_question("Wi-Fi goes.", &["SSH is open".into(), "so is 22".into()]);
-        assert_eq!(
-            remote,
-            "Wi-Fi goes.\n\nThis looks like a remote session, so you will be cut off:\n• SSH is open\n• so is 22\n\n\
-             The radios come back in 2 minutes unless you keep airplane mode on."
         );
     }
 
