@@ -156,6 +156,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "autark-airplane"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "autark-archive"
 version = "0.0.0"
 dependencies = [

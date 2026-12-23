@@ -1,0 +1,18 @@
+# For the autark repo: config/systemd/user/autark-airplane.service
+# Radio blocks outlive a reboot and the two-minute revert timer does not. This ends an airplane mode that was never kept:
+# every autark-airplane command does, so `status` at login is enough. A kept one is left alone.
+[Unit]
+Description=Revert an airplane mode that nobody kept
+After=graphical-session.target
+# A radio that is not there yet is tried again, a dozen times.
+StartLimitIntervalSec=600
+StartLimitBurst=12
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/autark-airplane status
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
