@@ -113,8 +113,9 @@ impl Bar {
     }
 }
 
-/// The rules for what is in the body's colours. With `dots`, Frost's window dots keep their own colours; only the grey
-/// they take behind another window is the bar's, as the theme's could be lost on the body's.
+/// The rules for what is in the body's colours. With `dots`, Frost's window dots keep their own colours, each with a
+/// ring of the bar's so that it shows on a body of its own colour; only the grey they take behind another window is the
+/// bar's, as the theme's could be lost on the body's.
 fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
     let w = "window.terminal-window";
     let Bar {
@@ -127,11 +128,16 @@ fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
         on_active,
     } = bar;
     let buttons = if dots {
-        format!("{w} windowcontrols button:backdrop {{ background-color: {active}; }}\n")
+        format!(
+            "{w} windowcontrols button {{ box-shadow: 0 0 0 1px {active}; }}
+{w} windowcontrols button:backdrop {{ background-color: {active}; }}
+"
+        )
     } else {
         format!(
             "{w} windowcontrols button {{ color: {quiet}; }}
 {w} windowcontrols button:hover {{ background-color: alpha({ink}, 0.08); color: {ink}; }}
+{w} windowcontrols button:active {{ background-color: alpha({ink}, 0.14); }}
 {w} windowcontrols button.close:hover {{ background-color: {danger}; color: {on_danger}; }}
 ",
             danger = p.danger,
@@ -575,7 +581,8 @@ mod tests {
     }
 
     /// Linen's quiet window buttons take the bar's ink, so they show on any body. Frost's dots keep their own colours,
-    /// but for the grey of a window behind another, which is the theme's and could be lost on the body's.
+    /// ringed in a shade 3:1 off the bar, but for the grey of a window behind another, which is the theme's and could be
+    /// lost on the body's.
     #[test]
     fn the_window_buttons_show_on_the_body() {
         let config = Config {
@@ -596,6 +603,11 @@ mod tests {
             Some(&palette.on_danger),
             "the close hover's text is the palette's on_danger, not white"
         );
+        // Pressed, a quiet button still says so.
+        assert_eq!(
+            said(&css, "windowcontrols button:active", "background-color"),
+            Some(format!("alpha({}, 0.14)", bar.ink))
+        );
         let mut frost = look(Design::Frost, false);
         frost.theme.controls = Controls::Dots;
         assert!(frost.theme.dots());
@@ -605,7 +617,26 @@ mod tests {
             said(&dots, "windowcontrols button:backdrop", "background-color").as_ref(),
             Some(&bar.active)
         );
-        assert_eq!(dots.matches("windowcontrols").count(), 1, "{dots}");
+        assert_eq!(dots.matches("windowcontrols").count(), 2, "{dots}");
+        // A body of a dot's own colour, the close dot's here: each has a ring that stands off the bar.
+        for (config, bar) in [(config.clone(), bar), {
+            let red = Config {
+                background: Some("#FF5F57".into()),
+                ..Config::default()
+            };
+            let bar = Bar::of(&body(&frost, &red, &|hex| hex.to_owned()));
+            (red, bar)
+        }] {
+            assert_eq!(
+                said(
+                    &chrome_css(&frost, &config),
+                    "windowcontrols button",
+                    "box-shadow"
+                ),
+                Some(format!("0 0 0 1px {}", bar.active))
+            );
+            assert!(contrast_ratio(&bar.active, &bar.background) >= 3.0);
+        }
     }
 
     /// A scheme of the terminal's own also paints the rest of the window; following the desktop, the sheet does.

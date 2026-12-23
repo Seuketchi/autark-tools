@@ -734,7 +734,6 @@ impl Window {
     }
 }
 
-/// What is running in these panes that closing them would end, by name.
 /// What the title leaves free at each side of the bar: the window's buttons are at one of them, at either, and the title
 /// is in the middle of the whole bar, not of what they leave of it.
 const TITLE_SIDE: i32 = 110;
@@ -756,6 +755,7 @@ fn centre_title(header: &HeaderRow) {
     header.handle.set_child(Some(&over));
 }
 
+/// What is running in these panes that closing them would end, by name.
 fn running(terminals: &[Terminal]) -> Vec<String> {
     terminals.iter().filter_map(tab::running).collect()
 }
