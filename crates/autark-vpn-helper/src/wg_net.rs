@@ -267,7 +267,8 @@ pub fn remote(proc_net: &Path) -> bool {
         }
     }
     established.into_iter().any(|(address, port)| {
-        !address.is_loopback() && (port == 22 || is_tailnet(address) && listening.contains(&port))
+        // Port 22 by whatever address: something here may bring a session in through loopback.
+        port == 22 || is_tailnet(address) && listening.contains(&port)
     })
 }
 

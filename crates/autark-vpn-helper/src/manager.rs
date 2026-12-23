@@ -496,14 +496,21 @@ impl Manager {
         // The lookups first: they may take long, and others shouldn't wait for them.
         let built = wg_net::resolved(host, &conf).and_then(|conf| {
             let _one = self.networkd.lock().unwrap();
-            wg_net::up(host, &link, table, &conf, &keys)
+            // Disconnected while the lookups ran: nothing is built.
+            if tunnel.inner.lock().unwrap().stopping {
+                return Ok(false);
+            }
+            wg_net::up(host, &link, table, &conf, &keys).map(|()| true)
         });
-        if let Err(why) = built {
+        if !matches!(built, Ok(true)) {
             self.tunnels.lock().unwrap().remove(profile_name);
             let stopping = tunnel.inner.lock().unwrap().stopping;
-            let detail = if stopping { String::new() } else { why.clone() };
+            let detail = match &built {
+                Err(why) if !stopping => why.clone(),
+                _ => String::new(),
+            };
             self.emit(vec![state(State::Disconnected, detail)]);
-            return Err(why);
+            return built.map(drop);
         }
         // A peer that never answers would leave all traffic, or every lookup, with nowhere to go.
         if (wg_net::is_full(&conf) || !conf.dns.is_empty()) && wg_net::remote(&host.proc_net) {

@@ -309,11 +309,10 @@ fn a_remote_session_is_seen_in_proc_net() {
     std::fs::create_dir(proc.path().join("tcp")).unwrap();
     assert!(wg_net::remote(proc.path()), "a table that can't be read");
     std::fs::remove_dir(proc.path().join("tcp")).unwrap();
-    // Listening for SSH, SSH from this machine, a connection to a web server, and one going out from this machine's
+    // Listening for SSH, a connection to a web server, and one going out from this machine's
     // tailnet address (100.101.102.103) to a peer: nobody. No IPv6, no table of it.
     for line in [
         "0: 00000000:0016 00000000:0000 0A",
-        "0: 0100007F:0016 0100007F:C350 01",
         "0: 0B01A8C0:C350 08080808:01BB 01",
         "0: 67666564:C350 01004064:01BB 01",
     ] {
@@ -323,7 +322,8 @@ fn a_remote_session_is_seen_in_proc_net() {
     std::fs::create_dir(proc.path().join("tcp6")).unwrap();
     assert!(wg_net::remote(proc.path()), "a table of IPv6 that can't be read");
     std::fs::remove_dir(proc.path().join("tcp6")).unwrap();
-    // SSH from another machine; anything to a port that listens on the tailnet address, in either family.
+    // SSH from another machine, or through loopback as a proxy brings one in; anything to a port that listens on the
+    // tailnet address, in either family.
     let tailnet6 = "5C117AFD0000E0A10000000001000000";
     let six = [
         format!("0: {tailnet6}:0D3D 00000000000000000000000000000000:0000 0A"),
@@ -331,6 +331,7 @@ fn a_remote_session_is_seen_in_proc_net() {
     ];
     for (file, lines) in [
         ("tcp", &["0: 0B01A8C0:0016 0C01A8C0:C350 01"][..]),
+        ("tcp", &["0: 0100007F:0016 0100007F:C350 01"][..]),
         ("tcp", &["0: 00000000:1F90 00000000:0000 0A", "1: 67666564:1F90 01004064:C350 01"][..]),
         ("tcp6", &["0: 0000000000000000FFFF000067666564:0016 0000000000000000FFFF000001004064:C350 01"][..]),
         ("tcp6", &[six[0].as_str(), six[1].as_str()][..]),
@@ -609,19 +610,42 @@ fn a_tunnel_that_takes_every_lookup_over_a_remote_session_is_on_trial_too() {
     fake.nothing_left();
 }
 
-/// Set once the lookup of the slow server has begun, and to let it end.
-static LOOKING: AtomicBool = AtomicBool::new(false);
-static FOUND: AtomicBool = AtomicBool::new(false);
+/// Set once the lookup of the slow server has begun, and to let it end: a pair for each test that uses one.
+static LOOKING: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static FOUND: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
-fn slow(endpoint: &str) -> Result<SocketAddr, String> {
+fn slow<const TEST: usize>(endpoint: &str) -> Result<SocketAddr, String> {
     if endpoint == "192.0.2.99:51820" {
-        LOOKING.store(true, Ordering::SeqCst);
+        LOOKING[TEST].store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !FOUND.load(Ordering::SeqCst) && Instant::now() < deadline {
+        while !FOUND[TEST].load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
     resolve(endpoint)
+}
+
+fn until(flag: &AtomicBool) {
+    while !flag.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_tunnel_stopped_during_its_lookup_is_never_built() {
+    let fake = Fake::new();
+    fake.profile("far", &split().replace("192.0.2.7", "192.0.2.99"));
+    let (manager, events) = fake.manager_on(Host { resolve: slow::<1>, ..fake.host() });
+    manager.connect(fake.uid, &fake.home(), "far", ":1.1").unwrap();
+    let (answering, uid) = (manager.clone(), fake.uid);
+    let answer = std::thread::spawn(move || answering.answer(uid, "far", &keys(&[PRIVATE])));
+    until(&LOOKING[1]);
+    manager.disconnect(fake.uid, "far").unwrap();
+    FOUND[1].store(true, Ordering::SeqCst);
+    assert_eq!(answer.join().unwrap(), Ok(()));
+    assert_eq!(ended(&events), "");
+    assert!(manager.idle() && fake.asked().is_empty(), "{}", fake.asked());
+    fake.nothing_left();
 }
 
 #[test]
@@ -630,20 +654,18 @@ fn a_slow_lookup_holds_up_no_other_tunnel() {
     fake.profile("far", &split().replace("192.0.2.7", "192.0.2.99"));
     fake.profile("work", &split());
     fake.set("answers");
-    let (manager, events) = fake.manager_on(Host { resolve: slow, ..fake.host() });
+    let (manager, events) = fake.manager_on(Host { resolve: slow::<0>, ..fake.host() });
     let answer = |name: &'static str| {
         manager.connect(fake.uid, &fake.home(), name, ":1.1").unwrap();
         let (manager, uid) = (manager.clone(), fake.uid);
         std::thread::spawn(move || manager.answer(uid, name, &keys(&[PRIVATE])).unwrap())
     };
     let far = answer("far");
-    while !LOOKING.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    until(&LOOKING[0]);
     let started = Instant::now();
     answer("work").join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "it waited for the other's lookup");
-    FOUND.store(true, Ordering::SeqCst);
+    FOUND[0].store(true, Ordering::SeqCst);
     far.join().unwrap();
     for name in ["far", "work"] {
         manager.disconnect(fake.uid, name).unwrap();
