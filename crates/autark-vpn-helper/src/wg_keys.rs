@@ -321,6 +321,10 @@ pub(crate) mod fake {
         pub confirms: bool,
         /// Whether that prompt was shown.
         pub prompted: bool,
+        /// While set, it takes no item: whoever files one waits.
+        pub holds: bool,
+        /// Whether someone is waiting so.
+        pub held: bool,
         pub items: BTreeMap<String, (HashMap<String, String>, Vec<u8>)>,
         made: usize,
     }
@@ -408,6 +412,10 @@ pub(crate) mod fake {
                 .remove("org.freedesktop.Secret.Item.Attributes")
                 .unwrap();
             let attributes = HashMap::<String, String>::try_from(attributes).unwrap();
+            while self.0.lock().unwrap().holds {
+                self.0.lock().unwrap().held = true;
+                async_io::Timer::after(std::time::Duration::from_millis(10)).await;
+            }
             let item = {
                 let mut ring = self.0.lock().unwrap();
                 if ring.locks_after == Some(0) {

@@ -720,20 +720,23 @@ pub async fn import_wireguard(
     }
     let stem = source.file_stem().and_then(|stem| stem.to_str());
     let wanted = name_for(stem.unwrap_or("vpn"));
+    let base = wg_profile::profiles_dir(home);
+    let at_base = |error: std::io::Error| format!("{}: {error}", base.display());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .map_err(at_base)?;
+    // Held until the profile is in place, so that no other import settles on the same name meanwhile.
+    let _lock = lock(base.clone()).await.map_err(at_base)?;
     if std::fs::symlink_metadata(profiles_dir(home).join(&wanted)).is_ok() {
         return Err(format!(
             "There's already an OpenVPN profile called {wanted}. Give the file another name and import it again."
         ));
     }
     let profile_name = free_name(home, &wanted)?;
-    let base = wg_profile::profiles_dir(home);
     let folder = base.join(&profile_name);
     let failed = |error: std::io::Error| format!("{}: {error}", folder.display());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&base)
-        .map_err(failed)?;
     // The folder of an import that was cut short is used again.
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -772,6 +775,16 @@ pub async fn import_wireguard(
         original,
         stamp: stamp(&meta),
     })
+}
+
+/// Waits for the lock on `folder`, which is held until the file is dropped or this process ends.
+async fn lock(folder: PathBuf) -> std::io::Result<std::fs::File> {
+    blocking::unblock(move || {
+        let folder = std::fs::File::open(folder)?;
+        folder.lock()?;
+        Ok(folder)
+    })
+    .await
 }
 
 /// Deletes the WireGuard profile `profile_name`: its keys, then its folder. If the keys can't be removed (a locked
@@ -1259,6 +1272,40 @@ mod tests {
             assert_eq!(filed(&keyring), 0);
             assert!(remove_wireguard(&keyring.client, home, "office").await.is_err());
             assert!(remove_wireguard(&keyring.client, home, "../openvpn").await.is_err());
+        });
+    }
+
+    #[test]
+    fn an_import_started_during_another_takes_another_name() {
+        use futures_util::future::join;
+        async_io::block_on(async {
+            let keyring = Keyring::start().await;
+            let (root, source) = downloaded("work.conf", "");
+            let home = root.path();
+            // Another profile of the same file name, with a key of its own.
+            let other = home.join("work.conf");
+            let text = std::fs::read_to_string(&source).unwrap();
+            std::fs::write(&other, text.replace(PRIVATE, PUBLIC)).unwrap();
+            keyring.ring.lock().unwrap().holds = true;
+            let second = async {
+                // Once the first is filing its keys.
+                while !keyring.ring.lock().unwrap().held {
+                    async_io::Timer::after(std::time::Duration::from_millis(10)).await;
+                }
+                let release = async {
+                    async_io::Timer::after(std::time::Duration::from_millis(200)).await;
+                    keyring.ring.lock().unwrap().holds = false;
+                };
+                join(import_wireguard(&keyring.client, home, &other), release).await.0
+            };
+            let (first, second) = join(import_wireguard(&keyring.client, home, &source), second).await;
+            assert_eq!([first.unwrap().name, second.unwrap().name], ["work", "work-2"]);
+            for (profile_name, private) in [("work", PRIVATE), ("work-2", PUBLIC)] {
+                let file = home.join(format!(".config/wireguard/{profile_name}/{profile_name}.conf"));
+                let conf = wg_profile::parse_stored(&std::fs::read_to_string(file).unwrap()).unwrap();
+                let keys = wg_keys::load(&keyring.client, profile_name, &conf).await.unwrap();
+                assert_eq!(keys.private.as_str(), private);
+            }
         });
     }
 
