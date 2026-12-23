@@ -4,6 +4,7 @@
 #![cfg(feature = "cli")]
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -34,6 +35,137 @@ struct Runner {
     home: PathBuf,
 }
 
+/// Writes down what it was asked. With `TOOL`, it then does as bubblewrap does: runs the tool it was asked to run (with
+/// `TOOL` in its place) as a child, and waits for it.
+const ASKED_BWRAP: &str = r#"#!/bin/bash
+printf '%s\n' "$@" >"$ASKED"
+[ -n "${TOOL:-}" ] || exit 0
+while [ "$1" != /usr/bin/env ]; do shift; done
+shift
+reset=()
+[[ $1 != --default-signal=* ]] || { reset=("$1"); shift; }
+shift
+env "${reset[@]}" "$TOOL" "$@" &
+wait $!
+"#;
+
+/// A tool that says which signal ended it, and otherwise ends by itself.
+const SIGNALLED_TOOL: &str = r#"#!/bin/sh
+trap 'echo TERM >"$MARK"; exit 7' TERM
+trap 'echo HUP >"$MARK"; exit 8' HUP
+: >"$MARK.ready"
+i=0
+while [ $i -lt "$LOOPS" ]; do sleep 0.1; i=$((i + 1)); done
+echo finished >"$MARK"
+"#;
+
+/// Starts `autark-arch-run` with the signals as `signals` sets them and, once the tool runs, sends `signal` to it, or with
+/// `group` to all it started, as a closing terminal does. Gives what the tool saw and the exit code.
+fn signalled(name: &str, signals: &str, signal: &str, group: bool, loops: u32) -> (String, Option<i32>) {
+    let runner = Runner::new(name);
+    put(&runner.dir.join("tool"), SIGNALLED_TOOL, 0o755);
+    let mark = runner.dir.join("mark");
+    let mut child = Command::new("env")
+        .arg(signals)
+        .arg(env!("CARGO_BIN_EXE_autark-arch-run"))
+        .arg("--root")
+        .arg(runner.dir.join("root"))
+        .arg("ffmpeg")
+        .current_dir(&runner.home)
+        .env("HOME", &runner.home)
+        .env("PATH", path_with(&runner.dir.join("bin")))
+        .env("ASKED", runner.dir.join("asked"))
+        .env("TOOL", runner.dir.join("tool"))
+        .env("MARK", &mark)
+        .env("LOOPS", loops.to_string())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_for(&runner.dir.join("mark.ready"));
+    let to = format!("{}{}", if group { "-" } else { "" }, child.id());
+    let sent = Command::new("kill").arg(format!("-{signal}")).arg("--").arg(to).status().unwrap();
+    assert!(sent.success());
+    let code = child.wait().unwrap().code();
+    wait_for(&mark);
+    (std::fs::read_to_string(mark).unwrap().trim().to_owned(), code)
+}
+
+fn wait_for(path: &Path) {
+    for _ in 0..200 {
+        if std::fs::metadata(path).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{} never came", path.display());
+}
+
+#[test]
+fn stopping_the_wrapper_s_process_stops_the_tool_and_hands_back_its_exit_code() {
+    let all = "--default-signal=INT,QUIT,TERM,HUP";
+    assert_eq!(signalled("run-term", all, "TERM", false, 100), ("TERM".to_owned(), Some(7)));
+    assert_eq!(signalled("run-hup", all, "HUP", false, 100), ("HUP".to_owned(), Some(8)));
+}
+
+/// `nohup ffmpeg …` ignores the hang-up of a closing terminal, and so must everything in between.
+#[test]
+fn a_hang_up_that_was_to_be_ignored_is_ignored() {
+    assert_eq!(signalled("run-nohup", "--ignore-signal=HUP", "HUP", true, 10), ("finished".to_owned(), Some(0)));
+}
+
+/// Uid 0 of a user namespace stands in for root; skipped where there is no such thing to be had.
+#[test]
+fn it_does_not_run_as_root() {
+    let as_root = || {
+        let mut command = Command::new("/usr/bin/bwrap");
+        command.args(["--unshare-user", "--uid", "0", "--gid", "0", "--dev-bind", "/", "/"]);
+        command
+    };
+    if !as_root().arg("true").status().is_ok_and(|status| status.success()) {
+        eprintln!("skipped: no user namespaces here");
+        return;
+    }
+    let runner = Runner::new("run-root");
+    let asked = runner.dir.join("asked");
+    let out = as_root()
+        .arg(env!("CARGO_BIN_EXE_autark-arch-run"))
+        .arg("--root")
+        .arg(runner.dir.join("root"))
+        .arg("ffmpeg")
+        .current_dir(&runner.home)
+        .env("HOME", &runner.home)
+        .env("PATH", path_with(&runner.dir.join("bin")))
+        .env("ASKED", &asked)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("as root"), "{}", text(&out));
+    assert!(!asked.exists(), "nothing ran");
+}
+
+/// The folder is bound at its real path, so that is what HOME has to name inside.
+#[test]
+fn a_home_reached_through_a_link_is_named_by_its_real_path() {
+    let runner = Runner::new("run-link");
+    let link = runner.dir.join("link");
+    std::os::unix::fs::symlink(&runner.home, &link).unwrap();
+    let asked = runner.dir.join("asked");
+    let out = Command::new(env!("CARGO_BIN_EXE_autark-arch-run"))
+        .arg("--root")
+        .arg(runner.dir.join("root"))
+        .arg("ffmpeg")
+        .current_dir(&runner.home)
+        .env("HOME", &link)
+        .env("PATH", path_with(&runner.dir.join("bin")))
+        .env("ASKED", &asked)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let asked = std::fs::read_to_string(asked).unwrap().replace('\n', " ");
+    assert!(asked.contains(&format!("--setenv HOME {} ", runner.home.display())), "{asked}");
+}
+
 impl Runner {
     fn new(name: &str) -> Self {
         let dir = scratch(name);
@@ -41,7 +173,7 @@ impl Runner {
         std::fs::create_dir_all(home.join("music")).unwrap();
         put(&dir.join("root/var/lib/autark/arch/root/usr/bin/ffmpeg"), "", 0o755);
         std::fs::create_dir_all(dir.join("root/var/lib/autark/arch/root/etc")).unwrap();
-        put(&dir.join("bin/bwrap"), "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$ASKED\"\n", 0o755);
+        put(&dir.join("bin/bwrap"), ASKED_BWRAP, 0o755);
         Self { dir, home }
     }
 
@@ -73,11 +205,15 @@ struct System {
 const FAKE_BWRAP: &str = r#"#!/bin/bash
 set -eu
 ARCHDIR=/var/lib/autark/arch
-arch= net=on keyring=ro
+arch= net=on keyring=ro caps=() flags=
 all=("$@")
 for ((i = 0; i < ${#all[@]}; i++)); do
   case ${all[i]} in
     --unshare-net) net=off ;;
+    --cap-add) caps+=("${all[i+1]}") ;;
+    --new-session | --unshare-user | --unshare-pid | --unshare-ipc | --die-with-parent) flags+=" ${all[i]}" ;;
+    --uid | --gid) flags+=" ${all[i]}=${all[i+1]}" ;;
+    --proc) [ "${all[i+1]}" != $ARCHDIR/root/proc ] || flags+=" private-proc" ;;
     --bind)
       [ "${all[i+2]}" != $ARCHDIR ] || arch=${all[i+1]}
       [ "${all[i+2]}" != $ARCHDIR/gnupg ] || keyring=rw ;;
@@ -85,9 +221,18 @@ for ((i = 0; i < ${#all[@]}; i++)); do
   esac
 done
 echo "$net $keyring ${cmd[*]}" >>"$FAKE/log"
+# What keeps pacman and a package's scripts in bounds.
+for want in --die-with-parent --new-session --unshare-user --unshare-pid --unshare-ipc --uid=0 --gid=0; do
+  [[ "$flags " == *" $want "* ]] || { echo "bwrap without $want" >&2; exit 99; }
+done
+[ "${caps[*]}" = "CAP_SYS_CHROOT CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_SETFCAP" ] ||
+  { echo "bwrap with capabilities ${caps[*]}" >&2; exit 99; }
 case ${cmd[0]} in
-  pacman-key) [ "${cmd[1]}" != --init ] || : >"$arch/gnupg/pubring.gpg"; exit 0 ;;
-  find) args=(); for a in "${cmd[@]:1}"; do args+=("${a/#$ARCHDIR/$arch}"); done; exec find "${args[@]}" ;;
+  pacman-key) [ ! -e "$FAKE/nokeys" ] || exit 1; [ "${cmd[1]}" != --init ] || : >"$arch/gnupg/pubring.gpg"; exit 0 ;;
+  find | bsdtar)
+    # The cleaning must see what is under the folders the root's /dev and /proc are mounted on.
+    [[ ${cmd[0]} != find || $flags != *private-proc* ]] || { echo "find behind the root's mounts" >&2; exit 99; }
+    args=(); for a in "${cmd[@]:1}"; do args+=("${a/#$ARCHDIR/$arch}"); done; exec "${cmd[0]}" "${args[@]}" ;;
 esac
 [ "${cmd[0]}" = pacman ] || { echo "unknown command ${cmd[*]}" >&2; exit 1; }
 [ ! -e "$arch/db/db.lck" ] || { echo "error: unable to lock database" >&2; exit 1; }
@@ -121,7 +266,8 @@ case $op in
   -Si) v=$(version "${names[0]}"); printf 'Repository      : extra\nName            : %s\nVersion         : %s\n' "${names[0]}" "$v" ;;
   -Syuw) for n in "${names[@]}" $(outdated); do download "$n"; done ;;
   -Sddp) file "${names[0]}" ;;
-  -Su) for n in $(installed); do [ ! -e "$FAKE/dropped/$n" ] || take "$n"; done
+  -Su) [ ! -e "$FAKE/slow" ] || { : >"$FAKE/applying"; sleep 2; }
+    for n in $(installed); do [ ! -e "$FAKE/dropped/$n" ] || take "$n"; done
     for n in $(outdated) "${names[@]}"; do unpack "$n"; done ;;
   -Q) [ -e "$db/${names[0]}" ] || exit 1; echo "${names[0]} $(cat "$db/${names[0]}")" ;;
   -Qlq) sed "s|^|$ARCHDIR/root/|" "$db/${names[0]}.files" ;;
@@ -136,7 +282,7 @@ impl System {
         let dir = scratch(name);
         let root = dir.join("root");
         put(&root.join("usr/lib/autark/pacman/pacman"), "", 0o755);
-        std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
         std::fs::create_dir_all(dir.join("recipes")).unwrap();
         std::fs::create_dir_all(dir.join("repo")).unwrap();
         put(&dir.join("bin/bwrap"), FAKE_BWRAP, 0o755);
@@ -186,7 +332,7 @@ impl System {
     }
 
     fn wrapper(&self, name: &str) -> PathBuf {
-        self.root.join("usr/local/bin").join(name)
+        self.root.join("usr/bin").join(name)
     }
 
     fn arch(&self) -> PathBuf {
@@ -211,7 +357,7 @@ fn install_takes_arch_s_binary_and_puts_a_wrapper_for_each_of_its_commands() {
     }
     assert!(!system.wrapper("libav.so").exists());
     assert_eq!(system.ok(&["list"]), "ffmpeg 7.1-1\n");
-    assert_eq!(system.ok(&["files", "ffmpeg"]), "/usr/local/bin/ffmpeg\n/usr/local/bin/ffprobe\n");
+    assert_eq!(system.ok(&["files", "ffmpeg"]), "/usr/bin/ffmpeg\n/usr/bin/ffprobe\n");
     assert!(system.ok(&["info", "ffmpeg"]).contains("Arch"), "info says where it is from");
     assert_eq!(std::fs::metadata(system.arch()).unwrap().permissions().mode() & 0o777, 0o755);
 
@@ -228,11 +374,13 @@ fn install_takes_arch_s_binary_and_puts_a_wrapper_for_each_of_its_commands() {
             "off ro pacman -Q -- pacman",
             "on ro pacman -Syuw --noconfirm -- pacman ffmpeg",
             "off ro pacman -Sddp --print-format %f -- ffmpeg",
+            "off ro bsdtar -tvf /var/lib/autark/arch/cache/ffmpeg-7.1-1-x86_64.pkg.tar.zst",
             "off ro pacman -Su --noconfirm -- pacman",
             "off ro pacman -Su --noconfirm -- ffmpeg",
             "off ro pacman -D --asexplicit -- ffmpeg",
             "off ro pacman -Q -- ffmpeg",
             "off ro pacman -Qlq -- ffmpeg",
+            "off ro pacman -Sc --noconfirm",
         ],
         "{log}"
     );
@@ -336,8 +484,7 @@ fn a_wrapper_never_replaces_an_existing_command() {
     let said = system.ok(&["-y", "install", "tool"]);
     assert!(said.contains("strings") && said.contains("already exists"), "{said}");
     assert!(system.wrapper("tool").exists());
-    assert!(!system.wrapper("strings").exists());
-
+    assert_eq!(std::fs::read_to_string(system.wrapper("strings")).unwrap(), "mine");
 }
 
 /// A library is no command-line tool: it is left to the source build, as before.
@@ -426,7 +573,7 @@ fn remove_leaves_a_file_that_took_a_wrapper_s_place() {
     system.ok(&["-y", "install", "jq"]);
     put(&system.wrapper("jq"), "mine", 0o755);
     let said = system.ok(&["remove", "jq"]);
-    assert!(said.contains("kept /usr/local/bin/jq"), "{said}");
+    assert!(said.contains("kept /usr/bin/jq"), "{said}");
     assert_eq!(std::fs::read_to_string(system.wrapper("jq")).unwrap(), "mine");
 }
 
@@ -445,7 +592,7 @@ fn upgrade_brings_the_whole_private_root_up_to_date_and_the_wrappers_with_it() {
     assert_eq!(system.ok(&["list"]), "ffmpeg 8.0-1\njq 1.8-1\n");
     assert!(system.wrapper("ffprobe").exists(), "a new command gets a wrapper");
     assert!(!system.wrapper("qt-faststart").exists(), "one that went loses it");
-    assert_eq!(system.ok(&["files", "ffmpeg"]), "/usr/local/bin/ffmpeg\n/usr/local/bin/ffprobe\n");
+    assert_eq!(system.ok(&["files", "ffmpeg"]), "/usr/bin/ffmpeg\n/usr/bin/ffprobe\n");
     let log = system.log();
     assert!(log.contains("on ro pacman -Syuw --noconfirm\n"), "{log}");
     assert!(log.contains("off ro pacman -Su --noconfirm\n"), "{log}");
@@ -554,6 +701,142 @@ fn what_an_interrupted_first_install_left_does_not_block_the_next() {
     assert!(system.log().contains("pacman-key --init"), "{}", system.log());
 }
 
+/// A first install that comes to nothing leaves no private root behind, however it ends.
+#[test]
+fn an_install_that_comes_to_nothing_leaves_no_private_root() {
+    let system = System::new("nothing");
+    system.package("opendoas", "1-1", &[("usr/bin/opendoas", 0o4755)]);
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    for args in [&["-y", "install", "opendoas"][..], &["install", "jq"], &["-y", "install", "nosuch"]] {
+        system.refused(args);
+        assert!(!system.arch().exists(), "{args:?}");
+        assert!(!system.root.join("var/lib/autark/pkg/.arch-keyring").exists(), "{args:?}");
+    }
+    put(&system.dir.join("nokeys"), "", 0o644);
+    system.refused(&["-y", "install", "jq"]);
+    assert!(!system.arch().exists(), "pacman-key failed");
+    std::fs::remove_file(system.dir.join("nokeys")).unwrap();
+
+    // With a tool there already, the root stays and only the downloads of what did not go in are dropped.
+    system.ok(&["-y", "install", "jq"]);
+    std::fs::remove_file(system.dir.join("log")).unwrap();
+    system.refused(&["-y", "install", "opendoas"]);
+    assert!(system.wrapper("jq").exists() && system.arch().exists());
+    assert!(system.log().contains("off ro pacman -Sc --noconfirm"), "{}", system.log());
+}
+
+/// Installing brings the whole root up to date, so the tools that were there get their wrappers looked at again.
+#[test]
+fn an_install_renews_the_wrappers_of_the_tools_it_upgraded() {
+    let system = System::new("renew");
+    system.package("ffmpeg", "7-1", &[("usr/bin/ffmpeg", 0o755), ("usr/bin/qt-faststart", 0o755)]);
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "ffmpeg"]);
+    system.package("ffmpeg", "8-1", &[("usr/bin/ffmpeg", 0o755), ("usr/bin/ffprobe", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    assert_eq!(system.ok(&["list"]), "ffmpeg 8-1\njq 1.7-1\n");
+    assert!(system.wrapper("ffprobe").exists());
+    assert!(!system.wrapper("qt-faststart").exists());
+}
+
+/// The wrappers are in /usr/bin, the one folder every login has on its PATH, where a later build's file is caught too.
+#[test]
+fn a_later_source_package_with_the_same_command_is_refused() {
+    let system = System::new("later");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let wrapper = std::fs::read_to_string(system.wrapper("jq")).unwrap();
+    put(
+        &system.dir.join("recipes/jq-fork.sh"),
+        "name=jq-fork\nversion=1\nrelease=1\nmode=staged\nbuild() { install -Dm755 /dev/null \"$DESTDIR\"/usr/bin/jq; }\n",
+        0o644,
+    );
+    system.ok(&["keygen"]);
+    let said = system.refused(&["--no-repo", "install", "jq-fork"]);
+    assert!(said.contains("owned by jq"), "{said}");
+    assert_eq!(std::fs::read_to_string(system.wrapper("jq")).unwrap(), wrapper);
+}
+
+/// An install cut short after the record is finished by the next upgrade; without the record its wrappers would be
+/// files nobody owns, which nothing may replace.
+#[test]
+fn the_record_is_written_before_the_wrappers() {
+    let system = System::new("record-first");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    let bin = system.root.join("usr/bin");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+    system.refused(&["-y", "install", "jq"]);
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(system.ok(&["list"]), "jq 1.7-1\n");
+    system.ok(&["upgrade"]);
+    assert!(system.wrapper("jq").exists());
+}
+
+/// pacman stopped half way leaves a root nothing repairs by itself.
+#[test]
+fn ctrl_c_waits_while_the_private_root_is_being_changed() {
+    use std::os::unix::process::CommandExt;
+    let system = System::new("ctrl-c");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.dir.join("slow"), "", 0o644);
+    let child = Command::new("env")
+        .arg("--default-signal=INT,QUIT")
+        .arg(env!("CARGO_BIN_EXE_autark-pkg"))
+        .arg("--root")
+        .arg(&system.root)
+        .arg("--recipes")
+        .arg(system.dir.join("recipes"))
+        .args(["-y", "install", "jq"])
+        .env("PATH", path_with(&system.dir.join("bin")))
+        .env("FAKE", &system.dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_for(&system.dir.join("applying"));
+    let sent = Command::new("kill").args(["-INT", "--", &format!("-{}", child.id())]).status().unwrap();
+    assert!(sent.success());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}: {}", out.status, text(&out));
+    assert!(system.wrapper("jq").exists());
+}
+
+/// A desktop app needs a display, a launcher and its own sandbox: not what a wrapper gives.
+#[test]
+fn a_desktop_app_is_not_taken_as_a_binary() {
+    let system = System::new("desktop");
+    let entry = "usr/share/applications/app.desktop";
+    system.package("viewer", "1-1", &[("usr/bin/viewer", 0o755), (entry, 0o644)]);
+    put(
+        &system.dir.join("repo/viewer/files").join(entry),
+        "[Desktop Entry]\nName=Viewer\nExec=viewer\n[Desktop Action new]\nTerminal=true\n",
+        0o644,
+    );
+    let said = system.refused(&["-y", "install", "viewer"]);
+    assert!(said.contains("desktop app") && said.contains("Flatpak"), "{said}");
+    assert!(said.contains("no recipe named viewer"), "left to the source build: {said}");
+    assert!(!system.log().contains("-Su "), "{}", system.log());
+
+    system.package("htop", "3-1", &[("usr/bin/htop", 0o755), (entry, 0o644)]);
+    put(&system.dir.join("repo/htop/files").join(entry), "[Desktop Entry]\nExec=htop\nTerminal=true\n", 0o644);
+    system.ok(&["-y", "install", "htop"]);
+    assert!(system.wrapper("htop").exists());
+}
+
+/// A hostile script could put a setuid file where the root's /dev is mounted over it later.
+#[test]
+fn setuid_bits_are_taken_off_under_the_root_s_mount_points_too() {
+    let system = System::new("under-dev");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let left = system.arch().join("root/dev/left");
+    put(&left, "", 0o4755);
+    system.ok(&["upgrade"]);
+    assert_eq!(std::fs::metadata(left).unwrap().permissions().mode() & 0o7777, 0o755);
+}
+
 #[test]
 fn a_tool_runs_in_the_private_root_with_home_the_network_and_no_privileges() {
     let runner = Runner::new("run-home");
@@ -567,14 +850,14 @@ fn a_tool_runs_in_the_private_root_with_home_the_network_and_no_privileges() {
         format!("--chdir {home}/music "),
         "--unshare-user ".into(),
         "--cap-drop ALL ".into(),
-        "--die-with-parent ".into(),
     ] {
         assert!(asked.contains(&part), "no {part:?} in {asked}");
     }
-    assert!(asked.ends_with("/usr/bin/env --default-signal=INT,QUIT /usr/bin/ffmpeg -i a b.wav out.mp3 "), "{asked}");
+    assert!(asked.ends_with("/usr/bin/env --default-signal=HUP,INT,QUIT,TERM /usr/bin/ffmpeg -i a b.wav out.mp3 "), "{asked}");
     assert!(!asked.contains("--unshare-net"), "the tool has the network: {asked}");
     assert_eq!(asked.matches("--bind ").count(), 1, "only home is writable: {asked}");
     assert!(!asked.contains("--new-session"), "Ctrl-C must reach the tool: {asked}");
+    assert!(!asked.contains("--die-with-parent"), "a closing terminal must not kill a tool under nohup: {asked}");
 }
 
 #[test]
@@ -593,7 +876,7 @@ fn a_working_folder_outside_home_is_bound_too() {
 #[test]
 fn a_system_folder_as_the_working_folder_is_refused() {
     let runner = Runner::new("run-etc");
-    for cwd in ["/etc", "/usr/share"] {
+    for cwd in ["/etc", "/usr/share", "/run"] {
         let (out, asked) = runner.run(Path::new(cwd), &["ffmpeg"]);
         assert!(!out.status.success(), "{cwd}: {asked}");
         assert!(text(&out).contains("system folder"), "{}", text(&out));
@@ -627,7 +910,7 @@ fn the_system_s_library_settings_stay_outside_and_an_ignored_interrupt_stays_ign
     let asked = std::fs::read_to_string(asked).unwrap().replace('\n', " ");
     assert!(asked.contains("--unsetenv LD_LIBRARY_PATH "), "{asked}");
     assert!(asked.contains("--unsetenv LC_TIME "), "{asked}");
-    assert!(asked.contains("--default-signal=QUIT /usr/bin/ffmpeg"), "{asked}");
+    assert!(asked.contains("--default-signal=HUP,QUIT,TERM /usr/bin/ffmpeg"), "{asked}");
     assert!(!asked.contains("--bind / "), "a home of / is not the whole system: {asked}");
 }
 

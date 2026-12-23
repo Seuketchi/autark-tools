@@ -60,8 +60,8 @@ options:
   --password-file <f>  read the release key's password from a file instead of asking
 
 With Autark's pacman installed, `install` offers Arch's signed binary of a command-line tool Autark has no recipe of
-its own for, before building anything: it goes into a private Arch root (/var/lib/autark/arch), not /usr, its
-commands get wrappers in /usr/local/bin, and `upgrade` brings that whole root up to date.
+its own for, before building anything: it goes into a private Arch root (/var/lib/autark/arch), its commands get
+wrappers in /usr/bin, and `install` and `upgrade` bring that whole root up to date.
 
 A package with no recipe is imported from Arch Linux by `install` and `build` (asking first); the recipes it makes are
 kept apart, in the `imported` setting, and the hand-written ones win a name both have.";

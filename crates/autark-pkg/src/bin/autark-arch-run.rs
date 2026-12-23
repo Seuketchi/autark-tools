@@ -1,10 +1,11 @@
 //! Runs a command of the private Arch root (`/var/lib/autark/arch/root`, kept by `autark-pkg`) in bubblewrap, as you.
-//! The wrappers `autark-pkg install` puts in `/usr/local/bin` call it.
+//! The wrappers `autark-pkg install` puts in `/usr/bin` call it.
 //!
 //! The tool sees Arch's `/usr`, `/etc` and `/var` read-only, your home folder and working folder, and the network. It
 //! has no capabilities and can raise none, so it cannot change the Arch root it runs from.
 
 use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,13 +19,17 @@ const SYSTEM: &[&str] = &[
 ];
 
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("autark-arch-run: {error}");
-        std::process::exit(126);
+    match run() {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            eprintln!("autark-arch-run: {error}");
+            std::process::exit(126);
+        }
     }
 }
 
-fn run() -> Result<(), String> {
+/// The tool's exit code.
+fn run() -> Result<i32, String> {
     let mut args = std::env::args_os().skip(1);
     let mut root = PathBuf::from("/");
     let mut command = args.next();
@@ -36,6 +41,9 @@ fn run() -> Result<(), String> {
         .and_then(|command| command.into_string().ok())
         .filter(|command| !command.is_empty() && !command.contains('/'))
         .ok_or("usage: autark-arch-run [--root <dir>] <command> [args…]")?;
+    if std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0) {
+        return Err(format!("{command}: not as root: run Arch's tools as yourself"));
+    }
 
     let arch = root.join(ARCH_ROOT);
     // Also what a person sees while autark-pkg holds the root closed for an install or an upgrade.
@@ -58,19 +66,20 @@ fn run() -> Result<(), String> {
         ));
     }
 
-    // Ctrl-C reaches every process of the terminal's group. bubblewrap must not die of it, or it takes the tool down
-    // before the tool can finish its file: it ignores the signal, and the tool gets the default back.
+    // Ctrl-C, a closing terminal and `kill` reach every process of a group. bubblewrap must not die of them, or the
+    // tool is left without it before the tool can finish its file: it ignores them, and the tool gets back what this
+    // process was started with.
     let ignored = ignored_signals();
     let mut defaults = Vec::new();
-    for (name, number) in [("INT", 2), ("QUIT", 3)] {
+    for (name, number) in [("HUP", 1), ("INT", 2), ("QUIT", 3), ("TERM", 15)] {
         if ignored & (1 << (number - 1)) == 0 {
             defaults.push(name);
         }
     }
 
     let mut sandbox = Command::new("/usr/bin/env");
-    sandbox.args(["--ignore-signal=INT,QUIT", "bwrap"]);
-    sandbox.args(["--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
+    sandbox.args(["--ignore-signal=HUP,INT,QUIT,TERM", "bwrap"]);
+    sandbox.args(["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
     sandbox.args(["--cap-drop", "ALL", "--tmpfs", "/"]);
     for dir in ["usr", "var"] {
         sandbox.arg("--ro-bind").arg(arch.join(dir)).arg(Path::new("/").join(dir));
@@ -97,6 +106,7 @@ fn run() -> Result<(), String> {
     sandbox.arg("--chdir").arg(&cwd);
     // The system's locales and libraries are not Arch's.
     sandbox.args(["--setenv", "PATH", "/usr/bin", "--setenv", "LANG", "C.UTF-8"]);
+    sandbox.arg("--setenv").arg("HOME").arg(&home);
     for (name, _) in std::env::vars_os() {
         let name_text = name.to_string_lossy();
         if name_text.starts_with("LD_") || name_text.starts_with("LC_") || name_text == "LANGUAGE" {
@@ -109,11 +119,87 @@ fn run() -> Result<(), String> {
     }
     sandbox.arg(Path::new("/usr/bin").join(command));
     sandbox.args(args.collect::<Vec<OsString>>());
+    supervise(sandbox, ignored)
+}
+
+/// Runs bubblewrap and waits for it, passing on to the tool a TERM or HUP sent to this process alone (`kill`, a service
+/// manager). Nothing ties the tool to this process's parent, so under `nohup` it outlives the terminal.
+#[cfg(feature = "cli")]
+fn supervise(mut sandbox: Command, ignored: u64) -> Result<i32, String> {
+    use std::os::unix::process::ExitStatusExt;
+    let forwarded: Vec<libc::c_int> = [libc::SIGHUP, libc::SIGTERM]
+        .into_iter()
+        .filter(|signal| ignored & (1 << (signal - 1)) == 0)
+        .collect();
+    // SAFETY: the sets are made by sigemptyset before use, and pthread_sigmask is safe to call after fork.
+    let awaited = unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+        let mut awaited: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut awaited);
+        for &signal in &forwarded {
+            libc::sigaddset(&mut awaited, signal);
+        }
+        // Held for the thread below to take; bubblewrap starts with the mask as it was.
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &awaited, &mut before);
+        sandbox.pre_exec(move || {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+            Ok(())
+        });
+        awaited
+    };
+    let mut child = sandbox.spawn().map_err(|error| format!("bwrap: {error}"))?;
+    let bubblewrap = child.id();
+    if !forwarded.is_empty() {
+        std::thread::spawn(move || {
+            let mut signal = 0;
+            // SAFETY: a set made above, and a place for the signal's number.
+            while unsafe { libc::sigwait(&awaited, &mut signal) } == 0 {
+                for process in descendants(bubblewrap) {
+                    // SAFETY: a plain system call; a process that has gone is an error to ignore.
+                    unsafe { libc::kill(process, signal) };
+                }
+            }
+        });
+    }
+    let status = child.wait().map_err(|error| format!("bwrap: {error}"))?;
+    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// Without libc (the build of the recipe reader alone) there is nothing to pass signals on with.
+#[cfg(not(feature = "cli"))]
+fn supervise(mut sandbox: Command, _ignored: u64) -> Result<i32, String> {
     Err(format!("bwrap: {}", sandbox.exec()))
 }
 
+/// The processes under `ancestor`: the sandbox and the tool.
+#[cfg(feature = "cli")]
+fn descendants(ancestor: u32) -> Vec<libc::pid_t> {
+    let parents: Vec<(libc::pid_t, libc::pid_t)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let process = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // "pid (name) state parent …", and the name may hold spaces and brackets.
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+            Some((process, parent))
+        })
+        .collect();
+    let mut found = vec![ancestor as libc::pid_t];
+    let mut next = 0;
+    while let Some(&above) = found.get(next) {
+        found.extend(parents.iter().filter(|(_, parent)| *parent == above).map(|(process, _)| *process));
+        next += 1;
+    }
+    found.split_off(1)
+}
+
 fn system(path: &Path) -> bool {
-    SYSTEM.iter().any(|dir| path.starts_with(dir))
+    // /run has the session's sockets (D-Bus, Wayland); only the disks mounted under /run/media are the person's files.
+    SYSTEM.iter().any(|dir| path.starts_with(dir)) || (path.starts_with("/run") && !path.starts_with("/run/media"))
 }
 
 /// The signals this process was started with ignoring, as the kernel's mask.
@@ -125,4 +211,18 @@ fn ignored_signals() -> u64 {
             u64::from_str_radix(mask.trim(), 16).ok()
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The session's sockets are under /run, and so are the person's USB disks.
+    #[test]
+    fn under_run_only_the_mounted_disks_can_be_a_working_folder() {
+        assert!(system(Path::new("/run")));
+        assert!(system(Path::new("/run/user/1000")));
+        assert!(!system(Path::new("/run/media/me/usb")));
+        assert!(!system(Path::new("/home/me")));
+    }
 }

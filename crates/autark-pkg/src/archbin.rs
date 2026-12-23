@@ -1,8 +1,9 @@
 //! Command-line tools as Arch Linux builds and signs them, so that `install ffmpeg` takes minutes and no compiler.
 //!
 //! They live in a private Arch root, `/var/lib/autark/arch`, that Arch's pacman manages: nothing of theirs is in
-//! `/usr`. Each command of an installed package gets a small wrapper in `/usr/local/bin` that runs it through
-//! `autark-arch-run`. The wrappers are all autark-pkg's database records of such a package.
+//! `/usr` but, for each command of an installed package, a small wrapper in `/usr/bin` (the one folder every login has
+//! on its PATH) that runs it through `autark-arch-run`. The wrappers are all autark-pkg's database records of such a
+//! package.
 //!
 //! The root belongs to its own system user, `autark-arch` (the `arch_user` setting), not to the person at the machine,
 //! so that nothing they run can change the tools. pacman runs as that user, as uid 0 of a user namespace in bubblewrap,
@@ -10,8 +11,12 @@
 //! a chroot does not hold uid 0, so packages are downloaded first and installed with no network, and pacman's keyring is
 //! read-only except to pacman-key. Setuid bits are taken off afterwards, and the root is closed to everyone else until
 //! they are.
+//!
+//! The limit of that: closing the root stops new ways into it, not a program that is already there. One of the person's
+//! processes with a folder or file of the root open while it changes (its working folder is inside, say) can still run
+//! a setuid file before the bit is taken off, and so become `autark-arch`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::Permissions;
 use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -31,10 +36,10 @@ use crate::fetch;
 const ARCHDIR: &str = "/var/lib/autark/arch";
 /// Autark's own pacman, off the system's PATH.
 const PACMAN: &str = "/usr/lib/autark/pacman";
-const WRAPPERS: &str = "/usr/local/bin";
+const WRAPPERS: &str = "/usr/bin";
 const RUNNER: &str = "/usr/bin/autark-arch-run";
 /// Where a command of this name may already be.
-const COMMANDS_IN: [&str; 6] = [WRAPPERS, "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+const COMMANDS_IN: [&str; 6] = [WRAPPERS, "/usr/local/bin", "/usr/local/sbin", "/usr/sbin", "/bin", "/sbin"];
 /// Which keyring pacman's keys were last filled from.
 const KEYRING_NOTE: &str = ".arch-keyring";
 
@@ -44,12 +49,43 @@ pub fn available(config: &Config) -> bool {
 
 /// Installs those of `names` that Arch has, after asking, and returns the rest.
 pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<Vec<String>> {
-    let (names, mut rest): (Vec<String>, Vec<String>) =
+    let (names, rest): (Vec<String>, Vec<String>) =
         names.iter().cloned().partition(|name| is_package_name(name));
     if names.is_empty() {
         return Ok(rest);
     }
-    let root = Root::open(config, db)?;
+    let root = Root::new(config)?;
+    let done = root
+        .prepare(db)
+        .and_then(|()| take_binaries(config, db, &root, names, rest, yes));
+    // However it went, a private root with nothing installed in it is not kept.
+    let cleared = db.all().and_then(|all| {
+        if all.values().any(Installed::is_arch) {
+            root.tidy()
+        } else {
+            db.drop_note(KEYRING_NOTE)?;
+            root.delete()
+        }
+    });
+    match (done, cleared) {
+        (Ok(rest), cleared) => cleared.map(|()| rest),
+        (Err(why), cleared) => {
+            if let Err(also) = cleared {
+                eprintln!("autark-pkg: {also}");
+            }
+            Err(why)
+        }
+    }
+}
+
+fn take_binaries(
+    config: &Config,
+    db: &Db,
+    root: &Root,
+    names: Vec<String>,
+    mut rest: Vec<String>,
+    yes: bool,
+) -> Result<Vec<String>> {
     root.run(Net::On, &["pacman", "-Sy", "--noconfirm"])?;
     let mut take = Vec::new();
     for name in names {
@@ -63,17 +99,16 @@ pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<
     }
     let takes: Vec<&str> = take.iter().map(String::as_str).collect();
     // Arch's install scripts compare versions with its pacman's vercmp, so that one goes into the root first.
-    let first = root.query(&["pacman", "-Q", "--", "pacman"])?.is_none();
+    let first = !root.has("pacman")?;
     let mut wanted = if first { vec!["pacman"] } else { Vec::new() };
     wanted.extend(&takes);
     // Always with the whole root brought up to date: Arch supports nothing else.
     root.run(Net::On, &with(&["pacman", "-Syuw", "--noconfirm", "--"], &wanted))?;
     let mut tools = Vec::new();
     for name in takes {
-        if inspect(config, db, &root, name)? {
+        if inspect(config, db, root, name)? {
             tools.push(name);
         } else {
-            println!("{name} has no command in usr/bin, so it is no command-line tool: building it from source instead");
             rest.push(name.to_owned());
         }
     }
@@ -87,10 +122,20 @@ pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<
     root.apply(&with(&["pacman", "-Su", "--noconfirm", "--"], &takes))?;
     // One that was there as another's dependency must not go when that other one does.
     root.apply(&with(&["pacman", "-D", "--asexplicit", "--"], &takes))?;
-    for name in &takes {
-        record(config, db, &root, name)?;
-    }
+    reconcile(config, db, root, &takes)?;
     Ok(rest)
+}
+
+/// After the whole root changed: the wrappers and record of every Arch package, and of the `added` ones.
+fn reconcile(config: &Config, db: &Db, root: &Root, added: &[&str]) -> Result<()> {
+    let mut names: BTreeSet<String> = db
+        .all()?
+        .into_values()
+        .filter(Installed::is_arch)
+        .map(|info| info.name)
+        .collect();
+    names.extend(added.iter().map(|name| (*name).to_owned()));
+    names.iter().try_for_each(|name| record(config, db, root, name))
 }
 
 /// Brings the whole private root up to date (Arch supports nothing else), then every package's wrappers and record.
@@ -99,18 +144,7 @@ pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
     root.run(Net::On, &["pacman", "-Syuw", "--noconfirm"])?;
     root.apply(&["pacman", "-Su", "--noconfirm"])?;
     root.tidy()?;
-    for (name, info) in db.all()? {
-        if !info.is_arch() {
-            continue;
-        }
-        if root.has(&name)? {
-            record(config, db, &root, &name)?;
-        } else {
-            println!("{name} is no longer in Arch: removing its wrappers");
-            forget(config, db, &name)?;
-        }
-    }
-    Ok(())
+    reconcile(config, db, &root, &[])
 }
 
 /// Removes the packages with the dependencies only they needed, and their wrappers. With the last one the private
@@ -161,11 +195,24 @@ fn remove_wrappers(config: &Config, items: &[Item]) -> Result<()> {
 }
 
 /// Refuses a downloaded package, before anything of it is unpacked, when it is more than a command-line tool or its
-/// command would replace one that is there. False for one with no command at all, such as a library.
+/// command would replace one that is there. False, for the source build to take, for a desktop app or one with no
+/// command at all, such as a library. The package file is read as the root's owner, inside the sandbox.
 fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<bool> {
     let file = root.required(&["pacman", "-Sddp", "--print-format", "%f", "--", name])?;
-    let commands = commands_of(&root.dir.join("cache").join(file.trim()), name)?;
+    let package = format!("{ARCHDIR}/cache/{}", file.trim());
+    let listing = root.required(&["bsdtar", "-tvf", &package])?;
+    let Contents { commands, entries } = contents(&listing, name)?;
+    for entry in entries {
+        if !runs_in_a_terminal(&root.required(&["bsdtar", "-xOf", &package, &entry])?) {
+            println!(
+                "{name} is a desktop app ({entry}), not a command-line tool: leaving it to a source build, or \
+                 install its Flatpak"
+            );
+            return Ok(false);
+        }
+    }
     if commands.is_empty() {
+        println!("{name} has no command in usr/bin, so it is no command-line tool: leaving it to a source build");
         return Ok(false);
     }
     let owners = db.owners()?;
@@ -181,34 +228,91 @@ fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The commands of a package file, refusing what a command-line tool does not ship.
-fn commands_of(path: &Path, name: &str) -> Result<Vec<String>> {
-    let file = std::fs::File::open(path).ctx(path)?;
-    let mut archive = tar::Archive::new(zstd::Decoder::new(file).ctx(path)?);
-    let mut commands = Vec::new();
-    for entry in archive.entries().ctx(path)? {
-        let entry = entry.ctx(path)?;
-        let kind = entry.header().entry_type();
-        if kind.is_dir() {
+struct Contents {
+    /// The names it has in usr/bin.
+    commands: Vec<String>,
+    /// Its entries for the application menu.
+    entries: Vec<String>,
+}
+
+/// What `bsdtar -tvf` lists of a package, refusing what a command-line tool does not ship.
+fn contents(listing: &str, name: &str) -> Result<Contents> {
+    let mut found = Contents {
+        commands: Vec::new(),
+        entries: Vec::new(),
+    };
+    for line in listing.lines() {
+        let Some((kind, mode, member)) = listed(line) else {
+            return fail(format!("{name}: can't read the package's file list: {line:?}"));
+        };
+        if kind == 'd' {
             continue;
         }
-        let mode = entry.header().mode().ctx(path)?;
-        let member = entry.path().ctx(path)?.to_string_lossy().into_owned();
-        let member = member.trim_start_matches("./");
         if let Some(why) = unwanted(member, mode) {
             return fail(format!(
                 "{name} {why} ({member}): only command-line tools are installed from Arch's binaries. To build it from \
                  source: `autark-pkg arch {name}`, then `autark-pkg --no-arch install {name}`"
             ));
         }
+        if member.starts_with("usr/share/applications/") && member.ends_with(".desktop") {
+            found.entries.push(member.to_owned());
+        }
         if let Some(command) = member.strip_prefix("usr/bin/")
             && is_command(command)
-            && (kind.is_symlink() || kind.is_hard_link() || mode & 0o111 != 0)
+            && (kind == 'l' || kind == 'h' || mode & 0o111 != 0)
         {
-            commands.push(command.to_owned());
+            found.commands.push(command.to_owned());
         }
     }
-    Ok(commands)
+    Ok(found)
+}
+
+/// A line of the listing: the kind of file, its setuid, setgid and execute bits, and its path. Eight columns come
+/// before the path: `-rwxr-xr-x  0 root root 12 Jan  1  1970 usr/bin/x`.
+fn listed(line: &str) -> Option<(char, u32, &str)> {
+    let mut rest = line;
+    for _ in 0..8 {
+        rest = rest.trim_start();
+        rest = &rest[rest.find(' ')?..];
+    }
+    let shown = line.split_whitespace().next()?.as_bytes();
+    let (&kind, bits) = shown.split_first()?;
+    if bits.len() < 9 {
+        return None;
+    }
+    let mut mode = 0;
+    if matches!(bits[2], b's' | b'S') {
+        mode |= 0o4000;
+    }
+    if matches!(bits[5], b's' | b'S') {
+        mode |= 0o2000;
+    }
+    if [bits[2], bits[5], bits[8]].iter().any(|bit| matches!(bit, b'x' | b's' | b't')) {
+        mode |= 0o111;
+    }
+    let path = rest.strip_prefix(' ')?;
+    let link = match kind {
+        b'l' => " -> ",
+        b'h' => " link to ",
+        _ => "",
+    };
+    let path = match path.split_once(link) {
+        Some((path, _)) if !link.is_empty() => path,
+        _ => path,
+    };
+    Some((char::from(kind), mode, path.trim_start_matches("./")))
+}
+
+/// Whether a menu entry is for a program of the terminal, such as htop's.
+fn runs_in_a_terminal(entry: &str) -> bool {
+    entry
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .any(|(key, value)| key.trim() == "Terminal" && value.trim() == "true")
 }
 
 /// Why a package with this file is more than a command-line tool.
@@ -242,21 +346,24 @@ fn unwanted(path: &str, mode: u32) -> Option<&'static str> {
 
 /// The command of this name that someone other than `package` already put on the system.
 fn taken(config: &Config, owners: &HashMap<String, String>, package: &str, command: &str) -> Option<String> {
-    COMMANDS_IN.iter().map(|dir| format!("{dir}/{command}")).find(|path| match owners.get(path) {
-        Some(owner) => owner != package,
-        None => std::fs::symlink_metadata(config.path(path)).is_ok(),
+    COMMANDS_IN.iter().map(|dir| format!("{dir}/{command}")).find(|path| {
+        owners.get(path).is_some_and(|owner| owner != package) || std::fs::symlink_metadata(config.path(path)).is_ok()
     })
 }
 
-/// Gives an installed package its wrappers and its entry in the database, in place of any it had.
+/// Gives an installed package its wrappers and its entry in the database, in place of any it had; one that is no
+/// longer in the root loses them.
 fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
-    let version = root.required(&["pacman", "-Q", "--", name])?;
+    let Some(version) = root.query(&["pacman", "-Q", "--", name])? else {
+        println!("{name} is no longer in Arch: removing its wrappers");
+        return forget(config, db, name);
+    };
     let version = version.split_whitespace().nth(1).unwrap_or_default().to_owned();
     let files = root.required(&["pacman", "-Qlq", "--", name])?;
     let prefix = format!("{ARCHDIR}/root/usr/bin/");
     remove_wrappers(config, &db.files(name)?)?;
     let owners = db.owners()?;
-    let mut items = Vec::new();
+    let (mut wrappers, mut items) = (Vec::new(), Vec::new());
     for command in files.lines().filter_map(|line| line.strip_prefix(&prefix)) {
         if !is_command(command) || !runs(&root.dir.join("root/usr/bin").join(command)) {
             continue;
@@ -266,10 +373,11 @@ fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
             continue;
         }
         let script = wrapper(config, name, command)?;
-        if let Some(item) = write_wrapper(config, command, &script)? {
-            println!("   {command}: {}", item.path);
-            items.push(item);
-        }
+        items.push(Item {
+            path: format!("{WRAPPERS}/{command}"),
+            kind: Kind::File(Some(fetch::hex(&sha2::Sha256::digest(&script)))),
+        });
+        wrappers.push((command, script));
     }
     let installed = Installed {
         name: name.to_owned(),
@@ -281,7 +389,12 @@ fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
         archive: None,
         held: false,
     };
+    // The record first: a wrapper it does not list would be nobody's file, which nothing may replace.
     db.save(&installed, &items)?;
+    for (command, script) in wrappers {
+        write_wrapper(config, command, &script)?;
+        println!("   {command}: {WRAPPERS}/{command}");
+    }
     println!("   installed {name} {version}, Arch's binary");
     Ok(())
 }
@@ -314,33 +427,25 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// Writes a new wrapper. It never writes over anything: what is there stays, and there is no wrapper then.
-fn write_wrapper(config: &Config, command: &str, script: &str) -> Result<Option<Item>> {
-    let target = format!("{WRAPPERS}/{command}");
-    let path = config.path(&target);
+/// Writes a new wrapper. It never writes over anything.
+fn write_wrapper(config: &Config, command: &str, script: &str) -> Result<()> {
+    let path = config.path(&format!("{WRAPPERS}/{command}"));
     let dir = config.path(WRAPPERS);
     std::fs::create_dir_all(&dir).ctx(&dir)?;
-    match std::fs::File::options().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(script.as_bytes()).ctx(&path)?;
-            file.set_permissions(Permissions::from_mode(0o755)).ctx(&path)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            println!("   {command}: {target} already exists, so no wrapper for it");
-            return Ok(None);
-        }
-        Err(error) => return fail(format!("{}: {error}", path.display())),
-    }
-    Ok(Some(Item {
-        path: target,
-        kind: Kind::File(Some(fetch::sha256(&path)?)),
-    }))
+    let mut file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ctx(&path)?;
+    file.write_all(script.as_bytes()).ctx(&path)?;
+    file.set_permissions(Permissions::from_mode(0o755)).ctx(&path)
 }
 
 fn confirm(name: &str, version: &str, yes: bool) -> Result<bool> {
     println!(
         "{name}: Arch Linux has a signed binary ({version}). It takes minutes and no compiler, where a source build can \
-         take hours, and it goes into the private Arch root {ARCHDIR}, not /usr."
+         take hours. It goes into the private Arch root {ARCHDIR}, with a wrapper per command in {WRAPPERS}; the other \
+         Arch tools there are brought up to date with it."
     );
     if yes {
         return Ok(true);
@@ -399,9 +504,14 @@ struct Root<'a> {
 }
 
 impl<'a> Root<'a> {
-    /// Makes the root and pacman's keyring on first use, and fills the keyring again after Autark's
-    /// archlinux-keyring changed.
     fn open(config: &'a Config, db: &Db) -> Result<Self> {
+        let root = Self::new(config)?;
+        root.prepare(db)?;
+        Ok(root)
+    }
+
+    /// The root on this system, not yet touched.
+    fn new(config: &'a Config) -> Result<Self> {
         let owner = if config.is_live() && build::is_root() {
             let user = &config.arch_user;
             Some(build::user(user).map_or_else(
@@ -416,31 +526,36 @@ impl<'a> Root<'a> {
             None
         };
         let dir = config.path(ARCHDIR);
+        Ok(Self { config, dir, owner })
+    }
+
+    /// Makes the root and pacman's keyring on first use, and fills the keyring again after Autark's
+    /// archlinux-keyring changed.
+    fn prepare(&self, db: &Db) -> Result<()> {
+        let dir = &self.dir;
         // The folder above is root's, so this one cannot be swapped for a link; everything inside is made and changed
         // as its owner.
-        std::fs::create_dir_all(&dir).ctx(&dir)?;
-        if let Some((uid, gid)) = owner {
-            std::os::unix::fs::lchown(&dir, Some(uid), Some(gid)).ctx(&dir)?;
+        std::fs::create_dir_all(dir).ctx(dir)?;
+        if let Some((uid, gid)) = self.owner {
+            std::os::unix::fs::lchown(dir, Some(uid), Some(gid)).ctx(dir)?;
         }
-        let root = Self { config, dir, owner };
-        let made = root
+        let made = self
             .as_owner("mkdir")
             .arg("-p")
-            .args(["root", "db", "cache", "gnupg", "hooks"].map(|name| root.dir.join(name)))
+            .args(["root", "db", "cache", "gnupg", "hooks"].map(|name| dir.join(name)))
             .status()
             .ctx("mkdir")?;
         if !made.success() {
-            return fail(format!("can't make the folders of {}", root.dir.display()));
+            return fail(format!("can't make the folders of {}", dir.display()));
         }
         // A run cut short leaves the root closed, maybe with a setuid file in it: clean it before opening it.
-        root.seal()?;
+        self.seal()?;
         // pacman's lock left by a run that was killed: only one autark-pkg at a time runs pacman here.
-        let unlocked = root.as_owner("rm").args(["-f", "--"]).arg(root.dir.join("db/db.lck")).status().ctx("rm")?;
+        let unlocked = self.as_owner("rm").args(["-f", "--"]).arg(dir.join("db/db.lck")).status().ctx("rm")?;
         if !unlocked.success() {
             return fail("can't remove pacman's stale lock in the private Arch root");
         }
-        root.keyring(db)?;
-        Ok(root)
+        self.keyring(db)
     }
 
     fn keyring(&self, db: &Db) -> Result<()> {
@@ -484,6 +599,12 @@ impl<'a> Root<'a> {
 
     /// `args` in the sandbox (`tests/arch-root.sh` of the autark repo is the model).
     fn sandbox(&self, net: Net, keyring_writable: bool, args: &[&str]) -> Command {
+        self.sandbox_with(net, keyring_writable, true, args)
+    }
+
+    /// With `mounts`, the private root has its own `/dev` and `/proc`, which pacman's install scripts need and which
+    /// hide what is on disk under them.
+    fn sandbox_with(&self, net: Net, keyring_writable: bool, mounts: bool, args: &[&str]) -> Command {
         let live = self.config.is_live();
         let mut command = self.as_owner(if live { "/usr/bin/bwrap" } else { "bwrap" });
         command.args(["--die-with-parent", "--new-session", "--unshare-user", "--uid", "0", "--gid", "0"]);
@@ -516,7 +637,9 @@ impl<'a> Root<'a> {
             .arg(if keyring_writable { "--bind" } else { "--ro-bind" })
             .arg(self.dir.join("gnupg"))
             .arg(format!("{ARCHDIR}/gnupg"));
-        command.args(["--dev", &format!("{ARCHDIR}/root/dev"), "--proc", &format!("{ARCHDIR}/root/proc")]);
+        if mounts {
+            command.args(["--dev", &format!("{ARCHDIR}/root/dev"), "--proc", &format!("{ARCHDIR}/root/proc")]);
+        }
         command.args(["--chdir", "/tmp", "env", "-i", &format!("PATH={PACMAN}:/usr/bin"), "HOME=/root", "LANG=C.UTF-8"]);
         command.args(args);
         command
@@ -582,9 +705,11 @@ impl<'a> Root<'a> {
         std::fs::set_permissions(&self.dir, Permissions::from_mode(mode)).ctx(&self.dir)
     }
 
-    /// Changes the root, with no network. Until the setuid bits a package or a script left are gone, and whatever
-    /// others could write, only the owner can get into the root; if that fails it stays closed.
+    /// Changes the root, with no network and no Ctrl-C. Until the setuid bits a package or a script left are gone,
+    /// and whatever others could write, only the owner can get into the root; if that fails it stays closed. That does
+    /// not put out a process already inside (see the top of this file).
     fn apply(&self, args: &[&str]) -> Result<()> {
+        let _uninterrupted = Uninterrupted::new();
         self.open_to_all(false)?;
         let done = self.run(Net::Off, args);
         self.seal()?;
@@ -593,14 +718,34 @@ impl<'a> Root<'a> {
 
     /// Takes off setuid bits and others' write bits, then opens the root to everyone.
     fn seal(&self) -> Result<()> {
-        let [gnupg, dev, proc] = ["gnupg", "root/dev", "root/proc"].map(|name| format!("{ARCHDIR}/{name}"));
-        self.run(
-            Net::Off,
-            &[
-                "find", ARCHDIR, "-mindepth", "1", "(", "-path", &gnupg, "-o", "-path", &dev, "-o", "-path", &proc, ")",
-                "-prune", "-o", "!", "-type", "l", "-perm", "/6022", "-exec", "chmod", "ug-s,go-w", "{}", "+",
-            ],
-        )?;
+        let gnupg = format!("{ARCHDIR}/gnupg");
+        let find = [
+            "find", ARCHDIR, "-mindepth", "1", "-path", &gnupg, "-prune", "-o", "!", "-type", "l", "-perm", "/6022",
+            "-exec", "chmod", "ug-s,go-w", "{}", "+",
+        ];
+        Self::check(self.sandbox_with(Net::Off, false, false, &find), &find)?;
         self.open_to_all(true)
+    }
+}
+
+/// Ctrl-C waits while pacman changes the root: stopped half way, it leaves it half changed. bubblewrap, started
+/// meanwhile, ignores it too.
+struct Uninterrupted([libc::sighandler_t; 2]);
+
+const INTERRUPTS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+
+impl Uninterrupted {
+    fn new() -> Self {
+        // SAFETY: ignoring a signal installs no code of ours.
+        Self(INTERRUPTS.map(|signal| unsafe { libc::signal(signal, libc::SIG_IGN) }))
+    }
+}
+
+impl Drop for Uninterrupted {
+    fn drop(&mut self) {
+        for (signal, before) in INTERRUPTS.into_iter().zip(self.0) {
+            // SAFETY: puts back what was there.
+            unsafe { libc::signal(signal, before) };
+        }
     }
 }

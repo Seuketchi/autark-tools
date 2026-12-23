@@ -92,10 +92,21 @@ as_me() { (cd "$FILES" && HOME=$FILES "$@"); }
 listing() { find "$ROOT" -path "$ROOT/var" -prune -o -print | sort; }
 listing >"$WORK/before"
 
+refused() { # <package> <why>
+  ! pkg -y install "$1" >"$WORK/refused.log" 2>&1 || fail "$1 is installed"
+  grep -qiE "$2" "$WORK/refused.log" || { cat "$WORK/refused.log"; fail "$1 is refused for another reason"; }
+  [ ! -e "$ARCH/root/usr/bin/$1" ] && ! pkg list | grep -q "^$1 " || fail "$1 reached the root"
+}
+
+# --- a first install that comes to nothing -----------------------------------------------------------------------
+refused earlyoom 'ships a service'
+[ ! -e "$ARCH" ] || fail "a refused first install left the private root"
+ok "a refused first install leaves no private root"
+
 # --- install ffmpeg and use it -----------------------------------------------------------------------------------
 pkg -y install ffmpeg >"$WORK/install.log" 2>&1 || { tail -40 "$WORK/install.log"; fail "install ffmpeg"; }
 grep -q 'signed binary' "$WORK/install.log" || fail "install does not say it takes Arch's binary"
-[ -x "$ROOT/usr/local/bin/ffmpeg" ] || fail "no wrapper for ffmpeg"
+[ -x "$ROOT/usr/bin/ffmpeg" ] || fail "no wrapper for ffmpeg"
 ok "ffmpeg installs: $(pkg list | tr '\n' ' ')"
 python3 -I - "$FILES/in.wav" <<'EOF'
 import math, struct, sys, wave
@@ -103,14 +114,21 @@ with wave.open(sys.argv[1], "wb") as out:
     out.setparams((1, 2, 44100, 0, "NONE", ""))
     out.writeframes(b"".join(struct.pack("<h", int(20000 * math.sin(i * 440 * 2 * math.pi / 44100))) for i in range(44100)))
 EOF
-codec() { as_me "$ROOT/usr/local/bin/ffprobe" -loglevel error -show_entries stream=codec_name -of csv=p=0 "$1"; }
-as_me "$ROOT/usr/local/bin/ffmpeg" -nostdin -loglevel error -i in.wav out.mp3 || fail "ffmpeg does not convert"
+codec() { as_me "$ROOT/usr/bin/ffprobe" -loglevel error -show_entries stream=codec_name -of csv=p=0 "$1"; }
+as_me "$ROOT/usr/bin/ffmpeg" -nostdin -loglevel error -i in.wav out.mp3 || fail "ffmpeg does not convert"
 [ "$(codec out.mp3)" = mp3 ] || fail "the converted file is not an MP3"
 ok "ffmpeg -i in.wav out.mp3 works from \$HOME through its wrapper"
 cp "$FILES/in.wav" "$OTHER/"
-(cd "$OTHER" && HOME=$FILES "$ROOT/usr/local/bin/ffmpeg" -nostdin -loglevel error -i in.wav out.mp3) || fail "not from another folder"
+(cd "$OTHER" && HOME=$FILES "$ROOT/usr/bin/ffmpeg" -nostdin -loglevel error -i in.wav out.mp3) || fail "not from another folder"
 [ -s "$OTHER/out.mp3" ] || fail "nothing was written in the working folder"
 ok "and from a working folder outside it"
+# By name, with the PATH an Autark terminal gets, and the folder's /usr in place of this system's.
+login_path=$(sed -n 's/^ENV_PATH[[:space:]]*PATH=//p' /etc/login.defs)
+build_box env -i HOME="$FILES" PATH="${login_path:-/usr/bin}" /bin/sh -c \
+  'cd && grep -q autark-arch-run "$(command -v ffmpeg)" && ffmpeg -nostdin -loglevel error -i in.wav by-name.mp3' ||
+  fail "ffmpeg is not found by name on the login PATH (${login_path:-/usr/bin})"
+[ "$(codec by-name.mp3)" = mp3 ] || fail "ffmpeg by name did not convert"
+ok "and by name, with the login PATH (${login_path:-/usr/bin})"
 
 (cd "$FILES" && exec python3 -I -u -c 'import functools, http.server
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory="."))
@@ -123,18 +141,41 @@ ok "the tool reaches the network"
 
 # Ctrl-C reaches the whole group: ffmpeg, not bubblewrap, ends the run, and finishes its file.
 HOME=$FILES setsid bash -c 'cd "$HOME" && exec "$0" -nostdin -loglevel error -re -f lavfi -i sine=duration=60 long.wav' \
-  "$ROOT/usr/local/bin/ffmpeg" &
+  "$ROOT/usr/bin/ffmpeg" &
 group=$!
 sleep 4
 kill -INT -- "-$group"
 wait "$group" || true
-seconds=$(as_me "$ROOT/usr/local/bin/ffprobe" -loglevel error -show_entries format=duration -of csv=p=0 long.wav)
-python3 -I -c 'import sys; sys.exit(not 1 < float(sys.argv[1]) < 30)' "${seconds:-0}" ||
-  fail "after Ctrl-C the file is not a finished one (${seconds:-no} seconds)"
+duration() { as_me "$ROOT/usr/bin/ffprobe" -loglevel error -show_entries format=duration -of csv=p=0 "$1"; }
+between() { python3 -I -c 'import sys; sys.exit(not float(sys.argv[1]) < float(sys.argv[2] or 0) < float(sys.argv[3]))' "$@"; }
+seconds=$(duration long.wav)
+between 1 "$seconds" 30 || fail "after Ctrl-C the file is not a finished one (${seconds:-no} seconds)"
 ok "Ctrl-C lets ffmpeg finish its file (${seconds}s)"
 
+# kill, or a service manager, signals the wrapper's process alone.
+HOME=$FILES setsid bash -c 'cd "$HOME" && exec "$0" -nostdin -loglevel error -re -f lavfi -i sine=duration=60 term.wav' \
+  "$ROOT/usr/bin/ffmpeg" &
+wrapper=$!
+sleep 4
+kill -TERM "$wrapper"
+wait "$wrapper" || true
+seconds=$(duration term.wav)
+between 1 "$seconds" 30 || fail "after kill the file is not a finished one (${seconds:-no} seconds)"
+ok "kill on the wrapper's process stops ffmpeg, which finishes its file (${seconds}s)"
+
+# Under nohup, the hang-up of a closing terminal reaches the whole group and ends nothing.
+HOME=$FILES setsid bash -c 'cd "$HOME" && exec nohup "$0" -nostdin -loglevel error -re -f lavfi -i sine=duration=10 hup.wav' \
+  "$ROOT/usr/bin/ffmpeg" </dev/null >"$WORK/nohup.log" 2>&1 &
+group=$!
+sleep 4
+kill -HUP -- "-$group"
+wait "$group" || { cat "$WORK/nohup.log"; fail "a hang-up ends ffmpeg under nohup"; }
+seconds=$(duration hup.wav)
+between 9 "$seconds" 11 || fail "under nohup the conversion was cut short (${seconds:-no} seconds)"
+ok "under nohup a closing terminal does not stop it (${seconds}s)"
+
 # The tool cannot change what it runs from.
-if as_me "$ROOT/usr/local/bin/ffmpeg" -nostdin -loglevel error -i in.wav -y /usr/bin/ffprobe -f wav 2>/dev/null; then
+if as_me "$ROOT/usr/bin/ffmpeg" -nostdin -loglevel error -i in.wav -y /usr/bin/ffprobe -f wav 2>/dev/null; then
   fail "a tool can write into the private root"
 fi
 # (systemd makes folders nobody may open: nothing in them can be run.)
@@ -144,41 +185,40 @@ fi
 ok "no setuid file is left in the private root, and a tool cannot write into it"
 
 # --- what is refused ---------------------------------------------------------------------------------------------
-refused() { # <package> <why>
-  ! pkg -y install "$1" >"$WORK/refused.log" 2>&1 || fail "$1 is installed"
-  grep -qiE "$2" "$WORK/refused.log" || { cat "$WORK/refused.log"; fail "$1 is refused for another reason"; }
-  [ ! -e "$ARCH/root/usr/bin/$1" ] && ! pkg list | grep -q "^$1 " || fail "$1 reached the root"
-}
 refused earlyoom 'ships a service'
 refused opendoas 'ships a set(u|g)id program'
 ok "a package with a service, and one with a setuid program, are refused"
+refused feh 'desktop app'
+ok "a desktop app is not taken as a binary"
 mkdir -p "$ROOT/usr/bin"   # the built gpgme has programs there already
 echo mine >"$ROOT/usr/bin/jq"
 refused jq 'already exists'
-[ "$(cat "$ROOT/usr/bin/jq")" = mine ] && [ ! -e "$ROOT/usr/local/bin/jq" ] || fail "the existing jq was replaced"
+[ "$(cat "$ROOT/usr/bin/jq")" = mine ] || fail "the existing jq was replaced"
 rm "$ROOT/usr/bin/jq"
 ok "a wrapper does not replace an existing command"
-# That refusal left Arch's jq downloaded: changed in the cache, under Arch's own signature.
-downloads=("$ARCH"/cache/jq-*.pkg.tar.zst)
-[ -f "${downloads[0]}" ] || fail "no downloaded jq to tamper with"
-echo tampered >>"${downloads[0]}"
+# Arch's jq as downloaded, then changed, under Arch's own signature.
+jq=$(bsdtar -xOf "$ARCH/db/sync/extra.db" 'jq-[0-9]*/desc' | sed -n '/^%FILENAME%$/{n;p;}')
+for file in "$jq" "$jq.sig"; do
+  curl -fsSL -o "$ARCH/cache/$file" "https://geo.mirror.pkgbuild.com/extra/os/x86_64/$file" || fail "can't fetch $file"
+done
+echo tampered >>"$ARCH/cache/$jq"
 refused jq 'corrupted|signature|checksum|invalid'
 ok "a tampered package is refused"
 
 # --- upgrade and remove ------------------------------------------------------------------------------------------
-pkg -y install tree >"$WORK/tree.log" 2>&1 || { tail -20 "$WORK/tree.log"; fail "install tree"; }
+pkg -y install htop >"$WORK/htop.log" 2>&1 || { tail -20 "$WORK/htop.log"; fail "install htop (its desktop file says Terminal=true)"; }
+as_me "$ROOT/usr/bin/htop" --version >/dev/null || fail "htop does not run"
 pkg upgrade >"$WORK/upgrade.log" 2>&1 || { tail -30 "$WORK/upgrade.log"; fail "upgrade"; }
 grep -q 'full system upgrade' "$WORK/upgrade.log" || { cat "$WORK/upgrade.log"; fail "upgrade is not of the whole root"; }
 ok "upgrade brings the whole private root up to date"
-pkg remove tree >"$WORK/remove.log" 2>&1 || { tail -20 "$WORK/remove.log"; fail "remove tree"; }
-[ ! -e "$ROOT/usr/local/bin/tree" ] && [ ! -e "$ARCH/root/usr/bin/tree" ] || fail "tree is still there"
-[ -z "$(compgen -G "$ARCH/cache/tree-*")" ] || fail "tree's download stayed"
-as_me "$ROOT/usr/local/bin/ffprobe" -version >/dev/null || fail "ffmpeg broke when tree went"
+pkg remove htop >"$WORK/remove.log" 2>&1 || { tail -20 "$WORK/remove.log"; fail "remove htop"; }
+[ ! -e "$ROOT/usr/bin/htop" ] && [ ! -e "$ARCH/root/usr/bin/htop" ] || fail "htop is still there"
+[ -z "$(compgen -G "$ARCH/cache/htop-*")" ] || fail "htop's download stayed"
+as_me "$ROOT/usr/bin/ffprobe" -version >/dev/null || fail "ffmpeg broke when htop went"
 pkg remove ffmpeg >"$WORK/remove.log" 2>&1 || { tail -20 "$WORK/remove.log"; fail "remove ffmpeg"; }
 [ -z "$(pkg list)" ] || fail "the database still lists: $(pkg list)"
 [ ! -e "$ARCH" ] || fail "the private root stayed"
-listing | diff "$WORK/before" - | grep -v "^> $ROOT/usr/local\(/bin\)\?$" | grep '^[<>]' &&
-  fail "remove leaves files behind"
+listing | diff "$WORK/before" - || fail "remove leaves files behind"
 ok "remove leaves no record, no wrapper and no private root"
 
 changed=$(find /usr -xdev -cnewer "$WORK/started" -print -quit)
