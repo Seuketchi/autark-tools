@@ -180,6 +180,14 @@ impl Db {
         write_atomically(&self.dir.join(name), text.as_bytes())
     }
 
+    pub fn drop_note(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => fail(format!("{}: {error}", path.display())),
+            _ => Ok(()),
+        }
+    }
+
     pub fn delete(&self, name: &str) -> Result<()> {
         let dir = self.dir.join(name);
         std::fs::remove_dir_all(&dir).ctx(&dir)

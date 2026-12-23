@@ -353,6 +353,128 @@ fn setuid_and_writable_bits_are_taken_off_after_an_install() {
     assert_eq!(std::fs::metadata(system.arch()).unwrap().permissions().mode() & 0o777, 0o755);
 }
 
+/// Every path under `dir`, leaving out autark-pkg's own database.
+fn tree(dir: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut open = vec![dir.to_path_buf()];
+    while let Some(at) = open.pop() {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let entry = entry.unwrap();
+            paths.push(entry.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+            if entry.file_type().unwrap().is_dir() {
+                open.push(entry.path());
+            }
+        }
+    }
+    paths.retain(|path| !path.starts_with("var"));
+    paths.sort();
+    paths
+}
+
+#[test]
+fn remove_takes_the_package_and_its_wrappers_and_the_last_one_takes_the_private_root() {
+    let system = System::new("remove");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.package("rg", "14-1", &[("usr/bin/rg", 0o755)]);
+    let before = tree(&system.root);
+    system.ok(&["-y", "install", "jq", "rg"]);
+
+    system.ok(&["remove", "jq"]);
+    assert!(!system.wrapper("jq").exists());
+    assert!(system.wrapper("rg").exists());
+    assert_eq!(system.ok(&["list"]), "rg 14-1\n");
+    assert!(!system.arch().join("root/usr/bin/jq").exists());
+    assert!(system.log().contains("off ro pacman -Rns --noconfirm -- jq"), "{}", system.log());
+    assert!(system.log().contains("off ro pacman -Sc --noconfirm"), "no download is left: {}", system.log());
+
+    system.ok(&["remove", "rg"]);
+    assert_eq!(system.ok(&["list"]), "");
+    assert!(!system.arch().exists(), "nothing of the private root stays");
+    assert_eq!(tree(&system.root), before, "nothing else of the system changed");
+}
+
+#[test]
+fn a_dry_run_of_remove_changes_nothing() {
+    let system = System::new("remove-dry");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    system.ok(&["-n", "remove", "jq"]);
+    system.ok(&["-n", "upgrade"]);
+    assert!(system.wrapper("jq").exists());
+    assert!(!system.log().contains("-Rns"));
+}
+
+/// Something of the person's own where a wrapper was is not the wrapper.
+#[test]
+fn remove_leaves_a_file_that_took_a_wrapper_s_place() {
+    let system = System::new("replaced");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    put(&system.wrapper("jq"), "mine", 0o755);
+    let said = system.ok(&["remove", "jq"]);
+    assert!(said.contains("kept /usr/local/bin/jq"), "{said}");
+    assert_eq!(std::fs::read_to_string(system.wrapper("jq")).unwrap(), "mine");
+}
+
+#[test]
+fn upgrade_brings_the_whole_private_root_up_to_date_and_the_wrappers_with_it() {
+    let system = System::new("upgrade");
+    system.package("ffmpeg", "7.1-1", &[("usr/bin/ffmpeg", 0o755), ("usr/bin/qt-faststart", 0o755)]);
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "ffmpeg", "jq"]);
+    system.package("ffmpeg", "8.0-1", &[("usr/bin/ffmpeg", 0o755), ("usr/bin/ffprobe", 0o755)]);
+    system.package("jq", "1.8-1", &[("usr/bin/jq", 0o755)]);
+    std::fs::remove_file(system.dir.join("log")).unwrap();
+
+    // Naming one brings all of them: Arch supports no other way.
+    system.ok(&["upgrade", "jq"]);
+    assert_eq!(system.ok(&["list"]), "ffmpeg 8.0-1\njq 1.8-1\n");
+    assert!(system.wrapper("ffprobe").exists(), "a new command gets a wrapper");
+    assert!(!system.wrapper("qt-faststart").exists(), "one that went loses it");
+    assert_eq!(system.ok(&["files", "ffmpeg"]), "/usr/local/bin/ffmpeg\n/usr/local/bin/ffprobe\n");
+    let log = system.log();
+    assert!(log.contains("on ro pacman -Syuw --noconfirm\n"), "{log}");
+    assert!(log.contains("off ro pacman -Su --noconfirm\n"), "{log}");
+
+    std::fs::remove_file(system.dir.join("log")).unwrap();
+    system.ok(&["upgrade"]);
+    assert!(system.log().contains("-Su"), "{}", system.log());
+}
+
+/// A new keyring (Autark's archlinux-keyring) is taken into pacman's keys at the next change.
+#[test]
+fn a_new_keyring_is_taken_up() {
+    let system = System::new("keyring");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let populated = || system.log().matches("--populate").count();
+    system.ok(&["upgrade"]);
+    assert_eq!(populated(), 1);
+    put(&system.root.join("usr/share/pacman/keyrings/archlinux.gpg"), "new keys", 0o644);
+    system.ok(&["upgrade"]);
+    assert_eq!(populated(), 2);
+    assert_eq!(system.log().matches("--init").count(), 1);
+}
+
+#[test]
+fn a_binary_is_not_taken_for_a_source_package() {
+    let system = System::new("mixed");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let said = system.refused(&["rollback", "jq"]);
+    assert!(said.contains("Arch's binary"), "{said}");
+    // A recipe built here that depends on it does not get the binary in the private root.
+    put(
+        &system.dir.join("recipes/yq.sh"),
+        "name=yq\nversion=1\nrelease=1\nmode=staged\ndepends=(jq)\nbuild() { :; }\n",
+        0o644,
+    );
+    put(&system.dir.join("recipes/jq.sh"), "name=jq\nversion=1.7\nrelease=1\nmode=staged\nbuild() { :; }\n", 0o644);
+    let said = system.refused(&["--no-repo", "install", "yq"]);
+    assert!(said.contains("remove jq"), "{said}");
+    assert!(system.wrapper("jq").exists());
+}
+
 #[test]
 fn a_tool_runs_in_the_private_root_with_home_the_network_and_no_privileges() {
     let runner = Runner::new("run-home");

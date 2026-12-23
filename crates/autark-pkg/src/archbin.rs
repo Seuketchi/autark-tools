@@ -83,6 +83,73 @@ pub fn install(config: &Config, db: &Db, names: &[String], yes: bool) -> Result<
     Ok(rest)
 }
 
+/// Brings the whole private root up to date (Arch supports nothing else), then every package's wrappers and record.
+pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
+    let root = Root::open(config, db)?;
+    root.run(Net::On, &["pacman", "-Syuw", "--noconfirm"])?;
+    root.apply(&["pacman", "-Su", "--noconfirm"])?;
+    root.tidy()?;
+    for (name, info) in db.all()? {
+        if !info.is_arch() {
+            continue;
+        }
+        if root.has(&name)? {
+            record(config, db, &root, &name)?;
+        } else {
+            println!("{name} is no longer in Arch: removing its wrappers");
+            forget(config, db, &name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the packages with the dependencies only they needed, and their wrappers. With the last one the private
+/// root goes too.
+pub fn remove(config: &Config, db: &Db, names: &[String]) -> Result<()> {
+    let root = Root::open(config, db)?;
+    let mut there = Vec::new();
+    for name in names {
+        if root.has(name)? {
+            there.push(name.as_str());
+        }
+    }
+    if !there.is_empty() {
+        root.apply(&with(&["pacman", "-Rns", "--noconfirm", "--"], &there))?;
+    }
+    for name in names {
+        forget(config, db, name)?;
+        println!("   removed {name}");
+    }
+    if db.all()?.values().any(Installed::is_arch) {
+        root.tidy()
+    } else {
+        db.drop_note(KEYRING_NOTE)?;
+        root.delete()
+    }
+}
+
+/// Drops a package's wrappers and record.
+fn forget(config: &Config, db: &Db, name: &str) -> Result<()> {
+    remove_wrappers(config, &db.files(name)?)?;
+    db.delete(name)
+}
+
+/// Removes wrappers that are still as they were written; whatever took one's place is not ours.
+fn remove_wrappers(config: &Config, items: &[Item]) -> Result<()> {
+    for item in items {
+        let path = config.path(&item.path);
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        if item.kind == Kind::File(fetch::sha256(&path).ok()) {
+            std::fs::remove_file(&path).ctx(&path)?;
+        } else {
+            println!("   kept {} (changed since it was installed)", item.path);
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a downloaded package, before anything of it is unpacked, when it is more than a command-line tool or its
 /// command would replace one that is there.
 fn inspect(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
@@ -172,12 +239,13 @@ fn taken(config: &Config, owners: &HashMap<String, String>, package: &str, comma
     })
 }
 
-/// Gives an installed package its wrappers and its entry in the database.
+/// Gives an installed package its wrappers and its entry in the database, in place of any it had.
 fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
     let version = root.required(&["pacman", "-Q", "--", name])?;
     let version = version.split_whitespace().nth(1).unwrap_or_default().to_owned();
     let files = root.required(&["pacman", "-Qlq", "--", name])?;
     let prefix = format!("{ARCHDIR}/root/usr/bin/");
+    remove_wrappers(config, &db.files(name)?)?;
     let owners = db.owners()?;
     let mut items = Vec::new();
     for command in files.lines().filter_map(|line| line.strip_prefix(&prefix)) {
@@ -189,8 +257,10 @@ fn record(config: &Config, db: &Db, root: &Root, name: &str) -> Result<()> {
             continue;
         }
         let script = wrapper(config, name, command)?;
-        items.push(write_wrapper(config, command, &script)?);
-        println!("   {command}: {WRAPPERS}/{command}");
+        if let Some(item) = write_wrapper(config, command, &script)? {
+            println!("   {command}: {}", item.path);
+            items.push(item);
+        }
     }
     let installed = Installed {
         name: name.to_owned(),
@@ -234,8 +304,8 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// Writes a new wrapper. It never writes over anything: what is there stays, and only our own wrapper is accepted.
-fn write_wrapper(config: &Config, command: &str, script: &str) -> Result<Item> {
+/// Writes a new wrapper. It never writes over anything: what is there stays, and there is no wrapper then.
+fn write_wrapper(config: &Config, command: &str, script: &str) -> Result<Option<Item>> {
     let target = format!("{WRAPPERS}/{command}");
     let path = config.path(&target);
     let dir = config.path(WRAPPERS);
@@ -246,16 +316,15 @@ fn write_wrapper(config: &Config, command: &str, script: &str) -> Result<Item> {
             file.set_permissions(Permissions::from_mode(0o755)).ctx(&path)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(script) {
-                return fail(format!("{target} already exists: not replacing it"));
-            }
+            println!("   {command}: {target} already exists, so no wrapper for it");
+            return Ok(None);
         }
         Err(error) => return fail(format!("{}: {error}", path.display())),
     }
-    Ok(Item {
+    Ok(Some(Item {
         path: target,
         kind: Kind::File(Some(fetch::sha256(&path)?)),
-    })
+    }))
 }
 
 fn confirm(name: &str, version: &str, yes: bool) -> Result<bool> {
@@ -461,6 +530,29 @@ impl<'a> Root<'a> {
             .status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+    }
+
+    fn has(&self, name: &str) -> Result<bool> {
+        Ok(self.query(&["pacman", "-Q", "--", name])?.is_some())
+    }
+
+    /// Drops the downloads of what is not installed.
+    fn tidy(&self) -> Result<()> {
+        self.run(Net::Off, &["pacman", "-Sc", "--noconfirm"])
+    }
+
+    /// Removes the whole root, as its owner: what is inside is theirs, and may be closed even to them.
+    fn delete(self) -> Result<()> {
+        for (program, before, after) in [
+            ("chmod", &["-R", "u+rwX", "--"][..], &[][..]),
+            ("find", &[], &["-mindepth", "1", "-delete"]),
+        ] {
+            let status = self.as_owner(program).args(before).arg(&self.dir).args(after).status().ctx(program)?;
+            if !status.success() {
+                return fail(format!("{program}: can't remove {}", self.dir.display()));
+            }
+        }
+        std::fs::remove_dir(&self.dir).ctx(&self.dir)
     }
 
     fn required(&self, args: &[&str]) -> Result<String> {

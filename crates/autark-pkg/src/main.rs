@@ -537,14 +537,14 @@ fn install(config: &Config, names: &[String], options: &Options) -> Result<()> {
     }
     let db = Db::open_for(config, options.dry_run)?;
     let installed = db.all()?;
-    let present: BTreeSet<String> = installed.keys().cloned().collect();
+    let present = built(&installed);
     let order = deps::install_order(names, &recipes, &present)?;
     let order: Vec<String> = order
         .into_iter()
         .filter(|name| {
-            let same = installed
-                .get(name)
-                .is_some_and(|info| info.version == recipes[name].full_version() && !info.held);
+            let same = installed.get(name).is_some_and(|info| {
+                !info.is_arch() && info.version == recipes[name].full_version() && !info.held
+            });
             if same {
                 println!(
                     "{name} {} is already installed",
@@ -576,6 +576,12 @@ fn install(config: &Config, names: &[String], options: &Options) -> Result<()> {
 
 /// Installs the recipe's version: from the cache if that build is kept, otherwise built first.
 fn put(config: &Config, db: &Db, recipe: &Recipe, options: &Options) -> Result<()> {
+    if db.get(&recipe.name)?.is_some_and(|info| info.is_arch()) {
+        return fail(format!(
+            "{0} is installed as Arch's binary, which what is built here can't use: `autark-pkg remove {0}` first",
+            recipe.name
+        ));
+    }
     let cached = config
         .cache
         .join(archive::file_name(&recipe.name, &recipe.full_version()));
@@ -636,9 +642,26 @@ fn remove(config: &Config, names: &[String], options: &Options) -> Result<()> {
     if options.dry_run {
         return Ok(());
     }
-    names
+    let (arch, built): (Vec<String>, Vec<String>) = names
         .iter()
-        .try_for_each(|name| ops::remove(config, &db, name))
+        .cloned()
+        .partition(|name| installed[name].is_arch());
+    built
+        .iter()
+        .try_for_each(|name| ops::remove(config, &db, name))?;
+    if !arch.is_empty() {
+        archbin::remove(config, &db, &arch)?;
+    }
+    Ok(())
+}
+
+/// The installed packages a recipe can depend on: Arch's binaries are in their own root, out of its reach.
+fn built(installed: &BTreeMap<String, Installed>) -> BTreeSet<String> {
+    installed
+        .values()
+        .filter(|info| !info.is_arch())
+        .map(|info| info.name.clone())
+        .collect()
 }
 
 /// What `upgrade` would do: the packages to install the recipe's version of, and those it leaves alone.
@@ -681,12 +704,41 @@ fn plan_upgrade(
     plan
 }
 
+/// What was built here goes to its recipe's version; then, if any of Arch's binaries is concerned, the whole private
+/// Arch root is brought up to date.
 fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
-    let recipes = load_recipes(config)?;
     let db = Db::open_for(config, options.dry_run)?;
     let installed = db.all()?;
+    let is_arch = |name: &String| installed.get(name).is_some_and(Installed::is_arch);
+    let arch = if names.is_empty() {
+        installed.values().any(Installed::is_arch)
+    } else {
+        names.iter().any(is_arch)
+    };
+    let built: Vec<String> = names.iter().filter(|name| !is_arch(name)).cloned().collect();
+    if names.is_empty() || !built.is_empty() {
+        upgrade_built(config, &db, &installed, &built, arch, options)?;
+    }
+    if !arch {
+    } else if options.dry_run {
+        println!("would upgrade the whole private Arch root");
+    } else {
+        archbin::upgrade(config, &db)?;
+    }
+    Ok(())
+}
+
+fn upgrade_built(
+    config: &Config,
+    db: &Db,
+    installed: &BTreeMap<String, Installed>,
+    names: &[String],
+    arch: bool,
+    options: &Options,
+) -> Result<()> {
+    let recipes = load_recipes(config)?;
     let candidates: Vec<&Installed> = if names.is_empty() {
-        installed.values().collect()
+        installed.values().filter(|info| !info.is_arch()).collect()
     } else {
         names
             .iter()
@@ -730,7 +782,9 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
     let mut due = plan.due.clone();
     due.extend(plan.back.iter().cloned());
     if due.is_empty() {
-        println!("nothing to upgrade");
+        if !arch {
+            println!("nothing to upgrade");
+        }
         return Ok(());
     }
     let due = deps::sort(&due, &recipes)?;
@@ -749,9 +803,9 @@ fn upgrade(config: &Config, names: &[String], options: &Options) -> Result<()> {
         return Ok(());
     }
     // A new dependency an upgrade brings in is installed first.
-    let present: BTreeSet<String> = installed.keys().cloned().collect();
+    let present = built(installed);
     for name in deps::install_order(&due, &recipes, &present)? {
-        put(config, &db, &recipes[&name], options)?;
+        put(config, db, &recipes[&name], options)?;
     }
     Ok(())
 }
@@ -781,6 +835,11 @@ fn rollback(config: &Config, name: &str, options: &Options) -> Result<()> {
     let Some(info) = db.get(name)? else {
         return fail(format!("{name} isn't installed"));
     };
+    if info.is_arch() {
+        return fail(format!(
+            "{name} is Arch's binary: it is upgraded with the whole private Arch root, and there is no rollback"
+        ));
+    }
     let Some((version, archive)) = cached(config, name)?
         .into_iter()
         .find(|(version, _)| *version != info.version)
