@@ -90,6 +90,7 @@ case ${cmd[0]} in
   find) args=(); for a in "${cmd[@]:1}"; do args+=("${a/#$ARCHDIR/$arch}"); done; exec find "${args[@]}" ;;
 esac
 [ "${cmd[0]}" = pacman ] || { echo "unknown command ${cmd[*]}" >&2; exit 1; }
+[ ! -e "$arch/db/db.lck" ] || { echo "error: unable to lock database" >&2; exit 1; }
 op=${cmd[1]} names=()
 for a in "${cmd[@]:2}"; do [[ $a == -* || $a == %f ]] || names+=("$a"); done
 db=$arch/db/fake
@@ -539,6 +540,18 @@ fn remove_works_without_the_private_root() {
     system.ok(&["remove", "jq"]);
     assert!(!system.wrapper("jq").exists());
     assert_eq!(system.ok(&["list"]), "");
+}
+
+/// Ctrl-C during the first install leaves a half-made keyring and pacman's lock behind; only autark-pkg, one at a
+/// time, runs pacman there, so the next run can clear them.
+#[test]
+fn what_an_interrupted_first_install_left_does_not_block_the_next() {
+    let system = System::new("leftovers");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.arch().join("gnupg/pubring.gpg"), "", 0o644);
+    put(&system.arch().join("db/db.lck"), "", 0o644);
+    system.ok(&["-y", "install", "jq"]);
+    assert!(system.log().contains("pacman-key --init"), "{}", system.log());
 }
 
 #[test]

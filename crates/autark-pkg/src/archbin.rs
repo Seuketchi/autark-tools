@@ -434,6 +434,11 @@ impl<'a> Root<'a> {
         }
         // A run cut short leaves the root closed, maybe with a setuid file in it: clean it before opening it.
         root.seal()?;
+        // pacman's lock left by a run that was killed: only one autark-pkg at a time runs pacman here.
+        let unlocked = root.as_owner("rm").args(["-f", "--"]).arg(root.dir.join("db/db.lck")).status().ctx("rm")?;
+        if !unlocked.success() {
+            return fail("can't remove pacman's stale lock in the private Arch root");
+        }
         root.keyring(db)?;
         Ok(root)
     }
@@ -447,7 +452,8 @@ impl<'a> Root<'a> {
             hash.update(keys.unwrap_or_default());
         }
         let keyring = fetch::hex(&hash.finalize());
-        let fresh = !self.dir.join("gnupg/pubring.gpg").exists();
+        // With no note, an earlier first run never got through: --init again, which keeps a key it already made.
+        let fresh = !self.dir.join("gnupg/pubring.gpg").exists() || db.note(KEYRING_NOTE).is_none();
         if fresh {
             self.keys(&["pacman-key", "--init"])?;
         }
