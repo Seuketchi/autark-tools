@@ -249,6 +249,7 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Wi-Fi", "wifi"),
     ("Known networks", "wifi"),
     ("Join a hidden network", "wifi"),
+    ("Airplane mode", "network"),
     ("Wired", "network"),
     ("IP address", "network"),
     ("DNS", "network"),
@@ -390,6 +391,8 @@ pub const INDEX: &[(&str, &str)] = &[
 const ALIASES: &[(&str, &str)] = &[
     ("Wireless", "wifi"),
     ("Internet", "network"),
+    ("Aeroplane mode", "network"),
+    ("Flight mode", "network"),
     ("Ethernet cable", "network"),
     ("Colours", "appearance"),
     ("Background", "appearance"),
@@ -694,6 +697,17 @@ mod tests {
             ("trackpad", "mouse"),
         ] {
             assert_eq!(first(query), Some(pane), "{query}");
+        }
+    }
+
+    #[test]
+    fn airplane_mode_is_found_on_network() {
+        for query in ["airplane", "airplane mode"] {
+            let hit = search(query).into_iter().next().expect(query);
+            assert_eq!((hit.pane, hit.row), ("network", Some("Airplane mode")), "{query}");
+        }
+        for query in ["aeroplane mode", "flight mode"] {
+            assert_eq!(first(query), Some("network"), "{query}");
         }
     }
 

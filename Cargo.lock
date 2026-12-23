@@ -611,6 +611,7 @@ version = "0.0.0"
 dependencies = [
  "async-channel",
  "autark-accounts",
+ "autark-airplane",
  "autark-common",
  "autark-pkg",
  "autark-reclaim",
@@ -622,6 +623,7 @@ dependencies = [
  "pam-client",
  "serde",
  "serde_json",
+ "tempfile",
  "toml",
  "toml_edit",
  "zbus",
