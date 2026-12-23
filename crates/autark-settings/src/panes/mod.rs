@@ -424,6 +424,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("Yahoo", "accounts"),
     ("Manor", "accounts"),
     ("Contacts", "accounts"),
+    ("WireGuard", "vpn"),
+    ("wg", "vpn"),
     ("Upgrade", "updates"),
     ("Packages", "features"),
     ("Version", "about"),
@@ -741,6 +743,13 @@ mod tests {
         assert_eq!(first("e-cores"), Some("power"));
         assert_eq!(first("dock & desktop"), Some("dock"), "the `&` is no word");
         assert_eq!(first("Desktop & Dock"), Some("dock"));
+    }
+
+    #[test]
+    fn wireguard_is_found_on_vpn() {
+        for query in ["wireguard", "WireGuard", "wg"] {
+            assert_eq!(first(query), Some("vpn"), "{query}");
+        }
     }
 
     #[test]

@@ -175,6 +175,7 @@ name = "autark-bar"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "autark-accounts",
  "autark-airplane",
  "autark-common",
  "autark-manor",
@@ -715,11 +716,14 @@ name = "autark-vpn-helper"
 version = "0.0.0"
 dependencies = [
  "async-io",
+ "autark-accounts",
  "blocking",
  "futures-util",
  "rustix",
+ "socket2",
  "tempfile",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

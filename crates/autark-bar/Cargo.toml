@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 async-channel = "2.5.0"
+autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
 autark-airplane = { version = "0.0.0", path = "../autark-airplane" }
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "toplevels", "watch", "style", "launch", "outside"] }
 autark-manor = { version = "0.0.0", path = "../autark-manor" }
