@@ -361,9 +361,15 @@ pub(crate) mod fake {
         }
     }
 
-    const CONFIG: &str = "<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>\
-        <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/>\
-        <allow own=\"*\"/></policy></busconfig>";
+    /// The bus's configuration, its socket in `folder`.
+    fn config(folder: &std::path::Path) -> String {
+        format!(
+            "<busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+            folder.display()
+        )
+    }
 
     /// A private bus with the fake keyring on it. It has no service folders, so nothing installed here can be started
     /// on it, and the user's own keyring is never reached.
@@ -386,10 +392,10 @@ pub(crate) mod fake {
     impl Keyring {
         pub async fn start() -> Keyring {
             let folder = tempfile::tempdir().unwrap();
-            let config = folder.path().join("bus.conf");
-            std::fs::write(&config, CONFIG).unwrap();
+            let file = folder.path().join("bus.conf");
+            std::fs::write(&file, config(folder.path())).unwrap();
             let mut daemon = Command::new("dbus-daemon")
-                .arg(format!("--config-file={}", config.display()))
+                .arg(format!("--config-file={}", file.display()))
                 .args(["--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .spawn()
@@ -398,6 +404,8 @@ pub(crate) mod fake {
             std::io::BufReader::new(daemon.stdout.take().unwrap())
                 .read_line(&mut address)
                 .unwrap();
+            // Nothing of the bus's may be outside the test's own folder.
+            assert!(address.starts_with(&format!("unix:path={}/", folder.path().display())), "{address}");
             let ring = Shared::default();
             let server = zbus::connection::Builder::address(address.trim())
                 .name("org.freedesktop.secrets")
