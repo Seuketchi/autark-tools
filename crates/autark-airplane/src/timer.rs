@@ -6,7 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-pub trait Timer {
+/// `Send` and `Sync`, so an [`crate::Airplane`] can be used from a thread of its own: arming runs programs.
+pub trait Timer: Send + Sync {
     /// Returns `Ok` only once the revert is certain to run: nothing is blocked otherwise.
     fn arm(&self, trial: &str, seconds: u64) -> io::Result<()>;
     fn disarm(&self, trial: &str);

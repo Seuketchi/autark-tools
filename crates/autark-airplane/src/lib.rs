@@ -45,12 +45,16 @@ pub struct Radio {
 
 impl Radio {
     pub fn label(&self) -> &str {
-        match self.kind.as_str() {
-            "wlan" => "Wi-Fi",
-            "bluetooth" => "Bluetooth",
-            "wwan" => "Mobile broadband",
-            other => other,
-        }
+        label(&self.kind)
+    }
+}
+
+fn label(kind: &str) -> &str {
+    match kind {
+        "wlan" => "Wi-Fi",
+        "bluetooth" => "Bluetooth",
+        "wwan" => "Mobile broadband",
+        other => other,
     }
 }
 
@@ -358,11 +362,21 @@ impl Airplane {
         self.recover_locked()
     }
 
+    /// A radio that is waited for, with what it is: `Wi-Fi (phy0)`.
+    pub fn waiting_label(&self, name: &str) -> String {
+        let saved = self.load().ok().flatten();
+        match saved.and_then(|saved| saved.radios.into_iter().find(|radio| radio.name == name)) {
+            Some(radio) => format!("{} ({name})", label(&radio.kind)),
+            None => name.to_owned(),
+        }
+    }
+
     /// Stops waiting for a radio that is not coming back. False when it is not one that is waited for.
     pub fn forget_radio(&self, name: &str) -> Result<bool, Error> {
         let _lock = self.lock()?;
         let Some(mut saved) = self.load()?.filter(|saved| saved.restoring) else { return Ok(false) };
-        let mut found = false;
+        // With no radio saved, what is waited for is "every radio", and stopping is all there is to do.
+        let mut found = saved.radios.is_empty() && name == EVERY_RADIO;
         for radio in saved.radios.iter_mut().filter(|radio| radio.on && radio.name == name) {
             radio.on = false;
             found = true;

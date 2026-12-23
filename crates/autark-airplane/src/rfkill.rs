@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 /// Where radios are switched. Each write is one `struct rfkill_event`.
-pub trait Rfkill {
+pub trait Rfkill: Send + Sync {
     /// Fails when radios can't be switched, so that nothing is started that could not be undone.
     fn open(&self) -> io::Result<Box<dyn Write>>;
 }
