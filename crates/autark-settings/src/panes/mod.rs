@@ -377,7 +377,11 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Caps Lock", "keyboard"),
     ("Layouts", "keyboard"),
     ("Shortcuts", "keyboard"),
+    ("Colour theme", "terminal"),
     ("Colours", "terminal"),
+    ("Opacity", "terminal"),
+    ("Tab bar", "terminal"),
+    ("Status bar", "terminal"),
     ("Cursor and history", "terminal"),
     ("Scrollback", "terminal"),
 ];
@@ -447,6 +451,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("Text snippets", "launcher"),
     ("Screenshot folder", "launcher"),
     ("Terminal font", "terminal"),
+    ("iTerm2 colours", "terminal"),
     ("Terminal colours", "terminal"),
     ("Terminal cursor", "terminal"),
     ("Low battery warning", "power"),
@@ -689,6 +694,21 @@ mod tests {
             ("trackpad", "mouse"),
         ] {
             assert_eq!(first(query), Some(pane), "{query}");
+        }
+    }
+
+    #[test]
+    fn the_terminals_settings_are_found() {
+        assert_eq!(first("terminal"), Some("terminal"));
+        assert_eq!(first("iterm"), Some("terminal"));
+        assert!(search("font").iter().any(|hit| hit.pane == "terminal"));
+        for label in ["Colour theme", "Opacity", "Tab bar", "Status bar"] {
+            assert!(
+                search(label)
+                    .iter()
+                    .any(|hit| hit.pane == "terminal" && hit.row == Some(label)),
+                "{label}"
+            );
         }
     }
 
