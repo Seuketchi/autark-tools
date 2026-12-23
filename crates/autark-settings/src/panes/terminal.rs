@@ -135,8 +135,35 @@ fn custom_colours(document: &DocumentMut) -> bool {
 }
 
 fn use_theme_colours(document: &mut DocumentMut) {
-    for key in CUSTOM {
-        config::remove_in(document, key);
+    remove_colours(document, &CUSTOM);
+}
+
+/// Removes `colours`. The comment lines above each stay in the file: over the next key that does, or at its end.
+fn remove_colours(document: &mut DocumentMut, colours: &[&str]) {
+    let keys: Vec<String> = document.iter().map(|(key, _)| key.to_owned()).collect();
+    let mut above = String::new();
+    for name in keys {
+        let removed = colours.contains(&name.as_str());
+        // A table keeps its comments elsewhere, so they are not handed to one.
+        if !removed && !document[&name].is_value() {
+            continue;
+        }
+        let Some(mut key) = document.as_table_mut().key_mut(&name) else {
+            continue;
+        };
+        let decor = key.leaf_decor_mut();
+        let own = decor.prefix().and_then(|prefix| prefix.as_str());
+        if removed {
+            above.push_str(own.unwrap_or_default());
+            config::remove_in(document, &name);
+        } else if !above.is_empty() {
+            above.push_str(own.unwrap_or_default());
+            decor.set_prefix(std::mem::take(&mut above));
+        }
+    }
+    if !above.is_empty() {
+        above.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(above);
     }
 }
 
@@ -436,7 +463,7 @@ pub fn build() -> gtk::Widget {
                 move |text| {
                     let text = text.trim();
                     if text.is_empty() {
-                        report(save(|document| config::remove_in(document, key)));
+                        report(save(|document| remove_colours(document, &[key])));
                         return true;
                     }
                     if gtk::gdk::RGBA::parse(text).is_err() {
@@ -454,7 +481,7 @@ pub fn build() -> gtk::Widget {
     *entries.borrow_mut() = fields.iter().map(|(_, entry)| entry.downgrade()).collect();
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.append(&colours);
-    section.append(&ui::note("Leave a field empty to use the theme's colour. The sixteen colours can be set with the palette key in terminal.toml."));
+    section.append(&ui::note("Leave a field empty to use the colour theme's colour. The sixteen colours can be set with the palette key in terminal.toml."));
     column.append(&ui::section("Colours", None, &section));
     ui::status_at_top(&column, &status);
     page.upcast()
@@ -717,13 +744,21 @@ mod tests {
         holder.close();
 
         // The pane is built again each time it is opened: one let go of must take all that is in it.
-        std::fs::write(&path, mine).unwrap();
+        std::fs::write(&path, "# head\nforeground = \"#101010\"\n").unwrap();
         let spare = build();
         let held: Vec<(String, gtk::glib::WeakRef<gtk::Widget>)> = all::<gtk::Widget>(&spare)
             .into_iter()
             .map(|widget| (widget.type_().name().to_owned(), widget.downgrade()))
             .collect();
-        drop(spare);
+        // A field cleared by hand takes its colour and leaves the lines above it.
+        let field = all::<gtk::Entry>(&spare)
+            .into_iter()
+            .next()
+            .expect("Text");
+        field.set_text("");
+        field.emit_activate();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# head\n");
+        drop((spare, field));
         settle();
         let left: Vec<&str> = held
             .iter()
@@ -764,6 +799,27 @@ mod tests {
         assert_eq!(
             file.to_string(),
             "# mine\nmystery = 1 # why\n# last\npreset = \"cool\"\n"
+        );
+
+        // The lines above a colour, the file's heading and options commented out among them, are not the colour's.
+        let removed = |text: &str| {
+            let mut file = text.parse::<DocumentMut>().unwrap();
+            use_theme_colours(&mut file);
+            file.to_string()
+        };
+        assert_eq!(
+            removed(
+                "# My terminal\n\n# opacity = 0.9\nforeground = \"#111111\"\nbackground = \"#222222\"\n\
+                 # mine\nmystery = 1\ncursor_color = \"#333333\"\n# from a friend\n\
+                 palette = [\"#000000\"]\n# the end\n"
+            ),
+            "# My terminal\n\n# opacity = 0.9\n# mine\nmystery = 1\n# from a friend\n# the end\n",
+            "over the next key that stays, else at the end"
+        );
+        assert_eq!(
+            removed("# head\nforeground = \"#111111\"\n\n[own]\na = 1\n"),
+            "\n[own]\na = 1\n# head\n",
+            "a table is no place for them"
         );
     }
 
@@ -833,10 +889,6 @@ mod tests {
             ..
         } in PRESETS
         {
-            // A preset the terminal does not have yet has nothing to differ from.
-            if id == "iterm2" && !source.contains("Iterm2") {
-                continue;
-            }
             for (mode, sixteen) in ["LIGHT", "DARK"].into_iter().zip(sets) {
                 let start = format!("const {}_{mode}: [&str; 16] = [", id.to_uppercase());
                 let (_, rest) = source.split_once(&start).expect(&start);
