@@ -9,10 +9,6 @@ window.settings:not(.frost) {
   background-color: @surface;
 }
 
-window.settings.frost {
-  overflow: hidden;
-}
-
 /* Below the rules for each kind of button, which are more specific. */
 button {
   background: none;
@@ -221,8 +217,9 @@ dropdown.choice > button {
   background-color: @surface;
 }
 
-dropdown.choice popover > contents,
-popover.menu > contents {
+/* Linen's popups; Frost's are the shared sheet's menu glass. */
+window.settings:not(.frost) dropdown.choice popover > contents,
+window.settings:not(.frost) popover.menu > contents {
   background-color: @surface;
   color: @text;
   border: 1px solid alpha(@text, 0.10);
@@ -470,6 +467,13 @@ window.settings.frost button.nav.current {
   font-weight: 500;
 }
 
+/* The theme's ring is in the accent, which the current row is filled with: the keyboard's is inset there, in the ink
+   that reads on it. */
+window.settings.frost button.nav.current:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
 window.settings.frost button.result {
   border-radius: var(--radius-control);
 }
@@ -502,4 +506,36 @@ window.settings.frost button.small {
 
 window.settings.frost .app-segmented button {
   min-height: 26px;
+}
+
+/* One pane: the window is the glass (the shared sheet's `app-pane`), the sidebar and the open pane's name on it, the
+   pane on the solid sheet. What stays on the glass is written in the main ink. */
+
+window.settings.frost.app-pane .app-content {
+  background: none;
+}
+
+window.settings.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2) 0;
+}
+
+/* The name is level with the window buttons, and 12 px under it make up the app header's height; inset as the pane's own
+   content. */
+window.settings.frost .pane-head {
+  min-height: 40px;
+  margin-bottom: var(--space-3);
+  padding: 0 40px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+window.settings.frost.app-pane .sidebar .nav-heading,
+window.settings.frost.app-pane .sidebar .search-note,
+window.settings.frost.app-pane .sidebar button.result .pane-name {
+  color: @text;
+}
+
+/* Under the name, not under the window buttons. */
+window.settings.frost.app-pane .config-problems {
+  margin-top: var(--space-4);
 }

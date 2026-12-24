@@ -292,6 +292,7 @@ impl Hardware {
             .build();
         window.add_css_class("hw");
         autark_common::app::adopt(&window);
+        window.add_css_class("app-pane");
         let rescan = gtk::Button::with_label("Rescan");
         rescan.add_css_class("plain");
         let top = autark_common::app::Header::new("Hardware")
@@ -334,6 +335,8 @@ impl Hardware {
             .build();
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.add_css_class("app-content");
+        content.add_css_class("app-sheet");
+        content.set_overflow(gtk::Overflow::Hidden);
         content.append(&scroller);
         window.set_child(Some(&content));
 
@@ -802,5 +805,32 @@ mod tests {
             let detail = radio_words(kind, 1, 1).1;
             assert!(!detail.contains("hci") && !detail.contains("phy"), "{kind}");
         }
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Hardware.PaneTest", include_str!("hw.css"));
+        let me = Hardware::new(&app);
+        me.window.present();
+        check::spin();
+        let palette = autark_common::theme::look().palette.clone();
+        let header = check::find(&me.window, "app-header");
+        check::pane(
+            &me.window,
+            &[&check::find(&me.window, "page")],
+            &[&header],
+            &palette.surface,
+        );
+        let seen = check::inks(&me.window);
+        assert!(seen.contains(&"Rescan".to_owned()), "{seen:?}");
     }
 }

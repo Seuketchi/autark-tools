@@ -5,7 +5,7 @@
 //! buttons, with the app sheet before the app's own CSS while the look is Frost. Under Linen only the search field's
 //! ring and the disk bars are shared (`app-linen.css`, `levelbar.css`). [`adopt`] puts `autark-app` on each window and
 //! dialog and keeps `frost` and `dark` on it in step with the look; [`Header`] builds the toolbar row with the window
-//! buttons in their place.
+//! buttons in their place. A window that is one pane of glass adds `app-pane` to itself and `app-sheet` to its content.
 //!
 //! Only apps call this. The sheet styles nodes an app can't put a class on (`tooltip`, `popover`,
 //! `window.dialog.alert`) without a scope, which is safe only because no shell process (the bar, the dock, the
@@ -371,6 +371,53 @@ mod tests {
                 .unwrap_or_else(|| panic!("the {size} header rule"));
             assert!(specificity(&selector) > app_rule, "{selector}");
         }
+    }
+
+    #[test]
+    fn an_app_pane_is_one_glass_with_a_solid_sheet_laid_in() {
+        let all = rules(CSS);
+        let rule = |wanted: &str| {
+            all.iter()
+                .find(|(selector, _)| selector.split(',').any(|part| part.trim() == wanted))
+                .map(|(_, body)| body.as_str())
+                .unwrap_or_else(|| panic!("no rule for {wanted}"))
+        };
+        assert_eq!(
+            rule("window.autark-app.app-pane"),
+            "background-color: @glass_window;"
+        );
+        // The header and the sidebar have no fill of their own there, and say so more strongly than where they get one.
+        for (clear, filled) in [
+            (
+                "window.autark-app.app-pane .app-header.app-header",
+                "window.autark-app .app-header.app-header",
+            ),
+            ("window.autark-app.app-pane .app-sidebar", ".app-sidebar"),
+        ] {
+            assert!(rule(clear).contains("background: none;"), "{clear}");
+            assert!(specificity(clear) > specificity(filled), "{clear}");
+        }
+        // Words on the glass are the main ink.
+        for quiet in [
+            "window.autark-app.app-pane .app-header .app-subtitle",
+            "window.autark-app.app-pane .app-sidebar .app-section",
+            "popover .app-section",
+            "popover.menu accelerator",
+        ] {
+            assert_eq!(rule(quiet), "color: @text;", "{quiet}");
+        }
+        let sheet = rule("window.autark-app .app-sheet");
+        for want in [
+            "margin: var(--space-2);",
+            "border-radius: var(--radius-sheet);",
+            "background-color: @surface;",
+        ] {
+            assert!(sheet.contains(want), "{want}: {sheet}");
+        }
+        assert!(specificity("window.autark-app .app-sheet") > specificity(".app-content"));
+        let menu = rule("popover > contents");
+        assert!(menu.contains("background-color: @glass_menu;"), "{menu}");
+        assert!(menu.contains("color: @text;"), "{menu}");
     }
 
     #[test]
