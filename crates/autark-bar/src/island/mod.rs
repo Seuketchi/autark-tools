@@ -506,8 +506,10 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     speak::describe(&head, "Click to open or close");
     head.append(&signs.lead);
     head.append(&text);
-    head.append(&head_act.button);
     head.append(&signs.trail);
+    // Outermost, past where the closed capsule ends: a click on a sign there must not find a button that has just
+    // slid under the pointer.
+    head.append(&head_act.button);
     content.append(&head);
     let strip_rows = StripRows::new();
     content.append(&strip_rows.root);
@@ -1009,6 +1011,12 @@ fn open_page(ui: &Rc<Ui>, id: &'static str) {
 
 /// What the bus asked for (see [`bus`]).
 fn handle(ui: &Rc<Ui>, request: bus::Request) {
+    // Under the launcher no page can show, and one that came when it closed would come out of nowhere.
+    if ui.core.borrow().island.quiet()
+        && matches!(request, bus::Request::Open(_) | bus::Request::ShowGrid)
+    {
+        return;
+    }
     let (open, shown) = {
         let core = ui.core.borrow();
         (
@@ -1023,6 +1031,7 @@ fn handle(ui: &Rc<Ui>, request: bus::Request) {
         },
         bus::Request::ShowGrid => show_grid(ui),
         bus::Request::Close => dispatch(ui, Input::Escape),
+        bus::Request::Quiet(on) => dispatch(ui, Input::Quiet(on)),
     }
 }
 
@@ -1191,8 +1200,9 @@ fn render(ui: &Rc<Ui>) {
         cover.covered()
     };
     ui.root.set_covered(covered);
-    // Banners wait while the card is open or the screen is covered, and come when it closes or the screen is given back.
-    let blocked = view.mode == Mode::Expanded || covered;
+    // Banners wait while the card is open, the screen is covered or the launcher is open, and come when that ends.
+    let quiet = core.island.quiet();
+    let blocked = view.mode == Mode::Expanded || covered || quiet;
     if ui.banners.borrow().blocked() != blocked {
         ui.banners.borrow_mut().set_blocked(blocked, now);
         banner_schedule(ui);
@@ -1210,7 +1220,12 @@ fn render(ui: &Rc<Ui>) {
         .filter_map(|(id, page)| Some((*id, page.live()?)))
         .take(2)
         .collect();
-    let live = core.live(page_signs.len());
+    // Quiet, the capsule is the bare one the launcher's field grows from: no signs, and nothing that moves.
+    let live = if quiet {
+        Live::default()
+    } else {
+        core.live(page_signs.len())
+    };
     for (at, (_, sign)) in page_signs.iter().enumerate() {
         ui.signs.set_page(at, sign);
     }
@@ -1295,9 +1310,17 @@ fn render(ui: &Rc<Ui>) {
     drop(core);
     // Covered, the notch stays small and unseen, so that the strip at the top is all that listens.
     if covered {
-        place(ui, Mode::Rest, false, false, live.any(), false);
+        place(ui, Mode::Rest, false, false, live.any(), false, false);
     } else {
-        place(ui, view.mode, banner.is_some(), acting, live.any(), face);
+        place(
+            ui,
+            view.mode,
+            banner.is_some(),
+            acting,
+            live.any(),
+            face,
+            quiet,
+        );
     }
     if ui.hold_told.replace(Some(holding)) != Some(holding) {
         for (_, page) in &ui.card.pages {
@@ -1609,8 +1632,9 @@ const STRIP_PAD: i32 = 12;
 const ACTING_WIDTH: f64 = 380.0;
 
 /// Sends the stage to the size of `mode`, with the satellites out for the open card. The first call only places it.
-/// `live`: something is going on, so the closed capsule is not the small one; `face`: the open card shows a page's face.
-fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool, live: bool, face: bool) {
+/// `live`: something is going on, so the closed capsule is not the small one; `face`: the open card shows a page's face;
+/// `at_once`: with no move, so that nothing shrinks in sight of the launcher.
+fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool, live: bool, face: bool, at_once: bool) {
     let (lead, trail) = ui.signs.widths();
     let width = if banner {
         banner::WIDTH
@@ -1656,10 +1680,14 @@ fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool, live: bool, face: bool
         f64::from(natural + lines + under)
     };
     let size = motion::Size::new(width, height);
+    let out = mode == Mode::Expanded;
+    let moved = ui.root.target() != size || ui.root.satellites_out() != out;
     if !ui.placed.replace(true) {
         ui.root.jump(size);
-    } else if ui.root.target() != size || ui.root.satellites_out() != (mode == Mode::Expanded) {
-        ui.root.go(size, mode == Mode::Expanded);
+    } else if at_once && (moved || ui.root.running()) {
+        ui.root.snap(size, out);
+    } else if moved {
+        ui.root.go(size, out);
     }
 }
 

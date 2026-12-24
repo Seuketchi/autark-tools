@@ -6,6 +6,9 @@
 //!   the pointer is over the pill, when a notice arrives, or when a page asks for a peek.
 //! - **Expanded**: the full card, with its pages and quick buttons. A click opens it and closes it, Escape closes it, and
 //!   it closes by itself a few seconds after the pointer leaves.
+//!
+//! While the launcher is open the Island is **quiet** ([`Input::Quiet`]): it stays at rest, nothing opens it, and notices
+//! wait their turn.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -68,6 +71,8 @@ pub enum Input {
     /// A page has something of its own open over the card (a menu, a file dialog), or has closed it: while it is open the
     /// card does not close by itself, wherever the pointer is.
     Hold(bool),
+    /// The launcher is open, or has closed: see [`Island::quiet`].
+    Quiet(bool),
 }
 
 /// What Escape does while the card is open.
@@ -119,6 +124,8 @@ pub struct Island {
     collapse_at: Option<Instant>,
     /// A page has a menu or a dialog of its own open (see [`Input::Hold`]).
     held: bool,
+    /// The launcher has the screen (see [`Input::Quiet`]).
+    quiet: bool,
 }
 
 impl Island {
@@ -127,11 +134,18 @@ impl Island {
         self.collapse_at.is_some()
     }
 
+    /// The launcher is open: the Island stays at rest until it has closed.
+    pub fn quiet(&self) -> bool {
+        self.quiet
+    }
+
     pub fn view(&self) -> View {
-        let strip = self.hover
-            || self.current.is_some()
-            || self.peek_until.is_some()
-            || self.linger_until.is_some();
+        // The pointer is still followed while quiet, so that the strip is right when it ends.
+        let strip = !self.quiet
+            && (self.hover
+                || self.current.is_some()
+                || self.peek_until.is_some()
+                || self.linger_until.is_some());
         View {
             mode: if self.expanded {
                 Mode::Expanded
@@ -148,6 +162,10 @@ impl Island {
     /// Applies an input at `now`. Returns whether what there is to draw changed.
     pub fn update(&mut self, input: Input, now: Instant) -> bool {
         let before = self.view();
+        // Nothing opens under the launcher, and a peek asked for now would be stale by the time it closed.
+        if self.quiet && matches!(input, Input::Click | Input::Expand | Input::Peek(_)) {
+            return false;
+        }
         match input {
             Input::Enter => {
                 self.hover = true;
@@ -206,6 +224,7 @@ impl Island {
                     self.collapse_at = Some(now + COLLAPSE);
                 }
             }
+            Input::Quiet(on) => self.set_quiet(on, now),
             Input::Hold(on) => {
                 self.held = on;
                 self.collapse_at = None;
@@ -218,6 +237,29 @@ impl Island {
         self.view() != before
     }
 
+    fn set_quiet(&mut self, on: bool, now: Instant) {
+        // An end with no start (a launcher that only closes) leaves the card's timers alone.
+        if on == self.quiet {
+            return;
+        }
+        self.quiet = on;
+        self.expanded = false;
+        self.peek_until = None;
+        self.linger_until = None;
+        self.collapse_at = None;
+        if on {
+            // The notice that was up goes back to the head of the line.
+            if let Some((shown, _)) = self.current.take() {
+                self.queue.push_front(shown);
+            }
+        } else {
+            self.current = self.queue.pop_front().map(|next| {
+                let until = now + next.ttl;
+                (next, until)
+            });
+        }
+    }
+
     fn notice(&mut self, notice: Notice, now: Instant) {
         match &mut self.current {
             Some((shown, until)) if shown.key == notice.key => {
@@ -225,11 +267,11 @@ impl Island {
                 *shown = notice;
                 return;
             }
-            Some(_) => {}
-            None => {
+            None if !self.quiet => {
                 self.current = Some((notice.clone(), now + notice.ttl));
                 return;
             }
+            _ => {}
         }
         if let Some(waiting) = self.queue.iter_mut().find(|n| n.key == notice.key) {
             *waiting = notice;
@@ -270,6 +312,9 @@ impl Island {
 
     /// When [`Input::Tick`] is next needed, if ever.
     pub fn deadline(&self) -> Option<Instant> {
+        if self.quiet {
+            return None;
+        }
         let notice = if self.hover {
             None
         } else {
@@ -292,6 +337,61 @@ mod tests {
 
     fn notice(key: &str, text: &str) -> Notice {
         Notice::new(key, text, secs(4))
+    }
+
+    #[test]
+    fn quiet_closes_the_card_and_the_strip_at_once_and_nothing_opens_it() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Enter, t);
+        island.update(Input::Expand, t);
+        island.update(Input::Quiet(true), t);
+        assert_eq!(island.view().mode, Mode::Rest);
+        for input in [
+            Input::Enter,
+            Input::Click,
+            Input::Expand,
+            Input::Peek(secs(3)),
+            Input::Leave,
+        ] {
+            island.update(input.clone(), t);
+            assert_eq!(island.view().mode, Mode::Rest, "{input:?}");
+        }
+        assert_eq!(island.deadline(), None, "nothing wakes while quiet");
+        island.update(Input::Quiet(false), t);
+        assert_eq!(
+            island.view().mode,
+            Mode::Rest,
+            "nothing that was asked for meanwhile opens late"
+        );
+    }
+
+    #[test]
+    fn an_end_of_quiet_that_never_began_leaves_an_open_card_to_close_itself() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        island.update(Input::Leave, t);
+        island.update(Input::Quiet(false), t);
+        assert_eq!(island.view().mode, Mode::Expanded);
+        assert_eq!(island.deadline(), Some(t + COLLAPSE));
+    }
+
+    #[test]
+    fn a_notice_waits_out_the_quiet_and_then_has_its_whole_time() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Notice(notice("a", "first")), t);
+        island.update(Input::Quiet(true), t);
+        assert_eq!(island.view().notice, None);
+        island.update(Input::Notice(notice("b", "second")), t + secs(1));
+        assert_eq!(island.view().notice, None);
+        assert_eq!(island.view().mode, Mode::Rest);
+        let later = t + secs(60);
+        island.update(Input::Tick, later);
+        island.update(Input::Quiet(false), later);
+        assert_eq!(island.view().notice.as_deref(), Some("first"));
+        assert_eq!(island.view().mode, Mode::Strip);
+        assert_eq!(island.deadline(), Some(later + secs(4)));
+        island.update(Input::Tick, later + secs(4));
+        assert_eq!(island.view().notice.as_deref(), Some("second"));
     }
 
     #[test]

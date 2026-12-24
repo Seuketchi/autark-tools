@@ -150,7 +150,8 @@ impl Motion {
     /// `to` at once.
     pub fn go(&mut self, to: Size, out: bool, animate: bool) {
         let open = if out { 1.0 } else { 0.0 };
-        if to == self.target() && open == self.open.target() {
+        // Sent again to where it is going, a move carries on, unless it is now wanted there at once.
+        if to == self.target() && open == self.open.target() && (animate || !self.running()) {
             return;
         }
         if !animate {

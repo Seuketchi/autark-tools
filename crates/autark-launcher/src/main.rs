@@ -155,7 +155,8 @@ struct Launcher {
     find_cancel: RefCell<Arc<AtomicBool>>,
     /// Whether `wtype` is there to type the paste that picking a snippet or an emoji ends with.
     can_paste: bool,
-    rows: RefCell<Vec<gtk::Box>>,
+    /// The rows shown, each with its Enter box.
+    rows: RefCell<Vec<(gtk::Box, gtk::Label)>>,
     selected: Cell<usize>,
     /// The action picked once that asks before it runs (restart, shut down, log out): picked again, it runs.
     armed: Cell<Option<actions::Action>>,
@@ -426,6 +427,11 @@ impl Launcher {
                         launcher.grid.focus()
                     }
                     _ if launcher.browsing.get() => return glib::Propagation::Proceed,
+                    gdk::Key::Down
+                        if down_opens_apps(&launcher.entry.text(), count, launcher.showing()) =>
+                    {
+                        launcher.show_apps()
+                    }
                     gdk::Key::Down if count > 0 => {
                         launcher.select((launcher.selected.get() + 1) % count)
                     }
@@ -597,8 +603,8 @@ impl Launcher {
         // Taken back from a launcher that was still on its way out.
         self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         if self.frost.get() {
-            // The field takes the Island's place: an open card would show round it.
-            island::close_card();
+            // The field takes the Island's place: nothing of the Island may show round it.
+            island::quiet(true);
         }
         self.catch();
         self.veil.open();
@@ -611,8 +617,8 @@ impl Launcher {
         self.veil.is_open()
     }
 
-    /// Frost: puts the surface that catches a click outside the panel under it, until the panel has closed. (Linen's
-    /// backdrop is the whole window, and takes that click itself.)
+    /// Frost: puts the surface that catches a click outside the panel under it, until the panel starts to close.
+    /// (Linen's backdrop is the whole window, and takes that click itself.)
     fn catch(self: &Rc<Self>) {
         if !self.frost.get() || self.catcher.borrow().is_some() {
             return;
@@ -621,7 +627,7 @@ impl Launcher {
         *self.catcher.borrow_mut() = Some(outside::Catcher::new(
             move || {
                 let launcher = launcher.clone();
-                // Not from inside the click: the surface goes when the panel has closed.
+                // Not from inside the click: closing takes the surface away.
                 outside::later(move || {
                     if let Some(launcher) = launcher.upgrade() {
                         launcher.hide();
@@ -662,12 +668,13 @@ impl Launcher {
         )));
     }
 
-    /// The window is hidden: the view goes back to results, and the catcher goes.
+    /// The window is hidden: the view goes back to results.
     fn hidden(&self) {
         self.armed.set(None);
         self.leave_clipboard();
         self.leave_apps();
-        self.catcher.borrow_mut().take();
+        // Only now that the field is gone, so that no banner shows while it shrinks.
+        island::quiet(false);
         self.region.set(None);
     }
 
@@ -739,6 +746,17 @@ impl Launcher {
         self.footer.set_visible(shape.footer);
         // Frost's empty field is the capsule alone.
         self.panel.set_visible(!shape.field_only);
+        self.fit();
+    }
+
+    /// Frost's window is as tall as what it holds. GTK grows a window that has been shown before only up to what it
+    /// cannot do without, so from the second opening on a list that grew stayed cut to a few rows: it is told.
+    fn fit(&self) {
+        let height = match self.window.child() {
+            Some(content) if self.frost.get() => content.measure(gtk::Orientation::Vertical, -1).1,
+            _ => -1,
+        };
+        self.window.set_default_size(-1, height);
     }
 
     /// Frost's window is the field and the panel with room for its shadow, at the screen's very top and over the bar;
@@ -1063,6 +1081,8 @@ impl Launcher {
             // The keys go back at once: the field takes longer to shrink than a paste or a window switch waits.
             self.window.set_keyboard_mode(KeyboardMode::None);
         }
+        // At once, so that a click while the field shrinks reaches what is under it.
+        self.catcher.borrow_mut().take();
         // The window fades out; the view goes back to results (see `hidden`) once it has.
         self.veil.close();
     }
@@ -1148,9 +1168,9 @@ impl Launcher {
                 heading.add_css_class("group");
                 self.results.append(&heading);
             }
-            let row = self.row(hit, index);
+            let (row, open) = self.row(hit, index);
             self.results.append(&row);
-            rows.push(row);
+            rows.push((row, open));
         }
         let query = self.entry.text();
         if hits.is_empty() && !query.trim().is_empty() {
@@ -1214,7 +1234,8 @@ impl Launcher {
         }
     }
 
-    fn row(self: &Rc<Self>, hit: &Hit, index: usize) -> gtk::Box {
+    /// The row for `hit`, and its Enter box.
+    fn row(self: &Rc<Self>, hit: &Hit, index: usize) -> (gtk::Box, gtk::Label) {
         // Frost's row is one line, the detail at its right end.
         let frost = self.frost.get();
         let icon: gtk::Widget = match &hit.icon {
@@ -1328,16 +1349,14 @@ impl Launcher {
             }
         });
         row.add_controller(click);
-        row
+        (row, open)
     }
 
     fn select(&self, index: usize) {
         self.selected.set(index);
-        for (position, row) in self.rows.borrow().iter().enumerate() {
+        for (position, (row, open)) in self.rows.borrow().iter().enumerate() {
             // Frost's details end at the panel's edge: only the selected row keeps room for its Enter box.
-            if self.frost.get()
-                && let Some(open) = row.last_child()
-            {
+            if self.frost.get() {
                 open.set_visible(position == index);
             }
             if position == index {
@@ -1843,6 +1862,12 @@ struct Shape {
     field_only: bool,
 }
 
+/// Whether Down opens All apps: from an empty field that lists nothing to move among. Under Linen the empty field lists
+/// the apps opened before, once there are any, and Down moves among those.
+fn down_opens_apps(typed: &str, listed: usize, showing: Showing) -> bool {
+    showing == Showing::Results && listed == 0 && typed.trim().is_empty()
+}
+
 /// The panel's parts for the look (`frost` or Linen), whether anything is `typed` and what is `showing`. Linen
 /// always shows its results and footer. Under Frost, as Spotlight, an empty field is the field alone; typing grows
 /// the results and chips below it.
@@ -2220,6 +2245,80 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Runs the main loop for `millis`, so that the window is mapped, sized and animated.
+    fn run_for(millis: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+        while std::time::Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a private desktop: run it under tests/look/session.sh with LOOK=frost"]
+    fn frosts_second_opening_grows_to_show_every_result() {
+        // Never on a real desktop: this opens the launcher and writes into the home folder.
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        assert!(runtime.starts_with("/tmp/lk."), "not the harness's session");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let apps = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+            .join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        for n in 1..=6 {
+            let entry = format!("[Desktop Entry]\nType=Application\nName=Qax {n}\nExec=true\n");
+            std::fs::write(apps.join(format!("qax-{n}.desktop")), entry).unwrap();
+        }
+        for n in 1..=4 {
+            std::fs::write(home.join(format!("qax-file-{n}.txt")), "").unwrap();
+        }
+        gtk::init().expect("a display");
+        let app = gtk::Application::builder()
+            .application_id("org.autark.LauncherTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        load_css();
+        let launcher = Launcher::new(&app);
+        assert!(launcher.frost.get(), "run with LOOK=frost");
+        for opening in 1..=3 {
+            launcher.toggle();
+            run_for(1200);
+            // One letter lists the six apps; files are looked for from two letters on. The list grows twice, as it
+            // does while one types.
+            launcher.entry.set_text("q");
+            run_for(500);
+            launcher.entry.set_text("qax");
+            run_for(1500);
+            assert!(launcher.hits.borrow().len() >= 10);
+            let (_, natural, _, _) = launcher.scroller.measure(gtk::Orientation::Vertical, 640);
+            assert_eq!(launcher.scroller.height(), natural, "opening {opening}");
+            launcher.hide();
+            run_for(1200);
+        }
+        // What catches a click outside goes as soon as the launcher starts to close, not once it has.
+        launcher.toggle();
+        run_for(500);
+        assert!(launcher.catcher.borrow().is_some());
+        launcher.hide();
+        assert!(
+            launcher.catcher.borrow().is_none(),
+            "the catcher goes at once"
+        );
+    }
+
+    #[test]
+    fn down_opens_all_apps_only_from_an_empty_field_that_lists_nothing() {
+        // Nothing is listed, so there is nothing for Down to move to.
+        assert!(down_opens_apps("", 0, Showing::Results));
+        assert!(down_opens_apps("  ", 0, Showing::Results));
+        // An empty field that lists apps: Down moves among them.
+        assert!(!down_opens_apps("", 5, Showing::Results));
+        // Text that finds nothing, an empty clipboard history, and All apps itself keep Down.
+        assert!(!down_opens_apps("qqq", 0, Showing::Results));
+        assert!(!down_opens_apps("", 0, Showing::Clipboard));
+        assert!(!down_opens_apps("", 0, Showing::Apps));
     }
 
     #[test]

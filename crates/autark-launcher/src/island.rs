@@ -1,35 +1,43 @@
-//! Asking the bar's Island to close its card (`org.autark.Island1`), so that no open card shows round the launcher's
-//! field, which takes the Island's place.
+//! Asking the bar's Island for quiet (`org.autark.Island1.Quiet`) while the launcher is open: its field takes the
+//! Island's place, so no card, strip or banner may show round it. The bar lets go by itself when the caller leaves
+//! the bus, so it is asked on the session connection the launcher keeps for as long as it runs.
 
-use gtk::glib;
+use gtk::gio;
+use gtk::prelude::*;
 
 const NAME: &str = "org.autark.Island1";
 const PATH: &str = "/org/autark/Island";
 
-/// Calls `Close` on the Island on `connection`'s bus.
-async fn close(connection: &zbus::Connection) -> zbus::Result<()> {
-    connection
-        .call_method(Some(NAME), PATH, Some(NAME), "Close", &())
-        .await
-        .map(drop)
+/// Calls `Quiet` on the Island on `bus`.
+fn call_quiet(bus: &gio::DBusConnection, on: bool) {
+    bus.call(
+        Some(NAME),
+        PATH,
+        NAME,
+        "Quiet",
+        Some(&(on,).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        gio::Cancellable::NONE,
+        // Failures are not logged: with no bar running, or its Island off, there is nothing to hush.
+        |_| {},
+    );
 }
 
-/// Closes the Island's card, if one is open.
-pub fn close_card() {
-    glib::spawn_future_local(async {
-        // Failures are not logged: with no bar running, or its Island off, there is no card to close.
-        if let Ok(connection) = zbus::Connection::session().await {
-            let _ = close(&connection).await;
-        }
-    });
+/// Asks the Island to show nothing (`on`), or lets it show things again.
+pub fn quiet(on: bool) {
+    if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        call_quiet(&bus, on);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::BufRead;
     use std::process::{Child, Command, Stdio};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -43,17 +51,18 @@ mod tests {
         }
     }
 
-    struct Island(Arc<AtomicUsize>);
+    /// An Island that keeps what it was asked.
+    struct Island(Arc<Mutex<Vec<bool>>>);
 
     #[zbus::interface(name = "org.autark.Island1")]
     impl Island {
-        fn close(&self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+        fn quiet(&self, on: bool) {
+            self.0.lock().unwrap().push(on);
         }
     }
 
     #[test]
-    fn opening_asks_the_island_to_close_its_card() {
+    fn the_island_is_asked_for_quiet_and_told_when_it_is_over() {
         let mut daemon = Daemon(
             Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
@@ -66,22 +75,30 @@ mod tests {
             .read_line(&mut address)
             .unwrap();
         let address = address.trim();
-        let asked = Arc::new(AtomicUsize::new(0));
-        zbus::block_on(async {
-            let caller = zbus::connection::Builder::address(address)
-                .build()
-                .await
-                .unwrap();
-            // With no Island on the bus the call fails, which the launcher ignores.
-            assert!(close(&caller).await.is_err());
-            let _island = zbus::connection::Builder::address(address)
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let _island = zbus::block_on(async {
+            zbus::connection::Builder::address(address)
                 .name(NAME)
                 .serve_at(PATH, Island(asked.clone()))
                 .build()
                 .await
-                .unwrap();
-            close(&caller).await.unwrap();
+                .unwrap()
         });
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let launcher = gio::DBusConnection::for_address_sync(
+            address,
+            gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+                | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+            None,
+            gio::Cancellable::NONE,
+        )
+        .unwrap();
+        call_quiet(&launcher, true);
+        call_quiet(&launcher, false);
+        launcher.flush_sync(gio::Cancellable::NONE).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while asked.lock().unwrap().len() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*asked.lock().unwrap(), [true, false]);
     }
 }
