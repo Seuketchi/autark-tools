@@ -13,8 +13,8 @@ window.terminal-window:not(.frost) .titlebar {
   box-shadow: none;
 }
 
-/* 38 px with its line, as Frost's compact header is. The title bar's and the tabs' colours are the body's, which
-   colors.rs writes, as are the status bar's and the lines' between panes. */
+/* 38 px with its line, as GTK's compact header is. In Linen the title bar's and the tabs' colours are the body's, which
+   colors.rs writes, as are the status bar's; the lines' between panes are the body's in both looks. */
 window:not(.frost) .terminal-titlebar {
   min-height: 37px;
   padding: 0 8px;
@@ -141,4 +141,58 @@ window.terminal-window .status-bar {
 /* While the body lets the desktop through, the window has no fill of its own; its bars have one all along. */
 window.terminal-window.translucent {
   background-color: transparent;
+}
+
+/* Frost: one pane of glass with the body on a sheet set into it. The frame is the desktop's glass, whatever the body's
+   scheme: the title bar, the status line and round the sheet, never under it, so that a body that lets the desktop
+   through is not backed by the frame. So the window has no fill of its own. Words on the glass are the main ink. */
+window.terminal-window.frost {
+  background-color: transparent;
+  color: @text;
+}
+
+window.terminal-window.frost .app-header.app-header.terminal-titlebar {
+  min-height: 44px;
+  border-radius: var(--radius-window) var(--radius-window) 0 0;
+  background-color: @glass_window;
+  box-shadow: none;
+}
+
+window.terminal-window.frost .terminal-column {
+  border-radius: 0 0 var(--radius-window) var(--radius-window);
+}
+
+/* The box over the sheet casts the glass outwards from the sheet's rounded edge, as far as its overlay, which clips
+   it. */
+window.terminal-window.frost notebook.terminal-sheet,
+window.terminal-window.frost .terminal-frame {
+  margin: 0 var(--space-2) var(--space-2);
+  border-radius: var(--radius-sheet);
+}
+
+window.terminal-window.frost .terminal-frame {
+  box-shadow: 0 0 0 100px @glass_window;
+}
+
+window.terminal-window.frost vte-terminal.autark-terminal {
+  padding: 12px 16px;
+}
+
+window.terminal-window.frost .status-bar {
+  border: none;
+  background-color: @glass_window;
+}
+
+/* A failed command's red is a fill: as words it doesn't read on the glass. */
+window.terminal-window.frost .status-bar .failed {
+  padding: 0 6px;
+  border-radius: 999px;
+  background-color: @danger;
+  color: @on_danger;
+}
+
+/* The drop-down is flush with the screen's edges. */
+window.terminal-drop.frost .app-header.app-header.terminal-titlebar,
+window.terminal-drop.frost .terminal-column {
+  border-radius: 0;
 }
