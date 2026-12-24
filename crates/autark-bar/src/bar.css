@@ -66,6 +66,14 @@ menubutton.item > button:checked {
   background-color: alpha(@text, 0.07);
 }
 
+/* Frost's bar is thinner glass: at night, over a white picture, text reads at 4.5:1 only with this much less. Kept above
+   the recording rules, which are as specific and must win. */
+.frost button.item:hover,
+.frost menubutton.item > button:hover,
+.frost menubutton.item > button:checked {
+  background-color: alpha(@text, 0.02);
+}
+
 popover.panel > contents {
   min-width: 280px;
   padding: 14px;
@@ -189,7 +197,7 @@ popover.panel switch:checked {
 .bar.frost {
   min-height: var(--bar-height);
   padding: 0 var(--space-2);
-  background-color: @glass;
+  background-color: @bar;
   border-bottom: none;
 }
 
@@ -233,7 +241,7 @@ popover.panel switch:checked {
 popover.panel.frost > contents {
   min-width: 334px;
   padding: var(--space-3);
-  background-color: @glass;
+  background-color: @glass_menu;
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
   box-shadow: var(--shadow-panel);
@@ -249,7 +257,13 @@ popover.panel.frost .caption {
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: @text2;
+  color: @text;
+}
+
+/* On glass a grey or an accent mark can fall under 4.5:1, so they are the main ink too. */
+popover.panel.frost .lock,
+popover.panel.frost .check {
+  color: @text;
 }
 
 popover.panel.frost .card {

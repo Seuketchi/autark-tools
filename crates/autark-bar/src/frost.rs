@@ -16,13 +16,9 @@ pub const FROST: &str = "frost";
 /// On the Island while the look is Frost and the window buttons are the quiet ones.
 pub const QUIET: &str = "quiet";
 
-/// Frost's bar is 24 px tall (the `--bar-height` of the look). The Island is no longer under it: it is a notch in the bar's
-/// row (the layer surface asks for an exclusive zone of -1, so its margin counts from the screen's edge), so the look
-/// sets no distance for it.
-const BAR: i32 = 24;
-/// A panel's gap under the bar: its button is 20 px in the 24 px bar, so 2 px of that is the bar's own.
+/// A panel's gap under the bar. The button it hangs from is as tall as the 32 px bar (measured in a shot: GTK stretches
+/// it over the whole row), so this is all the panel is pushed down.
 const PANEL_GAP: i32 = 6;
-const FROST_ITEM: i32 = 20;
 
 /// Whether the look is Frost, and whether Frost's window buttons are the quiet ones.
 pub fn flags(design: Design, dots: bool) -> (bool, bool) {
@@ -32,11 +28,7 @@ pub fn flags(design: Design, dots: bool) -> (bool, bool) {
 
 /// How far to push a panel down from its button: nothing for Linen.
 pub fn panel_offset(frost: bool) -> i32 {
-    if frost {
-        PANEL_GAP - (BAR - FROST_ITEM) / 2
-    } else {
-        0
-    }
+    if frost { PANEL_GAP } else { 0 }
 }
 
 fn apply(widget: &gtk::Widget, look: &Look) {
@@ -156,8 +148,26 @@ mod tests {
     #[test]
     fn a_panel_hangs_six_px_under_the_bar() {
         assert_eq!(panel_offset(false), 0);
-        // The bar's bottom is 2 px under the 20 px button's, so the panel is pushed 4 px to hang 6 under the bar.
-        assert_eq!(panel_offset(true) + (BAR - FROST_ITEM) / 2, 6);
+        // Measured in a shot: the button fills the 32 px bar, so the offset is the whole gap.
+        assert_eq!(panel_offset(true), 6);
+    }
+
+    #[test]
+    fn frosts_fainter_hover_leaves_the_recording_button_its_fill() {
+        // The two are as specific, so the later one wins.
+        let css = include_str!("bar.css");
+        let at = |selector: &str| css.find(selector).expect(selector);
+        assert!(at(".frost button.item:hover") < at(".bar button.item.recording {"));
+    }
+
+    #[test]
+    fn frosts_bar_is_filled_with_the_bar_token() {
+        let rules = rules(include_str!("bar.css"));
+        let bar = [".bar".to_owned(), ".bar.frost".to_owned()];
+        assert_eq!(
+            value(&rules, &bar, "background-color").as_deref(),
+            Some("@bar")
+        );
     }
 
     /// A token or `alpha(@token, a)` as colour and alpha; `None` for `none` and `transparent`.
@@ -249,8 +259,17 @@ mod tests {
             ("text", &[]),
             // Frost's only: Linen's logo is a mark in the accent, not text, and is left so.
             ("logo", &[&[".logo", ".bar.frost .logo"]]),
-            ("hovered item", &[&["button.item:hover"]]),
-            ("open menu", &[&["menubutton.item > button:checked"]]),
+            (
+                "hovered item",
+                &[&["button.item:hover", ".frost button.item:hover"]],
+            ),
+            (
+                "open menu",
+                &[&[
+                    "menubutton.item > button:checked",
+                    ".frost menubutton.item > button:checked",
+                ]],
+            ),
             ("recording", &[&[".bar button.item.recording"]]),
             (
                 "recording label",
@@ -273,11 +292,13 @@ mod tests {
                     continue;
                 }
                 let mut stack = vec![bar.clone()];
-                stack.extend(
-                    above
+                stack.extend(above.iter().map(|element| {
+                    element
                         .iter()
-                        .map(|e| e.iter().map(|s| s.to_string()).collect()),
-                );
+                        .filter(|s| look.design == Design::Frost || !s.contains(".frost"))
+                        .map(|s| s.to_string())
+                        .collect()
+                }));
                 for wallpaper in ["#000000", "#FFFFFF"] {
                     let mut under = wallpaper.to_owned();
                     let mut ink = None;
@@ -298,6 +319,99 @@ mod tests {
                             "{:?} {:?} {} contrast={} over {wallpaper}: {what} {ink} on {under} is {ratio:.2}",
                             look.design, look.theme, look.accent, look.contrast
                         ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The Control Center is the bar's only panel. Under Frost it is glass, so every word on it is the main ink: it
+    /// reads at 4.5:1 (an icon at 3:1) over a black or a white wallpaper, with app popups blurred or not.
+    #[test]
+    fn frosts_panel_words_read_on_a_black_and_a_white_wallpaper() {
+        // The elements on the panel's fill, outermost first, each as the end of its selector.
+        const WORDS: [&[&str]; 20] = [
+            &[".heading"],
+            &[".caption"],
+            &[".caption+.control-caption"],
+            &[".card", ".row"],
+            &[".card", ".row+.row:hover"],
+            &[".card", ".row", ".lock"],
+            &[".card", ".row", ".check"],
+            &["button.control-tile", ".control-name"],
+            &["button.control-tile", ".control-sub"],
+            &[
+                "button.control-tile+button.control-tile:hover",
+                ".control-sub",
+            ],
+            &[".control-level-row", ".control-level-icon"],
+            &["button.control-link"],
+            &["button.control-link+button.control-link:hover"],
+            &[".control-strip", ".control-name"],
+            &[".control-strip", ".control-sub"],
+            &[".control-strip", ".control-cover"],
+            &[".control-strip", "button.control-round"],
+            &[".control-vpn-note"],
+            &["button.control-vpn-cancel"],
+            &["button.control-vpn-cancel+button.control-vpn-cancel:hover"],
+        ];
+        const ICONS: [&str; 3] = [
+            ".control-level-icon",
+            ".control-cover",
+            "button.control-round",
+        ];
+        let under_all = [
+            "popover.panel",
+            "popover.panel.frost",
+            "popover.panel.control-center",
+            "popover.panel.control-center.frost",
+        ];
+        let element = |names: &str| -> Vec<String> {
+            under_all
+                .iter()
+                .flat_map(|panel| names.split('+').map(move |name| format!("{panel} {name}")))
+                .collect()
+        };
+        let contents = element("> contents");
+        let css = concat!(include_str!("bar.css"), include_str!("control/control.css"));
+        let mut failures = Vec::new();
+        for mut look in themes().into_iter().filter(|t| t.design == Design::Frost) {
+            for window_blur in [false, true] {
+                look.window_blur = window_blur;
+                let palette = look.palette();
+                let rules = rules(&theme::adjust(css, &look));
+                for case in WORDS {
+                    for wallpaper in ["#000000", "#FFFFFF"] {
+                        let mut under = wallpaper.to_owned();
+                        let mut ink = None;
+                        for selectors in [contents.clone()]
+                            .into_iter()
+                            .chain(case.iter().map(|names| element(names)))
+                        {
+                            if let Some(value) = value(&rules, &selectors, "background-color")
+                                && let Some((hex, alpha)) = paint(&value, &palette)
+                            {
+                                under = theme::mix(&hex, &under, alpha);
+                            }
+                            ink = value(&rules, &selectors, "color")
+                                .filter(|c| c != "inherit")
+                                .or(ink);
+                        }
+                        let (ink, alpha) = paint(&ink.expect("a text colour"), &palette).unwrap();
+                        let shown = theme::mix(&ink, &under, alpha);
+                        let ratio = theme::contrast_ratio(&shown, &under);
+                        let wanted = if ICONS.contains(case.last().unwrap()) {
+                            3.0
+                        } else {
+                            4.5
+                        };
+                        if ratio < wanted {
+                            failures.push(format!(
+                                "{:?} {} contrast={} window_blur={window_blur} over {wallpaper}: {case:?} {shown} on {under} is {ratio:.2}",
+                                look.theme, look.accent, look.contrast
+                            ));
+                        }
                     }
                 }
             }
