@@ -21,6 +21,109 @@ Every value in this doc is tagged with where it came from:
 
 ---
 
+## One pane: the confirmed design (2026-12-24)
+
+The owner picked the direction called "One pane" and kept the Island. It is what Frost draws from now on; where a later
+section or an older brief says otherwise, this one wins. It was drawn at 1440 by 900 and has not been signed off on a
+device. Linen looks as it did, except that the Island takes the capsule shape there too.
+
+One desktop at two hours, for someone who works in Files and the Terminal all day. Windows are one pane of glass with a
+solid sheet laid in. The Island says what is going on, and is where search opens.
+
+**Set aside by the owner on 2026-12-24**, both decided earlier:
+- *App windows without blur* (§4.1). App windows and popups are to be blurred, so that their frame can be see-through.
+- *A black Control Center* (§3.6). Control Center is glass, like a menu.
+
+The Island stays black, but is a capsule centred 4 px into the bar, and no longer hangs below it.
+
+### In and out
+
+- **Music or the timer:** clicking its side of the Island grows it down into a black card.
+- **The launcher:** Super + Space. The Island grows wide and takes what is typed; the results open under it.
+- **Another page:** the row of icons at the foot of the open Island. At rest, a click opens the Island on its first page.
+- **Out:** a click elsewhere or Escape. It shrinks back to where it was.
+
+### The Island's states
+
+The Island is one component with one variant per state, all solid black (`#000000`) day and night, with no line, rim or
+shadow. All hang from the same point: centred on the screen, 4 px into the 32 px bar, so the bar's glass runs round it.
+
+| State | Width x height | Corner | What it holds |
+|---|---|---|---|
+| Rest | 72 x 24 | 12, half the height | nothing |
+| Compact | 240 x 24 | 12, half the height | art and title at the left, timer and its sign at the right; the middle 72 px is kept empty |
+| Music | 352 x 124 | 28 | art, title, pause, skip and the page icons |
+| Timer | 352 x 124 | 28 | time left, pause, stop and the page icons |
+| Launcher | 640 x 56 | 28, half the height | the search sign and what is typed |
+
+- **Round things sit in round ends:** the compact art is a circle, 4 px in from a 12 px end. Opened, the art has a
+  12 px corner, 16 px in from a 28 px one.
+- **Growing:** width, height and corner move together, from the top centre. The middle 72 px of Compact is Rest, so
+  nothing jumps. Reduce motion jumps.
+- **One live thing** shows on its one side of Compact. While music is open the timer is out of sight, and comes back
+  when the Island shrinks.
+- **Page icons:** Clipboard, Files, Recent captures, Scratchpad, Manor, and a grid that opens every page. Icons only;
+  the names show on pointing and to a screen reader, and are the ones the pages have. No new words.
+- **Launcher results** are a pane of glass 8 px under the Island and as wide as it, radius 18.
+- **Caret and focus ring** on the black are `island_accent`.
+- What is not drawn (the hover strip, banners, the round quick buttons, the other pages, the launcher's chips, Browse
+  and footer) keeps its current look and keeps working. Notifications stay where they are.
+
+### Components and fills
+
+Percent solid, day / night:
+
+| Surface | Token | Fill |
+|---|---|---|
+| Menu bar | `bar` | 57 / 65 |
+| Dock | `glass_thin` | 34 / 28 |
+| Island | (black) | 100 / 100 |
+| Launcher results, notification, small label | `glass` | 57 / 71 |
+| Sidebar, toolbar, title bar, status line | `glass_window` | 57 / 71 |
+| Content: list, preview, Terminal text | `surface` | 100 / 100 |
+| Menus, app popovers, Control Center | `glass_menu` | 57 / 71 |
+| Settings, frame and content | `glass_window` and `surface` | 57 / 71 and 100 / 100 |
+
+- **The window** is one pane (`glass_window`) with its content on a solid sheet inset 8 px, radius 8. Header and
+  sidebar have no fill of their own. An app opts in with the classes `app-pane` (the window) and `app-sheet` (the
+  content), from the shared sheet `app.css`; an app that has not is as it was. A child of the sheet that paints its own
+  fill needs `overflow: hidden` on the sheet to keep the corners.
+- **The selected row** is the solid accent. With the green accent that is `#2C6049` with white words by day and
+  `#93CDB1` with `#0D1D17` words by night: a green light enough for 3:1 on the night glass is too light for white.
+- **Window dots** have a 1 px ring in `text`, inside their 12 px.
+- **Dock signs** wear a 1 px ring in the opposite tone.
+- **Words on glass** are always the main ink (`text`), quieter by size and weight, never `text2` or `text3`. Words on the
+  Island are white.
+- **Blur:** one strength everywhere. With blur off, every glass fill is at least 94 % solid.
+- **Corners:** window 12, sheet 8, launcher results and notification 18, small label 12, dock 24, the open Island 28.
+
+### Turning the app glass on
+
+App glass ships **off**: `window_blur = false` in `theme.toml`. Until it is on, `glass_window` and `glass_menu` are at
+least 94 % solid by day and 95 % by night (at 94 the night window lets what is behind show at 1.24:1, over the 1.20
+limit). To turn it on:
+
+1. Copy the `[blur]` section of `data/wayfire/blur.ini` into `wayfire.ini` and have `blur` in `[core] plugins`. It blurs
+   app windows and popups as well as the shell.
+2. Set `window_blur = true` (and leave `blur = true`) in `theme.toml`.
+
+In that order: a 57 % window with nothing blurring it shows what is behind it sharp. `theme.toml` rejects unknown keys,
+so every Autark binary must be rebuilt and restarted together before the key is added to a live file.
+
+### Accessibility
+
+- All words pass 4.5:1 over any wallpaper; words on the Island are 21:1. Icons, dock signs, window dots and the night
+  selected row pass 3:1.
+- The resting Island is 1.18:1 against the night bar. It carries nothing then.
+- By day the selected row's green is 3.99:1 against the glass as drawn, but 2.26:1 over a pure black wallpaper. Its
+  white bold word also marks it.
+- The Island is 24 px high at its smallest, its page buttons 28, pause and skip 36. The window dots are 12 px and do not
+  meet the 24 px target rule.
+- The Island's icon buttons carry no words, so each has its name for a screen reader and on pointing. The Island takes
+  the keyboard when it opens and gives it back when it closes.
+
+---
+
 ## 1. References per surface
 
 Vorssaint is a macOS menu bar app (Swift, GPL-3.0, macOS 14+). It draws only its own panels, Island, switcher,
@@ -97,23 +200,25 @@ The HIG ([Materials](https://developer.apple.com/design/human-interface-guidelin
 - "Clear" glass needs a dimming layer over bright content **(H)**.
 - macOS blends behind the window or within it **(H)**.
 
-Frost has five fills. The fills are colour tokens; the blur itself comes from Wayfire (see §4).
+The fills are colour tokens; the blur itself comes from Wayfire (see §4).
 
-| Material | Used for | Light | Dark |
+| Material | Used for | Day | Night |
 |---|---|---|---|
-| `glass_thin` | dock | `rgba(255,255,255,0.28)` **(E)** | `rgba(30,30,30,0.34)` **(E)** |
-| `glass` | menu bar, the shell's drop-downs, Control Center, notifications, Spotlight, switcher, Island when expanded | `rgba(246,246,246,0.72)` **(E)** | `rgba(24,24,24,0.74)` **(E)**, from the measured `#181818` |
-| `glass_thick` | lock-screen cards, OSD, notification cards, the polkit dialog | `rgba(236,236,236,0.84)` **(E)** | `rgba(44,44,46,0.84)` **(E)**, the `sidebar` token |
-| `glass_app` | app sidebars, popovers, alerts and tooltips | `rgba(236,236,236,0.95)` **(E)** | `rgba(43,43,45,0.95)` **(E)**, a step under the `sidebar` token, which would show 1.201:1 (limit below) |
-| `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` **(E)** | `rgba(255,255,255,0.07)` **(E)**: `#292929` over `#181818` |
+| `bar` | menu bar | `rgba(247,249,249,0.57)` | `rgba(19,30,53,0.65)` |
+| `glass_thin` | dock | `rgba(255,255,255,0.34)` | `rgba(42,64,102,0.28)` |
+| `glass` | launcher results, notification, small label | `rgba(250,251,251,0.57)` | `rgba(27,43,74,0.71)` |
+| `glass_window` | a window's frame: sidebar, toolbar, title bar | `rgba(247,249,249,0.57)` | `rgba(27,43,74,0.71)` |
+| `glass_menu` | menus, popovers, Control Center | `rgba(250,251,251,0.57)` | `rgba(27,43,74,0.71)` |
+| `glass_thick` | lock-screen cards, OSD, the polkit dialog (not drawn: unchanged) | `rgba(236,236,236,0.84)` | `rgba(44,44,46,0.84)` |
+| `glass_app` | alerts, tooltips, and the sidebar of an app that is not a pane yet (unchanged) | `rgba(236,236,236,0.95)` | `rgba(43,43,45,0.95)` |
+| `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.04)` |
 
-**Text on an app's glass must read with nothing blurred behind it** (app windows aren't blurred, see §4.1).
-`frost_app_text_reads_over_unblurred_content` in `theme.rs` holds `glass_app` to this
-over solid black and solid white: text, headings and section labels at 4.5:1 or more, and what is behind showing at no
-more than 1.20:1 against itself in dark and 1.15:1 in light. 4.5:1 alone would allow about 0.7, where a terminal behind
-a sidebar is still easy to read. Dark needs 0.95 to stay within 1.20:1; in light a headless render at 0.92 (1.21:1)
-still let the terminal be read, so it is 0.95 too. `text2` holds 4.5:1 on it in both modes, and sidebar section labels
-are `alpha(@text, 0.8)`.
+**What nothing blurs must read with its backdrop sharp.** `glass_app` always, and `glass_window` and `glass_menu` until
+`window_blur` is on, are nearly solid. `frost_app_text_reads_over_unblurred_content` in `theme.rs` holds them over solid
+black and solid white: text, headings and section labels at 4.5:1 or more, and what is behind showing at no more than
+1.20:1 against itself by night and 1.15:1 by day. 4.5:1 alone would allow about 0.7, where a terminal behind a sidebar
+is still easy to read. With `window_blur` on, text and headings still pass 4.5:1 over black and white. The card on
+glass is 4 % white by night (it was 7 %): more lightens the night glass over a white wallpaper to under 4.5:1.
 
 Every glass surface also has a 1 px inner highlight (`glass_edge`) and a 1 px outer hairline (`glass_line`). That is
 how a Mac panel reads as a lit sheet of glass, and it is the cheapest way to fake Tahoe's specular edge.
@@ -125,6 +230,7 @@ how a Mac panel reads as a lit sheet of glass, and it is the cheapest way to fak
 | Drop-down / Control Center panel | 18 px | ≈ 16–18 pt **(M)** |
 | Card inside a panel | 10 px | ≈ 8–10 pt **(M)** |
 | Window | 12 px | ≈ 13 pt **(M)** in the Vorssaint settings window; macOS 26 windows look rounder **(E)** |
+| Content sheet in a window | 8 px | One pane |
 | Selected row, buttons, pop-up buttons | 6 px | ≈ 6 pt **(M)** |
 | Search fields, password field, Spotlight field, chips | capsule (`999px`) | **(M)** features-hub search; Tahoe |
 | Dock shelf | 24 px | **(E)** |
@@ -232,6 +338,7 @@ is to confirm in a screenshot that a `var()` radius really renders.
 ```toml
 look = "frost"     # "linen" (today) or "frost". New; default "linen" until the Frost tickets land, then "frost"
 blur = true        # New. Ask Wayfire to blur glass; false makes every glass fill near-opaque
+window_blur = false # true once Wayfire blurs app windows and popups (data/wayfire/blur.ini): see One pane
 controls = "dots"  # New. "dots" (coloured, top left: Frost) or "quiet" (Linen's grey buttons, top right)
 font = "Inter"     # Existing. Frost's default becomes Inter
 accent = "blue"    # Existing key. Frost's default is blue
@@ -247,21 +354,21 @@ accent = "blue"    # Existing key. Frost's default is blue
 
 | Token | Frost light | Frost dark | Note |
 |---|---|---|---|
-| `ground` | `#ECECEC` | `#1E1E1E` | window background |
-| `surface` | `#FFFFFF` | `#2A2A2C` | the measured `#2A2928` without its tint |
-| `sidebar` | `#E8E8E8` | `#2C2C2E` | the measured `#2C2A28` without its tint; opaque fallback, translucent sidebars use `glass_app` |
-| `border` | `#D8D8D8` | `#3D3C3B` **(M)** | |
-| `text` | `#1D1D1F` | `#F5F5F7` | |
-| `text2` | `#4F4F54` | `#B3B3B7` | 4.5:1 on every ground and button fill |
+| `ground` | `#F2F4F3` | `#1B2330` | window background, opaque |
+| `surface` | `#FCFCFB` | `#151C27` | the content sheet |
+| `sidebar` | `#F2F4F3` | `#1B2330` | opaque fallback; a see-through sidebar uses `glass_window` or `glass_app` |
+| `border` | `#DDE2E0` | `#2C3645` | |
+| `text` | `#17201D` | `#F1F4F5` | |
+| `text2` | `#48554F` | `#B9C4CF` | 4.5:1 on every ground and button fill; not for words on glass |
 | `text3` | `#5F5F63` | `#A5A5AA` | 4.5:1 on every ground; the HIG gray `#8E8E93` is not |
-| `heading` | `#1D1D1F` | `#E5E5EA` | |
+| `heading` | `#17201D` | `#F1F4F5` | the main ink, so that it reads on glass |
 | `faint` | `#C7C7CC` | `#48484A` | |
-| `accent` | `#007AFF` | `#0A84FF` | **(M)**, see §2.1; drawn up to a fifth darker where that lets white read on it (`readable_fill`) |
-| `on_accent` | `#FFFFFF` | `#FFFFFF` | `#1D1D1F` on a light accent (yellow, green, teal, orange). Only for text on `accent`: it is not "white" |
+| `accent` | `#007AFF` | `#0A84FF` | blue, the default, **(M)**, see §2.1; drawn up to a fifth darker where that lets white read on it (`readable_fill`). Green (and `sage`) is `#2C6049` / `#93CDB1` |
+| `on_accent` | `#FFFFFF` | `#FFFFFF` | `#1D1D1F` on a light accent (yellow, teal, orange); `#0D1D17` on the night green. Only for text on `accent`: it is not "white" |
 | `accent_soft` | `mix(accent, surface, 0.16)` | `mix(accent, surface, 0.22)` | as Linen does it |
 | `accent_text` | `#0062CC` | `#4DA3FF` | a start: moved towards black or white until it reads at 4.5:1 on every ground and on `accent_soft`. Links, marks and the focus ring |
 | `wall` | `#D9DEE6` | `#1C1C1E` | fallback behind the wallpaper |
-| `bar` | `glass_thin` | `glass_thin` | |
+| `bar` | see §2.2 | see §2.2 | |
 | `raised` | `#F5F5F7` | `#292929` **(M)** | |
 | `danger` | `#AB2528` | `#FF9597` | the HIG red **(H)**, deeper or lighter so it reads as text; the pure red is `sys_red` |
 | `on_danger` | `#FFFFFF` | `#1D1D1F` | text and symbols on `danger` |
@@ -269,7 +376,8 @@ accent = "blue"    # Existing key. Frost's default is blue
 | `good` | `#1F7734` | `#30D158` | Light is darkened for text on white; dark **(H)** |
 | `shadow` | `#000000` | `#000000` | |
 
-For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise every glass alpha to ≥ 0.92.
+For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise every glass alpha to ≥ 0.92 (`glass_window`
+and `glass_menu` to ≥ 0.94 by day and 0.95 by night, as with `window_blur` off).
 
 ### 3.4 New tokens
 
@@ -277,15 +385,18 @@ For `contrast = true`, raise text2/text3/border/faint as Linen does, and raise e
 
 | Token | Frost light | Frost dark | Linen value (so CSS keeps working) |
 |---|---|---|---|
-| `glass_thin` | `rgba(255,255,255,0.28)` | `rgba(30,30,30,0.34)` | Linen `bar` |
-| `glass` | `rgba(246,246,246,0.72)` | `rgba(24,24,24,0.74)` | `alpha(surface, 0.94)` |
-| `glass_thick` | `rgba(236,236,236,0.84)` | `rgba(44,44,46,0.84)` | `alpha(sidebar, 0.94)` |
-| `glass_app` | `rgba(236,236,236,0.95)` | `rgba(43,43,45,0.95)` | `alpha(sidebar, 0.94)` |
-| `card_on_glass` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.07)` | `raised` |
-| `glass_edge` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.10)` | `transparent` |
-| `glass_line` | `rgba(0,0,0,0.12)` | `rgba(0,0,0,0.55)` | `alpha(text, 0.10)` |
-| `control` | `rgba(0,0,0,0.05)` | `#3A3A3C` | `alpha(text, 0.06)` |
-| `control_hover` | `rgba(0,0,0,0.09)` | `#444446` | `alpha(text, 0.12)` |
+| `glass_thin` | §2.2 | §2.2 | Linen `bar` |
+| `glass` | §2.2 | §2.2 | `alpha(surface, 0.94)` |
+| `glass_window` | §2.2 | §2.2 | `glass_app` |
+| `glass_menu` | §2.2 | §2.2 | `glass` |
+| `glass_thick` | §2.2 | §2.2 | `alpha(sidebar, 0.94)` |
+| `glass_app` | §2.2 | §2.2 | `alpha(sidebar, 0.94)` |
+| `island_accent` | `#93CDB1` | `#93CDB1` | `accent` |
+| `card_on_glass` | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.04)` | `raised` |
+| `glass_edge` | `rgba(255,255,255,0.90)` | `rgba(255,255,255,0.42)` | `transparent` |
+| `glass_line` | `rgba(28,42,51,0.12)` | `rgba(0,0,0,0.24)` | `alpha(text, 0.10)` |
+| `control` | `#E9EDEB` | `#263041` | `alpha(text, 0.06)` |
+| `control_hover` | `#DDE2E0` | `#444446` | `alpha(text, 0.12)` |
 | `track` | `#D1D1D6` | `#484847` **(M)** | `alpha(text, 0.12)` |
 | `selection_inactive` | `#DCDCDC` | `#464646` | `alpha(text, 0.08)` |
 | `dot_close` / `dot_minimize` / `dot_zoom` | `#EC6765` / `#F7CE46` / `#65C466` **(M)** | same | unused |
@@ -300,9 +411,9 @@ When `blur = false`, glass fills are raised to alpha 0.94 so text stays readable
 ```css
 :root {
   --radius-window: 12px;  --radius-panel: 18px;  --radius-card: 10px;
-  --radius-control: 6px;  --radius-capsule: 999px; --radius-dock: 24px;
+  --radius-control: 6px;  --radius-capsule: 999px; --radius-dock: 24px;  --radius-sheet: 8px;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 20px; --space-6: 24px;
-  --bar-height: 24px;     --row-height: 28px;     --menu-row: 22px;
+  --bar-height: 32px;     --row-height: 28px;     --menu-row: 22px;
   --shadow-panel: 0 10px 32px rgba(0,0,0,0.25);
   --shadow-window: 0 22px 70px rgba(0,0,0,0.35);
   --ease: cubic-bezier(0.25, 0.1, 0.25, 1);
@@ -331,14 +442,14 @@ put it on large labels, and `adjust()` maps it to `font-family: "Inter Display",
 
 | Crate | File(s) | Changes beyond swapping tokens |
 |---|---|---|
-| `autark-bar` (bar) | `bar.css`, `main.rs`, `logo.rs`, `clock.rs` | `min-height` 31→24 (`--bar-height`); `glass` fill with no bottom border (Tahoe's bar is borderless; `glass_thin` leaves the text under 2:1 over a picture of the other shade). Item padding 10 px; status glyphs 16 px Phosphor. App name in bold right after the logo, as macOS shows the app menu. The clock keeps today's "Mon 2 Nov 13:41" format. Add a Control Center button (two-toggle glyph) before the clock to open notifyd's quick toggles |
+| `autark-bar` (bar) | `bar.css`, `main.rs`, `logo.rs`, `clock.rs` | `min-height` 32 (`--bar-height`); `bar` fill with no bottom border (Tahoe's bar is borderless; `glass_thin` leaves the text under 2:1 over a picture of the other shade). Item padding 10 px; status glyphs 16 px Phosphor. App name in bold right after the logo, as macOS shows the app menu. The clock keeps today's "Mon 2 Nov 13:41" format. Add a Control Center button (two-toggle glyph) before the clock to open notifyd's quick toggles |
 | `autark-bar` (drop-downs) | `bar.css` (`popover.panel`), `wifi/`, `volume.rs`, `battery.rs`, `menu.rs` | Rebuild each panel the Vorssaint way: `glass` panel, 18 px radius, 12 px padding, an uppercase section label, rows grouped in `card_on_glass` cards, sliders with a 6 px `track` and a white round knob. Remove the GTK popover arrow (`has-arrow = false`). Panels hang 6 px under the bar |
-| `autark-bar` (Island) | `island/island.css`, `island/mod.rs` | At rest: a near-black capsule (`#000`/`#0A0A0A` in both modes, as on a Mac) 8 px under the bar, with no 0.55-opacity grey. Strip and expanded states grow with `--ease-spring`. Expanded content is white on black, buttons use `rgba(255,255,255,0.12)`. Give the surface a transparent margin for its shadow (it's clipped now) |
+| `autark-bar` (Island) | `island/island.css`, `island/mod.rs` | Sizes and place as in One pane above. Black (`#000`) in both modes, with no 0.55-opacity grey. Strip and expanded states grow with `--ease-spring`. Expanded content is white on black, buttons use `rgba(255,255,255,0.12)`. No shadow |
 | `autark-dock` | `dock.css`, `main.rs` | `glass_thin` shelf, 24 px radius, `glass_edge` inset, no border. Icons on squircle tiles. 4 px dots in `text` under running apps. A 1 px divider before running/recent apps exists already. Tooltip becomes a small `glass` capsule above the icon |
 | `autark-launcher` | `launcher.css`, `main.rs`, `search.rs`, `apps.rs` | Drop the `.backdrop` dim (alpha 0) so the whole screen isn't blurred. Move the dialog to about 22 % of the screen height. Width 680 px. A capsule field 52 px tall with a 22 px Inter Display placeholder and a magnifier glyph at the left. Empty state is the field only; results grow below inside the same `glass` panel, with an `accent` selected row and `--radius-control`. Category chips ("Apps", "Files", "Actions", "Clipboard") as capsules under the field once typing starts. |
 | `autark-notifyd` | `notifyd.css`, `card.rs`, `centre.rs`, `main.rs` | Banners: 344 px wide **(E)**, `glass`, 18 px radius, a 32 px app icon at the left, bold 13 px title, 13 px body, time at the top right in `text3`, and a close × that shows on hover at the top left. Stacks show two offset cards behind. Centre: no outer panel; cards float on glass directly over the wallpaper. The widgets grid uses 18 px tiles. Quick toggles become Control Center tiles: round `control` buttons that fill with `accent` and turn white when on, label below |
 | `autark-lock` | `lock.css`, `main.rs` | Background: the **wallpaper blurred by the client** (see §4.3), dimmed 20 %. Date (17 px semibold) above a 96–120 px Inter Display clock at the top centre. Avatar 64 px, name, and a 30 px-tall capsule password field in `glass_thick`, all at the bottom centre. Notifications sit under the clock as `glass_thick` cards |
-| `autark-settings` | `settings.css`, `main.rs`, `ui.rs`, `icon.rs`, `panes/appearance.rs` | The window background is transparent under the sidebar and the sidebar uses `glass_app`, so Wayfire's toplevel blur shows the desktop through it. Capsule search at the top of the sidebar. Nav rows get 20 px `sys_*` tiles with white glyphs, and the selected row is filled with the accent and has 6 px radius. Groups are inset cards (`--radius-card`) with separators indented past the icon. Window dots at the top left. Appearance pane: add Look (Linen / Frost), Blur (on/off) and Window buttons (dots / quiet) |
+| `autark-settings` | `settings.css`, `main.rs`, `ui.rs`, `icon.rs`, `panes/appearance.rs` | The window background is transparent under the sidebar and the sidebar uses `glass_window`, so Wayfire's toplevel blur shows the desktop through it. Capsule search at the top of the sidebar. Nav rows get 20 px `sys_*` tiles with white glyphs, and the selected row is filled with the accent and has 6 px radius. Groups are inset cards (`--radius-card`) with separators indented past the icon. Window dots at the top left. Appearance pane: add Look (Linen / Frost), Blur (on/off) and Window buttons (dots / quiet) |
 | `autark-files` | `files.css`, `views.rs`, `icons.rs`, `thumbnails.rs` | The views take the window's accent. Folders are drawn in the accent itself (the widget's CSS `color`, as the sidebar glyphs do: front face = accent, back = the accent 22 % darker) with a white emblem for Desktop, Documents, Downloads (the Inbox), Pictures, Music, Videos, Apps and the PARA folders. Pages carry a glyph for their kind (document, picture, play, note, archive, code) and the extension on a badge. Links wear a small arrow, a broken link is drawn at 45 % opacity, and Show Hidden dims hidden items to 50 %. On a selected row the folder turns `on_accent`. Rows and tiles ease `background-color` over `--dur-fast`/`--ease` (nothing at rest; `reduce_motion` stops them, and the Icons/List crossfade); a folder that would take a drop gets a 2 px accent outline and a 16 % accent fill. The list's columns resize, sizes are right-aligned with tabular figures, Kind is 210 px. A rename is a field on the item itself (1 px accent border, 3 px accent halo). Icon view: Ctrl+= / Ctrl+- step 48/64/80/96/128 px, Sort By in the empty-space menu, both kept in `state`; typing a name selects it. Thumbnails: only for items on screen, two at a time, never a FIFO or device; PDFs and videos through an installed `.thumbnailer` |
 | `autark-osd` | its CSS | A rounded `glass_thick` HUD with a 4 px `track` bar, placed where the macOS volume HUD sits (top right in Tahoe) **(E)** |
 | `autark-common` | `theme.rs`, `chrome.rs`, `wallpaper.rs` | §3.2–3.5, plus the Frost wallpaper (§5) |
@@ -369,36 +480,18 @@ Blur strength follows each pixel's alpha: `clamp(a / alpha_threshold) ^ alpha_ex
 the area outside rounded corners get no blur, and opaque pixels skip it. Shapes are therefore free; the dock's full
 1280 px-wide surface only blurs under the shelf.
 
-**Recommended `[blur]`** (in the Autark repo's `config/wayfire/wayfire.ini`, not this repo). The values are **(E)**:
-tune them in LOOK-2 against the reference.
+The `[blur]` values live in `data/wayfire/blur.ini`; Wayfire's `blur` plugin also has to be listed in `[core] plugins`.
+Settings can set the values live over IPC, as `autark-settings/src/wayfire.rs` already does for keyboard options.
 
-```ini
-[core]
-plugins = … blur …          # add it; the file says it's off "because it can be resource-intensive"
+**The rule** is `data/wayfire/blur.ini`, a `[blur]` section to copy into `wayfire.ini` (as `decoration.ini` is). It blurs
+the bar, the dock and the other panels, the overlays but not the Island, Autark's own app windows (`org.autark.`) and
+popups. It goes with `window_blur = true` (see One pane).
 
-[blur]
-blur_by_default = all       # tested. Opaque views (the wallpaper, most windows) skip blur on their own
-method = kawase
-kawase_offset = 3.5
-kawase_iterations = 3
-kawase_degrade = 3
-saturation = 1.4            # macOS glass looks more saturated than what's behind it (E)
-alpha_threshold = 0.5
-alpha_exponent = 2.0        # keeps faint shadow pixels nearly unblurred
-```
-
-Settings can set these live over IPC, as `autark-settings/src/wayfire.rs` already does for keyboard options.
-
-**The rule as it is now** (`blur_by_default`, one line; a copy is in
-`crates/autark-keys/tests/fixtures/wayfire.ini`):
-
-```ini
-blur_by_default = (type is "panel") | ((type is "overlay") & !(app_id is "autark-island") & !(app_id is "autark-outside") & !(app_id is "autark-island-outside")) | (app_id is "org.autark.Settings")
-```
-
-App windows other than Settings are left unblurred, and their text reads through `glass_app` alone (§2.2). Blurring
-them all was tried and dropped: it cost 1.4 to 1.8 times the GPU time and 4 to 5 times the CPU while an app animates,
-for a gain hardly visible through a 0.95 fill, and it doesn't reach popovers.
+Before One pane, app windows other than Settings were left unblurred (a copy of that rule is in
+`crates/autark-keys/tests/fixtures/wayfire.ini`): blurring them all was tried and dropped, as it cost 1.4 to 1.8 times
+the GPU time and 4 to 5 times the CPU while an app animates, for a gain hardly visible through a 0.95 fill, and
+`blur_by_default = all` did not reach popovers. The owner set that aside on 2026-12-24; `tests/power/gpu.sh` measures
+what the new rule costs.
 
 ### 4.2 Limits and degradations
 
@@ -415,7 +508,7 @@ for a gain hardly visible through a 0.95 fill, and it doesn't reach popovers.
 | Rounded corners on every window | Same: client-side only | Same. libadwaita apps already draw their own rounded corners |
 | Shadow pixels blur a little | Partial blur at low alpha | `alpha_exponent = 2.0` (E); check in LOOK-2 for halos |
 | Global app menu (File, Edit…) in the bar | GTK4 apps export no menus. `kde-appmenu` exists but only serves KDE apps | Bar shows the logo and the bold app name only; clicking the name opens a small menu of window actions (Hide, Quit) |
-| A notch | No notch | The Island floats 8 px under the bar's centre, Vorssaint's notchless mode |
+| A notch | No notch | The Island is a capsule at the bar's centre, 4 px into it, with the bar's glass round it |
 | Open/close animations for panels | `animate`: `fade` for overlays (default `fade_enabled_for = type equals "overlay"`) and `zoom` for toplevels | GTK CSS transitions inside the surface plus Wayfire's fade. Set `duration = 200ms`, `minimize_animation = squeezimize` |
 | Blur costs nothing visible | Kawase blur repaints the region on every damaged frame | Keep iterations ≤ 3. The pulsing Island dot already redraws every frame; under blur, measure GPU cost on the laptop in LOOK-2 |
 
