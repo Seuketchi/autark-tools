@@ -545,6 +545,14 @@ window.files.frost button.place.current {
   font-weight: 600;
 }
 
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.files.frost button.place.current:focus-visible,
+window.files.frost columnview.rows listview > row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
 window.files.frost button.place .glyph {
   color: @accent;
 }

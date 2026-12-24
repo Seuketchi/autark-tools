@@ -858,6 +858,42 @@ mod tests {
         .all(|(got, want)| (got - want).abs() < 0.01)
     }
 
+    /// The colour `widget` is drawn in, `x` px in from its left edge and half-way down.
+    fn drawn_at(widget: &gtk::Widget, x: usize) -> [u8; 3] {
+        // Its own size, padding included: `width()` is the content's, and would scale the picture.
+        let paintable = gtk::WidgetPaintable::new(Some(widget));
+        let width = paintable.intrinsic_width() as usize;
+        let height = paintable.intrinsic_height() as usize;
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, width as f64, height as f64);
+        let texture = widget
+            .native()
+            .and_then(|native| native.renderer())
+            .expect("a renderer")
+            .render_texture(
+                snapshot.to_node().expect("something drawn"),
+                Some(&gtk::graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                )),
+            );
+        let mut pixels = vec![0; width * height * 4];
+        texture.download(&mut pixels, width * 4);
+        let at = (height / 2 * width + x) * 4;
+        // Blue first.
+        [pixels[at + 2], pixels[at + 1], pixels[at]]
+    }
+
+    fn near(got: [u8; 3], hex: &str) -> bool {
+        let want = gtk::gdk::RGBA::parse(hex).unwrap();
+        [want.red(), want.green(), want.blue()]
+            .iter()
+            .zip(got)
+            .all(|(want, got)| (want * 255.0 - f32::from(got)).abs() < 3.0)
+    }
+
     /// Frost's window is one pane: the sidebar and the open pane's title on the glass, the pane on the sheet. Run like
     /// `the_open_pane_is_in_view_and_panes_are_built_again`.
     #[test]
@@ -975,6 +1011,48 @@ mod tests {
         shell.search.set_text("qqqqqq");
         spin(600);
         inks("No settings match.");
+        shell.search.set_text("");
+        spin(600);
+
+        // The pane's name is level with the window buttons.
+        let middle = |widget: &gtk::Widget| {
+            let bounds = widget.compute_bounds(&shell.window).expect("a place");
+            bounds.y() + bounds.height() / 2.0
+        };
+        let buttons = all(shell.window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.css_name() == "windowcontrols" && widget.is_mapped())
+            .expect("window buttons");
+        let name = shell.heading.upcast_ref::<gtk::Widget>();
+        assert!(
+            (middle(name) - middle(&buttons)).abs() <= 1.0,
+            "the name at {}, the buttons at {}",
+            middle(name),
+            middle(&buttons)
+        );
+
+        // The picked pane is filled with the accent, so the keyboard's ring on it is inset, in the ink that reads there.
+        let look = theme::look();
+        let palette = &look.palette;
+        let picked = all(shell.window.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.has_css_class("nav") && widget.has_css_class("current"))
+            .expect("the picked pane");
+        picked.grab_focus();
+        gtk::prelude::GtkWindowExt::set_focus_visible(&shell.window, true);
+        spin(600);
+        assert!(
+            picked
+                .state_flags()
+                .contains(gtk::StateFlags::FOCUS_VISIBLE)
+        );
+        assert!(near(drawn_at(&picked, 0), &palette.accent), "its edge");
+        assert!(
+            near(drawn_at(&picked, 3), &palette.on_accent),
+            "its ring is {:?}, not {}",
+            drawn_at(&picked, 3),
+            palette.on_accent
+        );
 
         // Linen keeps its window: no title over the pane, the pane's own shown.
         shell.search.set_text("");
