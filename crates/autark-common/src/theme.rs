@@ -2647,10 +2647,6 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert_eq!(token(&light, "glass"), "rgba(255, 255, 255, 0.94)");
         assert_eq!(token(&dark, "glass"), "rgba(38, 36, 31, 0.94)");
         assert_eq!(token(&light, "glass_thick"), "rgba(239, 236, 229, 0.94)");
-        // Linen's shell and app surfaces look as they did when they move onto the pane tokens.
-        assert_eq!(token(&light, "glass_window"), token(&light, "glass_app"));
-        assert_eq!(token(&light, "glass_menu"), token(&light, "glass"));
-        assert_eq!(token(&light, "island_accent"), light.accent);
         assert_eq!(token(&light, "card_on_glass"), light.raised);
         assert_eq!(token(&light, "glass_edge"), "transparent");
         assert_eq!(token(&light, "glass_line"), "rgba(36, 34, 30, 0.10)");
@@ -2671,6 +2667,17 @@ windowcontrols:not(.autark-controls) button.close:hover {
             assert_eq!(token(&light, name), token(&frost, name));
         }
         assert_eq!(token(&light, "dot_close"), "#EC6765");
+    }
+
+    /// Linen's app and shell surfaces look as they did when they move onto the pane tokens.
+    #[test]
+    fn linens_pane_tokens_are_its_own_fills() {
+        for dark in [false, true] {
+            let linen = Palette::linen(dark, "sage", false);
+            assert_eq!(token(&linen, "glass_window"), token(&linen, "glass_app"));
+            assert_eq!(token(&linen, "glass_menu"), token(&linen, "glass"));
+            assert_eq!(token(&linen, "island_accent"), linen.accent);
+        }
     }
 
     #[test]
