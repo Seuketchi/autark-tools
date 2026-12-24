@@ -83,8 +83,11 @@ impl Window {
             .build();
 
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // Its bottom corners are the window's (terminal.css): what is painted in it stays inside them.
+        column.add_css_class("terminal-column");
+        column.set_overflow(gtk::Overflow::Hidden);
         column.append(&warning);
-        column.append(&notebook);
+        column.append(&framed(&notebook));
         let status = Status::new();
         column.append(&status.bar);
 
@@ -734,6 +737,24 @@ impl Window {
     }
 }
 
+/// The notebook as the body's sheet, with an empty box laid over it, exactly: what that box casts around itself is the
+/// window's glass (terminal.css, in Frost), round the sheet and never under it, since a body that lets the desktop
+/// through is not to be backed by the frame.
+fn framed(notebook: &gtk::Notebook) -> gtk::Overlay {
+    notebook.add_css_class("terminal-sheet");
+    notebook.set_overflow(gtk::Overflow::Hidden);
+    let frame = gtk::Box::builder()
+        .can_target(false)
+        .css_classes(["terminal-frame"])
+        .build();
+    let overlay = gtk::Overlay::builder()
+        .child(notebook)
+        .overflow(gtk::Overflow::Hidden)
+        .build();
+    overlay.add_overlay(&frame);
+    overlay
+}
+
 /// What the title leaves free at each side of the bar: the window's buttons are at one of them, at either, and the title
 /// is in the middle of the whole bar, not of what they leave of it.
 const TITLE_SIDE: i32 = 110;
@@ -799,6 +820,8 @@ use gdk as _;
 #[cfg(test)]
 pub(crate) mod tests {
     use std::time::{Duration, Instant};
+
+    use autark_common::theme::Design;
 
     use super::*;
 
@@ -1021,14 +1044,79 @@ pub(crate) mod tests {
         (pixels, texture.width() as usize)
     }
 
-    /// The desktop shows through the terminals' bodies and their padding, painted once at the opacity asked for, and
-    /// through nothing else: the title bar and the line between two panes stay whole.
+    /// The sealed session's theme.toml, set for one test and put back when it ends.
+    struct Themed {
+        file: std::path::PathBuf,
+        before: Option<String>,
+    }
+
+    impl Themed {
+        /// Call after `app::install`, which is what watches the file.
+        fn new() -> Self {
+            let file = terminal_toml().with_file_name("theme.toml");
+            let before = std::fs::read_to_string(&file).ok();
+            Self { file, before }
+        }
+
+        fn set(&self, design: Design, window_blur: bool) {
+            let name = match design {
+                Design::Linen => "linen",
+                Design::Frost => "frost",
+            };
+            std::fs::write(
+                &self.file,
+                format!("look = \"{name}\"\nwindow_blur = {window_blur}\n"),
+            )
+            .expect("written");
+            until("the look is picked up", || {
+                let theme = theme::look().theme.clone();
+                theme.design == design && theme.window_blur == window_blur
+            });
+            settled();
+        }
+    }
+
+    impl Drop for Themed {
+        fn drop(&mut self) {
+            // Nothing to do about it here: the session's HOME goes with the session.
+            let _ = match &self.before {
+                Some(text) => std::fs::write(&self.file, text),
+                None => std::fs::remove_file(&self.file),
+            };
+        }
+    }
+
+    /// The window's glass as `rendered` has it: blue, green, red and alpha, premultiplied.
+    fn glass() -> [u8; 4] {
+        let glass =
+            gdk::RGBA::parse(theme::look().palette.glass_window.as_str()).expect("a colour");
+        let alpha = glass.alpha();
+        [
+            glass.blue() * alpha,
+            glass.green() * alpha,
+            glass.red() * alpha,
+            alpha,
+        ]
+        .map(|part| (part * 255.0).round() as u8)
+    }
+
+    fn near(got: &[u8], wanted: [u8; 4]) -> bool {
+        got.iter()
+            .zip(wanted)
+            .all(|(&got, wanted)| got.abs_diff(wanted) <= 2)
+    }
+
+    /// The desktop shows through the terminals' bodies and their padding, painted once at the opacity asked for. In
+    /// Linen through nothing else: the title bar and the line between two panes stay whole. In Frost the body is a sheet
+    /// set 8 px into the window's glass, which is the desktop's whatever the body's scheme, and is round the sheet, never
+    /// under it.
     #[gtk::test]
     #[ignore = "needs a display"]
     fn a_translucent_terminal_lets_the_desktop_through_its_body_only() {
         autark_common::app::install(include_str!("terminal.css"));
+        let themed = Themed::new();
+        themed.set(Design::Linen, false);
         let (window, first, second) = two_panes(&app());
-        let look = theme::look();
         let display = gdk::Display::default().expect("a display");
         let chrome = gtk::CssProvider::new();
         gtk::style_context_add_provider_for_display(
@@ -1036,11 +1124,17 @@ pub(crate) mod tests {
             &chrome,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 10,
         );
-        for (scheme, opacity) in [
-            (Scheme::Follow, 0.5),
-            (Scheme::Dark, 0.5),
-            (Scheme::Follow, 1.0),
+        for (design, scheme, opacity) in [
+            (Design::Linen, Scheme::Follow, 0.5),
+            (Design::Linen, Scheme::Dark, 0.5),
+            (Design::Linen, Scheme::Follow, 1.0),
+            (Design::Frost, Scheme::Follow, 0.5),
+            (Design::Frost, Scheme::Dark, 0.5),
+            (Design::Frost, Scheme::Follow, 1.0),
         ] {
+            // `window_blur` in Frost, where the glass is 0.57: well apart from a body's 0.5 and from a whole one.
+            themed.set(design, design == Design::Frost);
+            let look = theme::look();
             let config = config::Config {
                 scheme,
                 opacity,
@@ -1094,18 +1188,69 @@ pub(crate) mod tests {
                 );
                 x += 1.0;
             }
-            // The title bar is whole, and in the terminal's scheme: blue, green, red, as the pixels are.
-            let [r, g, b] = autark_common::theme::rgb(&palette.sidebar).map(|part| part * 255.0);
-            let at = (3 * stride + window.window.width() as usize / 2) * 4;
-            let wanted = [b, g, r, 255.0].map(|part| part.round() as u8);
-            assert!(
-                pixels[at..at + 4]
-                    .iter()
-                    .zip(wanted)
-                    .all(|(&got, wanted)| got.abs_diff(wanted) <= 2),
-                "{scheme:?} {opacity}: title bar {:?}, wanted {wanted:?}",
+            let pixel = |x: f32, y: f32| {
+                let at = (y as usize * stride + x as usize) * 4;
                 &pixels[at..at + 4]
+            };
+            let (width, height) = (window.window.width() as f32, window.window.height() as f32);
+            // Blue, green, red, as the pixels are.
+            let [r, g, b] = autark_common::theme::rgb(&palette.sidebar).map(|part| part * 255.0);
+            if design == Design::Linen {
+                // The title bar is whole, and in the terminal's scheme.
+                let wanted = [b, g, r, 255.0].map(|part| part.round() as u8);
+                let got = pixel(width / 2.0, 3.0);
+                assert!(
+                    near(got, wanted),
+                    "{scheme:?} {opacity}: title bar {got:?}, wanted {wanted:?}"
+                );
+                continue;
+            }
+            // The body in its own scheme's colour, the glass not under it.
+            let through = opacity;
+            let wanted = [b, g, r, 255.0].map(|part| (part * through).round() as u8);
+            let area = bounds(&first);
+            let got = pixel(
+                area.x() + area.width() / 2.0,
+                area.y() + area.height() / 2.0,
             );
+            assert!(
+                near(got, wanted),
+                "{scheme:?} {opacity}: body {got:?}, wanted {wanted:?}"
+            );
+            let sheet = window
+                .notebook
+                .compute_bounds(&window.window)
+                .expect("in the window");
+            let (left, top) = (sheet.x(), sheet.y());
+            let (right, bottom) = (left + sheet.width(), top + sheet.height());
+            assert_eq!(
+                [left, top, width - right, height - bottom],
+                [8.0, 44.0, 8.0, 8.0],
+                "the sheet's place under a 44 px title bar"
+            );
+            for (name, x, y) in [
+                ("title bar", width / 2.0, 3.0),
+                ("left of the sheet", 4.0, height / 2.0),
+                ("right of it", width - 4.0, height / 2.0),
+                ("under it", width / 2.0, height - 4.0),
+                ("in its top left corner", left + 1.0, top + 1.0),
+                ("in its bottom right corner", right - 2.0, bottom - 2.0),
+            ] {
+                assert!(
+                    near(pixel(x, y), glass()),
+                    "{scheme:?} {opacity}: {name} {:?}, wanted {:?}",
+                    pixel(x, y),
+                    glass()
+                );
+            }
+            for (x, y) in [(0.0, 0.0), (0.0, height - 1.0), (width - 1.0, height - 1.0)] {
+                // Only the shadow is left in the corner, which the glass would be well over.
+                let alpha = pixel(x, y)[3];
+                assert!(
+                    alpha < 32,
+                    "the window's corner at {x},{y} has alpha {alpha}"
+                );
+            }
         }
         gtk::style_context_remove_provider_for_display(&display, &chrome);
         window.closing.set(true);
@@ -1273,12 +1418,15 @@ pub(crate) mod tests {
         file
     }
 
-    /// Painted as they are in the window, under the body's colours: not the desktop's.
+    /// Painted as they are in the window. In Linen both take the body's colours, not the desktop's; in Frost the status
+    /// line is the window's glass.
     #[gtk::test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn the_status_bar_and_the_line_between_panes_are_painted_in_the_bodys_colours() {
         let file = terminal_toml();
         autark_common::app::install(include_str!("terminal.css"));
+        let themed = Themed::new();
+        themed.set(Design::Linen, false);
         let (window, first, second) = two_panes(&app());
         std::fs::write(
             &file,
@@ -1324,6 +1472,24 @@ pub(crate) mod tests {
             line,
             "the line between the panes"
         );
+        // In Frost the status line is on the window's glass; the line between the panes stays the body's.
+        themed.set(Design::Frost, false);
+        let status = bounds(window.status.bar.upcast_ref());
+        let got = pixel(status.x() + status.width() / 2.0, status.y() + 2.0);
+        let wanted = glass();
+        assert!(
+            near(&got, wanted),
+            "the status bar {got:?}, wanted {wanted:?}"
+        );
+        let (left, right) = (bounds(first.upcast_ref()), bounds(second.upcast_ref()));
+        let between = left.x() + left.width();
+        assert!(between < right.x(), "a line between the panes");
+        let got = pixel(between, left.y() + left.height() / 2.0);
+        assert_eq!(got[3], 255, "the line between the panes");
+        assert!(
+            !near(&got, wanted),
+            "the line between the panes is not the glass"
+        );
         std::fs::remove_file(file).expect("tidied");
         settled();
         window.closing.set(true);
@@ -1331,12 +1497,14 @@ pub(crate) mod tests {
     }
 
     /// The title bar is as `terminal.toml` has it, as it's saved: the strip stays up with one tab when asked, and the bar
-    /// is painted in the body's colour.
+    /// is painted in the body's colour in Linen, and in Frost with `iterm2`; else it is Frost's glass.
     #[gtk::test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn the_title_bar_follows_terminal_toml() {
         let file = terminal_toml();
         autark_common::app::install(include_str!("terminal.css"));
+        let themed = Themed::new();
+        themed.set(Design::Linen, false);
         let window = Window::new(&app(), None, None);
         window.window.present();
         until("the shell starts", || shell(&window).is_some());
@@ -1352,12 +1520,40 @@ pub(crate) mod tests {
         .expect("written");
         until("the strip is up", strip_up);
         assert_eq!(strip(&window).len(), 1);
-        // The bar's fill, over the strip and the title: black, as iterm2's dark body is.
-        until("the bar is black", || {
+        // The bar's fill, over the strip and the title.
+        let bar = || {
             settled();
             let (pixels, stride) = rendered(&window.window);
             let at = (3 * stride + stride / 2) * 4;
-            pixels[at..at + 4] == [0, 0, 0, 255]
+            pixels[at..at + 4].to_vec()
+        };
+        // Black, as iterm2's dark body is, in either look.
+        until("the bar is black", || bar() == [0, 0, 0, 255]);
+        themed.set(Design::Frost, false);
+        until("iterm2's bar stays black", || bar() == [0, 0, 0, 255]);
+        // Just inside the sheet's top left corner: the black body meets the black bar with no glass between.
+        let corner = || {
+            settled();
+            let (pixels, stride) = rendered(&window.window);
+            let sheet = window
+                .notebook
+                .compute_bounds(&window.window)
+                .expect("in the window");
+            let at = ((sheet.y() + 1.0) as usize * stride + (sheet.x() + 1.0) as usize) * 4;
+            pixels[at..at + 4].to_vec()
+        };
+        until("the sheet's corner is square", || {
+            corner() == [0, 0, 0, 255]
+        });
+        // Any other preset's title bar is the desktop's glass in Frost.
+        std::fs::write(
+            &file,
+            "tabs = \"always\"\npreset = \"cool\"\nscheme = \"dark\"\n",
+        )
+        .expect("written");
+        until("the bar is the desktop's glass", || near(&bar(), glass()));
+        until("the sheet's corner is round again", || {
+            near(&corner(), glass())
         });
 
         std::fs::write(&file, "tabs = \"auto\"\n").expect("written");

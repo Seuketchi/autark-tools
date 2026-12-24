@@ -186,6 +186,7 @@ impl Monitor {
             .build();
         window.add_css_class("activity");
         autark_common::app::adopt(&window);
+        window.add_css_class("app-pane");
 
         let labels: Vec<&str> = TABS.iter().map(|(_, label)| *label).collect();
         let tabs = autark_common::app::segmented(&labels);
@@ -280,6 +281,8 @@ impl Monitor {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.add_css_class("app-content");
+        content.add_css_class("app-sheet");
+        content.set_overflow(gtk::Overflow::Hidden);
         content.append(&column_row);
         content.append(&scroller);
         content.append(&footer);
@@ -1386,5 +1389,49 @@ mod tests {
             child = next.next_sibling();
         }
         out
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Activity.PaneTest", include_str!("monitor.css"));
+        let monitor = Monitor::new(&app);
+        monitor.tab.set(Tab::Cpu);
+        monitor.snapshot.replace(Some(Snapshot {
+            apps: vec![App {
+                id: "/app.slice/a.scope".into(),
+                name: "A".into(),
+                cpu: 5.0,
+                ..App::default()
+            }],
+            ..Snapshot::default()
+        }));
+        let window = monitor.build();
+        window.present();
+        monitor.refresh();
+        check::spin();
+        let palette = theme::look().palette.clone();
+        let header = check::find(&window, "app-header");
+        check::pane(
+            &window,
+            &[
+                &check::find(&window, "columns"),
+                &check::find(&window, "footer"),
+            ],
+            &[&header],
+            &palette.surface,
+        );
+        let seen = check::inks(&window);
+        for word in ["Activity", "Quit apps", "Force quit", "Memory"] {
+            assert!(seen.contains(&word.to_owned()), "{word}: {seen:?}");
+        }
     }
 }

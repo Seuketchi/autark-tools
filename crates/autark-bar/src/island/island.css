@@ -2,10 +2,10 @@ window.island {
   background: none;
 }
 
-/* The notch: a solid black pill in the bar's row, hanging from the top edge, in both looks and in light mode too. The
-   black is #000000 and nothing else: no `alpha()`, no `opacity`, no glass, so a test (mod.rs) reads this file and fails on
-   anything that would let the bar or the wallpaper show through. Everything on it is white. Its corners are not here:
-   stage.rs rounds the bottom two as it draws it, more as the card opens, so that they move with the size. */
+/* The Island: a solid black capsule in the bar's row, in both looks and in light mode too. The black is #000000 and
+   nothing else: no `alpha()`, no `opacity`, no glass, so a test (mod.rs) reads this file and fails on anything that would
+   let the bar or the wallpaper show through. Everything on it is white. Its corners are not here: stage.rs rounds all four
+   as it draws it, by the height it has, so that they move with the size. */
 .island-pill {
   border: none;
   border-radius: 0;
@@ -21,13 +21,18 @@ window.island {
   font-size: 13px;
 }
 
-/* It starts at the very top of the screen, inside the bar, and hangs 4 px below the bar's bottom edge (Linen's bar is 32 px,
-   Frost's 24), so it reads as a notch of the bar and not as something floating under it. Its width is not here: the stage
-   (stage.rs) draws it at the size motion.rs says (200 px at rest, 280 as a strip, 360 as the card) and moves it between
-   them, because a size set in CSS would resize the layer surface on every frame of a move. */
+/* The capsule hangs 4 px down in the middle of the 32 px bar (stage.rs places it), 24 px high while closed, so the bar runs
+   round it. Its width is not here: the stage draws it at the size motion.rs says (72 px at rest, 240 with something live,
+   280 as a strip, 352 as an open face and 540 as a page) and moves it between them, because a size set in CSS would resize
+   the layer surface on every frame of a move. */
 /* The padding is the content's: the stage lays the pill out itself. */
 .island-content {
   padding: 0 10px;
+}
+
+/* Closed, the signs sit in the round ends: the art of a song is 4 px in all round (motion.rs: COMPACT_PAD). */
+.island-stage.rest .island-content {
+  padding: 0 6px 0 4px;
 }
 
 .island-stage.strip .island-content {
@@ -42,12 +47,13 @@ window.island {
   padding: 0 14px 14px;
 }
 
-.island-head {
-  min-height: 36px;
+/* The open face of music or of a timer: 16 px in all round its row, which ends in the corner's curve. */
+.island-stage.expanded.face .island-content {
+  padding: 16px 16px 12px;
 }
 
-.island-stage.frost .island-head {
-  min-height: 28px;
+.island-head {
+  min-height: 24px;
 }
 
 .island-lead,
@@ -59,7 +65,7 @@ window.island {
   min-width: 8px;
   min-height: 8px;
   border-radius: 4px;
-  background-color: @accent;
+  background-color: @island_accent;
 }
 
 /* An agent at work dims and brightens the dot a step at a time (pulse.rs flips this class once a second). No animation and
@@ -89,6 +95,84 @@ window.island {
 .island-caption {
   font-size: 12px;
   color: rgba(255, 255, 255, 0.6);
+}
+
+/* The caret and the rings round what has the keys are the Island's own accent, which reads on black. */
+.island-stage text {
+  caret-color: @island_accent;
+}
+
+.island-stage :focus-visible {
+  outline-color: @island_accent;
+}
+
+/* The art of the song in the closed capsule, a circle. */
+.island-track-art {
+  min-width: 16px;
+  min-height: 16px;
+  border-radius: 8px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+/* The open faces: the art (or the clock) at the left, the words, and two buttons with no fill at the right; under them the
+   pages' icons. */
+.island-face-art {
+  min-width: 56px;
+  min-height: 56px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.island-face-time {
+  font-size: 24px;
+}
+
+.island-stage button.island-face-open {
+  min-width: 56px;
+  min-height: 56px;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  background: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-face-button {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 18px;
+  background: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-face-button:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.island-stage button.island-page-icon {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 14px;
+  background: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+.island-stage button.island-page-icon:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.island-stop-glyph {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 2px;
+  background-color: #ffffff;
 }
 
 .island-stage button.island-quick,
@@ -388,12 +472,12 @@ window.island {
   color: #ffffff;
 }
 
-/* The ring round the field being typed in is the green accent, not the toolkit's blue outline (I26): the outline is
+/* The ring round the field being typed in is the Island's accent, not the toolkit's blue outline (I26): the outline is
    taken off the field and its text, and a box shadow draws the ring instead. */
 .island-stage entry.island-search:focus-within,
 .island-stage searchentry.island-search:focus-within {
   outline: none;
-  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
+  box-shadow: 0 0 0 2px @island_accent;
 }
 
 .island-stage entry.island-search text,
@@ -417,7 +501,7 @@ window.island {
 
 .island-stage button.island-tile.hot {
   background-color: rgba(255, 255, 255, 0.16);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+  box-shadow: inset 0 0 0 1px @island_accent;
 }
 
 .island-tile-name {
@@ -502,5 +586,5 @@ window.island {
 
 .island-stage button.island-banner-close:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
+  box-shadow: 0 0 0 2px @island_accent;
 }

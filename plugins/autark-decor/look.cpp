@@ -278,19 +278,19 @@ look_t look_t::load()
     // contrast overrides of text2, text3 and border.
     if (look.frost && look.dark)
     {
-        look.bar   = hex("#1E1E1E");
-        look.text  = hex("#F5F5F7");
-        look.text2 = hex(contrast ? "#D1D1D6" : "#B3B3B7");
+        look.bar   = hex("#1B2330");
+        look.text  = hex("#F1F4F5");
+        look.text2 = hex(contrast ? "#D1D1D6" : "#B9C4CF");
         look.text3 = hex(contrast ? "#AEAEB2" : "#A5A5AA");
-        look.border = hex(contrast ? "#636366" : "#3D3C3B");
+        look.border = hex(contrast ? "#636366" : "#2C3645");
         look.danger = hex("#FF9597");
     } else if (look.frost)
     {
-        look.bar   = hex("#ECECEC");
-        look.text  = hex("#1D1D1F");
-        look.text2 = hex(contrast ? "#3A3A3C" : "#4F4F54");
+        look.bar   = hex("#F2F4F3");
+        look.text  = hex("#17201D");
+        look.text2 = hex(contrast ? "#3A3A3C" : "#48554F");
         look.text3 = hex(contrast ? "#55555A" : "#5F5F63");
-        look.border = hex(contrast ? "#B5B5BA" : "#D8D8D8");
+        look.border = hex(contrast ? "#B5B5BA" : "#DDE2E0");
         look.danger = hex("#AB2528");
     } else if (look.dark)
     {
@@ -624,6 +624,11 @@ cairo_surface_t *draw_bar(const look_t& look, const metrics_t& m, const bar_layo
             set(cr, fill);
             cairo_arc(cr, cx, cy, 6, 0, 2 * M_PI);
             cairo_fill(cr);
+            // dots_css's ring: 1 px in the text colour, inside the 12 px.
+            set(cr, look.text);
+            cairo_set_line_width(cr, 1);
+            cairo_arc(cr, cx, cy, 5.5, 0, 2 * M_PI);
+            cairo_stroke(cr);
             if (state.group_hovered)
             {
                 icon(cr, b.kind, state.maximized, cx, cy, 8, rgba_t{0, 0, 0, 0.62});
