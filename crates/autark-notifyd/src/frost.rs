@@ -313,6 +313,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn frosts_stack_peeks_and_meters_are_drawn_for_glass() {
+        let rules = rules(include_str!("notifyd.css"));
+        let said = |elements: &[&str], desktop: bool, property: &str| {
+            let elements: Vec<String> = elements.iter().map(|e| e.to_string()).collect();
+            value(&rules, &frost(&elements, desktop), property).expect(property)
+        };
+        for (card, peeks) in [
+            (".stack-1 > .card", &["0 6px 0 -3px"][..]),
+            (".stack-2 > .card", &["0 6px 0 -3px", "0 12px 0 -6px"][..]),
+        ] {
+            let shadow = said(&[card], false, "box-shadow");
+            for peek in peeks {
+                assert!(
+                    shadow.contains(&format!("{peek} @glass,")),
+                    "{card}: {shadow}"
+                );
+            }
+        }
+        // An accent on glass can be faint, so the centre's meters are the main ink; the desktop's stay.
+        for meter in [&[".meter"][..], &[".meter", ".meter.power"][..]] {
+            assert_eq!(said(meter, false, "color"), "@text", "{meter:?}");
+        }
+        assert_eq!(said(&[".meter"], true, "color"), "@accent");
+        assert_eq!(said(&[".meter", ".meter.power"], true, "color"), "@warning");
+    }
+
     /// #78 V4: all text of the centre (and the banners and desktop widgets, which share its stylesheet) reads at
     /// 4.5:1 whatever the wallpaper is, a black photo or a white one included.
     #[test]
