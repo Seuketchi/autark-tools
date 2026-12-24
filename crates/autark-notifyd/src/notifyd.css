@@ -635,6 +635,39 @@ popover.edit-widgets switch slider {
   border-radius: var(--radius-panel);
 }
 
+/* Banners and the centre are the compositor's glass; the widgets on the desktop keep the fill above. */
+.frost:not(.desktop-widgets) .card,
+.frost:not(.desktop-widgets) .header,
+.frost:not(.desktop-widgets) .none,
+.frost:not(.desktop-widgets) .footer,
+.frost:not(.desktop-widgets) .stack-toggle {
+  background-color: @glass;
+}
+
+/* On glass every word is the main ink, quieter by size and weight: a grey or an accent can fall under 4.5:1. */
+.frost:not(.desktop-widgets) .card .meta,
+.frost:not(.desktop-widgets) .card .close,
+.frost:not(.desktop-widgets) .card .when,
+.frost:not(.desktop-widgets) .caption,
+.frost:not(.desktop-widgets) .widget .detail,
+.frost:not(.desktop-widgets) .widget .value,
+.frost:not(.desktop-widgets) .note .detail,
+.frost:not(.desktop-widgets) .note .item.done,
+.frost:not(.desktop-widgets) .clock .weekday,
+.frost:not(.desktop-widgets) .clock .date,
+.frost:not(.desktop-widgets) .clock .calendar .day-name,
+.frost:not(.desktop-widgets) .quick .tile-state,
+.frost:not(.desktop-widgets) .stack-toggle,
+.frost:not(.desktop-widgets) .none,
+.frost:not(.desktop-widgets) .footer .detail {
+  color: @text;
+}
+
+/* A button on the glass is a solid control: a darker wash of the glass would take its words under 4.5:1. */
+.frost .footer .edit > button {
+  background-color: @control;
+}
+
 .frost .card.critical {
   border-color: alpha(@danger, 0.7);
 }
@@ -670,7 +703,7 @@ popover.edit-widgets switch slider {
 .frost .card .action {
   min-height: 26px;
   border-radius: var(--radius-control);
-  background-color: alpha(@text, 0.10);
+  background-color: @control;
 }
 
 /* The × shows when the pointer is over the banner, at its top left. */
@@ -741,7 +774,7 @@ popover.edit-widgets switch slider {
 
 .frost .clear {
   border-radius: 999px;
-  background-color: alpha(@text, 0.10);
+  background-color: @control;
   color: @text;
   font-size: 11px;
   font-weight: 600;
@@ -793,12 +826,12 @@ popover.edit-widgets switch slider {
   min-height: 44px;
   padding: 0;
   border-radius: 999px;
-  background-color: alpha(@text, 0.10);
+  background-color: @control;
   color: @text;
 }
 
 .frost .quick .toggle:hover {
-  background-color: alpha(@text, 0.16);
+  background-color: @control_hover;
 }
 
 .frost .quick .toggle:checked {
