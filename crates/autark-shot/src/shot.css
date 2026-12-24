@@ -215,9 +215,17 @@ window.shot-thumb.frost .thumb-label {
   border-color: @glass_line;
   border-radius: var(--radius-control);
   background-color: @glass;
+  color: @text;
 }
 
 /* The options menu is a popover, outside the window's tree, so it carries `frost` itself; its glass is the sheet's. */
 popover.shot-popover.frost .shot-menu checkbutton:hover {
   background-color: @card_on_glass;
+}
+
+/* Words and marks on that glass are the main ink: a grey or an accent can fall under 4.5:1. */
+popover.shot-popover.frost .shot-menu .heading,
+popover.shot-popover.frost .shot-menu check,
+popover.shot-popover.frost .shot-menu radio {
+  color: @text;
 }
