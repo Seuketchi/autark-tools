@@ -1,8 +1,8 @@
-//! The island: a solid black notch in the bar's row, at the middle of the top edge. It rests as a small tab; with something
-//! live (music playing, an agent at work, a recording, a keep-awake hold) it is wider and shows a sign at
+//! The island: a solid black capsule in the bar's row, at the middle of the top edge. It rests small and empty; with
+//! something live (music playing, an agent at work, a recording, a keep-awake hold) it is wider and shows a sign at
 //! each end (see [`live`] and [`signs`]); it widens into a strip for a notice or a glance when the pointer is on it, with
 //! a line for each live thing and the buttons to pause, stop or skip it, and a click opens it into a card with pages and
-//! quick buttons.
+//! quick buttons. Music and a timer open on a smaller face of their own, with the pages' icons under it.
 //!
 //! The decisions are in [`state`] (the three states and the notices), [`live`] (what is live and where its signs go),
 //! [`registry`] (the pages) and [`quick`] (the buttons and Keep awake); [`agents`] is the first page. They hold no
@@ -233,6 +233,12 @@ fn perform(act: Act) {
 
 /// The widgets of the card, made once.
 struct Card {
+    /// The top row, which an open face has none of.
+    header: gtk::Box,
+    /// The pages' icons under an open face (see [`FACE_PAGES`]), and the one for all pages.
+    icons: gtk::Box,
+    page_icons: Vec<(&'static str, gtk::Button)>,
+    all_pages: gtk::Button,
     title: gtk::Label,
     /// Leaves the module grid (the satellite opens it) for the page it was opened from.
     back: gtk::Button,
@@ -558,6 +564,8 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
             });
         }
     }
+    // The closed capsule's art is the song's cover too.
+    card.music.page().add_art(signs.art());
     body.set_visible(false);
     content.append(&body);
     let text_fade = Fader::new(&text);
@@ -692,13 +700,32 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     let click = gtk::GestureClick::new();
     click.connect_released({
         let ui = Rc::downgrade(&ui);
-        move |_, _, _, _| {
+        move |gesture, _, x, _| {
+            // The click is the head's alone: the content's gesture below would answer it a second time. It is claimed
+            // only now: claimed on the press, it would take the click from the strip's button too.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
             if let Some(ui) = ui.upgrade() {
-                dispatch(&ui, Input::Click);
+                head_clicked(&ui, x);
             }
         }
     });
     head.add_controller(click);
+    // An open face has no head: a click on the card itself, off its buttons, closes it.
+    let click = gtk::GestureClick::new();
+    click.connect_released({
+        let ui = Rc::downgrade(&ui);
+        move |gesture, _, x, y| {
+            let Some(ui) = ui.upgrade() else { return };
+            let open = ui.core.borrow().island.view().mode == Mode::Expanded;
+            let button = gesture
+                .widget()
+                .is_some_and(|content| on_a_button(&content, x, y));
+            if open && face_shown(&ui) && !button {
+                dispatch(&ui, Input::Click);
+            }
+        }
+    });
+    content.add_controller(click);
     // Keys are looked at before the focused widget sees them (Capture), so that Escape and the grid's keys work with the
     // search field holding the focus.
     let keys = gtk::EventControllerKey::new();
@@ -1207,21 +1234,15 @@ fn render(ui: &Rc<Ui>) {
     let acting = in_strip && (strip.act.is_some() || !strip.rows.is_empty());
     set_record_timer(ui, live.recording && in_strip);
     ui.root.set_class("live", live.any());
-    let head = head_shown(view.mode, live.any(), &strip.words);
-    // The head comes back as a card with none closes: the body would drop by its height while it fades, so it goes at once.
-    if head && !ui.head.is_visible() && view.mode != Mode::Expanded {
-        ui.body_fade.set(0.0);
+    if view.mode == Mode::Rest {
+        ui.signs.apply(&live.compact_slots(), true);
+    } else {
+        ui.signs.apply(&live.slots(), false);
     }
-    ui.head.set_visible(head);
-    ui.body.set_margin_top(if head { 0 } else { BARE_TOP });
-    ui.signs.apply(&live.slots());
     if live.media {
         ui.signs.set_app(&core.media.desktop, &core.media.identity);
+        ui.signs.set_track(&pages::music::heading(&core.media));
     }
-    // Only an agent at work pulses; the wave steps on the beat; a hold (or anything else) is still. Under a full-screen
-    // window nothing moves: the notch is all but clear there, and each step would still be a frame.
-    set_pulse(ui, live.agents && !covered);
-    set_beat(ui, live.needs_beat() && !covered);
     if view.mode == Mode::Expanded {
         // The body comes in a third of the way into the move, from nothing when the card was closed.
         if !ui.body.is_visible() {
@@ -1244,14 +1265,39 @@ fn render(ui: &Rc<Ui>) {
         }
     }
     let holding = core.keep.active();
+    let face = view.mode == Mode::Expanded && face_shown(ui);
+    // A card that is closing keeps what it showed while it fades.
+    if view.mode == Mode::Expanded {
+        ui.root.set_class("face", face);
+        ui.card.header.set_visible(!face);
+        ui.card.icons.set_visible(face);
+    }
+    let head = head_shown(
+        view.mode,
+        live.any(),
+        &strip.words,
+        face,
+        view.notice.is_some(),
+    );
+    // The head comes back as a card with none closes: the body would drop by its height while it fades, so it goes at once.
+    if head && !ui.head.is_visible() && view.mode != Mode::Expanded {
+        ui.body_fade.set(0.0);
+    }
+    ui.head.set_visible(head);
+    ui.body
+        .set_margin_top(if head || face { 0 } else { BARE_TOP });
+    // Only an agent at work pulses; the wave steps on the beat; a hold (or anything else) is still. Under a full-screen
+    // window nothing moves: the notch is all but clear there, and each step would still be a frame.
+    set_pulse(ui, live.agents && !covered);
+    set_beat(ui, beat_needed(&live, view.mode, head, covered));
     // Let go of the core before the notch moves: with motion off it settles at once, inside `place`, and what runs at the
     // settle may render again (see `connect_settled`).
     drop(core);
     // Covered, the notch stays small and unseen, so that the strip at the top is all that listens.
     if covered {
-        place(ui, Mode::Rest, false, false);
+        place(ui, Mode::Rest, false, false, live.any(), false);
     } else {
-        place(ui, view.mode, banner.is_some(), acting);
+        place(ui, view.mode, banner.is_some(), acting, live.any(), face);
     }
     if ui.hold_told.replace(Some(holding)) != Some(holding) {
         for (_, page) in &ui.card.pages {
@@ -1264,10 +1310,67 @@ fn render(ui: &Rc<Ui>) {
 /// The room over the open card's top row when there is no head above it: the row is not against the screen's edge.
 const BARE_TOP: i32 = 10;
 
-/// Whether the head (the signs and one line) is there. The closed notch is the head; the open card has it only with
-/// something to show, else it is an empty row over the card.
-fn head_shown(mode: Mode, live: bool, words: &str) -> bool {
+/// The pages behind the icons at the foot of an open face, before the one for all pages.
+const FACE_PAGES: [&str; 5] = ["clipboard", "files", "captures", "scratchpad", "manor"];
+
+/// Whether the wave's beat is wanted: only where the wave is drawn, which is in the head of the strip or of an open
+/// page. The closed capsule has none, and nothing moves under a full-screen window.
+fn beat_needed(live: &Live, mode: Mode, head: bool, covered: bool) -> bool {
+    live.needs_beat() && mode != Mode::Rest && head && !covered
+}
+
+/// Whether the head (the signs and one line) is there. The closed capsule is the head; the open card has it only with
+/// something to show, else it is an empty row over the card. An open face says what is going on by itself, so it has the
+/// head only for a notice.
+fn head_shown(mode: Mode, live: bool, words: &str, face: bool, notice: bool) -> bool {
+    if face {
+        return notice;
+    }
     mode != Mode::Expanded || live || !words.is_empty()
+}
+
+/// Whether the point is on a button, a greyed out one included: GTK gives such a button's click to what is under it.
+fn on_a_button(root: &gtk::Widget, x: f64, y: f64) -> bool {
+    let picked = root.pick(x, y, gtk::PickFlags::INSENSITIVE);
+    std::iter::successors(picked, |widget| widget.parent())
+        .take_while(|widget| widget != root)
+        .any(|widget| widget.is::<gtk::Button>())
+}
+
+/// A click on the notch's own line: a closed Island opens on the page of the end that was clicked, an open one closes.
+fn head_clicked(ui: &Rc<Ui>, x: f64) {
+    let closed = ui.core.borrow().island.view().mode != Mode::Expanded;
+    let right = x >= f64::from(ui.head.width()) / 2.0;
+    match closed.then(|| side_page(ui, right)).flatten() {
+        Some(id) => open_page(ui, id),
+        None => dispatch(ui, Input::Click),
+    }
+}
+
+/// The page behind the sign at the left or right end (see [`Live::page_at`]).
+fn side_page(ui: &Ui, right: bool) -> Option<&'static str> {
+    // The pages with a sign, as `render` takes them.
+    let signs: Vec<&'static str> = ui
+        .card
+        .pages
+        .iter()
+        .filter(|(_, page)| page.live().is_some())
+        .map(|(id, _)| *id)
+        .take(2)
+        .collect();
+    let live = ui.core.borrow().live(signs.len());
+    live.page_at(right, |kind| match kind {
+        Kind::Page => signs.first().copied(),
+        Kind::OtherPage => signs.get(1).copied(),
+        Kind::Media => Some(music::PAGE),
+        Kind::Agents => Some(agents::PAGE),
+        Kind::Recording | Kind::KeepAwake => None,
+    })
+}
+
+/// Whether the page of the open card shows its open face (see `ModulePage::face`).
+fn face_shown(ui: &Ui) -> bool {
+    shown_page(ui).is_some_and(|(_, page)| page.face())
 }
 
 /// What a live thing says in the strip, and its action. A recording's time is said only in the strip (`timed`), where it
@@ -1450,6 +1553,10 @@ fn remember_height(ui: &Ui) {
     let Some(id) = ui.page_shown.get() else {
         return;
     };
+    // The face's height says nothing of the page's.
+    if face_shown(ui) {
+        return;
+    }
     let height = card_natural(ui, motion::CARD_WIDTH as i32);
     let mut heights = ui.heights.borrow_mut();
     match heights.iter_mut().find(|(h, _)| *h == id) {
@@ -1502,9 +1609,19 @@ const STRIP_PAD: i32 = 12;
 const ACTING_WIDTH: f64 = 380.0;
 
 /// Sends the stage to the size of `mode`, with the satellites out for the open card. The first call only places it.
-fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool) {
+/// `live`: something is going on, so the closed capsule is not the small one; `face`: the open card shows a page's face.
+fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool, live: bool, face: bool) {
+    let (lead, trail) = ui.signs.widths();
     let width = if banner {
         banner::WIDTH
+    } else if face {
+        motion::FACE_WIDTH
+    } else if mode == Mode::Rest {
+        if live {
+            motion::compact_width(lead, trail)
+        } else {
+            motion::REST_WIDTH
+        }
     } else {
         let usual = if acting {
             ACTING_WIDTH
@@ -1513,13 +1630,15 @@ fn place(ui: &Ui, mode: Mode, banner: bool, acting: bool) {
         };
         // Never narrower than the signs: the head's two gaps and the content's padding go with them.
         usual.max(f64::from(
-            ui.signs.width() + 2 * ui.head.spacing() + 2 * STRIP_PAD,
+            lead + trail + 2 * ui.head.spacing() + 2 * STRIP_PAD,
         ))
     };
     let height = if mode == Mode::Expanded {
         // The card at the width it opens to (the padding is the content's own).
         let natural = card_natural(ui, width as i32);
-        f64::from(natural.max(ui.floor.get()))
+        // A face has a height of its own, so it does not open at the one the whole page had.
+        let floor = if face { 0 } else { ui.floor.get() };
+        f64::from(natural.max(floor))
     } else {
         let (_, natural, _, _) = ui.head.measure(gtk::Orientation::Vertical, -1);
         // The strip's lines and a banner hang under the head, at the width they take (the padding is the content's own).
@@ -1588,6 +1707,30 @@ fn build_card(
     grid.widget.set_visible(false);
     body.append(&grid.widget);
 
+    // The icons at the foot of an open face: the first at the left end, the rest spread to the right one.
+    let icons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    icons.set_margin_start(4);
+    icons.set_margin_end(4);
+    icons.set_margin_top(4);
+    icons.set_visible(false);
+    let page_icons: Vec<(&'static str, gtk::Button)> = FACE_PAGES
+        .into_iter()
+        .filter_map(registry::module)
+        .map(|module| (module.id, page_icon(module.icon, module.title)))
+        .collect();
+    let all_pages = page_icon("lucide-layout-grid-symbolic", "All modules");
+    let row = page_icons.iter().map(|(_, button)| button);
+    for (at, button) in row.chain([&all_pages]).enumerate() {
+        button.set_hexpand(at > 0);
+        button.set_halign(if at > 0 {
+            gtk::Align::End
+        } else {
+            gtk::Align::Start
+        });
+        icons.append(button);
+    }
+    body.append(&icons);
+
     // The satellites float beside the card as round buttons (see [`stage`]): an icon, and the name as a tooltip.
     let mut quicks = Vec::new();
     let mut satellites = Vec::new();
@@ -1623,6 +1766,10 @@ fn build_card(
         menu = Some(popover);
     }
     let card = Card {
+        header,
+        icons,
+        page_icons,
+        all_pages,
         title,
         back,
         extras,
@@ -1636,6 +1783,16 @@ fn build_card(
         menu,
     };
     (body, card, satellites)
+}
+
+/// An icon at the foot of an open face, with the page's own name on hover and to a screen reader.
+fn page_icon(icon: &str, name: &str) -> gtk::Button {
+    let image = gtk::Image::from_icon_name(icon);
+    image.set_pixel_size(16);
+    let button = gtk::Button::builder().child(&image).build();
+    button.add_css_class("island-page-icon");
+    pages::name_button(&button, name);
+    button
 }
 
 /// `30 min`, `1 h`, `2 h`.
@@ -1684,6 +1841,26 @@ fn wire_card(ui: &Rc<Ui>) {
         move |id| {
             if let Some(ui) = ui.upgrade() {
                 open_page(&ui, id);
+            }
+        }
+    });
+    for (id, button) in &ui.card.page_icons {
+        let (ui, id) = (Rc::downgrade(ui), *id);
+        button.connect_clicked(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                open_page(&ui, id);
+                // The icon went with the face.
+                if let Some((_, page)) = shown_page(&ui) {
+                    pages::hand_keys_to(&page.widget());
+                }
+            }
+        });
+    }
+    ui.card.all_pages.connect_clicked({
+        let ui = Rc::downgrade(ui);
+        move |_| {
+            if let Some(ui) = ui.upgrade() {
+                show_grid(&ui);
             }
         }
     });
@@ -1786,6 +1963,10 @@ fn update_card(ui: &Rc<Ui>, core: &Core) {
         card.grid.set_tiles(tiles, core.registry.came_from());
     }
     card.grid.widget.set_visible(grid);
+    let there = core.registry.available();
+    for (id, button) in &card.page_icons {
+        button.set_visible(there.iter().any(|page| page.id == *id));
+    }
     let lines = if selected.is_none() && !grid {
         vec!["Nothing to show yet.".to_owned()]
     } else {
@@ -2096,12 +2277,57 @@ mod tests {
     #[test]
     fn the_open_card_has_no_empty_head_over_it() {
         use super::{Mode, head_shown};
-        assert!(!head_shown(Mode::Expanded, false, ""));
-        assert!(head_shown(Mode::Expanded, true, ""), "a sign");
-        assert!(head_shown(Mode::Expanded, false, "Keep awake off"), "words");
+        assert!(!head_shown(Mode::Expanded, false, "", false, false));
+        assert!(head_shown(Mode::Expanded, true, "", false, false), "a sign");
+        assert!(
+            head_shown(Mode::Expanded, false, "Keep awake off", false, false),
+            "words"
+        );
         // Closed, the head is the notch itself, with or without anything on it.
-        assert!(head_shown(Mode::Rest, false, ""));
-        assert!(head_shown(Mode::Strip, false, ""));
+        assert!(head_shown(Mode::Rest, false, "", false, false));
+        assert!(head_shown(Mode::Strip, false, "", false, false));
+    }
+
+    #[test]
+    fn an_open_face_has_no_head_but_for_a_notice() {
+        use super::{Mode, head_shown};
+        assert!(!head_shown(Mode::Expanded, true, "A song", true, false));
+        assert!(head_shown(
+            Mode::Expanded,
+            true,
+            "Keep awake off",
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn the_icons_under_an_open_face_open_these_pages() {
+        assert_eq!(
+            super::FACE_PAGES,
+            ["clipboard", "files", "captures", "scratchpad", "manor"]
+        );
+        for id in super::FACE_PAGES {
+            assert!(super::registry::module(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_wave_beats_only_where_it_is_drawn() {
+        use super::{Live, Mode, beat_needed};
+        let song = Live {
+            media: true,
+            ..Live::default()
+        };
+        assert!(beat_needed(&song, Mode::Strip, true, false));
+        assert!(beat_needed(&song, Mode::Expanded, true, false));
+        assert!(
+            !beat_needed(&song, Mode::Rest, true, false),
+            "the closed capsule has no wave"
+        );
+        assert!(!beat_needed(&song, Mode::Expanded, false, false), "no head");
+        assert!(!beat_needed(&song, Mode::Strip, true, true), "covered");
+        assert!(!beat_needed(&Live::default(), Mode::Strip, true, false));
     }
 
     #[test]
@@ -2136,16 +2362,21 @@ mod tests {
     }
 
     #[test]
-    fn the_notch_hangs_from_the_top_edge_with_square_top_corners_a_few_px_below_the_bar() {
+    fn the_island_is_a_capsule_the_stage_rounds_and_24_px_high_closed_in_both_looks() {
         let base = pill_rules()
             .into_iter()
             .find(|(selector, _)| selector == ".island-pill")
             .unwrap();
-        // The stage rounds the bottom corners, by how far open the card is (see `stage::outline`).
-        assert!(base.1.contains("border-radius: 0;"), "{}", base.1);
-        // Linen's bar is 31 px and a 1 px line; Frost's is 24 px (bar.css). The pill is 4 px longer than the bar.
-        assert_eq!(height_of(".island-head") - (31 + 1), 4);
-        assert_eq!(height_of(".island-stage.frost .island-head") - 24, 4);
+        // The stage rounds all four corners, by how tall the capsule is (see `stage::corner_radius`).
+        for part in ["border-radius: 0;", "border: none;", "box-shadow: none;"] {
+            assert!(base.1.contains(part), "{}", base.1);
+        }
+        assert_eq!(height_of(".island-head"), super::stage::HEIGHT);
+        for (selector, body) in rules(CSS) {
+            if selector.contains(".island-head") && selector != ".island-head" {
+                assert!(!body.contains("min-height"), "`{selector}`: {body}");
+            }
+        }
         for (selector, body) in pill_rules() {
             if selector != ".island-pill" {
                 assert!(
@@ -2155,9 +2386,84 @@ mod tests {
             }
             assert!(
                 !body.contains("margin"),
-                "`{selector}` has a margin: nothing is left to hang it away from the edge"
+                "`{selector}` has a margin: the stage places the capsule"
             );
         }
+    }
+
+    #[test]
+    fn the_agents_dot_is_the_islands_accent_which_reads_on_black() {
+        let css = include_str!("island.css");
+        let rule = css
+            .split(".island-dot {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the dot's rule");
+        assert!(rule.contains("background-color: @island_accent;"), "{rule}");
+    }
+
+    /// Needs a Wayland display (run it inside tests/look/session.sh).
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_greyed_out_button_still_counts_as_a_button() {
+        use gtk::prelude::*;
+        gtk::init().expect("a display");
+        let button = gtk::Button::with_label("Next");
+        button.set_sensitive(false);
+        button.set_halign(gtk::Align::Start);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.append(&button);
+        row.set_size_request(300, 60);
+        let window = gtk::Window::new();
+        window.set_child(Some(&row));
+        window.present();
+        let context = gtk::glib::MainContext::default();
+        for _ in 0..200 {
+            context.iteration(false);
+            if row.width() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let at = button.compute_bounds(&row).expect("laid out");
+        let x = f64::from(at.x() + at.width() / 2.0);
+        let y = f64::from(at.y() + at.height() / 2.0);
+        assert!(super::on_a_button(row.upcast_ref(), x, y), "greyed out");
+        assert!(
+            !super::on_a_button(row.upcast_ref(), 290.0, y),
+            "the row beside it"
+        );
+    }
+
+    #[test]
+    fn the_caret_and_the_focus_rings_are_the_islands_accent() {
+        let sheets = [
+            CSS,
+            include_str!("pages/timer.css"),
+            include_str!("pages/scratchpad.css"),
+            include_str!("pages/manor.css"),
+        ];
+        let mut rings = 0;
+        for (selector, body) in sheets.into_iter().flat_map(rules) {
+            if selector.contains(":focus") || selector.contains(".hot") {
+                // A rule that only takes the toolkit's outline off draws no ring.
+                if ["box-shadow", "outline:", "outline-color"]
+                    .iter()
+                    .any(|part| body.contains(part))
+                    && !body.trim().eq("outline: none;")
+                {
+                    rings += 1;
+                    assert!(body.contains("@island_accent"), "`{selector}`: {body}");
+                }
+            }
+        }
+        assert!(rings >= 6, "{rings} rings");
+        assert!(
+            rules(CSS)
+                .iter()
+                .any(|(_, body)| body.contains("caret-color: @island_accent;")),
+            "the caret"
+        );
     }
 
     #[test]
@@ -2201,8 +2507,10 @@ mod tests {
                 "`{selector}` sets a width: the stage moves it (motion.rs)"
             );
         }
-        // The notch at rest is about 200 px; the open card 360.
-        assert_eq!(super::motion::REST_WIDTH, 200.0);
+        // The capsule at rest is 72 px, compact 240, an open face 352 and the other pages 540.
+        assert_eq!(super::motion::REST_WIDTH, 72.0);
+        assert_eq!(super::motion::COMPACT_WIDTH, 240.0);
+        assert_eq!(super::motion::FACE_WIDTH, 352.0);
         assert_eq!(super::motion::CARD_WIDTH, 540.0);
     }
 

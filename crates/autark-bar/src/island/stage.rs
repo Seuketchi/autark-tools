@@ -1,5 +1,6 @@
-//! The stage: the one widget of the island window. It draws the black notch at the size [`Motion`] says, lays the card
-//! out at the biggest size the move passes through, and floats the round satellite buttons beside the open card.
+//! The stage: the one widget of the island window. It draws the black capsule at the size [`Motion`] says, [`TOP`] px
+//! down from the screen's edge, lays the card out at the biggest size the move passes through, and floats the round
+//! satellite buttons beside the open card.
 //!
 //! Why a widget of its own: the layer-shell window takes the size this widget asks for, and a layer surface is resized
 //! by the compositor, at a round trip, each time it changes. A notch that grew by changing its own size request (a CSS
@@ -23,7 +24,7 @@ use gtk::subclass::prelude::*;
 
 use autark_common::motion::{self as shared, Drive};
 
-use super::motion::{self, Fade, Motion, Size};
+use super::motion::{Fade, Motion, Size};
 use super::state::Mode;
 use gtk4_layer_shell::KeyboardMode;
 
@@ -33,27 +34,43 @@ pub const SATELLITE: i32 = 44;
 pub const GAP: i32 = 12;
 /// How much room one side of the card gives its satellites.
 pub const SPAN: i32 = SATELLITE + GAP;
-/// Where the first satellite's top is, from the top edge: below the head, beside the body of the card.
+/// Where the first satellite's top is, from the capsule's top: below the head, beside the body of the card.
 pub const SATELLITE_TOP: i32 = 52;
-/// How tall the strip is that listens at the top while a full-screen window hides the Island.
+/// How tall the strip is that listens at the top while a full-screen window hides the Island, and how wide.
 pub const HOT_ZONE: i32 = 6;
+pub const HOT_WIDTH: i32 = 200;
+/// How far down from the screen's top edge the capsule hangs, in the middle of the bar's row.
+pub const TOP: i32 = 4;
+/// How tall the closed capsule is (`.island-head` in `island.css`, which the tests hold to this).
+#[cfg(test)]
+pub const HEIGHT: i32 = 24;
+/// The roundest the capsule's corners get.
+const MAX_RADIUS: f64 = 28.0;
+
+/// The left edge of a satellite's resting place, in a window `width` wide beside a card `card` wide: `side` is -1 for
+/// the left of the card and 1 for the right.
+pub fn satellite_rest_x(width: i32, card: f64, side: f64) -> f64 {
+    let edge = f64::from(width) / 2.0 + side * (card / 2.0 + f64::from(GAP));
+    if side < 0.0 {
+        edge - f64::from(SATELLITE)
+    } else {
+        edge
+    }
+}
 /// The opacity of the notch while it is out of sight: not seen, but still there for the pointer.
 const COVERED_OPACITY: f64 = 0.01;
 
-/// The radius of the notch's bottom corners, small for the notch and large for the open card, by how far open it is (0 to
-/// 1, see [`Motion::openness`]). They are Linen's and Frost's `--radius-card` and `--radius-panel`, in numbers: a radius in
-/// the stylesheet would change at once, on the first frame of a move, while the size is still the old one, and a CSS
-/// transition is a run of frames of its own.
-pub fn corner_radius(openness: f64, frost: bool) -> f64 {
-    let (small, large) = if frost { (10.0, 18.0) } else { (12.0, 16.0) };
-    small + (large - small) * openness.clamp(0.0, 1.0)
+/// The radius of the capsule's corners: half its height, so that it is a true capsule, up to 28 px for the open cards. It
+/// follows the height of the frame being drawn, so that corner and size move together: a radius in the stylesheet would
+/// change at once, on the first frame of a move, while the size is still the old one.
+pub fn corner_radius(height: f64) -> f64 {
+    (height / 2.0).min(MAX_RADIUS)
 }
 
-/// The notch's outline: square at the top, where it joins the screen's edge, and round at the bottom.
+/// The capsule's outline: all four corners round.
 pub fn outline(rect: &graphene::Rect, radius: f32) -> gsk::RoundedRect {
-    let square = graphene::Size::zero();
     let round = graphene::Size::new(radius, radius);
-    gsk::RoundedRect::new(*rect, square, square, round, round)
+    gsk::RoundedRect::new(*rect, round, round, round, round)
 }
 
 /// A rectangle of the window: x, y, width, height.
@@ -130,7 +147,7 @@ impl Stage {
         stage
     }
 
-    /// The notch's own box: the look follows it too (see `crate::frost::follow`).
+    /// The capsule's own box: the look follows it too (see `crate::frost::follow`).
     pub fn shape(&self) -> gtk::Box {
         self.imp()
             .shape
@@ -163,6 +180,11 @@ impl Stage {
             let opacity = if covered { COVERED_OPACITY } else { 1.0 };
             imp.fade.borrow_mut().go(opacity, shared::enabled());
             imp.apply_fade();
+            // The window is at least as wide as the strip that listens while covered, and gives the room back after.
+            self.queue_resize();
+            if let Some(window) = self.root().and_downcast::<gtk::Window>() {
+                window.set_default_size(-1, -1);
+            }
             if imp.fade.borrow().running() {
                 let weak = self.downgrade();
                 imp.fade_drive.start(self, move |now| {
@@ -265,6 +287,9 @@ impl Stage {
         let animate = shared::enabled();
         let was = imp.motion.borrow().target();
         imp.wanted.set(satellites);
+        if satellites {
+            imp.card.set(size.width);
+        }
         if satellites && !imp.shown.get() {
             imp.shown.set(true);
             for widget in imp.satellites() {
@@ -324,6 +349,8 @@ mod imp {
         pub shown: Cell<bool>,
         /// Where the satellites are going: out, or in.
         pub wanted: Cell<bool>,
+        /// The width of the card they are beside, or were last.
+        pub card: Cell<f64>,
         /// The frame clock's tick callback, there only while a move runs.
         pub drive: Drive,
         /// How opaque the Island is: down to [`COVERED_OPACITY`] while a full-screen window covers it.
@@ -371,7 +398,8 @@ mod imp {
         /// The width the window asks for.
         fn window_width(&self, reserve: Size) -> i32 {
             let span = if self.shown.get() { 2 * SPAN } else { 0 };
-            reserve.width.ceil() as i32 + span
+            let hot = if self.covered.get() { HOT_WIDTH } else { 0 };
+            (reserve.width.ceil() as i32 + span).max(hot)
         }
 
         /// The window's width and the rectangles that take the pointer once the move has got where it is going, in the
@@ -384,8 +412,8 @@ mod imp {
             (width, self.rects(width, notch, &places, openness))
         }
 
-        /// Where the notch and the visible satellites go in a window `width` wide, with the notch at `size` and the
-        /// satellites `openness` out: the notch's rectangle and each satellite's top left.
+        /// Where the capsule and the visible satellites go in a window `width` wide, with the capsule at `size` and the
+        /// satellites `openness` out: the capsule's rectangle and each satellite's top left.
         fn layout(
             &self,
             width: i32,
@@ -397,7 +425,7 @@ mod imp {
             let notch_half = size.width / 2.0;
             let notch = (
                 ((width_f - size.width) / 2.0).floor() as i32,
-                0,
+                TOP,
                 size.width.ceil() as i32,
                 size.height.ceil() as i32,
             );
@@ -407,14 +435,15 @@ mod imp {
                     if !widget.is_visible() {
                         continue;
                     }
-                    // Resting places are beside the open card; the slide starts from its edge.
-                    let card_half = motion::CARD_WIDTH / 2.0;
-                    let edge = width_f / 2.0 + side * (card_half + f64::from(GAP));
-                    let rest_x = if side < 0.0 {
-                        edge - f64::from(SATELLITE)
+                    // Resting places are beside the open card; the slide starts from its edge. All the way out, they go with
+                    // the card as it changes width between pages.
+                    let card = if openness >= 1.0 {
+                        size.width
                     } else {
-                        edge
+                        self.card.get()
                     };
+                    let card_half = card / 2.0;
+                    let rest_x = satellite_rest_x(width, card, side);
                     let hidden_x = width_f / 2.0 + side * notch_half.min(card_half)
                         - if side < 0.0 {
                             f64::from(SATELLITE)
@@ -422,22 +451,23 @@ mod imp {
                             0.0
                         };
                     let x = rest_x + (hidden_x - rest_x) * (slide / f64::from(SPAN));
-                    let y = SATELLITE_TOP + i as i32 * (SATELLITE + GAP);
+                    let y = TOP + SATELLITE_TOP + i as i32 * (SATELLITE + GAP);
                     places.push((widget.clone(), x.round() as i32, y));
                 }
             }
             if let Some(widget) = &*self.below.borrow()
                 && widget.is_visible()
             {
-                let rest_y = size.height + f64::from(GAP);
-                let hidden_y = size.height - f64::from(SATELLITE);
+                let bottom = f64::from(TOP) + size.height;
+                let rest_y = bottom + f64::from(GAP);
+                let hidden_y = bottom - f64::from(SATELLITE);
                 let y = rest_y + (hidden_y - rest_y) * (slide / f64::from(SPAN));
                 places.push((widget.clone(), (width - SATELLITE) / 2, y.round() as i32));
             }
             (notch, places)
         }
 
-        /// The rectangles that take the pointer: the notch and the satellites that are mostly out. Only these take it: the
+        /// The rectangles that take the pointer: the capsule, with the room over it up to the screen's edge, and the satellites that are mostly out. Only these take it: the
         /// rest of the window is clear, and what is under it keeps its clicks. Out of sight, only a thin strip does, at
         /// the top where the notch rests.
         fn rects(
@@ -448,10 +478,10 @@ mod imp {
             openness: f64,
         ) -> Vec<InputRect> {
             if self.covered.get() {
-                let strip = motion::REST_WIDTH.ceil() as i32;
-                return vec![((width - strip) / 2, 0, strip, HOT_ZONE)];
+                return vec![((width - HOT_WIDTH) / 2, 0, HOT_WIDTH, HOT_ZONE)];
             }
-            let mut rects = vec![notch];
+            let (x, y, w, h) = notch;
+            let mut rects = vec![(x, 0, w, y + h)];
             if openness > 0.5 {
                 rects.extend(
                     places
@@ -511,10 +541,10 @@ mod imp {
             }
         }
 
-        /// The room for satellites, below the notch's top: nothing while there are none shown.
+        /// The room for satellites, from the screen's edge: nothing while there are none shown.
         fn satellites_height(&self) -> i32 {
             if self.shown.get() && self.rows() > 0 {
-                SATELLITE_TOP + self.rows() * SATELLITE + (self.rows() - 1) * GAP
+                TOP + SATELLITE_TOP + self.rows() * SATELLITE + (self.rows() - 1) * GAP
             } else {
                 0
             }
@@ -552,7 +582,7 @@ mod imp {
             let reserve = self.motion.borrow().reserve();
             let size = match orientation {
                 gtk::Orientation::Horizontal => self.window_width(reserve),
-                _ => (reserve.height.ceil() as i32 + self.below_height())
+                _ => (TOP + reserve.height.ceil() as i32 + self.below_height())
                     .max(self.satellites_height()),
             };
             (size, size, -1, -1)
@@ -569,7 +599,7 @@ mod imp {
                 let (min_h, _, _, _) = content.measure(gtk::Orientation::Vertical, w);
                 let h = (reserve.height.ceil() as i32).max(min_h);
                 let x = (width - w) / 2;
-                content.size_allocate(&gtk::Allocation::new(x, 0, w, h), -1);
+                content.size_allocate(&gtk::Allocation::new(x, TOP, w, h), -1);
             }
             // The satellites come out from behind the card and fade in as it opens, and go back as it closes.
             let openness = motion.openness();
@@ -616,27 +646,16 @@ mod imp {
             for widget in self.satellites() {
                 obj.snapshot_child(&widget, snapshot);
             }
-            let (size, openness) = {
-                let motion = self.motion.borrow();
-                (motion.size(), motion.openness())
-            };
-            let x = (f64::from(obj.width()) - size.width) / 2.0;
+            // The capsule and what is on it are cut to the same outline, at the size of this frame.
+            let height = self.motion.borrow().size().height;
             if let Some(shape) = self.shape.get()
                 && let Some(bounds) = shape.compute_bounds(&*obj)
             {
-                let radius = corner_radius(openness, obj.has_css_class("frost")) as f32;
-                snapshot.push_rounded_clip(&outline(&bounds, radius));
+                snapshot.push_rounded_clip(&outline(&bounds, corner_radius(height) as f32));
                 obj.snapshot_child(shape, snapshot);
-                snapshot.pop();
-            }
-            if let Some(content) = &*self.content.borrow() {
-                snapshot.push_clip(&graphene::Rect::new(
-                    x as f32,
-                    0.0,
-                    size.width as f32,
-                    size.height as f32,
-                ));
-                obj.snapshot_child(content, snapshot);
+                if let Some(content) = &*self.content.borrow() {
+                    obj.snapshot_child(content, snapshot);
+                }
                 snapshot.pop();
             }
         }
@@ -705,39 +724,57 @@ mod tests {
     }
 
     #[test]
-    fn the_corners_grow_from_the_small_radius_to_the_large_as_the_card_opens() {
-        use autark_common::theme::{Design, lengths};
-        for (frost, design) in [(false, Design::Linen), (true, Design::Frost)] {
-            let css = lengths(design);
-            let px = |name: &str| -> f64 {
-                let after = css.split(&format!("{name}: ")).nth(1).expect("a length");
-                after.split("px").next().unwrap().parse().unwrap()
-            };
-            let (small, large) = (px("--radius-card"), px("--radius-panel"));
-            assert_eq!(corner_radius(0.0, frost), small);
-            assert_eq!(corner_radius(1.0, frost), large);
-            assert_eq!(corner_radius(0.5, frost), (small + large) / 2.0);
-            // A spring that runs past its end does not round them more.
-            assert_eq!(corner_radius(1.2, frost), large);
+    fn the_capsules_corners_are_half_its_height_up_to_28() {
+        for (height, radius) in [
+            (24.0, 12.0),
+            (40.0, 20.0),
+            (56.0, 28.0),
+            (124.0, 28.0),
+            (300.0, 28.0),
+        ] {
+            assert_eq!(corner_radius(height), radius, "{height}");
         }
     }
 
     #[test]
-    fn the_notch_is_round_at_the_bottom_only() {
-        let rect = graphene::Rect::new(0.0, 0.0, 200.0, 36.0);
+    fn the_capsule_hangs_4_px_down_in_the_middle_of_the_bar_in_both_looks() {
+        use autark_common::theme::{Design, lengths};
+        // Linen's bar has a 1 px line under it (bar.css).
+        for (design, line) in [(Design::Linen, 1), (Design::Frost, 0)] {
+            let css = lengths(design);
+            let after = css.split("--bar-height: ").nth(1).expect("a bar height");
+            let bar: i32 = after.split("px").next().unwrap().parse().unwrap();
+            assert_eq!(TOP * 2 + HEIGHT, bar + line, "{design:?}");
+        }
+    }
+
+    #[test]
+    fn the_satellites_rest_beside_the_card_whatever_its_width() {
+        for card in [352.0, 540.0] {
+            let half = card / 2.0 + f64::from(GAP);
+            assert_eq!(
+                satellite_rest_x(700, card, -1.0),
+                350.0 - half - f64::from(SATELLITE)
+            );
+            assert_eq!(satellite_rest_x(700, card, 1.0), 350.0 + half);
+        }
+    }
+
+    #[test]
+    fn the_capsule_is_round_at_all_four_corners() {
+        let rect = graphene::Rect::new(0.0, 0.0, 72.0, 24.0);
         let corners: Vec<f32> = outline(&rect, 12.0)
             .corner()
             .iter()
             .map(|size| size.width())
             .collect();
-        // Top left, top right, bottom right, bottom left.
-        assert_eq!(corners, [0.0, 0.0, 12.0, 12.0]);
+        assert_eq!(corners, [12.0, 12.0, 12.0, 12.0]);
     }
 
     #[test]
     fn a_satellite_fits_its_gap_and_the_first_clears_the_head() {
         assert_eq!(SPAN, SATELLITE + GAP);
-        // Frost's head is 28 px and Linen's 36: a satellite starts below both.
-        const { assert!(SATELLITE_TOP >= 36 + GAP / 2) };
+        // A satellite starts below the head.
+        const { assert!(SATELLITE_TOP >= HEIGHT + GAP / 2) };
     }
 }

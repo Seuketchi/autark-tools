@@ -18,13 +18,30 @@ use autark_common::motion::{self as shared, SPRING_OPEN, SPRING_SETTLE, SpringSi
 
 use super::state::Mode;
 
-/// The notch's width resting with nothing to say (and with something live: its signs fit).
-pub const REST_WIDTH: f64 = 200.0;
+/// The capsule's width resting with nothing to say.
+pub const REST_WIDTH: f64 = 72.0;
 /// The notch's width as a strip for a notice or a glance.
 pub const STRIP_WIDTH: f64 = 280.0;
 /// The notch's width as the open card: every page opens at this width (as wide as five columns of the module grid), and at
 /// about 300 px tall (a page is laid out wide, or scrolls, to keep to that), like the reference's wide card.
 pub const CARD_WIDTH: f64 = 540.0;
+/// The open face of music or of a running timer.
+pub const FACE_WIDTH: f64 = 352.0;
+/// The closed capsule with something live on it. Its middle [`REST_WIDTH`] stays empty, so that nothing jumps between the
+/// two.
+pub const COMPACT_WIDTH: f64 = 240.0;
+/// How far in from the compact capsule's ends the signs are: the padding in `island.css` (`.island-stage.rest`).
+pub const COMPACT_PAD: (i32, i32) = (4, 6);
+
+/// The most the left end counts for: the art of a song and its title, which is cut rather than widen the capsule.
+const LEAD_MAX: i32 = 80;
+
+/// How wide the compact capsule is for signs this wide at its two ends: [`COMPACT_WIDTH`], or wider by as much at both
+/// ends when the right one needs more than its share.
+pub fn compact_width(lead: i32, trail: i32) -> f64 {
+    let end = (lead.min(LEAD_MAX) + COMPACT_PAD.0).max(trail + COMPACT_PAD.1);
+    COMPACT_WIDTH.max(f64::from(2 * end) + REST_WIDTH)
+}
 
 /// How long content waits into a move before it fades in: about a third of the way (a spring looks done at about 300 ms).
 pub const CONTENT_DELAY: Duration = Duration::from_millis(100);
@@ -266,7 +283,7 @@ mod tests {
     const FRAME: i64 = 6_944;
 
     fn rest() -> Size {
-        Size::new(REST_WIDTH, 36.0)
+        Size::new(REST_WIDTH, 24.0)
     }
 
     fn card() -> Size {
@@ -286,10 +303,24 @@ mod tests {
     }
 
     #[test]
-    fn the_notch_at_rest_is_about_two_hundred_px_wide_and_the_card_is_wider() {
-        assert_eq!(width_of(Mode::Rest), 200.0);
-        assert!(width_of(Mode::Strip) > width_of(Mode::Rest));
-        assert!(width_of(Mode::Expanded) > width_of(Mode::Strip));
+    fn the_capsule_at_rest_is_72_px_wide_compact_240_and_an_open_face_352() {
+        assert_eq!(width_of(Mode::Rest), 72.0);
+        assert_eq!(COMPACT_WIDTH, 240.0);
+        assert_eq!(FACE_WIDTH, 352.0);
+        assert!(width_of(Mode::Strip) > COMPACT_WIDTH);
+        assert!(width_of(Mode::Expanded) > FACE_WIDTH);
+    }
+
+    #[test]
+    fn the_compact_capsule_keeps_its_middle_72_px_empty() {
+        assert_eq!(compact_width(0, 0), 240.0);
+        assert_eq!(compact_width(78, 46), 240.0);
+        // A right end with more than its share pushes both out, so that the middle stays where it is and empty. A sign is
+        // 4 px in at the left end and 6 px in at the right one.
+        assert_eq!(compact_width(40, 120), 2.0 * 126.0 + 72.0);
+        // The left end is the song, whose title is cut instead: it does not widen the capsule.
+        assert_eq!(compact_width(85, 46), 240.0);
+        assert_eq!(compact_width(100, 0), 240.0);
     }
 
     #[test]
