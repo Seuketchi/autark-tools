@@ -23,7 +23,7 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
 | Display | `autark_common::backlight` for the level, logind's `Session.SetBrightness` to set it |
 | Sound | the bar's PipeWire source (`volume::source()`): the default output's level, and mute on its icon; the arrow at the slider opens a page to choose the output (`volume::outputs`) |
 | The strip | `mpris::hub()`: title, artist, cover (a local file), play/pause, next |
-| Look | `control/control.css`, installed after `bar.css`: black, white on it, rounded |
+| Look | `control/control.css`, installed after `bar.css`: rounded; black with white on it in Linen, the menu glass (`@glass_menu`) with `@text` in Frost |
 
 ## 3. Interactions
 
@@ -38,8 +38,10 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
 
 ## 4. Where we differ on purpose
 
-- **Our own look**, in the Island's style: a pure-black card, white text and glyphs in light and dark alike, rounded tiles, and
-  the accent for a lit badge. No Apple glyphs, fonts or artwork.
+- **Our own look**: rounded tiles and the accent for a lit badge, with no Apple glyphs, fonts or artwork. In Linen it is in
+  the Island's style, a pure-black card with white text and glyphs in light and dark alike. In Frost it is glass like the
+  bar's other surfaces, light or dark with the desktop, and every word on it is the main ink: it is nearly solid until
+  `window_blur` says the compositor blurs popups.
 - **No AirDrop**, and no row for it: there is nothing behind it on this desktop.
 - **Do Not Disturb** is the notification daemon's Focus, so it also holds back banners that are not critical.
 - **Dark mode writes the file** that Settings writes (`theme.toml`'s `theme` key, other keys and comments kept), and the

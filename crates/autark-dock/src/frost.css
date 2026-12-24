@@ -22,11 +22,16 @@ window.dock.frost .separator {
   background-color: alpha(@text, 0.20);
 }
 
-/* The tooltip: a small glass capsule. */
+/* The running dot's ring, in the other tone from the dot, so it shows on whatever the glass lets through. */
+window.dock.frost.dots .running .dot {
+  box-shadow: 0 0 0 1px @surface;
+}
+
+/* The tooltip: a small glass label. */
 tooltip.frost {
   padding: 4px 12px;
   border: none;
-  border-radius: var(--radius-capsule);
+  border-radius: 12px;
   background-color: @glass;
   box-shadow: inset 0 0 0 1px @glass_edge, 0 0 0 1px @glass_line;
   color: @text;

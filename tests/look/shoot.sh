@@ -1,7 +1,7 @@
 #!/bin/sh
 # A screenshot of one surface, in a private headless desktop.
 #
-#   tests/look/shoot.sh <surface> [light|dark|auto] writes tests/look/out/<surface>-<mode>.png, 1280x800
+#   tests/look/shoot.sh <surface> [light|dark|auto] writes tests/look/out/<surface>-<mode>.png, 1280x800 or SIZE
 #
 # Surfaces:
 #   wall            the wallpaper alone (the reference for measuring the bar's height)
@@ -23,6 +23,8 @@
 # Environment (see session.sh for the rest):
 #   LOOK=linen|frost     the look to draw (default: whatever theme.toml's default is)
 #   BLUR=0               no blur in the compositor
+#   SIZE=1440x900        the screen's size (default 1280x800)
+#   BLUR_INI=data/wayfire/blur.ini   blur as that [blur] section says, not everything (the default)
 #   ARGS='...'           words passed to the settings / app surface's binary (split on spaces, no quoting)
 #   APP=autark-files     the binary for the `app` surface; the shot waits for a view with that name
 #   FAKES='mpris agents rec'   stand-in services on the private bus before the surface starts, to give the Island something live:
@@ -54,7 +56,7 @@ LK_SOURCE=$0
 . "$here/session.sh"
 
 usage() {
-  sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -95,7 +97,8 @@ night_flip() {
 wf() { python3 -I "$here/wf.py" "$@"; }
 
 if [ "$surface" = blur ]; then
-  python3 -I "$here/measure.py" stripes "$LK_TMP/stripes.png"
+  screen=${SIZE:-1280x800}
+  python3 -I "$here/measure.py" stripes "$LK_TMP/stripes.png" --width "${screen%x*}" --height "${screen#*x}"
   printf 'wallpaper = "%s"\n' "$LK_TMP/stripes.png" >>"$XDG_CONFIG_HOME/autark/theme.toml"
 fi
 
@@ -333,5 +336,5 @@ fi
 mv "$file" "$out/$name.png"
 
 size=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$out/$name.png" 2>/dev/null || echo unknown)
-[ "$size" = 1280x800 ] || echo "shoot.sh: the screenshot is $size, not 1280x800 (Wayfire's headless output didn't take the mode)" >&2
+[ "$size" = "${SIZE:-1280x800}" ] || echo "shoot.sh: the screenshot is $size, not ${SIZE:-1280x800} (Wayfire's headless output didn't take the mode)" >&2
 echo "$out/$name.png ($size, $(($(date +%s) - start)) s)"

@@ -141,6 +141,7 @@ impl Contacts {
             .build();
         window.add_css_class("contacts");
         app::adopt(&window);
+        window.add_css_class("app-pane");
         let linen_header = gtk::HeaderBar::new();
         let new = gtk::Button::with_label("New contact");
         new.add_css_class("primary");
@@ -190,6 +191,8 @@ impl Contacts {
         let detail = gtk::Box::new(gtk::Orientation::Vertical, 4);
         detail.add_css_class("detail");
         detail.add_css_class("app-content");
+        detail.add_css_class("app-sheet");
+        detail.set_overflow(gtk::Overflow::Hidden);
         detail.set_hexpand(true);
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.append(&people);
@@ -726,5 +729,66 @@ impl Contacts {
                 });
             });
         });
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Contacts.PaneTest", include_str!("contacts.css"));
+        let me = Contacts::new(&app, Arc::new(Backend::default()));
+        me.window.present();
+        check::spin();
+        me.backend.hold(vec![backend::Book {
+            account: "work".to_owned(),
+            account_name: "Work".to_owned(),
+            url: "http://localhost/book".to_owned(),
+            name: "Contacts".to_owned(),
+            contacts: ["Ada Lovelace", "Grace Hopper"]
+                .map(|name| Stored {
+                    url: name.to_owned(),
+                    etag: String::new(),
+                    contact: autark_pim::vcard::Contact {
+                        name: name.to_owned(),
+                        emails: vec!["someone@example.org".to_owned()],
+                        ..Default::default()
+                    },
+                })
+                .to_vec(),
+        }]);
+        me.draw();
+        me.show_status("Two people");
+        check::spin();
+        let palette = theme::look().palette.clone();
+        let header = check::find(&me.window, "app-header");
+        let people = check::find(&me.window, "people");
+        check::pane(
+            &me.window,
+            &[me.detail.upcast_ref()],
+            &[&header, &people],
+            &palette.surface,
+        );
+        let seen = check::inks(&me.window);
+        for word in ["someone@example.org", "Two people", "L"] {
+            assert!(seen.contains(&word.to_owned()), "{word}: {seen:?}");
+        }
+        me.show_error(&["the server said no".to_owned()]);
+        check::spin();
+        check::inks(&me.window);
+        check::error_has_a_fill(&me.window, &me.status);
+
+        // The first line after its letter is a person.
+        let row = me.list.row_at_index(1).expect("a person");
+        me.list.select_row(Some(&row));
+        check::spin();
+        check::inks(&me.window);
+        check::ringed(&me.window, row.upcast_ref());
     }
 }

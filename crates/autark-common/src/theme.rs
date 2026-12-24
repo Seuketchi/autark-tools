@@ -8,6 +8,8 @@
 //! theme = "auto"        # "light", "dark", or "auto" (dark from sunset to sunrise, as night light works it out)
 //! look = "linen"        # linen, or frost: the macOS-like look
 //! blur = true           # Frost only: false makes every glass fill near-opaque, for a compositor that can't blur
+//! window_blur = false   # Frost only: true once the compositor blurs app windows and popups too (data/wayfire/blur.ini),
+//!                       # which lets the window frame and the menus be see-through
 //! controls = "dots"     # Frost only: "dots" (coloured, top left) or "quiet" (Linen's grey buttons, top right)
 //! accent = "sage"       # sage, blue, teal, plum, coral or stone
 //! wallpaper = "linen"   # linen, ridge, dusk, daylight, frost, or a picture's path (missing: the look's own)
@@ -56,6 +58,7 @@ struct RawTheme {
     #[serde(rename = "look")]
     design: Design,
     blur: bool,
+    window_blur: bool,
     controls: Controls,
     accent: Option<String>,
     wallpaper: Option<String>,
@@ -71,6 +74,7 @@ impl Default for RawTheme {
             theme: Mode::Light,
             design: Design::Linen,
             blur: true,
+            window_blur: false,
             controls: Controls::Dots,
             accent: None,
             wallpaper: None,
@@ -93,6 +97,7 @@ impl From<RawTheme> for Theme {
             theme: raw.theme,
             design: raw.design,
             blur: raw.blur,
+            window_blur: raw.window_blur,
             controls: raw.controls,
             accent: set(raw.accent).unwrap_or_else(|| accent.into()),
             wallpaper: set(raw.wallpaper).unwrap_or_else(|| wallpaper.into()),
@@ -114,6 +119,9 @@ pub struct Theme {
     pub design: Design,
     /// Whether the compositor blurs glass. Off makes Frost's glass fills near-opaque; Linen is unaffected.
     pub blur: bool,
+    /// Frost only: the compositor blurs app windows and popups too (`data/wayfire/blur.ini`), so the window frame and
+    /// the menus can be see-through. Off by default: unblurred, what is behind them would show sharp.
+    pub window_blur: bool,
     /// Frost's window buttons. Linen always has the quiet ones, whatever this says: see [`Theme::dots`].
     pub controls: Controls,
     pub accent: String,
@@ -158,7 +166,13 @@ impl Theme {
     pub fn palette(&self) -> Palette {
         match self.design {
             Design::Linen => Palette::linen(self.dark(), &self.accent, self.contrast),
-            Design::Frost => Palette::frost(self.dark(), &self.accent, self.contrast, self.blur),
+            Design::Frost => Palette::frost_with(
+                self.dark(),
+                &self.accent,
+                self.contrast,
+                self.blur,
+                self.window_blur,
+            ),
         }
     }
 
@@ -425,7 +439,8 @@ fn resolve_tokens(css: &str, palette: &Palette) -> String {
 
 /// Frost's window buttons as CSS for the `windowcontrols` matched by `controls`: three 12 px dots in
 /// `@dot_close`, `@dot_minimize` and `@dot_zoom`, going grey when the window isn't focused, each showing its glyph
-/// only while the pointer is over the group. It needs those three colours and `@text` defined. The dots are CSS
+/// only while the pointer is over the group, and each with a 1 px ring in `@text` inside its 12 px, which keeps its
+/// edge over any glass. It needs those three colours and `@text` defined. The dots are CSS
 /// circles with the icon theme's own symbolic glyphs; nothing is drawn from Apple's artwork.
 pub fn dots_css(controls: &str) -> String {
     format!(
@@ -440,7 +455,7 @@ pub fn dots_css(controls: &str) -> String {
   padding: 0;
   border: none;
   border-radius: 999px;
-  box-shadow: none;
+  box-shadow: inset 0 0 0 1px @text;
   background: none;
   color: alpha(#000000, 0.62);
 }}
@@ -519,7 +534,8 @@ fn set_ini(text: &str, keys: &[(&str, String)]) -> String {
 }
 
 /// Frost's accents, which are also Apple's accent row: name, light hex, dark hex, and the text on it. Blue is what
-/// controls measure as on a Mac today (`#007AFF`), a little off the HIG's 2025 `#0088FF`.
+/// controls measure as on a Mac today (`#007AFF`), a little off the HIG's 2025 `#0088FF`. Green is the design's own
+/// selected row, with near-black on its night shade.
 pub const FROST_ACCENTS: [(&str, &str, &str, &str); 9] = [
     ("blue", "#007AFF", "#0A84FF", "#FFFFFF"),
     ("purple", "#CB30E0", "#DB34F2", "#FFFFFF"),
@@ -527,7 +543,7 @@ pub const FROST_ACCENTS: [(&str, &str, &str, &str); 9] = [
     ("red", "#FF383C", "#FF4245", "#FFFFFF"),
     ("orange", "#FF8D28", "#FF9230", "#FFFFFF"),
     ("yellow", "#FFCC00", "#FFD600", "#1D1D1F"),
-    ("green", "#34C759", "#30D158", "#FFFFFF"),
+    ("green", "#2C6049", "#93CDB1", "#FFFFFF"),
     ("teal", "#00C3D0", "#00D2E0", "#FFFFFF"),
     ("graphite", "#8E8E93", "#8E8E93", "#FFFFFF"),
 ];
@@ -648,14 +664,15 @@ pub const MANOR: [(&str, &str, [&str; 4]); 20] = [
 ];
 
 /// The tokens before the Manor's.
-const SHARED: usize = 47;
+const SHARED: usize = 50;
 
 /// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
 ///
-/// Glass (`glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
-/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_app` is the fill under
-/// app text (sidebars, popovers, alerts, tooltips): app windows aren't blurred, so it is nearly opaque
+/// Glass (`bar`, `glass_thin`, `glass`, `glass_thick`) is the translucent fill of a panel the compositor blurs behind.
+/// Frost keeps every glass fill at alpha 0.26 or more, as a clearer one barely blurs. `glass_window` and `glass_menu`
+/// are an app's window frame and menus, nearly opaque until `window_blur` has them blurred; `glass_app` (alerts,
+/// tooltips, the sidebar of an app that is not a pane) is always nearly opaque
 /// (`frost_app_text_reads_over_unblurred_content`). Linen has the same tokens with its present, nearly opaque values,
 /// so shared CSS works in both looks.
 #[derive(Clone, Debug, PartialEq)]
@@ -690,14 +707,20 @@ pub struct Palette {
     pub good: String,
     /// The colour shadows are made from.
     pub shadow: String,
-    /// The menu bar and the dock.
+    /// The dock.
     pub glass_thin: String,
-    /// Drop-downs, Control Center, notifications, Spotlight, the switcher, the Island expanded.
+    /// The launcher's results, notifications, the small label and the switcher.
     pub glass: String,
-    /// Lock-screen cards, the OSD, notification cards, the polkit dialog.
+    /// Lock-screen cards, the OSD, the polkit dialog.
     pub glass_thick: String,
     /// Glass under an app's own text.
     pub glass_app: String,
+    /// The frame of a window that is one pane: its sidebar, toolbar and title bar.
+    pub glass_window: String,
+    /// Menus, popovers and Control Center.
+    pub glass_menu: String,
+    /// The caret and the rings on the Island's black.
+    pub island_accent: String,
     /// Grouped rows inside a glass panel.
     pub card_on_glass: String,
     /// A 1 px highlight just inside a glass edge.
@@ -806,6 +829,9 @@ impl Palette {
             glass: String::new(),
             glass_thick: String::new(),
             glass_app: String::new(),
+            glass_window: String::new(),
+            glass_menu: String::new(),
+            island_accent: String::new(),
             card_on_glass: String::new(),
             glass_edge: String::new(),
             glass_line: String::new(),
@@ -944,6 +970,9 @@ impl Palette {
         palette.glass = rgba(&palette.surface, 0.94);
         palette.glass_thick = rgba(&palette.sidebar, 0.94);
         palette.glass_app = palette.glass_thick.clone();
+        palette.glass_window = palette.glass_app.clone();
+        palette.glass_menu = palette.glass.clone();
+        palette.island_accent = palette.accent.clone();
         palette.card_on_glass = palette.raised.clone();
         palette.glass_edge = "transparent".into();
         palette.glass_line = rgba(&palette.text, 0.10);
@@ -951,7 +980,7 @@ impl Palette {
         palette.control_hover = rgba(&palette.text, 0.12);
         palette.track = rgba(&palette.text, 0.12);
         palette.selection_inactive = rgba(&palette.text, 0.08);
-        palette.legible_accent_text(dark);
+        palette.legible_accent_text(dark, None);
         palette.set_on_danger();
         if contrast {
             let (text2, text3, border, faint) = if dark {
@@ -967,8 +996,22 @@ impl Palette {
 
     /// Frost, light or dark, with an accent from [`FROST_ACCENTS`] (Linen's names work too; blue when unknown).
     /// With `blur` off, or `contrast` on, the glass fills are made near-opaque (alpha 0.94 and 0.92 at the least)
-    /// so text stays readable without the blur behind it.
+    /// so text stays readable without the blur behind it. The window frame and menus are near-opaque too, as with
+    /// `window_blur` off (see [`Palette::frost_with`]).
     pub fn frost(dark: bool, accent: &str, contrast: bool, blur: bool) -> Self {
+        Self::frost_with(dark, accent, contrast, blur, false)
+    }
+
+    /// [`Palette::frost`], saying whether the compositor blurs app windows and popups (`window_blur`). Only then,
+    /// with `blur` on and `contrast` off, are `glass_window` and `glass_menu` as see-through as the design draws
+    /// them; otherwise they are at least 0.94 solid by day and 0.95 by night.
+    pub fn frost_with(
+        dark: bool,
+        accent: &str,
+        contrast: bool,
+        blur: bool,
+        window_blur: bool,
+    ) -> Self {
         let accent = FROST_ALIASES
             .iter()
             .find(|(linen, _)| *linen == accent)
@@ -986,6 +1029,20 @@ impl Palette {
             0.0
         };
         let glass = |hex: &str, alpha: f64| rgba(hex, alpha.max(floor));
+        // Nothing but `window_blur` has an app's windows and popups blurred. 0.94 is not enough at night: what is behind
+        // would show at 1.24:1, over the 1.20 that keeps its words unreadable.
+        let pane_floor = match (blur && window_blur && !contrast, dark) {
+            (true, _) => 0.0,
+            (false, true) => 0.95,
+            (false, false) => 0.94,
+        };
+        let pane = |hex: &str, alpha: f64| rgba(hex, alpha.max(pane_floor));
+        // The night green is a mint, with the design's own near-black on it.
+        let on_accent = if name == "green" && dark {
+            "#0D1D17"
+        } else {
+            on_accent
+        };
         // The soft shade is mixed from the accent as drawn; the fill under white or dark text may be a shade deeper.
         let designed = if dark { dark_hex } else { light_hex };
         let (accent_hex, on_accent) = readable_fill(designed, on_accent);
@@ -997,81 +1054,90 @@ impl Palette {
             (_, true) => mix(dark_hex, "#FFFFFF", 0.74),
         };
         let mut palette = if dark {
-            let surface = "#2A2A2C";
-            let glass_thin = glass("#1E1E1E", 0.34);
+            let surface = "#151C27";
             Self {
-                ground: "#1E1E1E".into(),
+                ground: "#1B2330".into(),
                 surface: surface.into(),
-                sidebar: "#2C2C2E".into(),
-                border: "#3D3C3B".into(),
-                text: "#F5F5F7".into(),
-                text2: "#B3B3B7".into(),
+                sidebar: "#1B2330".into(),
+                border: "#2C3645".into(),
+                text: "#F1F4F5".into(),
+                text2: "#B9C4CF".into(),
                 text3: "#A5A5AA".into(),
-                heading: "#E5E5EA".into(),
+                heading: "#F1F4F5".into(),
                 faint: "#48484A".into(),
                 accent: accent_hex.clone(),
                 on_accent,
                 accent_soft: mix(designed, surface, 0.22),
                 accent_text,
                 wall: "#1C1C1E".into(),
-                bar: glass_thin.clone(),
-                raised: "#292929".into(),
+                bar: glass("#131E35", 0.65),
+                // No lighter than the sheet it lies on: a field on a card stands off it, and the hairline draws the card.
+                raised: "#161D29".into(),
                 danger: "#FF9597".into(),
                 warning: "#FF9230".into(),
                 good: "#30D158".into(),
                 shadow: "#000000".into(),
-                glass_thin,
-                glass: glass("#181818", 0.74),
+                glass_thin: glass("#2A4066", 0.28),
+                glass: glass("#1B2B4A", 0.71),
                 glass_thick: glass("#2C2C2E", 0.84),
-                glass_app: glass("#2B2B2D", 0.95),
-                card_on_glass: rgba("#FFFFFF", 0.07),
-                glass_edge: rgba("#FFFFFF", 0.10),
-                glass_line: rgba("#000000", 0.55),
-                control: "#3A3A3C".into(),
-                control_hover: "#444446".into(),
-                track: "#484847".into(),
-                selection_inactive: "#464646".into(),
+                glass_app: glass("#1B2330", 0.95),
+                glass_window: pane("#1B2B4A", 0.71),
+                glass_menu: pane("#1B2B4A", 0.71),
+                // Any more white and the night glass over a white wallpaper takes text under 4.5:1.
+                card_on_glass: rgba("#FFFFFF", 0.04),
+                glass_edge: rgba("#FFFFFF", 0.42),
+                glass_line: rgba("#000000", 0.24),
+                control: "#263041".into(),
+                control_hover: "#34415A".into(),
+                track: "#3C4860".into(),
+                selection_inactive: "#3A465C".into(),
                 ..Self::system(true)
             }
         } else {
-            let surface = "#FFFFFF";
-            let glass_thin = glass("#FFFFFF", 0.28);
+            let surface = "#FCFCFB";
             Self {
-                ground: "#ECECEC".into(),
+                ground: "#F2F4F3".into(),
                 surface: surface.into(),
-                sidebar: "#E8E8E8".into(),
-                border: "#D8D8D8".into(),
-                text: "#1D1D1F".into(),
-                text2: "#4F4F54".into(),
+                sidebar: "#F2F4F3".into(),
+                border: "#DDE2E0".into(),
+                text: "#17201D".into(),
+                text2: "#48554F".into(),
                 text3: "#5F5F63".into(),
-                heading: "#1D1D1F".into(),
+                // The main ink, a step darker: the Terminal writes in it over its sets' coloured backgrounds.
+                heading: "#151E1B".into(),
                 faint: "#C7C7CC".into(),
                 accent: accent_hex.clone(),
                 on_accent,
                 accent_soft: mix(designed, surface, 0.16),
                 accent_text,
                 wall: "#D9DEE6".into(),
-                bar: glass_thin.clone(),
+                bar: glass("#F7F9F9", 0.57),
                 raised: "#F5F5F7".into(),
                 danger: "#AB2528".into(),
                 warning: "#9B5600".into(),
                 good: "#1F7734".into(),
                 shadow: "#000000".into(),
-                glass_thin,
-                glass: glass("#F6F6F6", 0.72),
+                glass_thin: glass("#FFFFFF", 0.34),
+                glass: glass("#FAFBFB", 0.57),
                 glass_thick: glass("#ECECEC", 0.84),
                 glass_app: glass("#ECECEC", 0.95),
+                glass_window: pane("#F7F9F9", 0.57),
+                glass_menu: pane("#FAFBFB", 0.57),
                 card_on_glass: rgba("#FFFFFF", 0.55),
-                glass_edge: rgba("#FFFFFF", 0.55),
-                glass_line: rgba("#000000", 0.12),
-                control: rgba("#000000", 0.05),
-                control_hover: rgba("#000000", 0.09),
+                glass_edge: rgba("#FFFFFF", 0.90),
+                glass_line: rgba("#1C2A33", 0.12),
+                control: "#E9EDEB".into(),
+                // Opaque, so that a hovered button on the window glass over something black still reads.
+                control_hover: "#DDE2E0".into(),
                 track: "#D1D1D6".into(),
                 selection_inactive: "#DCDCDC".into(),
                 ..Self::system(false)
             }
         };
-        palette.legible_accent_text(dark);
+        palette.island_accent = "#93CDB1".into();
+        // By day the darkest thing accent words sit on is a notification's card, `surface` at 0.92, over black.
+        let card = mix(&palette.surface, "#000000", 0.92);
+        palette.legible_accent_text(dark, (!dark).then_some(card.as_str()));
         palette.set_on_danger();
         palette.set_manor(Design::Frost, dark);
         if contrast {
@@ -1100,7 +1166,7 @@ impl Palette {
     /// Moves `accent_text` toward black (light) or white (dark), a percent at a time, until it reads at 4.5:1 on
     /// every ground it can sit on and on `accent_soft`: the accent's own shade is only a start, and a light
     /// accent like yellow or green has no dark-enough shade of itself.
-    fn legible_accent_text(&mut self, dark: bool) {
+    fn legible_accent_text(&mut self, dark: bool, also: Option<&str>) {
         let grounds = [
             &self.ground,
             &self.surface,
@@ -1113,6 +1179,8 @@ impl Palette {
         let reads = |hex: &str| {
             grounds
                 .iter()
+                .map(|ground| ground.as_str())
+                .chain(also)
                 .all(|ground| contrast_ratio(hex, ground) >= 4.55)
         };
         self.accent_text = (0..=100)
@@ -1156,6 +1224,9 @@ impl Palette {
             ("glass", &self.glass),
             ("glass_thick", &self.glass_thick),
             ("glass_app", &self.glass_app),
+            ("glass_window", &self.glass_window),
+            ("glass_menu", &self.glass_menu),
+            ("island_accent", &self.island_accent),
             ("card_on_glass", &self.card_on_glass),
             ("glass_edge", &self.glass_edge),
             ("glass_line", &self.glass_line),
@@ -1212,7 +1283,7 @@ pub fn lengths(skin: Design) -> String {
             "10px",
             "6px",
             "24px",
-            "24px",
+            "32px",
             "0 10px 32px rgba(0, 0, 0, 0.25)",
             "0 22px 70px rgba(0, 0, 0, 0.35)",
         ),
@@ -1220,6 +1291,7 @@ pub fn lengths(skin: Design) -> String {
     format!(
         ":root {{
   --radius-window: {window};
+  --radius-sheet: 8px;
   --radius-panel: {panel};
   --radius-card: {card};
   --radius-control: {control};
@@ -1781,6 +1853,9 @@ mod tests {
             (theme.design, theme.blur, theme.controls),
             (Design::Linen, true, Controls::Dots)
         );
+        assert!(!theme.window_blur, "app glass is off until it is asked for");
+        let glass: Theme = toml::from_str("look = \"frost\"\nwindow_blur = true\n").unwrap();
+        assert!(glass.window_blur);
         assert!(!theme.dots(), "Linen keeps its grey buttons by default");
         let theme: Theme =
             toml::from_str("look = \"frost\"\nblur = false\ncontrols = \"quiet\"\n").unwrap();
@@ -1818,7 +1893,7 @@ mod tests {
             (said.accent.as_str(), said.font.as_str()),
             ("sage", "Geist")
         );
-        assert_eq!(said.palette().accent, "#34C759");
+        assert_eq!(said.palette().accent, "#2C6049");
         // An empty one is a missing one.
         let empty: Theme =
             toml::from_str("look = \"frost\"\naccent = \"\"\nfont = \" \"\n").unwrap();
@@ -1993,6 +2068,14 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ..Theme::default()
         };
         assert_eq!(frost.palette(), Palette::frost(false, "sage", false, true));
+        let glass = Theme {
+            window_blur: true,
+            ..frost.clone()
+        };
+        assert_eq!(
+            glass.palette(),
+            Palette::frost_with(false, "sage", false, true, true)
+        );
         let opaque = Theme {
             blur: false,
             ..frost
@@ -2005,23 +2088,23 @@ windowcontrols:not(.autark-controls) button.close:hover {
 
     #[test]
     fn frost_colours_follow_the_design() {
-        let light = Palette::frost(false, "blue", false, true);
-        let dark = Palette::frost(true, "blue", false, true);
+        let light = Palette::frost_with(false, "blue", false, true, true);
+        let dark = Palette::frost_with(true, "blue", false, true, true);
         for (name, want_light, want_dark) in [
-            ("ground", "#ECECEC", "#1E1E1E"),
-            ("surface", "#FFFFFF", "#2A2A2C"),
-            ("sidebar", "#E8E8E8", "#2C2C2E"),
-            ("border", "#D8D8D8", "#3D3C3B"),
-            ("text", "#1D1D1F", "#F5F5F7"),
-            ("text2", "#4F4F54", "#B3B3B7"),
+            ("ground", "#F2F4F3", "#1B2330"),
+            ("surface", "#FCFCFB", "#151C27"),
+            ("sidebar", "#F2F4F3", "#1B2330"),
+            ("border", "#DDE2E0", "#2C3645"),
+            ("text", "#17201D", "#F1F4F5"),
+            ("text2", "#48554F", "#B9C4CF"),
             ("text3", "#5F5F63", "#A5A5AA"),
-            ("heading", "#1D1D1F", "#E5E5EA"),
+            ("heading", "#151E1B", "#F1F4F5"),
             ("faint", "#C7C7CC", "#48484A"),
             ("accent", "#0071ED", "#0975E3"),
             ("on_accent", "#FFFFFF", "#FFFFFF"),
-            ("accent_text", "#0062CC", "#5DABFF"),
+            ("accent_text", "#0062CC", "#4DA3FF"),
             ("wall", "#D9DEE6", "#1C1C1E"),
-            ("raised", "#F5F5F7", "#292929"),
+            ("raised", "#F5F5F7", "#161D29"),
             ("danger", "#AB2528", "#FF9597"),
             ("on_danger", "#FFFFFF", "#1D1D1F"),
             ("warning", "#9B5600", "#FF9230"),
@@ -2029,14 +2112,24 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ("shadow", "#000000", "#000000"),
             (
                 "glass_thin",
-                "rgba(255, 255, 255, 0.28)",
-                "rgba(30, 30, 30, 0.34)",
+                "rgba(255, 255, 255, 0.34)",
+                "rgba(42, 64, 102, 0.28)",
             ),
-            ("bar", "rgba(255, 255, 255, 0.28)", "rgba(30, 30, 30, 0.34)"),
+            ("bar", "rgba(247, 249, 249, 0.57)", "rgba(19, 30, 53, 0.65)"),
             (
                 "glass",
-                "rgba(246, 246, 246, 0.72)",
-                "rgba(24, 24, 24, 0.74)",
+                "rgba(250, 251, 251, 0.57)",
+                "rgba(27, 43, 74, 0.71)",
+            ),
+            (
+                "glass_window",
+                "rgba(247, 249, 249, 0.57)",
+                "rgba(27, 43, 74, 0.71)",
+            ),
+            (
+                "glass_menu",
+                "rgba(250, 251, 251, 0.57)",
+                "rgba(27, 43, 74, 0.71)",
             ),
             (
                 "glass_thick",
@@ -2046,23 +2139,28 @@ windowcontrols:not(.autark-controls) button.close:hover {
             (
                 "glass_app",
                 "rgba(236, 236, 236, 0.95)",
-                "rgba(43, 43, 45, 0.95)",
+                "rgba(27, 35, 48, 0.95)",
             ),
             (
                 "card_on_glass",
                 "rgba(255, 255, 255, 0.55)",
-                "rgba(255, 255, 255, 0.07)",
+                "rgba(255, 255, 255, 0.04)",
             ),
             (
                 "glass_edge",
-                "rgba(255, 255, 255, 0.55)",
-                "rgba(255, 255, 255, 0.10)",
+                "rgba(255, 255, 255, 0.90)",
+                "rgba(255, 255, 255, 0.42)",
             ),
-            ("glass_line", "rgba(0, 0, 0, 0.12)", "rgba(0, 0, 0, 0.55)"),
-            ("control", "rgba(0, 0, 0, 0.05)", "#3A3A3C"),
-            ("control_hover", "rgba(0, 0, 0, 0.09)", "#444446"),
-            ("track", "#D1D1D6", "#484847"),
-            ("selection_inactive", "#DCDCDC", "#464646"),
+            (
+                "glass_line",
+                "rgba(28, 42, 51, 0.12)",
+                "rgba(0, 0, 0, 0.24)",
+            ),
+            ("island_accent", "#93CDB1", "#93CDB1"),
+            ("control", "#E9EDEB", "#263041"),
+            ("control_hover", "#DDE2E0", "#34415A"),
+            ("track", "#D1D1D6", "#3C4860"),
+            ("selection_inactive", "#DCDCDC", "#3A465C"),
             ("dot_close", "#EC6765", "#EC6765"),
             ("dot_minimize", "#F7CE46", "#F7CE46"),
             ("dot_zoom", "#65C466", "#65C466"),
@@ -2083,8 +2181,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
             assert_eq!(token(&dark, name), want_dark, "{name}, dark");
         }
         // The soft accent shade is mixed from the surface, as Linen does it.
-        assert_eq!(light.accent_soft, mix("#007AFF", "#FFFFFF", 0.16));
-        assert_eq!(dark.accent_soft, mix("#0A84FF", "#2A2A2C", 0.22));
+        assert_eq!(light.accent_soft, mix("#007AFF", "#FCFCFB", 0.16));
+        assert_eq!(dark.accent_soft, mix("#0A84FF", "#151C27", 0.22));
     }
 
     #[test]
@@ -2119,19 +2217,33 @@ windowcontrols:not(.autark-controls) button.close:hover {
 
     #[test]
     fn glass_blurs_only_when_translucent_enough() {
+        const SHELL: [&str; 4] = ["glass_thin", "glass", "glass_thick", "bar"];
+        const PANES: [&str; 2] = ["glass_window", "glass_menu"];
         for dark in [false, true] {
-            let glass = Palette::frost(dark, "blue", false, true);
-            for name in ["glass_thin", "glass", "glass_thick", "bar"] {
+            let glass = Palette::frost_with(dark, "blue", false, true, true);
+            for name in SHELL.iter().chain(&PANES) {
                 let alpha = alpha_of(token(&glass, name));
                 assert!(alpha >= 0.26, "{name} is {alpha}: too clear to blur well");
                 assert!(alpha < 0.9, "{name} is {alpha}: nothing to see through");
             }
             // No blur: near-opaque, so text stays readable. More contrast: at least 0.92.
-            let opaque = Palette::frost(dark, "blue", false, false);
-            let contrast = Palette::frost(dark, "blue", true, true);
-            for name in ["glass_thin", "glass", "glass_thick", "bar"] {
+            let opaque = Palette::frost_with(dark, "blue", false, false, true);
+            let contrast = Palette::frost_with(dark, "blue", true, true, true);
+            for name in SHELL {
                 assert_eq!(alpha_of(token(&opaque, name)), 0.94, "{name}");
                 assert!(alpha_of(token(&contrast, name)) >= 0.92, "{name}");
+            }
+            // The window frame and the menus stay near-solid unless app windows are blurred, the more so at night.
+            let off = Palette::frost(dark, "blue", false, true);
+            let floor = if dark { 0.95 } else { 0.94 };
+            for name in PANES {
+                for palette in [&off, &opaque, &contrast] {
+                    assert_eq!(alpha_of(token(palette, name)), floor, "{name}");
+                }
+            }
+            // ...and nothing else changes with that key.
+            for name in SHELL {
+                assert_eq!(token(&off, name), token(&glass, name), "{name}");
             }
             // The tint stays whatever the alpha.
             assert_eq!(
@@ -2173,8 +2285,36 @@ windowcontrols:not(.autark-controls) button.close:hover {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Nothing behind an app's glass is blurred, so it is checked bare, over the two ends of what can be there: black
-    /// and white. Any other content lies between them.
+    /// What sits on what in the app sheet is seen: a hovered or picked menu row on the menu's fill, as it is with
+    /// `window_blur` off, and at night a field on a card.
+    #[test]
+    fn a_hovered_menu_row_and_a_field_on_a_card_are_seen() {
+        let sheet = include_str!("app.css");
+        for rule in [
+            "popover.menu modelbutton:hover {\n  background-color: @control_hover;",
+            "dropdown popover listview row:hover,\ndropdown popover listview row:selected {\n  background-color: @control_hover;",
+        ] {
+            assert!(sheet.contains(rule), "no rule: {rule}");
+        }
+        for dark in [false, true] {
+            let p = Palette::frost(dark, "blue", false, true);
+            for under in [[0.0; 3], [255.0; 3]] {
+                let menu = painted(&p.glass_menu, under);
+                let got = ratio(painted(&p.control_hover, menu), menu);
+                assert!(
+                    got >= 1.1,
+                    "a hovered row is {got:.2}:1 on the menu (dark {dark})"
+                );
+            }
+        }
+        let night = Palette::frost(true, "blue", false, true);
+        let got = contrast_ratio(&night.control, &night.raised);
+        assert!(got >= 1.25, "a field on a card is {got:.2}:1");
+    }
+
+    /// App glass ships off: until `window_blur` says the compositor blurs app windows and popups, what is behind them
+    /// is sharp, so their fills are checked bare, over the two ends of what can be there: black and white. Any other
+    /// content lies between them. With it on the fills are the design's, and the main ink still reads over both.
     #[test]
     fn frost_app_text_reads_over_unblurred_content() {
         const BACKDROPS: [[f64; 3]; 2] = [[0.0; 3], [255.0; 3]];
@@ -2183,52 +2323,119 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert!(include_str!("app.css").contains(&format!(
             ".app-sidebar .app-section {{\n  color: alpha(@text, {LABEL});"
         )));
+        let reads = |p: &Palette, fill: [f64; 3], name: &str, case: &str| {
+            // Text bare, on a hovered row or button, and on a hovered menu row or a card.
+            for (what, ground) in [
+                ("", fill),
+                (" on a hovered row", painted(&p.control, fill)),
+                (" on a hovered button", painted(&p.control_hover, fill)),
+                (" on a card", painted(&p.card_on_glass, fill)),
+            ] {
+                for (ink, text) in [("text", &p.text), ("heading", &p.heading)] {
+                    let got = ratio(channels(text), ground);
+                    assert!(got >= 4.5, "{ink}{what} on {name} is {got:.2}:1 ({case})");
+                }
+            }
+        };
         for dark in [false, true] {
             for (accent, ..) in FROST_ACCENTS {
-                for (contrast, blur) in [(false, true), (true, true), (false, false), (true, false)]
-                {
-                    let p = Palette::frost(dark, accent, contrast, blur);
-                    let case = format!("dark {dark}, {accent}, contrast {contrast}, blur {blur}");
-                    let glass = BACKDROPS.map(|under| painted(&p.glass_app, under));
-                    // What is behind shows as no more than a faint texture: its own black and white text ends up
-                    // this close together. Text behind is read at a lower ratio on a light fill than on a dark one.
-                    let ghost = ratio(glass[0], glass[1]);
-                    let most = if dark { 1.20 } else { 1.15 };
-                    assert!(
-                        ghost <= most,
-                        "what is behind shows at {ghost:.2}:1 ({case})"
+                for (contrast, blur, window_blur) in [
+                    (false, true, false),
+                    (true, true, false),
+                    (false, false, false),
+                    (true, false, false),
+                    (true, true, true),
+                    (false, false, true),
+                    (true, false, true),
+                ] {
+                    let p = Palette::frost_with(dark, accent, contrast, blur, window_blur);
+                    let case = format!(
+                        "dark {dark}, {accent}, contrast {contrast}, blur {blur}, window_blur {window_blur}"
                     );
-                    for fill in glass {
-                        let label = painted(&rgba(&p.text, LABEL), fill);
-                        let hover = painted(&p.control, fill);
-                        let card = painted(&p.card_on_glass, fill);
-                        for (name, text, ground) in [
-                            ("text", &p.text, fill),
-                            ("heading", &p.heading, fill),
-                            ("text on a hovered row", &p.text, hover),
-                            ("text on a card", &p.text, card),
-                        ] {
-                            let got = ratio(channels(text), ground);
-                            assert!(got >= 4.5, "{name} is {got:.2}:1 ({case})");
+                    let floor = if dark { 0.95 } else { 0.94 };
+                    for name in ["glass_window", "glass_menu", "glass_app"] {
+                        let value = token(&p, name);
+                        assert!(alpha_of(value) >= floor, "{name} is {value} ({case})");
+                        let glass = BACKDROPS.map(|under| painted(value, under));
+                        // What is behind shows as no more than a faint texture: its own black and white text ends up
+                        // this close together. Text behind is read at a lower ratio on a light fill than on a dark one.
+                        let ghost = ratio(glass[0], glass[1]);
+                        let most = if dark { 1.20 } else { 1.15 };
+                        assert!(
+                            ghost <= most,
+                            "what is behind {name} shows at {ghost:.2}:1 ({case})"
+                        );
+                        for fill in glass {
+                            reads(&p, fill, name, &case);
+                            let got = ratio(painted(&rgba(&p.text, LABEL), fill), fill);
+                            assert!(got >= 4.5, "section label is {got:.2}:1 ({case})");
+                            // For the rows apps draw in it.
+                            let got = ratio(channels(&p.text2), fill);
+                            assert!(got >= 4.5, "text2 is {got:.2}:1 ({case})");
                         }
-                        let got = ratio(label, fill);
-                        assert!(got >= 4.5, "section label is {got:.2}:1 ({case})");
-                        // For the rows apps draw in it.
-                        let got = ratio(channels(&p.text2), fill);
-                        assert!(got >= 4.5, "text2 is {got:.2}:1 ({case})");
                     }
                     // The shell's thinner fills: their main text holds too, blurred or not.
                     for (name, shell) in [("glass", &p.glass), ("glass_thick", &p.glass_thick)] {
                         for under in BACKDROPS {
-                            let fill = painted(shell, under);
-                            for ground in [fill, painted(&p.card_on_glass, fill)] {
-                                let got = ratio(channels(&p.text), ground);
-                                assert!(got >= 4.5, "text on {name} is {got:.2}:1 ({case})");
-                            }
+                            reads(&p, painted(shell, under), name, &case);
                         }
                     }
                 }
+                let p = Palette::frost_with(dark, accent, false, true, true);
+                let case = format!("dark {dark}, {accent}, app glass on");
+                for (name, table) in [
+                    ("glass_window", if dark { 0.71 } else { 0.57 }),
+                    ("glass_menu", if dark { 0.71 } else { 0.57 }),
+                ] {
+                    let value = token(&p, name);
+                    assert_eq!(alpha_of(value), table, "{name} ({case})");
+                    for under in BACKDROPS {
+                        reads(&p, painted(value, under), name, &case);
+                    }
+                }
+                assert!(
+                    p.surface.starts_with('#'),
+                    "content is solid: {}",
+                    p.surface
+                );
             }
+        }
+    }
+
+    /// A notification card is `surface` at 0.92 and may lie over something black; the day's accent words are on it.
+    /// The day's heading is also the Terminal's text, which stands 3:1 off its sets' coloured backgrounds only if it is
+    /// no lighter than this.
+    #[test]
+    fn frost_accent_words_and_headings_are_dark_enough_by_day() {
+        for (name, ..) in FROST_ACCENTS {
+            let palette = Palette::frost(false, name, false, true);
+            let card = mix(&palette.surface, "#000000", 0.92);
+            let ratio = contrast_ratio(&palette.accent_text, &card);
+            assert!(
+                ratio >= 4.5,
+                "{name}: {} on {card} is {ratio:.2}",
+                palette.accent_text
+            );
+        }
+        let heading = Palette::frost(false, "blue", false, true).heading;
+        assert!(contrast_ratio(&heading, "#FFFFFF") >= contrast_ratio("#1D1D1F", "#FFFFFF"));
+    }
+
+    /// The accent the design draws selected rows in: a deep green with white words by day, a mint with near-black ones
+    /// by night.
+    #[test]
+    fn frost_green_is_the_designs_selected_row() {
+        for name in ["green", "sage"] {
+            let day = Palette::frost(false, name, false, true);
+            assert_eq!(
+                (day.accent.as_str(), day.on_accent.as_str()),
+                ("#2C6049", "#FFFFFF")
+            );
+            let night = Palette::frost(true, name, false, true);
+            assert_eq!(
+                (night.accent.as_str(), night.on_accent.as_str()),
+                ("#93CDB1", "#0D1D17")
+            );
         }
     }
 
@@ -2398,9 +2605,9 @@ windowcontrols:not(.autark-controls) button.close:hover {
     /// Light accents get dark text, not white; a nearly-readable one gets a deeper fill; the rest stay as they are.
     #[test]
     fn a_light_accent_gets_dark_text_and_a_pale_blue_a_deeper_fill() {
-        let green = Palette::frost(false, "green", false, true);
-        assert_eq!(green.accent, "#34C759", "the green is the green");
-        assert_eq!(green.on_accent, "#1D1D1F");
+        let yellow = Palette::frost(false, "yellow", false, true);
+        assert_eq!(yellow.accent, "#FFCC00", "the yellow is the yellow");
+        assert_eq!(yellow.on_accent, "#1D1D1F");
         let blue = Palette::frost(false, "blue", false, true);
         assert_eq!(blue.on_accent, "#FFFFFF");
         assert_ne!(blue.accent, "#007AFF", "a shade deeper for white text");
@@ -2494,6 +2701,17 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert_eq!(token(&light, "dot_close"), "#EC6765");
     }
 
+    /// Linen's app and shell surfaces look as they did when they move onto the pane tokens.
+    #[test]
+    fn linens_pane_tokens_are_its_own_fills() {
+        for dark in [false, true] {
+            let linen = Palette::linen(dark, "sage", false);
+            assert_eq!(token(&linen, "glass_window"), token(&linen, "glass_app"));
+            assert_eq!(token(&linen, "glass_menu"), token(&linen, "glass"));
+            assert_eq!(token(&linen, "island_accent"), linen.accent);
+        }
+    }
+
     #[test]
     fn the_manor_colours_read_on_their_cards_and_the_island_keeps_the_dark_ones() {
         let light = Palette::frost(false, "blue", false, true);
@@ -2568,14 +2786,14 @@ windowcontrols:not(.autark-controls) button.close:hover {
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 87);
+        assert_eq!(tokens.len(), 90);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), tokens.len());
         let css = palette.gtk_css();
         assert_eq!(css.lines().count(), tokens.len());
-        assert!(css.contains("@define-color glass rgba(24, 24, 24, 0.74);\n"));
+        assert!(css.contains("@define-color glass rgba(27, 43, 74, 0.71);\n"));
     }
 
     #[test]
@@ -2626,6 +2844,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "radius-control",
                 "radius-capsule",
                 "radius-dock",
+                "radius-sheet",
                 "space-1",
                 "space-6",
                 "bar-height",
@@ -2651,7 +2870,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert!(frost.contains("--radius-card: 10px;"));
         assert!(frost.contains("--radius-control: 6px;"));
         assert!(frost.contains("--radius-dock: 24px;"));
-        assert!(frost.contains("--bar-height: 24px;"));
+        assert!(frost.contains("--bar-height: 32px;"));
+        assert!(frost.contains("--radius-sheet: 8px;"));
         assert!(frost.contains("--row-height: 28px;"));
         assert!(frost.contains("--menu-row: 22px;"));
         assert!(frost.contains("--shadow-panel: 0 10px 32px rgba(0, 0, 0, 0.25);"));
