@@ -20,6 +20,8 @@ pub struct Shell {
     browse: gtk::Box,
     results: gtk::Box,
     pages: gtk::Stack,
+    /// The open pane's name over its sheet, under Frost.
+    heading: gtk::Label,
     /// Config files with a mistake in them, over the open pane.
     problems: gtk::Label,
     search: gtk::SearchEntry,
@@ -84,6 +86,7 @@ impl Shell {
         window.add_css_class("settings");
         // `autark-app` for the shared sheet, and `frost` and `dark` kept in step with the look.
         app::adopt(&window);
+        window.add_css_class("app-pane");
         window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
         let search = gtk::SearchEntry::builder()
@@ -153,12 +156,21 @@ impl Shell {
         problems.add_css_class("error");
         problems.add_css_class("config-problems");
         let open = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        open.add_css_class("app-sheet");
+        open.set_overflow(gtk::Overflow::Hidden);
         open.append(&problems);
         open.append(&pages);
+        // Frost's name of the open pane, on the glass over its sheet; Linen shows the pane's own title.
+        let heading = gtk::Label::builder().xalign(0.0).build();
+        heading.add_css_class("pane-title");
+        heading.add_css_class("pane-head");
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.append(&heading);
+        column.append(&open);
         let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         main.append(&side);
         let content = gtk::WindowHandle::builder()
-            .child(&open)
+            .child(&column)
             .hexpand(true)
             .build();
         content.add_css_class("content");
@@ -172,7 +184,10 @@ impl Shell {
         over.add_overlay(&controls);
         window.set_child(Some(&over));
         let restyle = {
+            let (heading, pages) = (heading.clone(), pages.clone());
             move |look: &Look| {
+                heading.set_visible(is_frost(look));
+                show_titles(pages.upcast_ref(), !is_frost(look));
                 dots_gap.set_visible(look.theme.dots());
                 let (top, start, end) = controls_margins(look.theme.dots());
                 controls.set_margin_top(top);
@@ -196,6 +211,7 @@ impl Shell {
             browse,
             results,
             pages,
+            heading,
             problems,
             search,
             side: side_list,
@@ -321,8 +337,11 @@ impl Shell {
             }
         }
         if self.pages.child_by_name(pane.id).is_none() {
-            self.pages.add_named(&panes::build(pane.id), Some(pane.id));
+            let page = panes::build(pane.id);
+            show_titles(&page, !is_frost(&theme::look()));
+            self.pages.add_named(&page, Some(pane.id));
         }
+        self.heading.set_label(pane.label);
         self.pages.set_visible_child_name(pane.id);
         for (other, button) in &self.nav {
             if *other == pane.id {
@@ -391,6 +410,25 @@ impl Shell {
             label.add_css_class("search-note");
             self.results.append(&label);
         }
+    }
+}
+
+/// Shows or hides the titles of the pages under `widget`, with their column when it holds nothing else: under Frost
+/// the open pane's name is over the sheet instead.
+fn show_titles(widget: &gtk::Widget, shown: bool) {
+    if widget.has_css_class("pane-title") {
+        widget.set_visible(shown);
+        if let Some(column) = widget.parent()
+            && column.first_child() == column.last_child()
+        {
+            column.set_visible(shown);
+        }
+        return;
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        show_titles(&next, shown);
+        child = next.next_sibling();
     }
 }
 
@@ -678,6 +716,34 @@ mod tests {
         true
     }
 
+    /// A popup of Frost's is the shared sheet's menu glass: Settings fills popovers for Linen only.
+    #[test]
+    fn settings_fills_its_popovers_under_linen_only() {
+        let mut rest = include_str!("settings.css");
+        let mut plain = String::new();
+        while let Some(at) = rest.find("/*") {
+            plain.push_str(&rest[..at]);
+            rest = rest[at..].split_once("*/").map_or("", |(_, after)| after);
+        }
+        plain.push_str(rest);
+        let mut filled = 0;
+        for (selectors, body) in plain.split('}').filter_map(|rule| rule.split_once('{')) {
+            if !body.contains("background") {
+                continue;
+            }
+            for selector in selectors.split(',').map(str::trim) {
+                if selector.contains("popover") && selector.contains("> contents") {
+                    assert!(
+                        selector.starts_with("window.settings:not(.frost) "),
+                        "{selector}"
+                    );
+                    filled += 1;
+                }
+            }
+        }
+        assert!(filled > 0, "Linen's popups are still filled");
+    }
+
     /// A page of rows, `names` in order, each followed by room to scroll.
     fn rows_page(names: &[&str]) -> (gtk::ScrolledWindow, gtk::Box) {
         let (page, column) = ui::page();
@@ -767,6 +833,160 @@ mod tests {
                 .as_deref(),
             Some("Dark mode")
         );
+    }
+
+    /// Every widget under `root`, itself first.
+    fn all(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(all(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    fn colour_is(widget: &gtk::Widget, hex: &str) -> bool {
+        let (got, want) = (widget.color(), gdk::RGBA::parse(hex).unwrap());
+        [
+            (got.red(), want.red()),
+            (got.green(), want.green()),
+            (got.blue(), want.blue()),
+            (got.alpha(), want.alpha()),
+        ]
+        .iter()
+        .all(|(got, want)| (got - want).abs() < 0.01)
+    }
+
+    /// Frost's window is one pane: the sidebar and the open pane's title on the glass, the pane on the sheet. Run like
+    /// `the_open_pane_is_in_view_and_panes_are_built_again`.
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn frosts_window_is_one_pane_with_the_pane_on_a_sheet() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        let config = std::path::Path::new(&home).join(".config/autark");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("theme.toml"),
+            "look = \"frost\"\ntheme = \"light\"\n",
+        )
+        .unwrap();
+        gtk::init().expect("a display");
+        crate::load_css();
+        let app = gtk::Application::builder()
+            .application_id("org.autark.SettingsTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).expect("register");
+        let shell = Shell::new(&app);
+        shell.window.set_default_size(960, 700);
+        shell.window.present();
+        shell.show("appearance");
+        spin(600);
+        assert!(shell.window.has_css_class("app-pane"));
+
+        let widgets = all(shell.window.upcast_ref());
+        let sheet = widgets
+            .iter()
+            .find(|widget| widget.has_css_class("app-sheet"))
+            .expect("a sheet");
+        assert_eq!(
+            sheet.overflow(),
+            gtk::Overflow::Hidden,
+            "the pane keeps to the corners"
+        );
+        assert!(shell.pages.is_ancestor(sheet));
+        assert!(!shell.side.is_ancestor(sheet));
+        // The pane's name is on the glass over the sheet, once.
+        let titles = || -> Vec<(String, bool)> {
+            all(shell.window.upcast_ref())
+                .iter()
+                .filter(|widget| widget.has_css_class("pane-title") && widget.is_mapped())
+                .filter_map(|widget| {
+                    let label = widget.downcast_ref::<gtk::Label>()?;
+                    Some((label.text().to_string(), widget.is_ancestor(sheet)))
+                })
+                .collect()
+        };
+        assert_eq!(titles(), [("Appearance".to_owned(), false)]);
+        shell.show("dock");
+        spin(600);
+        assert_eq!(titles(), [("Desktop & Dock".to_owned(), false)]);
+        // A title with nothing under it leaves no gap in the pane; one with a note keeps the note.
+        let title_column = |pane: &str| {
+            let page = shell.pages.child_by_name(pane).expect(pane);
+            all(&page)
+                .into_iter()
+                .find(|widget| widget.has_css_class("pane-title"))
+                .and_then(|title| title.parent())
+                .expect("a title")
+        };
+        assert!(!title_column("dock").is_visible());
+        shell.show("terminal");
+        spin(600);
+        assert!(title_column("terminal").is_visible());
+        shell.show("dock");
+        spin(600);
+
+        // What is on the glass is in the main ink, or on the accent where picked: never a grey. With the groups'
+        // headings, then with a search's results, then with none.
+        let inks = |expected: &str| {
+            let look = theme::look();
+            let palette = &look.palette;
+            let mut checked = Vec::new();
+            for widget in all(shell.window.upcast_ref()) {
+                let Some(label) = widget.downcast_ref::<gtk::Label>() else {
+                    continue;
+                };
+                if !widget.is_mapped()
+                    || widget.is_ancestor(sheet)
+                    || widget.ancestor(gtk::SearchEntry::static_type()).is_some()
+                {
+                    continue;
+                }
+                let picked = std::iter::successors(Some(widget.clone()), |w| w.parent())
+                    .any(|w| w.has_css_class("current"));
+                let want = if picked {
+                    &palette.on_accent
+                } else {
+                    &palette.text
+                };
+                assert!(
+                    colour_is(&widget, want),
+                    "{:?} is {}, not {want}",
+                    label.text(),
+                    widget.color()
+                );
+                checked.push(label.text().to_string());
+            }
+            assert!(
+                checked.iter().any(|seen| seen == expected),
+                "{expected}: {checked:?}"
+            );
+        };
+        inks("System");
+        shell.search.set_text("dark");
+        spin(600);
+        inks("Appearance");
+        shell.search.set_text("qqqqqq");
+        spin(600);
+        inks("No settings match.");
+
+        // Linen keeps its window: no title over the pane, the pane's own shown.
+        shell.search.set_text("");
+        std::fs::write(
+            config.join("theme.toml"),
+            "look = \"linen\"\ntheme = \"light\"\n",
+        )
+        .unwrap();
+        until(5000, || !shell.window.has_css_class("frost"));
+        spin(300);
+        assert_eq!(titles(), [("Desktop & Dock".to_owned(), true)]);
+        shell.window.close();
     }
 
     /// V5 and S22 in the real window: the open pane is in view in the sidebar, and a pane opened from another is

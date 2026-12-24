@@ -221,8 +221,9 @@ dropdown.choice > button {
   background-color: @surface;
 }
 
-dropdown.choice popover > contents,
-popover.menu > contents {
+/* Linen's popups; Frost's are the shared sheet's menu glass. */
+window.settings:not(.frost) dropdown.choice popover > contents,
+window.settings:not(.frost) popover.menu > contents {
   background-color: @surface;
   color: @text;
   border: 1px solid alpha(@text, 0.10);
@@ -502,4 +503,34 @@ window.settings.frost button.small {
 
 window.settings.frost .app-segmented button {
   min-height: 26px;
+}
+
+/* One pane: the window is the glass (the shared sheet's `app-pane`), the sidebar and the open pane's name on it, the
+   pane on the solid sheet. What stays on the glass is written in the main ink. */
+
+window.settings.frost.app-pane .app-content {
+  background: none;
+}
+
+window.settings.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2) 0;
+}
+
+/* The app header's height, so the name lines up with the dots; inset as the pane's own content. */
+window.settings.frost .pane-head {
+  min-height: 52px;
+  padding: 0 40px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+window.settings.frost.app-pane .sidebar .nav-heading,
+window.settings.frost.app-pane .sidebar .search-note,
+window.settings.frost.app-pane .sidebar button.result .pane-name {
+  color: @text;
+}
+
+/* Under the name, not under the window buttons. */
+window.settings.frost.app-pane .config-problems {
+  margin-top: var(--space-4);
 }
