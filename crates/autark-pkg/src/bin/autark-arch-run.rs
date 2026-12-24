@@ -79,7 +79,8 @@ fn run() -> Result<i32, String> {
 
     let mut sandbox = Command::new("/usr/bin/env");
     sandbox.args(["--ignore-signal=HUP,INT,QUIT,TERM", "bwrap"]);
-    sandbox.args(["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
+    // The tool goes when this process does, however it goes.
+    sandbox.args(["--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
     sandbox.args(["--cap-drop", "ALL", "--tmpfs", "/"]);
     for dir in ["usr", "var"] {
         sandbox.arg("--ro-bind").arg(arch.join(dir)).arg(Path::new("/").join(dir));

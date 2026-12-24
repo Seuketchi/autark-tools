@@ -772,35 +772,38 @@ fn the_record_is_written_before_the_wrappers() {
     assert!(system.wrapper("jq").exists());
 }
 
-/// pacman stopped half way leaves a root nothing repairs by itself.
+/// pacman stopped half way leaves a root nothing repairs by itself. Ctrl-C, a closing terminal and `kill` of the group.
 #[test]
-fn ctrl_c_waits_while_the_private_root_is_being_changed() {
+fn interrupts_wait_while_the_private_root_is_being_changed() {
     use std::os::unix::process::CommandExt;
-    let system = System::new("ctrl-c");
-    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
-    put(&system.dir.join("slow"), "", 0o644);
-    let child = Command::new("env")
-        .arg("--default-signal=INT,QUIT")
-        .arg(env!("CARGO_BIN_EXE_autark-pkg"))
-        .arg("--root")
-        .arg(&system.root)
-        .arg("--recipes")
-        .arg(system.dir.join("recipes"))
-        .args(["-y", "install", "jq"])
-        .env("PATH", path_with(&system.dir.join("bin")))
-        .env("FAKE", &system.dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    wait_for(&system.dir.join("applying"));
-    let sent = Command::new("kill").args(["-INT", "--", &format!("-{}", child.id())]).status().unwrap();
-    assert!(sent.success());
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{:?}: {}", out.status, text(&out));
-    assert!(system.wrapper("jq").exists());
+    for signal in ["INT", "HUP", "TERM"] {
+        let system = System::new(&format!("apply-{signal}"));
+        system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+        put(&system.dir.join("slow"), "", 0o644);
+        let child = Command::new("env")
+            .arg("--default-signal=INT,QUIT,HUP,TERM")
+            .arg(env!("CARGO_BIN_EXE_autark-pkg"))
+            .arg("--root")
+            .arg(&system.root)
+            .arg("--recipes")
+            .arg(system.dir.join("recipes"))
+            .args(["-y", "install", "jq"])
+            .env("PATH", path_with(&system.dir.join("bin")))
+            .env("FAKE", &system.dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        wait_for(&system.dir.join("applying"));
+        let group = format!("-{}", child.id());
+        let sent = Command::new("kill").args([&format!("-{signal}"), "--", &group]).status().unwrap();
+        assert!(sent.success());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{signal}: {:?}: {}", out.status, text(&out));
+        assert!(system.wrapper("jq").exists(), "{signal}");
+    }
 }
 
 /// A desktop app needs a display, a launcher and its own sandbox: not what a wrapper gives.
@@ -857,7 +860,7 @@ fn a_tool_runs_in_the_private_root_with_home_the_network_and_no_privileges() {
     assert!(!asked.contains("--unshare-net"), "the tool has the network: {asked}");
     assert_eq!(asked.matches("--bind ").count(), 1, "only home is writable: {asked}");
     assert!(!asked.contains("--new-session"), "Ctrl-C must reach the tool: {asked}");
-    assert!(!asked.contains("--die-with-parent"), "a closing terminal must not kill a tool under nohup: {asked}");
+    assert!(asked.contains("--die-with-parent "), "the tool must not outlive autark-arch-run: {asked}");
 }
 
 #[test]

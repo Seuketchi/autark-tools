@@ -705,7 +705,7 @@ impl<'a> Root<'a> {
         std::fs::set_permissions(&self.dir, Permissions::from_mode(mode)).ctx(&self.dir)
     }
 
-    /// Changes the root, with no network and no Ctrl-C. Until the setuid bits a package or a script left are gone,
+    /// Changes the root, with no network and no interrupt. Until the setuid bits a package or a script left are gone,
     /// and whatever others could write, only the owner can get into the root; if that fails it stays closed. That does
     /// not put out a process already inside (see the top of this file).
     fn apply(&self, args: &[&str]) -> Result<()> {
@@ -728,11 +728,11 @@ impl<'a> Root<'a> {
     }
 }
 
-/// Ctrl-C waits while pacman changes the root: stopped half way, it leaves it half changed. bubblewrap, started
-/// meanwhile, ignores it too.
-struct Uninterrupted([libc::sighandler_t; 2]);
+/// Ctrl-C, a closing terminal and `kill` wait while pacman changes the root: stopped half way, it leaves it half
+/// changed. bubblewrap, started meanwhile, ignores them too.
+struct Uninterrupted([libc::sighandler_t; 4]);
 
-const INTERRUPTS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+const INTERRUPTS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
 
 impl Uninterrupted {
     fn new() -> Self {
