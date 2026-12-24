@@ -903,13 +903,19 @@ window.notes.frost .switcher button.result {
   background: none;
 }
 
-window.notes.frost .switcher button.result.selected {
-  background-color: @card_on_glass;
-}
-
 window.notes.frost .switcher .folder-name {
   font-size: 12px;
   color: @text2;
+}
+
+/* The picked row is filled with the accent, as the current row is in the window's lists. */
+window.notes.frost .switcher button.result.selected {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.frost .switcher button.result.selected .folder-name {
+  color: @on_accent;
 }
 
 /* A single file opened on its own (`autark-notes <file>`) */
@@ -1024,7 +1030,8 @@ window.notes.frost.app-pane .toolbar .path {
    there, in the ink that reads on the fill. */
 window.notes.frost button.folder.current:focus-visible,
 window.notes.frost button.note.current:focus-visible,
-window.notes.frost button.tag.current:focus-visible {
+window.notes.frost button.tag.current:focus-visible,
+window.notes.frost .switcher button.result.selected:focus-visible {
   outline: 2px solid @on_accent;
   outline-offset: -4px;
 }

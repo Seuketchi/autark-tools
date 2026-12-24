@@ -2265,6 +2265,7 @@ mod pane {
         let root = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("vault");
         std::fs::create_dir_all(root.join("Projects")).unwrap();
         std::fs::write(root.join("Projects/Plan.md"), "# Plan\n\n#work\n").unwrap();
+        std::fs::write(root.join("Projects/Later.md"), "# Later\n").unwrap();
         let notes = Notes::new(&app, &root);
         notes.recovery.replace(root.join(".recovery"));
         notes.window.present();
@@ -2302,6 +2303,9 @@ mod pane {
         notes.switcher.show(&notes.vault.borrow());
         check::spin();
         check::reads_over_solid(&notes.window, &notes.switcher.widget, "folder-name");
+        let picked = check::find(&notes.switcher.widget, "selected");
+        check::picked(&notes.window, &picked);
+        check::ringed(&notes.window, &picked);
 
         let file = crate::file::open(&app, &root.join("Projects/Plan.md")).expect("the file");
         file.present();

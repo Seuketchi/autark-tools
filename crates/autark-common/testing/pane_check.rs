@@ -90,6 +90,12 @@ fn pixel(of: &gtk::Widget, widget: &gtk::Widget, x: f32, y: f32) -> [u8; 3] {
     [pixels[at + 2], pixels[at + 1], pixels[at]]
 }
 
+fn hex(colour: gdk::RGBA) -> String {
+    let [red, green, blue] = [colour.red(), colour.green(), colour.blue()]
+        .map(|channel| (channel * 255.0).round() as u8);
+    format!("#{red:02X}{green:02X}{blue:02X}")
+}
+
 /// `hex` or `rgba(…)` as it is stored over nothing: its channels times its alpha.
 fn over_nothing(colour: &str) -> [f32; 3] {
     let colour = gdk::RGBA::parse(colour).unwrap();
@@ -195,15 +201,27 @@ pub fn reads_over_solid(
         let row = label.parent().expect("a row");
         let under = pixel(window, &row, 0.0, 0.0);
         let under = format!("#{:02X}{:02X}{:02X}", under[0], under[1], under[2]);
-        let ink = label.color();
-        let ink = format!(
-            "#{:02X}{:02X}{:02X}",
-            (ink.red() * 255.0).round() as u8,
-            (ink.green() * 255.0).round() as u8,
-            (ink.blue() * 255.0).round() as u8
-        );
+        let ink = hex(label.color());
         let ratio = theme::contrast_ratio(&ink, &under);
         assert!(ratio >= 4.5, "{ink} on {under} is {ratio:.2}:1");
+    }
+}
+
+/// That `row`, the one picked in a panel, is told from the panel by its fill at 3:1, and its words read on that fill.
+pub fn picked(window: &impl IsA<gtk::Widget>, row: &gtk::Widget) {
+    let window = window.upcast_ref::<gtk::Widget>();
+    let bounds = row.compute_bounds(window).expect("a place");
+    let at = |x: f32| {
+        let got = pixel(window, window, x, bounds.y() + bounds.height() / 2.0);
+        format!("#{:02X}{:02X}{:02X}", got[0], got[1], got[2])
+    };
+    let (fill, ground) = (at(bounds.x() + 3.0), at(bounds.x() - 4.0));
+    let ratio = theme::contrast_ratio(&fill, &ground);
+    assert!(ratio >= 3.0, "picked {fill} on {ground} is {ratio:.2}:1");
+    for label in all(row).iter().filter(|widget| widget.is::<gtk::Label>()) {
+        let ink = hex(label.color());
+        let ratio = theme::contrast_ratio(&ink, &fill);
+        assert!(ratio >= 4.5, "{ink} on {fill} is {ratio:.2}:1");
     }
 }
 
