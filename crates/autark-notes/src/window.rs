@@ -96,6 +96,7 @@ impl Notes {
             .build();
         window.add_css_class("notes");
         sheet::adopt(&window);
+        window.add_css_class("app-pane");
         window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
         let vault_label = gtk::Label::builder()
@@ -161,7 +162,12 @@ impl Notes {
         list_pane.add_css_class("list-pane");
         list_pane.set_size_request(300, -1);
         list_pane.append(&gtk::WindowHandle::builder().child(&list_header).build());
-        list_pane.append(&list_scroller);
+        // The list and the note meet as one sheet under their headers, which are on the window's glass.
+        let list_sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list_sheet.add_css_class("app-sheet");
+        list_sheet.set_overflow(gtk::Overflow::Hidden);
+        list_sheet.append(&list_scroller);
+        list_pane.append(&list_sheet);
 
         let path = gtk::Label::builder()
             .xalign(0.0)
@@ -298,9 +304,13 @@ impl Notes {
         main.add_css_class("main");
         main.set_hexpand(true);
         main.append(&gtk::WindowHandle::builder().child(&toolbar).build());
-        main.append(&tab_strip);
-        main.append(&alert);
-        main.append(&stack);
+        let main_sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        main_sheet.add_css_class("app-sheet");
+        main_sheet.set_overflow(gtk::Overflow::Hidden);
+        main_sheet.append(&tab_strip);
+        main_sheet.append(&alert);
+        main_sheet.append(&stack);
+        main.append(&main_sheet);
 
         let root_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root_box.append(&sidebar);
@@ -2238,5 +2248,71 @@ mod widgets {
         assert!(notes.save());
         assert_ne!(notes.folders.first_child(), folders);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Frost's window is one pane: the folders and the two headers on the glass, the list and the note on the sheet.
+/// Needs a display and a throwaway HOME (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Notes.PaneTest", include_str!("notes.css"));
+        let root = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("vault");
+        std::fs::create_dir_all(root.join("Projects")).unwrap();
+        std::fs::write(root.join("Projects/Plan.md"), "# Plan\n\n#work\n").unwrap();
+        let notes = Notes::new(&app, &root);
+        notes.recovery.replace(root.join(".recovery"));
+        notes.window.present();
+        notes.open("Projects/Plan.md");
+        check::spin();
+        let palette = theme::look().palette.clone();
+        check::pane(
+            &notes.window,
+            &[notes.list.upcast_ref(), notes.stack.upcast_ref()],
+            &[
+                notes.sidebar.upcast_ref(),
+                &check::find(&notes.window, "list-header"),
+                notes.toolbar.upcast_ref(),
+            ],
+            &palette.surface,
+        );
+        let seen = check::inks(&notes.window);
+        for word in ["Projects", "#work", "TAGS"] {
+            assert!(seen.contains(&word.to_owned()), "{word}: {seen:?}");
+        }
+
+        for class in ["folder", "note", "tag"] {
+            let row = check::all(notes.window.upcast_ref())
+                .into_iter()
+                .find(|widget| {
+                    widget.is::<gtk::Button>() && widget.has_css_class(class) && widget.is_mapped()
+                })
+                .unwrap_or_else(|| panic!("a {class}"));
+            row.add_css_class("current");
+            check::ringed(&notes.window, &row);
+        }
+
+        // The quick switcher floats over the sheet, where the compositor cannot blur: its fill is solid, and its
+        // folder names read on it, picked or not.
+        notes.switcher.show(&notes.vault.borrow());
+        check::spin();
+        check::reads_over_solid(&notes.window, &notes.switcher.widget, "folder-name");
+
+        let file = crate::file::open(&app, &root.join("Projects/Plan.md")).expect("the file");
+        file.present();
+        check::spin();
+        let header = check::find(&file, "app-header");
+        check::pane(
+            &file,
+            &[&check::find(&file, "code")],
+            &[&header],
+            &palette.surface,
+        );
+        check::inks(&file);
     }
 }

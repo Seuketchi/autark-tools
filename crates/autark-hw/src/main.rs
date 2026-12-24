@@ -6,6 +6,9 @@
 //!   autark-hw watch     stays running, and says when hardware that needs attention appears
 
 mod gui;
+#[cfg(test)]
+#[path = "../../autark-archive/src/pane_check.rs"]
+mod pane_check;
 mod watch;
 
 use autark_hw::aliases;

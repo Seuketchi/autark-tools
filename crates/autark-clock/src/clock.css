@@ -286,3 +286,9 @@ window.clock.frost spinbutton.digits > button {
 window.clock.frost spinbutton.digits > button:hover {
   background-color: @control_hover;
 }
+
+/* One pane: the header on the window's glass, the pages on the sheet under it. */
+
+window.clock.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}

@@ -5,6 +5,8 @@
 //! and a `cancel` line on its input stops it, leaving nothing half made.
 
 mod archive;
+#[cfg(test)]
+mod pane_check;
 mod window;
 
 use std::ffi::OsString;

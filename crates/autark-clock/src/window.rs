@@ -150,6 +150,7 @@ impl Clock {
             .build();
         window.add_css_class("clock");
         autark_common::app::adopt(&window);
+        window.add_css_class("app-pane");
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("autark-clock"));
 
         // Pages and the tabs that choose between them.
@@ -338,6 +339,8 @@ impl Clock {
         stack.add_named(&watch_page, Some("stopwatch"));
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.add_css_class("app-content");
+        content.add_css_class("app-sheet");
+        content.set_overflow(gtk::Overflow::Hidden);
         content.append(&stack);
         window.set_child(Some(&content));
 
@@ -1070,5 +1073,32 @@ mod tests {
         );
         assert_eq!(days_text(&days(&["Sun", "Sat"])), "Weekends");
         assert_eq!(days_text(&days(&["Wed", "Mon"])), "Mon, Wed");
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Clock.PaneTest", include_str!("clock.css"));
+        let clock = Clock::new(&app);
+        clock.window.present();
+        check::spin();
+        let palette = autark_common::theme::look().palette.clone();
+        let header = check::find(&clock.window, "app-header");
+        check::pane(
+            &clock.window,
+            &[clock.stack.upcast_ref()],
+            &[&header],
+            &palette.surface,
+        );
+        let seen = check::inks(&clock.window);
+        assert!(seen.contains(&"Stopwatch".to_owned()), "{seen:?}");
     }
 }

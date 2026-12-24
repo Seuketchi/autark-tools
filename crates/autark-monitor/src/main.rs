@@ -3,6 +3,9 @@
 //! the force-quit dialog, and `--quit-apps` the Quit apps list, `--tab ports` opens on a tab; the compositor binds Ctrl+Alt+Esc to it.
 
 mod force_quit;
+#[cfg(test)]
+#[path = "../../autark-archive/src/pane_check.rs"]
+mod pane_check;
 mod ports;
 mod quit_apps;
 mod stats;

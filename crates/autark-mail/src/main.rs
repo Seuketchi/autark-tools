@@ -8,6 +8,11 @@ mod backend;
 mod compose;
 mod drafts;
 mod logic;
+#[cfg(test)]
+#[path = "../../autark-archive/src/pane_check.rs"]
+mod pane_check;
+#[cfg(test)]
+mod pane_test;
 mod service;
 mod window;
 
