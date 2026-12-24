@@ -1100,5 +1100,49 @@ mod pane {
         );
         let seen = check::inks(&clock.window);
         assert!(seen.contains(&"Stopwatch".to_owned()), "{seen:?}");
+
+        // The keyboard shows on every button filled with the accent: a day that is on, and the sheet's accent buttons
+        // wherever they are.
+        clock.open_form();
+        check::spin();
+        let day = &clock.day_buttons[0];
+        day.set_active(true);
+        check::spin();
+        check::ringed(&clock.window, day.upcast_ref());
+        let button = clock.save_button.upcast_ref::<gtk::Widget>();
+        check::ringed(&clock.window, button);
+        button.remove_css_class("primary");
+        button.add_css_class("suggested-action");
+        check::ringed(&clock.window, button);
+
+        // A popover of a window that is not an app's.
+        let anchor = gtk::Button::with_label("More");
+        let plain = gtk::Window::builder()
+            .application(&app)
+            .child(&anchor)
+            .build();
+        plain.present();
+        let in_popover = gtk::Button::with_label("Done");
+        in_popover.add_css_class("primary");
+        let popover = gtk::Popover::builder().child(&in_popover).build();
+        popover.set_parent(&anchor);
+        popover.popup();
+        check::spin();
+        check::ringed(&plain, in_popover.upcast_ref());
+        popover.unparent();
+
+        let in_dialog = gtk::Button::with_label("Delete");
+        in_dialog.add_css_class("suggested-action");
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        actions.add_css_class("dialog-action-area");
+        actions.append(&in_dialog);
+        let dialog = gtk::Window::builder()
+            .application(&app)
+            .css_classes(["dialog", "alert"])
+            .child(&actions)
+            .build();
+        dialog.present();
+        check::spin();
+        check::ringed(&dialog, in_dialog.upcast_ref());
     }
 }

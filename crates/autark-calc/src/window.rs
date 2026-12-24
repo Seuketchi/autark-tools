@@ -309,5 +309,6 @@ mod pane {
             &palette.ground,
         );
         check::inks(&calc.window);
+        check::ringed(&calc.window, &check::find(&calc.window, "equals"));
     }
 }
