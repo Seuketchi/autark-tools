@@ -134,6 +134,14 @@ sleep 2
 n=$(island_commits)
 [ "$n" -ge 4 ] && ok "playing, pointer on the Island: the wave sends $n frames in 4 s" ||
   fail "playing, pointer on the Island: the wave sent $n frames in 4 s (want at least 4)"
+# The strip's button acts and is not taken for a click on the Island: Skip asks the player for the next song.
+dbus-monitor --session "type='method_call',interface='org.mpris.MediaPlayer2.Player',member='Next'" >"$LK_TMP/next.log" 2>&1 &
+LK_PIDS="$LK_PIDS $!"
+sleep 1
+wf click 768 16
+sleep 1
+grep -q 'member=Next' "$LK_TMP/next.log" && ok "Skip in the strip: the player is asked for the next song" ||
+  fail "Skip in the strip: the player got no Next call"
 "$FAKES/fake_fullscreen" --private-bus >"$LK_TMP/fake_fullscreen.log" 2>&1 &
 LK_PIDS="$LK_PIDS $!"
 session_wait_view "Fake full screen" 10 || fail "the full-screen window never came"

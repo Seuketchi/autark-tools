@@ -1,14 +1,15 @@
 //! What the Island shows while it is closed: which live activities there are and where their signs go. No widgets and no
 //! clock, so the choices are tested without a compositor.
 //!
-//! Six things can be live, in the order they win a place: a recording, up to two pages' own signs (a timer running, a
-//! download), music playing, an agent at work and a keep-awake hold. The first one is the *lead* (the sign at the
-//! notch's left end); the signs of the rest, and the second half of the lead's own (the sound wave of music), are the
-//! *trail* at its right end. The closed capsule places them by [`Live::compact_slots`] instead: the song left, a timer
-//! right.
+//! Six things can be live, in this order: a recording, up to two pages' own signs (a timer running, a download), music
+//! playing, an agent at work and a keep-awake hold. The song takes the *lead* (the sign at the Island's left end),
+//! else the first that is not a page's; all the others are the *trail* at its right end, so that a song is always at the
+//! left and a timer at the right, in the closed capsule as in the strip. The strip also has the song's sound wave at the
+//! right end; the closed capsule has none (see [`Live::compact_slots`]).
 //!
-//! The strip says the same things in the same order (see [`strip`]): the lead's words on the notch's own line, where its
-//! sign is, and the words of every other live thing on a line under it, each with its action.
+//! The strip says the same things (see [`strip`]): the lead's words on the notch's own line, and the words of every other
+//! live thing on a line under it, each with its action. A click on an end of the closed Island opens that end's page
+//! (see [`Live::page_at`]).
 //!
 //! Power: only the wave of music playing moves at a rate of its own, on one timer of [`BEAT`] (4 Hz), and only where it
 //! is drawn: not in the closed capsule.
@@ -21,7 +22,7 @@ use std::time::Duration;
 /// nothing here runs on the frame clock.
 pub const BEAT: Duration = Duration::from_millis(250);
 
-/// A live thing, in the order it takes the lead.
+/// A live thing, in the order they are listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Recording,
@@ -56,8 +57,8 @@ pub enum Glyph {
 }
 
 impl Kind {
-    /// The sign this kind takes when it leads.
-    fn lead(self) -> Glyph {
+    /// The sign of this kind.
+    fn sign(self) -> Glyph {
         match self {
             Kind::Recording => Glyph::Rec,
             Kind::Page => Glyph::Page,
@@ -65,15 +66,6 @@ impl Kind {
             Kind::Media => Glyph::App,
             Kind::Agents => Glyph::Agent,
             Kind::KeepAwake => Glyph::Cup,
-        }
-    }
-
-    /// The sign this kind has at the trailing end: the wave for music (its app icon is only the lead), else the same
-    /// sign as when it leads.
-    fn trail(self) -> Glyph {
-        match self {
-            Kind::Media => Glyph::Wave,
-            other => other.lead(),
         }
     }
 }
@@ -120,44 +112,64 @@ impl Live {
         !self.kinds().is_empty()
     }
 
-    pub fn slots(&self) -> Slots {
-        let kinds = self.kinds();
-        let Some((first, rest)) = kinds.split_first() else {
-            return Slots::default();
-        };
-        let mut trail = Vec::new();
-        // The lead's own trailing sign, when it differs from the lead sign (music: icon, then wave).
-        if first.trail() != first.lead() {
-            trail.push(first.trail());
+    /// The thing whose sign sits at the left end: the song, else the first that is not a page's, which keeps to the
+    /// right.
+    fn left(&self) -> Option<Kind> {
+        if self.media {
+            return Some(Kind::Media);
         }
-        trail.extend(rest.iter().map(|kind| kind.trail()));
+        self.kinds()
+            .into_iter()
+            .find(|kind| !matches!(kind, Kind::Page | Kind::OtherPage))
+    }
+
+    /// The live things with the left end's first, so that the notch's own line in the strip has its words.
+    fn ordered(&self) -> Vec<Kind> {
+        let left = self.left();
+        let mut kinds = self.kinds();
+        kinds.sort_by_key(|kind| Some(*kind) != left);
+        kinds
+    }
+
+    /// The signs of everything but the left end's, in the order of [`Kind`].
+    fn others(&self) -> impl Iterator<Item = Glyph> {
+        let left = self.left();
+        self.kinds()
+            .into_iter()
+            .filter(move |kind| Some(*kind) != left)
+            .map(Kind::sign)
+    }
+
+    /// Where the signs go in the strip and on the open card's head: the sides of the closed capsule, and the song's
+    /// wave at the right end.
+    pub fn slots(&self) -> Slots {
+        let wave = self.media.then_some(Glyph::Wave);
         Slots {
-            lead: Some(first.lead()),
-            trail,
+            lead: self.left().map(Kind::sign),
+            trail: wave.into_iter().chain(self.others()).collect(),
         }
     }
 
     /// Where the signs go in the closed capsule: the song at the left, as its art and title with no wave, so that it
-    /// holds still; the pages' signs (a timer, a download) at the right. Without a song the first other thing leads.
+    /// holds still; the pages' signs (a timer, a download) at the right.
     pub fn compact_slots(&self) -> Slots {
-        let kinds = self.kinds();
-        let page = |kind: &Kind| matches!(kind, Kind::Page | Kind::OtherPage);
-        let lead = if self.media {
-            Some(Kind::Media)
-        } else {
-            kinds.iter().copied().find(|kind| !page(kind))
-        };
         Slots {
-            lead: lead.map(|kind| match kind {
+            lead: self.left().map(|kind| match kind {
                 Kind::Media => Glyph::Track,
-                other => other.lead(),
+                other => other.sign(),
             }),
-            trail: kinds
-                .into_iter()
-                .filter(|kind| Some(*kind) != lead)
-                .map(Kind::lead)
-                .collect(),
+            trail: self.others().collect(),
         }
+    }
+
+    /// The page a click on one end of the closed Island opens, `page` giving each thing's: the first of that end that has
+    /// one, else of the other end. None: nothing live has a page.
+    pub fn page_at<T>(&self, right: bool, page: impl Fn(Kind) -> Option<T>) -> Option<T> {
+        let mut kinds = self.ordered();
+        if right && self.left().is_some() {
+            kinds.rotate_left(1);
+        }
+        kinds.into_iter().find_map(page)
     }
 
     /// Whether the [`BEAT`] timer has anything to move: music playing.
@@ -165,11 +177,11 @@ impl Live {
         self.media
     }
 
-    /// The lines of the live things, in the order of their signs, so that the first one is the lead's. `say` gives what
+    /// The lines of the live things, the left end's first, so that the first one is the lead's. `say` gives what
     /// a live thing has to say; one with nothing to say has no line, except the lead, whose words go beside its sign: it
     /// is then called by what it is, so that another's words never take its place.
     pub fn lines(&self, mut say: impl FnMut(Kind) -> Option<Say>) -> Vec<Line> {
-        self.kinds()
+        self.ordered()
             .into_iter()
             .enumerate()
             .filter_map(|(at, kind)| {
@@ -324,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_leads_and_music_keeps_its_wave_behind_it() {
+    fn the_song_leads_and_a_recording_goes_to_the_right_behind_its_wave() {
         let live = Live {
             recording: true,
             media: true,
@@ -338,8 +350,8 @@ mod tests {
         assert_eq!(
             live.slots(),
             Slots {
-                lead: Some(Glyph::Rec),
-                trail: vec![Glyph::Wave, Glyph::Agent]
+                lead: Some(Glyph::App),
+                trail: vec![Glyph::Wave, Glyph::Rec, Glyph::Agent]
             }
         );
     }
@@ -361,13 +373,14 @@ mod tests {
         let before = seen.len();
         seen.dedup();
         assert_eq!(seen.len(), before, "{slots:?}");
-        assert_eq!(slots.lead, Some(Glyph::Rec));
+        assert_eq!(slots.lead, Some(Glyph::App));
         assert_eq!(
             slots.trail,
             vec![
+                Glyph::Wave,
+                Glyph::Rec,
                 Glyph::Page,
                 Glyph::OtherPage,
-                Glyph::Wave,
                 Glyph::Agent,
                 Glyph::Cup
             ]
@@ -375,20 +388,26 @@ mod tests {
     }
 
     #[test]
-    fn a_pages_sign_comes_after_a_recording_and_before_everything_else() {
-        let page = Live {
+    fn the_strip_keeps_the_song_at_its_left_and_a_timer_at_its_right_as_the_capsule_does() {
+        let both = Live {
             page: true,
             media: true,
             ..Live::default()
         };
-        assert_eq!(page.slots().lead, Some(Glyph::Page));
-        assert_eq!(page.slots().trail, vec![Glyph::Wave]);
-        let recording = Live {
-            recording: true,
-            ..page
+        assert_eq!(both.slots().lead, Some(Glyph::App));
+        assert_eq!(both.slots().trail, vec![Glyph::Wave, Glyph::Page]);
+        let timer = Live {
+            page: true,
+            ..Live::default()
         };
-        assert_eq!(recording.slots().lead, Some(Glyph::Rec));
-        assert_eq!(recording.slots().trail, vec![Glyph::Page, Glyph::Wave]);
+        assert_eq!(timer.slots().lead, None);
+        assert_eq!(timer.slots().trail, vec![Glyph::Page]);
+        let recorded = Live {
+            recording: true,
+            ..timer
+        };
+        assert_eq!(recorded.slots().lead, Some(Glyph::Rec));
+        assert_eq!(recorded.slots().trail, vec![Glyph::Page]);
         // A page's sign does not move, so it asks for no beat.
         assert!(
             !Live {
@@ -461,6 +480,56 @@ mod tests {
     }
 
     #[test]
+    fn a_click_opens_the_page_of_the_side_it_was_on() {
+        let page = |kind| match kind {
+            Kind::Page => Some("timer"),
+            Kind::Media => Some("music"),
+            Kind::Agents => Some("agents"),
+            _ => None,
+        };
+        let sides = |live: Live| (live.page_at(false, page), live.page_at(true, page));
+        let song = Live {
+            media: true,
+            ..Live::default()
+        };
+        let timer = Live {
+            page: true,
+            ..Live::default()
+        };
+        assert_eq!(
+            sides(Live { page: true, ..song }),
+            (Some("music"), Some("timer"))
+        );
+        assert_eq!(
+            sides(Live {
+                agents: true,
+                ..song
+            }),
+            (Some("music"), Some("agents"))
+        );
+        // With one thing on, both sides are it.
+        assert_eq!(sides(song), (Some("music"), Some("music")));
+        assert_eq!(sides(timer), (Some("timer"), Some("timer")));
+        // A recording has no page: the next thing on its side has.
+        assert_eq!(
+            sides(Live {
+                recording: true,
+                page: true,
+                ..song
+            }),
+            (Some("music"), Some("timer"))
+        );
+        assert_eq!(
+            sides(Live {
+                keep_awake: true,
+                ..Live::default()
+            }),
+            (None, None)
+        );
+        assert_eq!(sides(Live::default()), (None, None));
+    }
+
+    #[test]
     fn a_hold_needs_no_beat() {
         let hold = Live {
             keep_awake: true,
@@ -502,11 +571,11 @@ mod tests {
             ..Live::default()
         };
         let strip = strip(live.lines(everything), None, true);
-        assert_eq!(live.slots().lead, Some(Glyph::Page));
-        assert_eq!(strip.words, "Tea · 12m");
-        assert_eq!(strip.act, Some(Act::PauseTimer));
-        assert_eq!(words(&strip.rows), ["Band – Song", "2 agents working"]);
-        assert_eq!(strip.rows[0].say.act, Some(Act::Skip));
+        assert_eq!(live.slots().lead, Some(Glyph::App));
+        assert_eq!(strip.words, "Band – Song");
+        assert_eq!(strip.act, Some(Act::Skip));
+        assert_eq!(words(&strip.rows), ["Tea · 12m", "2 agents working"]);
+        assert_eq!(strip.rows[0].say.act, Some(Act::PauseTimer));
     }
 
     #[test]
@@ -539,15 +608,15 @@ mod tests {
             keep_awake: true,
         };
         let strip = strip(all.lines(everything), None, false);
-        assert_eq!(strip.words, "Recording · 1:23");
-        assert_eq!(strip.act, Some(Act::StopRecording));
+        assert_eq!(strip.words, "Band – Song");
+        assert_eq!(strip.act, Some(Act::Skip));
         assert!(!strip.middle);
         assert_eq!(
             words(&strip.rows),
             [
+                "Recording · 1:23",
                 "Tea · 12m",
                 "ubuntu.iso · 12.4 MB",
-                "Band – Song",
                 "2 agents working",
                 "Keeping awake · 5 min"
             ]
@@ -577,7 +646,7 @@ mod tests {
             (hovered.words.as_str(), hovered.act),
             ("Claude finished", None)
         );
-        assert_eq!(words(&hovered.rows), ["Tea · 12m", "Band – Song"]);
+        assert_eq!(words(&hovered.rows), ["Band – Song", "Tea · 12m"]);
         let away = strip(live.lines(everything), Some("Claude finished"), false);
         assert_eq!(away.words, "Claude finished");
         assert!(away.rows.is_empty());

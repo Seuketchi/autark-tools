@@ -698,15 +698,14 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     });
     ui.root.add_controller(motion);
     let click = gtk::GestureClick::new();
-    // The click is the head's alone: the content's gesture below would answer it a second time.
-    click.connect_pressed(|gesture, _, _, _| {
-        gesture.set_state(gtk::EventSequenceState::Claimed);
-    });
     click.connect_released({
         let ui = Rc::downgrade(&ui);
-        move |_, _, _, _| {
+        move |gesture, _, x, _| {
+            // The click is the head's alone: the content's gesture below would answer it a second time. It is claimed
+            // only now: claimed on the press, it would take the click from the strip's button too.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
             if let Some(ui) = ui.upgrade() {
-                dispatch(&ui, Input::Click);
+                head_clicked(&ui, x);
             }
         }
     });
@@ -715,10 +714,13 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
     let click = gtk::GestureClick::new();
     click.connect_released({
         let ui = Rc::downgrade(&ui);
-        move |_, _, _, _| {
+        move |gesture, _, x, y| {
             let Some(ui) = ui.upgrade() else { return };
             let open = ui.core.borrow().island.view().mode == Mode::Expanded;
-            if open && face_shown(&ui) {
+            let button = gesture
+                .widget()
+                .is_some_and(|content| on_a_button(&content, x, y));
+            if open && face_shown(&ui) && !button {
                 dispatch(&ui, Input::Click);
             }
         }
@@ -1327,6 +1329,45 @@ fn head_shown(mode: Mode, live: bool, words: &str, face: bool, notice: bool) -> 
     mode != Mode::Expanded || live || !words.is_empty()
 }
 
+/// Whether the point is on a button, a greyed out one included: GTK gives such a button's click to what is under it.
+fn on_a_button(root: &gtk::Widget, x: f64, y: f64) -> bool {
+    let picked = root.pick(x, y, gtk::PickFlags::INSENSITIVE);
+    std::iter::successors(picked, |widget| widget.parent())
+        .take_while(|widget| widget != root)
+        .any(|widget| widget.is::<gtk::Button>())
+}
+
+/// A click on the notch's own line: a closed Island opens on the page of the end that was clicked, an open one closes.
+fn head_clicked(ui: &Rc<Ui>, x: f64) {
+    let closed = ui.core.borrow().island.view().mode != Mode::Expanded;
+    let right = x >= f64::from(ui.head.width()) / 2.0;
+    match closed.then(|| side_page(ui, right)).flatten() {
+        Some(id) => open_page(ui, id),
+        None => dispatch(ui, Input::Click),
+    }
+}
+
+/// The page behind the sign at the left or right end (see [`Live::page_at`]).
+fn side_page(ui: &Ui, right: bool) -> Option<&'static str> {
+    // The pages with a sign, as `render` takes them.
+    let signs: Vec<&'static str> = ui
+        .card
+        .pages
+        .iter()
+        .filter(|(_, page)| page.live().is_some())
+        .map(|(id, _)| *id)
+        .take(2)
+        .collect();
+    let live = ui.core.borrow().live(signs.len());
+    live.page_at(right, |kind| match kind {
+        Kind::Page => signs.first().copied(),
+        Kind::OtherPage => signs.get(1).copied(),
+        Kind::Media => Some(music::PAGE),
+        Kind::Agents => Some(agents::PAGE),
+        Kind::Recording | Kind::KeepAwake => None,
+    })
+}
+
 /// Whether the page of the open card shows its open face (see `ModulePage::face`).
 fn face_shown(ui: &Ui) -> bool {
     shown_page(ui).is_some_and(|(_, page)| page.face())
@@ -1808,6 +1849,10 @@ fn wire_card(ui: &Rc<Ui>) {
         button.connect_clicked(move |_| {
             if let Some(ui) = ui.upgrade() {
                 open_page(&ui, id);
+                // The icon went with the face.
+                if let Some((_, page)) = shown_page(&ui) {
+                    pages::hand_keys_to(&page.widget());
+                }
             }
         });
     }
@@ -2344,6 +2389,50 @@ mod tests {
                 "`{selector}` has a margin: the stage places the capsule"
             );
         }
+    }
+
+    #[test]
+    fn the_agents_dot_is_the_islands_accent_which_reads_on_black() {
+        let css = include_str!("island.css");
+        let rule = css
+            .split(".island-dot {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the dot's rule");
+        assert!(rule.contains("background-color: @island_accent;"), "{rule}");
+    }
+
+    /// Needs a Wayland display (run it inside tests/look/session.sh).
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_greyed_out_button_still_counts_as_a_button() {
+        use gtk::prelude::*;
+        gtk::init().expect("a display");
+        let button = gtk::Button::with_label("Next");
+        button.set_sensitive(false);
+        button.set_halign(gtk::Align::Start);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        row.append(&button);
+        row.set_size_request(300, 60);
+        let window = gtk::Window::new();
+        window.set_child(Some(&row));
+        window.present();
+        let context = gtk::glib::MainContext::default();
+        for _ in 0..200 {
+            context.iteration(false);
+            if row.width() > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let at = button.compute_bounds(&row).expect("laid out");
+        let x = f64::from(at.x() + at.width() / 2.0);
+        let y = f64::from(at.y() + at.height() / 2.0);
+        assert!(super::on_a_button(row.upcast_ref(), x, y), "greyed out");
+        assert!(
+            !super::on_a_button(row.upcast_ref(), 290.0, y),
+            "the row beside it"
+        );
     }
 
     #[test]

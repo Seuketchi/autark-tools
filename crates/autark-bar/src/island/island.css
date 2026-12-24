@@ -65,7 +65,7 @@ window.island {
   min-width: 8px;
   min-height: 8px;
   border-radius: 4px;
-  background-color: @accent;
+  background-color: @island_accent;
 }
 
 /* An agent at work dims and brightens the dot a step at a time (pulse.rs flips this class once a second). No animation and

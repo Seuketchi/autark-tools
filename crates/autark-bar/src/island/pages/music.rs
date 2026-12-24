@@ -27,6 +27,7 @@ pub struct Page {
     arts: RefCell<Vec<Art>>,
     /// The open face (see [`shows_face`]), and what changes on it.
     face_row: gtk::Box,
+    face_open: gtk::Button,
     face_title: gtk::Label,
     face_play: gtk::Button,
     face_next: gtk::Button,
@@ -690,6 +691,7 @@ impl Page {
             widget,
             arts: RefCell::new(vec![art, face_art]),
             face_row,
+            face_open: face_open.clone(),
             face_title,
             face_play,
             face_next,
@@ -820,6 +822,7 @@ impl Page {
                     page.full.set(true);
                     let present = page.shown.borrow().present;
                     page.apply_view(present);
+                    super::hand_keys_to(&page.stack);
                     page.send(PageEvent::Changed);
                 }
             }
@@ -937,6 +940,7 @@ impl Page {
             return false;
         }
         self.apply_view(present);
+        self.face_open.grab_focus();
         true
     }
 
@@ -1716,6 +1720,38 @@ mod tests {
         stage.append(&slider);
         let (_, height, ..) = slider.measure(gtk::Orientation::Vertical, 300);
         assert!(height <= 16, "{height}");
+    }
+
+    /// Needs a Wayland display (run it inside tests/look/session.sh).
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn music_the_keys_follow_the_face_to_the_player_and_back() {
+        gtk::init().expect("a display");
+        let page = Page::new(crate::mpris::hub());
+        let window = gtk::Window::new();
+        window.set_child(Some(&page.widget));
+        page.widget.set_visible(true);
+        page.show(&Summary {
+            can_control: true,
+            can_previous: true,
+            can_next: true,
+            ..summary(true)
+        });
+        window.present();
+        let focus = || gtk::prelude::GtkWindowExt::focus(&window);
+        page.face_open.grab_focus();
+        page.face_open.emit_clicked();
+        let held = focus().expect("the keys are on the card");
+        assert!(
+            held.is_ancestor(&page.stack),
+            "on a control of the player: {held:?}"
+        );
+        assert!(page.escape());
+        assert_eq!(
+            focus(),
+            Some(page.face_open.clone().upcast()),
+            "back on the art"
+        );
     }
 
     #[test]

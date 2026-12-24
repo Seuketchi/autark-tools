@@ -637,7 +637,6 @@ struct Page {
 fn choice_button(label: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("island-choice");
-    button.set_focusable(false);
     button
 }
 
@@ -892,6 +891,7 @@ impl Page {
                 if let Some(page) = weak.upgrade() {
                     page.full.set(true);
                     page.render();
+                    super::hand_keys_to(&page.tabs_row);
                 }
             }
         });
@@ -1344,6 +1344,7 @@ impl ModulePage for Page {
             return false;
         }
         self.render();
+        self.face_open.grab_focus();
         true
     }
 
@@ -1358,7 +1359,12 @@ impl ModulePage for Page {
             self.set_minutes(value);
             return true;
         }
-        if self.view() == "setup-timer" && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
+        // Return on a tab is the tab's own, not the setup's Start.
+        let on_tab = self.tabs.iter().any(|(_, tab)| tab.is_focus());
+        if self.view() == "setup-timer"
+            && !on_tab
+            && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+        {
             self.start_timer();
             return true;
         }
@@ -1547,6 +1553,53 @@ mod tests {
         assert_eq!(sign_wait(&status, 1_000_000_000), Some(ms(1000)));
         assert_eq!(sign_wait(&running(0, Some(60)), 1_000_000_000), None);
         assert_eq!(sign_wait(&Status::default(), 1_000_000_000), None);
+    }
+
+    /// Needs a Wayland display and a HOME of its own (run it inside tests/look/session.sh).
+    #[test]
+    #[ignore = "needs a Wayland display and a HOME of its own"]
+    fn timer_the_keys_follow_the_face_to_the_page_and_back() {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        assert!(
+            std::path::Path::new(&home).starts_with(std::env::temp_dir()),
+            "the page reads and watches the clock's state: give this test a HOME under the temporary folder"
+        );
+        gtk::init().expect("a display");
+        let page = Rc::new_cyclic(|me| Page::new(me.clone()));
+        page.wire();
+        let window = gtk::Window::new();
+        window.set_child(Some(&page.widget));
+        page.widget.set_visible(true);
+        *page.status.borrow_mut() = Status {
+            timer: Some(TimerView {
+                end: now_ms() / 1000 + 600,
+                label: "Tea".into(),
+                paused_left: None,
+            }),
+            ..Status::default()
+        };
+        page.active.set(true);
+        page.render();
+        window.present();
+        let focus = || gtk::prelude::GtkWindowExt::focus(&window);
+        page.face_open.grab_focus();
+        page.face_open.emit_clicked();
+        assert_eq!(
+            focus(),
+            Some(page.tabs[0].1.clone().upcast()),
+            "the page's first control"
+        );
+        assert!(ModulePage::escape(page.as_ref()));
+        assert_eq!(
+            focus(),
+            Some(page.face_open.clone().upcast()),
+            "back on the clock"
+        );
+        // Return on a tab is the tab's, not the setup's Start.
+        *page.status.borrow_mut() = Status::default();
+        page.render();
+        page.tabs[0].1.grab_focus();
+        assert!(!page.key(gdk::Key::Return, gdk::ModifierType::empty()));
     }
 
     #[test]

@@ -28,6 +28,8 @@ A button with nothing behind it is hidden, not drawn dead.
   other pages (Clipboard, Files, Recent captures, Scratchpad, Manor, all pages). Everything in the table above is on the
   whole player, which a click on the art opens; Escape goes back to the face, and the page shows the face again the next
   time it opens. With no player there is no face.
+- **A click on an end of the closed Island opens that end's page**: the song is at the left and a timer at the right, in
+  the closed capsule and in the strip alike. With one thing on, either end opens it.
 - **Closed, the capsule shows the song at its left** as a round cover (the app's icon without one) and the title, with
   no wave, so that nothing moves at rest. The wave is in the strip, with the pointer on the Island.
 

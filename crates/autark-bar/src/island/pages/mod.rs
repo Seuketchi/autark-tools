@@ -149,6 +149,19 @@ pub(crate) fn face_open(child: &impl IsA<gtk::Widget>, name: &str) -> gtk::Butto
     button
 }
 
+/// Gives the keys to the first control of what has just come up, as what had them has gone. They are left alone when one
+/// of its own controls has them already.
+pub(crate) fn hand_keys_to(widget: &impl IsA<gtk::Widget>) {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    let held = widget
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| focus.is_ancestor(widget));
+    if !held {
+        widget.child_focus(gtk::DirectionType::TabForward);
+    }
+}
+
 /// Says what a button does, on hover and to a screen reader.
 pub(crate) fn name_button(button: &gtk::Button, name: &str) {
     button.set_tooltip_text(Some(name));
