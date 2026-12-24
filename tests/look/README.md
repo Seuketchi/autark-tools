@@ -10,7 +10,7 @@ LOOK=frost tests/look/shoot.sh desktop dark
 tests/look/compare.sh bar                     # reference beside ours -> out/compare-bar-light.png
 tests/look/compare.sh --ref frame.png --ours tests/look/out/bar-light.png   # a local picture beside ours
 SIZE=1440x900 BLUR_INI=data/wayfire/blur.ini LOOK=frost tests/look/shoot.sh desktop light   # another size, Autark's blur rule
-python3 tests/look/measure.py bar-height tests/look/out/bar-light.png --x 400 --expect 24
+python3 tests/look/measure.py bar-height tests/look/out/bar-light.png --x 400 --expect 32   # Frost's bar; Linen's 31 is within the 2 px
 python3 tests/look/measure.py corner-radius tests/look/out/notify-light.png 888 12 --border 1 --probe 24 --expect 16   # the card: its outer corner, 1 px border
 python3 tests/look/measure.py contrast out/blur-off-light.png 100,0,400,31 --vs out/blur-light.png --expect-drop 0.8
 ```
