@@ -302,6 +302,14 @@ fn fetch(account: &Account) -> Result<Vec<Book>, String> {
 }
 
 #[cfg(test)]
+impl Backend {
+    /// Stands in for a fetch: the window's tests show these books.
+    pub fn hold(&self, books: Vec<Book>) {
+        *self.books.lock().unwrap() = books;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

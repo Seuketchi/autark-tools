@@ -1,6 +1,9 @@
 //! Keyboard shortcuts: every key combination Wayfire answers, named for people and read from its own config, so it
 //! is never out of date. Run it again, or press Esc, and it goes.
 
+#[cfg(test)]
+#[path = "../../autark-common/testing/pane_check.rs"]
+mod pane_check;
 mod shortcuts;
 mod window;
 

@@ -64,6 +64,10 @@ window.reclaim.frost {
   font-size: 13px;
 }
 
+window.reclaim.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}
+
 window.reclaim.frost .reclaim-content {
   padding: var(--space-1);
 }
@@ -141,6 +145,7 @@ fn build(app: &gtk::Application, mount: Option<String>) {
         .build();
     window.add_css_class("reclaim");
     app::adopt(&window);
+    window.add_css_class("app-pane");
     let header = app::Header::new("Free up space").maximize(false).build();
     let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
     content.add_css_class("reclaim-content");
@@ -171,6 +176,8 @@ fn build(app: &gtk::Application, mount: Option<String>) {
     content.append(&button);
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.add_css_class("app-content");
+    page.add_css_class("app-sheet");
+    page.set_overflow(gtk::Overflow::Hidden);
     page.append(&content);
     window.set_child(Some(&page));
     // Frost: the app header and the button at its own size at the end. Linen: GTK's own title bar and a full-width
@@ -376,5 +383,32 @@ mod tests {
             })
             .expect("a rule for a ticked box");
         assert!(ticked.contains("background-color: @accent;"), "{ticked}");
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Reclaim.PaneTest", CSS);
+        build(&app, None);
+        check::spin();
+        let window = app.windows().pop().expect("the window");
+        let palette = theme::look().palette.clone();
+        let header = check::find(&window, "app-header");
+        check::pane(
+            &window,
+            &[&check::find(&window, "reclaim-content")],
+            &[&header],
+            &palette.surface,
+        );
+        let seen = check::inks(&window);
+        assert!(seen.contains(&"Free up space".to_owned()), "{seen:?}");
     }
 }

@@ -209,6 +209,7 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
         .build();
     window.add_css_class("compose");
     app::adopt(&window);
+    window.add_css_class("app-pane");
     // Frost's small header with the dots; Linen keeps GTK's title bar.
     if theme::look().theme.design == Design::Frost {
         Header::new("New message")
@@ -289,7 +290,11 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
     form.append(&files);
     form.append(&error);
     form.append(&bottom);
-    window.set_child(Some(&form));
+    let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sheet.add_css_class("app-sheet");
+    sheet.set_overflow(gtk::Overflow::Hidden);
+    sheet.append(&form);
+    window.set_child(Some(&sheet));
 
     let me = Rc::new(Compose {
         id: draft.id.clone(),

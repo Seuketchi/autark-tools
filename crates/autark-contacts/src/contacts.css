@@ -217,3 +217,32 @@ window.contacts .detail .kind {
 window.contacts .detail .ask {
   color: @text2;
 }
+
+/* One pane: the header and the people on the window's glass, the person on the sheet. What stays on the glass is
+   written in the main ink; an error keeps its red on a solid fill of its own. */
+
+window.contacts.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2) 0;
+}
+
+window.contacts.frost.app-pane .people row:not(:selected) .sub,
+window.contacts.frost.app-pane .people .status,
+window.contacts.frost.app-pane .people .app-empty,
+window.contacts.frost.app-pane .people .app-empty image,
+window.contacts.frost.app-pane .people .app-empty > label {
+  color: @text;
+}
+
+window.contacts.frost.app-pane .people .status.error {
+  margin: 0 var(--space-2) var(--space-2);
+  border-radius: var(--radius-control);
+  background-color: @surface;
+  color: @danger;
+}
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.contacts.frost .people row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}

@@ -5,8 +5,15 @@
 //!   already open on that page, it closes instead, so the one shortcut opens and closes.
 //! - `ShowGrid()`: opens the card on the module grid.
 //! - `Close()`: closes the card.
+//! - `Quiet(b)`: `true` closes the card and the strip and holds banners and pages back, `false` lets them come again. The
+//!   launcher asks for it while it is open. Quiet also ends when whoever asked leaves the bus, so it must be asked on a
+//!   connection that is kept.
 //!
 //! The calls are forwarded to the main thread over a channel; nothing here touches a widget.
+
+use futures_util::StreamExt;
+use futures_util::future::{Either, select};
+use zbus::names::UniqueName;
 
 use super::registry;
 
@@ -19,6 +26,8 @@ pub enum Request {
     Open(&'static str),
     ShowGrid,
     Close,
+    /// The launcher is open (`true`), or nothing asks for quiet any more.
+    Quiet(bool),
 }
 
 /// The id of the module `name` stands for: its id, or its shortcut letter (either case). Nothing for anything else.
@@ -55,6 +64,8 @@ pub fn opening(card_open: bool, grid: bool, shown: Option<&str>, page: &str) -> 
 
 struct Island1 {
     requests: async_channel::Sender<Request>,
+    /// Who asked for quiet last, or nobody once it was taken back (see [`release_when_gone`]).
+    holder: async_channel::Sender<Option<UniqueName<'static>>>,
 }
 
 #[zbus::interface(name = "org.autark.Island1")]
@@ -71,6 +82,18 @@ impl Island1 {
 
     async fn close(&self) -> zbus::fdo::Result<()> {
         self.send(Request::Close).await
+    }
+
+    async fn quiet(
+        &self,
+        on: bool,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.send(Request::Quiet(on)).await?;
+        let holder = header.sender().filter(|_| on).map(UniqueName::to_owned);
+        // Fails only once nobody watches, as when the Island is being turned off.
+        let _ = self.holder.send(holder).await;
+        Ok(())
     }
 }
 
@@ -95,12 +118,48 @@ async fn serve_on(
     builder: zbus::connection::Builder<'_>,
     requests: async_channel::Sender<Request>,
 ) -> zbus::Result<()> {
-    let _connection = builder
-        .name(NAME)
-        .serve_at(PATH, Island1 { requests })
-        .build()
-        .await?;
+    let (holder, held) = async_channel::unbounded();
+    let island = Island1 {
+        requests: requests.clone(),
+        holder,
+    };
+    let connection = builder.name(NAME).serve_at(PATH, island).build().await?;
+    release_when_gone(&connection, held, requests).await?;
     std::future::pending::<()>().await;
+    Ok(())
+}
+
+/// Ends the quiet of a caller that left the bus without taking it back: a launcher that died must not leave the Island
+/// mute. Only the holder's name is listened for, so other programs coming and going wake nothing.
+async fn release_when_gone(
+    connection: &zbus::Connection,
+    held: async_channel::Receiver<Option<UniqueName<'static>>>,
+    requests: async_channel::Sender<Request>,
+) -> zbus::Result<()> {
+    let dbus = zbus::fdo::DBusProxy::new(connection).await?;
+    let mut word = held.recv().await;
+    while let Ok(holder) = word {
+        let Some(holder) = holder else {
+            word = held.recv().await;
+            continue;
+        };
+        let mut gone = dbus
+            .receive_name_owner_changed_with_args(&[(0, holder.as_str())])
+            .await?;
+        // It may have left before anyone was listening.
+        if dbus.name_has_owner(holder.clone().into()).await? {
+            match select(Box::pin(held.recv()), gone.next()).await {
+                Either::Left((next, _)) => {
+                    word = next;
+                    continue;
+                }
+                Either::Right(_) => {}
+            }
+        }
+        // The other end is gone only with the Island.
+        let _ = requests.send(Request::Quiet(false)).await;
+        word = held.recv().await;
+    }
     Ok(())
 }
 
@@ -118,12 +177,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dropping_the_serving_future_lets_go_of_the_name_on_a_private_bus() {
+    /// A private bus and its address.
+    fn private_bus() -> (Daemon, String) {
         use std::io::BufRead;
-
-        use futures_util::StreamExt;
-        use futures_util::future::{Either, select};
 
         let mut child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
@@ -134,8 +190,61 @@ mod tests {
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut address)
             .unwrap();
-        let _daemon = Daemon(child);
-        let address = address.trim().to_owned();
+        (Daemon(child), address.trim().to_owned())
+    }
+
+    /// The next request, or a failure if none comes.
+    fn next(requests: &async_channel::Receiver<Request>) -> Request {
+        for _ in 0..500 {
+            if let Ok(request) = requests.try_recv() {
+                return request;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("no request in ten seconds");
+    }
+
+    #[test]
+    fn quiet_lasts_until_it_is_taken_back_or_its_caller_leaves_the_bus() {
+        let (_daemon, address) = private_bus();
+        let (requests, heard) = async_channel::unbounded();
+        let serving = address.clone();
+        std::thread::spawn(move || {
+            zbus::block_on(serve_on(
+                zbus::connection::Builder::address(serving.as_str()),
+                requests,
+            ))
+        });
+        let connect = || {
+            zbus::block_on(zbus::connection::Builder::address(address.as_str()).build()).unwrap()
+        };
+        let quiet = |caller: &zbus::Connection, on: bool| {
+            zbus::block_on(caller.call_method(Some(NAME), PATH, Some(NAME), "Quiet", &(on,)))
+        };
+        let launcher = connect();
+        // The Island takes its name a moment after it starts.
+        let mut tries = 0;
+        while let Err(err) = quiet(&launcher, true) {
+            tries += 1;
+            assert!(tries < 500, "{err}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(next(&heard), Request::Quiet(true));
+        quiet(&launcher, false).unwrap();
+        assert_eq!(next(&heard), Request::Quiet(false));
+        quiet(&launcher, true).unwrap();
+        assert_eq!(next(&heard), Request::Quiet(true));
+        // Another caller coming and going says nothing about the launcher.
+        drop(connect());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(heard.is_empty(), "{:?}", heard.try_recv());
+        drop(launcher);
+        assert_eq!(next(&heard), Request::Quiet(false), "the launcher is gone");
+    }
+
+    #[test]
+    fn dropping_the_serving_future_lets_go_of_the_name_on_a_private_bus() {
+        let (_daemon, address) = private_bus();
 
         zbus::block_on(async {
             let timeout = |seconds| {

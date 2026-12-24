@@ -111,7 +111,7 @@ px, py, pw, ph = map(int, sys.argv[6].split())
 menu = menu_shot
 for name, picture, region in (
     ("bar", menu, (400, 4, 64, 12)),
-    ("bar-panel", panel_shot, (px + pw // 2 - 32, py + 30, 64, 4)),
+    ("bar-panel", panel_shot, (px + pw // 2 - 32, py + 40, 64, 4)),
     ("app-menu", menu, (mx + mw // 2 - 32, my + mh - 62, 64, 4)),
     ("files-window", menu, (fx + 130, fy + fh - 100, 64, 8)),
     ("app-window", menu, (100, 250, 64, 8)),
