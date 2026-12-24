@@ -159,7 +159,8 @@ window.shot-overlay.frost .shot-bar {
   padding: var(--space-1);
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
-  background-color: @glass;
+  /* Over the frozen picture of the screen, in the same window, so never blurred: the nearly opaque glass. */
+  background-color: @glass_app;
   box-shadow: var(--shadow-panel);
 }
 

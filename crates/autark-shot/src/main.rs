@@ -612,6 +612,18 @@ mod tests {
         }
     }
 
+    /// The toolbar lies over the frozen picture of the screen, in its own window, where nothing blurs: only the
+    /// nearly opaque glass keeps it readable over text.
+    #[test]
+    fn frosts_toolbar_is_the_nearly_opaque_glass() {
+        let css = include_str!("shot.css");
+        let (_, rule) = css
+            .split_once("window.shot-overlay.frost .shot-bar {")
+            .expect("the toolbar's rule");
+        let (body, _) = rule.split_once('}').expect("its end");
+        assert!(body.contains("background-color: @glass_app;"), "{body}");
+    }
+
     use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
