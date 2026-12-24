@@ -8,6 +8,8 @@ cargo build                                   # the autark-* binaries, in target
 tests/look/shoot.sh bar light                 # -> tests/look/out/bar-light.png, 1280x800, in about 3 s
 LOOK=frost tests/look/shoot.sh desktop dark
 tests/look/compare.sh bar                     # reference beside ours -> out/compare-bar-light.png
+tests/look/compare.sh --ref frame.png --ours tests/look/out/bar-light.png   # a local picture beside ours
+SIZE=1440x900 BLUR_INI=data/wayfire/blur.ini LOOK=frost tests/look/shoot.sh desktop light   # another size, Autark's blur rule
 python3 tests/look/measure.py bar-height tests/look/out/bar-light.png --x 400 --expect 24
 python3 tests/look/measure.py corner-radius tests/look/out/notify-light.png 888 12 --border 1 --probe 24 --expect 16   # the card: its outer corner, 1 px border
 python3 tests/look/measure.py contrast out/blur-off-light.png 100,0,400,31 --vs out/blur-light.png --expect-drop 0.8
@@ -25,6 +27,14 @@ identical except for the bar's clock text.
   would otherwise sit on in the background for good, each holding inotify instances), and `shoot.sh` fails if one
   will not end. `sh tests/look/test_session.sh` checks that, with a tool, one that escapes its parent and one the bus
   starts.
+- By default the private Wayfire is 1280x800 and blurs everything. `SIZE=WxH` gives it another size, and
+  `BLUR_INI=<file>` puts that file's `[blur]` section in place of the harness's own: with `data/wayfire/blur.ini`, a shot
+  is blurred the way the computer it is installed on blurs. `sh tests/look/test_harness.sh` checks both, and
+  `compare.sh --ref`.
+- `test_blur.sh [blur.ini]` checks what such a section blurs, on a striped wallpaper, against the same desktop with no
+  blur: the bar, a bar panel, an app menu, an `org.autark.*` window and an overlay lose 80 % of the stripes' contrast,
+  and another app's window and the overlays named as the Island and its outside-click catchers keep it. It needs foot,
+  libgtk4-layer-shell and a `cargo build` of the wallpaper, the bar, Files and autark-shot.
 - `wf.py` talks to that Wayfire: waits for a view, moves the pointer, clicks and types (`STEPS=` in `shoot.sh`).
 - `measure.py` reads PNGs with the standard library only: pixels, a bar's height, a corner's radius, differences and
   contrast. `python3 tests/look/measure.py selftest` runs its tests (`test_measure.py`).
