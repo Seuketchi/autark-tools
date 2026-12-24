@@ -268,7 +268,7 @@ dropdown popover listview row {
 
 dropdown popover listview row:hover,
 dropdown popover listview row:selected {
-  background-color: @card_on_glass;
+  background-color: @control_hover;
 }
 
 /* Search */
@@ -555,7 +555,7 @@ popover.menu modelbutton {
 }
 
 popover.menu modelbutton:hover {
-  background-color: @card_on_glass;
+  background-color: @control_hover;
 }
 
 popover.menu separator {

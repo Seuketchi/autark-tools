@@ -210,7 +210,7 @@ The fills are colour tokens; the blur itself comes from Wayfire (see §4).
 | `glass_window` | a window's frame: sidebar, toolbar, title bar | `rgba(247,249,249,0.57)` | `rgba(27,43,74,0.71)` |
 | `glass_menu` | menus, popovers, Control Center | `rgba(250,251,251,0.57)` | `rgba(27,43,74,0.71)` |
 | `glass_thick` | lock-screen cards, OSD, the polkit dialog (not drawn: unchanged) | `rgba(236,236,236,0.84)` | `rgba(44,44,46,0.84)` |
-| `glass_app` | alerts, tooltips, and the sidebar of an app that is not a pane yet (unchanged) | `rgba(236,236,236,0.95)` | `rgba(43,43,45,0.95)` |
+| `glass_app` | alerts, tooltips, and the sidebar of an app that is not a pane yet | `rgba(236,236,236,0.95)` | `rgba(27,35,48,0.95)` |
 | `card_on_glass` | grouped rows inside a glass panel | `rgba(255,255,255,0.55)` | `rgba(255,255,255,0.04)` |
 
 **What nothing blurs must read with its backdrop sharp.** `glass_app` always, and `glass_window` and `glass_menu` until
@@ -369,7 +369,7 @@ accent = "blue"    # Existing key. Frost's default is blue
 | `accent_text` | `#0062CC` | `#4DA3FF` | a start: moved towards black or white until it reads at 4.5:1 on every ground and on `accent_soft`. Links, marks and the focus ring |
 | `wall` | `#D9DEE6` | `#1C1C1E` | fallback behind the wallpaper |
 | `bar` | see §2.2 | see §2.2 | |
-| `raised` | `#F5F5F7` | `#292929` **(M)** | |
+| `raised` | `#F5F5F7` | `#161D29` | by night no lighter than the sheet, so that a field on a card stands off it; the hairline draws the card |
 | `danger` | `#AB2528` | `#FF9597` | the HIG red **(H)**, deeper or lighter so it reads as text; the pure red is `sys_red` |
 | `on_danger` | `#FFFFFF` | `#1D1D1F` | text and symbols on `danger` |
 | `warning` | `#9B5600` | `#FF9230` | Light is darkened for text on white; dark **(H)** |
@@ -396,9 +396,9 @@ and `glass_menu` to ≥ 0.94 by day and 0.95 by night, as with `window_blur` off
 | `glass_edge` | `rgba(255,255,255,0.90)` | `rgba(255,255,255,0.42)` | `transparent` |
 | `glass_line` | `rgba(28,42,51,0.12)` | `rgba(0,0,0,0.24)` | `alpha(text, 0.10)` |
 | `control` | `#E9EDEB` | `#263041` | `alpha(text, 0.06)` |
-| `control_hover` | `#DDE2E0` | `#444446` | `alpha(text, 0.12)` |
-| `track` | `#D1D1D6` | `#484847` **(M)** | `alpha(text, 0.12)` |
-| `selection_inactive` | `#DCDCDC` | `#464646` | `alpha(text, 0.08)` |
+| `control_hover` | `#DDE2E0` | `#34415A` | `alpha(text, 0.12)` |
+| `track` | `#D1D1D6` | `#3C4860` | `alpha(text, 0.12)` |
+| `selection_inactive` | `#DCDCDC` | `#3A465C` | `alpha(text, 0.08)` |
 | `dot_close` / `dot_minimize` / `dot_zoom` | `#EC6765` / `#F7CE46` / `#65C466` **(M)** | same | unused |
 | `sys_red`, `sys_orange`, `sys_yellow`, `sys_green`, `sys_mint`, `sys_teal`, `sys_cyan`, `sys_blue`, `sys_indigo`, `sys_purple`, `sys_pink`, `sys_gray` | HIG light **(H)** | HIG dark **(H)** | same as Frost |
 

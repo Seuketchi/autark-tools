@@ -711,7 +711,7 @@ pub struct Palette {
     pub glass_thin: String,
     /// The launcher's results, notifications, the small label and the switcher.
     pub glass: String,
-    /// Lock-screen cards, the OSD, notification cards, the polkit dialog.
+    /// Lock-screen cards, the OSD, the polkit dialog.
     pub glass_thick: String,
     /// Glass under an app's own text.
     pub glass_app: String,
@@ -1071,7 +1071,8 @@ impl Palette {
                 accent_text,
                 wall: "#1C1C1E".into(),
                 bar: glass("#131E35", 0.65),
-                raised: "#292929".into(),
+                // No lighter than the sheet it lies on: a field on a card stands off it, and the hairline draws the card.
+                raised: "#161D29".into(),
                 danger: "#FF9597".into(),
                 warning: "#FF9230".into(),
                 good: "#30D158".into(),
@@ -1079,7 +1080,7 @@ impl Palette {
                 glass_thin: glass("#2A4066", 0.28),
                 glass: glass("#1B2B4A", 0.71),
                 glass_thick: glass("#2C2C2E", 0.84),
-                glass_app: glass("#2B2B2D", 0.95),
+                glass_app: glass("#1B2330", 0.95),
                 glass_window: pane("#1B2B4A", 0.71),
                 glass_menu: pane("#1B2B4A", 0.71),
                 // Any more white and the night glass over a white wallpaper takes text under 4.5:1.
@@ -1087,9 +1088,9 @@ impl Palette {
                 glass_edge: rgba("#FFFFFF", 0.42),
                 glass_line: rgba("#000000", 0.24),
                 control: "#263041".into(),
-                control_hover: "#444446".into(),
-                track: "#484847".into(),
-                selection_inactive: "#464646".into(),
+                control_hover: "#34415A".into(),
+                track: "#3C4860".into(),
+                selection_inactive: "#3A465C".into(),
                 ..Self::system(true)
             }
         } else {
@@ -2103,7 +2104,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ("on_accent", "#FFFFFF", "#FFFFFF"),
             ("accent_text", "#0062CC", "#4DA3FF"),
             ("wall", "#D9DEE6", "#1C1C1E"),
-            ("raised", "#F5F5F7", "#292929"),
+            ("raised", "#F5F5F7", "#161D29"),
             ("danger", "#AB2528", "#FF9597"),
             ("on_danger", "#FFFFFF", "#1D1D1F"),
             ("warning", "#9B5600", "#FF9230"),
@@ -2142,7 +2143,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
             (
                 "glass_app",
                 "rgba(236, 236, 236, 0.95)",
-                "rgba(43, 43, 45, 0.95)",
+                "rgba(27, 35, 48, 0.95)",
             ),
             (
                 "card_on_glass",
@@ -2157,9 +2158,9 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ("glass_line", "rgba(28, 42, 51, 0.12)", "rgba(0, 0, 0, 0.24)"),
             ("island_accent", "#93CDB1", "#93CDB1"),
             ("control", "#E9EDEB", "#263041"),
-            ("control_hover", "#DDE2E0", "#444446"),
-            ("track", "#D1D1D6", "#484847"),
-            ("selection_inactive", "#DCDCDC", "#464646"),
+            ("control_hover", "#DDE2E0", "#34415A"),
+            ("track", "#D1D1D6", "#3C4860"),
+            ("selection_inactive", "#DCDCDC", "#3A465C"),
             ("dot_close", "#EC6765", "#EC6765"),
             ("dot_minimize", "#F7CE46", "#F7CE46"),
             ("dot_zoom", "#65C466", "#65C466"),
@@ -2282,6 +2283,33 @@ windowcontrols:not(.autark-controls) button.close:hover {
         };
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// What sits on what in the app sheet is seen: a hovered or picked menu row on the menu's fill, as it is with
+    /// `window_blur` off, and at night a field on a card.
+    #[test]
+    fn a_hovered_menu_row_and_a_field_on_a_card_are_seen() {
+        let sheet = include_str!("app.css");
+        for rule in [
+            "popover.menu modelbutton:hover {\n  background-color: @control_hover;",
+            "dropdown popover listview row:hover,\ndropdown popover listview row:selected {\n  background-color: @control_hover;",
+        ] {
+            assert!(sheet.contains(rule), "no rule: {rule}");
+        }
+        for dark in [false, true] {
+            let p = Palette::frost(dark, "blue", false, true);
+            for under in [[0.0; 3], [255.0; 3]] {
+                let menu = painted(&p.glass_menu, under);
+                let got = ratio(painted(&p.control_hover, menu), menu);
+                assert!(
+                    got >= 1.1,
+                    "a hovered row is {got:.2}:1 on the menu (dark {dark})"
+                );
+            }
+        }
+        let night = Palette::frost(true, "blue", false, true);
+        let got = contrast_ratio(&night.control, &night.raised);
+        assert!(got >= 1.25, "a field on a card is {got:.2}:1");
     }
 
     /// App glass ships off: until `window_blur` says the compositor blurs app windows and popups, what is behind them
