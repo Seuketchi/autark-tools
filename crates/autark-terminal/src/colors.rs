@@ -1,7 +1,8 @@
 //! The terminal's colours: the theme's own tokens for the background, the text, the cursor and the selection, or the
 //! preset's own where it has them, and for what programs paint the sixteen of the preset asked for (presets.rs). The
 //! lines between panes are in the body's colours, and in Linen so are the title bar and the status bar; Frost's frame
-//! is the desktop's glass. The background can let the desktop through.
+//! is the desktop's glass, but for `iterm2`'s title bar, which stays the body's. The background can let the desktop
+//! through.
 
 use autark_common::shortcuts;
 use autark_common::theme::{Design, Look, Palette, contrast_ratio, mix};
@@ -9,6 +10,7 @@ use gtk::gdk;
 use gtk::prelude::*;
 
 use crate::config::{Config, Scheme};
+use crate::presets::Preset;
 use vte::{Terminal, TerminalExt, TerminalExtManual};
 
 fn parse(hex: &str) -> Option<gdk::RGBA> {
@@ -45,18 +47,22 @@ pub fn scheme(look: &Look, config: &Config) -> (Palette, bool) {
 /// Everything a window's own stylesheet says over the desktop's. In Linen: the title bar with its tabs, the status bar
 /// and the lines between panes in the body's colours, and the rest of the window in the terminal's scheme when that is
 /// its own. In Frost the frame is the desktop's glass (terminal.css), so only the tabs' fills, the lines between panes
-/// and what floats over the body are written.
+/// and what floats over the body are written; with `iterm2` the title bar stays in the body's colours.
 pub fn chrome_css(look: &Look, config: &Config) -> String {
     let (palette, _) = scheme(look, config);
     // The colours as they end up: GTK's transitions fade the bar with the desktop.
     let bar = Bar::of(&body(look, config, &str::to_owned));
     let frost = look.theme.design == Design::Frost;
-    let mut css = if frost {
-        let frame = Bar::on(&look.palette.text, &look.palette.sidebar);
-        frame_css(&frame, &bar, look.theme.dots())
+    let dots = look.theme.dots();
+    let mut css = if !frost {
+        title_css(&bar, &palette, dots) + &status_css(&bar, &palette)
+    } else if config.preset == Preset::Iterm2 {
+        // iterm2 was asked for with its black or white title bar, which the glass is not to take.
+        title_css(&bar, &palette, dots)
     } else {
-        bar_css(&bar, &palette, look.theme.dots())
+        frame_css(&Bar::on(&look.palette.text, &look.palette.sidebar), dots)
     };
+    css.push_str(&line_css(&bar));
     if config.scheme != Scheme::Follow {
         if !frost {
             css.push_str(&window_css(&palette));
@@ -134,10 +140,10 @@ impl Bar {
     }
 }
 
-/// The rules for what is in the body's colours. With `dots`, Frost's window dots keep their own colours, each with a
-/// ring of the bar's so that it shows on a body of its own colour; only the grey they take behind another window is the
-/// bar's, as the theme's could be lost on the body's.
-fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
+/// The title bar and its tabs in the body's colours. With `dots`, Frost's window dots keep their own colours, each
+/// with a ring of the bar's so that it shows on a body of its own colour; only the grey they take behind another window
+/// is the bar's, as the theme's could be lost on the body's.
+fn title_css(bar: &Bar, p: &Palette, dots: bool) -> String {
     let w = "window.terminal-window";
     let Bar {
         background,
@@ -165,11 +171,6 @@ fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
             on_danger = p.on_danger,
         )
     };
-    // A failed command's red, with only as much of the ink in it as reads on the body.
-    let failed = (0..=100)
-        .map(|percent| mix(ink, &p.danger, f64::from(percent) / 100.0))
-        .find(|red| contrast_ratio(red, background) >= 4.5)
-        .unwrap_or_else(|| ink.clone());
     format!(
         "{w} .terminal-titlebar {{ background-color: {background}; color: {ink}; border-bottom-color: alpha({ink}, 0.12); }}
 {w} .terminal-titlebar .window-title {{ color: {ink}; }}
@@ -179,17 +180,43 @@ fn bar_css(bar: &Bar, p: &Palette, dots: bool) -> String {
 {w} .tabstrip button:hover {{ background-color: alpha(currentColor, 0.15); }}
 {w} .tabstrip button.tab-add {{ color: {quiet}; }}
 {w} .tabstrip button.tab-add:hover {{ color: {ink}; }}
-{w} .status-bar {{ background-color: {background}; color: {quiet}; border-top-color: alpha({ink}, 0.12); }}
-{w} .status-bar .failed {{ color: {failed}; }}
-{w} notebook > stack > widget > separator {{ background-color: {active}; }}
 {buttons}"
     )
 }
 
+/// The status bar in the body's colours.
+fn status_css(bar: &Bar, p: &Palette) -> String {
+    let w = "window.terminal-window";
+    let Bar {
+        background,
+        ink,
+        quiet,
+        ..
+    } = bar;
+    // A failed command's red, with only as much of the ink in it as reads on the body.
+    let failed = (0..=100)
+        .map(|percent| mix(ink, &p.danger, f64::from(percent) / 100.0))
+        .find(|red| contrast_ratio(red, background) >= 4.5)
+        .unwrap_or_else(|| ink.clone());
+    format!(
+        "{w} .status-bar {{ background-color: {background}; color: {quiet}; border-top-color: alpha({ink}, 0.12); }}
+{w} .status-bar .failed {{ color: {failed}; }}
+"
+    )
+}
+
+/// The lines between panes, which lie on the body's sheet, in its colours.
+fn line_css(bar: &Bar) -> String {
+    format!(
+        "window.terminal-window notebook > stack > widget > separator {{ background-color: {}; }}\n",
+        bar.active
+    )
+}
+
 /// Frost's part: the frame is one pane of the desktop's glass, so the title bar, the tabs' names and the status bar
-/// are left to the sheet in the desktop's main ink. `frame` gives the current tab's pill, `body` the lines between
-/// panes, which lie on the body's sheet. The dots keep the sheet's own ring.
-fn frame_css(frame: &Bar, body: &Bar, dots: bool) -> String {
+/// are left to the sheet in the desktop's main ink. `frame` gives the current tab's pill. The dots keep the sheet's own
+/// ring.
+fn frame_css(frame: &Bar, dots: bool) -> String {
     let w = "window.terminal-window";
     let Bar {
         ink,
@@ -205,9 +232,7 @@ fn frame_css(frame: &Bar, body: &Bar, dots: bool) -> String {
     format!(
         "{w} .tabstrip .tab:hover {{ background-color: alpha({ink}, 0.08); }}
 {w} .tabstrip .tab.active {{ background-color: {active}; color: {on_active}; }}
-{w} notebook > stack > widget > separator {{ background-color: {line}; }}
-{buttons}",
-        line = body.active
+{buttons}"
     )
 }
 
@@ -368,7 +393,6 @@ mod tests {
     use autark_common::theme::{Controls, Theme};
 
     use super::*;
-    use crate::presets::Preset;
 
     fn look(design: Design, dark: bool) -> Look {
         let theme = Theme {
@@ -592,8 +616,8 @@ mod tests {
     #[test]
     fn the_stylesheet_paints_the_bar_and_its_tabs_from_the_body() {
         for (name, look, config) in bodies() {
-            // Frost's title bar is the window's glass, not the body's colour.
-            if look.theme.design == Design::Frost {
+            // Frost's title bar is the window's glass, not the body's colour, but for iterm2's.
+            if look.theme.design == Design::Frost && config.preset != Preset::Iterm2 {
                 continue;
             }
             let bar = Bar::of(&body(&look, &config, &|hex| hex.to_owned()));
@@ -625,7 +649,7 @@ mod tests {
     #[test]
     fn frosts_frame_is_the_desktops_whatever_the_body() {
         for (name, look, config) in bodies() {
-            if look.theme.design != Design::Frost {
+            if look.theme.design != Design::Frost || config.preset == Preset::Iterm2 {
                 continue;
             }
             for scheme in [Scheme::Follow, Scheme::Light, Scheme::Dark] {
@@ -657,6 +681,62 @@ mod tests {
                     said(&css, ".tabstrip .tab:hover", "background-color"),
                     Some(format!("alpha({}, 0.08)", hex(&look.palette.text))),
                     "{name}"
+                );
+            }
+        }
+    }
+
+    /// `iterm2` keeps its own title bar in Frost: the body's black or white with the tabs on it, and the dots ringed in
+    /// a shade that stands off that. The status line is the glass, as with the others.
+    #[test]
+    fn iterm2_keeps_its_title_bar_in_frost() {
+        for dark in [false, true] {
+            for scheme in [Scheme::Follow, Scheme::Light, Scheme::Dark] {
+                let config = Config {
+                    preset: Preset::Iterm2,
+                    scheme,
+                    ..Config::default()
+                };
+                let mut frost = look(Design::Frost, dark);
+                let body = body(&frost, &config, &|hex| hex.to_owned());
+                let bar = Bar::of(&body);
+                let css = chrome_css(&frost, &config);
+                for (selector, property, wanted) in [
+                    (".terminal-titlebar", "background-color", &bar.background),
+                    (".terminal-titlebar", "color", &bar.ink),
+                    (".terminal-titlebar .window-title", "color", &bar.ink),
+                    (".tabstrip .tab", "color", &bar.quiet),
+                    (".tabstrip .tab.active", "background-color", &bar.active),
+                    (
+                        "windowcontrols button:backdrop",
+                        "background-color",
+                        &bar.active,
+                    ),
+                ] {
+                    assert_eq!(
+                        said(&css, selector, property).as_ref(),
+                        Some(wanted),
+                        "dark={dark} {scheme:?}: {selector} {property}"
+                    );
+                }
+                assert_eq!(
+                    said(&css, "windowcontrols button", "box-shadow"),
+                    Some(format!("0 0 0 1px {}", bar.active))
+                );
+                assert_eq!(rgba(&bar.background), rgba(&body.background));
+                assert!(!css.contains(".status-bar"), "{css}");
+                assert!(
+                    !css.contains("window.terminal-window.scheme-override {"),
+                    "{css}"
+                );
+                frost.theme.controls = Controls::Quiet;
+                assert_eq!(
+                    said(
+                        &chrome_css(&frost, &config),
+                        "windowcontrols button",
+                        "color"
+                    ),
+                    Some(bar.quiet.clone())
                 );
             }
         }
@@ -701,8 +781,9 @@ mod tests {
         }
     }
 
-    /// Linen's quiet window buttons take the bar's ink, so they show on any body. Frost's are on the frame's glass: the
-    /// dots are left to the sheet, with their ring, and the quiet buttons take the desktop's main ink.
+    /// Linen's quiet window buttons take the bar's ink, so they show on any body. Frost's are on the frame's glass (but
+    /// for iterm2's title bar): the dots are left to the sheet, with their ring, and the quiet buttons take the desktop's
+    /// main ink.
     #[test]
     fn the_window_buttons_show_on_the_title_bar() {
         let config = Config {
@@ -730,6 +811,10 @@ mod tests {
         );
         let mut frost = look(Design::Frost, false);
         assert!(frost.theme.dots());
+        let config = Config {
+            preset: Preset::Cool,
+            ..config
+        };
         assert!(!chrome_css(&frost, &config).contains("windowcontrols"));
         frost.theme.controls = Controls::Quiet;
         assert_eq!(

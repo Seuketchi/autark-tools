@@ -1496,8 +1496,8 @@ pub(crate) mod tests {
         window.window.close();
     }
 
-    /// The title bar is as `terminal.toml` has it, as it's saved: the strip stays up with one tab when asked, and in
-    /// Linen the bar is painted in the body's colour.
+    /// The title bar is as `terminal.toml` has it, as it's saved: the strip stays up with one tab when asked, and the bar
+    /// is painted in the body's colour in Linen, and in Frost with `iterm2`; else it is Frost's glass.
     #[gtk::test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn the_title_bar_follows_terminal_toml() {
@@ -1527,9 +1527,16 @@ pub(crate) mod tests {
             let at = (3 * stride + stride / 2) * 4;
             pixels[at..at + 4].to_vec()
         };
-        // In Linen black, as iterm2's dark body is; in Frost the desktop's glass all the same.
+        // Black, as iterm2's dark body is, in either look.
         until("the bar is black", || bar() == [0, 0, 0, 255]);
         themed.set(Design::Frost, false);
+        until("iterm2's bar stays black", || bar() == [0, 0, 0, 255]);
+        // Any other preset's title bar is the desktop's glass in Frost.
+        std::fs::write(
+            &file,
+            "tabs = \"always\"\npreset = \"cool\"\nscheme = \"dark\"\n",
+        )
+        .expect("written");
         until("the bar is the desktop's glass", || near(&bar(), glass()));
 
         std::fs::write(&file, "tabs = \"auto\"\n").expect("written");

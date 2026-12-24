@@ -144,8 +144,9 @@ window.terminal-window.translucent {
 }
 
 /* Frost: one pane of glass with the body on a sheet set into it. The frame is the desktop's glass, whatever the body's
-   scheme: the title bar, the status line and round the sheet, never under it, so that a body that lets the desktop
-   through is not backed by the frame. So the window has no fill of its own. Words on the glass are the main ink. */
+   scheme: the title bar (but for iterm2's, which colors.rs paints in the body's colour), the status line and round the
+   sheet, never under it, so that a body that lets the desktop through is not backed by the frame. So the window has no
+   fill of its own. Words on the glass are the main ink. */
 window.terminal-window.frost {
   background-color: transparent;
   color: @text;
