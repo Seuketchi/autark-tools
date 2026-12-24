@@ -68,12 +68,14 @@ Linen keeps its panel. Under Frost the launcher takes the Island's place (`docs/
   the bar. It holds the search sign and what is typed, in white, with a mint caret. It grows from the Island at rest
   (72 x 24) as it opens and shrinks back as it closes, on the shell's springs; with reduced motion it jumps. The surface is
   sized once, so nothing is resized while it grows.
-- **The Island** is asked to close its card as the launcher opens (`org.autark.Island1.Close`), so that none shows round
-  the field. With no bar running there is nothing to ask.
+- **The Island** is asked for quiet as the launcher opens (`org.autark.Island1.Quiet`), so that no card, strip or banner
+  shows round the field, and let go once the field has gone. It also lets go if the launcher leaves the bus. With no bar
+  running there is nothing to ask.
 - **The results** are a pane of glass 8 px under the field and as wide, there only when there is something to list: an
   empty field is the capsule alone. Each result is one line, its detail at the right, and the selected one has its
   **Enter** box. Copy, paste, switch and "again" are still named where Enter does that instead.
-- **All apps** is at the foot of the panel, beside the hints, so with nothing typed it is reached by `autark-launcher --apps`.
+- **All apps** is at the foot of the panel, beside the hints. With nothing typed there is no panel: **Down** in the empty
+  field opens it, as `autark-launcher --apps` does.
 - **Words on the glass are the main ink**, quieter by size and weight, so that they read over any wallpaper.
 
 ## 5. Where we differ on purpose
