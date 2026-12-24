@@ -592,6 +592,38 @@ fn deliver(app: &gtk::Application, image: &Image, options: &Options, first: bool
 
 #[cfg(test)]
 mod tests {
+    /// Frost's toolbar, menu and thumbnail are glass, so no word on them is a grey.
+    #[test]
+    fn frosts_words_on_glass_are_the_main_ink() {
+        let css = include_str!("shot.css");
+        for selector in [
+            "window.shot-thumb.frost .thumb-label",
+            "popover.shot-popover.frost .shot-menu .heading",
+            "popover.shot-popover.frost .shot-menu radio",
+        ] {
+            let said = css.split('}').any(|rule| {
+                rule.split_once('{').is_some_and(|(list, body)| {
+                    let list = list.rsplit("*/").next().unwrap_or(list);
+                    list.split(',').any(|one| one.trim() == selector)
+                        && body.contains("color: @text;")
+                })
+            });
+            assert!(said, "{selector}");
+        }
+    }
+
+    /// The toolbar lies over the frozen picture of the screen, in its own window, where nothing blurs: only the
+    /// nearly opaque glass keeps it readable over text.
+    #[test]
+    fn frosts_toolbar_is_the_nearly_opaque_glass() {
+        let css = include_str!("shot.css");
+        let (_, rule) = css
+            .split_once("window.shot-overlay.frost .shot-bar {")
+            .expect("the toolbar's rule");
+        let (body, _) = rule.split_once('}').expect("its end");
+        assert!(body.contains("background-color: @glass_app;"), "{body}");
+    }
+
     use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};

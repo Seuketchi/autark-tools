@@ -670,21 +670,56 @@ mod tests {
     use super::{MAIN, NETWORKS, slide};
 
     #[test]
-    fn the_panel_is_pure_black_and_white_and_its_stylesheet_moves_nothing() {
+    fn frosts_panel_is_glass_and_linens_black_and_its_stylesheet_moves_nothing() {
         let css = include_str!("control.css");
-        assert!(css.contains("background-color: #000000"));
         // Motion is drawn: the popover's appearance (menu.rs) and the stack's slide, never a CSS transition on a
         // size, a margin or a padding, which would resize the popup on every frame.
         assert!(!css.contains("transition") && !css.contains("animation"));
-        // Every rule is under the Control Center's own popover, so it touches no other panel.
-        for (selector, _) in crate::frost::rules(css) {
-            for part in selector.split(',') {
-                assert!(
-                    part.trim().starts_with("popover.panel.control-center"),
-                    "{part}"
-                );
+        let rules = crate::frost::rules(css);
+        for (selector, body) in &rules {
+            for part in selector.split(',').map(str::trim) {
+                // Every rule is under the Control Center's own popover, so it touches no other panel.
+                assert!(part.starts_with("popover.panel.control-center"), "{part}");
+                // A colour of its own is Linen's black and white. Under Frost there are only tokens.
+                if body.contains('#') || body.contains("rgb") {
+                    assert!(
+                        part.contains(":not(.frost)"),
+                        "{part} has a colour in Frost"
+                    );
+                }
             }
         }
+        // Linen's panel is black. Frost's takes the menu glass from bar.css, and nothing here paints over it.
+        let fill = |wanted: &str| {
+            crate::frost::rules(concat!(
+                include_str!("../bar.css"),
+                include_str!("control.css")
+            ))
+            .into_iter()
+            .filter(|(selector, _)| selector.split(',').any(|s| s.trim() == wanted))
+            .flat_map(|(_, body)| {
+                body.split(';')
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.trim() == "background-color")
+                    .map(|(_, value)| value.trim().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .next_back()
+        };
+        assert_eq!(
+            fill("popover.panel.control-center:not(.frost) > contents").as_deref(),
+            Some("#000000")
+        );
+        assert_eq!(
+            fill("popover.panel.frost > contents").as_deref(),
+            Some("@glass_menu")
+        );
+        assert_eq!(fill("popover.panel.control-center.frost > contents"), None);
+        // The level is read against the glass, so it is the main ink, not an accent.
+        assert_eq!(
+            fill("popover.panel.control-center.frost scale.control-level highlight").as_deref(),
+            Some("@text")
+        );
     }
 
     /// The two pages of a panel's stack, of different heights, in a window on a display of its own.
