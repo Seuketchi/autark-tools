@@ -54,7 +54,7 @@ refused() {
 }
 SIZE=1440 BLUR_INI=
 refused "SIZE=1440"
-SIZE= BLUR_INI=$work/missing.ini
+SIZE='' BLUR_INI=$work/missing.ini
 refused "a BLUR_INI that is not there"
 printf 'blur_by_default = all\n' >"$work/no-section.ini"
 BLUR_INI=$work/no-section.ini
