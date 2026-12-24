@@ -8,6 +8,9 @@
    as in Control Center, and the "now" tag is black on orange as in the Island: those are the `white` and `black`
    keywords.
 
+   .app-pane and .app-sheet are opt-in: a window without them looks as before. A child of a sheet that paints its own
+   fill covers the sheet's corners unless the sheet clips it (`set_overflow(gtk::Overflow::Hidden)`).
+
    Classes:
      window.autark-app   an app window or dialog (`app::adopt` adds it): rounded corners, clear background
      .dark               on an adopted window while the look is dark (`app::adopt` keeps it)
@@ -35,11 +38,13 @@
      switch              accent when on, white knob in both modes
      spinbutton          a number field with steppers
      .app-stepper        the same look for a hand-built stepper
-     popover             a popover or menu, on the app glass
+     popover             a popover or menu, on the menu glass
      tooltip             a glass capsule, as the dock's
      window.dialog.alert an alert, as a panel
      window.dialog.message the same, as GTK 4.22 names it
      .app-empty          an empty state: icon, caption and a primary button
+     .app-pane           on an adopted window that is one pane of glass: its header and sidebar have no fill of their own
+     .app-sheet          the solid sheet laid in such a pane, for its content
      .app-hud            media controls over pictures and video: the Island's black, white glyphs */
 
 /* Window */
@@ -68,6 +73,34 @@ window.dialog.message.csd {
 
 .app-content {
   background-color: @ground;
+}
+
+/* One pane: the window is the glass, the content a sheet on it. Words on glass are the main ink, never a grey. */
+
+window.autark-app.app-pane {
+  background-color: @glass_window;
+}
+
+window.autark-app.app-pane .app-header.app-header,
+window.autark-app.app-pane .app-sidebar {
+  background: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.autark-app.app-pane .app-header .app-subtitle,
+window.autark-app.app-pane .app-sidebar .app-section,
+window.autark-app.app-pane .app-sidebar .app-subtitle,
+popover .app-section,
+popover .app-subtitle,
+popover.menu accelerator {
+  color: @text;
+}
+
+window.autark-app .app-sheet {
+  margin: var(--space-2);
+  border-radius: var(--radius-sheet);
+  background-color: @surface;
 }
 
 /* Header */
@@ -235,7 +268,7 @@ dropdown popover listview row {
 
 dropdown popover listview row:hover,
 dropdown popover listview row:selected {
-  background-color: @card_on_glass;
+  background-color: @control_hover;
 }
 
 /* Search */
@@ -495,14 +528,14 @@ window.autark-app .app-stepper > button:hover {
   background-color: @control_hover;
 }
 
-/* Popovers and menus: the app glass, which reads with nothing blurred behind it */
+/* Popovers and menus: the menu glass, nearly solid until window_blur says it is blurred */
 
 popover > contents,
 popover.menu > contents {
   padding: var(--space-3);
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
-  background-color: @glass_app;
+  background-color: @glass_menu;
   box-shadow: var(--shadow-panel);
   color: @text;
 }
@@ -522,7 +555,7 @@ popover.menu modelbutton {
 }
 
 popover.menu modelbutton:hover {
-  background-color: @card_on_glass;
+  background-color: @control_hover;
 }
 
 popover.menu separator {
