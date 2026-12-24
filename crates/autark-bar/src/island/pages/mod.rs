@@ -92,6 +92,12 @@ pub trait ModulePage {
         false
     }
 
+    /// Whether the page is showing its open face: a smaller card of its own, with no top row and with the pages' icons
+    /// under it (see `super::motion::FACE_WIDTH`).
+    fn face(&self) -> bool {
+        false
+    }
+
     /// Escape: close the page's own layer (a search, a month grid, an options view) and say so; false if there is none,
     /// and the Island closes instead.
     fn escape(&self) -> bool {
@@ -119,6 +125,54 @@ pub trait ModulePage {
     /// The page's own config file (or one it reads) changed: read it again and apply what differs, without a restart.
     /// Called for every page whenever one of the files in [`super::config::WATCHED`] is written.
     fn reload(&self) {}
+}
+
+/// A button of an open face: round, with no fill of its own. `name` is what it says on hover and to a screen reader.
+pub(crate) fn face_button(child: &impl IsA<gtk::Widget>, name: &str) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .child(child)
+        .valign(gtk::Align::Center)
+        .build();
+    button.add_css_class("island-face-button");
+    name_button(&button, name);
+    button
+}
+
+/// The art (or the clock) at the left of an open face, which opens the whole page.
+pub(crate) fn face_open(child: &impl IsA<gtk::Widget>, name: &str) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .child(child)
+        .valign(gtk::Align::Center)
+        .build();
+    button.add_css_class("island-face-open");
+    name_button(&button, name);
+    button
+}
+
+/// Says what a button does, on hover and to a screen reader.
+pub(crate) fn name_button(button: &gtk::Button, name: &str) {
+    button.set_tooltip_text(Some(name));
+    super::speak::name(button, name);
+}
+
+/// The row of an open face: what opens the whole page, the words, and the two buttons.
+pub(crate) fn face_row(
+    open: &gtk::Button,
+    words: &gtk::Label,
+    buttons: [&gtk::Button; 2],
+) -> gtk::Box {
+    let ends = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    for button in buttons {
+        ends.append(button);
+    }
+    words.set_hexpand(true);
+    words.set_xalign(0.0);
+    words.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    row.append(open);
+    row.append(words);
+    row.append(&ends);
+    row
 }
 
 /// The pages that are built, by id: a stub that returns `None` is not in the list, and its module has no tile.
@@ -185,6 +239,14 @@ impl ModulePage for Music {
     /// The page is the same size whatever it plays; it says only that a menu of its own is open (`Hold`).
     fn on_event(&self, f: Rc<dyn Fn(PageEvent)>) {
         self.page.set_events(f);
+    }
+
+    fn face(&self) -> bool {
+        self.page.face()
+    }
+
+    fn escape(&self) -> bool {
+        self.page.escape()
     }
 
     fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> bool {

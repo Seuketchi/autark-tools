@@ -478,6 +478,12 @@ fn clock(args: Vec<String>) {
     });
 }
 
+/// Whether the card shows the open face (the time left, pause and stop): for a plain timer that runs, is paused or has
+/// just rung, until the whole page is asked for. The setups, a Pomodoro and the stopwatch keep the page.
+fn shows_face(view: &str, pomodoro: bool, full: bool) -> bool {
+    view == "run" && !pomodoro && !full
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The page.
 
@@ -592,8 +598,17 @@ struct Page {
     active: Cell<bool>,
     status: RefCell<Status>,
     mode: Cell<Mode>,
+    tabs_row: gtk::Box,
     tabs: Vec<(Mode, gtk::Button)>,
     stack: gtk::Stack,
+    /// The open face (see [`shows_face`]) and what changes on it.
+    face_row: gtk::Box,
+    face_open: gtk::Button,
+    face_time: gtk::Label,
+    face_pause: gtk::Button,
+    face_stop: gtk::Button,
+    /// The whole page was asked for, by the clock on the face. Forgotten the next time the page opens.
+    full: Cell<bool>,
     // The timer's setup.
     ruler: Rc<Ruler>,
     amount: gtk::Label,
@@ -753,6 +768,27 @@ impl Page {
         watch.append(&watch_buttons);
         stack.add_named(&watch, Some("stopwatch"));
 
+        // The open face: the clock, which opens the whole page, the time left, pause and stop.
+        let icon = |name: &str, size: i32| {
+            let image = gtk::Image::from_icon_name(name);
+            image.set_pixel_size(size);
+            image
+        };
+        let face_open =
+            super::face_open(&icon("lucide-alarm-clock-symbolic", 28), "Open the timer");
+        let face_time = gtk::Label::new(None);
+        face_time.add_css_class("island-face-time");
+        let face_pause = super::face_button(&icon("lucide-pause-symbolic", 20), "Pause timer");
+        // The icon set has no square: the stylesheet draws one.
+        let square = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        square.add_css_class("island-stop-glyph");
+        square.set_halign(gtk::Align::Center);
+        square.set_valign(gtk::Align::Center);
+        let face_stop = super::face_button(&square, "Stop timer");
+        let face_row = super::face_row(&face_open, &face_time, [&face_pause, &face_stop]);
+        face_row.set_visible(false);
+        widget.append(&face_row);
+
         widget.append(&stack);
         Page {
             me,
@@ -761,8 +797,15 @@ impl Page {
             active: Cell::new(false),
             status: RefCell::default(),
             mode: Cell::new(Mode::Timer),
+            tabs_row,
             tabs,
             stack,
+            face_row,
+            face_open,
+            face_time,
+            face_pause,
+            face_stop,
+            full: Cell::new(false),
             ruler,
             amount,
             start,
@@ -835,37 +878,33 @@ impl Page {
                 }
             }
         });
-        self.pause.connect_clicked({
+        for button in [&self.pause, &self.face_pause] {
+            let weak = weak.clone();
+            button.connect_clicked(move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.toggle_pause();
+                }
+            });
+        }
+        self.face_open.connect_clicked({
             let weak = weak.clone();
             move |_| {
                 if let Some(page) = weak.upgrade() {
-                    let paused = page
-                        .status
-                        .borrow()
-                        .timer
-                        .as_ref()
-                        .is_some_and(|t| t.paused());
-                    clock(vec![
-                        "timer".to_owned(),
-                        if paused { "resume" } else { "pause" }.to_owned(),
-                    ]);
+                    page.full.set(true);
+                    page.render();
                 }
             }
         });
         self.next
             .connect_clicked(|_| clock(vec!["pomodoro".to_owned(), "next".to_owned()]));
-        self.cancel.connect_clicked({
+        for button in [&self.cancel, &self.face_stop] {
             let weak = weak.clone();
-            move |_| {
+            button.connect_clicked(move |_| {
                 if let Some(page) = weak.upgrade() {
-                    let pomodoro = page.status.borrow().pomodoro.is_some();
-                    clock(vec![
-                        if pomodoro { "pomodoro" } else { "timer" }.to_owned(),
-                        "cancel".to_owned(),
-                    ]);
+                    page.cancel_run();
                 }
-            }
-        });
+            });
+        }
         self.watch_main.connect_clicked({
             let weak = weak.clone();
             move |_| {
@@ -979,6 +1018,28 @@ impl Page {
         clock(timer_args(self.ruler.minutes.get()));
     }
 
+    fn toggle_pause(&self) {
+        let paused = self
+            .status
+            .borrow()
+            .timer
+            .as_ref()
+            .is_some_and(|t| t.paused());
+        clock(vec![
+            "timer".to_owned(),
+            if paused { "resume" } else { "pause" }.to_owned(),
+        ]);
+    }
+
+    /// Stops what runs: the timer, or the Pomodoro.
+    fn cancel_run(&self) {
+        let pomodoro = self.status.borrow().pomodoro.is_some();
+        clock(vec![
+            if pomodoro { "pomodoro" } else { "timer" }.to_owned(),
+            "cancel".to_owned(),
+        ]);
+    }
+
     fn start_pomodoro(&self) {
         let mut values = DEFAULTS;
         for (at, menu) in self.menus.iter().enumerate() {
@@ -1032,9 +1093,18 @@ impl Page {
         let now_ms = now_ms();
         let now = now_ms / 1000;
         let view = self.view();
-        let resized = self.stack.visible_child_name().as_deref() != Some(view);
+        let face = shows_face(
+            view,
+            self.status.borrow().pomodoro.is_some(),
+            self.full.get(),
+        );
+        let resized = self.stack.visible_child_name().as_deref() != Some(view)
+            || self.face_row.is_visible() != face;
         if resized {
             self.stack.set_visible_child_name(view);
+            self.face_row.set_visible(face);
+            self.tabs_row.set_visible(!face);
+            self.stack.set_visible(!face);
         }
         for (mode, button) in &self.tabs {
             set_class(button, "on", *mode == self.mode.get());
@@ -1046,14 +1116,25 @@ impl Page {
             "run" => {
                 if let Some(timer) = &status.timer {
                     let finished = timer.finished(now);
-                    set_label(
-                        &self.run_big,
-                        &if finished {
-                            "Time’s up".to_owned()
-                        } else {
-                            clock_text(timer.left_ms(now_ms).div_ceil(1000))
-                        },
-                    );
+                    let left = if finished {
+                        "Time’s up".to_owned()
+                    } else {
+                        clock_text(timer.left_ms(now_ms).div_ceil(1000))
+                    };
+                    set_label(&self.run_big, &left);
+                    set_label(&self.face_time, &left);
+                    let (icon, name) = if timer.paused() {
+                        ("lucide-play-symbolic", "Resume timer")
+                    } else {
+                        ("lucide-pause-symbolic", "Pause timer")
+                    };
+                    if let Some(image) = self.face_pause.child().and_downcast::<gtk::Image>()
+                        && image.icon_name().as_deref() != Some(icon)
+                    {
+                        image.set_icon_name(Some(icon));
+                        super::name_button(&self.face_pause, name);
+                    }
+                    self.face_pause.set_visible(!finished);
                     let line = match &status.pomodoro {
                         Some(run) => format!(
                             "{} · session {} of {}",
@@ -1219,6 +1300,8 @@ impl ModulePage for Page {
             return;
         }
         if active {
+            // Opening the page shows its face, whatever was asked of it last time.
+            self.full.set(false);
             // Opens on what runs, else where it was left.
             {
                 let status = self.status.borrow();
@@ -1244,6 +1327,24 @@ impl ModulePage for Page {
     fn live(&self) -> Option<LiveSign> {
         let (icon, text) = sign(&self.status.borrow(), now_ms())?;
         Some(LiveSign { icon, text })
+    }
+
+    fn face(&self) -> bool {
+        shows_face(
+            self.view(),
+            self.status.borrow().pomodoro.is_some(),
+            self.full.get(),
+        )
+    }
+
+    /// Back from the whole page to the face.
+    fn escape(&self) -> bool {
+        let pomodoro = self.status.borrow().pomodoro.is_some();
+        if !shows_face(self.view(), pomodoro, false) || !self.full.replace(false) {
+            return false;
+        }
+        self.render();
+        true
     }
 
     fn key(&self, key: gdk::Key, mods: gdk::ModifierType) -> bool {
@@ -1446,6 +1547,16 @@ mod tests {
         assert_eq!(sign_wait(&status, 1_000_000_000), Some(ms(1000)));
         assert_eq!(sign_wait(&running(0, Some(60)), 1_000_000_000), None);
         assert_eq!(sign_wait(&Status::default(), 1_000_000_000), None);
+    }
+
+    #[test]
+    fn only_a_plain_timer_has_the_open_face() {
+        assert!(shows_face("run", false, false));
+        assert!(!shows_face("run", false, true), "asked for: the whole page");
+        assert!(!shows_face("run", true, false), "a Pomodoro keeps the page");
+        for view in ["setup-timer", "setup-pomodoro", "stopwatch"] {
+            assert!(!shows_face(view, false, false), "{view}");
+        }
     }
 
     /// What the clock writes (`toml::to_string` of its `State`), with the kinds of quotes it uses.

@@ -12,6 +12,7 @@ use gtk::prelude::*;
 
 use super::live::{Glyph, Slots};
 use super::pages::LiveSign;
+use super::pages::music::Art;
 
 /// Bars in the wave, and the heights a bar takes (1 is a speck, [`LEVELS`] the full height).
 pub const BARS: usize = 4;
@@ -70,6 +71,10 @@ pub fn page_words(text: &str) -> (&str, Option<&str>) {
 
 /// How many characters of a page's sign fit in the notch.
 const PAGE_TEXT_CHARS: i32 = 10;
+/// How many characters of a song's title fit at the left of the closed capsule.
+const TRACK_CHARS: i32 = 7;
+/// The round art of a song in the closed capsule.
+const TRACK_ART_PX: i32 = 16;
 
 const WAVE_W: i32 = 18;
 const WAVE_H: i32 = 14;
@@ -106,6 +111,13 @@ impl PageSign {
         PageSign { root, icon, text }
     }
 
+    /// Where the icon goes: before the words, or after them (the right end of the closed capsule, so that it is the
+    /// icon that sits in the round end).
+    fn icon_last(&self, last: bool) {
+        let after = last.then_some(&self.text);
+        self.root.reorder_child_after(&self.icon, after);
+    }
+
     fn set(&self, sign: &LiveSign) {
         if self.icon.icon_name().as_deref() != Some(sign.icon) {
             self.icon.set_icon_name(Some(sign.icon));
@@ -131,6 +143,10 @@ pub struct Signs {
     /// The agent dot, which [`super::pulse`] dims and brightens.
     pub agent: gtk::Box,
     app: gtk::Image,
+    /// The song in the closed capsule: its cover in a circle (the app's icon without one) and its title.
+    art: Art,
+    track: gtk::Box,
+    title: gtk::Label,
     wave: gtk::DrawingArea,
     rec: gtk::DrawingArea,
     cup: gtk::Image,
@@ -138,7 +154,8 @@ pub struct Signs {
     pages: [PageSign; 2],
     phase: Rc<Cell<u32>>,
     app_of: RefCell<(String, String)>,
-    placed: RefCell<Option<Slots>>,
+    /// The slots as they were last placed, and whether as the closed capsule's.
+    placed: RefCell<Option<(Slots, bool)>>,
     shown: RefCell<Vec<Glyph>>,
 }
 
@@ -178,6 +195,14 @@ impl Signs {
         let app = gtk::Image::from_icon_name("multimedia-player");
         app.set_pixel_size(16);
         app.add_css_class("island-app");
+        let art = Art::new(TRACK_ART_PX, 12, "island-track-art");
+        let title = gtk::Label::new(None);
+        title.add_css_class("island-text");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(TRACK_CHARS);
+        let track = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        track.append(&art.stack);
+        track.append(&title);
         let cup = gtk::Image::from_icon_name("lucide-coffee-symbolic");
         cup.set_pixel_size(14);
         cup.add_css_class("island-cup");
@@ -193,6 +218,9 @@ impl Signs {
             trail,
             agent,
             app,
+            art,
+            track,
+            title,
             wave: wave_area,
             rec,
             cup,
@@ -208,6 +236,7 @@ impl Signs {
         match glyph {
             Glyph::Rec => self.rec.clone().upcast(),
             Glyph::App => self.app.clone().upcast(),
+            Glyph::Track => self.track.clone().upcast(),
             Glyph::Wave => self.wave.clone().upcast(),
             Glyph::Agent => self.agent.clone().upcast(),
             Glyph::Cup => self.cup.clone().upcast(),
@@ -223,18 +252,40 @@ impl Signs {
         }
     }
 
-    /// How wide the signs at the two ends are together, as they are now: the notch is never narrower than what it shows.
-    pub fn width(&self) -> i32 {
-        [&self.lead, &self.trail]
-            .iter()
-            .map(|end| end.measure(gtk::Orientation::Horizontal, -1).1)
-            .sum()
+    /// The cover's place in the closed capsule, which the music page fills.
+    pub(crate) fn art(&self) -> Art {
+        self.art.clone()
     }
 
-    /// Puts the signs at their ends. Nothing is touched when the slots are as they were.
-    pub fn apply(&self, slots: &Slots) {
-        if self.placed.borrow().as_ref() == Some(slots) {
+    /// The title beside the cover.
+    pub fn set_track(&self, title: &str) {
+        if self.title.label() != title {
+            self.title.set_label(title);
+            // What the capsule cuts is on hover.
+            self.track.set_tooltip_text(Some(title));
+        }
+    }
+
+    /// How wide the signs at the left end and at the right end are, as they are now.
+    pub fn widths(&self) -> (i32, i32) {
+        let width = |end: &gtk::Box| end.measure(gtk::Orientation::Horizontal, -1).1;
+        (width(&self.lead), width(&self.trail))
+    }
+
+    /// Puts the signs at their ends; `compact`: as the closed capsule has them, with the icons of the right end last.
+    /// Nothing is touched when both are as they were.
+    pub fn apply(&self, slots: &Slots, compact: bool) {
+        if self
+            .placed
+            .borrow()
+            .as_ref()
+            .is_some_and(|(placed, was)| placed == slots && *was == compact)
+        {
             return;
+        }
+        for (at, page) in self.pages.iter().enumerate() {
+            let glyph = [Glyph::Page, Glyph::OtherPage][at];
+            page.icon_last(compact && slots.trail.contains(&glyph));
         }
         for glyph in self.shown.borrow().iter() {
             let widget = self.widget(*glyph);
@@ -252,7 +303,7 @@ impl Signs {
             shown.push(*glyph);
         }
         *self.shown.borrow_mut() = shown;
-        *self.placed.borrow_mut() = Some(slots.clone());
+        *self.placed.borrow_mut() = Some((slots.clone(), compact));
     }
 
     /// Names the app that plays: its icon from the desktop entry's file, else the first themed name that exists. Nothing
@@ -271,6 +322,7 @@ impl Signs {
                 .and_then(|info| info.icon())
         {
             self.app.set_from_gicon(&icon);
+            self.art.none.set_from_gicon(&icon);
             return;
         }
         let theme = gtk::gdk::Display::default().map(|d| gtk::IconTheme::for_display(&d));
@@ -282,6 +334,7 @@ impl Signs {
             })
             .unwrap_or_else(|| "multimedia-player".to_owned());
         self.app.set_icon_name(Some(&name));
+        self.art.none.set_icon_name(Some(&name));
     }
 
     /// One beat: the wave takes its next step, if it is shown.

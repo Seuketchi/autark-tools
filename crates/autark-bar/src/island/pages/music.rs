@@ -23,8 +23,15 @@ pub const PAGE: &str = "music";
 
 pub struct Page {
     pub widget: gtk::Box,
-    art: gtk::Stack,
-    cover: gtk::Image,
+    /// Every place the cover shows: the card, its face, and the closed capsule's sign (see [`Page::add_art`]).
+    arts: RefCell<Vec<Art>>,
+    /// The open face (see [`shows_face`]), and what changes on it.
+    face_row: gtk::Box,
+    face_title: gtk::Label,
+    face_play: gtk::Button,
+    face_next: gtk::Button,
+    /// The whole player was asked for, by the art on the face. Forgotten the next time the page opens.
+    full: Cell<bool>,
     title: gtk::Label,
     detail: gtk::Label,
     /// The line of the track: `progress` (`bar`), or the slider that seeks (`seek`) where the player can.
@@ -198,6 +205,12 @@ impl View {
     }
 }
 
+/// Whether the card shows its open face (the art, the title, pause and skip) and not the whole player: while there is a
+/// player, until the whole one is asked for.
+fn shows_face(present: bool, full: bool) -> bool {
+    present && !full
+}
+
 /// The view to show: the one asked for while the player has what it needs (lyrics, a list to come), else the player.
 fn view_for(wanted: View, summary: &Summary) -> View {
     match wanted {
@@ -259,7 +272,7 @@ fn fraction(position_us: i64, length_us: Option<i64>) -> Option<f64> {
 }
 
 /// The big line: the track, or the artist when the player gave no title, or the player's name when it says nothing.
-fn heading(summary: &Summary) -> String {
+pub(crate) fn heading(summary: &Summary) -> String {
     [&summary.title, &summary.artist, &summary.identity]
         .into_iter()
         .find(|part| !part.is_empty())
@@ -364,8 +377,46 @@ const VOLUME_QUIET: Duration = Duration::from_millis(600);
 
 /// The side of the cover as it is kept, in px: twice what is shown, so that it is sharp on a scaled screen.
 const COVER_PX: i32 = 144;
-/// How big the cover shows on the card.
+/// How big the cover shows on the card, and on its face.
 const ART_PX: i32 = 112;
+const FACE_ART_PX: i32 = 56;
+
+/// The cover of the song, or a note where there is none, at one of the sizes it shows at.
+#[derive(Clone)]
+pub(crate) struct Art {
+    pub(crate) stack: gtk::Stack,
+    cover: gtk::Image,
+    /// What shows with no cover.
+    pub(crate) none: gtk::Image,
+}
+
+impl Art {
+    /// `side` px square, with a note of `note` px where there is no cover.
+    pub(crate) fn new(side: i32, note: i32, class: &str) -> Art {
+        let cover = gtk::Image::new();
+        cover.set_pixel_size(side);
+        let stack = gtk::Stack::new();
+        stack.add_css_class(class);
+        stack.set_overflow(gtk::Overflow::Hidden);
+        stack.set_halign(gtk::Align::Center);
+        stack.set_valign(gtk::Align::Center);
+        stack.set_size_request(side, side);
+        stack.add_named(&cover, Some("cover"));
+        let none = gtk::Image::from_icon_name("lucide-music-symbolic");
+        none.set_pixel_size(note);
+        stack.add_named(&none, Some("none"));
+        stack.set_visible_child_name("none");
+        Art { stack, cover, none }
+    }
+
+    fn show(&self, cover: Option<&gtk::gdk::MemoryTexture>) {
+        if let Some(cover) = cover {
+            self.cover.set_paintable(Some(cover));
+        }
+        self.stack
+            .set_visible_child_name(if cover.is_some() { "cover" } else { "none" });
+    }
+}
 
 /// A cover as pixels, square and no bigger than [`COVER_PX`]: made on a thread of its own, and a texture on the main one.
 pub(crate) struct Cover {
@@ -431,21 +482,23 @@ impl Page {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
         widget.add_css_class("island-nowplaying");
 
-        // The cover, or a note where there is none.
         // The cover is a texture of [`COVER_PX`] square at most, shown at 112 px on the left of the card: its size is the
         // image's own, so what the file's size is can not make the card taller.
-        let cover = gtk::Image::new();
-        cover.set_pixel_size(ART_PX);
-        let art = gtk::Stack::new();
-        art.add_css_class("island-art");
-        art.set_overflow(gtk::Overflow::Hidden);
-        art.set_valign(gtk::Align::Center);
-        art.set_size_request(ART_PX, ART_PX);
-        art.add_named(&cover, Some("cover"));
-        let note = gtk::Image::from_icon_name("lucide-music-symbolic");
-        note.set_pixel_size(40);
-        art.add_named(&note, Some("none"));
-        art.set_visible_child_name("none");
+        let art = Art::new(ART_PX, 40, "island-art");
+
+        // The open face: the art, which opens the whole player, the title, pause and skip.
+        let face_art = Art::new(FACE_ART_PX, 24, "island-face-art");
+        let face_open = super::face_open(&face_art.stack, "Open the player");
+        let face_title = gtk::Label::new(None);
+        face_title.add_css_class("island-track");
+        let face_icon = |icon: &str| {
+            let image = gtk::Image::from_icon_name(icon);
+            image.set_pixel_size(20);
+            image
+        };
+        let face_play = super::face_button(&face_icon("lucide-play-symbolic"), "Play");
+        let face_next = super::face_button(&face_icon("lucide-skip-forward-symbolic"), "Next");
+        let face_row = super::face_row(&face_open, &face_title, [&face_play, &face_next]);
 
         let title = gtk::Label::builder()
             .xalign(0.0)
@@ -578,7 +631,7 @@ impl Page {
             side.append(child);
         }
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-        top.append(&art);
+        top.append(&art.stack);
         top.append(&side);
         // The lyrics and the list to come take the place of the cover and the controls, at the same height.
         let lyrics_text = gtk::Label::builder()
@@ -617,6 +670,7 @@ impl Page {
         none.append(&nothing);
         none.append(&none_button);
         stack.add_named(&none, Some(NO_PLAYER));
+        widget.append(&face_row);
         widget.append(&stack);
         widget.append(&level);
         widget.set_visible(false);
@@ -625,6 +679,8 @@ impl Page {
             (&previous, Command::Previous),
             (&play, Command::PlayPause),
             (&next, Command::Next),
+            (&face_play, Command::PlayPause),
+            (&face_next, Command::Next),
         ] {
             let hub = hub.clone();
             b.connect_clicked(move |_| hub.command(command));
@@ -632,8 +688,12 @@ impl Page {
         let stream = Rc::new(Cell::new(None::<u32>));
         let page = Rc::new(Page {
             widget,
-            art,
-            cover,
+            arts: RefCell::new(vec![art, face_art]),
+            face_row,
+            face_title,
+            face_play,
+            face_next,
+            full: Cell::new(false),
             title,
             detail,
             line,
@@ -753,6 +813,17 @@ impl Page {
                 }
             }
         });
+        face_open.connect_clicked({
+            let weak = Rc::downgrade(&page);
+            move |_| {
+                if let Some(page) = weak.upgrade() {
+                    page.full.set(true);
+                    let present = page.shown.borrow().present;
+                    page.apply_view(present);
+                    page.send(PageEvent::Changed);
+                }
+            }
+        });
         page.none_button.connect_clicked({
             let weak = Rc::downgrade(&page);
             move |_| {
@@ -833,12 +904,15 @@ impl Page {
         }
     }
 
-    /// Shows the view that is chosen (or the line for no player), and lights its button.
+    /// Shows the face, or the view that is chosen (or the line for no player), and lights its button.
     fn apply_view(&self, present: bool) {
         let view = self.view.get();
+        let face = shows_face(present, self.full.get());
+        self.face_row.set_visible(face);
+        self.stack.set_visible(!face);
         self.stack
             .set_visible_child_name(if present { view.name() } else { NO_PLAYER });
-        self.level.set_visible(present);
+        self.level.set_visible(present && !face);
         for (button, mine) in [
             (&self.lyrics_button, View::Lyrics),
             (&self.queue_button, View::Queue),
@@ -848,6 +922,32 @@ impl Page {
             } else {
                 button.remove_css_class("on");
             }
+        }
+    }
+
+    /// Whether the page shows its face now.
+    pub fn face(&self) -> bool {
+        shows_face(self.shown.borrow().present, self.full.get())
+    }
+
+    /// Back from the whole player to the face; false when the face shows already.
+    pub fn escape(&self) -> bool {
+        let present = self.shown.borrow().present;
+        if !present || !self.full.replace(false) {
+            return false;
+        }
+        self.apply_view(present);
+        true
+    }
+
+    /// Another place the cover shows (the closed capsule's sign): it is kept up to date with the card's own.
+    pub(crate) fn add_art(&self, art: Art) {
+        self.arts.borrow_mut().push(art);
+    }
+
+    fn show_cover(&self, cover: Option<&gtk::gdk::MemoryTexture>) {
+        for art in self.arts.borrow().iter() {
+            art.show(cover);
         }
     }
 
@@ -1072,6 +1172,19 @@ impl Page {
         let before = self.shown.borrow().clone();
         if before != *summary {
             set_label(&self.title, &heading(summary));
+            set_label(&self.face_title, &heading(summary));
+            let (icon, tip) = if summary.playing {
+                ("lucide-pause-symbolic", "Pause")
+            } else {
+                ("lucide-play-symbolic", "Play")
+            };
+            if let Some(image) = self.face_play.child().and_downcast::<gtk::Image>() {
+                image.set_icon_name(Some(icon));
+            }
+            super::name_button(&self.face_play, tip);
+            self.face_play.set_sensitive(summary.can_control);
+            self.face_next
+                .set_sensitive(summary.can_control && summary.can_next);
             set_label(&self.detail, &subline(summary));
             self.show_source(summary);
             self.show_extras(&before, summary);
@@ -1089,11 +1202,6 @@ impl Page {
             self.next
                 .set_sensitive(summary.can_control && summary.can_next);
             self.play.set_sensitive(summary.can_control);
-            let (icon, tip) = if summary.playing {
-                ("lucide-pause-symbolic", "Pause")
-            } else {
-                ("lucide-play-symbolic", "Play")
-            };
             self.play.set_icon_name(icon);
             self.play.set_tooltip_text(Some(tip));
             crate::island::speak::name(&self.play, tip);
@@ -1168,7 +1276,7 @@ impl Page {
     /// Reads the cover once, when the track changes, and not when the card opens: off the main thread, and scaled down
     /// there, so that a big file neither holds the bar up nor goes to the GPU whole.
     fn set_cover(self: &Rc<Self>, url: &str) {
-        self.art.set_visible_child_name("none");
+        self.show_cover(None);
         let Some(path) = cover_path(url) else { return };
         let (url, weak) = (url.to_owned(), Rc::downgrade(self));
         glib::spawn_future_local(async move {
@@ -1182,8 +1290,7 @@ impl Page {
                 return;
             }
             if let Some(cover) = cover {
-                page.cover.set_paintable(Some(&cover.texture()));
-                page.art.set_visible_child_name("cover");
+                page.show_cover(Some(&cover.texture()));
             }
         });
     }
@@ -1193,6 +1300,11 @@ impl Page {
         if active {
             self.watch_audio();
             self.read_player_app();
+            // Opening the page shows its face, whatever was asked of it last time.
+            if !self.active.get() && self.full.replace(false) {
+                let present = self.shown.borrow().present;
+                self.apply_view(present);
+            }
         }
         self.active.set(active);
         self.reconcile();
@@ -1604,6 +1716,16 @@ mod tests {
         stage.append(&slider);
         let (_, height, ..) = slider.measure(gtk::Orientation::Vertical, 300);
         assert!(height <= 16, "{height}");
+    }
+
+    #[test]
+    fn mpris_the_card_opens_on_its_face_until_the_whole_player_is_asked_for() {
+        assert!(shows_face(true, false));
+        assert!(!shows_face(true, true), "asked for: the whole player");
+        assert!(
+            !shows_face(false, false),
+            "no player: the card says so and offers one"
+        );
     }
 
     #[test]

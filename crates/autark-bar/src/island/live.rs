@@ -1,15 +1,17 @@
-//! What the notch shows while it rests: which live activities there are and where their signs go. No widgets and no
+//! What the Island shows while it is closed: which live activities there are and where their signs go. No widgets and no
 //! clock, so the choices are tested without a compositor.
 //!
 //! Six things can be live, in the order they win a place: a recording, up to two pages' own signs (a timer running, a
 //! download), music playing, an agent at work and a keep-awake hold. The first one is the *lead* (the sign at the
 //! notch's left end); the signs of the rest, and the second half of the lead's own (the sound wave of music), are the
-//! *trail* at its right end.
+//! *trail* at its right end. The closed capsule places them by [`Live::compact_slots`] instead: the song left, a timer
+//! right.
 //!
 //! The strip says the same things in the same order (see [`strip`]): the lead's words on the notch's own line, where its
 //! sign is, and the words of every other live thing on a line under it, each with its action.
 //!
-//! Power: only music playing moves at a rate of its own, on one timer of [`BEAT`] (4 Hz).
+//! Power: only the wave of music playing moves at a rate of its own, on one timer of [`BEAT`] (4 Hz), and only where it
+//! is drawn: not in the closed capsule.
 //! An agent at work is [`super::pulse`]'s one-second dot. Everything else is still, and with none of them live the
 //! notch asks for no timer at all.
 
@@ -43,6 +45,8 @@ pub enum Glyph {
     OtherPage,
     /// The icon of the app that plays.
     App,
+    /// The round art and the title of the track, in the closed capsule.
+    Track,
     /// The stepped sound wave of music playing.
     Wave,
     /// The accent dot of an agent at work.
@@ -130,6 +134,29 @@ impl Live {
         Slots {
             lead: Some(first.lead()),
             trail,
+        }
+    }
+
+    /// Where the signs go in the closed capsule: the song at the left, as its art and title with no wave, so that it
+    /// holds still; the pages' signs (a timer, a download) at the right. Without a song the first other thing leads.
+    pub fn compact_slots(&self) -> Slots {
+        let kinds = self.kinds();
+        let page = |kind: &Kind| matches!(kind, Kind::Page | Kind::OtherPage);
+        let lead = if self.media {
+            Some(Kind::Media)
+        } else {
+            kinds.iter().copied().find(|kind| !page(kind))
+        };
+        Slots {
+            lead: lead.map(|kind| match kind {
+                Kind::Media => Glyph::Track,
+                other => other.lead(),
+            }),
+            trail: kinds
+                .into_iter()
+                .filter(|kind| Some(*kind) != lead)
+                .map(Kind::lead)
+                .collect(),
         }
     }
 
@@ -369,6 +396,67 @@ mod tests {
                 ..Live::default()
             }
             .needs_beat()
+        );
+    }
+
+    fn compact(live: Live) -> (Option<Glyph>, Vec<Glyph>) {
+        let slots = live.compact_slots();
+        (slots.lead, slots.trail)
+    }
+
+    #[test]
+    fn the_compact_capsule_has_the_song_at_its_left_and_a_timer_at_its_right() {
+        let song = Live {
+            media: true,
+            ..Live::default()
+        };
+        let timer = Live {
+            page: true,
+            ..Live::default()
+        };
+        // The art and the title, and no wave: the capsule holds still.
+        assert_eq!(compact(song), (Some(Glyph::Track), vec![]));
+        assert_eq!(compact(timer), (None, vec![Glyph::Page]));
+        assert_eq!(
+            compact(Live { page: true, ..song }),
+            (Some(Glyph::Track), vec![Glyph::Page])
+        );
+        assert_eq!(compact(Live::default()), (None, vec![]));
+    }
+
+    #[test]
+    fn every_other_live_thing_keeps_its_sign_in_the_compact_capsule() {
+        let all = Live {
+            recording: true,
+            page: true,
+            other_page: true,
+            media: true,
+            agents: true,
+            keep_awake: true,
+        };
+        assert_eq!(
+            compact(all),
+            (
+                Some(Glyph::Track),
+                vec![
+                    Glyph::Rec,
+                    Glyph::Page,
+                    Glyph::OtherPage,
+                    Glyph::Agent,
+                    Glyph::Cup
+                ]
+            )
+        );
+        // Without a song the first that is not a page's sign leads.
+        assert_eq!(
+            compact(Live {
+                media: false,
+                ..all
+            }),
+            (
+                Some(Glyph::Rec),
+                vec![Glyph::Page, Glyph::OtherPage, Glyph::Agent, Glyph::Cup]
+            )
         );
     }
 

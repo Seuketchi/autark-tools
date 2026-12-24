@@ -24,6 +24,13 @@ A button with nothing behind it is hidden, not drawn dead.
 
 ## Where we differ on purpose
 
+- **The page opens on a face**, a small card (352 wide) with the art, the title, play/pause, next and the icons of the
+  other pages (Clipboard, Files, Recent captures, Scratchpad, Manor, all pages). Everything in the table above is on the
+  whole player, which a click on the art opens; Escape goes back to the face, and the page shows the face again the next
+  time it opens. With no player there is no face.
+- **Closed, the capsule shows the song at its left** as a round cover (the app's icon without one) and the title, with
+  no wave, so that nothing moves at rest. The wave is in the strip, with the pointer on the Island.
+
 - **Lyrics and Up next depend on the player.** Few MPRIS players give lyrics (`xesam:asText`) or a track list; for those
   the buttons are not there. We do not fetch lyrics from the network and we do not keep a queue of our own.
 - **The list is read, not watched closely.** It is read when a player appears, and again when it says its list changed
