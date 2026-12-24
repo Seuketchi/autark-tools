@@ -1531,6 +1531,20 @@ pub(crate) mod tests {
         until("the bar is black", || bar() == [0, 0, 0, 255]);
         themed.set(Design::Frost, false);
         until("iterm2's bar stays black", || bar() == [0, 0, 0, 255]);
+        // Just inside the sheet's top left corner: the black body meets the black bar with no glass between.
+        let corner = || {
+            settled();
+            let (pixels, stride) = rendered(&window.window);
+            let sheet = window
+                .notebook
+                .compute_bounds(&window.window)
+                .expect("in the window");
+            let at = ((sheet.y() + 1.0) as usize * stride + (sheet.x() + 1.0) as usize) * 4;
+            pixels[at..at + 4].to_vec()
+        };
+        until("the sheet's corner is square", || {
+            corner() == [0, 0, 0, 255]
+        });
         // Any other preset's title bar is the desktop's glass in Frost.
         std::fs::write(
             &file,
@@ -1538,6 +1552,9 @@ pub(crate) mod tests {
         )
         .expect("written");
         until("the bar is the desktop's glass", || near(&bar(), glass()));
+        until("the sheet's corner is round again", || {
+            near(&corner(), glass())
+        });
 
         std::fs::write(&file, "tabs = \"auto\"\n").expect("written");
         until("the title is back", title_up);

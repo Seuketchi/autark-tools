@@ -57,10 +57,13 @@ pub fn chrome_css(look: &Look, config: &Config) -> String {
     let mut css = if !frost {
         title_css(&bar, &palette, dots) + &status_css(&bar, &palette)
     } else if config.preset == Preset::Iterm2 {
-        // iterm2 was asked for with its black or white title bar, which the glass is not to take.
+        // iterm2 was asked for with its black or white title bar, which the glass is not to take. The body meets it
+        // flush: round corners on the sheet would show the glass between the two.
         title_css(&bar, &palette, dots)
+            + "window.terminal-window notebook.terminal-sheet, window.terminal-window .terminal-frame \
+               { border-top-left-radius: 0; border-top-right-radius: 0; }\n"
     } else {
-        frame_css(&Bar::on(&look.palette.text, &look.palette.sidebar), dots)
+        frame_css(&hex(&look.palette.text), dots)
     };
     css.push_str(&line_css(&bar));
     if config.scheme != Scheme::Follow {
@@ -72,8 +75,8 @@ pub fn chrome_css(look: &Look, config: &Config) -> String {
     css
 }
 
-/// What the title bar, the status bar and the lines between panes are painted in, as `#RRGGBB`: a ground (the body's
-/// background, or in Frost the frame's), and shades between it and its ink that read on it.
+/// What the title bar, the status bar and the lines between panes are painted in, as `#RRGGBB`: the body's background,
+/// and shades between it and the body's foreground that read on it.
 struct Bar {
     background: String,
     /// The title's, and a button's under the pointer.
@@ -108,12 +111,8 @@ fn readable(ink: &str, under: &str) -> String {
 
 impl Bar {
     fn of(body: &Body) -> Self {
-        Self::on(&body.foreground, &body.background)
-    }
-
-    fn on(foreground: &str, background: &str) -> Self {
-        let background = hex(background);
-        let ink = readable(&hex(foreground), &background);
+        let background = hex(&body.background);
+        let ink = readable(&hex(&body.foreground), &background);
         let softer = mix(&ink, &background, 0.75);
         let quiet = if contrast_ratio(&softer, &background) >= 4.5 {
             softer
@@ -214,16 +213,10 @@ fn line_css(bar: &Bar) -> String {
 }
 
 /// Frost's part: the frame is one pane of the desktop's glass, so the title bar, the tabs' names and the status bar
-/// are left to the sheet in the desktop's main ink. `frame` gives the current tab's pill. The dots keep the sheet's own
-/// ring.
-fn frame_css(frame: &Bar, dots: bool) -> String {
+/// are left to the sheet in the desktop's main ink, `ink`. The current tab is filled with the accent, as a shade of the
+/// ink's can be the very shade of the glass over what is behind it. The dots keep the sheet's own ring.
+fn frame_css(ink: &str, dots: bool) -> String {
     let w = "window.terminal-window";
-    let Bar {
-        ink,
-        active,
-        on_active,
-        ..
-    } = frame;
     let buttons = if dots {
         String::new()
     } else {
@@ -231,7 +224,8 @@ fn frame_css(frame: &Bar, dots: bool) -> String {
     };
     format!(
         "{w} .tabstrip .tab:hover {{ background-color: alpha({ink}, 0.08); }}
-{w} .tabstrip .tab.active {{ background-color: {active}; color: {on_active}; }}
+{w} .tabstrip .tab.active {{ background-color: @accent; color: @on_accent; }}
+{w} .tabstrip .tab.active button:focus-visible {{ outline-color: @on_accent; }}
 {buttons}"
     )
 }
@@ -390,7 +384,7 @@ pub fn apply(terminal: &Terminal, look: &Look, config: &Config) {
 
 #[cfg(test)]
 mod tests {
-    use autark_common::theme::{Controls, Theme};
+    use autark_common::theme::{Controls, FROST_ACCENTS, Theme};
 
     use super::*;
 
@@ -672,11 +666,22 @@ mod tests {
                     scheme != Scheme::Follow,
                     "{name}: a scheme of its own still has its find bar"
                 );
-                let frame = &look.palette.sidebar;
-                let pill = said(&css, ".tabstrip .tab.active", "background-color").expect("a fill");
-                let on = said(&css, ".tabstrip .tab.active", "color").expect("a colour");
-                assert!(contrast_ratio(&pill, frame) >= 3.0, "{name}: the pill");
-                assert!(contrast_ratio(&on, &pill) >= 4.5, "{name}: its name");
+                for (selector, property, wanted) in [
+                    (".tabstrip .tab.active", "background-color", "@accent"),
+                    (".tabstrip .tab.active", "color", "@on_accent"),
+                    // The accent's ring would not show on the accent.
+                    (
+                        ".tabstrip .tab.active button:focus-visible",
+                        "outline-color",
+                        "@on_accent",
+                    ),
+                ] {
+                    assert_eq!(
+                        said(&css, selector, property).as_deref(),
+                        Some(wanted),
+                        "{name}: {selector} {property}"
+                    );
+                }
                 assert_eq!(
                     said(&css, ".tabstrip .tab:hover", "background-color"),
                     Some(format!("alpha({}, 0.08)", hex(&look.palette.text))),
@@ -684,6 +689,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// In Frost the current tab's pill is on glass, so on whatever is behind it: over black and over white it is not the
+    /// glass's own shade, and its name reads on it. (The floor is what the faintest accent reaches, not a mark's 3:1.)
+    #[test]
+    fn frosts_current_tab_shows_on_the_glass_over_black_and_white() {
+        let mut found = Vec::new();
+        for (accent, ..) in FROST_ACCENTS {
+            for dark in [false, true] {
+                let mut frost = look(Design::Frost, dark);
+                frost.palette = Palette::frost_with(dark, accent, false, true, true);
+                let css = chrome_css(&frost, &Config::default());
+                let colour = |property: &str| {
+                    let value = said(&css, ".tabstrip .tab.active", property).expect("a rule");
+                    let Some(name) = value.strip_prefix('@') else {
+                        return value;
+                    };
+                    let tokens = frost.palette.tokens();
+                    let token = tokens.iter().find(|(token, _)| *token == name);
+                    token.expect("a token").1.to_owned()
+                };
+                let (pill, on) = (colour("background-color"), colour("color"));
+                assert!(contrast_ratio(&on, &pill) >= 4.5, "{accent} dark={dark}");
+                let glass = &frost.palette.glass_window;
+                for under in ["#000000", "#FFFFFF"] {
+                    let behind = mix(&hex(glass), under, rgba(glass).alpha().into());
+                    let ratio = contrast_ratio(&pill, &behind);
+                    if ratio < 1.2 {
+                        found.push(format!("{accent} dark={dark} over {under}: {ratio:.2}"));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     /// `iterm2` keeps its own title bar in Frost: the body's black or white with the tabs on it, and the dots ringed in
