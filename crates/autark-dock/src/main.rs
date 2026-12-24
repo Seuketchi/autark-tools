@@ -1853,6 +1853,29 @@ mod tests {
         }
     }
 
+    /// What the rule for `selector` says in frost.css.
+    fn frost_rule(selector: &str) -> &'static str {
+        include_str!("frost.css")
+            .split_once(&format!("\n{selector} {{"))
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .map_or("", |(body, _)| body)
+    }
+
+    #[test]
+    fn frosts_running_dot_wears_a_ring_in_the_other_tone() {
+        // The dot is @text, so its ring is the sheet's colour: light by day and dark by night.
+        let ring = frost_rule("window.dock.frost.dots .running .dot");
+        assert!(ring.contains("box-shadow: 0 0 0 1px @surface;"), "{ring}");
+    }
+
+    #[test]
+    fn frosts_tooltip_is_a_small_glass_label() {
+        let tooltip = frost_rule("tooltip.frost");
+        assert!(tooltip.contains("background-color: @glass;"), "{tooltip}");
+        assert!(tooltip.contains("border-radius: 12px;"), "{tooltip}");
+        assert!(tooltip.contains("color: @text;"), "{tooltip}");
+    }
+
     #[test]
     fn frosts_sheet_uses_tokens_and_lengths_that_exist() {
         use autark_common::theme::{Design, Palette, lengths};
