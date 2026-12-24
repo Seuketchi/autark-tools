@@ -18,6 +18,9 @@
 #   LOOK           linen or frost: written to theme.toml as `look`
 #   THEME_EXTRA    more lines for theme.toml
 #   WAYFIRE_INI    a wayfire.ini to use instead of the generated one
+#   SIZE           the output's size, WxH (default 1280x800)
+#   BLUR_INI       a file with a [blur] section to use instead of the generated one, such as data/wayfire/blur.ini
+#                  (the generated one blurs everything). Neither SIZE nor BLUR_INI is read when WAYFIRE_INI is set.
 #   BLUR           0 to leave the blur plugin out
 #   WLR_RENDER_DRM_DEVICE  the GPU's render node (default: the first one an Intel or AMD GPU drives, which is printed)
 #   KEEP           1 to leave $LK_TMP (the logs, the screenshots) behind and print where it is
@@ -46,6 +49,20 @@ lk_render_node() {
 session_start() {
   # $1: the theme, light or dark.
   theme=${1:-light}
+  # Checked before anything is started, so that a mistake leaves nothing to clean up.
+  case ${SIZE:-1280x800} in
+    *[!0-9x]* | *x*x* | x* | *x) lk_size_bad=1 ;;
+    *x*) lk_size_bad= ;;
+    *) lk_size_bad=1 ;;
+  esac
+  [ -z "$lk_size_bad" ] || {
+    echo "session.sh: SIZE is WxH, such as 1440x900, not '$SIZE'" >&2
+    return 1
+  }
+  [ -z "${BLUR_INI:-}" ] || grep -qs '^\[blur\]' "$BLUR_INI" || {
+    echo "session.sh: BLUR_INI ($BLUR_INI) is not a file with a [blur] section" >&2
+    return 1
+  }
   LK_TMP=$(mktemp -d /tmp/lk.XXXXXX)
   mkdir -p "$LK_TMP/run" "$LK_TMP/home/.config/autark" "$LK_TMP/home/Pictures"
   chmod 700 "$LK_TMP/run"
@@ -82,9 +99,14 @@ plugins = $plugins
 preferred_decoration_mode = client
 
 [output:HEADLESS-1]
-mode = 1280x800@60000
+mode = ${SIZE:-1280x800}@60000
 position = 0,0
 
+EOF
+    if [ -n "${BLUR_INI:-}" ]; then
+      cat "$BLUR_INI" >>"$ini"
+    else
+      cat >>"$ini" <<EOF
 [blur]
 blur_by_default = all
 method = kawase
@@ -95,6 +117,7 @@ saturation = 1.4
 alpha_threshold = 0.5
 alpha_exponent = 2.0
 EOF
+    fi
   fi
   wayfire -c "$ini" >"$LK_TMP/wayfire.log" 2>&1 &
   LK_WAYFIRE=$!
