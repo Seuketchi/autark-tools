@@ -7,7 +7,7 @@ mod backend;
 mod editor;
 mod logic;
 #[cfg(test)]
-#[path = "../../autark-archive/src/pane_check.rs"]
+#[path = "../../autark-common/testing/pane_check.rs"]
 mod pane_check;
 mod service;
 mod window;
