@@ -152,8 +152,37 @@ mod tests {
         assert_eq!(panel_offset(true), 6);
     }
 
+    /// A hovered item and an open menu are seen: a fill of their own, with the words on it at 9:1 or better.
     #[test]
-    fn frosts_fainter_hover_leaves_the_recording_button_its_fill() {
+    fn frosts_hovered_and_open_items_are_filled_and_read_at_nine_to_one() {
+        let rules = rules(include_str!("bar.css"));
+        let fill = |selector: &str| {
+            value(&rules, &[selector.to_owned()], "background-color").expect(selector)
+        };
+        for selector in [
+            ".frost button.item:hover",
+            ".frost menubutton.item > button:hover",
+            ".frost menubutton.item > button:checked",
+        ] {
+            assert_eq!(fill(selector), "@control_hover", "{selector}");
+        }
+        for look in themes().into_iter().filter(|t| t.design == Design::Frost) {
+            let palette = look.palette();
+            // Opaque, so what is behind the bar does not come into it.
+            let (hex, alpha) = paint("@control_hover", &palette).unwrap();
+            assert_eq!(alpha, 1.0);
+            let ratio = theme::contrast_ratio(&palette.text, &hex);
+            assert!(
+                ratio >= 9.0,
+                "{:?} contrast={}: {ratio:.2}",
+                look.theme,
+                look.contrast
+            );
+        }
+    }
+
+    #[test]
+    fn frosts_hover_leaves_the_recording_button_its_fill() {
         // The two are as specific, so the later one wins.
         let css = include_str!("bar.css");
         let at = |selector: &str| css.find(selector).expect(selector);

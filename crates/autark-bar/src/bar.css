@@ -66,12 +66,12 @@ menubutton.item > button:checked {
   background-color: alpha(@text, 0.07);
 }
 
-/* Frost's bar is thinner glass: at night, over a white picture, text reads at 4.5:1 only with this much less. Kept above
-   the recording rules, which are as specific and must win. */
+/* Frost's bar is thin glass, so a wash of the ink is either unseen or costs the words their contrast over a white
+   picture: the fill is the opaque hover token. Kept above the recording rules, which are as specific and must win. */
 .frost button.item:hover,
 .frost menubutton.item > button:hover,
 .frost menubutton.item > button:checked {
-  background-color: alpha(@text, 0.02);
+  background-color: @control_hover;
 }
 
 popover.panel > contents {
