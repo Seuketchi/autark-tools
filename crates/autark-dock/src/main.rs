@@ -541,7 +541,7 @@ impl Dock {
         };
         show_app(&item, app);
         speak::name(&item, &app_name(app));
-        // Under Frost the tooltip is a glass capsule, which needs its window to carry the `frost` class; the plain text
+        // Under Frost the tooltip is a glass label, which needs its window to carry the `frost` class; the plain text
         // tooltip stays for Linen. The text is read when shown, as it changes with the windows' titles.
         item.connect_query_tooltip(move |item, _, _, _, tooltip| {
             if !frost() {

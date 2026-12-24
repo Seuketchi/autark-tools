@@ -715,6 +715,11 @@ mod tests {
             Some("@glass_menu")
         );
         assert_eq!(fill("popover.panel.control-center.frost > contents"), None);
+        // The level is read against the glass, so it is the main ink, not an accent.
+        assert_eq!(
+            fill("popover.panel.control-center.frost scale.control-level highlight").as_deref(),
+            Some("@text")
+        );
     }
 
     /// The two pages of a panel's stack, of different heights, in a window on a display of its own.
