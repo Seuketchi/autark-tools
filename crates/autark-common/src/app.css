@@ -347,6 +347,16 @@ popover button.primary:hover {
   filter: brightness(1.06);
 }
 
+/* The keyboard on an accent fill, where the accent ring would not show: an inset one in the ink that reads there. */
+window.autark-app button.primary:focus-visible,
+window.autark-app button.suggested-action:focus-visible,
+popover button.primary:focus-visible,
+window.dialog.alert .dialog-action-area button.suggested-action:focus-visible,
+window.dialog.message .dialog-action-area button.suggested-action:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
 window.autark-app button.destructive,
 window.autark-app button.destructive-action,
 popover button.destructive {

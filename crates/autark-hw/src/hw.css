@@ -191,3 +191,9 @@ window.hw.frost .group {
 window.hw.frost .actions {
   padding: 0 var(--space-4) var(--space-3);
 }
+
+/* One pane: the header on the window's glass, the page on the sheet under it. */
+
+window.hw.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}

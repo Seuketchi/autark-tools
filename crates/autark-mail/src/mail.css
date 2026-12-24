@@ -254,12 +254,42 @@ window.compose.frost .status.error {
 }
 
 /* The compose window: a small panel of fields; the shared sheet draws the fields (entry, and .app-field on the body). */
-window.compose.frost {
-  background-color: @ground;
-}
-
 window.compose.frost .field-label {
   font-size: 11px;
   font-weight: 600;
   color: @text2;
+}
+
+/* One pane: the header and the folders on the window's glass, the list and the message on one sheet; compose's fields
+   are on a sheet of their own. What stays on the glass is written in the main ink; an error keeps its red on a solid
+   fill. */
+
+window.mail.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2) 0;
+}
+
+window.mail.frost.app-pane .app-content {
+  background: none;
+}
+
+window.compose.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}
+
+window.mail.frost.app-pane .sidebar .status {
+  color: @text;
+}
+
+window.mail.frost.app-pane .sidebar .status.error {
+  margin: 0 0 var(--space-2);
+  border-radius: var(--radius-control);
+  background-color: @surface;
+  color: @danger;
+}
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.mail.frost row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
 }

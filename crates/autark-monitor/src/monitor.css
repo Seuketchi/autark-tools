@@ -421,3 +421,21 @@ window.force-quit.frost .buttons {
 window.force-quit.frost scrolledwindow {
   box-shadow: inset 0 -1px alpha(@text, 0.08);
 }
+
+/* One pane: the header on the window's glass, the table and its cards on the sheet under it. */
+
+window.activity.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}
+
+/* The theme fades `.subtitle`, which on the glass would be a grey. */
+window.activity.frost.app-pane .app-header .subtitle {
+  opacity: 1;
+}
+
+/* The force quit list's picked row is filled with the accent, where the theme's ring cannot be seen: the keyboard's is
+   inset there, in the ink that reads on the fill. */
+window.force-quit.frost list.apps row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
