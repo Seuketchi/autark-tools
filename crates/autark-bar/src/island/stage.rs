@@ -283,8 +283,16 @@ impl Stage {
     /// Moves the notch to `size`, with the satellites out or not. The window is asked for the room before the first
     /// frame, and gives it back at the last.
     pub fn go(&self, size: Size, satellites: bool) {
+        self.send(size, satellites, shared::enabled());
+    }
+
+    /// As [`go`](Self::go), but there at once whatever the motion setting says.
+    pub fn snap(&self, size: Size, satellites: bool) {
+        self.send(size, satellites, false);
+    }
+
+    fn send(&self, size: Size, satellites: bool, animate: bool) {
         let imp = self.imp();
-        let animate = shared::enabled();
         let was = imp.motion.borrow().target();
         imp.wanted.set(satellites);
         if satellites {
