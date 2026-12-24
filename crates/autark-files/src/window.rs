@@ -779,14 +779,20 @@ mod tests {
                 widget.set_visible(true);
             }
         }
-        let note = gtk::Label::new(Some("12 GB"));
-        note.add_css_class("note");
-        let marked = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        marked.append(&note);
-        marked.append(&crate::icons::branch_mark());
-        let row = gtk::Button::builder().child(&marked).build();
-        row.add_css_class("place");
-        win.sidebar.append(&row);
+        // A place with a note and a branch mark, and a picked one.
+        for current in [false, true] {
+            let note = gtk::Label::new(Some(if current { "picked" } else { "12 GB" }));
+            note.add_css_class("note");
+            let marked = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            marked.append(&note);
+            marked.append(&crate::icons::branch_mark());
+            let row = gtk::Button::builder().child(&marked).build();
+            row.add_css_class("place");
+            if current {
+                row.add_css_class("current");
+            }
+            win.sidebar.append(&row);
+        }
         spin();
         // Shown last: a status that comes in late, as the free space does, takes Undo away again.
         win.undo.set_visible(true);
@@ -825,7 +831,15 @@ mod tests {
             );
             checked.push(what);
         }
-        for expected in ["a glyph", "Undo", "Cancel", "12 GB", "inner", "pane-test"] {
+        for expected in [
+            "a glyph",
+            "Undo",
+            "Cancel",
+            "12 GB",
+            "picked",
+            "inner",
+            "pane-test",
+        ] {
             assert!(
                 checked.iter().any(|seen| seen == expected),
                 "{expected} was not looked at: {checked:?}"
