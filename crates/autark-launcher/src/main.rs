@@ -1142,7 +1142,7 @@ impl Launcher {
         for (index, hit) in hits.iter().enumerate() {
             if index == 0 || hits[index - 1].group != hit.group {
                 let heading = gtk::Label::builder()
-                    .label(hit.group.heading())
+                    .label(group_heading(hit.group, self.frost.get()))
                     .xalign(0.0)
                     .build();
                 heading.add_css_class("group");
@@ -1892,6 +1892,16 @@ fn chip_label(group: search::Group) -> &'static str {
     }
 }
 
+/// The words above a group's rows: Frost writes them as its chips do, in sentence case.
+fn group_heading(group: search::Group, frost: bool) -> &'static str {
+    match group {
+        _ if !frost => group.heading(),
+        // The chip is the verb; the heading names what is under it.
+        search::Group::Convert => "Conversion",
+        group => chip_label(group),
+    }
+}
+
 /// The field's name while it searches, and its placeholder.
 const SEARCH_NAME: &str = "Search apps, files and actions";
 /// The name of the button beside the field while it leads to the Apps view.
@@ -2249,6 +2259,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn frost_heads_its_groups_in_sentence_case() {
+        use search::Group::{Applications, Convert, Files};
+        assert_eq!(
+            [Applications, Files, Convert].map(|group| group_heading(group, true)),
+            ["Apps", "Files", "Conversion"]
+        );
+        assert_eq!(group_heading(Applications, false), "APPLICATIONS");
     }
 
     #[test]
