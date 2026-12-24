@@ -2115,11 +2115,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "rgba(255, 255, 255, 0.34)",
                 "rgba(42, 64, 102, 0.28)",
             ),
-            (
-                "bar",
-                "rgba(247, 249, 249, 0.57)",
-                "rgba(19, 30, 53, 0.65)",
-            ),
+            ("bar", "rgba(247, 249, 249, 0.57)", "rgba(19, 30, 53, 0.65)"),
             (
                 "glass",
                 "rgba(250, 251, 251, 0.57)",
@@ -2155,7 +2151,11 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "rgba(255, 255, 255, 0.90)",
                 "rgba(255, 255, 255, 0.42)",
             ),
-            ("glass_line", "rgba(28, 42, 51, 0.12)", "rgba(0, 0, 0, 0.24)"),
+            (
+                "glass_line",
+                "rgba(28, 42, 51, 0.12)",
+                "rgba(0, 0, 0, 0.24)",
+            ),
             ("island_accent", "#93CDB1", "#93CDB1"),
             ("control", "#E9EDEB", "#263041"),
             ("control_hover", "#DDE2E0", "#34415A"),
@@ -2393,7 +2393,11 @@ windowcontrols:not(.autark-controls) button.close:hover {
                         reads(&p, painted(value, under), name, &case);
                     }
                 }
-                assert!(p.surface.starts_with('#'), "content is solid: {}", p.surface);
+                assert!(
+                    p.surface.starts_with('#'),
+                    "content is solid: {}",
+                    p.surface
+                );
             }
         }
     }
