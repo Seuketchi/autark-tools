@@ -7,10 +7,12 @@
 mod actions;
 mod apps;
 mod bus;
+mod capsule;
 mod clipboard;
 mod convert;
 mod emoji;
 mod finder;
+mod island;
 mod search;
 mod snippets;
 mod speak;
@@ -27,7 +29,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use autark_common::motion::{self, Drive};
+use autark_common::motion::{self, Drive, SpringValue};
 use autark_common::outside;
 use search::{Hit, Icon, Index, Target};
 
@@ -124,8 +126,12 @@ thread_local! {
 struct Launcher {
     window: gtk::ApplicationWindow,
     dialog: gtk::Box,
+    /// The field's row.
+    header: gtk::Box,
+    /// What is under the field: Frost's pane of glass.
+    panel: gtk::Box,
     entry: gtk::Entry,
-    /// The button beside the field: to the Apps view and back.
+    /// The button to the Apps view and back: beside the field, or at Frost's panel's foot.
     browse: gtk::Button,
     results: gtk::Box,
     scroller: gtk::ScrolledWindow,
@@ -173,9 +179,7 @@ struct Launcher {
     veil: Rc<Veil>,
     /// Frost: the surface that catches a click outside the panel, while it is open.
     catcher: RefCell<Option<outside::Catcher>>,
-    /// Frost: how far down the screen the field sits.
-    top: Cell<i32>,
-    /// The size, look and top the window's input region was last set for.
+    /// The size and look the window's input region was last set for.
     region: Cell<Option<RegionKey>>,
 }
 
@@ -189,7 +193,6 @@ impl Launcher {
         window.init_layer_shell();
         window.set_layer(Layer::Overlay);
         window.set_namespace(Some("autark-launcher"));
-        let veil = Veil::new(&window);
         window.set_keyboard_mode(KeyboardMode::Exclusive);
         window.add_css_class("launcher");
 
@@ -234,8 +237,12 @@ impl Launcher {
         dialog.add_css_class("dialog");
         dialog.set_halign(gtk::Align::Center);
         dialog.set_valign(gtk::Align::Start);
-        dialog.append(&header);
-        dialog.append(&chips);
+        let capsule = capsule::Capsule::new(&header);
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panel.add_css_class("panel");
+        dialog.append(&capsule);
+        dialog.append(&panel);
+        panel.append(&chips);
         // Long result lists scroll instead of running off small screens.
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -243,7 +250,7 @@ impl Launcher {
             .max_content_height(520)
             .child(&results)
             .build();
-        dialog.append(&scroller);
+        panel.append(&scroller);
         // Built once the launcher is, as opening an app closes the launcher.
         let opener: Rc<RefCell<std::rc::Weak<Launcher>>> = Rc::default();
         let grid = apps::Grid::new({
@@ -254,8 +261,9 @@ impl Launcher {
                 }
             }
         });
-        dialog.append(&grid.root);
-        dialog.append(&footer);
+        panel.append(&grid.root);
+        panel.append(&footer);
+        let veil = Veil::new(&window, &capsule, &panel);
 
         let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
         backdrop.add_css_class("backdrop");
@@ -267,6 +275,8 @@ impl Launcher {
         let launcher = Rc::new(Self {
             window,
             dialog: dialog.clone(),
+            header,
+            panel,
             entry,
             browse: browse.clone(),
             results,
@@ -297,7 +307,6 @@ impl Launcher {
             expiry: RefCell::default(),
             veil,
             catcher: RefCell::default(),
-            top: Cell::new(0),
             region: Cell::new(None),
         });
         launcher.restyle(&autark_common::theme::look());
@@ -585,7 +594,12 @@ impl Launcher {
         self.entry.set_text("");
         self.search();
         self.reshape();
-        self.place();
+        // Taken back from a launcher that was still on its way out.
+        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        if self.frost.get() {
+            // The field takes the Island's place: an open card would show round it.
+            island::close_card();
+        }
         self.catch();
         self.veil.open();
         self.window.present();
@@ -623,25 +637,23 @@ impl Launcher {
         ));
     }
 
-    /// The window has this size (in Frost, the dialog and room for its shadow): which of it takes the pointer, and
-    /// what the surface behind it leaves out. Only when something changed, as a surface says its size every frame.
+    /// The window has this size (in Frost, the field, the panel and room for its shadow): which of it takes the pointer,
+    /// and what the surface behind it leaves out. Only when something changed, as a surface says its size every frame.
     fn layout(&self, width: i32, height: i32) {
         let frost = self.frost.get();
-        let top = self.top.get();
-        if self.region.replace(Some(((width, height), frost, top)))
-            == Some(((width, height), frost, top))
-        {
+        let key = ((width, height), frost);
+        if self.region.replace(Some(key)) == Some(key) {
             return;
         }
         let Some(surface) = self.window.surface() else {
             return;
         };
         let (x, y, w, h) = if frost {
-            let frame = frost_frame(top, (width, height));
+            let dialog = frost_dialog((width, height));
             if let Some(catcher) = &*self.catcher.borrow() {
-                catcher.set_hole_now(width, &[frame.hole]);
+                catcher.set_hole_now(width, &[dialog]);
             }
-            frame.dialog
+            dialog
         } else {
             (0, 0, width, height)
         };
@@ -674,8 +686,26 @@ impl Launcher {
             }
         }
         self.esc.set_visible(!frost);
+        self.veil.set_frost(frost);
+        // Frost's field holds the search sign and what is typed, and nothing else.
+        let in_header = self.browse.parent().as_ref() == Some(self.header.upcast_ref());
+        if frost && in_header {
+            self.header.remove(&self.browse);
+            self.footer.append(&self.browse);
+        } else if !frost && !in_header {
+            self.footer.remove(&self.browse);
+            self.header
+                .insert_child_after(&self.browse, Some(&self.entry));
+        }
+        self.browse.set_hexpand(frost);
+        self.browse.set_halign(if frost {
+            gtk::Align::End
+        } else {
+            gtk::Align::Fill
+        });
+        // Frost's rows touch, as drawn.
+        self.results.set_spacing(if frost { 0 } else { 2 });
         self.arrange();
-        self.place();
         if self.is_open() {
             self.search();
         }
@@ -707,51 +737,25 @@ impl Launcher {
         );
         self.chips.set_visible(shape.chips);
         self.footer.set_visible(shape.footer);
-        if shape.field_only {
-            self.dialog.add_css_class("field-only");
-        } else {
-            self.dialog.remove_css_class("field-only");
-        }
+        // Frost's empty field is the capsule alone.
+        self.panel.set_visible(!shape.field_only);
     }
 
-    /// Frost's window is the dialog and room for its shadow, at the top; Linen's is the whole screen, behind its dim.
+    /// Frost's window is the field and the panel with room for its shadow, at the screen's very top and over the bar;
+    /// Linen's is the whole screen, behind its dim.
     fn arrange(&self) {
         let frost = self.frost.get();
         for edge in [Edge::Left, Edge::Right, Edge::Bottom] {
             self.window.set_anchor(edge, !frost);
         }
         self.window.set_anchor(Edge::Top, true);
-    }
-
-    /// Puts Frost's panel about a fifth of the way down the screen; Linen's place is in its stylesheet.
-    fn place(&self) {
-        let frost = self.frost.get();
-        let top = if frost {
-            self.screen_height().map_or(0, field_top)
-        } else {
-            0
-        };
-        self.top.set(top);
-        let frame = frost_frame(top, (2 * SHADOW, 2 * SHADOW));
+        self.window.set_exclusive_zone(if frost { -1 } else { 0 });
         let room = if frost { SHADOW } else { 0 };
-        self.window
-            .set_margin(Edge::Top, if frost { frame.margin_top } else { 0 });
         self.dialog
-            .set_margin_top(if frost { top - frame.margin_top } else { 0 });
+            .set_margin_top(if frost { capsule::TOP } else { 0 });
         self.dialog.set_margin_bottom(room);
         self.dialog.set_margin_start(room);
         self.dialog.set_margin_end(room);
-    }
-
-    /// The height of the screen the launcher is on, or of the first one before it is on any.
-    fn screen_height(&self) -> Option<i32> {
-        let display = WidgetExt::display(&self.window);
-        let monitor = self
-            .window
-            .surface()
-            .and_then(|surface| display.monitor_at_surface(&surface))
-            .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())?;
-        Some(monitor.geometry().height())
     }
 
     /// Opens the launcher on the clipboard history, or closes it if that is what shows.
@@ -1055,6 +1059,10 @@ impl Launcher {
         // A walk of the home folder that is still going is not wanted, and what it found is not kept.
         self.find_cancel.borrow().store(true, Ordering::Relaxed);
         *self.found.borrow_mut() = (String::new(), Vec::new());
+        if self.frost.get() {
+            // The keys go back at once: the field takes longer to shrink than a paste or a window switch waits.
+            self.window.set_keyboard_mode(KeyboardMode::None);
+        }
         // The window fades out; the view goes back to results (see `hidden`) once it has.
         self.veil.close();
     }
@@ -1207,10 +1215,12 @@ impl Launcher {
     }
 
     fn row(self: &Rc<Self>, hit: &Hit, index: usize) -> gtk::Box {
+        // Frost's row is one line, the detail at its right end.
+        let frost = self.frost.get();
         let icon: gtk::Widget = match &hit.icon {
             Icon::Gicon(icon) => {
                 let image = gtk::Image::from_gicon(icon);
-                image.set_pixel_size(32);
+                image.set_pixel_size(if frost { 28 } else { 32 });
                 image.upcast()
             }
             Icon::Text(text) => {
@@ -1243,17 +1253,23 @@ impl Launcher {
             .label(&hit.title)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(48)
+            .max_width_chars(if frost { 40 } else { 48 })
+            .hexpand(frost)
             .build();
         title.add_css_class("title");
         let detail = gtk::Label::builder()
             .label(asked.map_or(hit.detail.as_str(), |action| action.question()))
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(64)
+            // The two share the panel's width under Frost.
+            .max_width_chars(if frost { 28 } else { 64 })
             .build();
         detail.add_css_class("detail");
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let text = if frost {
+            gtk::Box::new(gtk::Orientation::Horizontal, 12)
+        } else {
+            gtk::Box::new(gtk::Orientation::Vertical, 0)
+        };
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);
         text.append(&title);
@@ -1264,14 +1280,14 @@ impl Launcher {
             asked.is_some(),
             self.can_paste,
         );
-        let open = gtk::Label::new(Some(match hit.target {
-            Target::Clip(_) | Target::Copy(_) => "↵ copy",
-            Target::Insert { .. } if self.can_paste => "↵ paste",
-            Target::Insert { .. } => "↵ copy",
-            Target::Window(_) => "↵ switch",
-            Target::Action(_) if asked.is_some() => "↵ again",
-            _ => "↵ open",
-        }));
+        let open = gtk::Label::new(Some(open_hint(
+            &hit.target,
+            asked.is_some(),
+            self.can_paste,
+            frost,
+        )));
+        // Frost draws it as a key, its own height in the row.
+        open.set_valign(gtk::Align::Center);
         open.add_css_class("open");
 
         // A button to a screen reader, which can name it; the role is set as the box is made.
@@ -1318,6 +1334,12 @@ impl Launcher {
     fn select(&self, index: usize) {
         self.selected.set(index);
         for (position, row) in self.rows.borrow().iter().enumerate() {
+            // Frost's details end at the panel's edge: only the selected row keeps room for its Enter box.
+            if self.frost.get()
+                && let Some(open) = row.last_child()
+            {
+                open.set_visible(position == index);
+            }
             if position == index {
                 row.add_css_class("selected");
                 self.scroll_to(row);
@@ -1454,32 +1476,33 @@ impl Launcher {
 /// Room the Frost panel's window keeps around the dialog for its shadow, which a surface cannot draw outside itself.
 const SHADOW: i32 = 48;
 
-/// What the window's input region was set for: the window's size, Frost or not, and the field's top.
-type RegionKey = ((i32, i32), bool, i32);
+/// What the window's input region was set for: the window's size, and Frost or not.
+type RegionKey = ((i32, i32), bool);
 
 /// A rectangle: x, y, width, height.
 type Rect = (i32, i32, i32, i32);
 
-/// Where Frost's small window and the dialog in it are, for a field `top` px down the screen and a window of `window`
-/// (width, height).
-#[derive(Debug, PartialEq)]
-struct Frame {
-    /// The window's top margin: it starts a shadow's width above the dialog.
-    margin_top: i32,
-    /// The dialog in the window's own pixels: all that takes the pointer.
-    dialog: Rect,
-    /// The same as the outside catcher leaves it out: x in the window, y in the output.
-    hole: Rect,
+/// The field and the panel in Frost's window of this width and height: all that takes the pointer. The window is at the
+/// screen's top edge, so it is also what the outside catcher leaves out.
+fn frost_dialog((width, height): (i32, i32)) -> Rect {
+    (
+        SHADOW,
+        capsule::TOP,
+        width - 2 * SHADOW,
+        height - capsule::TOP - SHADOW,
+    )
 }
 
-fn frost_frame(top: i32, window: (i32, i32)) -> Frame {
-    let margin_top = (top - SHADOW).max(0);
-    let inset = top - margin_top;
-    let (width, height) = (window.0 - 2 * SHADOW, window.1 - inset - SHADOW);
-    Frame {
-        margin_top,
-        dialog: (SHADOW, inset, width, height),
-        hole: (SHADOW, top, width, height),
+/// What a row's box says Enter does. Under Frost it names the key where Enter opens.
+fn open_hint(target: &Target, asked: bool, can_paste: bool, frost: bool) -> &'static str {
+    match target {
+        Target::Clip(_) | Target::Copy(_) => "↵ copy",
+        Target::Insert { .. } if can_paste => "↵ paste",
+        Target::Insert { .. } => "↵ copy",
+        Target::Window(_) => "↵ switch",
+        Target::Action(_) if asked => "↵ again",
+        _ if frost => "Enter",
+        _ => "↵ open",
     }
 }
 
@@ -1539,27 +1562,125 @@ impl Fade {
     }
 }
 
-/// Showing and hiding the launcher's window with a fade: it appears over [`motion::FAST`] and fades out over the same
-/// before it is unmapped (instantly without motion). Opacity is all that moves.
+/// How near its end the field's growth counts as there, as a share of the whole: about 2 px.
+const GROWN: f64 = 0.004;
+
+/// The launcher on its way in or out: the fade, and under Frost the field growing from the Island at rest.
+struct Opening {
+    fade: Fade,
+    grow: SpringValue,
+    /// Frost: there is a field to grow, and the window stays until it has.
+    grows: bool,
+}
+
+impl Opening {
+    fn new(open: bool) -> Self {
+        let at = f64::from(u8::from(open));
+        Self {
+            fade: Fade::new(at),
+            grow: SpringValue::new(motion::SPRING_OPEN, at).with_precision(GROWN),
+            grows: false,
+        }
+    }
+
+    fn set_grows(&mut self, grows: bool) {
+        self.grows = grows;
+    }
+
+    /// Sets off towards open or closed, from wherever it is.
+    fn go(&mut self, open: bool) {
+        let to = f64::from(u8::from(open));
+        self.fade.go(to);
+        if self.grows {
+            let spring = if open {
+                motion::SPRING_OPEN
+            } else {
+                motion::SPRING_SETTLE
+            };
+            self.grow.go_with(spring, to);
+        } else {
+            self.grow.set(to);
+        }
+    }
+
+    /// Is open or closed at once, as without motion.
+    fn set(&mut self, open: bool) {
+        let to = f64::from(u8::from(open));
+        self.fade.set(to);
+        self.grow.set(to);
+    }
+
+    /// Moves on to the frame at `frame_time`; says whether it is still on its way.
+    fn step(&mut self, frame_time: i64) -> bool {
+        self.fade.step(frame_time);
+        self.grow.step(frame_time);
+        self.running()
+    }
+
+    fn faded(&self) -> f64 {
+        self.fade.value
+    }
+
+    fn grown(&self) -> f64 {
+        self.grow.value()
+    }
+
+    fn running(&self) -> bool {
+        self.fade.running() || self.grow.running()
+    }
+}
+
+/// Showing and hiding the launcher's window. Linen's fades as one over [`motion::FAST`]. Frost's field grows and shrinks
+/// while its panel fades. It is unmapped once that is over (at once without motion).
 struct Veil {
     window: glib::WeakRef<gtk::ApplicationWindow>,
-    fade: Rc<RefCell<Fade>>,
+    capsule: capsule::Capsule,
+    panel: gtk::Box,
+    opening: RefCell<Opening>,
     drive: Drive,
-    /// Fading out: on its way to hidden, so no longer open though still mapped.
+    /// On its way to hidden, so no longer open though still mapped.
     closing: Cell<bool>,
     /// Called once the window is hidden, however it got there.
     hidden: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Veil {
-    fn new(window: &gtk::ApplicationWindow) -> Rc<Self> {
+    fn new(
+        window: &gtk::ApplicationWindow,
+        capsule: &capsule::Capsule,
+        panel: &gtk::Box,
+    ) -> Rc<Self> {
         Rc::new(Self {
             window: window.downgrade(),
-            fade: Rc::new(RefCell::new(Fade::new(1.0))),
+            capsule: capsule.clone(),
+            panel: panel.clone(),
+            opening: RefCell::new(Opening::new(true)),
             drive: Drive::default(),
             closing: Cell::new(false),
             hidden: RefCell::default(),
         })
+    }
+
+    fn set_frost(&self, frost: bool) {
+        self.opening.borrow_mut().set_grows(frost);
+        self.capsule.set_field(frost);
+        if let Some(window) = self.window.upgrade() {
+            self.apply(&window);
+        }
+    }
+
+    /// Draws where the opening has got to.
+    fn apply(&self, window: &gtk::ApplicationWindow) {
+        let opening = self.opening.borrow();
+        // Frost's field is the Island: it is solid from its first frame, and only the panel fades.
+        let (whole, panel) = if opening.grows {
+            (1.0, opening.faded())
+        } else {
+            (opening.faded(), 1.0)
+        };
+        window.set_opacity(whole);
+        self.panel.set_opacity(panel);
+        self.capsule.set_open(opening.grown());
     }
 
     fn is_open(&self) -> bool {
@@ -1570,7 +1691,7 @@ impl Veil {
                 .is_some_and(|window| window.is_visible())
     }
 
-    /// Maps the window, fading in from clear (or, from halfway through fading out, back up).
+    /// Maps the window and brings it in (or, from halfway out, back).
     fn open(self: &Rc<Self>) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -1578,20 +1699,19 @@ impl Veil {
         self.closing.set(false);
         if !motion::enabled() {
             self.drive.stop();
-            self.fade.borrow_mut().set(1.0);
-            window.set_opacity(1.0);
+            self.opening.borrow_mut().set(true);
+            self.apply(&window);
             window.set_visible(true);
             return;
         }
         if !window.is_visible() {
-            self.fade.borrow_mut().set(0.0);
-            window.set_opacity(0.0);
+            self.opening.borrow_mut().set(false);
+            self.apply(&window);
             window.set_visible(true);
         }
-        self.fade_to(&window, 1.0);
+        self.go(&window, true);
     }
 
-    /// Fades the window out and unmaps it; at once without motion.
     fn close(self: &Rc<Self>) {
         let Some(window) = self.window.upgrade() else {
             return;
@@ -1604,31 +1724,31 @@ impl Veil {
             return;
         }
         self.closing.set(true);
-        self.fade_to(&window, 0.0);
+        self.go(&window, false);
     }
 
     fn unmap(&self, window: &gtk::ApplicationWindow) {
         self.drive.stop();
         self.closing.set(false);
         window.set_visible(false);
-        self.fade.borrow_mut().set(1.0);
-        window.set_opacity(1.0);
+        self.opening.borrow_mut().set(true);
+        self.apply(window);
         let hidden = self.hidden.borrow().clone();
         if let Some(hidden) = hidden {
             hidden();
         }
     }
 
-    fn fade_to(self: &Rc<Self>, window: &gtk::ApplicationWindow, target: f64) {
-        self.fade.borrow_mut().go(target);
+    fn go(self: &Rc<Self>, window: &gtk::ApplicationWindow, open: bool) {
+        self.opening.borrow_mut().go(open);
         let (veil, weak) = (Rc::downgrade(self), window.downgrade());
         self.drive.start(window, move |frame_time| {
             let (Some(veil), Some(window)) = (veil.upgrade(), weak.upgrade()) else {
                 return false;
             };
-            let more = veil.fade.borrow_mut().step(frame_time);
-            window.set_opacity(veil.fade.borrow().value);
-            if !more && target == 0.0 {
+            let more = veil.opening.borrow_mut().step(frame_time);
+            veil.apply(&window);
+            if !more && !open {
                 veil.unmap(&window);
             }
             more
@@ -1719,7 +1839,7 @@ struct Shape {
     chips: bool,
     /// The hints.
     footer: bool,
-    /// Nothing but the field: Frost draws it as a capsule.
+    /// Nothing but the field: Frost shows its capsule alone.
     field_only: bool,
 }
 
@@ -1734,11 +1854,6 @@ fn shape(frost: bool, typed: bool, showing: Showing) -> Shape {
         footer: !quiet,
         field_only: quiet,
     }
-}
-
-/// How far down the screen Frost's field sits, for a screen `height` px tall: about 22 %, as Spotlight's does.
-fn field_top(height: i32) -> i32 {
-    (f64::from(height) * 0.22).round() as i32
 }
 
 /// Frost's chips for results in `groups`: the apps, files and actions found, as they come, then the clipboard.
@@ -1815,26 +1930,11 @@ mod tests {
 
     #[test]
     fn frosts_window_starts_a_shadow_above_the_dialog_and_wraps_it() {
-        // A field 176 px down, in a window of 776 x 148: the dialog is 680 x 52 inside 48 px of room all round.
-        assert_eq!(
-            frost_frame(176, (776, 148)),
-            Frame {
-                margin_top: 128,
-                dialog: (48, 48, 680, 52),
-                hole: (48, 176, 680, 52),
-            }
-        );
-        // Near the top of the screen the window can't start above it: the dialog sits where it is asked to.
-        assert_eq!(
-            frost_frame(20, (776, 120)),
-            Frame {
-                margin_top: 0,
-                dialog: (48, 20, 680, 52),
-                hole: (48, 20, 680, 52),
-            }
-        );
-        // No screen height known yet: the top.
-        assert_eq!(frost_frame(0, (776, 100)).margin_top, 0);
+        // The field alone, a 640 x 56 capsule 4 px down, in a window of 736 x 108: room for the panel's shadow at the
+        // sides and below. The window starts at the screen's top edge, so there is no more room than the 4 px above.
+        assert_eq!(frost_dialog((736, 108)), (48, 4, 640, 56));
+        // The panel under it makes the window taller, not wider.
+        assert_eq!(frost_dialog((736, 500)), (48, 4, 640, 448));
     }
 
     #[test]
@@ -1900,10 +2000,216 @@ mod tests {
     }
 
     #[test]
-    fn frosts_field_sits_at_about_a_fifth_of_the_screen() {
-        assert_eq!(field_top(800), 176);
-        assert_eq!(field_top(1080), 238);
-        assert_eq!(field_top(0), 0);
+    fn frosts_field_is_the_island_grown_to_640_by_56() {
+        assert_eq!(capsule::TOP, 4);
+        assert_eq!(
+            capsule::shape(0.0),
+            (72.0, 24.0, 12.0),
+            "the Island at rest"
+        );
+        assert_eq!(capsule::shape(0.5), (356.0, 40.0, 20.0));
+        assert_eq!(capsule::shape(1.0), (640.0, 56.0, 28.0));
+        // The spring goes a little past: the corner stays at 28.
+        assert_eq!(capsule::shape(1.25), (782.0, 64.0, 28.0));
+    }
+
+    /// Steps `opening` at 144 Hz until it rests: (seconds, how grown, how opaque the panel) at each frame.
+    fn run(opening: &mut Opening) -> Vec<(f64, f64, f64)> {
+        let mut seen = Vec::new();
+        for time in frames(144.0).take(300) {
+            let more = opening.step(time);
+            let seconds = (time - 1_000_000) as f64 / 1e6;
+            seen.push((seconds, opening.grown(), opening.faded()));
+            if !more {
+                break;
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn opening_grows_the_field_and_closing_shrinks_it_before_the_window_goes() {
+        let mut opening = Opening::new(false);
+        opening.set_grows(true);
+        assert_eq!((opening.grown(), opening.faded()), (0.0, 0.0));
+        opening.go(true);
+        let seen = run(&mut opening);
+        assert_eq!((opening.grown(), opening.faded()), (1.0, 1.0));
+        assert!(seen.iter().any(|&(_, grown, _)| grown > 1.0), "it springs");
+        opening.go(false);
+        let seen = run(&mut opening);
+        let &(end, grown, faded) = seen.last().unwrap();
+        assert_eq!((grown, faded), (0.0, 0.0));
+        assert!(!opening.running());
+        // The panel has faded while the field is still shrinking, and the window stays until it has.
+        assert!((0.25..0.45).contains(&end), "done at {end} s");
+        let faded_out = seen.iter().find(|&&(_, _, faded)| faded == 0.0).unwrap();
+        assert!(faded_out.1 > 0.0, "{faded_out:?}");
+        assert!(seen.iter().all(|&(_, grown, _)| grown >= 0.0), "no dip");
+    }
+
+    #[test]
+    fn linens_window_fades_and_waits_for_no_capsule() {
+        let mut opening = Opening::new(true);
+        opening.set_grows(false);
+        opening.go(false);
+        let seen = run(&mut opening);
+        let end = seen.last().unwrap().0;
+        assert!((0.15..=0.158).contains(&end), "done at {end} s");
+    }
+
+    #[test]
+    fn without_motion_the_field_jumps() {
+        let mut opening = Opening::new(false);
+        opening.set_grows(true);
+        opening.set(true);
+        assert_eq!((opening.grown(), opening.faded()), (1.0, 1.0));
+        assert!(!opening.running());
+    }
+
+    #[test]
+    fn frost_says_enter_on_the_row_it_opens() {
+        let file = Target::File("file:///a".into());
+        assert_eq!(open_hint(&file, false, false, true), "Enter");
+        assert_eq!(open_hint(&file, false, false, false), "↵ open");
+        // What Enter does otherwise is still said.
+        let copy = Target::Copy("x".into());
+        assert_eq!(open_hint(&copy, false, false, true), "↵ copy");
+        let insert = Target::Insert {
+            text: "x".into(),
+            template: false,
+        };
+        assert_eq!(open_hint(&insert, false, true, true), "↵ paste");
+        assert_eq!(open_hint(&insert, false, false, true), "↵ copy");
+        assert_eq!(
+            open_hint(&Target::Window(1), false, false, true),
+            "↵ switch"
+        );
+        let restart = Target::Action(actions::Action::Restart);
+        assert_eq!(open_hint(&restart, true, false, true), "↵ again");
+        assert_eq!(open_hint(&restart, false, false, true), "Enter");
+    }
+
+    /// `launcher.css` as selectors, each with its declarations.
+    fn sheet() -> Vec<(String, String, String)> {
+        let mut css = include_str!("launcher.css").to_owned();
+        while let Some(at) = css.find("/*") {
+            let end = css[at..].find("*/").expect("a comment ends") + at + 2;
+            css.replace_range(at..end, "");
+        }
+        let mut found = Vec::new();
+        for block in css.split('}') {
+            let Some((selectors, body)) = block.split_once('{') else {
+                continue;
+            };
+            for selector in selectors.split(',') {
+                for line in body.split(';') {
+                    if let Some((name, value)) = line.split_once(':') {
+                        let selector = selector.split_whitespace().collect::<Vec<_>>().join(" ");
+                        found.push((selector, name.trim().to_owned(), value.trim().to_owned()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_word_in_frost_reads_on_its_fill_over_anything() {
+        use autark_common::theme::{Palette, contrast_ratio, mix};
+        let sheet = sheet();
+        // What Frost makes of `name` for the widget `selector` names: its own rule, or else the one both looks share.
+        let frost = |selector: &str, name: &str| {
+            let own = [format!(".frost {selector}"), selector.to_owned()];
+            own.iter().find_map(|wanted| {
+                sheet
+                    .iter()
+                    .rev()
+                    .find(|(found, property, _)| found == wanted && property == name)
+                    .map(|(.., value)| value.clone())
+            })
+        };
+        let mut words: Vec<&str> = sheet
+            .iter()
+            .filter(|(selector, name, _)| name == "color" && !selector.starts_with("window."))
+            .map(|(selector, ..)| selector.strip_prefix(".frost ").unwrap_or(selector))
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        assert!(
+            words.contains(&".group") && words.contains(&".footer"),
+            "{words:?}"
+        );
+        let mut failures = Vec::new();
+        for (dark, contrast) in [(false, false), (false, true), (true, false), (true, true)] {
+            let palette = Palette::frost(dark, "green", contrast, true);
+            let colour = |value: &str| -> (String, f64) {
+                let value = match value.strip_prefix('@') {
+                    Some(name) => {
+                        let name = match name {
+                            "destructive_bg_color" => "danger",
+                            name => name,
+                        };
+                        let tokens = palette.tokens();
+                        let found = tokens.iter().find(|(token, _)| *token == name);
+                        found
+                            .unwrap_or_else(|| panic!("no token @{name}"))
+                            .1
+                            .to_string()
+                    }
+                    None => value.to_owned(),
+                };
+                if value == "white" {
+                    ("#FFFFFF".into(), 1.0)
+                } else if let Some(parts) = value.strip_prefix("rgba(") {
+                    let parts: Vec<f64> = parts
+                        .trim_end_matches(')')
+                        .split(',')
+                        .map(|part| part.trim().parse().unwrap())
+                        .collect();
+                    let hex = format!(
+                        "#{:02X}{:02X}{:02X}",
+                        parts[0] as u8, parts[1] as u8, parts[2] as u8
+                    );
+                    (hex, parts[3])
+                } else {
+                    (value, 1.0)
+                }
+            };
+            for selector in &words {
+                // The field is black, a selected row is the accent's, and the rest is the panel's glass over whatever.
+                let grounds = if selector.starts_with(".header") {
+                    vec!["#000000".to_owned()]
+                } else if selector.contains("selected") || selector.contains(":focus") {
+                    vec![palette.accent.clone()]
+                } else {
+                    let (glass, alpha) = colour("@glass");
+                    ["#000000", "#FFFFFF"]
+                        .map(|behind| mix(&glass, behind, alpha))
+                        .to_vec()
+                };
+                let (ink, alpha) = colour(&frost(selector, "color").unwrap());
+                let opacity: f64 = frost(selector, "opacity").map_or(1.0, |o| o.parse().unwrap());
+                for ground in grounds {
+                    let ground = match frost(selector, "background-color") {
+                        Some(fill) if fill != "none" => {
+                            let (fill, alpha) = colour(&fill);
+                            mix(&fill, &ground, alpha)
+                        }
+                        _ => ground,
+                    };
+                    let shown = mix(&ink, &ground, alpha * opacity);
+                    let ratio = contrast_ratio(&shown, &ground);
+                    // The row's Enter box is hidden until the row is selected.
+                    if ratio < 4.5 && *selector != ".row .open" {
+                        failures.push(format!(
+                            "{selector} dark={dark} contrast={contrast}: {ratio:.2}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
