@@ -270,6 +270,76 @@ mod tests {
             .collect()
     }
 
+    /// The selectors that match an element of a Frost window, weakest first: a banner or the centre, or with
+    /// `desktop` the desktop's widgets.
+    fn frost(selectors: &[String], desktop: bool) -> Vec<String> {
+        let window = if desktop {
+            ".frost.desktop-widgets"
+        } else {
+            ".frost:not(.desktop-widgets)"
+        };
+        [None, Some(".frost"), Some(window)]
+            .into_iter()
+            .flat_map(|prefix| {
+                selectors.iter().map(move |s| match prefix {
+                    Some(prefix) => format!("{prefix} {s}"),
+                    None => s.clone(),
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frosts_banners_and_centre_are_glass_and_the_desktops_widgets_as_before() {
+        let rules = rules(include_str!("notifyd.css"));
+        let said = |element: &str, desktop: bool, property: &str| {
+            value(&rules, &frost(&[element.to_owned()], desktop), property)
+        };
+        for element in [".card", ".header", ".none", ".footer", ".stack-toggle"] {
+            assert_eq!(
+                said(element, false, "background-color").as_deref(),
+                Some("@glass"),
+                "{element}"
+            );
+            assert_eq!(
+                said(element, true, "background-color").as_deref(),
+                Some("alpha(@surface, 0.92)"),
+                "{element} on the desktop"
+            );
+        }
+        assert_eq!(
+            said(".card", false, "border-radius").as_deref(),
+            Some("var(--radius-panel)")
+        );
+    }
+
+    #[test]
+    fn frosts_stack_peeks_and_meters_are_drawn_for_glass() {
+        let rules = rules(include_str!("notifyd.css"));
+        let said = |elements: &[&str], desktop: bool, property: &str| {
+            let elements: Vec<String> = elements.iter().map(|e| e.to_string()).collect();
+            value(&rules, &frost(&elements, desktop), property).expect(property)
+        };
+        for (card, peeks) in [
+            (".stack-1 > .card", &["0 6px 0 -3px"][..]),
+            (".stack-2 > .card", &["0 6px 0 -3px", "0 12px 0 -6px"][..]),
+        ] {
+            let shadow = said(&[card], false, "box-shadow");
+            for peek in peeks {
+                assert!(
+                    shadow.contains(&format!("{peek} @glass,")),
+                    "{card}: {shadow}"
+                );
+            }
+        }
+        // An accent on glass can be faint, so the centre's meters are the main ink; the desktop's stay.
+        for meter in [&[".meter"][..], &[".meter", ".meter.power"][..]] {
+            assert_eq!(said(meter, false, "color"), "@text", "{meter:?}");
+        }
+        assert_eq!(said(&[".meter"], true, "color"), "@accent");
+        assert_eq!(said(&[".meter", ".meter.power"], true, "color"), "@warning");
+    }
+
     /// #78 V4: all text of the centre (and the banners and desktop widgets, which share its stylesheet) reads at
     /// 4.5:1 whatever the wallpaper is, a black photo or a white one included.
     #[test]
@@ -287,6 +357,8 @@ mod tests {
             ".switch|.switch button",
             ".switch|.switch button:checked",
             ".stack-toggle",
+            ".card|.clock .weekday",
+            ".card|.quick .tile-label",
             ".card|.card .action",
             ".card|.card .tile",
             ".card|.quick .toggle",
@@ -321,7 +393,11 @@ mod tests {
             }
         }
         let mut failures = Vec::new();
-        for look in themes() {
+        // The desktop's widgets are the same windows' rules with one more class, and are filled differently.
+        for (look, desktop) in themes()
+            .into_iter()
+            .flat_map(|look| [(look.clone(), false), (look, true)])
+        {
             let palette = look.palette();
             let rules = rules(&theme::adjust(include_str!("notifyd.css"), &look));
             for case in &cases {
@@ -336,9 +412,7 @@ mod tests {
                         let mut selectors: Vec<String> =
                             element.split('+').map(str::to_owned).collect();
                         if look.design == Design::Frost {
-                            let frost: Vec<_> =
-                                selectors.iter().map(|s| format!(".frost {s}")).collect();
-                            selectors.extend(frost);
+                            selectors = frost(&selectors, desktop);
                         }
                         if let Some(value) = value(&rules, &selectors, "background-color")
                             && let Some((hex, alpha)) = paint(&value, &palette)
@@ -351,7 +425,7 @@ mod tests {
                     let ratio = theme::contrast_ratio(&ink, &under);
                     if ratio < 4.5 {
                         failures.push(format!(
-                            "{:?} {:?} {} contrast={} over {wallpaper}: {case}: {ink} on {under} is {ratio:.2}",
+                            "{:?} {:?} {} contrast={} desktop={desktop} over {wallpaper}: {case}: {ink} on {under} is {ratio:.2}",
                             look.design, look.theme, look.accent, look.contrast
                         ));
                     }

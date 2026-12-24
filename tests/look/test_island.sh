@@ -6,7 +6,8 @@
 #   1. A page opened, closed and opened again, by shortcut (org.autark.Island1) and by a click and Escape, leaves the bar
 #      running and its shortcuts working. With motion off the notch settles at once, inside the render that moved it.
 #   2. Downloads and Files, open and left alone, cost (next to) no CPU.
-#   3. Covered by a full-screen window, the notch stops its signs: the wave of a playing song sends no frames.
+#   3. With a song playing the closed capsule holds still and the wave steps in the strip; covered by a full-screen window,
+#      the Island sends no frames.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -120,13 +121,27 @@ for page in downloads files; do
   sleep 1
 done
 
-# 3. A song plays (the wave steps at 4 Hz), then a full-screen window covers the screen.
+# 3. A song plays: nothing moves at rest, the wave steps at 4 Hz with the pointer on the Island, and then a full-screen
+# window covers the screen.
 start_bar
 "$FAKES/fake_mpris" --private-bus >"$LK_TMP/fake_mpris.log" 2>&1 &
 LK_PIDS="$LK_PIDS $!"
 sleep 3
 n=$(island_commits)
-[ "$n" -ge 4 ] && ok "playing: the wave sends $n frames in 4 s" || fail "playing: the wave sent $n frames in 4 s (the check needs it to move)"
+[ "$n" = 0 ] && ok "playing, at rest: no frames from the Island" || fail "playing, at rest: the Island sent $n frames in 4 s"
+wf move 640 12
+sleep 2
+n=$(island_commits)
+[ "$n" -ge 4 ] && ok "playing, pointer on the Island: the wave sends $n frames in 4 s" ||
+  fail "playing, pointer on the Island: the wave sent $n frames in 4 s (want at least 4)"
+# The strip's button acts and is not taken for a click on the Island: Skip asks the player for the next song.
+dbus-monitor --session "type='method_call',interface='org.mpris.MediaPlayer2.Player',member='Next'" >"$LK_TMP/next.log" 2>&1 &
+LK_PIDS="$LK_PIDS $!"
+sleep 1
+wf click 768 16
+sleep 1
+grep -q 'member=Next' "$LK_TMP/next.log" && ok "Skip in the strip: the player is asked for the next song" ||
+  fail "Skip in the strip: the player got no Next call"
 "$FAKES/fake_fullscreen" --private-bus >"$LK_TMP/fake_fullscreen.log" 2>&1 &
 LK_PIDS="$LK_PIDS $!"
 session_wait_view "Fake full screen" 10 || fail "the full-screen window never came"
