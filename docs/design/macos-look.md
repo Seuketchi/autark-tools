@@ -361,7 +361,7 @@ accent = "blue"    # Existing key. Frost's default is blue
 | `text` | `#17201D` | `#F1F4F5` | |
 | `text2` | `#48554F` | `#B9C4CF` | 4.5:1 on every ground and button fill; not for words on glass |
 | `text3` | `#5F5F63` | `#A5A5AA` | 4.5:1 on every ground; the HIG gray `#8E8E93` is not |
-| `heading` | `#17201D` | `#F1F4F5` | the main ink, so that it reads on glass |
+| `heading` | `#151E1B` | `#F1F4F5` | the main ink, so that it reads on glass; a step darker by day, for the Terminal's coloured backgrounds |
 | `faint` | `#C7C7CC` | `#48484A` | |
 | `accent` | `#007AFF` | `#0A84FF` | blue, the default, **(M)**, see §2.1; drawn up to a fifth darker where that lets white read on it (`readable_fill`). Green (and `sage`) is `#2C6049` / `#93CDB1` |
 | `on_accent` | `#FFFFFF` | `#FFFFFF` | `#1D1D1F` on a light accent (yellow, teal, orange); `#0D1D17` on the night green. Only for text on `accent`: it is not "white" |

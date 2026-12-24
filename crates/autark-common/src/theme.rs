@@ -980,7 +980,7 @@ impl Palette {
         palette.control_hover = rgba(&palette.text, 0.12);
         palette.track = rgba(&palette.text, 0.12);
         palette.selection_inactive = rgba(&palette.text, 0.08);
-        palette.legible_accent_text(dark);
+        palette.legible_accent_text(dark, None);
         palette.set_on_danger();
         if contrast {
             let (text2, text3, border, faint) = if dark {
@@ -1102,7 +1102,8 @@ impl Palette {
                 text: "#17201D".into(),
                 text2: "#48554F".into(),
                 text3: "#5F5F63".into(),
-                heading: "#17201D".into(),
+                // The main ink, a step darker: the Terminal writes in it over its sets' coloured backgrounds.
+                heading: "#151E1B".into(),
                 faint: "#C7C7CC".into(),
                 accent: accent_hex.clone(),
                 on_accent,
@@ -1133,7 +1134,9 @@ impl Palette {
             }
         };
         palette.island_accent = "#93CDB1".into();
-        palette.legible_accent_text(dark);
+        // By day the darkest thing accent words sit on is a notification's card, `surface` at 0.92, over black.
+        let card = mix(&palette.surface, "#000000", 0.92);
+        palette.legible_accent_text(dark, (!dark).then_some(card.as_str()));
         palette.set_on_danger();
         palette.set_manor(Design::Frost, dark);
         if contrast {
@@ -1162,7 +1165,7 @@ impl Palette {
     /// Moves `accent_text` toward black (light) or white (dark), a percent at a time, until it reads at 4.5:1 on
     /// every ground it can sit on and on `accent_soft`: the accent's own shade is only a start, and a light
     /// accent like yellow or green has no dark-enough shade of itself.
-    fn legible_accent_text(&mut self, dark: bool) {
+    fn legible_accent_text(&mut self, dark: bool, also: Option<&str>) {
         let grounds = [
             &self.ground,
             &self.surface,
@@ -1175,6 +1178,8 @@ impl Palette {
         let reads = |hex: &str| {
             grounds
                 .iter()
+                .map(|ground| ground.as_str())
+                .chain(also)
                 .all(|ground| contrast_ratio(hex, ground) >= 4.55)
         };
         self.accent_text = (0..=100)
@@ -2092,7 +2097,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
             ("text", "#17201D", "#F1F4F5"),
             ("text2", "#48554F", "#B9C4CF"),
             ("text3", "#5F5F63", "#A5A5AA"),
-            ("heading", "#17201D", "#F1F4F5"),
+            ("heading", "#151E1B", "#F1F4F5"),
             ("faint", "#C7C7CC", "#48484A"),
             ("accent", "#0071ED", "#0975E3"),
             ("on_accent", "#FFFFFF", "#FFFFFF"),
@@ -2363,6 +2368,25 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 assert!(p.surface.starts_with('#'), "content is solid: {}", p.surface);
             }
         }
+    }
+
+    /// A notification card is `surface` at 0.92 and may lie over something black; the day's accent words are on it.
+    /// The day's heading is also the Terminal's text, which stands 3:1 off its sets' coloured backgrounds only if it is
+    /// no lighter than this.
+    #[test]
+    fn frost_accent_words_and_headings_are_dark_enough_by_day() {
+        for (name, ..) in FROST_ACCENTS {
+            let palette = Palette::frost(false, name, false, true);
+            let card = mix(&palette.surface, "#000000", 0.92);
+            let ratio = contrast_ratio(&palette.accent_text, &card);
+            assert!(
+                ratio >= 4.5,
+                "{name}: {} on {card} is {ratio:.2}",
+                palette.accent_text
+            );
+        }
+        let heading = Palette::frost(false, "blue", false, true).heading;
+        assert!(contrast_ratio(&heading, "#FFFFFF") >= contrast_ratio("#1D1D1F", "#FFFFFF"));
     }
 
     /// The accent the design draws selected rows in: a deep green with white words by day, a mint with near-black ones
