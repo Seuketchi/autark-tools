@@ -71,6 +71,8 @@ impl Table {
             Page::Energy => &[("Energy impact", 170), ("Power", 90), ("% CPU", 90)],
             Page::Disk => &[("Read", 120), ("Written", 120), ("Processes", 100)],
             Page::Network | Page::Ports => &[("Received", 130), ("Sent", 130)],
+            // The card's list is not built yet.
+            Page::Card => return,
         };
         self.first_column.set_label(if page == Page::Network {
             "INTERFACE"

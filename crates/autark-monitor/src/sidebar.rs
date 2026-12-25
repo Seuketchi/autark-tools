@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 
 use crate::stats::model::{self, Page};
-use crate::window::View;
+use crate::window::{View, has_card};
 
 pub struct Sidebar {
     root: gtk::Box,
@@ -49,7 +49,9 @@ impl Sidebar {
     }
 
     pub fn update(&self, view: &View) {
+        let listed = Page::listed(has_card(view.snapshot));
         for (page, button, line, figure) in &self.pages {
+            button.set_visible(listed.contains(page));
             if view.page == *page {
                 line.add_css_class("current");
             } else {

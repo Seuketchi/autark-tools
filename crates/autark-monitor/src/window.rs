@@ -255,14 +255,23 @@ pub fn page_for_digit(digit: u32) -> Option<Page> {
     const SIDEBAR: [Option<Page>; 7] = [
         Some(Page::Processor),
         Some(Page::Memory),
-        // The graphics card, which has no page yet.
-        None,
+        Some(Page::Card),
         Some(Page::Energy),
         Some(Page::Disk),
         Some(Page::Network),
         Some(Page::Ports),
     ];
     *SIDEBAR.get(digit.checked_sub(1)? as usize)?
+}
+
+/// Whether the laptop has a graphics card with a page of its own. No reading says so yet.
+pub fn has_card(_snapshot: Option<&Snapshot>) -> bool {
+    false
+}
+
+/// The page Alt and this digit go to: none for a page the sidebar leaves out.
+pub fn page_for_key(digit: u32, snapshot: Option<&Snapshot>) -> Option<Page> {
+    page_for_digit(digit).filter(|page| Page::listed(has_card(snapshot)).contains(page))
 }
 
 /// The page `--tab` names: its title in any case, or `cpu`.
@@ -454,8 +463,7 @@ mod shell {
             [
                 Some(Page::Processor),
                 Some(Page::Memory),
-                // The graphics card's place.
-                None,
+                Some(Page::Card),
                 Some(Page::Energy),
                 Some(Page::Disk),
                 Some(Page::Network),
@@ -463,6 +471,15 @@ mod shell {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn the_graphics_cards_key_does_nothing_on_a_laptop_without_one() {
+        let laptop = reading(10.0);
+        assert_eq!(page_for_key(3, Some(&laptop)), None);
+        assert_eq!(page_for_key(3, None), None);
+        assert_eq!(page_for_key(2, None), Some(Page::Memory));
+        assert_eq!(page_for_key(4, Some(&laptop)), Some(Page::Energy));
     }
 
     #[test]
@@ -935,8 +952,10 @@ impl Monitor {
     /// Alt+1 to 7 go to the pages, Ctrl+F to the search, and Escape leaves Details.
     fn key(self: &Rc<Self>, key: gdk::Key, held: gdk::ModifierType) -> glib::Propagation {
         let digit = key.to_unicode().and_then(|c| c.to_digit(10));
+        let page =
+            digit.and_then(|digit| page_for_key(digit, self.state.borrow().snapshot.as_ref()));
         if held.contains(gdk::ModifierType::ALT_MASK)
-            && let Some(page) = digit.and_then(page_for_digit)
+            && let Some(page) = page
         {
             self.show_page(page);
         } else if held.contains(gdk::ModifierType::CONTROL_MASK)

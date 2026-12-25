@@ -87,6 +87,7 @@ impl Chart {
             Page::Energy => (take(|s| s.watts.unwrap_or(0.0)), None, None),
             Page::Disk => (take(|s| s.disk_read), Some(take(|s| s.disk_write)), None),
             Page::Network | Page::Ports => (take(|s| s.received), Some(take(|s| s.sent)), None),
+            Page::Card => (Vec::new(), None, None),
         };
         self.series.replace(Series {
             values,
@@ -155,6 +156,7 @@ fn text(view: &View) -> (String, String) {
                 rate(snapshot.disk.write as f64)
             ),
         ),
+        Page::Card => (view.page.title().to_owned(), String::new()),
         Page::Network | Page::Ports => (
             format!("Received and sent, {span}"),
             format!(
