@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+    scratch_in(Path::new(env!("CARGO_TARGET_TMPDIR")), name)
+}
+
+fn scratch_in(parent: &Path, name: &str) -> PathBuf {
+    let dir = parent.join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()
@@ -166,9 +170,16 @@ fn a_home_reached_through_a_link_is_named_by_its_real_path() {
     assert!(asked.contains(&format!("--setenv HOME {} ", runner.home.display())), "{asked}");
 }
 
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl Runner {
+    /// Not in the build folder: CI's is under /opt, which `autark-arch-run` refuses as a system folder.
     fn new(name: &str) -> Self {
-        let dir = scratch(name);
+        let dir = scratch_in(&std::env::temp_dir(), &format!("autark-arch-run-{name}"));
         let home = dir.join("home/me");
         std::fs::create_dir_all(home.join("music")).unwrap();
         put(&dir.join("root/var/lib/autark/arch/root/usr/bin/ffmpeg"), "", 0o755);
