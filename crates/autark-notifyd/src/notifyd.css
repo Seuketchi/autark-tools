@@ -369,7 +369,8 @@ popover.edit-widgets switch slider {
   min-height: 20px;
   margin: 0;
   border: none;
-  background-color: @surface;
+  background-color: white;
+  background-image: none;
   box-shadow: 0 0 0 1px @text2;
 }
 

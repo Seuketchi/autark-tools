@@ -180,6 +180,9 @@ popover.panel switch slider {
   min-width: 20px;
   min-height: 20px;
   margin: 0;
+  border: none;
+  background-color: white;
+  background-image: none;
   box-shadow: 0 0 0 1px @text2;
 }
 
