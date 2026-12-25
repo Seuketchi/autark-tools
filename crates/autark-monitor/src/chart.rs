@@ -309,6 +309,10 @@ fn head(view: &View) -> Head {
     let Some(snapshot) = view.snapshot else {
         return Head::default();
     };
+    let line = model::first_line(view.page, snapshot, view.pick);
+    // The card's note stands under its line, with the figures; the other pages' stand beside it.
+    let mut beside = line.as_ref().and_then(|line| line.note.clone());
+    let under = beside.take_if(|_| view.page == Page::Card);
     let mut head = match view.page {
         // Network has no line on top: its two rates stand there.
         Page::Network | Page::Ports => Head {
@@ -317,19 +321,11 @@ fn head(view: &View) -> Head {
             strong: true,
             ..Head::default()
         },
-        // The card's note stands under its line, with the figures.
-        Page::Card => model::first_line(view.page, snapshot, view.pick)
-            .map(|line| Head {
-                title: line.text,
-                app: line.app,
-                ..Head::default()
-            })
-            .unwrap_or_default(),
-        page => model::first_line(page, snapshot, view.pick)
+        _ => line
             .map(|line| Head {
                 title: line.text,
                 // The model words Energy's saving as a note; the memory page's is one too.
-                beside: line.note,
+                beside,
                 warn: line.tone != Tone::Plain,
                 app: line.app,
                 ..Head::default()
@@ -343,11 +339,12 @@ fn head(view: &View) -> Head {
             ..Head::default()
         };
     }
-    head.facts = facts(view.page, snapshot, view.history);
+    head.facts = facts(view.page, snapshot, view.history, under);
     head
 }
 
-fn facts(page: Page, snapshot: &Snapshot, history: &History) -> Vec<String> {
+/// `under` is the card's note: its memory while it is awake, when it wakes while it sleeps.
+fn facts(page: Page, snapshot: &Snapshot, history: &History, under: Option<String>) -> Vec<String> {
     match page {
         Page::Processor => {
             let cores = &snapshot.cpu.cores;
@@ -386,11 +383,7 @@ fn facts(page: Page, snapshot: &Snapshot, history: &History) -> Vec<String> {
             format!("Written {}", moving(snapshot.disk.write)),
         ],
         Page::Network | Page::Ports => vec![span(history.samples.len())],
-        // Its memory while it is awake, and when it wakes while it sleeps.
-        Page::Card => model::first_line(page, snapshot, None)
-            .and_then(|line| line.note)
-            .into_iter()
-            .collect(),
+        Page::Card => under.into_iter().collect(),
     }
 }
 
