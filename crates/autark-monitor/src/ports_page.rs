@@ -589,6 +589,33 @@ mod tests {
 
     #[test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_keyboard_stays_on_a_stop_when_words_come_in_above_the_list() {
+        gtk::init().expect("a display");
+        let (root, pids) = tree("ports-focus");
+        let ports = [entry(3000, "127.0.0.1", Some(pids[3]))];
+        let state = State::default();
+        let page = page(&root, &Rc::default());
+        let window = gtk::Window::new();
+        window.set_child(Some(page.widget()));
+        window.present();
+        let view = View {
+            ports: Some(&ports),
+            ..View::of(&state)
+        };
+        page.update(&view);
+        let row = page.list.rows.first_child().expect("a row");
+        let stop = row.last_child().and_then(|holder| holder.first_child());
+        let stop = stop.expect("a Stop");
+        assert!(stop.grab_focus(), "a Stop takes the keyboard");
+        page.stops.borrow_mut().said = Some(("Chorus has already quit".into(), Instant::now()));
+        page.update(&view);
+        assert_eq!(gtk::prelude::GtkWindowExt::focus(&window), Some(stop));
+        window.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn before_a_look_and_on_a_search_with_nothing_the_page_says_so() {
         gtk::init().expect("a display");
         let cleared = Rc::default();

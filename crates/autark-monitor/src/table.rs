@@ -162,8 +162,12 @@ impl Table {
         for row in apps {
             self.append(view, snapshot, row, width, out, &mut lines);
         }
+        let above = !lines.is_empty();
         for row in background {
-            out.append(&rule());
+            // The line parts Background from the apps; with none of those it would stand at the top.
+            if above {
+                out.append(&rule());
+            }
             self.append(view, snapshot, row, width, out, &mut lines);
         }
         lines
@@ -1169,6 +1173,65 @@ mod tests {
             arrows(&children(table.columns())),
             [false, false, true, false, false]
         );
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_keyboard_stays_on_a_row_that_moves_or_has_one_come_in_above() {
+        gtk::init().expect("a display");
+        let table = Table::new(calls(&Told::default()));
+        let window = gtk::Window::new();
+        window.set_child(Some(table.widget()));
+        window.present();
+        let mut state = State::default();
+        heard(&mut state, reading(1, 10.0, 5.0));
+        table.update(&View::of(&state));
+        spin();
+        let lantern = row(&table, &Pick::App(scope("lantern")));
+        assert!(lantern.grab_focus(), "a row takes the keyboard");
+        let focused = || gtk::prelude::GtkWindowExt::focus(&window);
+        let place = || (children(table.rows()).iter()).position(|child| *child == lantern);
+        assert_eq!(place(), Some(2));
+        // It overtakes Kiln.
+        heard(&mut state, reading(2, 1.0, 90.0));
+        table.update(&View::of(&state));
+        spin();
+        assert_eq!(place(), Some(1));
+        assert_eq!(focused().as_ref(), Some(&lantern));
+        // An app comes in above it.
+        let mut more = reading(3, 1.0, 90.0);
+        let mut chorus = more.apps[0].clone();
+        chorus.id = scope("chorus");
+        chorus.cgroups = vec![chorus.id.clone()];
+        chorus.name = "Chorus".into();
+        chorus.cpu = 95.0;
+        more.apps.push(chorus);
+        heard(&mut state, more);
+        table.update(&View::of(&state));
+        spin();
+        assert_eq!(place(), Some(2));
+        assert_eq!(focused().as_ref(), Some(&lantern));
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn no_rule_stands_over_background_when_no_app_row_does() {
+        gtk::init().expect("a display");
+        let table = Table::new(calls(&Told::default()));
+        let mut state = State::default();
+        heard(&mut state, reading(1, 10.0, 5.0));
+        let names = || -> Vec<String> {
+            (children(table.rows()).iter())
+                .map(|child| child.widget_name().to_string())
+                .collect()
+        };
+        state.search("backg");
+        table.update(&View::of(&state));
+        assert_eq!(names(), ["background"]);
+        state.search("");
+        table.update(&View::of(&state));
+        assert!(names().contains(&"rule".to_owned()), "{:?}", names());
     }
 
     #[test]
