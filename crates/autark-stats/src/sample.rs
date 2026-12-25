@@ -1,9 +1,9 @@
 //! Reading the counters: `/proc` for the system, cgroups for your apps, sysfs for the battery
 //! and the CPU's energy counter. Each sample turns the change since the last one into rates.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use autark_common::desktop;
 use autark_common::launch::parse_scope_name;
@@ -29,6 +29,7 @@ struct CpuTimes {
 struct Counted {
     /// Tells it from a later process with its pid.
     start: u64,
+    parent: u32,
     ticks: u64,
     io: Option<Rate>,
 }
@@ -46,6 +47,12 @@ struct Previous {
 
 /// The name and desktop file id of the app with this id, when there is one.
 type Lookup = fn(&str) -> (Option<String>, Option<String>);
+
+/// How long a command with no desktop file is taken to have none, before it is looked up again.
+const MISS_FOR: Duration = Duration::from_secs(60);
+
+/// What a program of the login session is looked past for its name: it says little, what it runs says more.
+const WRAPPERS: [&str; 5] = ["sh", "bash", "zsh", "fish", "env"];
 
 /// The id a desktop file is looked up by, for a program whose file is named otherwise.
 fn desktop_name(id: &str) -> &str {
@@ -72,8 +79,9 @@ pub struct Sampler {
     previous: Option<Previous>,
     /// Names found for cgroups, since looking up desktop files reads the disk.
     names: HashMap<String, (String, Option<String>)>,
-    /// The same for programs of the login session, by the command of one of their processes.
-    programs: HashMap<String, Option<(String, String)>>,
+    /// The same for programs of the login session, by the command of one of their processes: what was found, or when
+    /// nothing was.
+    programs: HashMap<String, Result<(String, String), Instant>>,
 }
 
 impl Sampler {
@@ -143,7 +151,7 @@ impl Sampler {
         let temperature =
             alerts::hottest(&alerts::read_sensors(&self.sys)).map(|sensor| sensor.celsius);
         let pressure = self.pressure(at);
-        let cgroups = self.cgroups();
+        let cgroups = self.cgroups(at);
 
         let previous = self.previous.take();
         let seconds = previous
@@ -222,9 +230,15 @@ impl Sampler {
                 }),
         };
 
+        // A process that ends and is waited for has all it ever did added to its parent's disk counts, most of
+        // which was counted here as its own.
+        let (reaped, mut counted) = match &previous {
+            Some(previous) => ended(&self.proc, &previous.processes, &cgroups),
+            None => Default::default(),
+        };
+
         let mut apps: Vec<App> = Vec::new();
         let mut usages = HashMap::new();
-        let mut counted = HashMap::new();
         for cgroup in cgroups {
             // Added up process by process, from what each did since the last reading: one that is new, or has
             // another's old pid, has nothing to compare with, and one that left takes nothing with it.
@@ -241,14 +255,18 @@ impl Sampler {
                 if let Some(io) = process.io {
                     let sum = disk.get_or_insert_default();
                     if let Some(before) = then.and_then(|then| then.io) {
-                        sum.read += io.read.saturating_sub(before.read);
-                        sum.write += io.write.saturating_sub(before.write);
+                        let children = reaped.get(&process.pid).copied().unwrap_or_default();
+                        let read = io.read.saturating_sub(before.read);
+                        let write = io.write.saturating_sub(before.write);
+                        sum.read += read.saturating_sub(children.read);
+                        sum.write += write.saturating_sub(children.write);
                     }
                 }
                 counted.insert(
                     process.pid,
                     Counted {
                         start: process.start,
+                        parent: process.parent,
                         ticks: process.ticks,
                         io: process.io,
                     },
@@ -348,12 +366,12 @@ impl Sampler {
 
     /// Every cgroup of yours with processes in it: apps and session services, and the programs that share the login
     /// session's cgroup, each on its own.
-    fn cgroups(&mut self) -> Vec<Cgroup> {
+    fn cgroups(&mut self, at: Instant) -> Vec<Cgroup> {
         let base = self.sys.join("fs/cgroup");
         let root = base.join(format!("user.slice/user-{0}.slice", self.uid));
         let mut leaves = Vec::new();
         collect_leaves(&root, &mut leaves);
-        // So that an app in several cgroups keeps the same first one, which is its id.
+        // So that an app's cgroups are listed in the same order every time.
         leaves.sort();
         let mut found = Vec::new();
         for dir in leaves {
@@ -376,7 +394,7 @@ impl Sampler {
             // Everything started outside systemd lives in the login session's scope: one row for it would be one
             // app made of every program in it.
             if leaf.starts_with("session-") && leaf.ends_with(".scope") {
-                found.extend(self.session_programs(&id, processes));
+                found.extend(self.session_programs(&id, processes, at));
                 continue;
             }
             let (name, desktop_id) = self
@@ -413,7 +431,7 @@ impl Sampler {
     }
 
     /// The login session's processes as the programs they belong to, each without a cgroup of its own.
-    fn session_programs(&mut self, id: &str, processes: Vec<Proc>) -> Vec<Cgroup> {
+    fn session_programs(&mut self, id: &str, processes: Vec<Proc>, at: Instant) -> Vec<Cgroup> {
         let parents: Vec<(u32, u32, &str)> = processes
             .iter()
             .map(|process| (process.pid, process.parent, process.name.as_str()))
@@ -434,7 +452,7 @@ impl Sampler {
                     let comm = &members[0].name;
                     (part_name(comm).unwrap_or(comm).to_owned(), None)
                 } else {
-                    self.program_name(&members)
+                    self.program_name(&members, at)
                 };
                 Cgroup {
                     id: format!("{id}#{head}"),
@@ -449,20 +467,42 @@ impl Sampler {
             .collect()
     }
 
-    /// A readable name for a program: that of the first of its processes with a desktop file.
-    fn program_name(&mut self, members: &[Proc]) -> (String, Option<String>) {
-        for member in members {
+    /// A readable name for a program, whose head is the first of `members`: that of the head's desktop file, or
+    /// when the head is a shell or a wrapper, of the first program it runs that has one. What a real program runs
+    /// doesn't name it.
+    fn program_name(&mut self, members: &[Proc], at: Instant) -> (String, Option<String>) {
+        let mut queue = vec![&members[0]];
+        let mut next = 0;
+        while let Some(&member) = queue.get(next) {
+            next += 1;
             let command = self.command_name(member.pid, &member.name);
-            let desktop = self.desktop;
-            let found = self.programs.entry(command).or_insert_with_key(|command| {
-                let (name, desktop_id) = desktop(desktop_name(command));
-                name.zip(desktop_id)
-            });
-            if let Some((name, desktop_id)) = found {
-                return (name.clone(), Some(desktop_id.clone()));
+            let wrapper = WRAPPERS.contains(&command.as_str());
+            if let Some((name, desktop_id)) = self.desktop_file(command, at) {
+                return (name, Some(desktop_id));
+            }
+            if wrapper {
+                for child in members.iter().filter(|child| child.parent == member.pid) {
+                    // A pid reused while we read could make a loop.
+                    if !queue.iter().any(|seen| seen.pid == child.pid) {
+                        queue.push(child);
+                    }
+                }
             }
         }
         (self.command_name(members[0].pid, &members[0].name), None)
+    }
+
+    /// The name and desktop file id of a command's desktop file.
+    fn desktop_file(&mut self, command: String, at: Instant) -> Option<(String, String)> {
+        match self.programs.get(&command) {
+            Some(Ok(found)) => return Some(found.clone()),
+            Some(Err(missed)) if at.saturating_duration_since(*missed) < MISS_FOR => return None,
+            _ => {}
+        }
+        let (name, desktop_id) = (self.desktop)(desktop_name(&command));
+        let found = name.zip(desktop_id);
+        self.programs.insert(command, found.clone().ok_or(at));
+        found
     }
 
     /// What to call a process: its name, from the command line when the kernel cut it short, and without a title such
@@ -506,8 +546,51 @@ impl Sampler {
     }
 }
 
+/// What the processes that ended since the last reading add to their parents' disk counts: by the pid of the
+/// parent, or of the nearest ancestor still here, their totals at that reading. And the processes that are out of
+/// every cgroup but still in `/proc`, such as one not yet waited for, kept to be taken off once they are gone.
+fn ended(
+    proc: &Path,
+    before: &HashMap<u32, Counted>,
+    cgroups: &[Cgroup],
+) -> (HashMap<u32, Rate>, HashMap<u32, Counted>) {
+    let here: HashSet<(u32, u64)> = cgroups
+        .iter()
+        .flat_map(|cgroup| &cgroup.processes)
+        .map(|process| (process.pid, process.start))
+        .collect();
+    let mut reaped: HashMap<u32, Rate> = HashMap::new();
+    let mut waiting = HashMap::new();
+    for (&pid, counted) in before {
+        if here.contains(&(pid, counted.start)) {
+            continue;
+        }
+        if process(proc, pid).is_some_and(|now| now.start == counted.start) {
+            waiting.insert(pid, *counted);
+            continue;
+        }
+        let Some(io) = counted.io else {
+            continue;
+        };
+        let mut parent = counted.parent;
+        for _ in 0..before.len() {
+            let Some(above) = before.get(&parent) else {
+                break;
+            };
+            if here.contains(&(parent, above.start)) {
+                let sum = reaped.entry(parent).or_default();
+                sum.read += io.read;
+                sum.write += io.write;
+                break;
+            }
+            parent = above.parent;
+        }
+    }
+    (reaped, waiting)
+}
+
 /// Adds one cgroup's readings to the list. One app can run in several cgroups (a browser and its helpers); it is
-/// shown once, with all of them.
+/// shown once, with all of them, under the id of the one that started first, which a later one doesn't change.
 fn add_app(apps: &mut Vec<App>, app: App) {
     // Never a service into a launched app, or the other way round: Force quit and Quit apps go by the row's id, and
     // would end the service's processes with the app's.
@@ -519,6 +602,10 @@ fn add_app(apps: &mut Vec<App>, app: App) {
             && other.cgroups.is_empty() == app.cgroups.is_empty()
     }) {
         Some(other) => {
+            let started = |app: &App| app.processes.iter().map(|process| process.start).min();
+            if started(&app) < started(other) {
+                other.id = app.id.clone();
+            }
             other.cgroups.extend(app.cgroups);
             other.disk_unknown &= app.disk_unknown;
             other.cpu += app.cpu;
@@ -682,9 +769,13 @@ fn name_with(leaf: &str, desktop: Lookup) -> (String, Option<String>) {
     (name.unwrap_or_else(|| id.to_owned()), desktop_id)
 }
 
-/// The first six characters of the id in `docker-<64 hex digits>.scope`.
+/// The first six characters of the id in `docker-<64 hex digits>.scope`, or in Podman's `libpod-` and
+/// `libpod-conmon-` scopes.
 fn container_id(unit: &str) -> Option<&str> {
-    let id = unit.strip_prefix("docker-")?.strip_suffix(".scope")?;
+    let unit = unit.strip_suffix(".scope")?;
+    let id = ["docker-", "libpod-conmon-", "libpod-"]
+        .iter()
+        .find_map(|prefix| unit.strip_prefix(prefix))?;
     (id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())).then(|| &id[..6])
 }
 
@@ -1063,6 +1154,11 @@ mod tests {
             );
         }
 
+        /// Ended and waited for.
+        fn gone(&self, pid: u32) {
+            std::fs::remove_dir_all(self.root.join(format!("proc/{pid}"))).unwrap();
+        }
+
         fn command(&self, pid: u32, words: &[&str]) {
             self.put(&format!("proc/{pid}/cmdline"), &(words.join("\0") + "\0"));
         }
@@ -1082,6 +1178,169 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    #[test]
+    fn a_child_that_left_is_not_counted_again_in_its_parent() {
+        let tree = Tree::new("reaped");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11]);
+        tree.process(10, 1, "kiln", 0);
+        tree.io(10, 1_000, 500);
+        tree.process(11, 10, "kiln-worker", 0);
+        tree.io(11, 5_000_000, 4_000_000);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // The child reads 100 more and ends. Reaping it adds all it ever did to its parent's counts.
+        tree.gone(11);
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_000 + 5_000_100 + 30, 500 + 4_000_000);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        let kiln = row(&snapshot, "Kiln");
+        assert_eq!((kiln.disk.read, kiln.disk.write), (130, 0));
+        // Only at the reading after it left.
+        tree.io(10, 1_000 + 5_000_130 + 40, 500 + 4_000_000);
+        let snapshot = sampler.sample_at(start + 2 * SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 40);
+    }
+
+    #[test]
+    fn a_child_that_left_is_taken_from_the_nearest_ancestor_still_there() {
+        let tree = Tree::new("ancestor");
+        let manager = "user@1000.service/init.scope";
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(manager, &[5]);
+        tree.process(5, 1, "systemd", 0);
+        tree.io(5, 100, 0);
+        tree.cgroup(unit, &[10, 11, 12, 20]);
+        tree.process(10, 5, "kiln", 0);
+        tree.io(10, 1_000, 0);
+        tree.process(11, 10, "sh", 0);
+        tree.io(11, 200, 0);
+        tree.process(12, 11, "kiln-worker", 0);
+        tree.io(12, 3_000, 0);
+        // Orphaned before: the user's manager took it, and reaps it.
+        tree.process(20, 5, "kiln-helper", 0);
+        tree.io(20, 70_000, 0);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        for pid in [11, 12, 20] {
+            tree.gone(pid);
+        }
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_000 + 200 + 3_000 + 8, 0);
+        tree.io(5, 100 + 70_000 + 9, 0);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 8);
+        assert_eq!(row(&snapshot, "init").disk.read, 9);
+    }
+
+    #[test]
+    fn taking_a_child_from_its_parent_stops_at_nothing() {
+        let tree = Tree::new("floor");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11]);
+        tree.process(10, 1, "kiln", 0);
+        tree.io(10, 1_000, 500);
+        tree.process(11, 10, "kiln-worker", 0);
+        tree.io(11, 5_000, 5_000);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // A parent that ignores its children's end gets none of their counts.
+        tree.gone(11);
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_010, 500);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk, Rate::default());
+    }
+
+    #[test]
+    fn a_process_that_is_not_reaped_yet_is_taken_from_its_parent_when_it_is() {
+        let tree = Tree::new("zombie");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11]);
+        tree.process(10, 1, "kiln", 0);
+        tree.io(10, 1_000, 500);
+        tree.process(11, 10, "kiln-worker", 0);
+        tree.io(11, 5_000, 4_000);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // Ended but not waited for: out of the cgroup's list, still in /proc, and not yet in its parent's counts.
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_070, 500);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 70);
+        tree.gone(11);
+        tree.io(10, 1_070 + 5_000, 500 + 4_000);
+        let snapshot = sampler.sample_at(start + 2 * SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk, Rate::default());
+    }
+
+    #[test]
+    fn a_later_launch_does_not_take_the_rows_id() {
+        let tree = Tree::new("later");
+        let first = format!("{APPS}/app-gnome-emacs-42.scope");
+        // Sorts before the first.
+        let later = format!("{APPS}/app-autark-emacs-0a1b2c3d.scope");
+        tree.cgroup(&first, &[10]);
+        tree.process(10, 1, "emacs", 0);
+        let mut sampler = tree.sampler();
+        sampler.sample(None);
+        tree.cgroup(&later, &[11]);
+        tree.process(11, 1, "emacs", 0);
+        let snapshot = sampler.sample(None);
+        let emacs = row(&snapshot, "Emacs");
+        assert_eq!(emacs.id, format!("{PREFIX}/{first}"));
+        assert_eq!(emacs.cgroups.len(), 2);
+    }
+
+    #[test]
+    fn a_program_is_not_named_for_what_it_runs() {
+        let tree = Tree::new("tmux");
+        tree.cgroup("session-1.scope", &[50, 51, 52, 60, 61, 62]);
+        tree.process(50, 1, "tmux: server", 0);
+        tree.process(51, 50, "zsh", 0);
+        tree.process(52, 51, "emacs", 0);
+        // Shells and wrappers are looked past.
+        tree.process(60, 1, "bash", 0);
+        tree.process(61, 60, "env", 0);
+        tree.process(62, 61, "kiln", 0);
+        let snapshot = tree.sampler().sample(None);
+        assert_eq!(row(&snapshot, "tmux").desktop_id, None);
+        assert_eq!(row(&snapshot, "tmux").processes.len(), 3);
+        assert_eq!(row(&snapshot, "Kiln").processes.len(), 3);
+    }
+
+    thread_local! {
+        static INSTALLED_SINCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_desktop_file_installed_later_is_found() {
+        let tree = Tree::new("install");
+        tree.cgroup("session-1.scope", &[70]);
+        tree.process(70, 1, "kiln", 0);
+        let mut sampler = tree.sampler();
+        sampler.desktop = |id| {
+            if INSTALLED_SINCE.get() {
+                made_up(id)
+            } else {
+                (None, None)
+            }
+        };
+        let start = Instant::now();
+        assert_eq!(sampler.sample_at(start, None).apps[0].name, "kiln");
+        INSTALLED_SINCE.set(true);
+        // Not looked up again at once: that reads the disk.
+        assert_eq!(sampler.sample_at(start + SECOND, None).apps[0].name, "kiln");
+        let later = sampler.sample_at(start + 61 * SECOND, None);
+        assert_eq!(later.apps[0].name, "Kiln");
     }
 
     /// The desktop files these tests have.
@@ -1136,6 +1395,10 @@ mod tests {
         );
         let container = format!("docker-4f2a9c{}.scope", "0".repeat(58));
         assert_eq!(named(&container), part("Container 4f2a9c"));
+        for unit in ["libpod", "libpod-conmon"] {
+            let container = format!("{unit}-4f2a9c{}.scope", "0".repeat(58));
+            assert_eq!(named(&container), part("Container 4f2a9c"), "{unit}");
+        }
         assert_eq!(named("autark-bar.service"), part("Menu bar"));
         assert_eq!(named("autark-stats.service"), part("System readings"));
         assert_eq!(named("oo7-daemon.service"), part("Keyring"));

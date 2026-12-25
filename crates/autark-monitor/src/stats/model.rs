@@ -358,7 +358,10 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
         .map(|app| {
             let off = if app.processes.iter().any(|process| process.pid == me) {
                 Some(Off::OwnPart)
-            } else if is_launched_app(&app.id) {
+            } else if is_launched_app(&app.id)
+                && !app.cgroups.is_empty()
+                && app.cgroups.iter().all(|cgroup| is_launched_app(cgroup))
+            {
                 None
             } else {
                 Some(Off::Outside)
@@ -525,6 +528,8 @@ pub fn first_line(page: Page, snapshot: &Snapshot, picked: Option<&Pick>) -> Opt
     };
     Some(match page {
         Page::Processor => {
+            // words.md also has a `top-both` line (busiest app and short memory in one). The picture of this page
+            // shows the busiest app alone while memory is tight, and the picture wins.
             if let Some(app) = busiest.filter(|row| row.cpu > 50.0) {
                 line(
                     format!("{} is using most of the processor", app.name),
@@ -890,6 +895,19 @@ mod tests {
         assert_eq!(off("menu bar"), Some(Some(Off::OwnPart)));
         assert_eq!(off("pipewire"), Some(Some(Off::Outside)));
         assert_eq!(off("tmux"), Some(Some(Off::Outside)));
+    }
+
+    #[test]
+    fn an_app_is_offered_only_with_launched_cgroups_to_end() {
+        let mut laptop = laptop();
+        laptop.apps[0].cgroups = Vec::new();
+        laptop.apps[1]
+            .cgroups
+            .push("user.slice/user-1000.slice/user@1000.service/app.slice/pipewire.service".into());
+        let rows = rows(&laptop);
+        assert_eq!(rows[0].off, Some(Off::Outside));
+        assert_eq!(rows[1].off, Some(Off::Outside));
+        assert_eq!(rows[2].off, None);
     }
 
     fn some(pairs: &[(&str, f64)]) -> Vec<Row> {
