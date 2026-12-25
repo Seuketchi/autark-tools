@@ -47,6 +47,15 @@ struct Previous {
 /// The name and desktop file id of the app with this id, when there is one.
 type Lookup = fn(&str) -> (Option<String>, Option<String>);
 
+/// The id a desktop file is looked up by, for a program whose file is named otherwise.
+fn desktop_name(id: &str) -> &str {
+    if id == "autark-terminal" {
+        "org.autark.Terminal"
+    } else {
+        id
+    }
+}
+
 fn installed(id: &str) -> (Option<String>, Option<String>) {
     (desktop::app_name(id), desktop::desktop_id(id))
 }
@@ -446,7 +455,7 @@ impl Sampler {
             let command = self.command_name(member.pid, &member.name);
             let desktop = self.desktop;
             let found = self.programs.entry(command).or_insert_with_key(|command| {
-                let (name, desktop_id) = desktop(command);
+                let (name, desktop_id) = desktop(desktop_name(command));
                 name.zip(desktop_id)
             });
             if let Some((name, desktop_id)) = found {
@@ -669,7 +678,7 @@ fn name_with(leaf: &str, desktop: Lookup) -> (String, Option<String>) {
     if is_desktop_program(id) {
         return (id.to_owned(), None);
     }
-    let (name, desktop_id) = desktop(id);
+    let (name, desktop_id) = desktop(desktop_name(id));
     (name.unwrap_or_else(|| id.to_owned()), desktop_id)
 }
 
@@ -1080,6 +1089,7 @@ mod tests {
         let name = match id {
             "firefox" => "Firefox",
             "autark-files" => "Files",
+            "org.autark.Terminal" => "Terminal",
             "kiln" => "Kiln",
             "emacs" => "Emacs",
             "foo-2" => "Foo Two",
@@ -1113,6 +1123,11 @@ mod tests {
         assert_eq!(
             named("app-autark-autark\\x2dfiles-0a1b2c3d.scope"),
             app("Files", "autark-files")
+        );
+        // Launched by its program's name; its desktop file is named otherwise.
+        assert_eq!(
+            named("app-autark-autark\\x2dterminal-0a1b2c3d.scope"),
+            app("Terminal", "org.autark.Terminal")
         );
         // Only the launch's own code is cut off, not a number that belongs to the id.
         assert_eq!(
