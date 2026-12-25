@@ -246,10 +246,15 @@ fn with_states(rules: Vec<Rule>) -> Vec<Rule> {
 }
 
 fn failures(file: &str, css: &str) -> Vec<String> {
-    let black = ["/island/", "/control/", "autark-player/"]
+    let black = ["/island/", "autark-player/"]
         .iter()
         .any(|part| file.contains(part))
         .then(|| "#000000".to_owned());
+    // The Control Center is black only in Linen, whose rules say `:not(.frost)`; Frost's is glass like any panel.
+    let linens_black = |selector: &str| {
+        (file.contains("/control/") && selector.contains(":not(.frost)"))
+            .then(|| "#000000".to_owned())
+    };
     let rules = with_states(rules(css));
     let mut worst: Vec<(String, f64, usize)> = Vec::new();
     for design in [Design::Linen, Design::Frost] {
@@ -306,6 +311,7 @@ fn failures(file: &str, css: &str) -> Vec<String> {
                             }
                             fills.push((&outer.selector, fill));
                         }
+                        let black = black.clone().or_else(|| linens_black(selector));
                         let plain = [&p.ground, &p.surface, &p.sidebar, &p.raised];
                         for ground in plain.map(|ground| black.as_ref().unwrap_or(ground)) {
                             let under = fills

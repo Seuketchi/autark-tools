@@ -103,6 +103,19 @@ pub struct Mail {
     quiet: Cell<bool>,
 }
 
+#[cfg(test)]
+impl Mail {
+    /// Stands in for a read of the accounts: the window's tests show this one and its inbox.
+    pub fn hold(&self, account: Account) {
+        let inbox = Folder {
+            name: "INBOX".to_owned(),
+            delimiter: "/".to_owned(),
+            flags: Vec::new(),
+        };
+        self.add_accounts(vec![(account, Ok(vec![inbox]))]);
+    }
+}
+
 /// An account with its folders, or why they could not be listed.
 type WithFolders = (Account, Result<Vec<Folder>, String>);
 
@@ -162,6 +175,7 @@ impl Mail {
             .build();
         window.add_css_class("mail");
         app::adopt(&window);
+        window.add_css_class("app-pane");
         let linen_header = gtk::HeaderBar::new();
         let new = gtk::Button::with_label("New message");
         new.add_css_class("primary");
@@ -242,9 +256,14 @@ impl Mail {
             .build();
 
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        // The list and the message as one sheet on the window's glass; the folders stay on the glass.
+        let sheet = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        sheet.add_css_class("app-sheet");
+        sheet.set_overflow(gtk::Overflow::Hidden);
+        sheet.append(&middle);
+        sheet.append(&reader);
         root.append(&left);
-        root.append(&middle);
-        root.append(&reader);
+        root.append(&sheet);
         window.set_child(Some(&root));
 
         let me = Rc::new(Self {

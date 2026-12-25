@@ -920,7 +920,7 @@ mod tests {
     fn the_colours_suggested_are_the_current_looks() {
         assert_eq!(
             defaults("warm", "follow", &frost(Mode::Light)),
-            ["#1D1D1F", "#E8E8E8", "#1D1D1F"]
+            ["#151E1B", "#F2F4F3", "#17201D"]
         );
         assert_eq!(
             defaults(
@@ -939,8 +939,8 @@ mod tests {
     #[test]
     fn a_scheme_of_its_own_suggests_its_own() {
         let light_desktop = frost(Mode::Light);
-        assert_eq!(defaults("warm", "dark", &light_desktop)[1], "#2C2C2E");
-        assert_eq!(defaults("warm", "light", &frost(Mode::Dark))[1], "#E8E8E8");
-        assert_eq!(defaults("warm", "follow", &frost(Mode::Dark))[1], "#2C2C2E");
+        assert_eq!(defaults("warm", "dark", &light_desktop)[1], "#1B2330");
+        assert_eq!(defaults("warm", "light", &frost(Mode::Dark))[1], "#F2F4F3");
+        assert_eq!(defaults("warm", "follow", &frost(Mode::Dark))[1], "#1B2330");
     }
 }
