@@ -9,7 +9,7 @@ use autark_common::stats::{App, Snapshot};
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 
-use crate::force_quit::{Failure, System, kill_in, kill_process_in, quittable};
+use crate::force_quit::{Failure, System, kill_in, kill_process_in, pids_now, quittable};
 use crate::quit_apps::{Which, ask, asked, latest, quit};
 use crate::stats::model::{self, Off, Pick};
 use crate::window::{View, app_icon, lists_apps, picked_app};
@@ -420,6 +420,15 @@ pub(crate) fn ask_quit_all(lent: &Lent, parent: Option<&gtk::Window>, which: &Wh
     );
 }
 
+/// What the question says before a whole app is force quit.
+fn force_quit_body(system: &System, app: &App) -> String {
+    // Counted now, from what the kill reads: the row's list leaves out the processes of the cgroups below its own.
+    match pids_now(system, &app.cgroups).len() {
+        0 | 1 => "Unsaved changes will be lost.".to_owned(),
+        n => format!("All {n} of its processes end at once. Unsaved changes will be lost."),
+    }
+}
+
 /// "Force quit…" on a row: an app, or one process of it.
 fn ask_force_quit(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick, called: &Called) {
     if (lent.figures_old)() {
@@ -452,13 +461,11 @@ fn ask_force_quit(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick, called
                 process.name.clone(),
             )
         }
-        _ => {
-            let body = match app.processes.len() {
-                0 | 1 => "Unsaved changes will be lost.".to_owned(),
-                n => format!("All {n} of its processes end at once. Unsaved changes will be lost."),
-            };
-            (format!("Force quit {}?", app.name), body, app.name.clone())
-        }
+        _ => (
+            format!("Force quit {}?", app.name),
+            force_quit_body(&System::real(), &app),
+            app.name.clone(),
+        ),
     };
     let (again, over, pick) = (lent.clone(), parent.cloned(), pick.clone());
     question(
@@ -1015,5 +1022,29 @@ mod tests {
         }]);
         ask_force_quit(&lent, None, &worker, &named("kiln-worker"));
         assert_eq!(said(), ["kiln-worker has already quit"]);
+    }
+
+    #[test]
+    fn the_force_quit_question_counts_what_it_would_end() {
+        use crate::force_quit::made_up::{Machine, scope};
+        let machine = Machine::new("counted");
+        let kiln = scope("kiln");
+        machine.cgroup(&kiln, &[9_001_801, 9_001_802]);
+        machine.cgroup(&format!("{kiln}/worker"), &[9_001_803]);
+        // The row has its own cgroup's processes; the one below is a row of its own, and ends too.
+        let app = App {
+            cgroups: vec![kiln.clone()],
+            processes: vec![Process::default(); 2],
+            ..App::default()
+        };
+        let body = || force_quit_body(&machine.system(), &app);
+        assert_eq!(
+            body(),
+            "All 3 of its processes end at once. Unsaved changes will be lost."
+        );
+        // With one left there is nothing to count.
+        machine.cgroup(&kiln, &[9_001_801]);
+        machine.cgroup(&format!("{kiln}/worker"), &[]);
+        assert_eq!(body(), "Unsaved changes will be lost.");
     }
 }

@@ -187,6 +187,7 @@ pub(crate) fn now(system: &System, apps: &[App]) -> Vec<App> {
 /// the app's name.
 pub(crate) fn quit(system: &System, apps: &[App]) -> Vec<(String, Failure)> {
     let mut failures = Vec::new();
+    let mut windows = Vec::new();
     for app in apps {
         // Read just before its turn: asking the ones before it takes time.
         let fresh = now(system, std::slice::from_ref(app));
@@ -194,7 +195,12 @@ pub(crate) fn quit(system: &System, apps: &[App]) -> Vec<(String, Failure)> {
             failures.push((app.name.clone(), Failure::Gone));
             continue;
         }
-        let plan = plan(&fresh, &(system.windows)(), &Which::One(app.id.clone()));
+        // An empty list after a full one is Wayfire not answering: an app with windows is not to be signalled for that.
+        let read = (system.windows)();
+        if !read.is_empty() {
+            windows = read;
+        }
+        let plan = plan(&fresh, &windows, &Which::One(app.id.clone()));
         let problems = run(system, &plan, &app.cgroups);
         // Anything that was asked may close it, so it is waited for.
         if problems.len() < plan.steps.len() {
@@ -952,5 +958,25 @@ mod tests {
         assert_eq!(names(&next), ["a", "c", "d"]);
         let last = held(&mut order, list(&["d", "b", "a", "c"]));
         assert_eq!(names(&last), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_window_list_that_stops_coming_does_not_turn_a_close_into_a_signal() {
+        let machine = Machine::new("list-stops");
+        machine.cgroup(&scope("kiln"), &[9_001_701]);
+        machine.cgroup(&scope("lantern"), &[9_001_702]);
+        let mut system = machine.system();
+        // Wayfire answers once, then not at all.
+        let answered = std::cell::Cell::new(false);
+        system.windows = Box::new(move || {
+            if answered.replace(true) {
+                return Vec::new();
+            }
+            vec![window(1, 9_001_701, false), window(2, 9_001_702, false)]
+        });
+        let apps = [launched("kiln", &[]), launched("lantern", &[])];
+        assert_eq!(quit(&system, &apps), []);
+        assert_eq!(*machine.closed.borrow(), [1, 2]);
+        assert!(machine.sent.borrow().is_empty());
     }
 }
