@@ -309,6 +309,10 @@ fn head(view: &View) -> Head {
     let Some(snapshot) = view.snapshot else {
         return Head::default();
     };
+    let line = model::first_line(view.page, snapshot, view.pick);
+    // The card's note stands under its line, with the figures; the other pages' stand beside it.
+    let mut beside = line.as_ref().and_then(|line| line.note.clone());
+    let under = beside.take_if(|_| view.page == Page::Card);
     let mut head = match view.page {
         // Network has no line on top: its two rates stand there.
         Page::Network | Page::Ports => Head {
@@ -317,16 +321,11 @@ fn head(view: &View) -> Head {
             strong: true,
             ..Head::default()
         },
-        // The card's line comes with its figures.
-        Page::Card => Head {
-            title: view.page.title().to_owned(),
-            ..Head::default()
-        },
-        page => model::first_line(page, snapshot, view.pick)
+        _ => line
             .map(|line| Head {
                 title: line.text,
                 // The model words Energy's saving as a note; the memory page's is one too.
-                beside: line.note,
+                beside,
                 warn: line.tone != Tone::Plain,
                 app: line.app,
                 ..Head::default()
@@ -340,11 +339,12 @@ fn head(view: &View) -> Head {
             ..Head::default()
         };
     }
-    head.facts = facts(view.page, snapshot, view.history);
+    head.facts = facts(view.page, snapshot, view.history, under);
     head
 }
 
-fn facts(page: Page, snapshot: &Snapshot, history: &History) -> Vec<String> {
+/// `under` is the card's note: its memory while it is awake, when it wakes while it sleeps.
+fn facts(page: Page, snapshot: &Snapshot, history: &History, under: Option<String>) -> Vec<String> {
     match page {
         Page::Processor => {
             let cores = &snapshot.cpu.cores;
@@ -383,7 +383,7 @@ fn facts(page: Page, snapshot: &Snapshot, history: &History) -> Vec<String> {
             format!("Written {}", moving(snapshot.disk.write)),
         ],
         Page::Network | Page::Ports => vec![span(history.samples.len())],
-        Page::Card => Vec::new(),
+        Page::Card => under.into_iter().collect(),
     }
 }
 
@@ -542,7 +542,23 @@ fn graph(view: &View) -> Graph {
                 ..Graph::default()
             }
         }
-        Page::Card => Graph::default(),
+        Page::Card => {
+            // A card that never said how busy it is has no line, not one at 0%.
+            let measured = samples.iter().any(|s| s.card.is_some());
+            let whole = if measured {
+                take(|s| s.card.unwrap_or(0.0))
+            } else {
+                Vec::new()
+            };
+            Graph {
+                key: "Graphics card",
+                whole,
+                app: app(&|s| s.card),
+                top: 100.0,
+                marks: ["100%".to_owned(), "50%".to_owned()],
+                ..Graph::default()
+            }
+        }
     }
 }
 
@@ -639,7 +655,9 @@ fn draw(graph: &Graph, cr: &gtk::cairo::Context, width: f64, height: f64) {
 
 #[cfg(test)]
 mod tests {
-    use autark_common::stats::{App, Battery, Cpu, Memory, Power, Pressure, Rate, Snapshot};
+    use autark_common::stats::{
+        App, Battery, Card, CardUse, Cpu, Memory, Power, Pressure, Rate, Snapshot,
+    };
 
     use super::*;
     use crate::stats::Event;
@@ -832,6 +850,87 @@ mod tests {
             said(Page::Disk, idle).facts,
             ["Read 0 KB/s", "Written 0 KB/s"]
         );
+    }
+
+    /// The laptop with the design's card: Kiln at work on it, Lantern a little.
+    fn with_card() -> Snapshot {
+        let mut laptop = laptop();
+        laptop.card = Some(Card {
+            awake: true,
+            busy: Some(72.0),
+            memory_used: Some(2_600 * MB),
+            memory_total: Some(4_000 * MB),
+            watts: Some(14.0),
+        });
+        for (app, busy) in laptop.apps.iter_mut().zip([64.0, 6.0]) {
+            app.card = Some(CardUse {
+                busy: Some(busy),
+                memory: Some(300 * MB),
+            });
+        }
+        laptop
+    }
+
+    /// The same asleep: who has it open is known, and nothing else.
+    fn asleep() -> Snapshot {
+        let mut laptop = with_card();
+        laptop.card = Some(Card::default());
+        for app in &mut laptop.apps {
+            app.card = Some(CardUse {
+                busy: Some(0.0),
+                memory: None,
+            });
+        }
+        laptop
+    }
+
+    #[test]
+    fn the_card_says_who_is_on_it_with_its_memory_under() {
+        let head = said(Page::Card, with_card());
+        assert_eq!(head.title, "Kiln is using most of the graphics card");
+        assert_eq!(head.app, Some(Pick::App(scope("kiln"))));
+        assert_eq!((head.beside, head.warn), (None, false));
+        assert_eq!(head.facts, ["2.6 GB of 4.0 GB card memory used"]);
+        let mut calm = with_card();
+        calm.apps[0].card = calm.apps[1].card;
+        let head = said(Page::Card, calm);
+        assert_eq!(head.title, "Nothing stands out on the graphics card");
+        assert_eq!(head.app, None);
+    }
+
+    #[test]
+    fn a_sleeping_card_says_so_and_when_it_wakes() {
+        let head = said(Page::Card, asleep());
+        assert_eq!(head.title, "The graphics card is asleep");
+        assert_eq!((head.beside, head.app), (None, None));
+        assert_eq!(head.facts, ["It wakes when an app needs it."]);
+    }
+
+    #[test]
+    fn the_cards_graph_keeps_what_was_before_it_slept() {
+        let mut state = on(Page::Card, with_card());
+        heard(&mut state, asleep());
+        let drawn = graph(&View::of(&state));
+        assert_eq!(drawn.key, "Graphics card");
+        assert_eq!((drawn.whole, drawn.top), (vec![72.0, 0.0], 100.0));
+        assert_eq!(drawn.marks, ["100%", "50%"]);
+        assert_eq!(drawn.app, None, "nothing is picked");
+        state.picked = Some(Pick::App(scope("kiln")));
+        let drawn = graph(&View::of(&state));
+        assert_eq!(drawn.app, Some(("Kiln".into(), vec![64.0, 0.0])));
+        // A card that never said how busy it is has no line, not one at 0%.
+        let mut mute = with_card();
+        mute.card = Some(Card {
+            awake: true,
+            ..Card::default()
+        });
+        for app in &mut mute.apps {
+            app.card = Some(CardUse::default());
+        }
+        let mut state = on(Page::Card, mute);
+        state.picked = Some(Pick::App(scope("kiln")));
+        let drawn = graph(&View::of(&state));
+        assert_eq!((drawn.whole, drawn.app), (Vec::new(), None));
     }
 
     #[test]

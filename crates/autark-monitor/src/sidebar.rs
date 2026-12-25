@@ -477,7 +477,7 @@ fn trouble(page: Page, snapshot: &Snapshot) -> Option<&'static str> {
     }
 }
 
-/// A page's last ten minutes and the value at the graph's top. The card has none until it is read.
+/// A page's last ten minutes and the value at the graph's top.
 fn trend(page: Page, history: &History) -> (Vec<f64>, f64) {
     let take =
         |figure: fn(&Sample) -> f64| history.samples.iter().map(figure).collect::<Vec<f64>>();
@@ -493,13 +493,16 @@ fn trend(page: Page, history: &History) -> (Vec<f64>, f64) {
         Page::Energy => scaled(take(|s| s.watts.unwrap_or(0.0)), 10.0),
         Page::Disk => scaled(take(Sample::disk), 1e6),
         Page::Network => scaled(take(Sample::network), 1e6),
-        Page::Card | Page::Ports => (Vec::new(), 1.0),
+        // A sleeping card lies flat; one that never said how busy it is has no line.
+        Page::Card if history.samples.iter().all(|s| s.card.is_none()) => (Vec::new(), 1.0),
+        Page::Card => (take(|s| s.card.unwrap_or(0.0)), 100.0),
+        Page::Ports => (Vec::new(), 1.0),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use autark_common::stats::{Battery, Cpu, Memory, Pressure, Snapshot};
+    use autark_common::stats::{Battery, Card, Cpu, Memory, Pressure, Snapshot};
 
     use autark_common::stats::Rate;
 
@@ -603,6 +606,25 @@ mod tests {
         assert_eq!(trend(Page::Card, history).0, Vec::<f64>::new());
         // No watts were ever measured here: no line, not one at 0 W.
         assert_eq!(trend(Page::Energy, history).0, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn the_card_draws_its_use_and_lies_flat_while_it_sleeps() {
+        let mut state = State::default();
+        for card in [
+            Card {
+                awake: true,
+                busy: Some(72.0),
+                ..Card::default()
+            },
+            Card::default(),
+        ] {
+            state.receive(Event::Snapshot(Box::new(Snapshot {
+                card: Some(card),
+                ..Snapshot::default()
+            })));
+        }
+        assert_eq!(trend(Page::Card, &state.history), (vec![72.0, 0.0], 100.0));
     }
 
     /// The sidebar is 232 wide and stays so with the longest words; narrow, the names are tooltips.
