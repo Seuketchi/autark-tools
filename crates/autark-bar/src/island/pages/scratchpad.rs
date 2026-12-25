@@ -1452,11 +1452,9 @@ impl Page {
             l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
             l.set_hexpand(true);
             l.set_focusable(false);
-            l.connect_activate_link(|_, uri| {
-                let _ = gtk::gio::AppInfo::launch_default_for_uri(
-                    uri,
-                    None::<&gtk::gio::AppLaunchContext>,
-                );
+            l.connect_activate_link(|label, uri| {
+                let context = label.display().app_launch_context();
+                autark_common::launch::open_uri_later("island", uri, &context);
                 glib::Propagation::Stop
             });
             l

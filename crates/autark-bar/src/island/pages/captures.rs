@@ -656,14 +656,8 @@ impl Page {
     /// Opens a capture in the app the system has for it, and closes the card.
     fn open(&self, path: &Path) {
         let uri = gio::File::for_path(path).uri();
-        glib::spawn_future_local(async move {
-            if let Err(err) =
-                gio::AppInfo::launch_default_for_uri_future(&uri, None::<&gio::AppLaunchContext>)
-                    .await
-            {
-                eprintln!("island: captures page: opening {uri}: {err}");
-            }
-        });
+        let context = self.widget.display().app_launch_context();
+        autark_common::launch::open_uri_later("island", &uri, &context);
         self.tell(PageEvent::Close);
     }
 

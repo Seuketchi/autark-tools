@@ -74,3 +74,12 @@ tooltip {
   font-family: "Geist", "Inter", sans-serif;
   font-size: 12px;
 }
+
+/* What is said under the graphics card's line in an app's menu, in its button or under a line that is off. */
+popover.windows label.note {
+  font-size: 12px;
+}
+
+popover.windows > contents > box > label.note {
+  padding: 0 10px 4px;
+}
