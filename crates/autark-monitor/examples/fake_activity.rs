@@ -6,12 +6,15 @@
 //!
 //! Once watched, it sends fourteen minutes of past readings at once, so the graphs are full and Kiln has been busy
 //! that long; then the sample reading comes once a second. With `stale` it gives the name up after a few of those, as a
-//! service that stopped does; with `waiting` it never sends anything.
+//! service that stopped does; with `waiting` it never sends anything. The laptop has the design's graphics card;
+//! with `no-card` it has none.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use autark_common::stats::{App, Battery, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot};
+use autark_common::stats::{
+    App, Battery, Card, CardUse, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot,
+};
 use zbus::object_server::SignalEmitter;
 
 const NAME: &str = "org.autark.Stats1";
@@ -24,6 +27,7 @@ const STARTED: u64 = 5_076_000;
 
 struct Control {
     watched: AtomicBool,
+    card: bool,
 }
 
 #[zbus::interface(name = "org.autark.Stats1")]
@@ -37,7 +41,7 @@ impl Control {
     fn unwatch(&self) {}
 
     fn snapshot(&self) -> String {
-        json(&sample(now(), None))
+        json(&sample(now(), None, self.card))
     }
 
     #[zbus(signal)]
@@ -245,9 +249,33 @@ fn apps() -> Vec<App> {
     apps
 }
 
+/// What the apps do with the graphics card: use, and card memory in MB. Notes and the background are not on it.
+const ON_CARD: [(&str, f64, u64); 6] = [
+    ("Kiln", 64.0, 2_100),
+    ("Lantern", 6.0, 300),
+    ("Terminal", 0.0, 50),
+    ("Chorus", 0.0, 80),
+    ("Tideline", 2.0, 40),
+    ("Files", 0.0, 30),
+];
+
+/// Puts the apps of [`ON_CARD`] on the card, by their first process.
+fn put_on_card(apps: &mut [App]) {
+    for app in apps {
+        if let Some(&(_, busy, memory)) = ON_CARD.iter().find(|on| on.0 == app.name) {
+            let card = Some(CardUse {
+                busy: Some(busy),
+                memory: Some(memory * MB),
+            });
+            app.card = card;
+            app.processes[0].card = card;
+        }
+    }
+}
+
 /// The sample reading, or past reading number `past`: the same laptop with its figures moving, so the graphs have a
 /// shape. A past reading carries no processes, which the history does not keep.
-fn sample(time: u64, past: Option<u64>) -> Snapshot {
+fn sample(time: u64, past: Option<u64>, card: bool) -> Snapshot {
     let at = past.map_or(0.0, |reading| reading as f64);
     let wave = |phase: f64| match past {
         Some(_) => 1.0 + 0.05 * (at / 7.0 + phase).sin() + 0.03 * (at / 2.3 + phase).sin(),
@@ -262,6 +290,9 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
     let scale = |figure: u64, by: f64| (figure as f64 * by) as u64;
 
     let mut apps = apps();
+    if card {
+        put_on_card(&mut apps);
+    }
     if past.is_some() {
         for (n, app) in apps.iter_mut().enumerate() {
             let wave = wave(n as f64);
@@ -278,6 +309,9 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
                 read: scale(app.disk.read, burst),
                 write: scale(app.disk.write, burst),
             };
+            if let Some(busy) = app.card.as_mut().and_then(|card| card.busy.as_mut()) {
+                *busy *= wave;
+            }
             app.processes.clear();
         }
     }
@@ -326,7 +360,13 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
             seconds_left: Some(48 * 60),
         }),
         apps,
-        card: None,
+        card: card.then(|| Card {
+            awake: true,
+            busy: Some(72.0 * wave(3.0)),
+            memory_used: Some(2_600 * MB),
+            memory_total: Some(4_000 * MB),
+            watts: Some(14.0),
+        }),
     }
 }
 
@@ -345,9 +385,11 @@ fn main() {
     }
     let stale = args.iter().any(|arg| arg == "stale");
     let waiting = args.iter().any(|arg| arg == "waiting");
+    let card = !args.iter().any(|arg| arg == "no-card");
     let served = gtk::glib::MainContext::default().block_on(async {
         let control = Control {
             watched: AtomicBool::new(false),
+            card,
         };
         let connection = zbus::connection::Builder::session()
             .name(NAME)
@@ -373,7 +415,7 @@ fn main() {
                 2 => {
                     let now = now();
                     for reading in 0..PAST {
-                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading));
+                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading), card);
                         // The history is kept by app: without their processes the readings are taken in sooner.
                         for app in &mut past.apps {
                             app.processes.clear();
@@ -387,7 +429,7 @@ fn main() {
                     }
                 }
                 _ => {
-                    let _ = Control::updated(&emitter, &json(&sample(now(), None))).await;
+                    let _ = Control::updated(&emitter, &json(&sample(now(), None, card))).await;
                 }
             }
         }
@@ -397,5 +439,47 @@ fn main() {
     if let Err(error) = served {
         eprintln!("fake_activity: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sample_has_the_designs_card_or_none() {
+        let with = sample(0, None, true);
+        let card = with.card.expect("a card");
+        assert!(card.awake);
+        assert_eq!(
+            (card.busy, card.memory_used, card.memory_total),
+            (Some(72.0), Some(2_600 * MB), Some(4_000 * MB))
+        );
+        let used: Vec<(&str, f64, u64)> = with
+            .apps
+            .iter()
+            .filter_map(|app| {
+                let card = app.card?;
+                assert_eq!(app.processes[0].card, Some(card), "{}", app.name);
+                Some((app.name.as_str(), card.busy?, card.memory? / MB))
+            })
+            .collect();
+        assert_eq!(
+            used,
+            [
+                ("Kiln", 64.0, 2_100),
+                ("Lantern", 6.0, 300),
+                ("Terminal", 0.0, 50),
+                ("Chorus", 0.0, 80),
+                ("Tideline", 2.0, 40),
+                ("Files", 0.0, 30),
+            ]
+        );
+        let without = sample(0, None, false);
+        assert_eq!(without.card, None);
+        for app in &without.apps {
+            assert_eq!(app.card, None, "{}", app.name);
+            assert!(app.processes.iter().all(|process| process.card.is_none()));
+        }
     }
 }
