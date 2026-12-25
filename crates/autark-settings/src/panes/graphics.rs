@@ -1,6 +1,7 @@
 //! Graphics card: which apps start on the NVIDIA card, in `graphics.toml` (see `autark_common::graphics`).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -35,6 +36,27 @@ fn app_note(
     }
 }
 
+/// An app's switch and what is said under it: `open` is the apps that are running.
+fn app_state(
+    choices: &Choices,
+    ready: bool,
+    id: &str,
+    exec: &str,
+    terminal: bool,
+    open: &HashMap<String, bool>,
+) -> (bool, Option<&'static str>) {
+    let on = choices.app_on(id);
+    let running = graphics::started_on_card(open, id, exec);
+    let note = app_note(
+        on,
+        choices.locked(ready),
+        graphics::asks_for_card(exec),
+        terminal,
+        running,
+    );
+    (on, note)
+}
+
 /// What is said under the main switch.
 fn main_note(on: bool, ready: bool) -> Option<&'static str> {
     ready.then_some(if on {
@@ -46,12 +68,11 @@ fn main_note(on: bool, ready: bool) -> Option<&'static str> {
 
 /// An app's row, held weakly: the switches' own callbacks bring every row up to date.
 struct Line {
-    switch: gtk::glib::WeakRef<gtk::Switch>,
+    switch: ui::Slot<gtk::Switch>,
     note: gtk::glib::WeakRef<gtk::Label>,
     id: String,
-    asks: bool,
+    exec: String,
     terminal: bool,
-    running: Option<bool>,
 }
 
 fn show(label: &gtk::Label, text: Option<&str>) {
@@ -81,13 +102,18 @@ fn not_ready() -> gtk::Box {
     ui::mark_row(&row);
     let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
     icon.set_valign(gtk::Align::Center);
+    icon.add_css_class("warning");
     row.append(&icon);
-    row.append(&ui::row_label(
+    let words = ui::row_label(
         "The graphics card isn't ready",
         Some(
             "It didn't start with the laptop, so apps use the built-in graphics for now. Your choices are kept.",
         ),
-    ));
+    );
+    if let Some(title) = words.first_child() {
+        title.add_css_class("warning");
+    }
+    row.append(&words);
     group.append(&row);
     group
 }
@@ -115,25 +141,39 @@ pub fn build() -> gtk::Widget {
     let choices = Choices::load();
     let lines: Rc<RefCell<Vec<Line>>> = Rc::default();
     let main_said = ui::note("");
+    let main_switch: ui::Slot<gtk::Switch> = ui::Slot::default();
+    // Reads the file and the open apps again: the dock's menu writes the same switches.
     let refresh = {
         let lines = lines.clone();
         let main_said = main_said.downgrade();
+        let main_switch = main_switch.clone();
         Rc::new(move || {
             let choices = Choices::load();
             let locked = choices.locked(ready);
+            let open = graphics::open_apps(Path::new("/proc"));
+            main_switch.put_back(|switch| switch.set_active(choices.main_on()));
             if let Some(said) = main_said.upgrade() {
                 show(&said, main_note(choices.main_on(), ready));
             }
             for line in lines.borrow().iter() {
-                let (Some(switch), Some(said)) = (line.switch.upgrade(), line.note.upgrade()) else {
+                let Some(said) = line.note.upgrade() else {
                     continue;
                 };
-                switch.set_sensitive(!locked);
-                switch.set_opacity(if locked { LOCKED } else { 1.0 });
-                let on = choices.app_on(&line.id);
-                let note = app_note(on, locked, line.asks, line.terminal, line.running);
+                let (on, note) = app_state(
+                    &choices,
+                    ready,
+                    &line.id,
+                    &line.exec,
+                    line.terminal,
+                    &open,
+                );
                 show(&said, note);
-                ui::describe(&switch, note.unwrap_or_default());
+                line.switch.put_back(|switch| {
+                    switch.set_active(on);
+                    switch.set_sensitive(!locked);
+                    switch.set_opacity(if locked { LOCKED } else { 1.0 });
+                    ui::describe(switch, note.unwrap_or_default());
+                });
             }
         })
     };
@@ -143,17 +183,20 @@ pub fn build() -> gtk::Widget {
         let (report, refresh) = (report.clone(), refresh.clone());
         move |on| {
             let saved = ui::kept(graphics::save(Change::Main(on)), &report);
-            refresh();
+            // A switch that did not save goes back by itself.
+            if saved {
+                refresh();
+            }
             saved
         }
     });
     switch.set_sensitive(ready);
     switch.set_opacity(if ready { 1.0 } else { LOCKED });
+    main_switch.set(&switch);
     main.append(&row(None, "Use the graphics card", &main_said, &switch));
     column.append(&main);
 
     let list = ui::group();
-    let open = graphics::open_apps(Path::new("/proc"));
     for app in graphics::apps() {
         let icon = match &app.icon {
             Some(icon) => gtk::Image::from_gicon(icon),
@@ -165,23 +208,37 @@ pub fn build() -> gtk::Widget {
             let (report, refresh, id) = (report.clone(), refresh.clone(), app.id.clone());
             move |on| {
                 let saved = ui::kept(graphics::save(Change::App(&id, on)), &report);
-                refresh();
+                if saved {
+                    refresh();
+                }
                 saved
             }
         });
         list.append(&row(Some(&icon), &app.name, &said, &switch));
+        let slot = ui::Slot::default();
+        slot.set(&switch);
         lines.borrow_mut().push(Line {
-            switch: switch.downgrade(),
+            switch: slot,
             note: said.downgrade(),
-            asks: graphics::asks_for_card(&app.exec),
+            exec: app.exec,
             terminal: app.terminal,
-            running: graphics::started_on_card(&open, &app.id, &app.exec),
             id: app.id,
         });
     }
     column.append(&ui::section("Apps", None, &list));
     refresh();
     ui::status_at_top(&column, &status);
+    // While the pane shows, it follows a switch thrown in the dock's menu and an app that has quit.
+    let shown = page.downgrade();
+    gtk::glib::timeout_add_seconds_local(2, move || {
+        let Some(page) = shown.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        if page.is_mapped() {
+            refresh();
+        }
+        gtk::glib::ControlFlow::Continue
+    });
     page.upcast()
 }
 
@@ -202,6 +259,23 @@ mod tests {
         assert_eq!(app_note(false, false, false, true, None), None);
         // Locked, none of them would be true.
         assert_eq!(app_note(true, true, true, true, Some(false)), None);
+    }
+
+    /// A tick made in the dock, and an app that has quit, show the next time the rows are brought up to date.
+    #[test]
+    fn a_row_follows_the_file_and_the_open_apps() {
+        let on = Choices::default();
+        let off: Choices = toml::from_str("[apps]\n\"kiln.desktop\" = false\n").expect("choices");
+        let kiln = |choices: &Choices, open: &[(&str, bool)]| {
+            let open: HashMap<String, bool> = open
+                .iter()
+                .map(|(name, card)| (name.to_string(), *card))
+                .collect();
+            app_state(choices, true, "kiln.desktop", "kiln", false, &open)
+        };
+        assert_eq!(kiln(&on, &[("kiln", true)]), (true, None));
+        assert_eq!(kiln(&off, &[("kiln", true)]), (false, Some(LATER)));
+        assert_eq!(kiln(&off, &[]), (false, None));
     }
 
     #[test]
