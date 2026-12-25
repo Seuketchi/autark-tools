@@ -1,7 +1,7 @@
 //! Reading the counters: `/proc` for the system, cgroups for your apps, sysfs for the battery
 //! and the CPU's energy counter. Each sample turns the change since the last one into rates.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -548,42 +548,95 @@ impl Sampler {
 
 /// What the processes that ended since the last reading add to their parents' disk counts: by the pid of the
 /// parent, or of the nearest ancestor still here, their totals at that reading. And the processes that are out of
-/// every cgroup but still in `/proc`, such as one not yet waited for, kept to be taken off once they are gone.
+/// every cgroup but still in `/proc`, such as one not yet waited for, kept with their totals as they are now, to be
+/// taken off once they are gone.
 fn ended(
     proc: &Path,
     before: &HashMap<u32, Counted>,
     cgroups: &[Cgroup],
 ) -> (HashMap<u32, Rate>, HashMap<u32, Counted>) {
-    let here: HashSet<(u32, u64)> = cgroups
+    let here: HashMap<(u32, u64), Option<Rate>> = cgroups
         .iter()
         .flat_map(|cgroup| &cgroup.processes)
-        .map(|process| (process.pid, process.start))
+        .map(|process| ((process.pid, process.start), process.io))
         .collect();
-    let mut reaped: HashMap<u32, Rate> = HashMap::new();
     let mut waiting = HashMap::new();
+    let mut gone = Vec::new();
     for (&pid, counted) in before {
-        if here.contains(&(pid, counted.start)) {
+        if here.contains_key(&(pid, counted.start)) {
             continue;
         }
-        if process(proc, pid).is_some_and(|now| now.start == counted.start) {
-            waiting.insert(pid, *counted);
-            continue;
+        match process(proc, pid).filter(|now| now.start == counted.start) {
+            // What it reaped is in its counts by now, and all of them are what its parent will be given.
+            Some(now) => {
+                let io = now.io.or(counted.io);
+                waiting.insert(pid, Counted { io, ..*counted });
+            }
+            None => gone.push(counted),
         }
-        let Some(io) = counted.io else {
-            continue;
-        };
+    }
+    // The nearest ancestor still here. None when there is none, or when one in between still waits to be reaped:
+    // nothing has got past it yet.
+    let above = |counted: &Counted| {
         let mut parent = counted.parent;
         for _ in 0..before.len() {
-            let Some(above) = before.get(&parent) else {
-                break;
-            };
-            if here.contains(&(parent, above.start)) {
-                let sum = reaped.entry(parent).or_default();
-                sum.read += io.read;
-                sum.write += io.write;
-                break;
+            let next = before.get(&parent)?;
+            if here.contains_key(&(parent, next.start)) {
+                return Some(parent);
             }
-            parent = above.parent;
+            if waiting.contains_key(&parent) {
+                return None;
+            }
+            parent = next.parent;
+        }
+        None
+    };
+    let mut reaped: HashMap<u32, Rate> = HashMap::new();
+    let give = |reaped: &mut HashMap<u32, Rate>, from: &Counted, io: Rate| {
+        if let Some(parent) = above(from) {
+            let sum = reaped.entry(parent).or_default();
+            sum.read += io.read;
+            sum.write += io.write;
+        }
+    };
+    for counted in gone {
+        if let Some(io) = counted.io {
+            give(&mut reaped, counted, io);
+        }
+    }
+    if reaped.is_empty() {
+        return (reaped, waiting);
+    }
+    // An ancestor whose counts grew by less than that did not reap them all: one that outlived its parent is reaped
+    // further up. What is left over goes to the next one, so the deepest go first.
+    let depth = |mut pid: u32| {
+        let mut links = 0;
+        while let Some(counted) = before.get(&pid).filter(|_| links < before.len()) {
+            pid = counted.parent;
+            links += 1;
+        }
+        links
+    };
+    let mut staying: Vec<(u32, &Counted, Option<Rate>)> = before
+        .iter()
+        .filter_map(|(&pid, counted)| {
+            Some((pid, counted, *here.get(&(pid, counted.start))?))
+        })
+        .collect();
+    staying.sort_by_cached_key(|&(pid, ..)| std::cmp::Reverse(depth(pid)));
+    for (pid, counted, now) in staying {
+        let (Some(taken), Some(now), Some(then)) = (reaped.get(&pid).copied(), now, counted.io)
+        else {
+            continue;
+        };
+        let over = Rate {
+            read: taken.read.saturating_sub(now.read.saturating_sub(then.read)),
+            write: taken
+                .write
+                .saturating_sub(now.write.saturating_sub(then.write)),
+        };
+        if over != Rate::default() {
+            give(&mut reaped, counted, over);
         }
     }
     (reaped, waiting)
@@ -1280,6 +1333,64 @@ mod tests {
         tree.io(10, 1_070 + 5_000, 500 + 4_000);
         let snapshot = sampler.sample_at(start + 2 * SECOND, None);
         assert_eq!(row(&snapshot, "Kiln").disk, Rate::default());
+    }
+
+    #[test]
+    fn a_zombie_is_held_with_all_it_reaped_and_its_children_are_not_taken_from_above_it() {
+        let tree = Tree::new("zombie-parent");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11, 12]);
+        tree.process(10, 1, "kiln", 0);
+        tree.io(10, 1_000, 0);
+        tree.process(11, 10, "sh", 0);
+        tree.io(11, 5_000, 0);
+        tree.process(12, 11, "kiln-worker", 0);
+        tree.io(12, 300_000, 0);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // 12 ends and 11 reaps it; then 11 ends and waits to be reaped. 10 has had none of it yet.
+        tree.gone(12);
+        tree.io(11, 5_000 + 300_000 + 20, 0);
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_007, 0);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 7);
+        // 10 reaps 11, and gets all 11 had with it.
+        tree.gone(11);
+        tree.io(10, 1_007 + 305_020 + 9, 0);
+        let snapshot = sampler.sample_at(start + 2 * SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 9);
+    }
+
+    #[test]
+    fn what_an_ancestor_did_not_get_is_taken_from_the_next_one_up() {
+        let tree = Tree::new("passed-on");
+        let manager = "user@1000.service/init.scope";
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(manager, &[5]);
+        tree.process(5, 1, "systemd", 0);
+        tree.io(5, 100, 0);
+        tree.cgroup(unit, &[10, 11, 12]);
+        tree.process(10, 5, "kiln", 0);
+        tree.io(10, 1_000, 0);
+        tree.process(11, 10, "sh", 0);
+        tree.io(11, 200, 0);
+        tree.process(12, 11, "kiln-worker", 0);
+        tree.io(12, 70_000, 0);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // 11 ends first, so the manager takes 12 and it is the manager that reaps it: 10 only ever gets 11.
+        tree.gone(11);
+        tree.gone(12);
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_000 + 200 + 8, 0);
+        tree.io(5, 100 + 70_000 + 9, 0);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        // 17 bytes were read in all; none of 12's 70 000 is counted again.
+        let total: u64 = snapshot.apps.iter().map(|app| app.disk.read).sum();
+        assert_eq!(total, 17);
     }
 
     #[test]
