@@ -21,6 +21,8 @@ const GRAPH: i32 = 88;
 const SCALE: i32 = 64;
 /// Readings in ten minutes, one a second.
 const FULL: usize = 600;
+/// The fact that reads amber: swap from 85% of its room.
+const NEARLY_FULL: &str = "Nearly full";
 
 /// The words over the graph.
 #[derive(Debug, Default, PartialEq)]
@@ -255,6 +257,7 @@ impl Chart {
                 label
             });
             label.set_label(fact);
+            set_class(label.upcast_ref(), "warn", fact == NEARLY_FULL);
             label.set_visible(true);
             child = label.next_sibling();
         }
@@ -365,7 +368,7 @@ fn facts(page: Page, snapshot: &Snapshot, history: &History) -> Vec<String> {
                     memory(used.swap_total)
                 ));
                 if used.swap_used * 100 >= used.swap_total * 85 {
-                    facts.push("Nearly full".to_owned());
+                    facts.push(NEARLY_FULL.to_owned());
                 }
             }
             facts
@@ -392,6 +395,9 @@ fn energy_facts(snapshot: &Snapshot, history: &History) -> Vec<String> {
                 watts(Some(average))
             ));
         }
+        // On battery the charger is not why nothing is measured.
+        None if (snapshot.battery.as_ref())
+            .is_some_and(|battery| battery.status == "Discharging") => {}
         None => facts.push("No power figures while plugged in".to_owned()),
     }
     let Some(battery) = &snapshot.battery else {
@@ -491,7 +497,13 @@ fn graph(view: &View) -> Graph {
             }
         }
         Page::Energy => {
-            let whole = take(|s| s.watts.unwrap_or(0.0));
+            // Nothing measured is no line, not one at 0 W.
+            let measured = samples.iter().any(|s| s.watts.is_some());
+            let whole = if measured {
+                take(|s| s.watts.unwrap_or(0.0))
+            } else {
+                Vec::new()
+            };
             let top = ceiling(peak(&whole), 10.0);
             Graph {
                 key: "Power",
@@ -744,6 +756,12 @@ mod tests {
         let mut full = laptop();
         full.memory.swap_used = 11_000 * MB;
         assert_eq!(said(Page::Memory, full).facts[3], "Nearly full");
+        // From 85% of the swap, and not a byte under it.
+        let mut edge = laptop();
+        edge.memory.swap_used = 10_540 * MB;
+        assert_eq!(said(Page::Memory, edge.clone()).facts[3], "Nearly full");
+        edge.memory.swap_used -= 1;
+        assert_eq!(said(Page::Memory, edge).facts.len(), 3);
         let mut calm = laptop();
         calm.memory.pressure = Pressure::Normal;
         calm.memory.swap_total = 0;
@@ -773,6 +791,19 @@ mod tests {
             said(Page::Energy, mains).facts,
             ["No power figures while plugged in", "No battery"]
         );
+        // On battery with nothing measured, the charger is not why.
+        let mut unread = laptop();
+        unread.power = None;
+        assert_eq!(
+            said(Page::Energy, unread).facts,
+            ["Battery 58%", "On battery", "48 min left"]
+        );
+        // The second figure is the average of what has been measured.
+        let mut state = on(Page::Energy, laptop());
+        let mut less = laptop();
+        less.power.as_mut().expect("a figure").watts = 24.0;
+        heard(&mut state, less);
+        assert_eq!(super::head(&View::of(&state)).facts[0], "24.0 W now · 30.0 W average");
         let mut long = laptop();
         long.battery.as_mut().expect("a battery").seconds_left = Some(2 * 3600 + 5 * 60);
         assert_eq!(said(Page::Energy, long).facts[3], "2 h 5 min left");
@@ -867,6 +898,40 @@ mod tests {
         assert_eq!((drawn.key, drawn.app), ("Received", None));
         assert_eq!(drawn.sent, Some(vec![80_000.0, 80_000.0]));
         assert_eq!(drawn.marks, ["2 MB/s", "1 MB/s"]);
+    }
+
+    #[test]
+    fn energy_with_no_watts_measured_draws_no_line() {
+        let mut unread = laptop();
+        unread.power = None;
+        unread.apps.iter_mut().for_each(|app| app.watts = None);
+        let drawn = graph(&View::of(&on(Page::Energy, unread)));
+        assert_eq!((drawn.whole, drawn.app), (Vec::new(), None));
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn nearly_full_swap_is_amber_and_its_label_drops_it_when_it_says_something_else() {
+        gtk::init().expect("a display");
+        let chart = Chart::new(|_| {});
+        let mut full = laptop();
+        full.memory.swap_used = 10_540 * MB;
+        let mut state = on(Page::Memory, full);
+        chart.update(&View::of(&state));
+        let facts = || {
+            let mut out = Vec::new();
+            let mut child = chart.facts.first_child().and_downcast::<gtk::Label>();
+            while let Some(label) = child {
+                out.push((label.label().to_string(), label.has_css_class("warn")));
+                child = label.next_sibling().and_downcast::<gtk::Label>();
+            }
+            out
+        };
+        assert_eq!(facts()[3], ("Nearly full".to_owned(), true));
+        assert!(!facts()[2].1);
+        state.show_page(Page::Energy);
+        chart.update(&View::of(&state));
+        assert!(facts().iter().all(|(_, warn)| !warn), "{:?}", facts());
     }
 
     #[test]

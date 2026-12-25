@@ -490,6 +490,8 @@ fn trend(page: Page, history: &History) -> (Vec<f64>, f64) {
     match page {
         Page::Processor => (take(|s| s.cpu), 100.0),
         Page::Memory => (take(|s| s.memory), 100.0),
+        // Nothing measured is no line, not one at 0 W.
+        Page::Energy if history.samples.iter().all(|s| s.watts.is_none()) => (Vec::new(), 1.0),
         Page::Energy => scaled(take(|s| s.watts.unwrap_or(0.0)), 10.0),
         Page::Disk => scaled(take(Sample::disk), 1e6),
         Page::Network => scaled(take(Sample::network), 1e6),
@@ -601,6 +603,8 @@ mod tests {
         assert_eq!(trend(Page::Network, history), (vec![0.0, 0.0], 1e6));
         assert_eq!(trend(Page::Ports, history).0, Vec::<f64>::new());
         assert_eq!(trend(Page::Card, history).0, Vec::<f64>::new());
+        // No watts were ever measured here: no line, not one at 0 W.
+        assert_eq!(trend(Page::Energy, history).0, Vec::<f64>::new());
     }
 
     /// The sidebar is 232 wide and stays so with the longest words; narrow, the names are tooltips.
