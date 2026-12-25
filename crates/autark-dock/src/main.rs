@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use autark_common::graphics::{self, Change as Switch, Choices};
 use autark_common::motion::{self, Drive, SPRING_FOLLOW, SPRING_SETTLE, Spring, SpringValue};
 use autark_common::toplevels::{self, Toplevels, Window};
 use gtk::prelude::*;
@@ -660,7 +661,11 @@ impl Dock {
         let Some(app) = apps.get(index) else {
             return;
         };
-        let entries = menu_entries(&app.windows, app.info.is_some(), app.pinned);
+        let card = app
+            .info
+            .as_ref()
+            .and_then(|info| card_now(info, !app.windows.is_empty()));
+        let entries = menu_entries(&app.windows, app.info.is_some(), app.pinned, card);
         drop(apps);
         if entries.is_empty() {
             return;
@@ -676,7 +681,14 @@ impl Dock {
             } else if std::mem::take(&mut after_windows) {
                 list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             }
-            let button = gtk::Button::with_label(&label);
+            let card = match pick {
+                Pick::Card(card) => Some(card),
+                _ => None,
+            };
+            let button = match card {
+                Some(card) => card_button(&label, card),
+                None => gtk::Button::with_label(&label),
+            };
             button.add_css_class("flat");
             if let Some(label) = button.child().and_downcast::<gtk::Label>() {
                 label.set_xalign(0.0);
@@ -692,6 +704,15 @@ impl Dock {
                 }
             });
             list.append(&button);
+            // Under a line that can't be picked, and not dimmed with it: it says why.
+            if let Some(CardLine {
+                enabled: false,
+                note: Some(note),
+                ..
+            }) = card
+            {
+                list.append(&card_note(note));
+            }
         }
         popover.set_parent(item);
         // Gone once closed, so menus don't pile up on an icon that stays.
@@ -719,6 +740,18 @@ impl Dock {
                 }
             }
             Pick::NewWindow => self.open(index, true),
+            Pick::Card(card) => {
+                let entry = self
+                    .apps
+                    .borrow()
+                    .get(index)
+                    .and_then(|app| app.info.as_ref()?.id());
+                if let Some(entry) = entry
+                    && let Err(error) = graphics::save(Switch::App(&entry, !card.ticked))
+                {
+                    eprintln!("dock: the graphics card switch was not saved: {error}");
+                }
+            }
             Pick::Pin | Pick::Unpin => {
                 let pins = toggle_pin(&self.config.borrow().pinned, &id);
                 let paths = autark_common::config::paths("dock");
@@ -1323,11 +1356,63 @@ enum Pick {
     Unpin,
     /// Close every window of the app.
     Quit,
+    /// Turn the app's graphics card switch the other way.
+    Card(CardLine),
+}
+
+/// The graphics card's line of an app's menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardLine {
+    ticked: bool,
+    /// Whether it can be picked.
+    enabled: bool,
+    /// What is said under it.
+    note: Option<&'static str>,
+}
+
+/// The line for an app whose own switch is `on`: `locked` when the switches do nothing, the card `ready` or not, and
+/// `running` what the app, if it is open, was started with.
+fn card_line(on: bool, locked: bool, ready: bool, running: Option<bool>) -> CardLine {
+    let later = !locked && running.is_some_and(|card| card != on);
+    CardLine {
+        ticked: ready && on,
+        enabled: !locked,
+        note: if !ready {
+            Some("The card isn't ready")
+        } else {
+            later.then_some("From the next time it opens")
+        },
+    }
+}
+
+/// [`card_line`] for an installed app as things are now; `open` when it has windows.
+fn card_now(app: &gio::AppInfo, open: bool) -> Option<CardLine> {
+    let id = app.id()?;
+    let choices = Choices::load();
+    let ready = graphics::ready();
+    let running = open
+        .then(|| {
+            let exec = app.commandline().unwrap_or_default();
+            let apps = graphics::open_apps(std::path::Path::new("/proc"));
+            graphics::started_on_card(&apps, &id, &exec.to_string_lossy())
+        })
+        .flatten();
+    Some(card_line(
+        choices.app_on(&id),
+        choices.locked(ready),
+        ready,
+        running,
+    ))
 }
 
 /// An app's menu: its windows by title, then New window and Keep in Dock (or Remove from Dock) for an installed app,
-/// and Quit while it has windows.
-fn menu_entries(windows: &[Window], installed: bool, pinned: bool) -> Vec<(String, Pick)> {
+/// its graphics card switch, and Quit while it has windows.
+fn menu_entries(
+    windows: &[Window],
+    installed: bool,
+    pinned: bool,
+    card: Option<CardLine>,
+) -> Vec<(String, Pick)> {
     let mut entries: Vec<(String, Pick)> = windows
         .iter()
         .map(|window| (window_label(window), Pick::Window(window.id)))
@@ -1340,10 +1425,55 @@ fn menu_entries(windows: &[Window], installed: bool, pinned: bool) -> Vec<(Strin
             ("Keep in Dock".to_owned(), Pick::Pin)
         });
     }
+    if let Some(card) = card {
+        entries.push(("Use the graphics card".to_owned(), Pick::Card(card)));
+    }
     if !windows.is_empty() {
         entries.push(("Quit".to_owned(), Pick::Quit));
     }
     entries
+}
+
+/// The graphics card's line as a button: the label, under it what is waiting, and a tick at the end while it is on.
+fn card_button(label: &str, line: CardLine) -> gtk::Button {
+    let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    words.set_hexpand(true);
+    let name = gtk::Label::new(Some(label));
+    name.set_xalign(0.0);
+    words.append(&name);
+    // A line that can't be picked has its note below the button instead, where it is not dimmed.
+    if let Some(note) = line.note.filter(|_| line.enabled) {
+        words.append(&card_note(note));
+    }
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    content.append(&words);
+    let tick = gtk::Image::from_icon_name("object-select-symbolic");
+    tick.set_valign(gtk::Align::Start);
+    tick.set_opacity(if line.ticked { 1.0 } else { 0.0 });
+    content.append(&tick);
+    let button = gtk::Button::builder()
+        .child(&content)
+        .accessible_role(gtk::AccessibleRole::MenuItemCheckbox)
+        .sensitive(line.enabled)
+        .build();
+    let checked = if line.ticked {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    };
+    button.update_state(&[gtk::accessible::State::Checked(checked)]);
+    button.update_property(&[
+        gtk::accessible::Property::Label(label),
+        gtk::accessible::Property::Description(line.note.unwrap_or_default()),
+    ]);
+    button
+}
+
+fn card_note(note: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(note));
+    label.set_xalign(0.0);
+    label.add_css_class("note");
+    label
 }
 
 /// The pinned list with the app of this desktop file name taken off, or added at the end when it isn't there.
@@ -1965,7 +2095,7 @@ mod tests {
     #[test]
     fn the_menu_has_the_windows_then_new_window_keep_in_dock_and_quit() {
         let windows = [window(1, "x", "One"), window(2, "x", "Two")];
-        let picks: Vec<Pick> = menu_entries(&windows, true, false)
+        let picks: Vec<Pick> = menu_entries(&windows, true, false, None)
             .into_iter()
             .map(|(_, pick)| pick)
             .collect();
@@ -1979,17 +2109,69 @@ mod tests {
                 Pick::Quit
             ]
         );
-        let labels: Vec<String> = menu_entries(&[], true, true)
+        let labels: Vec<String> = menu_entries(&[], true, true, None)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         assert_eq!(labels, ["New window", "Remove from Dock"]);
         // An app with no desktop entry can't be started or pinned, only quit.
-        let picks: Vec<Pick> = menu_entries(&[window(3, "x", "")], false, false)
+        let picks: Vec<Pick> = menu_entries(&[window(3, "x", "")], false, false, None)
             .into_iter()
             .map(|(_, pick)| pick)
             .collect();
         assert_eq!(picks, [Pick::Window(3), Pick::Quit]);
+    }
+
+    #[test]
+    fn an_installed_apps_menu_has_the_graphics_line_above_quit() {
+        let line = card_line(true, false, true, None);
+        let entries = menu_entries(&[window(1, "x", "One")], true, false, Some(line));
+        assert_eq!(entries[3].0, "Use the graphics card");
+        let picks: Vec<Pick> = entries.into_iter().map(|(_, pick)| pick).collect();
+        assert_eq!(
+            picks,
+            [
+                Pick::Window(1),
+                Pick::NewWindow,
+                Pick::Pin,
+                Pick::Card(line),
+                Pick::Quit
+            ]
+        );
+    }
+
+    #[test]
+    fn the_graphics_line_is_ticked_locked_or_waiting_for_the_next_start() {
+        let line = |ticked, enabled, note| CardLine {
+            ticked,
+            enabled,
+            note,
+        };
+        // (the app's own switch, locked, ready, what the open app was started with)
+        assert_eq!(card_line(true, false, true, None), line(true, true, None));
+        assert_eq!(card_line(false, false, true, None), line(false, true, None));
+        assert_eq!(
+            card_line(false, false, true, Some(false)),
+            line(false, true, None)
+        );
+        let later = Some("From the next time it opens");
+        assert_eq!(
+            card_line(false, false, true, Some(true)),
+            line(false, true, later)
+        );
+        assert_eq!(
+            card_line(true, false, true, Some(false)),
+            line(true, true, later)
+        );
+        // The main switch off keeps the choice, and there is nothing to wait for.
+        assert_eq!(
+            card_line(true, true, true, Some(false)),
+            line(true, false, None)
+        );
+        assert_eq!(
+            card_line(true, true, false, Some(false)),
+            line(false, false, Some("The card isn't ready"))
+        );
     }
 
     #[test]
