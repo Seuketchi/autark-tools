@@ -3,13 +3,13 @@
 //! `/proc/<pid>/fd` (only the user's own processes can be read, so a port of another user's has no app). Stop sends the
 //! process SIGTERM, which it can answer; nothing here kills. It is off for a service, as the desktop's own parts are.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use autark_common::stats::{is_desktop_part, is_launched_app};
+use autark_common::stats::{is_desktop_part, is_desktop_program, is_launched_app};
 
-use crate::force_quit::cgroup_of;
+use crate::force_quit::{Failure, Signal, System, cgroup_of};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Proto {
@@ -53,7 +53,10 @@ pub fn proc_root() -> PathBuf {
     )
 }
 
-fn root_from(named: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> PathBuf {
+pub(crate) fn root_from(
+    named: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
     let Some(named) = named.filter(|named| !named.is_empty()) else {
         return PathBuf::from("/proc");
     };
@@ -135,22 +138,31 @@ pub fn owners(root: &Path) -> HashMap<u64, u32> {
         else {
             continue;
         };
-        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if let Ok(target) = std::fs::read_link(fd.path())
-                && let Some(inode) = target
-                    .to_str()
-                    .and_then(|t| t.strip_prefix("socket:["))
-                    .and_then(|t| t.strip_suffix(']'))
-                    .and_then(|t| t.parse::<u64>().ok())
-            {
-                owners.entry(inode).or_insert(pid);
-            }
+        let mut held = HashSet::new();
+        inodes(&entry.path(), &mut held);
+        for inode in held {
+            owners.entry(inode).or_insert(pid);
         }
     }
     owners
+}
+
+/// The sockets a process holds, by inode, from the `socket:[inode]` links in `<process>/fd`.
+fn inodes(process: &Path, held: &mut HashSet<u64>) {
+    let Ok(fds) = std::fs::read_dir(process.join("fd")) else {
+        return;
+    };
+    for fd in fds.flatten() {
+        if let Ok(target) = std::fs::read_link(fd.path())
+            && let Some(inode) = target
+                .to_str()
+                .and_then(|t| t.strip_prefix("socket:["))
+                .and_then(|t| t.strip_suffix(']'))
+                .and_then(|t| t.parse::<u64>().ok())
+        {
+            held.insert(inode);
+        }
+    }
 }
 
 /// The rows: sockets joined to their holders, by port, one row for a port a process holds on both IPv4 and IPv6.
@@ -173,6 +185,11 @@ pub fn entries(sockets: Vec<Socket>, owners: &HashMap<u64, u32>) -> Vec<Entry> {
 
 /// Everything listening, read now.
 pub fn list(root: &Path) -> Vec<Entry> {
+    entries(sockets(root), &owners(root))
+}
+
+/// The sockets all four `/proc/net` files list.
+fn sockets(root: &Path) -> Vec<Socket> {
     let mut sockets = Vec::new();
     for (file, proto) in [
         ("tcp", Proto::Tcp),
@@ -184,7 +201,7 @@ pub fn list(root: &Path) -> Vec<Entry> {
             sockets.extend(parse_net(proto, &text));
         }
     }
-    entries(sockets, &owners(root))
+    sockets
 }
 
 /// What [`stop`] says to a process it leaves alone.
@@ -216,6 +233,13 @@ pub fn kept(root: &Path, pid: Option<u32>) -> Option<&'static str> {
     // The user's manager is itself a service, and the user's units are below it.
     if unit.starts_with("user@") {
         unit = units.next().unwrap_or(unit);
+    }
+    // The login session's scope holds the desktop's own programs beside what was started by hand.
+    if unit.starts_with("session-") && unit.ends_with(".scope") {
+        let name = std::fs::read_to_string(root.join(pid.to_string()).join("comm"));
+        if is_desktop_program(name.unwrap_or_default().trim_end()) {
+            return Some(OWN_PART);
+        }
     }
     // `init.scope` is that manager: it holds the sockets it starts services from, and ending it ends the session.
     if is_launched_app(&cgroup) || unit.ends_with(".scope") && unit != "init.scope" {
@@ -251,10 +275,103 @@ fn stop_in(root: &Path, pid: u32) -> Result<(), String> {
     }
 }
 
+/// Stops what holds `entry`, if it still does: the row's pid may be seconds old, so the port is read again first.
+// The Ports page's Stop calls it.
+#[allow(dead_code)]
+pub(crate) fn stop_entry(entry: &Entry) -> Result<(), Failure> {
+    stop_entry_in(&System::real(), entry)
+}
+
+fn stop_entry_in(system: &System, entry: &Entry) -> Result<(), Failure> {
+    let Some(pid) = entry.pid else {
+        return Err(Failure::Failed(UNKNOWN.to_owned()));
+    };
+    if !holds(&system.proc, pid, entry) {
+        return Err(Failure::Gone);
+    }
+    if let Some(why) = kept(&system.proc, Some(pid)) {
+        return Err(Failure::Failed(why.to_owned()));
+    }
+    system.signal(Signal::Term, pid).map_err(Failure::Failed)
+}
+
+/// Whether `pid` holds the socket of this row now.
+fn holds(root: &Path, pid: u32, entry: &Entry) -> bool {
+    let mut held = HashSet::new();
+    inodes(&root.join(pid.to_string()), &mut held);
+    sockets(root).into_iter().any(|socket| {
+        socket.proto == entry.proto
+            && socket.port == entry.port
+            && socket.address == entry.address
+            && held.contains(&socket.inode)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::force_quit::made_up::{Machine, scope};
     use crate::force_quit::processes_in;
+
+    /// A listener on 127.0.0.1:8080 (inode 11111) held by `pid` of a launched app, and the row the list made of it.
+    fn listener(machine: &Machine, pid: u32) -> Entry {
+        machine.cgroup(&scope("kiln"), &[pid]);
+        let proc = machine.root.join("proc");
+        std::fs::create_dir_all(proc.join("net")).unwrap();
+        std::fs::write(proc.join("net/tcp"), TCP).unwrap();
+        hold(machine, pid, 11111);
+        list(&proc)
+            .into_iter()
+            .find(|entry| entry.port == 8080)
+            .expect("the row")
+    }
+
+    fn hold(machine: &Machine, pid: u32, inode: u64) {
+        let fds = machine.root.join("proc").join(pid.to_string()).join("fd");
+        std::fs::create_dir_all(&fds).unwrap();
+        std::os::unix::fs::symlink(format!("socket:[{inode}]"), fds.join("3")).unwrap();
+    }
+
+    #[test]
+    fn stop_asks_the_process_that_still_holds_the_port() {
+        let machine = Machine::new("port-held");
+        let entry = listener(&machine, 9_001_101);
+        assert_eq!(stop_entry_in(&machine.system(), &entry), Ok(()));
+        assert_eq!(*machine.sent.borrow(), [(Signal::Term, 9_001_101)]);
+    }
+
+    /// Invariants 1 and 6.
+    #[test]
+    fn a_port_that_has_changed_hands_or_closed_stops_nothing() {
+        let machine = Machine::new("port-moved");
+        let entry = listener(&machine, 9_001_201);
+        let fd = machine.root.join("proc/9001201/fd/3");
+        std::fs::remove_file(&fd).unwrap();
+        assert_eq!(stop_entry_in(&machine.system(), &entry), Err(Failure::Gone));
+        // Another process has it now.
+        hold(&machine, 9_001_202, 11111);
+        assert_eq!(stop_entry_in(&machine.system(), &entry), Err(Failure::Gone));
+        // The same process, but on another port.
+        std::os::unix::fs::symlink("socket:[22222]", &fd).unwrap();
+        assert_eq!(stop_entry_in(&machine.system(), &entry), Err(Failure::Gone));
+        assert_eq!(*machine.sent.borrow(), []);
+    }
+
+    #[test]
+    fn a_holder_that_is_a_part_of_the_desktop_now_is_left() {
+        let machine = Machine::new("port-part");
+        let entry = listener(&machine, 9_001_301);
+        machine.process(
+            9_001_301,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service",
+            1,
+        );
+        assert_eq!(
+            stop_entry_in(&machine.system(), &entry),
+            Err(Failure::Failed(OWN_PART.to_owned()))
+        );
+        assert_eq!(*machine.sent.borrow(), []);
+    }
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11111 1 0000000000000000 100 0 0 10 0
@@ -459,6 +576,23 @@ mod tests {
         for (pid, cgroup) in pids.iter().zip(&cgroups) {
             assert_eq!(kept(&root, Some(*pid)), None, "{cgroup}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_part_of_the_desktop_in_the_login_session_is_not_stopped() {
+        let session = "/user.slice/user-1000.slice/session-1.scope";
+        let (root, pids) = processes_in("session-parts", &[session; 4]);
+        // A process's name is cut at 15 characters.
+        let named = ["wayfire", "ssh-agent", "autark-nightlig", "python3"];
+        for (pid, comm) in pids.iter().zip(named) {
+            std::fs::write(root.join(format!("{pid}/comm")), format!("{comm}\n")).unwrap();
+        }
+        for (pid, comm) in pids.iter().zip(named).take(3) {
+            assert_eq!(kept(&root, Some(*pid)), Some(OWN_PART), "{comm}");
+            assert!(stop_in(&root, *pid).is_err(), "{comm}");
+        }
+        assert_eq!(kept(&root, Some(pids[3])), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
