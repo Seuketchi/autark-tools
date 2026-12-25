@@ -382,18 +382,20 @@ impl Resource {
         };
         detail.trouble.set_visible(word.is_some());
         detail.word.set_label(word.unwrap_or_default());
-        let inset = if word.is_some_and(|word| word.len() > 6) {
-            LONG_WORD
-        } else {
-            UNDER_NAME
-        };
+        let long = word.is_some_and(|word| word.len() > 6);
+        let inset = if long { LONG_WORD } else { UNDER_NAME };
         detail.trouble.set_margin_start(if narrow { 0 } else { inset });
         detail.trouble.set_halign(if narrow {
             gtk::Align::Center
         } else {
             gtk::Align::Start
         });
-        detail.trouble.set_spacing(if narrow { 4 } else { 6 });
+        // "Running low" only just fits the narrow sidebar.
+        detail.trouble.set_spacing(match (narrow, long) {
+            (false, _) => 6,
+            (true, false) => 4,
+            (true, true) => 2,
+        });
         if let Some(slot) = detail.trouble.parent() {
             slot.set_hexpand(narrow);
             slot.set_halign(if narrow {
@@ -626,8 +628,10 @@ mod tests {
             narrow: true,
             ..View::of(&state)
         });
+        // As the window sizes it.
+        sidebar.widget().set_size_request(96, -1);
         let narrow = sidebar.widget().measure(gtk::Orientation::Horizontal, -1).1;
-        assert!(narrow <= 96, "{narrow}");
+        assert_eq!(narrow, 96);
         assert_eq!(first.tooltip_text().as_deref(), Some("Processor"));
     }
 }

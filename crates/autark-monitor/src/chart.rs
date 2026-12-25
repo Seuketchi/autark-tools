@@ -114,10 +114,8 @@ impl Key {
 
 /// A label of the scale or of the time axis.
 fn mark_label() -> gtk::Label {
-    let label = gtk::Label::builder()
-        .xalign(0.0)
-        .valign(gtk::Align::Start)
-        .build();
+    // Its words at the top: the scale's upper label is as tall as half the graph.
+    let label = gtk::Label::builder().xalign(0.0).yalign(0.0).build();
     label.add_css_class("chart-mark");
     label
 }
@@ -869,6 +867,32 @@ mod tests {
         assert_eq!((drawn.key, drawn.app), ("Received", None));
         assert_eq!(drawn.sent, Some(vec![80_000.0, 80_000.0]));
         assert_eq!(drawn.marks, ["2 MB/s", "1 MB/s"]);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_click_on_the_line_picks_its_app_and_old_figures_have_no_times() {
+        gtk::init().expect("a display");
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let heard_picks = picked.clone();
+        let chart = Chart::new(move |pick| heard_picks.borrow_mut().push(pick));
+        let mut state = on(Page::Processor, laptop());
+        chart.update(&View::of(&state));
+        chart.line.emit_clicked();
+        assert_eq!(*picked.borrow(), [Pick::App(scope("kiln"))]);
+        assert_eq!(
+            (chart.from.label().as_str(), chart.to.label().as_str()),
+            ("1 min ago", "Now")
+        );
+        state.receive(Event::Unavailable("it stopped".into()));
+        chart.update(&View::of(&state));
+        // The line names no app now.
+        chart.line.emit_clicked();
+        assert_eq!(picked.borrow().len(), 1);
+        assert_eq!(
+            (chart.from.label().as_str(), chart.to.label().as_str()),
+            ("", "")
+        );
     }
 
     #[test]
