@@ -60,6 +60,8 @@ pub struct Watch {
     address: Option<String>,
     looked: HashMap<u32, Looked>,
     awake: bool,
+    /// How long it had been awake, in all, at the last reading.
+    awake_for: Option<u64>,
     /// Who had it open at the last reading.
     openers: HashSet<u32>,
     /// What it last answered, which stands while it is left alone.
@@ -78,6 +80,7 @@ impl Watch {
             address: None,
             looked: HashMap::new(),
             awake: false,
+            awake_for: None,
             openers: HashSet::new(),
             last: None,
             quiet_since: None,
@@ -95,9 +98,18 @@ impl Watch {
     ) -> Option<Reading> {
         let address = self.find(sys)?;
         let awake = awake(sys, &address);
-        let woke = awake && !self.awake;
+        // Opening or closing it wakes it: asleep, with no time awake since the last reading, nothing has changed.
+        let awake_for = awake_for(sys, &address);
+        let ran = awake_for.is_none() || awake_for != self.awake_for;
+        let woke = (awake && !self.awake) || (!awake && ran);
         self.awake = awake;
-        self.look(proc, at, processes, woke);
+        self.awake_for = awake_for;
+        if awake || ran {
+            self.look(proc, at, processes, woke);
+        } else {
+            self.looked
+                .retain(|&pid, looked| processes.contains(&(pid, looked.start)));
+        }
         let openers: HashSet<u32> = self
             .looked
             .iter()
@@ -282,6 +294,13 @@ fn awake(sys: &Path, address: &str) -> bool {
     )
 }
 
+/// The milliseconds it has been awake since boot, where the kernel tells.
+fn awake_for(sys: &Path, address: &str) -> Option<u64> {
+    says(device_dir(sys, address).join("power/runtime_active_time"))
+        .parse()
+        .ok()
+}
+
 /// Whether the process has a card's device node open, `/dev/nvidia0` and the like.
 fn has_open(proc: &Path, pid: u32) -> bool {
     let Ok(files) = std::fs::read_dir(proc.join(pid.to_string()).join("fd")) else {
@@ -330,6 +349,16 @@ pub mod fake {
                 .join(ADDRESS)
                 .join("power/runtime_status"),
             &format!("{status}\n"),
+        );
+    }
+
+    /// How long the card has been awake since boot.
+    pub fn active_for(sys: &Path, milliseconds: u64) {
+        put(
+            &sys.join("bus/pci/devices")
+                .join(ADDRESS)
+                .join("power/runtime_active_time"),
+            &format!("{milliseconds}\n"),
         );
     }
 
@@ -463,6 +492,30 @@ mod tests {
             busy: Some(busy),
             memory,
         }
+    }
+
+    #[test]
+    fn while_it_sleeps_untouched_nobody_is_looked_at_again() {
+        let mut laptop = Laptop::new("untouched");
+        laptop.card("suspended");
+        let sys = laptop.root.join("sys");
+        active_for(&sys, 1000);
+        laptop.opens(10, "/dev/nvidia0");
+        assert_eq!(laptop.read(0).users.keys().collect::<Vec<_>>(), [&10]);
+        // Opening it wakes it, so while its time awake stands still nobody new can have: nobody is looked at.
+        laptop.opens(12, "/dev/nvidia0");
+        assert_eq!(laptop.read(15).users.keys().collect::<Vec<_>>(), [&10]);
+        // It was awake between two readings.
+        active_for(&sys, 1500);
+        let mut users: Vec<u32> = laptop.read(16).users.into_keys().collect();
+        users.sort();
+        assert_eq!(users, [10, 12]);
+        // One that ended is left out all the same.
+        let reading = laptop
+            .watch
+            .read(&laptop.root.join("proc"), &sys, laptop.start + 17 * SECOND, &PROCESSES[1..])
+            .unwrap();
+        assert_eq!(reading.users.keys().collect::<Vec<_>>(), [&12]);
     }
 
     #[test]
