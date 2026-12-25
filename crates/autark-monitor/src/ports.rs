@@ -204,7 +204,7 @@ fn sockets(root: &Path) -> Vec<Socket> {
     sockets
 }
 
-/// What [`stop`] says to a process it leaves alone.
+/// What [`kept`] says of the init process and of this app.
 const NOT_STOPPED: &str = "not a process to stop";
 const OWN_PART: &str = "Part of Autark, so it can't be stopped here";
 const SERVICE: &str = "A background service, so it can't be stopped here";
@@ -254,30 +254,8 @@ pub fn kept(root: &Path, pid: Option<u32>) -> Option<&'static str> {
     })
 }
 
-/// Asks the process to end (SIGTERM), never the init process, this app nor one that is [`kept`].
-pub fn stop(pid: u32) -> Result<(), String> {
-    stop_in(&proc_root(), pid)
-}
-
-fn stop_in(root: &Path, pid: u32) -> Result<(), String> {
-    if kept(root, Some(pid)).is_some() {
-        return Err(NOT_STOPPED.to_owned());
-    }
-    let status = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status()
-        .map_err(|err| err.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("kill exited with {status}"))
-    }
-}
-
-/// Stops what holds `entry`, if it still does: the row's pid may be seconds old, so the port is read again first.
-// The Ports page's Stop calls it.
-#[allow(dead_code)]
+/// Asks what holds `entry` to end (SIGTERM), if it still does: the row's pid may be seconds old, so the port is read again
+/// first. Never one that is [`kept`].
 pub(crate) fn stop_entry(entry: &Entry) -> Result<(), Failure> {
     stop_entry_in(&System::real(), entry)
 }
@@ -529,14 +507,9 @@ mod tests {
         let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
         let (root, pids) = processes_in("kept", &cgroups);
         for (pid, cgroup) in pids.iter().zip(&cgroups) {
-            assert_eq!(
-                stop_in(&root, *pid),
-                Err(NOT_STOPPED.to_owned()),
-                "{cgroup}"
-            );
+            assert!(kept(&root, Some(*pid)).is_some(), "{cgroup}");
         }
         // Nor one whose cgroup can't be read, as there is no telling what it is.
-        assert_eq!(stop_in(&root, 9_100_000), Err(NOT_STOPPED.to_owned()));
         assert_eq!(kept(&root, Some(9_100_000)), Some(UNKNOWN));
         std::fs::write(root.join("9000000/cgroup"), "1:name=systemd:/x\n").unwrap();
         assert_eq!(kept(&root, Some(9_000_000)), Some(UNKNOWN));
@@ -590,7 +563,6 @@ mod tests {
         }
         for (pid, comm) in pids.iter().zip(named).take(3) {
             assert_eq!(kept(&root, Some(*pid)), Some(OWN_PART), "{comm}");
-            assert!(stop_in(&root, *pid).is_err(), "{comm}");
         }
         assert_eq!(kept(&root, Some(pids[3])), None);
         let _ = std::fs::remove_dir_all(&root);
@@ -598,8 +570,16 @@ mod tests {
 
     #[test]
     fn init_and_this_app_are_not_stopped() {
-        assert!(stop(0).is_err());
-        assert!(stop(1).is_err());
-        assert!(stop(std::process::id()).is_err());
+        for pid in [0, 1, std::process::id()] {
+            let machine = Machine::new(&format!("port-own-{pid}"));
+            let entry = listener(&machine, pid);
+            assert_eq!(
+                stop_entry_in(&machine.system(), &entry),
+                Err(Failure::Failed(NOT_STOPPED.to_owned())),
+                "{pid}"
+            );
+            assert_eq!(*machine.sent.borrow(), []);
+            let _ = std::fs::remove_dir_all(&machine.root);
+        }
     }
 }

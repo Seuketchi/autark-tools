@@ -1145,36 +1145,65 @@ fn desktop_icon(desktop_id: &str) -> Option<gio::Icon> {
     })
 }
 
+/// Which of the old children each new one keeps, by their keys: the one next in line if it is the same, else, for a
+/// `named` one, the same one wherever it is. So a widget that moved, or that another came in above, is still itself,
+/// and keeps the keyboard focus.
+fn keeps<K: PartialEq>(old: &[K], new: &[K], named: impl Fn(&K) -> bool) -> Vec<Option<usize>> {
+    let mut free = vec![true; old.len()];
+    let mut keep = |key: &K| {
+        let next = free.iter().position(|free| *free);
+        let found = next.filter(|&at| old[at] == *key).or_else(|| {
+            let same = |at: &usize| free[*at] && old[*at] == *key;
+            named(key).then(|| (0..old.len()).find(same)).flatten()
+        });
+        if let Some(at) = found {
+            free[at] = false;
+        }
+        found
+    };
+    new.iter().map(&mut keep).collect()
+}
+
 /// Makes `target`'s children look like `fresh`'s, keeping each one that is the same kind of widget with the same name and
 /// changing only its text, icon, classes and the like; the rest are swapped for the new ones. `fresh` ends up empty. A
 /// widget's name is its key: one whose handlers hold something (an app's id, a pid) is named after it.
 pub fn patch(target: &gtk::Box, fresh: &gtk::Box) {
-    let mut old = target.first_child();
+    let (old, new) = (children(target), children(fresh));
+    let key = |widget: &gtk::Widget| (widget.type_(), widget.widget_name());
+    let keys = |widgets: &[gtk::Widget]| widgets.iter().map(key).collect::<Vec<_>>();
+    // A widget never given a name answers with its type's.
+    let kept = keeps(&keys(&old), &keys(&new), |(kind, name)| {
+        name.as_str() != kind.name()
+    });
     let mut before: Option<gtk::Widget> = None;
-    while let Some(new) = fresh.first_child() {
+    for (new, kept) in new.into_iter().zip(kept) {
         fresh.remove(&new);
-        match old.take() {
-            Some(kept) if same(&kept, &new) => {
-                sync(&kept, &new);
-                old = kept.next_sibling();
-                before = Some(kept);
-            }
-            Some(gone) => {
-                old = gone.next_sibling();
-                target.insert_child_after(&new, before.as_ref());
-                target.remove(&gone);
-                before = Some(new);
+        let child = match kept {
+            Some(at) => {
+                // Moved within its box, a widget stays in the window and keeps the focus.
+                target.reorder_child_after(&old[at], before.as_ref());
+                sync(&old[at], &new);
+                old[at].clone()
             }
             None => {
-                target.append(&new);
-                before = Some(new);
+                target.insert_child_after(&new, before.as_ref());
+                new
             }
-        }
+        };
+        before = Some(child);
     }
-    while let Some(gone) = old {
-        old = gone.next_sibling();
+    // What is left after the last was wanted nowhere.
+    let after = |before: &Option<gtk::Widget>| match before {
+        Some(last) => last.next_sibling(),
+        None => target.first_child(),
+    };
+    while let Some(gone) = after(&before) {
         target.remove(&gone);
     }
+}
+
+fn children(of: &gtk::Box) -> Vec<gtk::Widget> {
+    std::iter::successors(of.first_child(), |child| child.next_sibling()).collect()
 }
 
 fn same(old: &gtk::Widget, new: &gtk::Widget) -> bool {
@@ -1234,23 +1263,6 @@ fn sync(old: &gtk::Widget, new: &gtk::Widget) {
     }
 }
 
-pub fn bytes(n: u64) -> String {
-    let n = n as f64;
-    if n >= 1e9 {
-        format!("{:.1} GB", n / 1e9)
-    } else {
-        format!("{:.0} MB", n / 1e6)
-    }
-}
-
-pub fn rate(n: f64) -> String {
-    if n >= 1e6 {
-        format!("{:.1} MB/s", n / 1e6)
-    } else {
-        format!("{:.0} KB/s", n / 1e3)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1268,6 +1280,30 @@ mod tests {
     }
 
     #[test]
+    fn a_named_child_is_kept_wherever_it_went_and_an_unnamed_one_only_in_its_place() {
+        // A leading underscore stands for a widget with no name of its own.
+        let kept = |old: &[&str], new: &[&str]| keeps(old, new, |key| !key.starts_with('_'));
+        assert_eq!(
+            kept(&["a", "b", "c"], &["c", "a", "b"]),
+            [Some(2), Some(0), Some(1)]
+        );
+        assert_eq!(
+            kept(&["a", "b"], &["new", "a", "b"]),
+            [None, Some(0), Some(1)]
+        );
+        assert_eq!(
+            kept(&["a", "b"], &["_notice", "a", "b"]),
+            [None, Some(0), Some(1)]
+        );
+        assert_eq!(kept(&["a", "b"], &["b"]), [Some(1)]);
+        assert_eq!(kept(&["x", "x"], &["x", "x"]), [Some(0), Some(1)]);
+        assert_eq!(
+            kept(&["_words", "_box"], &["_box", "_words"]),
+            [None, Some(0)]
+        );
+    }
+
+    #[test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
     fn a_row_still_there_after_an_update_is_the_same_row_with_new_numbers() {
         gtk::init().expect("a display");
@@ -1279,23 +1315,20 @@ mod tests {
         let _window = monitor.build();
         monitor.refresh();
         let ui = monitor.ui.borrow().clone().expect("the parts");
-        let row = ui.table.rows().first_child().expect("a row");
+        // This program was not launched as an app: it is in the Background row, at the end of the list.
+        let row = ui.table.rows().last_child().expect("a row");
         monitor.state.borrow_mut().receive(one_app(42.0));
         monitor.refresh();
         assert_eq!(
-            ui.table.rows().first_child().as_ref(),
+            ui.table.rows().last_child().as_ref(),
             Some(&row),
             "the row was rebuilt"
         );
-        assert!(
-            texts(&row).contains(&"42.0".to_owned()),
-            "{:?}",
-            texts(&row)
-        );
+        assert!(texts(&row).contains(&"42%".to_owned()), "{:?}", texts(&row));
         // A page with other columns gives the headers their own widths.
         monitor.show_page(Page::Memory);
-        let first = ui.table.columns().first_child().expect("a header");
-        assert_eq!(first.width_request(), 120);
+        let last = ui.table.columns().last_child().expect("a header");
+        assert_eq!(last.width_request(), 160);
     }
 
     /// An application and a window's state with one app, picked.

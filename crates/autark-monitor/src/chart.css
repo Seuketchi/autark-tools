@@ -1,20 +1,47 @@
 /* The sheet's head, with the rule under it. */
 
 window.activity .chart {
-  padding: 16px 20px 12px;
-  border-bottom: 1px solid alpha(@text, 0.08);
+  padding: 16px 20px 11px;
+  border-bottom: 1px solid @border;
+}
+
+/* The line on top is a button when it names an app, and looks like words either way. */
+window.activity .chart button.chart-line {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  box-shadow: none;
+  color: @text;
 }
 
 .chart-title {
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
-.chart-caption {
+.chart-note {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.chart-note.strong {
+  font-weight: 600;
+}
+
+.chart-caption,
+.chart-mark {
   font-size: 12px;
   color: @text2;
+  font-feature-settings: "tnum";
 }
 
-window.activity .chart .stale {
-  color: mix(@warning, @text, 0.35);
+.chart-key {
+  font-size: 12px;
+}
+
+window.activity .chart .warn,
+window.activity .chart button.chart-line .warn {
+  color: @warning;
 }
