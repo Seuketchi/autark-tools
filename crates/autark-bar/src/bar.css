@@ -166,11 +166,22 @@ popover.panel .join {
 
 popover.panel switch {
   border: none;
+  /* The ring is there on and off, as on the apps' switches. */
+  box-shadow: inset 0 0 0 1px @text2;
   outline-color: alpha(@accent, 0.4);
 }
 
 popover.panel switch:checked {
   background-color: @accent;
+}
+
+popover.panel switch slider {
+  box-shadow: 0 0 0 1px @text2;
+}
+
+popover.panel switch:checked slider {
+  background-color: @on_accent;
+  box-shadow: none;
 }
 
 /* Shown while the screen is being recorded: filled, since red text on the bar can't be told from a wallpaper behind

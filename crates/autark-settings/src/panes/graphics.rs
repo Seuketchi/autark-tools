@@ -12,6 +12,8 @@ use crate::ui;
 const ASKS: &str = "Asks for the card by itself. Its switch still turns it off.";
 const LATER: &str = "Open now. The change applies the next time it starts.";
 const TERMINAL: &str = "What you start in it uses the card too.";
+/// How faint a switch that does nothing is, in either look.
+const LOCKED: f64 = 0.45;
 
 /// What is said under an app's name: `on` its switch, `asks` when its entry runs `prime-run`, and `running` what it
 /// was started with, if it is open.
@@ -127,6 +129,7 @@ pub fn build() -> gtk::Widget {
                     continue;
                 };
                 switch.set_sensitive(!locked);
+                switch.set_opacity(if locked { LOCKED } else { 1.0 });
                 let on = choices.app_on(&line.id);
                 let note = app_note(on, locked, line.asks, line.terminal, line.running);
                 show(&said, note);
@@ -145,6 +148,7 @@ pub fn build() -> gtk::Widget {
         }
     });
     switch.set_sensitive(ready);
+    switch.set_opacity(if ready { 1.0 } else { LOCKED });
     main.append(&row(None, "Use the graphics card", &main_said, &switch));
     column.append(&main);
 
