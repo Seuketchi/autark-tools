@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use autark_common::stats::{
-    App, PART_NAMES, Pressure, Rate, Snapshot, is_desktop_part, is_launched_app,
+    App, CardUse, PART_NAMES, Pressure, Rate, Snapshot, is_desktop_part, is_launched_app,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -29,6 +29,9 @@ pub enum Column {
     /// Of the laptop's memory.
     Share,
     Processes,
+    /// Use of the graphics card.
+    Card,
+    CardMemory,
     Impact,
     Power,
     Read,
@@ -84,6 +87,8 @@ pub struct Row {
     /// `None` when it can't be read.
     pub disk: Option<Rate>,
     pub watts: Option<f64>,
+    /// `None` when it does not have the graphics card open.
+    pub card: Option<CardUse>,
     /// Share of the power being used, or of the processor's work when power is not measured.
     pub impact: f64,
     /// How many processes are under it; 0 for a process's own row.
@@ -157,14 +162,25 @@ impl Page {
         if card { &Page::ALL } else { &WITHOUT }
     }
 
+    /// [`Page::columns`] for this reading: the Processor page has the card's beside the processor's on a laptop with
+    /// one.
+    pub fn columns_for(self, snapshot: &Snapshot) -> &'static [Column] {
+        use Column::*;
+        match self {
+            Page::Processor if snapshot.card.is_some() => {
+                &[Processor, Card, Memory, Power, Processes]
+            }
+            _ => self.columns(),
+        }
+    }
+
     /// The columns after the name. The first is the one the page is sorted by until a heading is clicked.
     pub fn columns(self) -> &'static [Column] {
         use Column::*;
         match self {
             Page::Processor => &[Processor, Memory, Power, Processes],
             Page::Memory => &[Memory, Share, Processor, Processes],
-            // Its own come with the card's figures.
-            Page::Card => &[Processor, Memory],
+            Page::Card => &[Card, CardMemory, Processor, Memory],
             Page::Energy => &[Impact, Power, Processor, Memory],
             Page::Disk => &[Read, Written, Processor, Memory],
             Page::Network => &[Received, Sent],
@@ -181,6 +197,8 @@ impl Column {
             Column::Memory => "Memory",
             Column::Share => "Share",
             Column::Processes => "Processes",
+            Column::Card => "Graphics card",
+            Column::CardMemory => "Card memory",
             Column::Impact => "Energy impact",
             Column::Power => "Power",
             Column::Read => "Read",
@@ -208,6 +226,15 @@ impl Row {
             Column::Share => format!("{:.0}%", self.share),
             Column::Processes if self.processes == 0 => String::new(),
             Column::Processes => self.processes.to_string(),
+            // Empty: not on the card. "Idle": it has the card open and is not using it.
+            Column::Card => self.card.map_or_else(String::new, |card| match card.busy {
+                Some(busy) if busy > 0.0 => percent(busy),
+                Some(_) => "Idle".to_owned(),
+                None => "—".to_owned(),
+            }),
+            Column::CardMemory => self.card.map_or_else(String::new, |card| {
+                card.memory.map_or_else(|| "—".to_owned(), memory)
+            }),
             Column::Impact => format!("{:.1}", self.impact),
             Column::Power => watts(self.watts),
             Column::Read => disk(|disk| disk.read),
@@ -224,6 +251,10 @@ impl Row {
             Column::Processor => self.cpu,
             Column::Memory | Column::Share => self.memory as f64,
             Column::Processes => self.processes as f64,
+            Column::Card => self.card.map_or(-1.0, |card| card.busy.unwrap_or(0.0)),
+            Column::CardMemory => self
+                .card
+                .map_or(-1.0, |card| card.memory.unwrap_or(0) as f64),
             Column::Impact => self.impact,
             Column::Power => self.watts.unwrap_or(-1.0),
             Column::Read => self.disk.map_or(-1.0, |disk| disk.read as f64),
@@ -286,8 +317,13 @@ pub fn figure(page: Page, snapshot: &Snapshot, ports: Option<usize>) -> String {
     match page {
         Page::Processor => format!("{:.0}%", snapshot.cpu.total),
         Page::Memory => format!("{:.1} GB", snapshot.memory.used as f64 / 1e9),
-        // Nothing until the readings say something about the card.
-        Page::Card => String::new(),
+        Page::Card => match &snapshot.card {
+            None => String::new(),
+            Some(card) if !card.awake => "Asleep".to_owned(),
+            Some(card) => card
+                .busy
+                .map_or_else(|| "—".to_owned(), |busy| format!("{busy:.0}%")),
+        },
         Page::Energy => watts(snapshot.power.as_ref().map(|power| power.watts)),
         Page::Disk => rate((snapshot.disk.read + snapshot.disk.write) as f64),
         Page::Network => rate((snapshot.network.read + snapshot.network.write) as f64),
@@ -327,12 +363,6 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
             .processes
             .iter()
             .map(|process| {
-                let part = if app.cpu > 0.0 {
-                    process.cpu / app.cpu
-                } else {
-                    0.0
-                };
-                let watts = app.watts.map(|watts| watts * part);
                 Row {
                     pick: Pick::Process {
                         app: app.id.clone(),
@@ -347,8 +377,9 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
                     memory: process.memory,
                     share: process.memory as f64 * 100.0 / total_memory,
                     disk: Some(Rate::default()),
-                    watts,
-                    impact: impact(app.watts, app.cpu) * part,
+                    watts: process.watts,
+                    card: process.card,
+                    impact: impact(process.watts, process.cpu),
                     processes: 0,
                     children: Vec::new(),
                 }
@@ -366,6 +397,7 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
             share: app.memory as f64 * 100.0 / total_memory,
             disk: (!app.disk_unknown).then_some(app.disk),
             watts: app.watts,
+            card: app.card,
             impact: impact(app.watts, app.cpu),
             processes: app.processes.len(),
             children,
@@ -427,6 +459,21 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
             .iter()
             .filter_map(|row| row.watts)
             .reduce(|sum, watts| sum + watts),
+        card: rest
+            .iter()
+            .filter_map(|row| row.card)
+            .reduce(|sum, card| CardUse {
+                busy: sum
+                    .busy
+                    .into_iter()
+                    .chain(card.busy)
+                    .reduce(|a, b| (a + b).min(100.0)),
+                memory: sum
+                    .memory
+                    .into_iter()
+                    .chain(card.memory)
+                    .reduce(|a, b| a + b),
+            }),
         impact: rest.iter().map(|row| row.impact).sum(),
         processes: rest.iter().map(|row| row.processes).sum(),
         children: Vec::new(),
@@ -602,6 +649,36 @@ pub fn first_line(page: Page, snapshot: &Snapshot, picked: Option<&Pick>) -> Opt
                 with_note(line(state.to_owned(), None))
             }
         }
+        Page::Card => {
+            let card = snapshot.card.as_ref()?;
+            if !card.awake {
+                return Some(Line {
+                    note: Some("It wakes when an app needs it.".to_owned()),
+                    ..line("The graphics card is asleep".to_owned(), None)
+                });
+            }
+            // Over half of what the card is doing.
+            let in_all = card.busy.unwrap_or(0.0);
+            let use_of = |row: &Row| row.card.and_then(|card| card.busy).unwrap_or(0.0);
+            let top = most(&rows, use_of)
+                .filter(|row| in_all > 0.0 && use_of(row) > in_all / 2.0)
+                .map_or_else(
+                    || line("Nothing stands out on the graphics card".to_owned(), None),
+                    |app| {
+                        let text = format!("{} is using most of the graphics card", app.name);
+                        line(text, Some(app))
+                    },
+                );
+            Line {
+                note: card
+                    .memory_used
+                    .zip(card.memory_total)
+                    .map(|(used, total)| {
+                        format!("{} of {} card memory used", memory(used), memory(total))
+                    }),
+                ..top
+            }
+        }
         Page::Disk => {
             let both = |row: &Row| row.disk.map_or(0, |disk| disk.read + disk.write);
             let total = snapshot.disk.read + snapshot.disk.write;
@@ -636,13 +713,13 @@ pub fn first_line(page: Page, snapshot: &Snapshot, picked: Option<&Pick>) -> Opt
                 line("Nothing is using much power".to_owned(), None)
             }
         }
-        Page::Card | Page::Network | Page::Ports => return None,
+        Page::Network | Page::Ports => return None,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use autark_common::stats::{Battery, Cpu, Memory, Power, Process};
+    use autark_common::stats::{Battery, Card, CardUse, Cpu, Memory, Power, Process};
 
     use super::*;
 
@@ -671,6 +748,8 @@ mod tests {
                 cpu: share * 12.0,
                 memory,
                 start: 7,
+                card: None,
+                watts: Some(watts),
             }],
             ..App::default()
         }
@@ -690,6 +769,8 @@ mod tests {
                 cpu: 68.0 * 12.0,
                 memory: 9 * GB,
                 start: 8,
+                card: None,
+                watts: Some(23.0),
             },
             Process {
                 pid: 9_000_101,
@@ -697,6 +778,8 @@ mod tests {
                 cpu: 3.0 * 12.0,
                 memory: 600 * MB,
                 start: 7,
+                card: None,
+                watts: Some(1.0),
             },
         ];
         let service = App {
@@ -779,6 +862,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            columns(Page::Card),
+            ["Graphics card", "Card memory", "Processor", "Memory"]
+        );
+        assert_eq!(
             columns(Page::Processor),
             ["Processor", "Memory", "Power", "Processes"]
         );
@@ -797,6 +884,163 @@ mod tests {
         assert_eq!(columns(Page::Network), ["Received", "Sent"]);
         assert_eq!(columns(Page::Ports), ["Port", "Protocol", "Address"]);
         assert_eq!(Column::Name.title(), "App");
+    }
+
+    fn on_card(busy: f64, memory: u64) -> Option<CardUse> {
+        Some(CardUse {
+            busy: Some(busy),
+            memory: Some(memory),
+        })
+    }
+
+    /// The laptop with a card: Kiln at work on it, Lantern a little, and one of the background's programs idle.
+    fn laptop_with_a_card() -> Snapshot {
+        let mut laptop = laptop();
+        laptop.card = Some(Card {
+            awake: true,
+            busy: Some(72.0),
+            memory_used: Some(2_600 * MB),
+            memory_total: Some(4_000 * MB),
+            watts: Some(12.0),
+        });
+        laptop.apps[0].card = on_card(64.0, 2_100 * MB);
+        // `kiln`, not its worker.
+        laptop.apps[0].processes[1].card = on_card(64.0, 2_100 * MB);
+        laptop.apps[1].card = on_card(6.0, 300 * MB);
+        laptop.apps[3].card = on_card(0.0, 30 * MB);
+        laptop
+    }
+
+    /// The same with the card asleep: who has it open is known, and nothing else.
+    fn laptop_with_a_sleeping_card() -> Snapshot {
+        let mut laptop = laptop_with_a_card();
+        laptop.card = Some(Card::default());
+        let asleep = |card: &mut Option<CardUse>| {
+            if let Some(used) = card {
+                (used.busy, used.memory) = (Some(0.0), None);
+            }
+        };
+        for app in &mut laptop.apps {
+            asleep(&mut app.card);
+            for process in &mut app.processes {
+                asleep(&mut process.card);
+            }
+        }
+        laptop
+    }
+
+    /// The names and card cells of the rows.
+    fn card_cells(rows: &[Row]) -> Vec<(&str, String, String)> {
+        rows.iter()
+            .map(|row| {
+                let cell = |column| row.cell(column);
+                (
+                    row.name.as_str(),
+                    cell(Column::Card),
+                    cell(Column::CardMemory),
+                )
+            })
+            .collect()
+    }
+
+    fn cells<'a>(rows: &[(&'a str, &str, &str)]) -> Vec<(&'a str, String, String)> {
+        rows.iter()
+            .map(|&(name, busy, memory)| (name, busy.to_owned(), memory.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_card_column_says_a_figure_idle_or_nothing() {
+        let list = rows(&laptop_with_a_card());
+        assert_eq!(
+            card_cells(&list),
+            cells(&[
+                ("Kiln", "64%", "2.1 GB"),
+                ("Lantern", "6%", "300 MB"),
+                ("Notes", "", ""),
+                ("Background", "Idle", "30 MB"),
+            ])
+        );
+        let processes: Vec<_> = card_cells(&list[0].children);
+        assert_eq!(
+            processes,
+            cells(&[("kiln", "64%", "2.1 GB"), ("kiln-worker", "", "")])
+        );
+        // A card that did not say, which is not the same as idle.
+        let mut mute = laptop_with_a_card();
+        mute.apps[0].card = Some(CardUse::default());
+        assert_eq!(
+            card_cells(&rows(&mute))[0],
+            ("Kiln", "—".into(), "—".into())
+        );
+        assert_eq!(
+            card_cells(&rows(&laptop_with_a_sleeping_card()))[..3],
+            cells(&[
+                ("Kiln", "Idle", "—"),
+                ("Lantern", "Idle", "—"),
+                ("Notes", "", ""),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_laptop_without_the_card_has_no_page_line_or_column_for_it() {
+        let without = laptop();
+        assert!(!Page::listed(false).contains(&Page::Card));
+        assert_eq!(Page::listed(true), Page::ALL);
+        assert_eq!(Page::listed(false).len(), Page::ALL.len() - 1);
+        assert_eq!(
+            Page::Processor.columns_for(&without),
+            Page::Processor.columns()
+        );
+        assert_eq!(first_line(Page::Card, &without, None), None);
+        let with = laptop_with_a_card();
+        assert_eq!(
+            Page::Processor.columns_for(&with),
+            [
+                Column::Processor,
+                Column::Card,
+                Column::Memory,
+                Column::Power,
+                Column::Processes
+            ]
+        );
+        assert_eq!(Page::Memory.columns_for(&with), Page::Memory.columns());
+    }
+
+    #[test]
+    fn the_cards_figure_and_line() {
+        let mut laptop = laptop_with_a_card();
+        assert_eq!(figure(Page::Card, &laptop, None), "72%");
+        let top = line(Page::Card, &laptop);
+        assert_eq!(top.text, "Kiln is using most of the graphics card");
+        assert_eq!(top.app, Some(Pick::App(scope("kiln"))));
+        assert_eq!(
+            top.note.as_deref(),
+            Some("2.6 GB of 4.0 GB card memory used")
+        );
+        // Not over half of what the card is doing.
+        laptop.apps[0].card = on_card(36.0, 2_100 * MB);
+        let calm = line(Page::Card, &laptop);
+        assert_eq!(calm.text, "Nothing stands out on the graphics card");
+        assert_eq!(calm.app, None);
+
+        let asleep = laptop_with_a_sleeping_card();
+        assert_eq!(figure(Page::Card, &asleep, None), "Asleep");
+        let top = line(Page::Card, &asleep);
+        assert_eq!(top.text, "The graphics card is asleep");
+        assert_eq!(top.note.as_deref(), Some("It wakes when an app needs it."));
+    }
+
+    #[test]
+    fn the_card_column_sorts_those_off_the_card_last() {
+        let list = Order::default().arrange(rows(&laptop_with_a_card()), Column::Card, true, false);
+        assert_eq!(names(&list), ["Kiln", "Lantern", "Notes", "Background"]);
+        let mut idle = laptop_with_a_card();
+        idle.apps[2].card = on_card(0.0, 80 * MB);
+        idle.apps[1].card = None;
+        let list = Order::default().arrange(rows(&idle), Column::Card, true, false);
+        assert_eq!(names(&list), ["Kiln", "Notes", "Lantern", "Background"]);
     }
 
     #[test]
@@ -871,6 +1115,27 @@ mod tests {
             ["3%", "2.2 GB", "1.1 W", "2"]
         );
         assert_eq!(background.children.len(), 2);
+    }
+
+    #[test]
+    fn a_process_shows_the_watts_the_reading_gives_it() {
+        let mut laptop = laptop();
+        // The one that does little with the processor draws the most: it is the one on the card.
+        laptop.apps[0].processes[0].watts = Some(4.0);
+        laptop.apps[0].processes[1].watts = Some(20.0);
+        let rows = rows(&laptop);
+        let shown: Vec<(String, String)> = rows[0]
+            .children
+            .iter()
+            .map(|row| (row.cell(Column::Power), row.cell(Column::Impact)))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("20.0 W".into(), "55.6".into()),
+                ("4.0 W".into(), "11.1".into())
+            ]
+        );
     }
 
     #[test]

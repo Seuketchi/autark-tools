@@ -6,12 +6,15 @@
 //!
 //! Once watched, it sends fourteen minutes of past readings at once, so the graphs are full and Kiln has been busy
 //! that long; then the sample reading comes once a second. With `stale` it gives the name up after a few of those, as a
-//! service that stopped does; with `waiting` it never sends anything.
+//! service that stopped does; with `waiting` it never sends anything. The laptop has the design's graphics card;
+//! with `card-asleep` the card sleeps, and with `no-card` there is none.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use autark_common::stats::{App, Battery, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot};
+use autark_common::stats::{
+    App, Battery, Card, CardUse, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot,
+};
 use zbus::object_server::SignalEmitter;
 
 const NAME: &str = "org.autark.Stats1";
@@ -24,6 +27,7 @@ const STARTED: u64 = 5_076_000;
 
 struct Control {
     watched: AtomicBool,
+    graphics: Graphics,
 }
 
 #[zbus::interface(name = "org.autark.Stats1")]
@@ -37,7 +41,7 @@ impl Control {
     fn unwatch(&self) {}
 
     fn snapshot(&self) -> String {
-        json(&sample(now(), None))
+        json(&sample(now(), None, self.graphics))
     }
 
     #[zbus(signal)]
@@ -78,6 +82,8 @@ fn process(pid: u32, name: &str, share: f64, memory: u64) -> Process {
         cpu: share * f64::from(CORES),
         memory,
         start: STARTED + u64::from(pid % 1000),
+        card: None,
+        watts: None,
     }
 }
 
@@ -241,12 +247,57 @@ fn apps() -> Vec<App> {
         figures,
         processes,
     ));
+    // Each process's share of its app's watts, as the service works it out.
+    for app in &mut apps {
+        for process in &mut app.processes {
+            process.watts = app.watts.map(|watts| watts * process.cpu / app.cpu.max(f64::MIN_POSITIVE));
+        }
+    }
     apps
+}
+
+/// What the apps do with the graphics card: use, and card memory in MB. Notes and the background are not on it.
+const ON_CARD: [(&str, f64, u64); 6] = [
+    ("Kiln", 64.0, 2_100),
+    ("Lantern", 6.0, 300),
+    ("Terminal", 0.0, 50),
+    ("Chorus", 0.0, 80),
+    ("Tideline", 2.0, 40),
+    ("Files", 0.0, 30),
+];
+
+/// Puts the apps of [`ON_CARD`] on the card, by their first process.
+fn put_on_card(apps: &mut [App], graphics: Graphics) {
+    for app in apps {
+        if let Some(&(_, busy, memory)) = ON_CARD.iter().find(|on| on.0 == app.name) {
+            let card = Some(match graphics {
+                Graphics::Asleep => CardUse {
+                    busy: Some(0.0),
+                    memory: None,
+                },
+                _ => CardUse {
+                    busy: Some(busy),
+                    memory: Some(memory * MB),
+                },
+            });
+            app.card = card;
+            app.processes[0].card = card;
+        }
+    }
+}
+
+/// The graphics card the sample laptop has.
+#[derive(Clone, Copy)]
+enum Graphics {
+    Awake,
+    Asleep,
+    None,
 }
 
 /// The sample reading, or past reading number `past`: the same laptop with its figures moving, so the graphs have a
 /// shape. A past reading carries no processes, which the history does not keep.
-fn sample(time: u64, past: Option<u64>) -> Snapshot {
+fn sample(time: u64, past: Option<u64>, graphics: Graphics) -> Snapshot {
+    let card = !matches!(graphics, Graphics::None);
     let at = past.map_or(0.0, |reading| reading as f64);
     let wave = |phase: f64| match past {
         Some(_) => 1.0 + 0.05 * (at / 7.0 + phase).sin() + 0.03 * (at / 2.3 + phase).sin(),
@@ -261,6 +312,9 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
     let scale = |figure: u64, by: f64| (figure as f64 * by) as u64;
 
     let mut apps = apps();
+    if card {
+        put_on_card(&mut apps, graphics);
+    }
     if past.is_some() {
         for (n, app) in apps.iter_mut().enumerate() {
             let wave = wave(n as f64);
@@ -277,6 +331,9 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
                 read: scale(app.disk.read, burst),
                 write: scale(app.disk.write, burst),
             };
+            if let Some(busy) = app.card.as_mut().and_then(|card| card.busy.as_mut()) {
+                *busy *= wave;
+            }
             app.processes.clear();
         }
     }
@@ -325,6 +382,17 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
             seconds_left: Some(48 * 60),
         }),
         apps,
+        card: match graphics {
+            Graphics::Awake => Some(Card {
+                awake: true,
+                busy: Some(72.0 * wave(3.0)),
+                memory_used: Some(2_600 * MB),
+                memory_total: Some(4_000 * MB),
+                watts: Some(14.0),
+            }),
+            Graphics::Asleep => Some(Card::default()),
+            Graphics::None => None,
+        },
     }
 }
 
@@ -343,9 +411,17 @@ fn main() {
     }
     let stale = args.iter().any(|arg| arg == "stale");
     let waiting = args.iter().any(|arg| arg == "waiting");
+    let graphics = if args.iter().any(|arg| arg == "no-card") {
+        Graphics::None
+    } else if args.iter().any(|arg| arg == "card-asleep") {
+        Graphics::Asleep
+    } else {
+        Graphics::Awake
+    };
     let served = gtk::glib::MainContext::default().block_on(async {
         let control = Control {
             watched: AtomicBool::new(false),
+            graphics,
         };
         let connection = zbus::connection::Builder::session()
             .name(NAME)
@@ -371,7 +447,7 @@ fn main() {
                 2 => {
                     let now = now();
                     for reading in 0..PAST {
-                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading));
+                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading), graphics);
                         // The history is kept by app: without their processes the readings are taken in sooner.
                         for app in &mut past.apps {
                             app.processes.clear();
@@ -385,7 +461,7 @@ fn main() {
                     }
                 }
                 _ => {
-                    let _ = Control::updated(&emitter, &json(&sample(now(), None))).await;
+                    let _ = Control::updated(&emitter, &json(&sample(now(), None, graphics))).await;
                 }
             }
         }
@@ -395,5 +471,62 @@ fn main() {
     if let Err(error) = served {
         eprintln!("fake_activity: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sample_has_the_designs_card_or_none() {
+        let with = sample(0, None, Graphics::Awake);
+        let card = with.card.expect("a card");
+        assert!(card.awake);
+        assert_eq!(
+            (card.busy, card.memory_used, card.memory_total),
+            (Some(72.0), Some(2_600 * MB), Some(4_000 * MB))
+        );
+        let used: Vec<(&str, f64, u64)> = with
+            .apps
+            .iter()
+            .filter_map(|app| {
+                let card = app.card?;
+                assert_eq!(app.processes[0].card, Some(card), "{}", app.name);
+                Some((app.name.as_str(), card.busy?, card.memory? / MB))
+            })
+            .collect();
+        assert_eq!(
+            used,
+            [
+                ("Kiln", 64.0, 2_100),
+                ("Lantern", 6.0, 300),
+                ("Terminal", 0.0, 50),
+                ("Chorus", 0.0, 80),
+                ("Tideline", 2.0, 40),
+                ("Files", 0.0, 30),
+            ]
+        );
+        let asleep = sample(0, None, Graphics::Asleep);
+        let card = asleep.card.expect("a card");
+        assert_eq!(
+            card,
+            Card {
+                awake: false,
+                ..Card::default()
+            }
+        );
+        let kiln = &asleep.apps[0];
+        let idle = Some(CardUse {
+            busy: Some(0.0),
+            memory: None,
+        });
+        assert_eq!((kiln.card, kiln.processes[0].card), (idle, idle));
+        let without = sample(0, None, Graphics::None);
+        assert_eq!(without.card, None);
+        for app in &without.apps {
+            assert_eq!(app.card, None, "{}", app.name);
+            assert!(app.processes.iter().all(|process| process.card.is_none()));
+        }
     }
 }

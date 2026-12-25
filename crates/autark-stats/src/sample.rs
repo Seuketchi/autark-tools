@@ -1,18 +1,18 @@
 //! Reading the counters: `/proc` for the system, cgroups for your apps, sysfs for the battery
 //! and the CPU's energy counter. Each sample turns the change since the last one into rates.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use autark_common::desktop;
 use autark_common::launch::parse_scope_name;
 use autark_common::stats::{
-    App, Battery, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot, is_desktop_program,
-    is_launched_app, part_name,
+    App, Battery, CardUse, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot,
+    is_desktop_program, is_launched_app, part_name,
 };
 
-use crate::{alerts, psi};
+use crate::{alerts, card, nvml, psi};
 
 /// `/proc` reports CPU time in these ticks on every architecture Autark runs on.
 const TICKS_PER_SECOND: f64 = 100.0;
@@ -52,7 +52,7 @@ type Lookup = fn(&str) -> (Option<String>, Option<String>);
 const MISS_FOR: Duration = Duration::from_secs(60);
 
 /// What a program of the login session is looked past for its name: it says little, what it runs says more.
-const WRAPPERS: [&str; 5] = ["sh", "bash", "zsh", "fish", "env"];
+const WRAPPERS: [&str; 6] = ["sh", "bash", "zsh", "fish", "env", "timeout"];
 
 /// The id a desktop file is looked up by, for a program whose file is named otherwise.
 fn desktop_name(id: &str) -> &str {
@@ -82,6 +82,8 @@ pub struct Sampler {
     /// The same for programs of the login session, by the command of one of their processes: what was found, or when
     /// nothing was.
     programs: HashMap<String, Result<(String, String), Instant>>,
+    /// The graphics card.
+    card: card::Watch,
 }
 
 impl Sampler {
@@ -90,7 +92,15 @@ impl Sampler {
             .map(|meta| std::os::unix::fs::MetadataExt::uid(&meta))
             .unwrap_or(0);
         let pressure_file = psi::Kernel::open().map(|kernel| kernel.path().to_owned());
-        Self::reading("/proc".into(), "/sys".into(), pressure_file, uid, installed)
+        let card = card::Watch::new(Box::new(nvml::Nvml::default()), std::process::id());
+        Self::reading(
+            "/proc".into(),
+            "/sys".into(),
+            pressure_file,
+            uid,
+            installed,
+            card,
+        )
     }
 
     fn reading(
@@ -99,6 +109,7 @@ impl Sampler {
         pressure_file: Option<PathBuf>,
         uid: u32,
         desktop: Lookup,
+        card: card::Watch,
     ) -> Self {
         Self {
             proc,
@@ -110,7 +121,13 @@ impl Sampler {
             previous: None,
             names: HashMap::new(),
             programs: HashMap::new(),
+            card,
         }
+    }
+
+    /// Lets go of the graphics card, for when nobody is looking any more.
+    pub fn let_go(&mut self) {
+        self.card.let_go(&self.sys);
     }
 
     /// How long ago the last sample was taken.
@@ -230,11 +247,37 @@ impl Sampler {
                 }),
         };
 
+        let listed: Vec<(u32, u64)> = cgroups
+            .iter()
+            .flat_map(|cgroup| &cgroup.processes)
+            .map(|process| (process.pid, process.start))
+            .collect();
+        let graphics = self.card.read(&self.proc, &self.sys, at, &listed);
+        let card_watts = graphics
+            .as_ref()
+            .and_then(|graphics| graphics.card.watts)
+            .unwrap_or(0.0);
+        // The battery's draw has the card's in it; what is measured at the processor does not.
+        let power = power.map(|mut power| {
+            if power.source != "battery" {
+                power.watts += card_watts;
+            }
+            power
+        });
+
         // A process that ends and is waited for has all it ever did added to its parent's disk counts, most of
         // which was counted here as its own.
         let (reaped, mut counted) = match &previous {
             Some(previous) => ended(&self.proc, &previous.processes, &cgroups),
             None => Default::default(),
+        };
+
+        // A share of the power: the card's part by use of the card, the rest by CPU time.
+        let watts_for = |usec: f64, of_card: f64| {
+            power.as_ref().filter(|_| busy_usec > 0.0).map(|power| {
+                let by_time = (power.watts - card_watts).max(0.0);
+                by_time * (usec / busy_usec).min(1.0) + card_watts * of_card
+            })
         };
 
         let mut apps: Vec<App> = Vec::new();
@@ -245,7 +288,21 @@ impl Sampler {
             let mut ticks = 0;
             let mut disk: Option<Rate> = None;
             let mut processes = Vec::new();
+            let mut used = None;
+            // Its share of what keeps the card busy.
+            let mut of_card = 0.0;
             for process in cgroup.processes {
+                let on_card = graphics
+                    .as_ref()
+                    .and_then(|graphics| graphics.users.get(&process.pid).copied());
+                used = together(used, on_card);
+                let its_card = match &graphics {
+                    Some(graphics) if graphics.busy_in_all > 0.0 => {
+                        on_card.and_then(|used| used.busy).unwrap_or(0.0) / graphics.busy_in_all
+                    }
+                    _ => 0.0,
+                };
+                of_card += its_card;
                 let then = previous
                     .as_ref()
                     .and_then(|previous| previous.processes.get(&process.pid))
@@ -281,6 +338,8 @@ impl Sampler {
                     },
                     memory: process.rss,
                     start: process.start,
+                    card: on_card,
+                    watts: watts_for(done as f64 * 1e6 / TICKS_PER_SECOND, its_card),
                 });
             }
             processes.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
@@ -309,11 +368,9 @@ impl Sampler {
                 memory: cgroup.memory,
                 disk: rate(disk.unwrap_or_default(), Some(Rate::default())),
                 disk_unknown: disk.is_none(),
-                watts: power
-                    .as_ref()
-                    .filter(|_| busy_usec > 0.0)
-                    .map(|power| power.watts * (usage as f64 / busy_usec).min(1.0)),
+                watts: watts_for(usage as f64, of_card),
                 processes,
+                card: used,
             };
             add_app(&mut apps, app);
         }
@@ -343,6 +400,7 @@ impl Sampler {
             power,
             battery,
             apps,
+            card: graphics.map(|graphics| graphics.card),
         }
     }
 
@@ -523,11 +581,25 @@ impl Sampler {
 
     /// A job's name for a unit that has none of its own: its command and subcommand, as in `cargo test`.
     fn job_name(&self, processes: &[Proc]) -> String {
-        let head = processes
+        let mut head = processes
             .iter()
             .filter(|process| !processes.iter().any(|other| other.pid == process.parent))
             .min_by_key(|process| process.pid)
             .unwrap_or(&processes[0]);
+        // A wrapper says little; what it runs says more. A pid reused while we read could make a loop.
+        for _ in 0..processes.len() {
+            if !WRAPPERS.contains(&self.command_name(head.pid, &head.name).as_str()) {
+                break;
+            }
+            let Some(child) = processes
+                .iter()
+                .filter(|child| child.parent == head.pid)
+                .min_by_key(|child| child.pid)
+            else {
+                break;
+            };
+            head = child;
+        }
         let name = self.command_name(head.pid, &head.name);
         let word = self.words(head.pid).into_iter().nth(1).filter(|word| {
             !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -548,42 +620,95 @@ impl Sampler {
 
 /// What the processes that ended since the last reading add to their parents' disk counts: by the pid of the
 /// parent, or of the nearest ancestor still here, their totals at that reading. And the processes that are out of
-/// every cgroup but still in `/proc`, such as one not yet waited for, kept to be taken off once they are gone.
+/// every cgroup but still in `/proc`, such as one not yet waited for, kept with their totals as they are now, to be
+/// taken off once they are gone.
 fn ended(
     proc: &Path,
     before: &HashMap<u32, Counted>,
     cgroups: &[Cgroup],
 ) -> (HashMap<u32, Rate>, HashMap<u32, Counted>) {
-    let here: HashSet<(u32, u64)> = cgroups
+    let here: HashMap<(u32, u64), Option<Rate>> = cgroups
         .iter()
         .flat_map(|cgroup| &cgroup.processes)
-        .map(|process| (process.pid, process.start))
+        .map(|process| ((process.pid, process.start), process.io))
         .collect();
-    let mut reaped: HashMap<u32, Rate> = HashMap::new();
     let mut waiting = HashMap::new();
+    let mut gone = Vec::new();
     for (&pid, counted) in before {
-        if here.contains(&(pid, counted.start)) {
+        if here.contains_key(&(pid, counted.start)) {
             continue;
         }
-        if process(proc, pid).is_some_and(|now| now.start == counted.start) {
-            waiting.insert(pid, *counted);
-            continue;
+        match process(proc, pid).filter(|now| now.start == counted.start) {
+            // What it reaped is in its counts by now, and all of them are what its parent will be given.
+            Some(now) => {
+                let io = now.io.or(counted.io);
+                waiting.insert(pid, Counted { io, ..*counted });
+            }
+            None => gone.push(counted),
         }
-        let Some(io) = counted.io else {
-            continue;
-        };
+    }
+    // The nearest ancestor still here. None when there is none, or when one in between still waits to be reaped:
+    // nothing has got past it yet.
+    let above = |counted: &Counted| {
         let mut parent = counted.parent;
         for _ in 0..before.len() {
-            let Some(above) = before.get(&parent) else {
-                break;
-            };
-            if here.contains(&(parent, above.start)) {
-                let sum = reaped.entry(parent).or_default();
-                sum.read += io.read;
-                sum.write += io.write;
-                break;
+            let next = before.get(&parent)?;
+            if here.contains_key(&(parent, next.start)) {
+                return Some(parent);
             }
-            parent = above.parent;
+            if waiting.contains_key(&parent) {
+                return None;
+            }
+            parent = next.parent;
+        }
+        None
+    };
+    let mut reaped: HashMap<u32, Rate> = HashMap::new();
+    let give = |reaped: &mut HashMap<u32, Rate>, from: &Counted, io: Rate| {
+        if let Some(parent) = above(from) {
+            let sum = reaped.entry(parent).or_default();
+            sum.read += io.read;
+            sum.write += io.write;
+        }
+    };
+    for counted in gone {
+        if let Some(io) = counted.io {
+            give(&mut reaped, counted, io);
+        }
+    }
+    if reaped.is_empty() {
+        return (reaped, waiting);
+    }
+    // An ancestor whose counts grew by less than that did not reap them all: one that outlived its parent is reaped
+    // further up. What is left over goes to the next one, so the deepest go first.
+    let depth = |mut pid: u32| {
+        let mut links = 0;
+        while let Some(counted) = before.get(&pid).filter(|_| links < before.len()) {
+            pid = counted.parent;
+            links += 1;
+        }
+        links
+    };
+    let mut staying: Vec<(u32, &Counted, Option<Rate>)> = before
+        .iter()
+        .filter_map(|(&pid, counted)| {
+            Some((pid, counted, *here.get(&(pid, counted.start))?))
+        })
+        .collect();
+    staying.sort_by_cached_key(|&(pid, ..)| std::cmp::Reverse(depth(pid)));
+    for (pid, counted, now) in staying {
+        let (Some(taken), Some(now), Some(then)) = (reaped.get(&pid).copied(), now, counted.io)
+        else {
+            continue;
+        };
+        let over = Rate {
+            read: taken.read.saturating_sub(now.read.saturating_sub(then.read)),
+            write: taken
+                .write
+                .saturating_sub(now.write.saturating_sub(then.write)),
+        };
+        if over != Rate::default() {
+            give(&mut reaped, counted, over);
         }
     }
     (reaped, waiting)
@@ -617,8 +742,26 @@ fn add_app(apps: &mut Vec<App>, app: App) {
                 (a, b) => a.or(b),
             };
             other.processes.extend(app.processes);
+            other.card = together(other.card, app.card);
         }
         None => apps.push(app),
+    }
+}
+
+/// Two uses of the card as one app's: no more of it than there is.
+fn together(a: Option<CardUse>, b: Option<CardUse>) -> Option<CardUse> {
+    fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        }
+    }
+    match (a, b) {
+        (Some(a), Some(b)) => Some(CardUse {
+            busy: sum(a.busy, b.busy).map(|busy| busy.min(100.0)),
+            memory: sum(a.memory, b.memory),
+        }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -988,6 +1131,7 @@ fn battery(sys: &Path) -> Option<Battery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card::fake::{self, FakeDriver};
 
     #[test]
     fn stat() {
@@ -1164,13 +1308,40 @@ mod tests {
         }
 
         fn sampler(&self) -> Sampler {
+            self.sampler_asking(FakeDriver::default())
+        }
+
+        fn sampler_asking(&self, driver: FakeDriver) -> Sampler {
             Sampler::reading(
                 self.root.join("proc"),
                 self.root.join("sys"),
                 Some(self.root.join("proc/pressure/memory")),
                 UID,
                 made_up,
+                card::Watch::new(Box::new(driver), u32::MAX),
             )
+        }
+
+        /// The graphics card, with this runtime power state.
+        fn card(&self, status: &str) {
+            fake::card(&self.root.join("sys"), status);
+        }
+
+        fn opens_card(&self, pid: u32) {
+            fake::opens(&self.root.join("proc"), pid, "/dev/nvidia0");
+        }
+
+        /// The CPU time all cores have been busy, in ticks.
+        fn busy(&self, ticks: u64) {
+            self.put("proc/stat", &format!("cpu  {ticks} 0 0 1000 0 0 0 0 0 0\n"));
+        }
+
+        /// The CPU time of the cgroup `unit`, in microseconds.
+        fn usage(&self, unit: &str, micros: u64) {
+            self.put(
+                &format!("sys/fs/cgroup/{PREFIX}/{unit}/cpu.stat"),
+                &format!("usage_usec {micros}\n"),
+            );
         }
     }
 
@@ -1280,6 +1451,64 @@ mod tests {
         tree.io(10, 1_070 + 5_000, 500 + 4_000);
         let snapshot = sampler.sample_at(start + 2 * SECOND, None);
         assert_eq!(row(&snapshot, "Kiln").disk, Rate::default());
+    }
+
+    #[test]
+    fn a_zombie_is_held_with_all_it_reaped_and_its_children_are_not_taken_from_above_it() {
+        let tree = Tree::new("zombie-parent");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11, 12]);
+        tree.process(10, 1, "kiln", 0);
+        tree.io(10, 1_000, 0);
+        tree.process(11, 10, "sh", 0);
+        tree.io(11, 5_000, 0);
+        tree.process(12, 11, "kiln-worker", 0);
+        tree.io(12, 300_000, 0);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // 12 ends and 11 reaps it; then 11 ends and waits to be reaped. 10 has had none of it yet.
+        tree.gone(12);
+        tree.io(11, 5_000 + 300_000 + 20, 0);
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_007, 0);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 7);
+        // 10 reaps 11, and gets all 11 had with it.
+        tree.gone(11);
+        tree.io(10, 1_007 + 305_020 + 9, 0);
+        let snapshot = sampler.sample_at(start + 2 * SECOND, None);
+        assert_eq!(row(&snapshot, "Kiln").disk.read, 9);
+    }
+
+    #[test]
+    fn what_an_ancestor_did_not_get_is_taken_from_the_next_one_up() {
+        let tree = Tree::new("passed-on");
+        let manager = "user@1000.service/init.scope";
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(manager, &[5]);
+        tree.process(5, 1, "systemd", 0);
+        tree.io(5, 100, 0);
+        tree.cgroup(unit, &[10, 11, 12]);
+        tree.process(10, 5, "kiln", 0);
+        tree.io(10, 1_000, 0);
+        tree.process(11, 10, "sh", 0);
+        tree.io(11, 200, 0);
+        tree.process(12, 11, "kiln-worker", 0);
+        tree.io(12, 70_000, 0);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        // 11 ends first, so the manager takes 12 and it is the manager that reaps it: 10 only ever gets 11.
+        tree.gone(11);
+        tree.gone(12);
+        tree.cgroup(unit, &[10]);
+        tree.io(10, 1_000 + 200 + 8, 0);
+        tree.io(5, 100 + 70_000 + 9, 0);
+        let snapshot = sampler.sample_at(start + SECOND, None);
+        // 17 bytes were read in all; none of 12's 70 000 is counted again.
+        let total: u64 = snapshot.apps.iter().map(|app| app.disk.read).sum();
+        assert_eq!(total, 17);
     }
 
     #[test]
@@ -1510,6 +1739,195 @@ mod tests {
         // Pids can be reused while we read.
         let groups = split_trees(&[(5, 6, "a"), (6, 5, "b"), (7, 7, "c")]);
         assert_eq!(groups.iter().map(|(_, pids)| pids.len()).sum::<usize>(), 3);
+    }
+
+    /// Kiln and Files with the card open, one at work three times as hard as the other; and Emacs without it.
+    fn with_a_card(tree: &Tree) -> FakeDriver {
+        let driver = FakeDriver::default();
+        for (app, pids) in [
+            ("kiln", &[10, 11][..]),
+            ("autark-files", &[20]),
+            ("emacs", &[30]),
+        ] {
+            let unit = format!("{APPS}/app-autark-{}-0a1b2c3d.scope", app.replace('-', "\\x2d"));
+            tree.cgroup(&unit, pids);
+            tree.usage(&unit, 0);
+            for &pid in pids {
+                tree.process(pid, 1, app, 0);
+            }
+        }
+        tree.busy(0);
+        tree.opens_card(10);
+        tree.opens_card(20);
+        tree.card("active");
+        driver.answers(72.0, 12.0, &[(10, 30.0, 2_100), (20, 10.0, 300)]);
+        driver
+    }
+
+    #[test]
+    fn an_app_says_what_it_does_with_the_card() {
+        let tree = Tree::new("card");
+        let snapshot = tree.sampler_asking(with_a_card(&tree)).sample(None);
+        let card = snapshot.card.as_ref().expect("a card");
+        assert_eq!((card.awake, card.busy, card.watts), (true, Some(72.0), Some(12.0)));
+        let used = |busy, memory| {
+            Some(CardUse {
+                busy: Some(busy),
+                memory: Some(memory),
+            })
+        };
+        let kiln = row(&snapshot, "Kiln");
+        assert_eq!(kiln.card, used(30.0, 2_100));
+        let process = |pid| kiln.processes.iter().find(|p| p.pid == pid).unwrap().card;
+        assert_eq!((process(10), process(11)), (used(30.0, 2_100), None));
+        assert_eq!(row(&snapshot, "Files").card, used(10.0, 300));
+        assert_eq!(row(&snapshot, "Emacs").card, None);
+    }
+
+    #[test]
+    fn the_cards_power_goes_by_use_of_the_card_and_the_rest_by_processor_time() {
+        // Measured at the processor, which leaves the card out; and at the battery, which has it in.
+        for (helper, battery) in [(Some(24.0), None), (None, Some("36000000"))] {
+            let tree = Tree::new("watts");
+            let mut sampler = tree.sampler_asking(with_a_card(&tree));
+            if let Some(draw) = battery {
+                let supply = "sys/class/power_supply/BAT0";
+                tree.put(&format!("{supply}/type"), "Battery\n");
+                tree.put(&format!("{supply}/status"), "Discharging\n");
+                tree.put(&format!("{supply}/capacity"), "58\n");
+                tree.put(&format!("{supply}/power_now"), draw);
+            }
+            let start = Instant::now();
+            sampler.sample_at(start, helper);
+            tree.busy(200);
+            for (unit, micros) in [("kiln", 500_000), ("emacs", 1_500_000)] {
+                tree.usage(&format!("{APPS}/app-autark-{unit}-0a1b2c3d.scope"), micros);
+            }
+            let snapshot = sampler.sample_at(start + SECOND, helper);
+            assert_eq!(snapshot.power.as_ref().unwrap().watts, 36.0, "{helper:?}");
+            // A quarter of the processor's 24 W and three quarters of the card's 12; then the other way round.
+            assert_eq!(row(&snapshot, "Kiln").watts, Some(6.0 + 9.0), "{helper:?}");
+            assert_eq!(row(&snapshot, "Emacs").watts, Some(18.0), "{helper:?}");
+            assert_eq!(row(&snapshot, "Files").watts, Some(3.0), "{helper:?}");
+        }
+    }
+
+    #[test]
+    fn a_process_takes_its_watts_by_what_it_does_as_its_app_does() {
+        let tree = Tree::new("process-watts");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11]);
+        tree.usage(unit, 0);
+        tree.process(10, 1, "kiln", 0);
+        tree.process(11, 10, "kiln-worker", 0);
+        tree.busy(0);
+        tree.opens_card(10);
+        tree.card("active");
+        let driver = FakeDriver::default();
+        driver.answers(50.0, 12.0, &[(10, 30.0, 100)]);
+        let mut sampler = tree.sampler_asking(driver);
+        let start = Instant::now();
+        sampler.sample_at(start, Some(24.0));
+        // The one on the card does a tenth of the processor's work, the other all the rest.
+        tree.busy(200);
+        tree.usage(unit, 2_000_000);
+        tree.process(10, 1, "kiln", 20);
+        tree.process(11, 10, "kiln-worker", 180);
+        let snapshot = sampler.sample_at(start + SECOND, Some(24.0));
+        let kiln = row(&snapshot, "Kiln");
+        let watts = |pid| {
+            let process = kiln.processes.iter().find(|p| p.pid == pid).unwrap();
+            (process.watts.unwrap() * 10.0).round() / 10.0
+        };
+        assert_eq!((watts(10), watts(11)), (14.4, 21.6));
+        assert_eq!(kiln.watts, Some(36.0));
+    }
+
+    #[test]
+    fn a_job_is_named_for_what_its_wrapper_runs() {
+        let tree = Tree::new("wrapped-job");
+        tree.cgroup("user@1000.service/app.slice/run-p40-i41.scope", &[40, 41]);
+        tree.process(40, 1, "timeout", 0);
+        tree.command(40, &["/usr/bin/timeout", "600", "blender", "-b"]);
+        tree.process(41, 40, "blender", 0);
+        tree.command(41, &["/opt/blender/blender", "-b"]);
+        let snapshot = tree.sampler().sample(None);
+        assert_eq!(snapshot.apps[0].name, "blender");
+    }
+
+    #[test]
+    fn a_program_of_the_login_session_is_looked_for_past_timeout() {
+        let tree = Tree::new("timed");
+        tree.cgroup("session-1.scope", &[80, 81]);
+        tree.process(80, 1, "timeout", 0);
+        tree.command(80, &["timeout", "600", "kiln"]);
+        tree.process(81, 80, "kiln", 0);
+        let snapshot = tree.sampler().sample(None);
+        assert_eq!(row(&snapshot, "Kiln").processes.len(), 2);
+    }
+
+    #[test]
+    fn the_card_is_let_go_of_once_nobody_is_looking() {
+        let tree = Tree::new("let-go");
+        let driver = with_a_card(&tree);
+        let mut sampler = tree.sampler_asking(driver.clone());
+        // A reading asked for by itself keeps hold while someone else is watching, and not otherwise.
+        crate::server::one_reading(&mut sampler, None, true);
+        assert_eq!(driver.calls(), (1, 0));
+        crate::server::one_reading(&mut sampler, None, false);
+        assert_eq!(driver.calls().1, 1);
+        // And when the last watcher leaves.
+        sampler.sample(None);
+        let sampler = std::sync::Arc::new(std::sync::Mutex::new(sampler));
+        async_io::block_on(crate::let_go_of_card(sampler));
+        assert_eq!(driver.calls().1, 2);
+    }
+
+    #[test]
+    fn a_sleeping_card_adds_no_power() {
+        let tree = Tree::new("card-asleep");
+        let driver = with_a_card(&tree);
+        tree.card("suspended");
+        let mut sampler = tree.sampler_asking(driver.clone());
+        let start = Instant::now();
+        sampler.sample_at(start, Some(24.0));
+        tree.busy(200);
+        let snapshot = sampler.sample_at(start + SECOND, Some(24.0));
+        assert_eq!(snapshot.power.as_ref().unwrap().watts, 24.0);
+        assert!(!snapshot.card.as_ref().unwrap().awake);
+        let idle = Some(CardUse {
+            busy: Some(0.0),
+            memory: None,
+        });
+        assert_eq!(row(&snapshot, "Kiln").card, idle);
+        assert_eq!(driver.calls(), (0, 0));
+    }
+
+    #[test]
+    fn an_app_in_two_cgroups_uses_the_card_in_both() {
+        let tree = Tree::new("card-merged");
+        let one = format!("{APPS}/app-gnome-emacs-42.scope");
+        let two = format!("{APPS}/app-autark-emacs-0a1b2c3d.scope");
+        tree.cgroup(&one, &[10]);
+        tree.process(10, 1, "emacs", 0);
+        tree.cgroup(&two, &[11, 12]);
+        tree.process(11, 1, "emacs", 0);
+        tree.process(12, 1, "emacs", 0);
+        for pid in [10, 11, 12] {
+            tree.opens_card(pid);
+        }
+        tree.card("active");
+        let driver = FakeDriver::default();
+        driver.answers(100.0, 20.0, &[(10, 60.0, 100), (11, 70.0, 200)]);
+        let snapshot = tree.sampler_asking(driver).sample(None);
+        // No more than the whole card.
+        assert_eq!(
+            row(&snapshot, "Emacs").card,
+            Some(CardUse {
+                busy: Some(100.0),
+                memory: Some(300),
+            })
+        );
     }
 
     #[test]

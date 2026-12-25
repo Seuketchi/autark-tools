@@ -17,6 +17,31 @@ pub struct Snapshot {
     pub battery: Option<Battery>,
     /// Your apps, busiest first.
     pub apps: Vec<App>,
+    /// The NVIDIA graphics card, on a computer that has one with its driver loaded.
+    #[serde(default)]
+    pub card: Option<Card>,
+}
+
+/// The graphics card. Asking a card that is powered down would wake it, so while it sleeps only `awake` is known.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Card {
+    pub awake: bool,
+    /// How busy it is, 0 to 100.
+    pub busy: Option<f64>,
+    /// Card memory, in bytes.
+    pub memory_used: Option<u64>,
+    pub memory_total: Option<u64>,
+    /// What it draws. It is part of `Snapshot::power`.
+    pub watts: Option<f64>,
+}
+
+/// What an app or a process that has the graphics card open does with it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct CardUse {
+    /// How busy it keeps the card, 0 to 100; 0 is open and idle. `None` when the card did not say.
+    pub busy: Option<f64>,
+    /// Its card memory, in bytes. `None` while the card sleeps.
+    pub memory: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -65,7 +90,8 @@ pub struct Rate {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Power {
     pub watts: f64,
-    /// `rapl` (the CPU package's own counter) or `battery` (the whole laptop, on battery).
+    /// `rapl` (the CPU package's own counter, with the graphics card's draw added where the card says it) or
+    /// `battery` (the whole laptop, on battery).
     pub source: String,
 }
 
@@ -103,9 +129,12 @@ pub struct App {
     /// Whether what the app reads and writes could not be read, so `disk` says nothing.
     #[serde(default)]
     pub disk_unknown: bool,
-    /// The app's share of `power`, by CPU time.
+    /// The app's share of `power`: the card's part by its use of the card, the rest by CPU time.
     pub watts: Option<f64>,
     pub processes: Vec<Process>,
+    /// `None` for an app that does not have the graphics card open.
+    #[serde(default)]
+    pub card: Option<CardUse>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -117,6 +146,12 @@ pub struct Process {
     /// When it started, in clock ticks since boot: with the pid, this tells a process from a later one.
     #[serde(default)]
     pub start: u64,
+    /// `None` for a process that does not have the graphics card open.
+    #[serde(default)]
+    pub card: Option<CardUse>,
+    /// Its share of `power`, worked out as its app's is.
+    #[serde(default)]
+    pub watts: Option<f64>,
 }
 
 /// The parts of the desktop that may run in a scope named like an app's: what Wayfire's `[autostart]` puts through
@@ -285,6 +320,10 @@ mod tests {
         assert_eq!(snapshot.apps[0].cgroups, Vec::<String>::new());
         assert!(!snapshot.apps[0].disk_unknown);
         assert_eq!(snapshot.apps[0].processes[0].start, 0);
+        assert_eq!(snapshot.apps[0].processes[0].watts, None);
+        assert_eq!(snapshot.card, None);
+        assert_eq!(snapshot.apps[0].card, None);
+        assert_eq!(snapshot.apps[0].processes[0].card, None);
     }
 
     fn scope(app: &str) -> String {

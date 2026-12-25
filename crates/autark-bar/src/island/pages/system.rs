@@ -188,6 +188,7 @@ pub fn readings(snapshot: &Snapshot, space: Option<Space>) -> Vec<Reading> {
             kind: Kind::Power,
             figure: format!("{:.1} W", power.watts),
             detail: match power.source.as_str() {
+                "rapl" if card_is_counted(snapshot) => "CPU and graphics card".to_owned(),
                 "rapl" => "CPU package".to_owned(),
                 "battery" => "Whole machine".to_owned(),
                 other => other.to_owned(),
@@ -197,6 +198,11 @@ pub fn readings(snapshot: &Snapshot, space: Option<Space>) -> Vec<Reading> {
         });
     }
     out
+}
+
+/// Whether the graphics card's draw is in the power figure: it is whenever the card says what it draws.
+fn card_is_counted(snapshot: &Snapshot) -> bool {
+    snapshot.card.as_ref().is_some_and(|card| card.watts.is_some())
 }
 
 /// The readings kept while the page is open, one list for each graph, oldest first.
@@ -335,7 +341,11 @@ pub fn rows(kind: Kind, snapshot: &Snapshot, space: Option<Space>) -> Vec<(Strin
             let mut rows = Vec::new();
             if let Some(power) = &snapshot.power {
                 rows.push(row("Draw", format!("{:.1} W", power.watts)));
-                rows.push(row("Measured at", power.source.clone()));
+                let source = match power.source.as_str() {
+                    "rapl" if card_is_counted(snapshot) => "rapl and graphics card",
+                    source => source,
+                };
+                rows.push(row("Measured at", source.to_owned()));
             }
             rows
         }
@@ -1045,6 +1055,7 @@ mod tests {
             power: None,
             battery: None,
             apps: Vec::new(),
+            card: None,
         }
     }
 
@@ -1168,6 +1179,31 @@ mod tests {
     }
 
     #[test]
+    fn power_that_has_the_cards_in_it_says_so() {
+        let mut s = snapshot();
+        s.power = Some(Power {
+            watts: 40.0,
+            source: "rapl".into(),
+        });
+        let said = |s: &Snapshot| {
+            let detail = reading(s, None, Kind::Power).unwrap().detail;
+            (detail, rows(Kind::Power, s, None)[1].1.clone())
+        };
+        s.card = Some(autark_common::stats::Card {
+            awake: true,
+            watts: Some(12.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            said(&s),
+            ("CPU and graphics card".into(), "rapl and graphics card".into())
+        );
+        // Asleep, or not saying what it draws, none of it is in the figure.
+        s.card = Some(autark_common::stats::Card::default());
+        assert_eq!(said(&s), ("CPU package".into(), "rapl".into()));
+    }
+
+    #[test]
     fn a_detail_has_its_rows() {
         let s = snapshot();
         let get = |kind| {
@@ -1228,6 +1264,8 @@ mod tests {
             cpu,
             memory,
             start: 0,
+            card: None,
+            watts: None,
         };
         let app = |name: &str, watts: Option<f64>, processes: Vec<Process>| App {
             name: name.to_owned(),

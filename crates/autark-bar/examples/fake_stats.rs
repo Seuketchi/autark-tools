@@ -84,6 +84,8 @@ fn reading(tick: u64, warm: bool) -> String {
         cpu,
         memory,
         start: 0,
+        card: None,
+        watts: None,
     };
     let app = |id: &str, name: &str, cpu: f64, memory: u64, watts: f64| App {
         id: id.into(),
@@ -141,6 +143,7 @@ fn reading(tick: u64, warm: bool) -> String {
             app("telegram", "Telegram", cpu * 0.03, GIB / 3, 0.3),
             app("mpv", "mpv", cpu * 0.02, GIB / 6, 0.2),
         ],
+        card: None,
     };
     serde_json::to_string(&snapshot).unwrap_or_default()
 }

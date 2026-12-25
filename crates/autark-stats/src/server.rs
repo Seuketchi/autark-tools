@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use autark_common::stats::Snapshot;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
 
@@ -12,6 +13,15 @@ use crate::power::Helper;
 use crate::sample::Sampler;
 
 pub const PATH: &str = "/org/autark/Stats1";
+
+/// A reading asked for by itself. When nobody else is `watched`, the graphics card is not kept hold of.
+pub fn one_reading(sampler: &mut Sampler, watts: Option<f64>, watched: bool) -> Snapshot {
+    let snapshot = sampler.sample(watts);
+    if !watched {
+        sampler.let_go();
+    }
+    snapshot
+}
 
 /// Watchers by unique bus name, with the interval each asked for in milliseconds.
 pub type Watchers = Arc<Mutex<HashMap<String, u32>>>;
@@ -67,7 +77,10 @@ impl Stats {
         }
         let watts = self.helper.watts().await;
         let sampler = self.sampler.clone();
-        let snapshot = blocking::unblock(move || sampler.lock().unwrap().sample(watts)).await;
+        let watched = !self.watchers.lock().unwrap().is_empty();
+        let snapshot =
+            blocking::unblock(move || one_reading(&mut sampler.lock().unwrap(), watts, watched))
+                .await;
         let json = serde_json::to_string(&snapshot).unwrap_or_default();
         *self.latest.lock().unwrap() = json.clone();
         json
