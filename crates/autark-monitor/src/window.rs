@@ -264,9 +264,9 @@ pub fn page_for_digit(digit: u32) -> Option<Page> {
     *SIDEBAR.get(digit.checked_sub(1)? as usize)?
 }
 
-/// Whether the laptop has a graphics card with a page of its own. No reading says so yet.
-pub fn has_card(_snapshot: Option<&Snapshot>) -> bool {
-    false
+/// Whether the laptop has a graphics card with a page of its own: its readings say something about one.
+pub fn has_card(snapshot: Option<&Snapshot>) -> bool {
+    snapshot.is_some_and(|s| s.card.is_some())
 }
 
 /// The page Alt and this digit go to: none for a page the sidebar leaves out.
@@ -480,6 +480,13 @@ mod shell {
         assert_eq!(page_for_key(3, None), None);
         assert_eq!(page_for_key(2, None), Some(Page::Memory));
         assert_eq!(page_for_key(4, Some(&laptop)), Some(Page::Energy));
+    }
+
+    #[test]
+    fn a_laptop_with_a_graphics_card_has_its_key() {
+        let mut laptop = reading(10.0);
+        laptop.card = Some(Default::default());
+        assert_eq!(page_for_key(3, Some(&laptop)), Some(Page::Card));
     }
 
     #[test]
