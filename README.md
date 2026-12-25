@@ -153,6 +153,7 @@ sources = "/var/cache/autark/sources"
 cache = "/var/cache/autark/pkgs"      # signed archives
 db = "/var/lib/autark/pkg"            # what's installed
 build_user = "autark-build"
+arch_user = "autark-arch"             # owns the private Arch root of binaries from Arch
 keep = 2                              # builds kept per package, for rollback
 imported = "/var/lib/autark/imported" # recipes imported from Arch Linux, apart from the hand-written ones
 arch_importer = "/usr/src/autark/scripts/arch-import.py"
@@ -171,7 +172,9 @@ autark-pkg publish out/ --key /path/to/usb/release/autark-release.key [names…]
 
 `publish` takes the newest cached build of each package (or of `names`), checks each against the keys it trusts, copies it to `out/`, signs the copy with the release key, and writes `index` (name, version, sha256, size, file) with `index.minisig`. Upload the folder's files to the repository. `--password-file` reads the key's password from a file instead of asking.
 
-A package with no recipe is imported from Arch Linux: `autark-pkg install htop` asks, then runs `scripts/arch-import.py` as the
+A command-line tool with no recipe comes as Arch Linux's signed binary: `autark-pkg install ffmpeg` asks, then installs it with Arch's own pacman, in bubblewrap, into a private root (`/var/lib/autark/arch`, owned by the `autark-arch` user), and puts a wrapper for each command in `/usr/bin`; the wrapper runs it through `autark-arch-run` as you, with your home folder, the working folder and the network. That root has one state: `install` and `upgrade` bring every Arch tool in it up to date. A package with services, setuid programs, kernel modules or drivers is refused, and a desktop app or a library is built from source as below. Once, first: create the user (`autark-pkg` prints the command) and run `autark-pkg install pacman`.
+
+Otherwise a package with no recipe is imported from Arch Linux: `autark-pkg install htop` asks, then runs `scripts/arch-import.py` as the
 `autark-build` user, which reads Arch's PKGBUILD, downloads and checks its sources, and writes a recipe (and ones for the runtime
 dependencies no recipe has) into `imported`; the build then goes on as for any recipe. `-y` skips the question, `--no-arch` turns
 it off, `arch <names>` imports without installing, and `refresh [names]` imports the current Arch recipes again, so `upgrade` sees
