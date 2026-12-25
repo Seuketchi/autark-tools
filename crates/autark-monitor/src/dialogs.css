@@ -1,0 +1,151 @@
+/* The Force quit and Quit apps windows. */
+
+window.force-quit {
+  color: @text;
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+window.force-quit:not(.frost) {
+  background-color: @surface;
+}
+
+/* Force quit */
+
+window.force-quit .head {
+  padding: 18px 20px 12px;
+}
+
+window.force-quit .title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.force-quit .note {
+  padding: 0;
+}
+
+window.force-quit list.apps {
+  padding: 4px 10px 10px;
+  background: none;
+  color: @text;
+}
+
+window.force-quit scrolledwindow {
+  background: none;
+}
+
+window.force-quit list.apps row {
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+
+window.force-quit list.apps row:selected {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.force-quit list.apps row:selected .flag {
+  background: none;
+  color: @on_accent;
+}
+
+window.force-quit .buttons {
+  padding: 12px 16px;
+  border-top: 1px solid alpha(@text, 0.08);
+}
+
+window.force-quit:not(.frost) .buttons {
+  background-color: @raised;
+}
+
+window.force-quit:not(.frost) .buttons button {
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid alpha(@text, 0.12);
+  border-radius: 8px;
+  background-color: @surface;
+}
+
+window.force-quit:not(.frost) .buttons button.destructive {
+  border: none;
+  background-color: @danger;
+  color: @on_danger;
+  font-weight: 500;
+}
+
+/* Quit apps: a list with a button on each row, not a list to pick from */
+
+window.quit-apps box.apps {
+  padding: 4px 10px 10px;
+}
+
+window.quit-apps .quit-row {
+  min-height: 42px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+
+window.quit-apps .quit-row:hover {
+  background-color: alpha(@text, 0.04);
+}
+
+window.quit-apps:not(.frost) .quit-row button {
+  min-height: 26px;
+  padding: 0 12px;
+  border: 1px solid alpha(@text, 0.12);
+  border-radius: 7px;
+  background-color: @surface;
+  font-size: 12px;
+}
+
+window.quit-apps .quit-row button:disabled {
+  opacity: 0.4;
+}
+
+window.quit-apps:not(.frost) .quit-row button.destructive {
+  border: none;
+  background-color: @danger;
+  color: @on_danger;
+}
+
+window.quit-apps .buttons button.destructive:disabled {
+  opacity: 0.4;
+}
+
+/* Frost */
+
+window.quit-apps.frost .quit-row button {
+  min-height: 24px;
+  font-size: 12px;
+}
+
+window.force-quit.frost .head .title {
+  font-weight: 700;
+  font-size: 13px;
+}
+
+window.force-quit.frost .head {
+  box-shadow: inset 0 -1px alpha(@text, 0.08);
+}
+
+window.quit-apps.frost .quit-row:hover {
+  background-color: @control;
+}
+
+/* The force quit dialog's buttons sit at its right, so the hairline above them is the list's, not theirs. */
+window.force-quit.frost .buttons {
+  border-top: none;
+}
+
+window.force-quit.frost scrolledwindow {
+  box-shadow: inset 0 -1px alpha(@text, 0.08);
+}
+
+/* The force quit list's picked row is filled with the accent, where the theme's ring cannot be seen: the keyboard's is
+   inset there, in the ink that reads on the fill. */
+window.force-quit.frost list.apps row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}

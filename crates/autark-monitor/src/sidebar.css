@@ -1,0 +1,37 @@
+/* The sidebar's pages. */
+
+window.activity .resources {
+  padding: 0 8px;
+}
+
+window.activity .resources button.resource {
+  min-height: 64px;
+  margin-bottom: 8px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+}
+
+window.activity .resource-name {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+window.activity .resources button.resource:hover .resource-name {
+  background-color: alpha(@text, 0.05);
+}
+
+window.activity .resources button.resource .resource-name.current {
+  background-color: @accent;
+}
+
+window.activity .resource-name.current label {
+  color: @on_accent;
+}
+
+.resource-name .figure {
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}

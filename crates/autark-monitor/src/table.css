@@ -1,0 +1,131 @@
+/* The app list and the ports list. */
+
+.columns {
+  min-height: 32px;
+  padding: 0 20px;
+  border-bottom: 1px solid alpha(@text, 0.08);
+}
+
+.columns label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: @text3;
+}
+
+.rows {
+  padding: 4px 8px;
+}
+
+.row {
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 8px;
+}
+
+.row:hover {
+  background-color: alpha(@text, 0.03);
+}
+
+window:not(.frost) .row.selected {
+  background-color: @accent_soft;
+}
+
+.row .name {
+  font-weight: 500;
+}
+
+.row.process {
+  min-height: 30px;
+  padding-left: 66px;
+}
+
+.row.process .name {
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  font-weight: 400;
+  color: @text2;
+}
+
+.row.process .number {
+  font-size: 12px;
+  color: @text2;
+}
+
+button.chevron {
+  min-width: 16px;
+  min-height: 16px;
+  color: @text3;
+  -gtk-icon-size: 12px;
+}
+
+button.chevron:disabled {
+  opacity: 0.25;
+}
+
+.number {
+  font-feature-settings: "tnum";
+}
+
+window:not(.frost) .stop-button {
+  min-height: 26px;
+  padding: 0 12px;
+  border: 1px solid alpha(@text, 0.12);
+  border-radius: 7px;
+  background-color: @surface;
+  font-size: 12px;
+}
+
+.stop-button:disabled {
+  opacity: 0.4;
+}
+
+/* Frost */
+
+window.activity.frost .columns {
+  padding: 0 calc(var(--space-4) + var(--space-2));
+}
+
+window.activity.frost .columns label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: @text2;
+}
+
+window.activity.frost .row:hover {
+  background-color: @control;
+}
+
+window.activity.frost .row.selected {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.activity.frost .row.selected label,
+window.activity.frost .row.selected button.chevron {
+  color: @on_accent;
+}
+
+window.activity.frost .row.selected .flag {
+  background: none;
+}
+
+window.activity.frost .row.selected .tile {
+  background-color: alpha(@on_accent, 0.2);
+}
+
+window.activity.frost button.chevron {
+  min-width: 20px;
+  min-height: 20px;
+  background: none;
+}
+
+window.activity.frost button.chevron:hover {
+  background-color: @control;
+}
+
+window.activity.frost .stop-button {
+  min-height: 24px;
+  font-size: 12px;
+}

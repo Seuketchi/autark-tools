@@ -13,6 +13,8 @@ pub enum Page {
     #[default]
     Processor,
     Memory,
+    /// The graphics card, on a laptop that has one.
+    Card,
     Energy,
     Disk,
     Network,
@@ -120,9 +122,10 @@ pub struct Order {
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::Processor,
         Page::Memory,
+        Page::Card,
         Page::Energy,
         Page::Disk,
         Page::Network,
@@ -133,11 +136,25 @@ impl Page {
         match self {
             Page::Processor => "Processor",
             Page::Memory => "Memory",
+            Page::Card => "Graphics card",
             Page::Energy => "Energy",
             Page::Disk => "Disk",
             Page::Network => "Network",
             Page::Ports => "Ports",
         }
+    }
+
+    /// The pages the sidebar lists, on a laptop with a graphics card or without one.
+    pub fn listed(card: bool) -> &'static [Page] {
+        const WITHOUT: [Page; 6] = [
+            Page::Processor,
+            Page::Memory,
+            Page::Energy,
+            Page::Disk,
+            Page::Network,
+            Page::Ports,
+        ];
+        if card { &Page::ALL } else { &WITHOUT }
     }
 
     /// The columns after the name. The first is the one the page is sorted by until a heading is clicked.
@@ -146,6 +163,8 @@ impl Page {
         match self {
             Page::Processor => &[Processor, Memory, Power, Processes],
             Page::Memory => &[Memory, Share, Processor, Processes],
+            // Its own come with the card's figures.
+            Page::Card => &[Processor, Memory],
             Page::Energy => &[Impact, Power, Processor, Memory],
             Page::Disk => &[Read, Written, Processor, Memory],
             Page::Network => &[Received, Sent],
@@ -267,6 +286,8 @@ pub fn figure(page: Page, snapshot: &Snapshot, ports: Option<usize>) -> String {
     match page {
         Page::Processor => format!("{:.0}%", snapshot.cpu.total),
         Page::Memory => format!("{:.1} GB", snapshot.memory.used as f64 / 1e9),
+        // Nothing until the readings say something about the card.
+        Page::Card => String::new(),
         Page::Energy => watts(snapshot.power.as_ref().map(|power| power.watts)),
         Page::Disk => rate((snapshot.disk.read + snapshot.disk.write) as f64),
         Page::Network => rate((snapshot.network.read + snapshot.network.write) as f64),
@@ -615,7 +636,7 @@ pub fn first_line(page: Page, snapshot: &Snapshot, picked: Option<&Pick>) -> Opt
                 line("Nothing is using much power".to_owned(), None)
             }
         }
-        Page::Network | Page::Ports => return None,
+        Page::Card | Page::Network | Page::Ports => return None,
     })
 }
 
@@ -747,7 +768,15 @@ mod tests {
         };
         assert_eq!(
             Page::ALL.map(Page::title),
-            ["Processor", "Memory", "Energy", "Disk", "Network", "Ports"]
+            [
+                "Processor",
+                "Memory",
+                "Graphics card",
+                "Energy",
+                "Disk",
+                "Network",
+                "Ports"
+            ]
         );
         assert_eq!(
             columns(Page::Processor),
@@ -790,7 +819,7 @@ mod tests {
         let laptop = laptop();
         assert_eq!(
             Page::ALL.map(|page| figure(page, &laptop, Some(4))),
-            ["92%", "21.4 GB", "36.0 W", "53 MB/s", "1.3 MB/s", "4"]
+            ["92%", "21.4 GB", "", "36.0 W", "53 MB/s", "1.3 MB/s", "4"]
         );
         assert_eq!(figure(Page::Ports, &laptop, None), "");
     }
