@@ -671,6 +671,7 @@ mod tests {
                 cpu: share * 12.0,
                 memory,
                 start: 7,
+                card: None,
             }],
             ..App::default()
         }
@@ -690,6 +691,7 @@ mod tests {
                 cpu: 68.0 * 12.0,
                 memory: 9 * GB,
                 start: 8,
+                card: None,
             },
             Process {
                 pid: 9_000_101,
@@ -697,6 +699,7 @@ mod tests {
                 cpu: 3.0 * 12.0,
                 memory: 600 * MB,
                 start: 7,
+                card: None,
             },
         ];
         let service = App {

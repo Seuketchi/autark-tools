@@ -1045,6 +1045,7 @@ mod tests {
             power: None,
             battery: None,
             apps: Vec::new(),
+            card: None,
         }
     }
 
@@ -1228,6 +1229,7 @@ mod tests {
             cpu,
             memory,
             start: 0,
+            card: None,
         };
         let app = |name: &str, watts: Option<f64>, processes: Vec<Process>| App {
             name: name.to_owned(),

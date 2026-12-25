@@ -663,6 +663,7 @@ dependencies = [
  "autark-common",
  "blocking",
  "futures-util",
+ "libloading",
  "rustix",
  "serde",
  "serde_json",

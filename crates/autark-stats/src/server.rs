@@ -67,7 +67,17 @@ impl Stats {
         }
         let watts = self.helper.watts().await;
         let sampler = self.sampler.clone();
-        let snapshot = blocking::unblock(move || sampler.lock().unwrap().sample(watts)).await;
+        let watched = !self.watchers.lock().unwrap().is_empty();
+        let snapshot = blocking::unblock(move || {
+            let mut sampler = sampler.lock().unwrap();
+            let snapshot = sampler.sample(watts);
+            // Nobody else is looking: don't keep hold of the graphics card.
+            if !watched {
+                sampler.let_go();
+            }
+            snapshot
+        })
+        .await;
         let json = serde_json::to_string(&snapshot).unwrap_or_default();
         *self.latest.lock().unwrap() = json.clone();
         json

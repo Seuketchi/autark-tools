@@ -3,6 +3,8 @@
 //! something is watching, so it costs nothing when no one looks.
 
 mod alerts;
+mod card;
+mod nvml;
 mod oom;
 mod power;
 mod psi;
@@ -81,7 +83,9 @@ async fn run() -> zbus::Result<()> {
         loop {
             let interval = watchers.lock().unwrap().values().min().copied();
             let Some(interval) = interval else {
-                // Nobody is looking: sleep until someone calls Watch.
+                // Nobody is looking: let go of the graphics card, and sleep until someone calls Watch.
+                let sampler = sampler.clone();
+                blocking::unblock(move || sampler.lock().unwrap().let_go()).await;
                 let _ = woken.recv().await;
                 continue;
             };

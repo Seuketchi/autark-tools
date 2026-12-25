@@ -78,6 +78,7 @@ fn process(pid: u32, name: &str, share: f64, memory: u64) -> Process {
         cpu: share * f64::from(CORES),
         memory,
         start: STARTED + u64::from(pid % 1000),
+        card: None,
     }
 }
 
@@ -325,6 +326,7 @@ fn sample(time: u64, past: Option<u64>) -> Snapshot {
             seconds_left: Some(48 * 60),
         }),
         apps,
+        card: None,
     }
 }
 

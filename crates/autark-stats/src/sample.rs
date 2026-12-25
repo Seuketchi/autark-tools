@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use autark_common::desktop;
 use autark_common::launch::parse_scope_name;
 use autark_common::stats::{
-    App, Battery, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot, is_desktop_program,
-    is_launched_app, part_name,
+    App, Battery, CardUse, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot,
+    is_desktop_program, is_launched_app, part_name,
 };
 
-use crate::{alerts, psi};
+use crate::{alerts, card, nvml, psi};
 
 /// `/proc` reports CPU time in these ticks on every architecture Autark runs on.
 const TICKS_PER_SECOND: f64 = 100.0;
@@ -82,6 +82,8 @@ pub struct Sampler {
     /// The same for programs of the login session, by the command of one of their processes: what was found, or when
     /// nothing was.
     programs: HashMap<String, Result<(String, String), Instant>>,
+    /// The graphics card.
+    card: card::Watch,
 }
 
 impl Sampler {
@@ -90,7 +92,15 @@ impl Sampler {
             .map(|meta| std::os::unix::fs::MetadataExt::uid(&meta))
             .unwrap_or(0);
         let pressure_file = psi::Kernel::open().map(|kernel| kernel.path().to_owned());
-        Self::reading("/proc".into(), "/sys".into(), pressure_file, uid, installed)
+        let card = card::Watch::new(Box::new(nvml::Nvml::default()), std::process::id());
+        Self::reading(
+            "/proc".into(),
+            "/sys".into(),
+            pressure_file,
+            uid,
+            installed,
+            card,
+        )
     }
 
     fn reading(
@@ -99,6 +109,7 @@ impl Sampler {
         pressure_file: Option<PathBuf>,
         uid: u32,
         desktop: Lookup,
+        card: card::Watch,
     ) -> Self {
         Self {
             proc,
@@ -110,7 +121,13 @@ impl Sampler {
             previous: None,
             names: HashMap::new(),
             programs: HashMap::new(),
+            card,
         }
+    }
+
+    /// Lets go of the graphics card, for when nobody is looking any more.
+    pub fn let_go(&mut self) {
+        self.card.let_go(&self.sys);
     }
 
     /// How long ago the last sample was taken.
@@ -230,6 +247,24 @@ impl Sampler {
                 }),
         };
 
+        let listed: Vec<(u32, u64)> = cgroups
+            .iter()
+            .flat_map(|cgroup| &cgroup.processes)
+            .map(|process| (process.pid, process.start))
+            .collect();
+        let graphics = self.card.read(&self.proc, &self.sys, at, &listed);
+        let card_watts = graphics
+            .as_ref()
+            .and_then(|graphics| graphics.card.watts)
+            .unwrap_or(0.0);
+        // The battery's draw has the card's in it; what is measured at the processor does not.
+        let power = power.map(|mut power| {
+            if power.source != "battery" {
+                power.watts += card_watts;
+            }
+            power
+        });
+
         // A process that ends and is waited for has all it ever did added to its parent's disk counts, most of
         // which was counted here as its own.
         let (reaped, mut counted) = match &previous {
@@ -245,7 +280,20 @@ impl Sampler {
             let mut ticks = 0;
             let mut disk: Option<Rate> = None;
             let mut processes = Vec::new();
+            let mut used = None;
+            // Its share of what keeps the card busy.
+            let mut of_card = 0.0;
             for process in cgroup.processes {
+                let on_card = graphics
+                    .as_ref()
+                    .and_then(|graphics| graphics.users.get(&process.pid).copied());
+                used = together(used, on_card);
+                if let Some(graphics) = &graphics
+                    && graphics.busy_in_all > 0.0
+                {
+                    let busy = on_card.and_then(|used| used.busy).unwrap_or(0.0);
+                    of_card += busy / graphics.busy_in_all;
+                }
                 let then = previous
                     .as_ref()
                     .and_then(|previous| previous.processes.get(&process.pid))
@@ -281,6 +329,7 @@ impl Sampler {
                     },
                     memory: process.rss,
                     start: process.start,
+                    card: on_card,
                 });
             }
             processes.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
@@ -312,8 +361,12 @@ impl Sampler {
                 watts: power
                     .as_ref()
                     .filter(|_| busy_usec > 0.0)
-                    .map(|power| power.watts * (usage as f64 / busy_usec).min(1.0)),
+                    .map(|power| {
+                        let by_time = (power.watts - card_watts).max(0.0);
+                        by_time * (usage as f64 / busy_usec).min(1.0) + card_watts * of_card
+                    }),
                 processes,
+                card: used,
             };
             add_app(&mut apps, app);
         }
@@ -343,6 +396,7 @@ impl Sampler {
             power,
             battery,
             apps,
+            card: graphics.map(|graphics| graphics.card),
         }
     }
 
@@ -670,8 +724,26 @@ fn add_app(apps: &mut Vec<App>, app: App) {
                 (a, b) => a.or(b),
             };
             other.processes.extend(app.processes);
+            other.card = together(other.card, app.card);
         }
         None => apps.push(app),
+    }
+}
+
+/// Two uses of the card as one app's: no more of it than there is.
+fn together(a: Option<CardUse>, b: Option<CardUse>) -> Option<CardUse> {
+    fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        }
+    }
+    match (a, b) {
+        (Some(a), Some(b)) => Some(CardUse {
+            busy: sum(a.busy, b.busy).map(|busy| busy.min(100.0)),
+            memory: sum(a.memory, b.memory),
+        }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -1041,6 +1113,7 @@ fn battery(sys: &Path) -> Option<Battery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::card::fake::{self, FakeDriver};
 
     #[test]
     fn stat() {
@@ -1217,13 +1290,40 @@ mod tests {
         }
 
         fn sampler(&self) -> Sampler {
+            self.sampler_asking(FakeDriver::default())
+        }
+
+        fn sampler_asking(&self, driver: FakeDriver) -> Sampler {
             Sampler::reading(
                 self.root.join("proc"),
                 self.root.join("sys"),
                 Some(self.root.join("proc/pressure/memory")),
                 UID,
                 made_up,
+                card::Watch::new(Box::new(driver), u32::MAX),
             )
+        }
+
+        /// The graphics card, with this runtime power state.
+        fn card(&self, status: &str) {
+            fake::card(&self.root.join("sys"), status);
+        }
+
+        fn opens_card(&self, pid: u32) {
+            fake::opens(&self.root.join("proc"), pid, "/dev/nvidia0");
+        }
+
+        /// The CPU time all cores have been busy, in ticks.
+        fn busy(&self, ticks: u64) {
+            self.put("proc/stat", &format!("cpu  {ticks} 0 0 1000 0 0 0 0 0 0\n"));
+        }
+
+        /// The CPU time of the cgroup `unit`, in microseconds.
+        fn usage(&self, unit: &str, micros: u64) {
+            self.put(
+                &format!("sys/fs/cgroup/{PREFIX}/{unit}/cpu.stat"),
+                &format!("usage_usec {micros}\n"),
+            );
         }
     }
 
@@ -1621,6 +1721,124 @@ mod tests {
         // Pids can be reused while we read.
         let groups = split_trees(&[(5, 6, "a"), (6, 5, "b"), (7, 7, "c")]);
         assert_eq!(groups.iter().map(|(_, pids)| pids.len()).sum::<usize>(), 3);
+    }
+
+    /// Kiln and Files with the card open, one at work three times as hard as the other; and Emacs without it.
+    fn with_a_card(tree: &Tree) -> FakeDriver {
+        let driver = FakeDriver::default();
+        for (app, pids) in [
+            ("kiln", &[10, 11][..]),
+            ("autark-files", &[20]),
+            ("emacs", &[30]),
+        ] {
+            let unit = format!("{APPS}/app-autark-{}-0a1b2c3d.scope", app.replace('-', "\\x2d"));
+            tree.cgroup(&unit, pids);
+            tree.usage(&unit, 0);
+            for &pid in pids {
+                tree.process(pid, 1, app, 0);
+            }
+        }
+        tree.busy(0);
+        tree.opens_card(10);
+        tree.opens_card(20);
+        tree.card("active");
+        driver.answers(72.0, 12.0, &[(10, 30.0, 2_100), (20, 10.0, 300)]);
+        driver
+    }
+
+    #[test]
+    fn an_app_says_what_it_does_with_the_card() {
+        let tree = Tree::new("card");
+        let snapshot = tree.sampler_asking(with_a_card(&tree)).sample(None);
+        let card = snapshot.card.as_ref().expect("a card");
+        assert_eq!((card.awake, card.busy, card.watts), (true, Some(72.0), Some(12.0)));
+        let used = |busy, memory| {
+            Some(CardUse {
+                busy: Some(busy),
+                memory: Some(memory),
+            })
+        };
+        let kiln = row(&snapshot, "Kiln");
+        assert_eq!(kiln.card, used(30.0, 2_100));
+        let process = |pid| kiln.processes.iter().find(|p| p.pid == pid).unwrap().card;
+        assert_eq!((process(10), process(11)), (used(30.0, 2_100), None));
+        assert_eq!(row(&snapshot, "Files").card, used(10.0, 300));
+        assert_eq!(row(&snapshot, "Emacs").card, None);
+    }
+
+    #[test]
+    fn the_cards_power_goes_by_use_of_the_card_and_the_rest_by_processor_time() {
+        // Measured at the processor, which leaves the card out; and at the battery, which has it in.
+        for (helper, battery) in [(Some(24.0), None), (None, Some("36000000"))] {
+            let tree = Tree::new("watts");
+            let mut sampler = tree.sampler_asking(with_a_card(&tree));
+            if let Some(draw) = battery {
+                let supply = "sys/class/power_supply/BAT0";
+                tree.put(&format!("{supply}/type"), "Battery\n");
+                tree.put(&format!("{supply}/status"), "Discharging\n");
+                tree.put(&format!("{supply}/capacity"), "58\n");
+                tree.put(&format!("{supply}/power_now"), draw);
+            }
+            let start = Instant::now();
+            sampler.sample_at(start, helper);
+            tree.busy(200);
+            for (unit, micros) in [("kiln", 500_000), ("emacs", 1_500_000)] {
+                tree.usage(&format!("{APPS}/app-autark-{unit}-0a1b2c3d.scope"), micros);
+            }
+            let snapshot = sampler.sample_at(start + SECOND, helper);
+            assert_eq!(snapshot.power.as_ref().unwrap().watts, 36.0, "{helper:?}");
+            // A quarter of the processor's 24 W and three quarters of the card's 12; then the other way round.
+            assert_eq!(row(&snapshot, "Kiln").watts, Some(6.0 + 9.0), "{helper:?}");
+            assert_eq!(row(&snapshot, "Emacs").watts, Some(18.0), "{helper:?}");
+            assert_eq!(row(&snapshot, "Files").watts, Some(3.0), "{helper:?}");
+        }
+    }
+
+    #[test]
+    fn a_sleeping_card_adds_no_power() {
+        let tree = Tree::new("card-asleep");
+        let driver = with_a_card(&tree);
+        tree.card("suspended");
+        let mut sampler = tree.sampler_asking(driver.clone());
+        let start = Instant::now();
+        sampler.sample_at(start, Some(24.0));
+        tree.busy(200);
+        let snapshot = sampler.sample_at(start + SECOND, Some(24.0));
+        assert_eq!(snapshot.power.as_ref().unwrap().watts, 24.0);
+        assert!(!snapshot.card.as_ref().unwrap().awake);
+        let idle = Some(CardUse {
+            busy: Some(0.0),
+            memory: None,
+        });
+        assert_eq!(row(&snapshot, "Kiln").card, idle);
+        assert_eq!(driver.calls(), (0, 0));
+    }
+
+    #[test]
+    fn an_app_in_two_cgroups_uses_the_card_in_both() {
+        let tree = Tree::new("card-merged");
+        let one = format!("{APPS}/app-gnome-emacs-42.scope");
+        let two = format!("{APPS}/app-autark-emacs-0a1b2c3d.scope");
+        tree.cgroup(&one, &[10]);
+        tree.process(10, 1, "emacs", 0);
+        tree.cgroup(&two, &[11, 12]);
+        tree.process(11, 1, "emacs", 0);
+        tree.process(12, 1, "emacs", 0);
+        for pid in [10, 11, 12] {
+            tree.opens_card(pid);
+        }
+        tree.card("active");
+        let driver = FakeDriver::default();
+        driver.answers(100.0, 20.0, &[(10, 60.0, 100), (11, 70.0, 200)]);
+        let snapshot = tree.sampler_asking(driver).sample(None);
+        // No more than the whole card.
+        assert_eq!(
+            row(&snapshot, "Emacs").card,
+            Some(CardUse {
+                busy: Some(100.0),
+                memory: Some(300),
+            })
+        );
     }
 
     #[test]
