@@ -1288,6 +1288,13 @@ mod tests {
 
         // Several files, with file types and the app's own questions.
         let win = show("Open", open(Some(&dir), false, false));
+        // A dialog, not one of Files' glass windows.
+        assert!(!win.window.has_css_class("app-pane"));
+        assert!(
+            !all(win.window.upcast_ref())
+                .iter()
+                .any(|widget| widget.has_css_class("app-sheet"))
+        );
         let pane = win
             .info
             .root

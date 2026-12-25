@@ -60,7 +60,25 @@ text = "Notes for {date} at {time}\n\nQuoted: {clipboard}"
   opening, the file walk runs only for a typed name and is cancelled when the name changes or the launcher hides, and what it
   found is dropped.
 
-## 4. Where we differ on purpose
+## 4. Under Frost: the field is the Island
+
+Linen keeps its panel. Under Frost the launcher takes the Island's place (`docs/design/macos-look.md`):
+
+- **The field** is a solid black capsule, 640 x 56 with a 28 px corner, centred, 4 px from the top of the screen and over
+  the bar. It holds the search sign and what is typed, in white, with a mint caret. It grows from the Island at rest
+  (72 x 24) as it opens and shrinks back as it closes, on the shell's springs; with reduced motion it jumps. The surface is
+  sized once, so nothing is resized while it grows.
+- **The Island** is asked for quiet as the launcher opens (`org.autark.Island1.Quiet`), so that no card, strip or banner
+  shows round the field, and let go once the field has gone. It also lets go if the launcher leaves the bus. With no bar
+  running there is nothing to ask.
+- **The results** are a pane of glass 8 px under the field and as wide, there only when there is something to list: an
+  empty field is the capsule alone. Each result is one line, its detail at the right, and the selected one has its
+  **Enter** box. Copy, paste, switch and "again" are still named where Enter does that instead.
+- **All apps** is at the foot of the panel, beside the hints. With nothing typed there is no panel: **Down** in the empty
+  field opens it, as `autark-launcher --apps` does.
+- **Words on the glass are the main ink**, quieter by size and weight, so that they read over any wallpaper.
+
+## 5. Where we differ on purpose
 
 - **Typed-trigger expansion is left out.** Wayland has no way to watch what is typed in another app without an input method.
 - **Pasting needs `wtype`.** No Wayland protocol lets a launcher press keys in another window without a virtual keyboard, and

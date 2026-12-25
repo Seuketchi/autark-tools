@@ -74,6 +74,7 @@ impl Window {
             .build();
         window.add_css_class("archive");
         autark_common::app::adopt(&window);
+        window.add_css_class("app-pane");
 
         let top = autark_common::app::Header::new("")
             .subtitle("")
@@ -218,6 +219,8 @@ impl Window {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.add_css_class("app-content");
+        content.add_css_class("app-sheet");
+        content.set_overflow(gtk::Overflow::Hidden);
         content.append(&empty);
         content.append(&scroller);
         content.append(&bottom);
@@ -652,5 +655,41 @@ mod tests {
             .expect("a Frost header rule");
         let body = &css[at..css[at..].find('}').map(|end| at + end).unwrap()];
         assert!(body.contains("padding-left: var(--space-4);"), "{body}");
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Archive.PaneTest", include_str!("archive.css"));
+        let win = Window::new(&app);
+        win.window.present();
+        win.info.set_text("2 files");
+        win.info.set_visible(true);
+        check::spin();
+        let palette = autark_common::theme::look().palette.clone();
+        let header = check::find(&win.window, "app-header");
+        check::pane(
+            &win.window,
+            &[win.empty.upcast_ref(), win.status.upcast_ref()],
+            &[&header],
+            &palette.surface,
+        );
+        assert!(check::inks(&win.window).contains(&"2 files".to_owned()));
+
+        win.empty.set_visible(false);
+        win.list.set_visible(true);
+        win.model
+            .append(&["a.txt", "1", "0", "today", ""].join(&SEPARATOR.to_string()));
+        check::spin();
+        win.selection.select_item(0, true);
+        check::ringed(&win.window, &win.list.first_child().expect("a row"));
     }
 }

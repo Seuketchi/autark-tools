@@ -23,7 +23,7 @@ window.launcher {
   padding: 0 20px;
 }
 
-.search-icon {
+.header .search-icon {
   color: @text2;
 }
 
@@ -183,40 +183,54 @@ window.launcher {
   color: @destructive_bg_color;
 }
 
-/* Frost: the launcher as Spotlight. Linen never has the `frost` class, so none of this reaches it. The backdrop is
-   clear, so the screen is neither dimmed nor blurred; the panel's glass fill lets the compositor's blur of what is
-   behind it show through. An empty field is the field alone, a capsule; typing grows the results below it, in the
-   same glass. Where the panel sits (about 22 % down the screen) is set in code, from the screen's height. */
+/* Frost: the launcher as the Island. Linen never has the `frost` class, so none of this reaches it. The backdrop is
+   clear, so the screen is neither dimmed nor blurred. The field is the black capsule the window draws itself (see
+   capsule.rs), so its words are white by day and by night. The results are a pane of glass 8 px under it, whose fill
+   lets the compositor's blur show through; words on it are the main ink, quieter by size and weight. */
 
 .frost .backdrop {
   background-color: transparent;
 }
 
 .frost .dialog {
-  min-width: 680px;
+  min-width: 640px;
   margin-top: 0;
-  background-color: @glass;
+  background: none;
   border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.frost .panel {
+  margin-top: 8px;
+  background-color: @glass;
   border-radius: var(--radius-panel);
   box-shadow: inset 0 1px 0 @glass_edge, 0 0 0 1px @glass_line, var(--shadow-panel);
 }
 
-.frost .dialog.field-only {
-  border-radius: var(--radius-capsule);
+/* The capsule is drawn black already; said here too, so that what is on it is checked against black. */
+.frost .header {
+  min-height: 56px;
+  padding: 0 22px;
+  background-color: black;
 }
 
-.frost .header {
-  min-height: 52px;
-  padding: 0 18px;
+.frost .header .search-icon {
+  color: white;
 }
 
 .frost .header entry {
+  color: white;
   font-size: 22px;
 }
 
+.frost .header entry text {
+  caret-color: @island_accent;
+}
+
 .frost .header entry text placeholder {
-  opacity: 1;
-  color: @text2;
+  opacity: 0.65;
+  color: white;
 }
 
 .frost .browse {
@@ -224,6 +238,7 @@ window.launcher {
   border-radius: var(--radius-capsule);
   background: none;
   box-shadow: none;
+  color: @text;
 }
 
 .frost .browse:hover,
@@ -235,10 +250,11 @@ window.launcher {
   border-color: transparent;
   border-radius: var(--radius-control);
   background-color: @control;
+  color: @text;
 }
 
 .frost .chips {
-  padding: 0 18px 10px;
+  padding: 10px 10px 0;
 }
 
 .frost button.chip {
@@ -258,20 +274,25 @@ window.launcher {
 }
 
 .frost .results {
-  padding: 6px 8px 8px;
-  border-top-color: alpha(@text, 0.08);
+  padding: 6px 8px 10px;
+  border-top: none;
 }
 
 .frost .group {
   padding: 8px 10px 4px;
-  color: @text2;
-  letter-spacing: 0.06em;
+  color: @text;
+  font-size: 12px;
+  letter-spacing: 0;
 }
 
 .frost .row {
-  min-height: 44px;
+  min-height: 40px;
   padding: 0 10px;
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-sheet);
+}
+
+.frost .row .detail {
+  color: @text;
 }
 
 .frost .row.selected {
@@ -284,7 +305,17 @@ window.launcher {
   color: @on_accent;
 }
 
+/* The Enter box. */
+.frost .row .open {
+  padding: 1px 6px;
+  border: 1px solid alpha(@on_accent, 0.7);
+  border-radius: var(--radius-control);
+  font-family: inherit;
+}
+
 .frost .glyph {
+  min-width: 28px;
+  min-height: 28px;
   border-radius: var(--radius-control);
   background-color: @control;
 }
@@ -294,17 +325,18 @@ window.launcher {
 }
 
 .frost .empty {
-  color: @text2;
+  color: @text;
 }
 
 .frost .footer {
   padding: 8px 18px;
   border-top-color: alpha(@text, 0.08);
+  color: @text;
   font-size: 11px;
 }
 
 .frost .apps {
-  border-top-color: alpha(@text, 0.08);
+  border-top: none;
 }
 
 .frost .app-grid flowboxchild {
@@ -319,4 +351,12 @@ window.launcher {
 .frost .app-grid flowboxchild:focus {
   background-color: @accent;
   color: @on_accent;
+}
+
+/* The warning's red does not read as words on the glass: it is their fill. */
+.frost .app-tile.untrusted .app-box {
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  background-color: @destructive_bg_color;
+  color: @on_danger;
 }

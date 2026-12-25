@@ -12,6 +12,9 @@
 //! autark-clock pomodoro next | cancel             autark-clock stopwatch start | stop | reset
 //! ```
 
+#[cfg(test)]
+#[path = "../../autark-common/testing/pane_check.rs"]
+mod pane_check;
 mod schedule;
 mod state;
 mod window;

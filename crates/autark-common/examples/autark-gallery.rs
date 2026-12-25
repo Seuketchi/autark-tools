@@ -4,7 +4,8 @@
 //! a media HUD on black and a card of fields (an entry, a dropdown, a notes field).
 //!
 //! `--popover` opens the popover once the window is up, `--alert` an alert, `--dropdown` the dropdown's list, so a
-//! shot can show them.
+//! shot can show them. `--pane` makes the window one pane of glass (`app-pane`) with its content on a sheet
+//! (`app-sheet`): `ARGS=--pane tests/look/shoot.sh gallery light`.
 
 use autark_common::app::{self, Header};
 use gtk::prelude::*;
@@ -48,6 +49,7 @@ fn main() -> gtk::glib::ExitCode {
             .collect();
         build(
             application,
+            words.iter().any(|word| word == "--pane"),
             words.iter().any(|word| word == "--popover"),
             words.iter().any(|word| word == "--alert"),
             words.iter().any(|word| word == "--dropdown"),
@@ -239,6 +241,7 @@ fn fields() -> (gtk::Box, gtk::DropDown) {
 
 fn build(
     application: &gtk::Application,
+    one_pane: bool,
     open_popover: bool,
     open_alert: bool,
     open_dropdown: bool,
@@ -286,7 +289,12 @@ fn build(
     pane.append(&left);
     pane.append(&right);
 
-    pane.add_css_class("app-content");
+    if one_pane {
+        window.add_css_class("app-pane");
+        pane.add_css_class("app-sheet");
+    } else {
+        pane.add_css_class("app-content");
+    }
     pane.set_hexpand(true);
     let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     main.append(&sidebar());

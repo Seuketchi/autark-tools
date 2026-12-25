@@ -31,6 +31,9 @@ The page reads the file itself, in a few lines, because the bar has no TOML crat
 
 ## 3. Interactions
 
+- **A plain timer opens on a face**, a small card (352 wide) with the time left, pause or resume, stop and the icons of the
+  other pages. A click on the clock at its left opens the whole page, with the tabs; Escape goes back to the face, and the
+  page shows the face again the next time it opens. The setups, a Pomodoro and the stopwatch have no face.
 - **Tabs** at the top choose the mode. The page opens on what is running (a Pomodoro, else a timer, else a stopwatch that
   runs), and otherwise on the mode it was left on.
 - **Timer setup:** the amount ("25 min", "1 h 05") with Start, and the ruler under it: drag it, scroll over it (one
@@ -43,7 +46,7 @@ The page reads the file itself, in a few lines, because the bar has no TOML crat
 - **The Pomodoro's order:** focus, a short break, focus, ... and a long break after every Nth session. The run ends after
   the last focus session, with no break after it.
 - **Stopwatch:** a big reading, Start/Stop and Reset.
-- **The sign in the closed Island:** the time left as `12m` (a minute at a time) or `45s` (a second at a time under a
+- **The sign in the closed Island** (at its right end, the icon last): the time left as `12m` (a minute at a time) or `45s` (a second at a time under a
   minute) with an alarm icon, a pause icon while paused, or a running stopwatch's reading the same way. A timer that runs
   out gives a notice in the strip.
 - **No ticking for nothing.** With the page open and something running, one tick a second; with the Island closed, one
