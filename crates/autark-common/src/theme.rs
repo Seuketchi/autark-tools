@@ -2502,6 +2502,18 @@ windowcontrols:not(.autark-controls) button.close:hover {
                         }
                         check("on_accent on accent", &p.on_accent, &p.accent);
                         check("on_danger on danger", &p.on_danger, &p.danger);
+                        // A question's buttons rest on `track` and go a tenth toward the ink under the pointer
+                        // (app.css).
+                        for (ground_name, ground) in [
+                            ("ground", &p.ground),
+                            ("surface", &p.surface),
+                            ("raised", &p.raised),
+                        ] {
+                            let rest = over(&p.track, ground);
+                            let hover = mix(&p.text, &rest, 0.1);
+                            check(&format!("text on track over {ground_name}"), &p.text, &rest);
+                            check(&format!("text on a hovered track over {ground_name}"), &p.text, &hover);
+                        }
                         // A button's fill is translucent (Linen, Frost light) or opaque (Frost dark): what the
                         // text sits on is the fill over each ground. Text on a button is text, text2 or danger
                         // (.destructive); text3 is the placeholder in a field, which has the resting fill.
