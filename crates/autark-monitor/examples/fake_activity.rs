@@ -1,90 +1,336 @@
-//! A stand-in for `autark-stats`' `org.autark.Stats1` for the look harness's shots of Activity: `fake_activity --private-bus`
-//! serves six apps and one part of the desktop, whose processes have pids no machine has (above `pid_max`), so a Quit
-//! or a Stop in a shot, by hand or by a script, reaches nothing real. It pairs with `tests/look/prep/ports.sh`, whose
-//! made-up `/proc` tree (`AUTARK_PROC_ROOT`) holds the same pids. It refuses the live session's bus, where the real
-//! service owns the name.
+//! A stand-in for `autark-stats`' `org.autark.Stats1` for the look harness's shots of Activity: `fake_activity
+//! --private-bus` serves the design's sample laptop (`words.md`, "Sample data for the frames"), all of it made up. The
+//! processes have pids no machine has (above `pid_max`), so a Quit or a Stop in a shot, by hand or by a script, reaches
+//! nothing real. It pairs with `tests/look/prep/activity.sh`, whose made-up `/proc` and cgroup trees hold the same pids.
+//! It refuses the live session's bus, where the real service owns the name.
+//!
+//! Once watched, it sends fourteen minutes of past readings at once, so the graphs are full and Kiln has been busy
+//! that long; then the sample reading comes once a second. With `stale` it gives the name up after a few of those, as a
+//! service that stopped does; with `waiting` it never sends anything.
 
-use autark_common::stats::{App, Cpu, Memory, Process, Rate, Snapshot};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use autark_common::stats::{App, Battery, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot};
 use zbus::object_server::SignalEmitter;
 
-const GIB: u64 = 1 << 30;
+const NAME: &str = "org.autark.Stats1";
 const PATH: &str = "/org/autark/Stats1";
+const CORES: u32 = 12;
+const MB: u64 = 1_000_000;
+const PAST: u64 = 841;
+/// Kiln started at 2:06 PM, in ticks since a boot at midnight; `activity.sh` writes the same.
+const STARTED: u64 = 5_076_000;
 
-struct Control;
+struct Control {
+    watched: AtomicBool,
+}
 
 #[zbus::interface(name = "org.autark.Stats1")]
 impl Control {
-    fn watch(&self, _interval_ms: u32) {}
-    fn unwatch(&self) {}
-    fn snapshot(&self) -> String {
-        reading()
+    /// Only notes that someone watches: a client reads nothing until it has this answer, so readings sent before
+    /// it would fill its queue and the answer would never be read.
+    fn watch(&self, _interval_ms: u32) {
+        self.watched.store(true, Ordering::SeqCst);
     }
+
+    fn unwatch(&self) {}
+
+    fn snapshot(&self) -> String {
+        json(&sample(now(), None))
+    }
+
     #[zbus(signal)]
     async fn updated(emitter: &SignalEmitter<'_>, snapshot: &str) -> zbus::Result<()>;
 }
 
-fn reading() -> String {
-    let app = |id: &str, name: &str, pids: &[u32], cpu: f64, memory: u64| App {
-        id: format!("/user.slice/user-1000.slice/user@1000.service/app.slice/app-{id}-1.scope"),
-        name: name.into(),
-        desktop_id: None,
-        cpu,
-        memory,
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+fn json(snapshot: &Snapshot) -> String {
+    serde_json::to_string(snapshot).unwrap_or_default()
+}
+
+/// What one row of the sample uses in all; `share` is of the whole laptop, in percent.
+struct Uses {
+    share: f64,
+    memory: u64,
+    watts: f64,
+    disk: Rate,
+}
+
+fn uses(share: f64, memory: u64, watts: f64) -> Uses {
+    Uses {
+        share,
+        memory: memory * MB,
+        watts,
         disk: Rate::default(),
-        watts: None,
-        processes: pids
-            .iter()
-            .map(|pid| Process {
-                pid: *pid,
-                name: name.to_lowercase(),
-                cpu: cpu / pids.len() as f64,
-                memory: memory / pids.len() as u64,
-            })
-            .collect(),
+    }
+}
+
+fn process(pid: u32, name: &str, share: f64, memory: u64) -> Process {
+    Process {
+        pid,
+        name: name.to_owned(),
+        cpu: share * f64::from(CORES),
+        memory,
+        start: STARTED + u64::from(pid % 1000),
+    }
+}
+
+/// `count` processes from `first` on, the first named `name` and the rest `helper`, sharing what the app uses.
+fn evenly(first: u32, count: u32, name: &str, helper: &str, uses: &Uses) -> Vec<Process> {
+    (0..count)
+        .map(|n| {
+            process(
+                first + n,
+                if n == 0 { name } else { helper },
+                uses.share / f64::from(count),
+                uses.memory / u64::from(count),
+            )
+        })
+        .collect()
+}
+
+fn unit(below: &str) -> String {
+    format!("user.slice/user-1000.slice/user@1000.service/{below}")
+}
+
+fn launched(name: &str, id: &str, uses: Uses, processes: Vec<Process>) -> App {
+    let cgroup = unit(&format!("app.slice/app-autark-{id}-1a2b3c4d.scope"));
+    App {
+        cgroups: vec![cgroup.clone()],
+        desktop_id: Some(format!("{}.desktop", id.replace("\\x2d", "-"))),
+        ..app(cgroup, name, uses, processes)
+    }
+}
+
+fn service(name: &str, cgroup: String, uses: Uses, processes: Vec<Process>) -> App {
+    App {
+        cgroups: vec![cgroup.clone()],
+        ..app(cgroup, name, uses, processes)
+    }
+}
+
+fn app(id: String, name: &str, uses: Uses, processes: Vec<Process>) -> App {
+    App {
+        id,
+        name: name.to_owned(),
+        cpu: uses.share * f64::from(CORES),
+        memory: uses.memory,
+        disk: uses.disk,
+        watts: Some(uses.watts),
+        processes,
+        ..App::default()
+    }
+}
+
+/// The seven apps, then what is folded into Background: 214 processes in all.
+fn apps() -> Vec<App> {
+    let mut kiln = uses(71.0, 9_600, 24.0);
+    kiln.disk = Rate {
+        read: 42 * MB,
+        write: 8 * MB,
     };
-    let snapshot = Snapshot {
-        time: 0,
+    let mut workers = vec![process(9_004_101, "kiln", 3.0, 600 * MB)];
+    for (pid, share) in (9_004_117..).zip([14.0, 14.0, 14.0, 13.0, 13.0]) {
+        workers.push(process(pid, "kiln-worker", share, 1_800 * MB));
+    }
+    let mut apps = vec![launched("Kiln", "kiln", kiln, workers)];
+    for (name, id, first, count, comm, helper, figures) in [
+        (
+            "Lantern",
+            "lantern",
+            9_005_201,
+            22,
+            "lantern",
+            "lantern-tab",
+            uses(8.0, 5_400, 3.1),
+        ),
+        (
+            "Terminal",
+            "autark\\x2dterminal",
+            9_006_301,
+            14,
+            "autark-terminal",
+            "zsh",
+            uses(6.0, 2_100, 2.0),
+        ),
+        (
+            "Chorus",
+            "chorus",
+            9_007_401,
+            9,
+            "chorus",
+            "chorus-helper",
+            uses(2.0, 1_200, 0.7),
+        ),
+        (
+            "Tideline",
+            "tideline",
+            9_008_501,
+            3,
+            "tideline",
+            "tideline-io",
+            uses(1.0, 400, 0.3),
+        ),
+        (
+            "Files",
+            "autark\\x2dfiles",
+            9_009_601,
+            1,
+            "autark-files",
+            "",
+            uses(1.0, 300, 0.3),
+        ),
+        (
+            "Notes",
+            "autark\\x2dnotes",
+            9_010_701,
+            1,
+            "autark-notes",
+            "",
+            uses(0.0, 200, 0.1),
+        ),
+    ] {
+        let processes = evenly(first, count, comm, helper, &figures);
+        apps.push(launched(name, id, figures, processes));
+    }
+
+    // Background: 158 processes, 3% of the processor, 2.2 GB, 1.1 W, 2 MB/s read and 1 MB/s written.
+    let mut container = uses(1.0, 600, 0.4);
+    container.disk = Rate {
+        read: 2 * MB,
+        write: MB,
+    };
+    let processes = evenly(9_011_001, 12, "postgres", "postgres", &container);
+    let id = format!("user.slice/docker-4f2a9c{}.scope", "0".repeat(58));
+    apps.push(service("Container 4f2a9c", unit(&id), container, processes));
+    let parts = [
+        ("Menu bar", "autark-bar"),
+        ("Dock", "autark-dock"),
+        ("Launcher", "autark-launcher"),
+        ("Notifications", "autark-notifyd"),
+        ("Lock screen", "autark-lock"),
+        ("Wallpaper", "autark-wallpaper"),
+        ("Night light", "autark-nightlight"),
+        ("Displays", "autark-displays"),
+        ("Power", "autark-power"),
+        ("System readings", "autark-stats"),
+        ("Keyring", "oo7-daemon"),
+        ("SSH keys", "ssh-agent"),
+    ];
+    for (pid, (name, id)) in (9_012_001..).zip(parts) {
+        let figures = uses(0.0, 50, 0.025);
+        let processes = vec![process(pid, name, 0.0, figures.memory)];
+        apps.push(service(
+            name,
+            unit(&format!("app.slice/{id}.service")),
+            figures,
+            processes,
+        ));
+    }
+    let figures = uses(2.0, 1_000, 0.4);
+    let processes = evenly(9_013_001, 134, "tmux", "zsh", &figures);
+    apps.push(app(
+        "user.slice/user-1000.slice/session-1.scope#9013001".to_owned(),
+        "tmux",
+        figures,
+        processes,
+    ));
+    apps
+}
+
+/// The sample reading, or past reading number `past`: the same laptop with its figures moving, so the graphs have a
+/// shape. A past reading carries no processes, which the history does not keep.
+fn sample(time: u64, past: Option<u64>) -> Snapshot {
+    let at = past.map_or(0.0, |reading| reading as f64);
+    let wave = |phase: f64| match past {
+        Some(_) => 1.0 + 0.05 * (at / 7.0 + phase).sin() + 0.03 * (at / 2.3 + phase).sin(),
+        None => 1.0,
+    };
+    // Now and then a burst, for disk and network.
+    let burst = |every: f64, high: f64| match past {
+        Some(_) => wave(every) * (0.4 + high * (at / every).sin().max(0.0).powi(4)),
+        None => 1.0,
+    };
+    let filling = past.map_or(1.0, |reading| 0.9 + 0.1 * reading as f64 / PAST as f64);
+    let scale = |figure: u64, by: f64| (figure as f64 * by) as u64;
+
+    let mut apps = apps();
+    if past.is_some() {
+        for (n, app) in apps.iter_mut().enumerate() {
+            let wave = wave(n as f64);
+            // Only Kiln has been busy (80% of a core or more) all along.
+            app.cpu = if app.name == "Kiln" {
+                app.cpu * wave
+            } else {
+                (app.cpu * wave).min(60.0)
+            };
+            app.memory = scale(app.memory, filling);
+            app.watts = app.watts.map(|watts| watts * wave * 0.95);
+            let burst = burst(45.0, 1.2);
+            app.disk = Rate {
+                read: scale(app.disk.read, burst),
+                write: scale(app.disk.write, burst),
+            };
+            app.processes.clear();
+        }
+    }
+    let mut cores = vec![91.0; CORES as usize];
+    cores[0] = 100.0;
+    let disk = burst(45.0, 1.2);
+    let network = burst(70.0, 2.5);
+    let watts = if past.is_some() {
+        34.4 * wave(0.5)
+    } else {
+        36.0
+    };
+    Snapshot {
+        time,
         cpu: Cpu {
-            total: 23.0,
-            cores: vec![20.0, 30.0, 18.0, 24.0],
+            total: (92.0 * wave(1.0)).min(100.0),
+            cores,
+            temperature: Some(88.0),
         },
         memory: Memory {
-            total: 16 * GIB,
-            used: 7 * GIB,
-            available: 9 * GIB,
-            swap_total: 0,
-            swap_used: 0,
+            total: 25_000 * MB,
+            used: scale(21_400 * MB, filling),
+            available: 25_000 * MB - scale(21_400 * MB, filling),
+            swap_total: 12_400 * MB,
+            swap_used: 9_800 * MB,
+            pressure: Pressure::Tight,
         },
-        disk: Rate::default(),
-        network: Rate::default(),
-        power: None,
-        battery: None,
-        apps: vec![
-            app(
-                "firefox",
-                "Firefox",
-                &[9_000_001, 9_000_002],
-                14.0,
-                2 * GIB + GIB / 3,
-            ),
-            app("code", "Code", &[9_000_010], 6.0, GIB + GIB / 2),
-            app("postgres", "PostgreSQL", &[9_000_020], 1.0, GIB / 3),
-            app("syncthing", "Syncthing", &[9_000_030], 0.5, GIB / 8),
-            app("kitty", "kitty", &[9_000_040], 0.4, GIB / 10),
-            app("telegram", "Telegram", &[9_000_050], 0.2, GIB / 4),
-            // A part of the desktop: listed by Activity, never offered by Force quit or Quit apps.
-            App {
-                id: "/user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service"
-                    .into(),
-                ..app("autark-bar", "autark-bar", &[9_000_070], 0.3, GIB / 16)
-            },
-        ],
-    };
-    serde_json::to_string(&snapshot).unwrap_or_default()
+        disk: Rate {
+            read: scale(44 * MB, disk),
+            write: scale(9 * MB, disk),
+        },
+        network: Rate {
+            read: scale(1_200_000, network),
+            write: scale(80_000, burst(110.0, 6.0)),
+        },
+        power: Some(Power {
+            watts,
+            source: "battery".into(),
+        }),
+        battery: Some(Battery {
+            percent: 58.0,
+            status: "Discharging".into(),
+            health: Some(77.0),
+            cycles: Some(212),
+            watts: Some(watts),
+            seconds_left: Some(48 * 60),
+        }),
+        apps,
+    }
 }
 
 fn main() {
-    let private = std::env::args().any(|arg| arg == "--private-bus")
+    let args: Vec<String> = std::env::args().collect();
+    let private = args.iter().any(|arg| arg == "--private-bus")
         && std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|address| {
             std::env::var("XDG_RUNTIME_DIR")
                 .map_or(true, |runtime| !address.contains(&format!("{runtime}/bus")))
@@ -95,16 +341,53 @@ fn main() {
         );
         std::process::exit(2);
     }
+    let stale = args.iter().any(|arg| arg == "stale");
+    let waiting = args.iter().any(|arg| arg == "waiting");
     let served = gtk::glib::MainContext::default().block_on(async {
+        let control = Control {
+            watched: AtomicBool::new(false),
+        };
         let connection = zbus::connection::Builder::session()
-            .name("org.autark.Stats1")
-            .serve_at(PATH, Control)
+            .name(NAME)
+            .serve_at(PATH, control)
             .build()
             .await?;
         let emitter = SignalEmitter::new(&connection, PATH)?;
+        let control = connection
+            .object_server()
+            .interface::<_, Control>(PATH)
+            .await?;
+        // Seconds with a watcher.
+        let mut watched = 0;
         loop {
-            gtk::glib::timeout_future(std::time::Duration::from_secs(1)).await;
-            let _ = Control::updated(&emitter, &reading()).await;
+            gtk::glib::timeout_future(Duration::from_secs(1)).await;
+            if waiting || !control.get().await.watched.load(Ordering::SeqCst) {
+                continue;
+            }
+            watched += 1;
+            match watched {
+                // The first second is left for the answer to Watch.
+                1 => {}
+                2 => {
+                    let now = now();
+                    for reading in 0..PAST {
+                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading));
+                        // The history is kept by app: without their processes the readings are taken in sooner.
+                        for app in &mut past.apps {
+                            app.processes.clear();
+                        }
+                        let _ = Control::updated(&emitter, &json(&past)).await;
+                    }
+                }
+                6.. if stale => {
+                    if watched == 6 {
+                        connection.release_name(NAME).await?;
+                    }
+                }
+                _ => {
+                    let _ = Control::updated(&emitter, &json(&sample(now(), None))).await;
+                }
+            }
         }
         #[allow(unreachable_code)]
         zbus::Result::Ok(())

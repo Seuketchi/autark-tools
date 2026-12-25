@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-channel = "2.5.0"
 async-io = "2.6.0"
-autark-common = { version = "0.0.0", path = "../autark-common" }
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["launch"] }
 blocking = "1.7.0"
 futures-util = "0.3.34"
 rustix = { version = "1", features = ["event", "fs"] }
