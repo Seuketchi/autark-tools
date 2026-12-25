@@ -28,6 +28,9 @@ pub struct Settings {
     pub secret_key: PathBuf,
     /// The unprivileged user staged builds run as.
     pub build_user: String,
+    /// The system user that owns the private Arch root (`/var/lib/autark/arch`) and runs pacman there. Not the person
+    /// using the machine: what they run must not be able to change the tools.
+    pub arch_user: String,
     pub keep: usize,
     /// Recipes imported from Arch Linux, apart from the hand-written ones. Written by the build user.
     pub imported: PathBuf,
@@ -52,6 +55,7 @@ impl Default for Settings {
             keys: "/etc/autark/pkg-keys".into(),
             secret_key: "/etc/autark/pkg-secret.key".into(),
             build_user: "autark-build".into(),
+            arch_user: "autark-arch".into(),
             keep: 2,
             imported: "/var/lib/autark/imported".into(),
             arch_importer: "/usr/src/autark/scripts/arch-import.py".into(),
@@ -74,6 +78,7 @@ pub struct Config {
     pub keys: PathBuf,
     pub secret_key: PathBuf,
     pub build_user: String,
+    pub arch_user: String,
     pub keep: usize,
     /// Where imported recipes are kept; none when `--recipes` names the only folder to use.
     pub imported: Option<PathBuf>,
@@ -118,6 +123,7 @@ impl Config {
             keys: under(root, &settings.keys),
             secret_key: under(root, &settings.secret_key),
             build_user: settings.build_user,
+            arch_user: settings.arch_user,
             keep: settings.keep.max(1),
             imported: recipes.is_none().then(|| under(root, &settings.imported)),
             arch_importer: under(root, &settings.arch_importer),
