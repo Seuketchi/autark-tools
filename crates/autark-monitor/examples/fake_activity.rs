@@ -4,7 +4,7 @@
 //! nothing real. It pairs with `tests/look/prep/activity.sh`, whose made-up `/proc` and cgroup trees hold the same pids.
 //! It refuses the live session's bus, where the real service owns the name.
 //!
-//! The first watcher is sent fourteen minutes of past readings at once, so the graphs are full and Kiln has been busy
+//! Once watched, it sends fourteen minutes of past readings at once, so the graphs are full and Kiln has been busy
 //! that long; then the sample reading comes once a second. With `stale` it gives the name up after a few of those, as a
 //! service that stopped does; with `waiting` it never sends anything.
 
@@ -23,31 +23,21 @@ const PAST: u64 = 841;
 const STARTED: u64 = 5_076_000;
 
 struct Control {
-    waiting: bool,
-    sent_past: AtomicBool,
+    watched: AtomicBool,
 }
 
 #[zbus::interface(name = "org.autark.Stats1")]
 impl Control {
-    async fn watch(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>, _interval_ms: u32) {
-        if self.waiting || self.sent_past.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let now = now();
-        for reading in 0..PAST {
-            let past = sample(now - (PAST - reading) * 1000, Some(reading));
-            let _ = Control::updated(&emitter, &json(&past)).await;
-        }
+    /// Only notes that someone watches: a client reads nothing until it has this answer, so readings sent before
+    /// it would fill its queue and the answer would never be read.
+    fn watch(&self, _interval_ms: u32) {
+        self.watched.store(true, Ordering::SeqCst);
     }
 
     fn unwatch(&self) {}
 
     fn snapshot(&self) -> String {
-        if self.waiting {
-            String::new()
-        } else {
-            json(&sample(now(), None))
-        }
+        json(&sample(now(), None))
     }
 
     #[zbus(signal)]
@@ -355,8 +345,7 @@ fn main() {
     let waiting = args.iter().any(|arg| arg == "waiting");
     let served = gtk::glib::MainContext::default().block_on(async {
         let control = Control {
-            waiting,
-            sent_past: AtomicBool::new(false),
+            watched: AtomicBool::new(false),
         };
         let connection = zbus::connection::Builder::session()
             .name(NAME)
@@ -364,24 +353,41 @@ fn main() {
             .build()
             .await?;
         let emitter = SignalEmitter::new(&connection, PATH)?;
-        let sent_past = connection
+        let control = connection
             .object_server()
             .interface::<_, Control>(PATH)
             .await?;
-        let mut sent = 0;
+        // Seconds with a watcher.
+        let mut watched = 0;
         loop {
             gtk::glib::timeout_future(Duration::from_secs(1)).await;
-            // Nothing until a watcher has had the past readings.
-            if waiting || !sent_past.get().await.sent_past.load(Ordering::SeqCst) {
+            if waiting || !control.get().await.watched.load(Ordering::SeqCst) {
                 continue;
             }
-            if stale && sent == 3 {
-                connection.release_name(NAME).await?;
+            watched += 1;
+            match watched {
+                // The first second is left for the answer to Watch.
+                1 => {}
+                2 => {
+                    let now = now();
+                    for reading in 0..PAST {
+                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading));
+                        // The history is kept by app: without their processes the readings are taken in sooner.
+                        for app in &mut past.apps {
+                            app.processes.clear();
+                        }
+                        let _ = Control::updated(&emitter, &json(&past)).await;
+                    }
+                }
+                6.. if stale => {
+                    if watched == 6 {
+                        connection.release_name(NAME).await?;
+                    }
+                }
+                _ => {
+                    let _ = Control::updated(&emitter, &json(&sample(now(), None))).await;
+                }
             }
-            if !stale || sent < 3 {
-                let _ = Control::updated(&emitter, &json(&sample(now(), None))).await;
-            }
-            sent += 1;
         }
         #[allow(unreachable_code)]
         zbus::Result::Ok(())
