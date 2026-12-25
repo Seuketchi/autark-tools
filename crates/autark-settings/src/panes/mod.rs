@@ -10,6 +10,7 @@ mod defaults;
 mod display;
 mod dock;
 mod features;
+mod graphics;
 mod island;
 mod keyboard;
 mod language;
@@ -114,6 +115,13 @@ pub const PANES: &[Pane] = &[
         label: "Display",
         glyph: "M3 4h18v12H3zM9 20h6M12 16v4",
         tile: ("#4FD8E6", "#1380C4"),
+        group: None,
+    },
+    Pane {
+        id: "graphics",
+        label: "Graphics card",
+        glyph: "M3 5v15M3 7h18v10H3M7 17v3h6v-3M15 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z",
+        tile: ("#8C86FF", "#4A3FD6"),
         group: None,
     },
     Pane {
@@ -257,6 +265,7 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Bluetooth", "bluetooth"),
     ("Nearby", "bluetooth"),
     ("VPN", "vpn"),
+    ("Use the graphics card", "graphics"),
     ("OpenVPN", "vpn"),
     ("Add profile", "vpn"),
     ("Saved logins", "vpn"),
@@ -397,6 +406,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("Monitor", "display"),
     ("Screen", "display"),
     ("Audio", "sound"),
+    ("GPU", "graphics"),
+    ("NVIDIA", "graphics"),
     ("Speakers", "sound"),
     ("Headphones", "sound"),
     ("Clock", "datetime"),
@@ -634,6 +645,7 @@ pub fn build(id: &str) -> gtk::Widget {
         "appearance" => appearance::build(),
         "display" => display::build(),
         "dock" => dock::build(),
+        "graphics" => graphics::build(),
         "island" => island::build(),
         "launcher" => launcher::build(),
         "sound" => sound::build(),
@@ -694,6 +706,15 @@ mod tests {
             ("trackpad", "mouse"),
         ] {
             assert_eq!(first(query), Some(pane), "{query}");
+        }
+    }
+
+    #[test]
+    fn the_graphics_card_pane_follows_display_and_is_found() {
+        let display = PANES.iter().position(|pane| pane.id == "display");
+        assert_eq!(PANES[display.expect("Display") + 1].id, "graphics");
+        for query in ["graphics card", "gpu", "nvidia"] {
+            assert_eq!(first(query), Some("graphics"), "{query}");
         }
     }
 

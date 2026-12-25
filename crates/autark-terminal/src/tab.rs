@@ -105,13 +105,8 @@ pub fn link_at(terminal: &Terminal, x: f64, y: f64) -> Option<String> {
 
 /// Opens a link the way the desktop opens links.
 pub fn open(terminal: &Terminal, uri: &str) {
-    let window = terminal.root().and_downcast::<gtk::Window>();
-    let uri = uri.to_owned();
-    gtk::UriLauncher::new(&uri).launch(window.as_ref(), None::<&gio::Cancellable>, move |result| {
-        if let Err(error) = result {
-            eprintln!("autark-terminal: couldn't open {uri}: {error}");
-        }
-    });
+    let context = terminal.display().app_launch_context();
+    autark_common::launch::open_uri_later("autark-terminal", uri, &context);
 }
 
 /// Font, cursor, scrollback and colours, from the config and the desktop's look.

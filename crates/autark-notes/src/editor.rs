@@ -818,9 +818,7 @@ impl Editor {
             return;
         }
         let context = self.view.display().app_launch_context();
-        if let Err(err) = gtk::gio::AppInfo::launch_default_for_uri(address, Some(&context)) {
-            eprintln!("notes: opening {address}: {err}");
-        }
+        autark_common::launch::open_uri_later("notes", address, &context);
     }
 }
 

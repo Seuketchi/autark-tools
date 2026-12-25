@@ -1515,20 +1515,16 @@ impl Mail {
         }
         body.add_controller(motion);
         let click = gtk::GestureClick::builder().button(1).build();
-        let weak = Rc::downgrade(self);
         let view = body.clone();
         click.connect_released(move |_, _, x, y| {
             if view.buffer().has_selection() {
                 return;
             }
-            let (Some(me), Some((url, _))) = (weak.upgrade(), under(x, y)) else {
+            let Some((url, _)) = under(x, y) else {
                 return;
             };
-            if let Err(why) =
-                gtk::gio::AppInfo::launch_default_for_uri(&url, None::<&gtk::gio::AppLaunchContext>)
-            {
-                me.say(&format!("Could not open {url}: {}", why.message()), true);
-            }
+            let context = view.display().app_launch_context();
+            autark_common::launch::open_uri_later("mail", &url, &context);
         });
         body.add_controller(click);
     }
