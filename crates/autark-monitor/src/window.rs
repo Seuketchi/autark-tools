@@ -638,7 +638,7 @@ impl Monitor {
             stop.set_hexpand(true);
             stop.set_valign(gtk::Align::Center);
             // Off for a desktop service, and the tip says so.
-            let kept = entry.pid.and_then(|pid| crate::ports::kept(&root, pid));
+            let kept = crate::ports::kept(&root, entry.pid);
             stop.set_sensitive(entry.pid.is_some() && kept.is_none());
             let ask = format!("Ask {name} to end (SIGTERM)");
             stop.set_tooltip_text(Some(kept.unwrap_or(&ask)));

@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use autark_common::stats::is_launched_app;
+use autark_common::stats::{is_desktop_part, is_launched_app};
+
+use crate::force_quit::cgroup_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Proto {
@@ -191,19 +193,22 @@ const OWN_PART: &str = "Part of Autark, so it can't be stopped here";
 const SERVICE: &str = "A background service, so it can't be stopped here";
 const UNKNOWN: &str = "Held by the system or another user";
 
-/// Why the process is left alone, if it is, in words for its Stop. A service that was not launched as an app is left
-/// alone, and so is the user's service manager; what is in a scope (a login session, a command run by hand, a
-/// container) was started by someone and can be stopped. With no cgroup to read there is no telling, so it is left.
-pub fn kept(root: &Path, pid: u32) -> Option<&'static str> {
+/// Why the process is left alone, if it is, in words for its Stop. What can be stopped is a launched app, or what is in
+/// another scope (a login session, a command run by hand, a container), which someone started. A service, the user's
+/// service manager and a part of the desktop are left, and so is one with no holder or no cgroup to tell what it is.
+pub fn kept(root: &Path, pid: Option<u32>) -> Option<&'static str> {
+    let Some(pid) = pid else {
+        return Some(UNKNOWN);
+    };
     if pid <= 1 || pid == std::process::id() {
         return Some(NOT_STOPPED);
     }
-    let Ok(text) = std::fs::read_to_string(root.join(pid.to_string()).join("cgroup")) else {
+    let Some(cgroup) = cgroup_of(root, pid) else {
         return Some(UNKNOWN);
     };
-    let Some(cgroup) = text.lines().find_map(|line| line.strip_prefix("0::")) else {
-        return Some(UNKNOWN);
-    };
+    if is_desktop_part(&cgroup) {
+        return Some(OWN_PART);
+    }
     let mut units = cgroup
         .split('/')
         .filter(|part| !part.is_empty() && !part.ends_with(".slice"));
@@ -213,16 +218,15 @@ pub fn kept(root: &Path, pid: u32) -> Option<&'static str> {
         unit = units.next().unwrap_or(unit);
     }
     // `init.scope` is that manager: it holds the sockets it starts services from, and ending it ends the session.
-    if unit == "init.scope" {
-        return Some(SERVICE);
-    }
-    if !unit.ends_with(".service") || is_launched_app(cgroup) {
+    if is_launched_app(&cgroup) || unit.ends_with(".scope") && unit != "init.scope" {
         return None;
     }
     Some(if unit.starts_with("autark-") {
         OWN_PART
-    } else {
+    } else if unit.ends_with(".service") || unit == "init.scope" {
         SERVICE
+    } else {
+        UNKNOWN
     })
 }
 
@@ -232,7 +236,7 @@ pub fn stop(pid: u32) -> Result<(), String> {
 }
 
 fn stop_in(root: &Path, pid: u32) -> Result<(), String> {
-    if kept(root, pid).is_some() {
+    if kept(root, Some(pid)).is_some() {
         return Err(NOT_STOPPED.to_owned());
     }
     let status = std::process::Command::new("kill")
@@ -250,6 +254,7 @@ fn stop_in(root: &Path, pid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::force_quit::processes_in;
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11111 1 0000000000000000 100 0 0 10 0
@@ -378,23 +383,6 @@ mod tests {
         assert_eq!(list(Path::new("/nonexistent/proc")), []);
     }
 
-    /// A made-up `/proc` with one process in each of these cgroups. The pids are above `pid_max`, so no signal from a
-    /// test reaches anything.
-    fn processes_in(name: &str, cgroups: &[&str]) -> (PathBuf, Vec<u32>) {
-        let root = std::env::temp_dir().join(format!("autark-mon-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let pids = (9_000_000..)
-            .zip(cgroups)
-            .map(|(pid, cgroup)| {
-                let dir = root.join(pid.to_string());
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
-                pid
-            })
-            .collect();
-        (root, pids)
-    }
-
     const USER: &str = "/user.slice/user-1000.slice/user@1000.service";
 
     #[test]
@@ -411,6 +399,15 @@ mod tests {
             format!("{USER}/init.scope"),
             "/system.slice/sshd.service".to_owned(),
             USER.to_owned(),
+            // A part of the desktop in the scope the launch made for it.
+            format!("{USER}/app.slice/app-autark-autark\\x2dwallpaper-0a1b2c3d.scope"),
+            // Neither a scope nor a launched app: no cgroup of its own, a slice's, a mount's, or one that is gone.
+            "/".to_owned(),
+            "/system.slice".to_owned(),
+            format!("{USER}/app.slice"),
+            "/system.slice/boot.mount".to_owned(),
+            "/user.slice/user-1000.slice/session-1.scope (deleted)".to_owned(),
+            "/user.slice/user-1000.slice/session-1.scope/child (deleted)".to_owned(),
         ];
         let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
         let (root, pids) = processes_in("kept", &cgroups);
@@ -423,17 +420,27 @@ mod tests {
         }
         // Nor one whose cgroup can't be read, as there is no telling what it is.
         assert_eq!(stop_in(&root, 9_100_000), Err(NOT_STOPPED.to_owned()));
-        assert_eq!(kept(&root, 9_100_000), Some(UNKNOWN));
+        assert_eq!(kept(&root, Some(9_100_000)), Some(UNKNOWN));
         std::fs::write(root.join("9000000/cgroup"), "1:name=systemd:/x\n").unwrap();
-        assert_eq!(kept(&root, 9_000_000), Some(UNKNOWN));
+        assert_eq!(kept(&root, Some(9_000_000)), Some(UNKNOWN));
         // The words on its Stop say which it is.
-        assert_eq!(kept(&root, 9_000_001), Some(SERVICE));
+        assert_eq!(kept(&root, Some(9_000_001)), Some(SERVICE));
         std::fs::write(
             root.join("9000000/cgroup"),
             format!("0::{USER}/app.slice/autark-bar.service\n"),
         )
         .unwrap();
-        assert_eq!(kept(&root, 9_000_000), Some(OWN_PART));
+        assert_eq!(kept(&root, Some(9_000_000)), Some(OWN_PART));
+        std::fs::write(
+            root.join("9000000/cgroup"),
+            format!("0::{USER}/app.slice/app-autark-autark\\x2dbar-0a1b2c3d.scope\n"),
+        )
+        .unwrap();
+        assert_eq!(kept(&root, Some(9_000_000)), Some(OWN_PART));
+        std::fs::write(root.join("9000000/cgroup"), "0::/\n").unwrap();
+        assert_eq!(kept(&root, Some(9_000_000)), Some(UNKNOWN));
+        // A row with no holder to be seen.
+        assert_eq!(kept(&root, None), Some(UNKNOWN));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -450,7 +457,7 @@ mod tests {
         let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
         let (root, pids) = processes_in("stopped", &cgroups);
         for (pid, cgroup) in pids.iter().zip(&cgroups) {
-            assert_eq!(kept(&root, *pid), None, "{cgroup}");
+            assert_eq!(kept(&root, Some(*pid)), None, "{cgroup}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

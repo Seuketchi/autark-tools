@@ -1,48 +1,59 @@
 //! Force quit: the dialog (also opened from anywhere with Ctrl+Alt+Esc, which runs
 //! `autark-monitor --force-quit`) and the kill itself.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use autark_common::stats::{App, is_launched_app};
+use autark_common::stats::{App, Process, is_launched_app};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
 use crate::window::app_icon;
 
+/// The cgroup `pid` is in now, from `<root>/<pid>/cgroup`; `root` is `/proc`.
+pub(crate) fn cgroup_of(root: &Path, pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(pid.to_string()).join("cgroup")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        // A cgroup that has been removed reads with this after it, and says nothing about where the process is now.
+        .filter(|cgroup| !cgroup.ends_with(" (deleted)"))
+        .map(str::to_owned)
+}
+
+/// The launched apps' cgroups these processes are in now, each with those of them in it: what may be killed. The list
+/// was made a while ago, and a pid may have moved or been taken by something else since.
+fn signal_targets(root: &Path, processes: &[Process]) -> BTreeMap<String, Vec<u32>> {
+    let mut targets: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for process in processes {
+        if let Some(cgroup) = cgroup_of(root, process.pid)
+            && is_launched_app(&cgroup)
+        {
+            targets.entry(cgroup).or_default().push(process.pid);
+        }
+    }
+    targets
+}
+
 /// Kills every process of an app at once: through each of its cgroups' `cgroup.kill`, or one
 /// process at a time where that isn't allowed.
 pub fn kill(app: &App) -> Result<(), String> {
-    let mut cgroups: BTreeSet<String> = BTreeSet::new();
-    for process in &app.processes {
-        if let Ok(text) = std::fs::read_to_string(format!("/proc/{}/cgroup", process.pid))
-            && let Some(path) = text.lines().find_map(|line| line.strip_prefix("0::"))
-        {
-            cgroups.insert(path.to_owned());
-        }
-    }
+    let proc = Path::new("/proc");
     let mut left = Vec::new();
-    for cgroup in &cgroups {
+    for cgroup in signal_targets(proc, &app.processes).into_keys() {
         let file = Path::new("/sys/fs/cgroup")
             .join(cgroup.trim_start_matches('/'))
             .join("cgroup.kill");
         if std::fs::write(&file, "1").is_err() {
-            left.push(cgroup.clone());
+            left.push(cgroup);
         }
     }
-    let pids: Vec<String> = app
-        .processes
-        .iter()
-        .filter(|process| {
-            std::fs::read_to_string(format!("/proc/{}/cgroup", process.pid)).is_ok_and(|text| {
-                left.iter().any(|cgroup| {
-                    text.lines()
-                        .any(|line| line.strip_prefix("0::") == Some(cgroup.as_str()))
-                })
-            })
-        })
-        .map(|process| process.pid.to_string())
+    // Read again, as those whose cgroup took the write are gone by now.
+    let pids: Vec<String> = signal_targets(proc, &app.processes)
+        .into_iter()
+        .filter(|(cgroup, _)| left.contains(cgroup))
+        .flat_map(|(_, pids)| pids)
+        .map(|pid| pid.to_string())
         .collect();
     if pids.is_empty() {
         return Ok(());
@@ -218,10 +229,27 @@ pub fn dialog(
     window.present();
 }
 
+/// A made-up `/proc` with one process in each of these cgroups. The pids are above `pid_max`, so no signal from a test
+/// reaches anything.
+#[cfg(test)]
+pub(crate) fn processes_in(name: &str, cgroups: &[&str]) -> (std::path::PathBuf, Vec<u32>) {
+    let root = std::env::temp_dir().join(format!("autark-mon-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let pids = (9_000_000..)
+        .zip(cgroups)
+        .map(|(pid, cgroup)| {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+            pid
+        })
+        .collect();
+    (root, pids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use autark_common::stats::Process;
 
     fn app(id: &str, memory: u64, pids: &[u32]) -> App {
         App {
@@ -289,6 +317,14 @@ mod tests {
             "app.slice/app-polkit\\x2dgnome\\x2dauthentication\\x2dagent\\x2d1@autostart.service",
             "app.slice/app-gnome\\x2dkeyring\\x2dssh-autostart.service",
             "app.slice/app-gnome-thing-1.socket",
+            // What Wayfire's [autostart] puts through `autark-launch`: a scope named like any app's.
+            "app.slice/app-autark-autark\\x2dpower-0a1b2c3d.scope",
+            "app.slice/app-autark-autark\\x2dswitcher-1b2c3d4e.scope",
+            "app.slice/app-autark-autark\\x2dwallpaper-2c3d4e5f.scope",
+            "app.slice/app-autark-autark\\x2dnightlight-3d4e5f60.scope",
+            "app.slice/app-autark-autark\\x2ddisplays-4e5f6071.scope",
+            "app.slice/app-autark-autark\\x2dhw-5f607182.scope",
+            "app.slice/app-autark-autark\\x2dsession-60718293.scope",
             "session.slice/dbus.service",
             "session.slice/app-inside-session.scope",
             "user.slice/docker-02e6be954ab7.scope",
@@ -303,6 +339,9 @@ mod tests {
         let units = [
             "app.slice/app-autark-firefox-e220ffcf.scope",
             "app.slice/app-autark-kicad-0a1b2c3d.scope",
+            "app.slice/app-autark-autark\\x2dfiles-0a1b2c3d.scope",
+            "app.slice/app-autark-autark\\x2dnotes-0a1b2c3d.scope",
+            "app.slice/app-autark-org.autark.Terminal-0a1b2c3d.scope",
             "app.slice/app-org.chromium.Chromium-2218381.scope",
             "app.slice/app-flatpak-org.kicad.KiCad-4242.scope",
             "app.slice/app-org.kde.konsole.slice/app-org.kde.konsole@5f0c.service",
@@ -366,6 +405,33 @@ mod tests {
         }
         let list: gtk::ListBox = find(window.upcast_ref()).expect("the list");
         assert_eq!(list.selected_row().map(|row| row.index()), None);
+    }
+
+    #[test]
+    fn force_quit_reaches_only_the_cgroups_that_are_a_launched_apps_when_it_signals() {
+        const USER: &str = "/user.slice/user-1000.slice/user@1000.service";
+        let firefox = format!("{USER}/app.slice/app-autark-firefox-e220ffcf.scope");
+        // Where a row's pids are by the time of the signal: moved, or reused by something else.
+        let cgroups = [
+            firefox.clone(),
+            format!("{USER}/app.slice/autark-bar.service"),
+            format!("{USER}/app.slice/app-autark-autark\\x2dwallpaper-0a1b2c3d.scope"),
+            "/user.slice/user-1000.slice/session-1.scope".to_owned(),
+            firefox.clone(),
+        ];
+        let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
+        let (root, pids) = processes_in("targets", &cgroups);
+        // And one that has gone.
+        let processes = app(
+            "/app.slice/app-a-1.scope",
+            1,
+            &[&pids[..], &[9_100_000]].concat(),
+        );
+        assert_eq!(
+            signal_targets(&root, &processes.processes),
+            BTreeMap::from([(firefox, vec![pids[0], pids[4]])])
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
