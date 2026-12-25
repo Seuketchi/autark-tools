@@ -12,6 +12,8 @@ pub struct Details {
     name: gtk::Label,
     /// The app it is open on, by `App::id`.
     app: RefCell<Option<String>>,
+    #[cfg(test)]
+    pub closes: std::cell::Cell<u32>,
 }
 
 impl Details {
@@ -37,6 +39,8 @@ impl Details {
             root,
             name,
             app: RefCell::default(),
+            #[cfg(test)]
+            closes: std::cell::Cell::default(),
         }
     }
 
@@ -49,6 +53,8 @@ impl Details {
     }
 
     pub fn close(&self) {
+        #[cfg(test)]
+        self.closes.set(self.closes.get() + 1);
         self.app.replace(None);
     }
 

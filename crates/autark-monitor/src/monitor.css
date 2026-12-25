@@ -40,6 +40,11 @@ window.activity .app-name {
   margin-left: 0;
 }
 
+/* No window buttons before it: it starts where the pages' names do. */
+window.activity .side-head.bare .app-name {
+  margin-left: 12px;
+}
+
 window.activity .toolbar {
   min-height: 52px;
 }
@@ -50,18 +55,46 @@ window.activity .page-title {
   font-weight: 700;
 }
 
-.message {
+window.activity .sheet-message {
   padding: 16px 32px;
 }
 
-.message-title {
+window.activity .sheet-message-title {
   font-size: 14px;
   font-weight: 700;
 }
 
-.message-body {
+window.activity .sheet-message-body {
   font-size: 13px;
   color: @text2;
+}
+
+/* The app's tile, the chip and the quiet line: the list and the two small windows use them. Each scopes its own
+   changes under its window. */
+
+.tile {
+  border-radius: 6px;
+  background-color: @border;
+  color: @text;
+  font-family: "Geist Mono", monospace;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.flag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background-color: alpha(@warning, 0.18);
+  color: mix(@warning, @text, 0.35);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.empty,
+.note {
+  padding: 16px 12px;
+  font-size: 12px;
+  color: @text3;
 }
 
 /* Linen */

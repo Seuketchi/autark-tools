@@ -51,8 +51,8 @@ pub struct State {
     pub query: String,
     pub snapshot: Option<Snapshot>,
     pub history: History,
-    /// The apps whose processes are shown, by `App::id`.
-    pub expanded: HashSet<String>,
+    /// The rows whose processes are shown.
+    pub expanded: HashSet<Pick>,
     problem: Option<String>,
     /// The column and direction of each page whose heading was clicked.
     sort: HashMap<Page, (Column, bool)>,
@@ -134,6 +134,18 @@ impl State {
         self.sort.insert(self.page, (column, descending));
     }
 
+    /// The app the first line names, clicked: a search that hides it gives way.
+    pub fn pick_from_line(&mut self, pick: Pick) {
+        self.query.clear();
+        self.picked = Some(pick);
+    }
+
+    /// The window was closed: the next one opens with no search and on the list.
+    pub fn window_closed(&mut self) {
+        self.query.clear();
+        self.details = false;
+    }
+
     /// A search that hides the picked app unpicks it.
     fn keep_pick_shown(&mut self) {
         if !lists_apps(self.page) || self.query.is_empty() {
@@ -166,7 +178,7 @@ pub struct View<'a> {
     pub page: Page,
     pub query: &'a str,
     pub pick: Option<&'a Pick>,
-    pub expanded: &'a HashSet<String>,
+    pub expanded: &'a HashSet<Pick>,
     pub sort: (Column, bool),
     /// The pointer is on the list: its rows keep their places.
     pub hold: bool,
@@ -221,8 +233,10 @@ pub struct ListCallbacks {
     /// The pointer came onto the list, or left it.
     pub on_hold: Rc<dyn Fn(bool)>,
     pub on_sort: Rc<dyn Fn(Column)>,
-    /// Shows or folds the processes of an app.
-    pub on_expand: Rc<dyn Fn(&str)>,
+    /// Shows or folds the processes of an app's row, or the Background row.
+    pub on_expand: Rc<dyn Fn(Pick)>,
+    /// "Clear search", for a search that shows nothing.
+    pub on_clear_search: Rc<dyn Fn()>,
     /// Something was done that the next look at the figures may show.
     pub on_changed: Rc<dyn Fn()>,
 }
@@ -392,6 +406,27 @@ mod shell {
     }
 
     #[test]
+    fn a_pick_from_the_first_line_clears_a_search_that_hides_it() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.search("lantern");
+        state.pick_from_line(Pick::App(scope("kiln")));
+        assert_eq!(state.query, "");
+        assert_eq!(state.picked, kiln());
+    }
+
+    #[test]
+    fn a_closed_window_forgets_the_search_and_details() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.picked = kiln();
+        state.search("kiln");
+        state.details = true;
+        state.window_closed();
+        assert_eq!((state.query.as_str(), state.details), ("", false));
+    }
+
+    #[test]
     fn the_picked_app_stays_picked_from_page_to_page_and_details_closes() {
         let mut state = State::default();
         heard(&mut state, reading(10.0));
@@ -527,6 +562,8 @@ struct Ui {
     table: Table,
     ports: PortsPage,
     details: Details,
+    /// Whether Details had the sheet at the last look.
+    details_shown: Cell<bool>,
 }
 
 impl Ui {
@@ -553,16 +590,16 @@ impl Ui {
             .widget()
             .set_visible(view.page == Page::Ports && !view.details);
         self.details.widget().set_visible(view.details);
+        if self.details_shown.replace(view.details) && !view.details {
+            self.details.close();
+        }
         if figures {
             self.chart.update(view);
             self.table.update(view);
         } else if view.details {
             self.details.update(view);
-        } else {
-            self.details.close();
-            if view.page == Page::Ports {
-                self.ports.update(view);
-            }
+        } else if view.page == Page::Ports {
+            self.ports.update(view);
         }
     }
 }
@@ -619,12 +656,29 @@ impl Monitor {
     /// Goes to what the alert is about (`--cause`), in the open window.
     pub fn open_cause(&self) {
         self.state.borrow_mut().cause();
-        // Set with the state free: an emptied entry says so at once.
+        self.empty_entry();
+        self.refresh();
+    }
+
+    fn clear_search(&self) {
+        self.state.borrow_mut().search("");
+        self.empty_entry();
+        self.refresh();
+    }
+
+    /// The first line's app was clicked.
+    fn pick_from_line(&self, pick: Pick) {
+        self.state.borrow_mut().pick_from_line(pick);
+        self.empty_entry();
+        self.refresh();
+    }
+
+    /// Empties the search field. Called with the state free: an emptied entry says so at once.
+    fn empty_entry(&self) {
         let ui = self.ui.borrow().clone();
         if let Some(ui) = ui {
             ui.search.set_text("");
         }
-        self.refresh();
     }
 
     pub fn has_snapshot(&self) -> bool {
@@ -716,8 +770,8 @@ impl Monitor {
 
     fn list_callbacks(self: &Rc<Self>) -> ListCallbacks {
         let context = Rc::downgrade(self);
-        let expand = Rc::downgrade(self);
         let changed = self.hook(|monitor, ()| monitor.refresh());
+        let clear = self.hook(|monitor, ()| monitor.clear_search());
         ListCallbacks {
             on_pick: Rc::new(self.hook(|monitor, pick| monitor.pick(pick))),
             on_activate: Rc::new(self.hook(|monitor, pick| {
@@ -738,16 +792,15 @@ impl Monitor {
                 monitor.state.borrow_mut().sort_by(column);
                 monitor.refresh();
             })),
-            on_expand: Rc::new(move |id: &str| {
-                if let Some(monitor) = expand.upgrade() {
-                    let mut state = monitor.state.borrow_mut();
-                    if !state.expanded.remove(id) {
-                        state.expanded.insert(id.to_owned());
-                    }
-                    drop(state);
-                    monitor.refresh();
+            on_expand: Rc::new(self.hook(|monitor, pick| {
+                let mut state = monitor.state.borrow_mut();
+                if !state.expanded.remove(&pick) {
+                    state.expanded.insert(pick);
                 }
-            }),
+                drop(state);
+                monitor.refresh();
+            })),
+            on_clear_search: Rc::new(move || clear(())),
             on_changed: Rc::new(move || changed(())),
         }
     }
@@ -801,7 +854,7 @@ impl Monitor {
 
         let on_page = self.hook(|monitor, page| monitor.show_page(page));
         let sidebar = Sidebar::new(on_page);
-        let chart = Chart::new(self.hook(|monitor, pick| monitor.pick(pick)));
+        let chart = Chart::new(self.hook(|monitor, pick| monitor.pick_from_line(pick)));
         let lists = self.list_callbacks();
         let table = Table::new(lists.clone());
         let ports = PortsPage::new(lists);
@@ -843,14 +896,14 @@ impl Monitor {
         place_controls(&head, &toolbar);
 
         let message_title = gtk::Label::new(None);
-        message_title.add_css_class("message-title");
+        message_title.add_css_class("sheet-message-title");
         let message_body = gtk::Label::builder()
             .wrap(true)
             .justify(gtk::Justification::Center)
             .build();
-        message_body.add_css_class("message-body");
+        message_body.add_css_class("sheet-message-body");
         let message = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        message.add_css_class("message");
+        message.add_css_class("sheet-message");
         message.set_vexpand(true);
         message.set_valign(gtk::Align::Center);
         message.append(&message_title);
@@ -915,6 +968,8 @@ impl Monitor {
             if let Some(monitor) = weak.upgrade() {
                 monitor.window.replace(None);
                 monitor.ui.replace(None);
+                monitor.state.borrow_mut().window_closed();
+                monitor.hold.set(false);
             }
             glib::Propagation::Proceed
         });
@@ -933,6 +988,7 @@ impl Monitor {
             table,
             ports,
             details,
+            details_shown: Cell::new(false),
         });
         // The sidebar counts the ports, so they are looked at for as long as the window is there.
         let (weak, shown) = (Rc::downgrade(self), Rc::downgrade(&ui));
@@ -1021,17 +1077,22 @@ impl Monitor {
 /// The window buttons: at the top of the sidebar as Frost's dots, else at the end of the toolbar.
 fn place_controls(head: &gtk::Box, toolbar: &gtk::Box) {
     let controls = autark_common::chrome::controls(true);
-    let (head, toolbar) = (head.downgrade(), toolbar.downgrade());
+    let (head, toolbar, weak) = (head.downgrade(), toolbar.downgrade(), controls.downgrade());
+    // Weak: the listener outlives the window.
     let place = move |dots: bool| {
-        let (Some(head), Some(toolbar)) = (head.upgrade(), toolbar.upgrade()) else {
+        let (Some(head), Some(toolbar), Some(controls)) =
+            (head.upgrade(), toolbar.upgrade(), weak.upgrade())
+        else {
             return;
         };
         if let Some(parent) = controls.parent().and_downcast::<gtk::Box>() {
             parent.remove(&controls);
         }
         if dots {
+            head.remove_css_class("bare");
             head.prepend(&controls);
         } else {
+            head.add_css_class("bare");
             toolbar.append(&controls);
         }
     };
@@ -1228,6 +1289,59 @@ mod tests {
         monitor.show_page(Page::Memory);
         let first = ui.table.columns().first_child().expect("a header");
         assert_eq!(first.width_request(), 120);
+    }
+
+    /// An application and a window's state with one app, picked.
+    fn picked() -> (gtk::Application, Rc<Monitor>) {
+        gtk::init().expect("a display");
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        let monitor = Monitor::unfed(&app);
+        monitor.state.borrow_mut().receive(one_app(5.0));
+        monitor.state.borrow_mut().picked = Some(Pick::App("/app.slice/a.scope".into()));
+        (app, monitor)
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn details_is_told_once_that_it_was_left() {
+        let (_app, monitor) = picked();
+        let _window = monitor.build();
+        monitor.refresh();
+        let ui = monitor.ui.borrow().clone().expect("the parts");
+        assert_eq!(ui.details.closes.get(), 0);
+        monitor.open_details();
+        monitor.show_page(Page::Memory);
+        monitor.refresh();
+        monitor.refresh();
+        assert_eq!(ui.details.closes.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_search_is_emptied_by_clear_search_and_by_closing_the_window() {
+        let (_app, monitor) = picked();
+        monitor.show_window();
+        let ui = monitor.ui.borrow().clone().expect("the parts");
+        let search = |text: &str| {
+            ui.search.set_text(text);
+            monitor.state.borrow_mut().search(text);
+        };
+        search("nothing");
+        (monitor.list_callbacks().on_clear_search)();
+        assert_eq!(ui.search.text(), "");
+        assert_eq!(monitor.state.borrow().query, "");
+
+        monitor.state.borrow_mut().picked = Some(Pick::App("/app.slice/a.scope".into()));
+        monitor.open_details();
+        search("a");
+        monitor.hold.set(true);
+        let window = monitor.window.borrow().clone().expect("the window");
+        window.close();
+        assert_eq!(monitor.state.borrow().query, "");
+        assert!(!monitor.state.borrow().details);
+        assert!(!monitor.hold.get());
     }
 
     fn texts(widget: &gtk::Widget) -> Vec<String> {

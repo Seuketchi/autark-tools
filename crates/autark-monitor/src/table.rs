@@ -154,7 +154,7 @@ impl Table {
             };
             let flag = view.history.flag(&app.id);
             out_rows.append(&self.row(view, Some(app), &app.name, flag.as_deref(), cells));
-            if !view.expanded.contains(&app.id) {
+            if !view.expanded.contains(&Pick::App(app.id.clone())) {
                 continue;
             }
             for process in &app.processes {
@@ -221,7 +221,7 @@ impl Table {
             if matches!(view.pick, Some(Pick::App(id)) if *id == app.id) {
                 row.add_css_class("selected");
             }
-            let open = view.expanded.contains(&app.id);
+            let open = view.expanded.contains(&Pick::App(app.id.clone()));
             let chevron = gtk::Button::from_icon_name(if open {
                 "pan-down-symbolic"
             } else {
@@ -230,8 +230,8 @@ impl Table {
             chevron.add_css_class("chevron");
             chevron.add_css_class("flat");
             chevron.set_sensitive(!app.processes.is_empty());
-            let (expand, id) = (self.calls.on_expand.clone(), app.id.clone());
-            chevron.connect_clicked(move |_| expand(&id));
+            let (expand, pick) = (self.calls.on_expand.clone(), Pick::App(app.id.clone()));
+            chevron.connect_clicked(move |_| expand(pick.clone()));
             row.append(&chevron);
             row.append(&app_icon(app, 22));
         }
