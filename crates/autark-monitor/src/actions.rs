@@ -110,8 +110,8 @@ pub fn sensitivity(view: &View) -> Sensitivity {
         // One process is force quit or left: only an app is asked to quit.
         quit: on && matches!(pick, Some(Pick::App(_))),
         force_quit: on,
-        // Old figures can still be read.
-        details: app.is_some(),
+        // Old figures can still be read. Held down, it is the way back to the list, even from an app that has quit.
+        details: view.details || app.is_some(),
         menu: current,
         // With old figures or none, the sheet already says why nothing can be ended.
         tip: why.filter(|_| current),
@@ -854,6 +854,17 @@ mod tests {
         pick(&mut state, LAUNCHED);
         state.receive(Event::Unavailable("it stopped".into()));
         assert_eq!(on(&state), [false, false, true, false]);
+    }
+
+    #[test]
+    fn the_held_details_button_stays_on_when_the_open_app_quits() {
+        let mut state = live();
+        pick(&mut state, "gone");
+        state.details = true;
+        // It is the way back to the list.
+        assert_eq!(on(&state), [false, false, true, true]);
+        state.details = false;
+        assert_eq!(on(&state), [false, false, false, true]);
     }
 
     #[test]
