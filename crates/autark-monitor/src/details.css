@@ -1,0 +1,18 @@
+/* Details, in the sheet's place. */
+
+window.activity .details {
+  padding: 16px 20px;
+}
+
+.details-name {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+window.activity:not(.frost) .details button.primary {
+  min-height: 28px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background-color: @accent;
+  color: @on_accent;
+}
