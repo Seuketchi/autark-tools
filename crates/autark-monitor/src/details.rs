@@ -6,7 +6,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use autark_common::stats::{App, Snapshot};
-use autark_common::theme;
+use autark_common::{hours, theme};
 use gtk::prelude::*;
 use gtk::{glib, pango};
 
@@ -72,15 +72,16 @@ fn start_of(stat: &str) -> Option<u64> {
         .ok()
 }
 
-/// "Today, 2:06 PM", or the date in place of "Today".
-fn when(at: &glib::DateTime, now: &glib::DateTime) -> String {
+/// "Today, 2:06 PM", or the date in place of "Today"; the time on the 12- or 24-hour clock.
+fn when(at: &glib::DateTime, now: &glib::DateTime, twelve: bool) -> String {
     let day = |time: &glib::DateTime| (time.year(), time.day_of_year());
-    let format = if day(at) == day(now) {
-        "Today, %-I:%M %p"
+    let date = if day(at) == day(now) {
+        "Today".to_owned()
     } else {
-        "%-e %b, %-I:%M %p"
+        at.format("%-e %b").map(Into::into).unwrap_or_default()
     };
-    at.format(format).map(Into::into).unwrap_or_default()
+    let time = hours::hm(at.hour() as u32, at.minute() as u32, twelve);
+    format!("{date}, {time}")
 }
 
 /// One of the four graphs.
@@ -215,35 +216,43 @@ struct Trace {
 
 fn draw(trace: &Trace, cr: &gtk::cairo::Context, width: f64, height: f64) {
     let palette = &theme::look().palette;
-    cr.set_line_width(1.0);
-    theme::set_source(cr, &palette.text, 0.08);
-    for y in [0.5, (height / 2.0).floor() + 0.5, height - 0.5] {
+    let rule = |y: f64| {
+        cr.set_line_width(1.0);
+        theme::set_source(cr, &palette.text, 0.08);
         cr.move_to(0.0, y);
         cr.line_to(width, y);
-    }
-    let _ = cr.stroke();
+        let _ = cr.stroke();
+    };
+    rule(0.5);
+    rule((height / 2.0).floor() + 0.5);
     let count = trace.points.len();
     let span = trace.span.max(count);
-    if count < 2 || trace.top <= 0.0 {
-        return;
-    }
+    let runs = if count < 2 || trace.top <= 0.0 {
+        Vec::new()
+    } else {
+        runs(&trace.points)
+    };
     let x = |at: usize| (span - count + at) as f64 / (span - 1) as f64 * width;
-    cr.set_line_width(1.5);
-    for run in runs(&trace.points) {
-        let line = || {
-            for &(at, value) in &run {
-                let y = height - 1.0 - (value / trace.top).min(1.0) * (height - 2.0);
-                // With no point yet, this moves there.
-                cr.line_to(x(at), y);
-            }
-        };
-        line();
+    let line = |run: &[(usize, f64)]| {
+        for &(at, value) in run {
+            let y = height - 1.0 - (value / trace.top).min(1.0) * (height - 2.0);
+            // With no point yet, this moves there.
+            cr.line_to(x(at), y);
+        }
+    };
+    for run in &runs {
+        line(run);
         cr.line_to(x(run[run.len() - 1].0), height);
         cr.line_to(x(run[0].0), height);
         cr.close_path();
         theme::set_source(cr, &palette.accent_soft, 1.0);
         let _ = cr.fill();
-        line();
+    }
+    // Over the fills, which would hide it.
+    rule(height - 0.5);
+    for run in &runs {
+        line(run);
+        cr.set_line_width(1.5);
         theme::set_source(cr, &palette.accent, 1.0);
         let _ = cr.stroke();
     }
@@ -579,7 +588,8 @@ impl Details {
         let facts = facts(&crate::ports::proc_root(), app);
         let started = facts.started.and_then(|at| {
             let at = glib::DateTime::from_unix_local(at).ok()?;
-            Some(when(&at, &glib::DateTime::now_local().ok()?))
+            let now = glib::DateTime::now_local().ok()?;
+            Some(when(&at, &now, hours::twelve()))
         });
         self.started.set_label(started.as_deref().unwrap_or("—"));
         let path = facts.path.as_deref().unwrap_or("—");
@@ -741,8 +751,12 @@ mod tests {
         let at = |day: i32, hour: i32, minute: i32| {
             glib::DateTime::from_local(2026, 12, day, hour, minute, 0.0).unwrap()
         };
-        assert_eq!(when(&at(25, 14, 6), &at(25, 18, 0)), "Today, 2:06 PM");
-        assert_eq!(when(&at(3, 9, 30), &at(25, 18, 0)), "3 Dec, 9:30 AM");
+        let (today, earlier, now) = (at(25, 14, 6), at(3, 9, 30), at(25, 18, 0));
+        // As Settings has the clock.
+        assert_eq!(when(&today, &now, true), "Today, 2:06 PM");
+        assert_eq!(when(&earlier, &now, true), "3 Dec, 9:30 AM");
+        assert_eq!(when(&today, &now, false), "Today, 14:06");
+        assert_eq!(when(&earlier, &now, false), "3 Dec, 09:30");
     }
 
     #[test]
@@ -819,6 +833,25 @@ mod tests {
         assert_eq!(power.points, [Some(24.0), None, Some(24.0)]);
         // Drawn as two stretches, each where its readings were.
         assert_eq!(runs(&power.points), [vec![(0, 24.0)], vec![(2, 24.0)]]);
+    }
+
+    #[test]
+    fn the_baseline_shows_over_the_fill() {
+        let trace = Trace {
+            points: vec![Some(50.0); 4],
+            top: 100.0,
+            span: 4,
+        };
+        let mut surface =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 100, 72).expect("a surface");
+        let cr = gtk::cairo::Context::new(&surface).expect("a context");
+        draw(&trace, &cr, 100.0, 72.0);
+        drop(cr);
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("the pixels");
+        let pixel = |x: usize, y: usize| data[y * stride + x * 4..][..4].to_vec();
+        // Both are under the app's line; only the lower one is on the baseline.
+        assert_ne!(pixel(50, 71), pixel(50, 60));
     }
 
     #[test]

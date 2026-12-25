@@ -11,6 +11,7 @@ window.activity .details-head {
 
 window.activity .details-busy {
   font-size: 12px;
+  font-weight: 600;
   color: mix(@warning, @text, 0.35);
 }
 
