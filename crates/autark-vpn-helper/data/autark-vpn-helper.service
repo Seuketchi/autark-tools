@@ -1,12 +1,17 @@
-# systemd unit for the VPN helper, started by D-Bus on demand. openvpn is its child: stopping the helper stops the tunnels.
+# systemd unit for the VPN helper, started by D-Bus on demand. Stopping the helper stops the tunnels: openvpn is its
+# child, and a WireGuard tunnel, which networkd holds, is removed by ExecStopPost.
 [Unit]
-Description=Autark VPN helper (connect your own OpenVPN profiles)
+Description=Autark VPN helper (connect your own OpenVPN and WireGuard profiles)
 
 [Service]
 Type=dbus
 BusName=org.autark.Vpn1
 ExecStart=/usr/libexec/autark-vpn-helper
+# Run however the helper ended, a crash included.
+ExecStopPost=/usr/libexec/autark-vpn-helper --cleanup
 User=root
+# Lets it hand a WireGuard key file to networkd's group without CAP_CHOWN.
+SupplementaryGroups=systemd-network
 # Each tunnel's sanitised config, keys and management socket, readable by root alone.
 RuntimeDirectory=autark-vpn
 RuntimeDirectoryMode=0700
@@ -16,6 +21,8 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
+# Where WireGuard tunnels are described to networkd; in memory, gone at a restart.
+ReadWritePaths=-/run/systemd/network
 PrivateTmp=yes
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw

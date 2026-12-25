@@ -1,0 +1,12 @@
+[package]
+name = "autark-airplane"
+description = "Airplane mode: every radio off and back as it was, with a two-minute revert unless kept."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3.27.0"

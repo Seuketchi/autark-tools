@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use autark_common::stats::{App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot};
+use autark_common::stats::{
+    App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot, is_launched_app,
+};
 
 /// `/proc` reports CPU time in these ticks on every architecture Autark runs on.
 const TICKS_PER_SECOND: f64 = 100.0;
@@ -212,24 +214,7 @@ impl Sampler {
                 watts,
                 processes,
             };
-            // One app can run in several cgroups (a browser and its helpers); show it once.
-            match apps
-                .iter_mut()
-                .find(|other| other.desktop_id.is_some() && other.desktop_id == app.desktop_id)
-            {
-                Some(other) => {
-                    other.cpu += app.cpu;
-                    other.memory += app.memory;
-                    other.disk.read += app.disk.read;
-                    other.disk.write += app.disk.write;
-                    other.watts = match (other.watts, app.watts) {
-                        (Some(a), Some(b)) => Some(a + b),
-                        (a, b) => a.or(b),
-                    };
-                    other.processes.extend(app.processes);
-                }
-                None => apps.push(app),
-            }
+            add_app(&mut apps, app);
         }
         apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
 
@@ -317,6 +302,31 @@ impl Sampler {
                 })
             })
             .collect()
+    }
+}
+
+/// Adds one cgroup's readings to the list. One app can run in several cgroups (a browser and its helpers); it is
+/// shown once.
+fn add_app(apps: &mut Vec<App>, app: App) {
+    // Never a service into a launched app, or the other way round: Force quit and Quit apps go by the row's id, and
+    // would end the service's processes with the app's.
+    match apps.iter_mut().find(|other| {
+        other.desktop_id.is_some()
+            && other.desktop_id == app.desktop_id
+            && is_launched_app(&other.id) == is_launched_app(&app.id)
+    }) {
+        Some(other) => {
+            other.cpu += app.cpu;
+            other.memory += app.memory;
+            other.disk.read += app.disk.read;
+            other.disk.write += app.disk.write;
+            other.watts = match (other.watts, app.watts) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            };
+            other.processes.extend(app.processes);
+        }
+        None => apps.push(app),
     }
 }
 
@@ -652,6 +662,41 @@ mod tests {
                 write: 52
             }
         );
+    }
+
+    #[test]
+    fn a_service_is_not_folded_into_the_launched_app_of_the_same_name() {
+        let app = |unit: &str, pid| App {
+            id: format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}"),
+            desktop_id: Some("emacs.desktop".into()),
+            processes: vec![Process {
+                pid,
+                ..Process::default()
+            }],
+            ..App::default()
+        };
+        // Force quit and Quit apps go by the row's unit, so the row must not carry a service's processes.
+        for units in [
+            ["emacs.service", "app-gnome-emacs-42.scope"],
+            ["app-gnome-emacs-42.scope", "emacs.service"],
+            ["app-emacs@autostart.service", "app-gnome-emacs-42.scope"],
+            ["app-emacs-autostart.service", "app-gnome-emacs-42.scope"],
+            [
+                "app-emacs.slice/app-emacs@autostart.service",
+                "app-gnome-emacs-42.scope",
+            ],
+        ] {
+            let mut apps = Vec::new();
+            add_app(&mut apps, app(units[0], 1));
+            add_app(&mut apps, app(units[1], 2));
+            assert_eq!(apps.len(), 2, "{units:?}");
+        }
+        // Two cgroups of a launched app are still one row.
+        let mut apps = Vec::new();
+        add_app(&mut apps, app("app-gnome-emacs-42.scope", 1));
+        add_app(&mut apps, app("app-autark-emacs-0a1b2c3d.scope", 2));
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].processes.len(), 2);
     }
 
     #[test]
