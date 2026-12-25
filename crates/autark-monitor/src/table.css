@@ -1,131 +1,242 @@
-/* The app list and the ports list. */
+/* The app list and the ports list: headings over a rule, 28 px rows with corners of 6. */
 
-.columns {
-  min-height: 32px;
-  padding: 0 20px;
-  border-bottom: 1px solid alpha(@text, 0.08);
+window.activity .columns {
+  min-height: 28px;
+  margin: 0 8px;
+  padding: 0 12px 0 36px;
+  border-bottom: 1px solid @border;
 }
 
-.columns label {
-  font-size: 11px;
+window.activity .ports .columns {
+  padding: 0 12px;
+}
+
+window.activity .columns label.heading,
+window.activity .columns button.heading {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.activity .columns button.heading {
+  min-width: 0;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  box-shadow: none;
+  font-weight: 400;
+}
+
+window.activity .columns button.heading:hover {
+  background: none;
+  color: @text;
+}
+
+window.activity .columns button.heading.sorted {
+  color: @text;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  color: @text3;
 }
 
-.rows {
+window.activity .rows {
+  padding: 0 8px 4px;
+}
+
+window.activity .ports .rows {
   padding: 4px 8px;
 }
 
-.row {
-  min-height: 38px;
+.rows .group,
+.rows .no-apps {
+  min-height: 28px;
   padding: 0 12px;
-  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
 }
 
-.row:hover {
-  background-color: alpha(@text, 0.03);
+.rows .no-apps {
+  padding-left: 36px;
+  font-weight: 400;
+  color: @text2;
 }
 
-window:not(.frost) .row.selected {
-  background-color: @accent_soft;
+.rows .rule {
+  min-height: 1px;
+  background-color: @border;
+}
+
+.rows .row {
+  min-height: 28px;
+  padding: 0 12px 0 6px;
+  border-radius: 6px;
+}
+
+/* No chevron before these: they start where the headings do. */
+.rows .row.whole {
+  padding-left: 36px;
+}
+
+.rows .row.process {
+  padding-left: 78px;
+}
+
+.ports .rows .row {
+  padding: 0 12px;
+}
+
+.rows .row:hover {
+  background-color: @control;
+}
+
+.rows .row:focus-visible {
+  outline: 2px solid alpha(@accent, 0.5);
+  outline-offset: -2px;
+}
+
+.rows .identity {
+  margin-left: 6px;
+}
+
+.ports .rows .identity,
+.rows .row.whole .identity,
+.rows .row.process .identity {
+  margin-left: 0;
 }
 
 .row .name {
   font-weight: 500;
 }
 
-.row.process {
-  min-height: 30px;
-  padding-left: 66px;
-}
-
 .row.process .name {
-  font-family: "Geist Mono", monospace;
-  font-size: 12px;
   font-weight: 400;
+}
+
+.row.process label {
   color: @text2;
 }
 
-.row.process .number {
-  font-size: 12px;
-  color: @text2;
-}
-
-button.chevron {
-  min-width: 16px;
-  min-height: 16px;
-  color: @text3;
-  -gtk-icon-size: 12px;
-}
-
-button.chevron:disabled {
-  opacity: 0.25;
-}
-
-.number {
+.row .number {
   font-feature-settings: "tnum";
 }
 
-window:not(.frost) .stop-button {
-  min-height: 26px;
-  padding: 0 12px;
-  border: 1px solid alpha(@text, 0.12);
-  border-radius: 7px;
-  background-color: @surface;
-  font-size: 12px;
-}
-
-.stop-button:disabled {
-  opacity: 0.4;
-}
-
-/* Frost */
-
-window.activity.frost .columns {
-  padding: 0 calc(var(--space-4) + var(--space-2));
-}
-
-window.activity.frost .columns label {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
+/* On the graphics card and doing nothing there: quieter than a figure. */
+.row .number.idle {
   color: @text2;
 }
 
-window.activity.frost .row:hover {
-  background-color: @control;
+.row-flag {
+  font-size: 12px;
+  font-weight: 500;
+  color: @warning;
 }
 
-window.activity.frost .row.selected {
+.ports .protocol {
+  padding-left: 36px;
+}
+
+/* The picked row, after the hover so that it stays green under the pointer. */
+window.activity .rows .row.selected {
   background-color: @accent;
+}
+
+window.activity .rows .row.selected label,
+window.activity .rows .row.selected button.chevron {
   color: @on_accent;
 }
 
-window.activity.frost .row.selected label,
-window.activity.frost .row.selected button.chevron {
-  color: @on_accent;
+.rows .row.selected .name {
+  font-weight: 600;
 }
 
-window.activity.frost .row.selected .flag {
+/* A window behind another has its picked rows grey. */
+window.activity:backdrop .rows .row.selected {
+  background-color: @selection_inactive;
+}
+
+window.activity:backdrop .rows .row.selected label,
+window.activity:backdrop .rows .row.selected button.chevron {
+  color: @text;
+}
+
+window.activity .rows button.chevron {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
   background: none;
+  box-shadow: none;
+  color: @text2;
 }
 
-window.activity.frost .row.selected .tile {
-  background-color: alpha(@on_accent, 0.2);
+window.activity .rows button.chevron:disabled {
+  opacity: 0.25;
 }
 
-window.activity.frost button.chevron {
+/* The pictures: an app's letter, and the signs for what has no icon. */
+window.activity .rows .tile,
+.rows .sign-tile {
   min-width: 20px;
   min-height: 20px;
-  background: none;
-}
-
-window.activity.frost button.chevron:hover {
+  border-radius: 4px;
   background-color: @control;
 }
 
-window.activity.frost .stop-button {
+.rows .sign-tile {
+  color: @text2;
+}
+
+.rows .row.whole .sign-tile {
+  color: @text;
+}
+
+window.activity .rows .row.selected .tile,
+window.activity .rows .row.selected .sign-tile {
+  background-color: alpha(@on_accent, 0.2);
+  color: @on_accent;
+}
+
+window.activity:backdrop .rows .row.selected .tile,
+window.activity:backdrop .rows .row.selected .sign-tile {
+  background-color: @control;
+  color: @text;
+}
+
+.rows .network-note {
+  min-height: 28px;
+  padding: 0 12px 0 36px;
+  font-size: 13px;
+  color: @text2;
+}
+
+.rows .no-match label {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.activity .rows .no-match button label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.activity .rows button.stop-button {
   min-height: 24px;
+  padding: 0 12px;
+  border-radius: 6px;
   font-size: 12px;
+  font-weight: 500;
+}
+
+/* The row under the pointer has the button's own fill: the button stands out from it. */
+window.activity .rows .row:hover button.stop-button {
+  background-color: @control_hover;
+}
+
+window.activity .rows button.stop-button:disabled {
+  opacity: 0.45;
+}
+
+window.activity:not(.frost) .rows button.stop-button {
+  border: 1px solid alpha(@text, 0.12);
+  background-color: @surface;
 }

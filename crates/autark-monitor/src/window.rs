@@ -1279,23 +1279,20 @@ mod tests {
         let _window = monitor.build();
         monitor.refresh();
         let ui = monitor.ui.borrow().clone().expect("the parts");
-        let row = ui.table.rows().first_child().expect("a row");
+        // This program was not launched as an app: it is in the Background row, at the end of the list.
+        let row = ui.table.rows().last_child().expect("a row");
         monitor.state.borrow_mut().receive(one_app(42.0));
         monitor.refresh();
         assert_eq!(
-            ui.table.rows().first_child().as_ref(),
+            ui.table.rows().last_child().as_ref(),
             Some(&row),
             "the row was rebuilt"
         );
-        assert!(
-            texts(&row).contains(&"42.0".to_owned()),
-            "{:?}",
-            texts(&row)
-        );
+        assert!(texts(&row).contains(&"42%".to_owned()), "{:?}", texts(&row));
         // A page with other columns gives the headers their own widths.
         monitor.show_page(Page::Memory);
-        let first = ui.table.columns().first_child().expect("a header");
-        assert_eq!(first.width_request(), 120);
+        let last = ui.table.columns().last_child().expect("a header");
+        assert_eq!(last.width_request(), 160);
     }
 
     /// An application and a window's state with one app, picked.
