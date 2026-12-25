@@ -12,10 +12,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 use crate::launch::{Request, parse_scope_name};
 
@@ -99,6 +100,11 @@ impl Choices {
 
 /// Whether the card can be used: its driver is loaded and Autark's files for it are there. Looking does not wake it.
 pub fn ready() -> bool {
+    // A test that runs itself again with its own config brings its own card too, whatever this machine has.
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("AUTARK_TEST_CARD_ROOT") {
+        return ready_in(Path::new(&root));
+    }
     ready_in(Path::new("/"))
 }
 
@@ -199,11 +205,52 @@ pub fn apps() -> Vec<App> {
 
 /// Whether the app with this desktop id starts on the card, as things are now.
 pub fn on_card(id: &str) -> bool {
-    Choices::load().on_card(id, ready())
+    Choices::load().on_card(&switch_id(id), ready())
 }
 
-/// [`prepare`] for an app that GIO starts itself, through `context`.
-pub fn prepare_context(context: &gio::AppLaunchContext, card: bool) {
+/// The id whose switch the app `id` goes by (see [`followed`]).
+pub fn switch_id(id: &str) -> String {
+    use gio::prelude::AppInfoExt;
+    let entries: Vec<(String, String, bool)> = gio::AppInfo::all()
+        .into_iter()
+        .filter_map(|app| {
+            let exec = app.commandline()?.to_string_lossy().into_owned();
+            Some((app.id()?.into(), exec, app.should_show()))
+        })
+        .collect();
+    followed(id, &entries)
+}
+
+/// [`prepare`] for a program started by its name, or for the app of that name, as that app's switch says. A name no
+/// entry goes by leaves the request as it is.
+pub fn prepare_named(request: &mut Request, name: &str) {
+    if let Some(id) = installed_entry(name) {
+        prepare(request, on_card(&id));
+    }
+}
+
+/// Runs `start` with `context` set as [`prepare_context`] sets it.
+pub fn with_context<T>(context: &gio::AppLaunchContext, card: bool, start: impl FnOnce() -> T) -> T {
+    use gio::prelude::AppLaunchContextExt;
+    // The caller's context is put back after: it may be used again, for another app.
+    let had = context.environment();
+    prepare_context(context, card);
+    let out = start();
+    for (name, _) in CARD {
+        let value = had.iter().find_map(|line| {
+            let bytes = line.as_encoded_bytes().strip_prefix(name.as_bytes())?;
+            bytes.strip_prefix(b"=")
+        });
+        match value {
+            Some(value) => context.setenv(name, OsStr::from_bytes(value)),
+            None => context.unsetenv(name),
+        }
+    }
+    out
+}
+
+/// [`prepare`] for an app that GIO starts itself, through `context`, which is changed (see [`with_context`]).
+fn prepare_context(context: &gio::AppLaunchContext, card: bool) {
     use gio::prelude::AppLaunchContextExt;
     for (name, _) in CARD {
         context.unsetenv(name);
@@ -213,24 +260,29 @@ pub fn prepare_context(context: &gio::AppLaunchContext, card: bool) {
     }
 }
 
-/// The words of an `Exec` line, without their quotes: enough to tell which program it runs.
-fn words(exec: &str) -> impl Iterator<Item = &str> {
-    exec.split_whitespace().map(|word| word.trim_matches('"'))
+/// The words of an `Exec` line, without their quotes; none when it does not split.
+fn words(exec: &str) -> Vec<OsString> {
+    glib::shell_parse_argv(exec).unwrap_or_default()
 }
 
-/// The file name of the program an `Exec` line runs, past `env`, its assignments and `prime-run`.
-fn program(exec: &str) -> Option<&str> {
-    words(exec)
-        .filter(|word| !word.contains('='))
-        .filter_map(|word| Path::new(word).file_name()?.to_str())
-        .find(|name| !matches!(*name, "env" | "prime-run"))
+/// The program an `Exec` line runs, as it is written there, past `env`, its assignments and `prime-run`.
+fn program_word(exec: &str) -> Option<OsString> {
+    words(exec).into_iter().find(|word| {
+        !word.as_encoded_bytes().contains(&b'=') && !named(word, "env") && !named(word, "prime-run")
+    })
+}
+
+/// The file name of the program an `Exec` line runs.
+fn program(exec: &str) -> Option<String> {
+    let word = program_word(exec)?;
+    Some(Path::new(&word).file_name()?.to_str()?.to_owned())
 }
 
 /// Whether the entry asks for the card itself, with `prime-run`.
 pub fn asks_for_card(exec: &str) -> bool {
     words(exec)
-        .next()
-        .is_some_and(|first| named(OsStr::new(first), "prime-run"))
+        .first()
+        .is_some_and(|first| named(first, "prime-run"))
 }
 
 /// The apps open in a scope of their own, by the scope's app name, and whether each was started on the card: read from
@@ -265,7 +317,7 @@ pub fn started_on_card(open: &HashMap<String, bool>, id: &str, exec: &str) -> Op
     let name = id.strip_suffix(".desktop").unwrap_or(id);
     // A shortcut names the scope after the program, which is not always the entry's name.
     open.get(name)
-        .or_else(|| open.get(program(exec)?))
+        .or_else(|| open.get(&program(exec)?))
         .copied()
 }
 
@@ -275,7 +327,11 @@ fn entry_for(name: &str, entries: &[(String, String)]) -> Option<String> {
     entries
         .iter()
         .find(|(id, _)| *id == file || id == name)
-        .or_else(|| entries.iter().find(|(_, exec)| program(exec) == Some(name)))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(_, exec)| program(exec).as_deref() == Some(name))
+        })
         .map(|(id, _)| id.clone())
 }
 
@@ -292,6 +348,34 @@ pub fn installed_entry(name: &str) -> Option<String> {
     entry_for(name, &entries)
 }
 
+/// The entry whose switch `id` goes by. An entry hidden from menus is listed nowhere, so it has no switch of its own:
+/// one that runs the same program as a listed entry follows that one, the one it is named after if there is one. Each
+/// entry is its id, its `Exec` line and whether it is listed.
+fn followed(id: &str, entries: &[(String, String, bool)]) -> String {
+    let own = || id.to_owned();
+    let Some((_, exec, false)) = entries.iter().find(|(found, ..)| found == id) else {
+        return own();
+    };
+    let Some(run) = program_word(exec) else {
+        return own();
+    };
+    // What runs another program says nothing about which app it is.
+    if ["sh", "bash", "flatpak"].iter().any(|any| named(&run, any)) {
+        return own();
+    }
+    let stem = |id: &str| id.strip_suffix(".desktop").unwrap_or(id).to_owned();
+    let hidden = stem(id);
+    entries
+        .iter()
+        .filter(|(_, exec, listed)| *listed && program_word(exec).as_ref() == Some(&run))
+        .map(|(found, ..)| found)
+        .max_by_key(|found| {
+            let named_after = hidden.starts_with(&stem(found));
+            (named_after, std::cmp::Reverse(*found))
+        })
+        .map_or_else(own, Clone::clone)
+}
+
 /// Writes a switch into the user's `graphics.toml`.
 pub fn save(change: Change) -> Result<(), String> {
     save_in(&crate::config::paths(NAME), change)
@@ -299,7 +383,7 @@ pub fn save(change: Change) -> Result<(), String> {
 
 /// [`save`] with the files named, the user's then the system's: the rest of the file stays, a user's file that is not
 /// there yet starts from the system's, since it replaces it, and one that does not parse is left as it is.
-fn save_in(paths: &[PathBuf], change: Change) -> Result<(), String> {
+pub fn save_in(paths: &[PathBuf], change: Change) -> Result<(), String> {
     let user = paths.first().ok_or("no folder for graphics.toml")?;
     let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", user.display());
     let text = match std::fs::read_to_string(user) {
@@ -311,8 +395,14 @@ fn save_in(paths: &[PathBuf], change: Change) -> Result<(), String> {
         Err(error) => return Err(failed(&error)),
     };
     let mut document: DocumentMut = text.parse().map_err(|error| failed(&error))?;
+    // A file that parses but does not read as switches has a mistake in it too, and writing would hide or lose it.
+    toml::from_str::<Choices>(&text).map_err(|error| failed(&error))?;
     match change {
-        Change::Main(on) => document["default"] = value(if on { "card" } else { "integrated" }),
+        Change::Main(on) => set(
+            document.as_table_mut(),
+            "default",
+            if on { "card" } else { "integrated" },
+        ),
         // On is the default, so only an app that is off has a line.
         Change::App(id, true) => {
             if let Some(apps) = document.get_mut("apps").and_then(Item::as_table_like_mut) {
@@ -323,7 +413,9 @@ fn save_in(paths: &[PathBuf], change: Change) -> Result<(), String> {
             if document.get("apps").and_then(Item::as_table_like).is_none() {
                 document.insert("apps", Item::Table(Table::new()));
             }
-            document["apps"][id] = value(false);
+            if let Some(apps) = document.get_mut("apps").and_then(Item::as_table_like_mut) {
+                set(apps, id, false);
+            }
         }
     }
     if let Some(folder) = user.parent() {
@@ -334,6 +426,20 @@ fn save_in(paths: &[PathBuf], change: Change) -> Result<(), String> {
     std::fs::write(&next, document.to_string())
         .and_then(|()| std::fs::rename(&next, user))
         .map_err(|error| failed(&error))
+}
+
+/// Sets `key`, keeping the comment after the value that was there.
+fn set(table: &mut dyn TableLike, key: &str, new: impl Into<Value>) {
+    let mut new = new.into();
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        None => {
+            table.insert(key, Item::Value(new));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -561,6 +667,83 @@ mod tests {
         assert!(!choices(&saved()).main_on() && !choices(&saved()).app_on("b.desktop"));
         save_in(&paths, Change::Main(true)).unwrap();
         assert!(choices(&saved()).main_on());
+    }
+
+    #[test]
+    fn the_comment_after_a_switch_stays_when_it_is_thrown() {
+        let user = folder("comment").join("graphics.toml");
+        std::fs::write(&user, "default = \"card\" # keep me\n[apps]\n\"a.desktop\" = true # and me\n")
+            .unwrap();
+        let paths = std::slice::from_ref(&user);
+        save_in(paths, Change::Main(false)).unwrap();
+        save_in(paths, Change::App("a.desktop", false)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&user).unwrap(),
+            "default = \"integrated\" # keep me\n[apps]\n\"a.desktop\" = false # and me\n"
+        );
+    }
+
+    #[test]
+    fn a_file_that_does_not_read_as_switches_is_not_written_over() {
+        let user = folder("invalid").join("graphics.toml");
+        for text in [
+            "default = \"intel\"\n",
+            "apps = 3\n",
+            "[apps]\n\"a.desktop\" = \"no\"\n",
+        ] {
+            std::fs::write(&user, text).unwrap();
+            let paths = std::slice::from_ref(&user);
+            for change in [Change::Main(true), Change::App("b.desktop", false)] {
+                assert!(save_in(paths, change).is_err(), "{text}");
+            }
+            assert_eq!(std::fs::read_to_string(&user).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn an_entry_hidden_from_menus_goes_by_the_listed_one_that_runs_its_program() {
+        let entry = |id: &str, exec: &str, shown| (id.to_owned(), exec.to_owned(), shown);
+        let entries = [
+            entry("a.viewer.desktop", "prime-run \"/opt/My Apps/solid\" --view", true),
+            entry("solid.desktop", "prime-run \"/opt/My Apps/solid\" %F", true),
+            entry(
+                "solid.links.desktop",
+                "prime-run \"/opt/My Apps/solid\" --open-url %u",
+                false,
+            ),
+            entry("other.desktop", "\"/opt/My Apps/other\"", true),
+            entry("run.desktop", "sh -c solid", true),
+            entry("hidden-run.desktop", "sh -c other", false),
+            entry("alone.desktop", "alone", false),
+        ];
+        assert_eq!(followed("solid.links.desktop", &entries), "solid.desktop");
+        for own in [
+            "solid.desktop",
+            "a.viewer.desktop",
+            "hidden-run.desktop",
+            "alone.desktop",
+            "gone.desktop",
+        ] {
+            assert_eq!(followed(own, &entries), own);
+        }
+    }
+
+    #[test]
+    fn a_launch_context_is_left_as_the_caller_had_it() {
+        use gio::prelude::AppLaunchContextExt;
+        let context = gio::AppLaunchContext::new();
+        context.setenv("WGPU_POWER_PREF", "mine");
+        context.unsetenv("__GLX_VENDOR_LIBRARY_NAME");
+        let sorted = || {
+            let mut all = context.environment();
+            all.sort();
+            all
+        };
+        let before = sorted();
+        let seen = with_context(&context, true, sorted);
+        assert!(seen.iter().any(|line| line == "__GLX_VENDOR_LIBRARY_NAME=nvidia"));
+        assert!(seen.iter().any(|line| line == "WGPU_POWER_PREF=high"));
+        assert_eq!(sorted(), before);
     }
 
     #[test]
