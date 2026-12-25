@@ -1024,6 +1024,7 @@ mod tests {
             cpu: Cpu {
                 total: 37.4,
                 cores: vec![10.0, 80.0, 20.0, 40.0],
+                temperature: None,
             },
             memory: Memory {
                 total: 16_000_000_000,
@@ -1031,6 +1032,7 @@ mod tests {
                 available: 8_000_000_000,
                 swap_total: 4_000_000_000,
                 swap_used: 1_000_000_000,
+                pressure: Default::default(),
             },
             disk: Rate {
                 read: 1_500_000,
@@ -1205,6 +1207,7 @@ mod tests {
             health: Some(88.0),
             cycles: Some(300),
             watts: None,
+            seconds_left: None,
         });
         with.power = Some(Power {
             watts: 9.0,
@@ -1224,6 +1227,7 @@ mod tests {
             name: name.to_owned(),
             cpu,
             memory,
+            start: 0,
         };
         let app = |name: &str, watts: Option<f64>, processes: Vec<Process>| App {
             name: name.to_owned(),

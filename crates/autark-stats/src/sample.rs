@@ -1,13 +1,18 @@
 //! Reading the counters: `/proc` for the system, cgroups for your apps, sysfs for the battery
 //! and the CPU's energy counter. Each sample turns the change since the last one into rates.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use autark_common::desktop;
+use autark_common::launch::parse_scope_name;
 use autark_common::stats::{
-    App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot, is_launched_app,
+    App, Battery, Cpu, Memory, Power, Pressure, Process, Rate, Snapshot, is_desktop_program,
+    is_launched_app, part_name,
 };
+
+use crate::{alerts, psi};
 
 /// `/proc` reports CPU time in these ticks on every architecture Autark runs on.
 const TICKS_PER_SECOND: f64 = 100.0;
@@ -19,10 +24,13 @@ struct CpuTimes {
     total: u64,
 }
 
-#[derive(Clone, Copy, Default)]
-struct AppCounters {
-    usage_usec: u64,
-    disk: Rate,
+/// What a process had done at the last reading.
+#[derive(Clone, Copy)]
+struct Counted {
+    /// Tells it from a later process with its pid.
+    start: u64,
+    ticks: u64,
+    io: Option<Rate>,
 }
 
 struct Previous {
@@ -31,15 +39,32 @@ struct Previous {
     disk: Rate,
     network: Rate,
     energy_uj: Option<u64>,
-    apps: HashMap<String, AppCounters>,
-    processes: HashMap<u32, u64>,
+    /// The CPU time of each cgroup that counts its own, in microseconds.
+    usage: HashMap<String, u64>,
+    processes: HashMap<u32, Counted>,
+}
+
+/// The name and desktop file id of the app with this id, when there is one.
+type Lookup = fn(&str) -> (Option<String>, Option<String>);
+
+fn installed(id: &str) -> (Option<String>, Option<String>) {
+    (desktop::app_name(id), desktop::desktop_id(id))
 }
 
 pub struct Sampler {
+    /// Where `/proc` and `/sys` are: a test reads made-up copies.
+    proc: PathBuf,
+    sys: PathBuf,
+    /// The memory pressure file `autark-stats` watches, and our own view of its level.
+    pressure_file: Option<PathBuf>,
+    pressure: psi::Machine,
+    desktop: Lookup,
     uid: u32,
     previous: Option<Previous>,
     /// Names found for cgroups, since looking up desktop files reads the disk.
     names: HashMap<String, (String, Option<String>)>,
+    /// The same for programs of the login session, by the command of one of their processes.
+    programs: HashMap<String, Option<(String, String)>>,
 }
 
 impl Sampler {
@@ -47,10 +72,27 @@ impl Sampler {
         let uid = std::fs::metadata("/proc/self")
             .map(|meta| std::os::unix::fs::MetadataExt::uid(&meta))
             .unwrap_or(0);
+        let pressure_file = psi::Kernel::open().map(|kernel| kernel.path().to_owned());
+        Self::reading("/proc".into(), "/sys".into(), pressure_file, uid, installed)
+    }
+
+    fn reading(
+        proc: PathBuf,
+        sys: PathBuf,
+        pressure_file: Option<PathBuf>,
+        uid: u32,
+        desktop: Lookup,
+    ) -> Self {
         Self {
+            proc,
+            sys,
+            pressure_file,
+            pressure: psi::Machine::default(),
+            desktop,
             uid,
             previous: None,
             names: HashMap::new(),
+            programs: HashMap::new(),
         }
     }
 
@@ -62,28 +104,36 @@ impl Sampler {
     /// One reading. `helper_watts` is the root helper's answer, used when we can't read the
     /// RAPL counter ourselves.
     pub fn sample(&mut self, helper_watts: Option<f64>) -> Snapshot {
-        let at = Instant::now();
-        let cpu = read("/proc/stat")
+        self.sample_at(Instant::now(), helper_watts)
+    }
+
+    fn sample_at(&mut self, at: Instant, helper_watts: Option<f64>) -> Snapshot {
+        let cpu = read(self.proc.join("stat"))
             .map(|text| parse_stat(&text))
             .unwrap_or_default();
-        let memory = read("/proc/meminfo")
+        let memory = read(self.proc.join("meminfo"))
             .map(|text| parse_meminfo(&text))
             .unwrap_or_default();
-        let disk = read("/proc/diskstats")
+        let disk = read(self.proc.join("diskstats"))
             .map(|text| parse_diskstats(&text))
             .unwrap_or_default();
-        let network = read("/proc/net/dev")
+        let network = read(self.proc.join("net/dev"))
             .map(|text| {
                 parse_net_dev(&text, |name| {
-                    Path::new("/sys/class/net")
+                    self.sys
+                        .join("class/net")
                         .join(name)
                         .join("device")
                         .exists()
                 })
             })
             .unwrap_or_default();
-        let energy_uj = read(RAPL).and_then(|text| text.trim().parse().ok());
-        let battery = battery();
+        let rapl = self.sys.join("class/powercap/intel-rapl:0");
+        let energy_uj = read(rapl.join("energy_uj")).and_then(|text| text.trim().parse().ok());
+        let battery = battery(&self.sys);
+        let temperature =
+            alerts::hottest(&alerts::read_sensors(&self.sys)).map(|sensor| sensor.celsius);
+        let pressure = self.pressure(at);
         let cgroups = self.cgroups();
 
         let previous = self.previous.take();
@@ -133,7 +183,7 @@ impl Sampler {
             previous.as_ref().and_then(|previous| previous.energy_uj),
         ) {
             (Some(now), Some(then)) if seconds > 0.0 => {
-                let range = read("/sys/class/powercap/intel-rapl:0/max_energy_range_uj")
+                let range = read(rapl.join("max_energy_range_uj"))
                     .and_then(|text| text.trim().parse::<u64>().ok())
                     .unwrap_or(u64::MAX);
                 let used = if now >= then {
@@ -164,54 +214,78 @@ impl Sampler {
         };
 
         let mut apps: Vec<App> = Vec::new();
-        let mut app_counters = HashMap::new();
-        let mut process_ticks = HashMap::new();
+        let mut usages = HashMap::new();
+        let mut counted = HashMap::new();
         for cgroup in cgroups {
-            let then = previous
-                .as_ref()
-                .and_then(|previous| previous.apps.get(&cgroup.id))
-                .copied();
-            let usage = then.map_or(0, |then| {
-                cgroup.counters.usage_usec.saturating_sub(then.usage_usec)
-            });
-            let cpu = if seconds > 0.0 && then.is_some() {
-                usage as f64 / 1e4 / seconds
-            } else {
-                0.0
-            };
-            let watts = power
-                .as_ref()
-                .filter(|_| busy_usec > 0.0)
-                .map(|power| power.watts * (usage as f64 / busy_usec).min(1.0));
+            // Added up process by process, from what each did since the last reading: one that is new, or has
+            // another's old pid, has nothing to compare with, and one that left takes nothing with it.
+            let mut ticks = 0;
+            let mut disk: Option<Rate> = None;
             let mut processes = Vec::new();
-            for (pid, name, ticks, rss) in cgroup.processes {
-                let cpu = match previous
+            for process in cgroup.processes {
+                let then = previous
                     .as_ref()
-                    .and_then(|previous| previous.processes.get(&pid))
-                {
-                    Some(&then) if seconds > 0.0 => {
-                        ticks.saturating_sub(then) as f64 * 100.0 / TICKS_PER_SECOND / seconds
+                    .and_then(|previous| previous.processes.get(&process.pid))
+                    .filter(|then| then.start == process.start);
+                let done = then.map_or(0, |then| process.ticks.saturating_sub(then.ticks));
+                ticks += done;
+                if let Some(io) = process.io {
+                    let sum = disk.get_or_insert_default();
+                    if let Some(before) = then.and_then(|then| then.io) {
+                        sum.read += io.read.saturating_sub(before.read);
+                        sum.write += io.write.saturating_sub(before.write);
                     }
-                    _ => 0.0,
-                };
-                process_ticks.insert(pid, ticks);
+                }
+                counted.insert(
+                    process.pid,
+                    Counted {
+                        start: process.start,
+                        ticks: process.ticks,
+                        io: process.io,
+                    },
+                );
                 processes.push(Process {
-                    pid,
-                    name,
-                    cpu,
-                    memory: rss,
+                    pid: process.pid,
+                    name: part_name(&process.name).map_or(process.name, str::to_owned),
+                    cpu: if seconds > 0.0 {
+                        done as f64 * 100.0 / TICKS_PER_SECOND / seconds
+                    } else {
+                        0.0
+                    },
+                    memory: process.rss,
+                    start: process.start,
                 });
             }
             processes.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
-            app_counters.insert(cgroup.id.clone(), cgroup.counters);
+            // The kernel counts a unit's CPU time, exited processes and all; a program sharing its cgroup is what
+            // its processes did.
+            let usage = match cgroup.usage_usec {
+                Some(now) => {
+                    usages.insert(cgroup.id.clone(), now);
+                    previous
+                        .as_ref()
+                        .and_then(|previous| previous.usage.get(&cgroup.id))
+                        .map_or(0, |then| now.saturating_sub(*then))
+                }
+                None => (ticks as f64 * 1e6 / TICKS_PER_SECOND) as u64,
+            };
             let app = App {
                 id: cgroup.id,
+                cgroups: cgroup.cgroups,
                 name: cgroup.name,
                 desktop_id: cgroup.desktop_id,
-                cpu,
+                cpu: if seconds > 0.0 {
+                    usage as f64 / 1e4 / seconds
+                } else {
+                    0.0
+                },
                 memory: cgroup.memory,
-                disk: rate(cgroup.counters.disk, then.map(|then| then.disk)),
-                watts,
+                disk: rate(disk.unwrap_or_default(), Some(Rate::default())),
+                disk_unknown: disk.is_none(),
+                watts: power
+                    .as_ref()
+                    .filter(|_| busy_usec > 0.0)
+                    .map(|power| power.watts * (usage as f64 / busy_usec).min(1.0)),
                 processes,
             };
             add_app(&mut apps, app);
@@ -224,8 +298,8 @@ impl Sampler {
             disk,
             network,
             energy_uj,
-            apps: app_counters,
-            processes: process_ticks,
+            usage: usages,
+            processes: counted,
         });
         Snapshot {
             time: SystemTime::now()
@@ -234,8 +308,9 @@ impl Sampler {
             cpu: Cpu {
                 total: cpu_percent.first().copied().unwrap_or(0.0),
                 cores: cpu_percent.iter().skip(1).copied().collect(),
+                temperature,
             },
-            memory,
+            memory: Memory { pressure, ..memory },
             disk: rate(disk, previous.as_ref().map(|previous| previous.disk)),
             network: rate(network, previous.as_ref().map(|previous| previous.network)),
             power,
@@ -244,69 +319,186 @@ impl Sampler {
         }
     }
 
-    /// Every cgroup of yours with processes in it: apps, session services, the login session.
+    /// How short of memory we are, with the same hysteresis as the alert.
+    fn pressure(&mut self, at: Instant) -> Pressure {
+        let Some(reading) = self
+            .pressure_file
+            .as_ref()
+            .and_then(read)
+            .and_then(|text| psi::parse(&text))
+        else {
+            return Pressure::Normal;
+        };
+        self.pressure.update(at, reading);
+        match self.pressure.level() {
+            psi::Level::Normal => Pressure::Normal,
+            psi::Level::Warning => Pressure::Tight,
+            psi::Level::High => Pressure::Low,
+        }
+    }
+
+    /// Every cgroup of yours with processes in it: apps and session services, and the programs that share the login
+    /// session's cgroup, each on its own.
     fn cgroups(&mut self) -> Vec<Cgroup> {
-        let root = PathBuf::from(format!(
-            "/sys/fs/cgroup/user.slice/user-{0}.slice",
-            self.uid
-        ));
+        let base = self.sys.join("fs/cgroup");
+        let root = base.join(format!("user.slice/user-{0}.slice", self.uid));
         let mut leaves = Vec::new();
         collect_leaves(&root, &mut leaves);
-        leaves
-            .into_iter()
-            .filter_map(|dir| {
-                let pids: Vec<u32> = read(dir.join("cgroup.procs"))?
-                    .lines()
-                    .filter_map(|line| line.trim().parse().ok())
-                    .collect();
-                if pids.is_empty() {
-                    return None;
-                }
-                let id = dir
-                    .strip_prefix("/sys/fs/cgroup")
-                    .ok()?
-                    .to_string_lossy()
-                    .into_owned();
-                let leaf = dir.file_name()?.to_string_lossy().into_owned();
-                let (name, desktop_id) = self
-                    .names
-                    .entry(id.clone())
-                    .or_insert_with(|| name_for(&leaf))
-                    .clone();
-                let usage_usec = read(dir.join("cpu.stat"))
-                    .and_then(|text| parse_cpu_stat(&text))
-                    .unwrap_or(0);
-                let memory = read(dir.join("memory.current"))
+        // So that an app in several cgroups keeps the same first one, which is its id.
+        leaves.sort();
+        let mut found = Vec::new();
+        for dir in leaves {
+            let Some(procs) = read(dir.join("cgroup.procs")) else {
+                continue;
+            };
+            let processes: Vec<Proc> = procs
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .filter_map(|pid| process(&self.proc, pid))
+                .collect();
+            if processes.is_empty() {
+                continue;
+            }
+            let (Ok(id), Some(leaf)) = (dir.strip_prefix(&base), dir.file_name()) else {
+                continue;
+            };
+            let id = id.to_string_lossy().into_owned();
+            let leaf = leaf.to_string_lossy().into_owned();
+            // Everything started outside systemd lives in the login session's scope: one row for it would be one
+            // app made of every program in it.
+            if leaf.starts_with("session-") && leaf.ends_with(".scope") {
+                found.extend(self.session_programs(&id, processes));
+                continue;
+            }
+            let (name, desktop_id) = self
+                .names
+                .entry(id.clone())
+                .or_insert_with(|| name_with(&leaf, self.desktop))
+                .clone();
+            // Terminal tabs, one-off jobs and the like get random unit names; their processes say more.
+            let name = match name.strip_suffix(GENERIC) {
+                Some(unit) if is_run_unit(unit) => self.job_name(&processes),
+                Some(_) => processes
+                    .iter()
+                    .min_by_key(|process| process.pid)
+                    .map_or(name.clone(), |process| process.name.clone()),
+                None => name,
+            };
+            found.push(Cgroup {
+                cgroups: vec![id.clone()],
+                id,
+                name,
+                desktop_id,
+                usage_usec: Some(
+                    read(dir.join("cpu.stat"))
+                        .and_then(|text| parse_cpu_stat(&text))
+                        .unwrap_or(0),
+                ),
+                memory: read(dir.join("memory.current"))
                     .and_then(|text| text.trim().parse().ok())
-                    .unwrap_or(0);
-                let disk = read(dir.join("io.stat"))
-                    .map(|text| parse_io_stat(&text))
-                    .unwrap_or_default();
-                let processes: Vec<(u32, String, u64, u64)> =
-                    pids.into_iter().filter_map(process).collect();
-                // Terminal tabs and the like get random unit names; their first process says more.
-                let name = match name.strip_suffix(GENERIC) {
-                    Some(_) => processes
-                        .iter()
-                        .min_by_key(|(pid, ..)| *pid)
-                        .map_or(name.clone(), |(_, comm, ..)| comm.clone()),
-                    None => name,
+                    .unwrap_or(0),
+                processes,
+            });
+        }
+        found
+    }
+
+    /// The login session's processes as the programs they belong to, each without a cgroup of its own.
+    fn session_programs(&mut self, id: &str, processes: Vec<Proc>) -> Vec<Cgroup> {
+        let parents: Vec<(u32, u32, &str)> = processes
+            .iter()
+            .map(|process| (process.pid, process.parent, process.name.as_str()))
+            .collect();
+        split_trees(&parents)
+            .into_iter()
+            .map(|(head, pids)| {
+                let mut members: Vec<Proc> = processes
+                    .iter()
+                    .filter(|process| pids.contains(&process.pid))
+                    .cloned()
+                    .collect();
+                members.sort_by_key(|process| (process.pid != head, process.pid));
+                // What holds the compositor is the session itself, whatever else it holds.
+                let part = is_desktop_program(&members[0].name)
+                    || members.iter().any(|process| process.name == "wayfire");
+                let (name, desktop_id) = if part {
+                    let comm = &members[0].name;
+                    (part_name(comm).unwrap_or(comm).to_owned(), None)
+                } else {
+                    self.program_name(&members)
                 };
-                Some(Cgroup {
-                    id,
+                Cgroup {
+                    id: format!("{id}#{head}"),
+                    cgroups: Vec::new(),
                     name,
                     desktop_id,
-                    counters: AppCounters { usage_usec, disk },
-                    memory,
-                    processes,
-                })
+                    usage_usec: None,
+                    memory: members.iter().map(|process| process.rss).sum(),
+                    processes: members,
+                }
             })
             .collect()
+    }
+
+    /// A readable name for a program: that of the first of its processes with a desktop file.
+    fn program_name(&mut self, members: &[Proc]) -> (String, Option<String>) {
+        for member in members {
+            let command = self.command_name(member.pid, &member.name);
+            let desktop = self.desktop;
+            let found = self.programs.entry(command).or_insert_with_key(|command| {
+                let (name, desktop_id) = desktop(command);
+                name.zip(desktop_id)
+            });
+            if let Some((name, desktop_id)) = found {
+                return (name.clone(), Some(desktop_id.clone()));
+            }
+        }
+        (self.command_name(members[0].pid, &members[0].name), None)
+    }
+
+    /// What to call a process: its name, from the command line when the kernel cut it short, and without a title such
+    /// as the `: server` in `tmux: server`.
+    fn command_name(&self, pid: u32, comm: &str) -> String {
+        let comm = comm.split(':').next().unwrap_or(comm).trim();
+        if comm.len() < 15 {
+            return comm.to_owned();
+        }
+        self.words(pid)
+            .first()
+            .and_then(|path| Path::new(path).file_name())
+            .map_or_else(
+                || comm.to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+    }
+
+    /// A job's name for a unit that has none of its own: its command and subcommand, as in `cargo test`.
+    fn job_name(&self, processes: &[Proc]) -> String {
+        let head = processes
+            .iter()
+            .filter(|process| !processes.iter().any(|other| other.pid == process.parent))
+            .min_by_key(|process| process.pid)
+            .unwrap_or(&processes[0]);
+        let name = self.command_name(head.pid, &head.name);
+        let word = self.words(head.pid).into_iter().nth(1).filter(|word| {
+            !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+        match word {
+            Some(word) if !word.is_empty() => format!("{name} {word}"),
+            _ => name,
+        }
+    }
+
+    /// A process's command line.
+    fn words(&self, pid: u32) -> Vec<String> {
+        read(self.proc.join(pid.to_string()).join("cmdline"))
+            .map(|line| line.split_terminator('\0').map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 }
 
 /// Adds one cgroup's readings to the list. One app can run in several cgroups (a browser and its helpers); it is
-/// shown once.
+/// shown once, with all of them.
 fn add_app(apps: &mut Vec<App>, app: App) {
     // Never a service into a launched app, or the other way round: Force quit and Quit apps go by the row's id, and
     // would end the service's processes with the app's.
@@ -314,8 +506,12 @@ fn add_app(apps: &mut Vec<App>, app: App) {
         other.desktop_id.is_some()
             && other.desktop_id == app.desktop_id
             && is_launched_app(&other.id) == is_launched_app(&app.id)
+            // A program of the login session can't be quit with a unit's.
+            && other.cgroups.is_empty() == app.cgroups.is_empty()
     }) {
         Some(other) => {
+            other.cgroups.extend(app.cgroups);
+            other.disk_unknown &= app.disk_unknown;
             other.cpu += app.cpu;
             other.memory += app.memory;
             other.disk.read += app.disk.read;
@@ -332,12 +528,29 @@ fn add_app(apps: &mut Vec<App>, app: App) {
 
 struct Cgroup {
     id: String,
+    cgroups: Vec<String>,
     name: String,
     desktop_id: Option<String>,
-    counters: AppCounters,
+    /// The kernel's count of its CPU time; a program of the login session has none of its own.
+    usage_usec: Option<u64>,
     memory: u64,
-    /// pid, name, CPU ticks so far, resident memory.
-    processes: Vec<(u32, String, u64, u64)>,
+    processes: Vec<Proc>,
+}
+
+/// A process as `/proc` has it now.
+#[derive(Clone)]
+struct Proc {
+    pid: u32,
+    parent: u32,
+    name: String,
+    /// CPU time so far.
+    ticks: u64,
+    /// Resident memory in bytes.
+    rss: u64,
+    /// When it started, in ticks since boot.
+    start: u64,
+    /// What it has read from and written to disk so far, when that may be read.
+    io: Option<Rate>,
 }
 
 const RAPL: &str = "/sys/class/powercap/intel-rapl:0/energy_uj";
@@ -372,13 +585,33 @@ fn collect_leaves(dir: &Path, leaves: &mut Vec<PathBuf>) {
     }
 }
 
-fn process(pid: u32) -> Option<(u32, String, u64, u64)> {
-    let stat = read(format!("/proc/{pid}/stat"))?;
+fn process(proc: &Path, pid: u32) -> Option<Proc> {
+    let dir = proc.join(pid.to_string());
+    let stat = read(dir.join("stat"))?;
     let name = stat[stat.find('(')? + 1..stat.rfind(')')?].to_owned();
     let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
     let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
-    let rss = fields.get(21)?.parse::<u64>().ok()? * PAGE_SIZE;
-    Some((pid, name, ticks, rss))
+    Some(Proc {
+        pid,
+        parent: fields.get(1)?.parse().ok()?,
+        name,
+        ticks,
+        rss: fields.get(21)?.parse::<u64>().ok()? * PAGE_SIZE,
+        start: fields.get(19)?.parse().ok()?,
+        io: read(dir.join("io")).and_then(|text| parse_io(&text)),
+    })
+}
+
+/// The disk bytes of `/proc/<pid>/io`.
+fn parse_io(text: &str) -> Option<Rate> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    Some(Rate {
+        read: field("read_bytes:")?,
+        write: field("write_bytes:")?,
+    })
 }
 
 /// Marks a name made from a random unit name, to be replaced by its first process's name.
@@ -387,16 +620,27 @@ const GENERIC: &str = "\u{0}";
 /// A readable name for a cgroup: `app-gnome-google\x2dchrome-2219790.scope` is Google Chrome,
 /// from its desktop file when there is one.
 pub(crate) fn name_for(leaf: &str) -> (String, Option<String>) {
+    name_with(leaf, installed)
+}
+
+fn name_with(leaf: &str, desktop: Lookup) -> (String, Option<String>) {
     let unit = unescape(leaf);
     if unit.starts_with("session-") && unit.ends_with(".scope") {
         return ("Login session".to_owned(), None);
     }
+    if let Some(container) = container_id(&unit) {
+        return (format!("Container {container}"), None);
+    }
+    // The launcher's own scopes end in a code of eight hex digits.
+    let scope = parse_scope_name(leaf);
     let mut id = unit
         .trim_end_matches(".scope")
         .trim_end_matches(".service")
         .trim_end_matches(".slice");
     id = id.split('@').next().unwrap_or(id);
-    if let Some(app) = id.strip_prefix("app-") {
+    if let Some(scope) = &scope {
+        id = &scope.app;
+    } else if let Some(app) = id.strip_prefix("app-") {
         id = app;
         for launcher in ["gnome-", "flatpak-", "autark-", "kde-"] {
             if let Some(rest) = id.strip_prefix(launcher) {
@@ -415,12 +659,60 @@ pub(crate) fn name_for(leaf: &str) -> (String, Option<String>) {
             id = rest;
         }
     }
-    if is_uuid_suffixed(id) {
+    if is_uuid_suffixed(id) || is_run_unit(id) {
         return (format!("{id}{GENERIC}"), None);
     }
-    let desktop_id = autark_common::desktop::desktop_id(id);
-    let name = autark_common::desktop::app_name(id).unwrap_or_else(|| id.to_owned());
-    (name, desktop_id)
+    if let Some(name) = part_name(id) {
+        return (name.to_owned(), None);
+    }
+    // A part of the desktop is no app, so it has no desktop file here, whatever is installed.
+    if is_desktop_program(id) {
+        return (id.to_owned(), None);
+    }
+    let (name, desktop_id) = desktop(id);
+    (name.unwrap_or_else(|| id.to_owned()), desktop_id)
+}
+
+/// The first six characters of the id in `docker-<64 hex digits>.scope`.
+fn container_id(unit: &str) -> Option<&str> {
+    let id = unit.strip_prefix("docker-")?.strip_suffix(".scope")?;
+    (id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())).then(|| &id[..6])
+}
+
+/// `run-p674502-i673944`: a unit `systemd-run` made for a command.
+fn is_run_unit(id: &str) -> bool {
+    let number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    id.strip_prefix("run-p")
+        .and_then(|rest| rest.split_once("-i"))
+        .is_some_and(|(pid, invocation)| number(pid) && number(invocation))
+}
+
+/// Splits a cgroup's processes, as (pid, parent, name), into programs: each group's head and members. A process
+/// heads a program when its parent is not among them (init took it, or its launcher has gone), or when its parent is
+/// a part of the desktop other than itself, so that what the compositor or the launcher holds is each its own.
+fn split_trees(processes: &[(u32, u32, &str)]) -> Vec<(u32, Vec<u32>)> {
+    let known: HashMap<u32, (u32, &str)> = processes
+        .iter()
+        .map(|&(pid, parent, name)| (pid, (parent, name)))
+        .collect();
+    let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(pid, ..) in processes {
+        let mut head = pid;
+        // A pid reused while we read could make a loop; the limit ends it.
+        for _ in 0..known.len() {
+            let (parent, name) = known[&head];
+            match known.get(&parent) {
+                Some(&(_, above))
+                    if parent != head && (above == name || !is_desktop_program(above)) =>
+                {
+                    head = parent;
+                }
+                _ => break,
+            }
+        }
+        groups.entry(head).or_default().push(pid);
+    }
+    groups.into_iter().collect()
 }
 
 /// `ptyxis-spawn-d589f33c-b1a3-4a7e-9f1e-0c3f5b2a1d44`: ends in a UUID.
@@ -498,6 +790,7 @@ fn parse_meminfo(text: &str) -> Memory {
         available,
         swap_total,
         swap_used: swap_total.saturating_sub(swap_free),
+        ..Memory::default()
     }
 }
 
@@ -553,20 +846,8 @@ fn parse_cpu_stat(text: &str) -> Option<u64> {
         .find_map(|line| line.strip_prefix("usage_usec ")?.trim().parse().ok())
 }
 
-fn parse_io_stat(text: &str) -> Rate {
-    let mut total = Rate::default();
-    for field in text.split_whitespace() {
-        if let Some(bytes) = field.strip_prefix("rbytes=") {
-            total.read += bytes.parse::<u64>().unwrap_or(0);
-        } else if let Some(bytes) = field.strip_prefix("wbytes=") {
-            total.write += bytes.parse::<u64>().unwrap_or(0);
-        }
-    }
-    total
-}
-
-fn battery() -> Option<Battery> {
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+fn battery(sys: &Path) -> Option<Battery> {
+    let entries = std::fs::read_dir(sys.join("class/power_supply")).ok()?;
     let dir = entries.flatten().map(|entry| entry.path()).find(|dir| {
         read(dir.join("type")).is_some_and(|kind| kind.trim() == "Battery")
             && read(dir.join("scope")).is_none_or(|scope| scope.trim() != "Device")
@@ -578,11 +859,21 @@ fn battery() -> Option<Battery> {
         .map(|micro| micro / 1e6)
         .or_else(|| Some(number("current_now")? * number("voltage_now")? / 1e12))
         .filter(|&watts| watts > 0.0);
+    let status = read(dir.join("status"))
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default();
+    // What is left over the rate it goes at: energy over power, or for the other kind of battery charge over current.
+    let lasts = |left: &str, rate: &str| {
+        let (left, rate) = (number(left)?, number(rate)?);
+        (rate > 0.0).then(|| (left / rate * 3600.0) as u64)
+    };
+    let seconds_left = (status == "Discharging")
+        .then(|| lasts("energy_now", "power_now").or_else(|| lasts("charge_now", "current_now")))
+        .flatten();
     Some(Battery {
         percent: number("capacity")?,
-        status: read(dir.join("status"))
-            .map(|text| text.trim().to_owned())
-            .unwrap_or_default(),
+        seconds_left,
+        status,
         health: full
             .zip(design)
             .filter(|&(_, design)| design > 0.0)
@@ -655,13 +946,6 @@ mod tests {
             parse_cpu_stat("usage_usec 123456\nuser_usec 1\n"),
             Some(123456)
         );
-        assert_eq!(
-            parse_io_stat("259:0 rbytes=100 wbytes=50 rios=1\n8:0 rbytes=1 wbytes=2"),
-            Rate {
-                read: 101,
-                write: 52
-            }
-        );
     }
 
     #[test]
@@ -715,6 +999,317 @@ mod tests {
             name_for("app-ptyxis-spawn-d589f33c-b1a3-4a7e-9f1e-0c3f5b2a1d44.scope")
                 .0
                 .ends_with(GENERIC)
+        );
+    }
+
+    // A made-up `/proc` and `/sys`, for whole readings.
+
+    struct Tree {
+        root: PathBuf,
+    }
+
+    const UID: u32 = 1000;
+    const APPS: &str = "user@1000.service/app.slice";
+    const PREFIX: &str = "user.slice/user-1000.slice";
+
+    impl Tree {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("stats-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn put(&self, path: &str, text: &str) {
+            let path = self.root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// The cgroup `unit` of the user, holding these processes.
+        fn cgroup(&self, unit: &str, pids: &[u32]) {
+            let pids: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
+            self.put(
+                &format!("sys/fs/cgroup/{PREFIX}/{unit}/cgroup.procs"),
+                &pids,
+            );
+        }
+
+        /// `/proc/<pid>/stat`, started `pid + 1000` ticks after boot.
+        fn process(&self, pid: u32, parent: u32, name: &str, ticks: u64) {
+            self.started(pid, parent, name, ticks, u64::from(pid) + 1000);
+        }
+
+        fn started(&self, pid: u32, parent: u32, name: &str, ticks: u64, start: u64) {
+            let stat = format!(
+                "{pid} ({name}) S {parent} 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 0 100 0\n"
+            );
+            self.put(&format!("proc/{pid}/stat"), &stat);
+        }
+
+        fn io(&self, pid: u32, read: u64, written: u64) {
+            self.put(
+                &format!("proc/{pid}/io"),
+                &format!("rchar: 9\nwchar: 9\nread_bytes: {read}\nwrite_bytes: {written}\n"),
+            );
+        }
+
+        fn command(&self, pid: u32, words: &[&str]) {
+            self.put(&format!("proc/{pid}/cmdline"), &(words.join("\0") + "\0"));
+        }
+
+        fn sampler(&self) -> Sampler {
+            Sampler::reading(
+                self.root.join("proc"),
+                self.root.join("sys"),
+                Some(self.root.join("proc/pressure/memory")),
+                UID,
+                made_up,
+            )
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The desktop files these tests have.
+    fn made_up(id: &str) -> (Option<String>, Option<String>) {
+        let name = match id {
+            "firefox" => "Firefox",
+            "autark-files" => "Files",
+            "kiln" => "Kiln",
+            "emacs" => "Emacs",
+            "foo-2" => "Foo Two",
+            // A part of the desktop with a desktop file of its own.
+            "autark-launcher" => "Launch",
+            _ => return (None, None),
+        };
+        (Some(name.to_owned()), Some(format!("{id}.desktop")))
+    }
+
+    fn row<'a>(snapshot: &'a Snapshot, name: &str) -> &'a App {
+        snapshot
+            .apps
+            .iter()
+            .find(|app| app.name == name)
+            .unwrap_or_else(|| {
+                let names: Vec<&str> = snapshot.apps.iter().map(|app| app.name.as_str()).collect();
+                panic!("no {name} in {names:?}")
+            })
+    }
+
+    #[test]
+    fn units_have_their_real_names() {
+        let named = |leaf: &str| name_with(leaf, made_up);
+        let app = |name: &str, id: &str| (name.to_owned(), Some(format!("{id}.desktop")));
+        let part = |name: &str| (name.to_owned(), None);
+        assert_eq!(
+            named("app-autark-firefox-e220ffcf.scope"),
+            app("Firefox", "firefox")
+        );
+        assert_eq!(
+            named("app-autark-autark\\x2dfiles-0a1b2c3d.scope"),
+            app("Files", "autark-files")
+        );
+        // Only the launch's own code is cut off, not a number that belongs to the id.
+        assert_eq!(
+            named("app-autark-foo\\x2d2-12345678.scope"),
+            app("Foo Two", "foo-2")
+        );
+        let container = format!("docker-4f2a9c{}.scope", "0".repeat(58));
+        assert_eq!(named(&container), part("Container 4f2a9c"));
+        assert_eq!(named("autark-bar.service"), part("Menu bar"));
+        assert_eq!(named("autark-stats.service"), part("System readings"));
+        assert_eq!(named("oo7-daemon.service"), part("Keyring"));
+        assert_eq!(named("ssh-agent.service"), part("SSH keys"));
+        // Parts of the desktop are never apps, whatever desktop file they have.
+        assert_eq!(
+            named("app-autark-autark\\x2dlauncher-0a1b2c3d.scope"),
+            part("Launcher")
+        );
+        assert_eq!(named("autark-portal.service"), part("autark-portal"));
+        assert!(named("run-p674502-i673944.scope").0.ends_with(GENERIC));
+        assert!(!named("run-parser.service").0.ends_with(GENERIC));
+    }
+
+    #[test]
+    fn a_run_unit_is_named_for_its_command() {
+        let tree = Tree::new("run");
+        tree.cgroup("user@1000.service/app.slice/run-p40-i41.scope", &[40, 41]);
+        tree.process(40, 1, "cargo", 0);
+        tree.command(40, &["/usr/bin/cargo", "test", "-p"]);
+        tree.process(41, 40, "rustc", 0);
+        let snapshot = tree.sampler().sample(None);
+        assert_eq!(snapshot.apps[0].name, "cargo test");
+    }
+
+    #[test]
+    fn disk_is_counted_process_by_process() {
+        let tree = Tree::new("disk");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11]);
+        tree.process(10, 1, "kiln", 0);
+        tree.io(10, 1_000, 500);
+        tree.process(11, 10, "kiln-worker", 0);
+        tree.io(11, 5_000_000, 5_000_000);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        let first = sampler.sample_at(start, None);
+        assert_eq!(row(&first, "Kiln").disk, Rate::default());
+        // One process leaves and another arrives that has already read a lot.
+        tree.cgroup(unit, &[10, 12]);
+        tree.io(10, 3_000, 800);
+        tree.process(12, 10, "kiln-worker", 0);
+        tree.io(12, 9_000_000, 9_000_000);
+        let second = sampler.sample_at(start + std::time::Duration::from_secs(1), None);
+        let kiln = row(&second, "Kiln");
+        assert_eq!((kiln.disk.read, kiln.disk.write), (2_000, 300));
+        assert!(!kiln.disk_unknown);
+        // The same number, but a new process: what it has done is not this interval's.
+        tree.started(10, 1, "kiln", 0, 99_999);
+        tree.io(10, 8_000_000, 8_000_000);
+        let third = sampler.sample_at(start + std::time::Duration::from_secs(2), None);
+        assert_eq!(row(&third, "Kiln").disk, Rate::default());
+    }
+
+    #[test]
+    fn disk_that_cannot_be_read_is_not_zero() {
+        let tree = Tree::new("unread");
+        tree.cgroup(&format!("{APPS}/app-autark-kiln-0a1b2c3d.scope"), &[10]);
+        tree.process(10, 1, "kiln", 0);
+        let snapshot = tree.sampler().sample(None);
+        assert!(row(&snapshot, "Kiln").disk_unknown);
+    }
+
+    #[test]
+    fn the_login_session_is_one_row_for_each_program() {
+        let tree = Tree::new("session");
+        let pids = [1, 2, 3, 4, 5, 20, 21, 30, 31, 40];
+        tree.cgroup("session-1.scope", &pids);
+        tree.process(1, 0, "login", 0);
+        tree.process(2, 1, "sh", 0);
+        tree.process(3, 2, "wayfire", 100);
+        // What the compositor holds is each its own program, and the desktop's parts are not apps.
+        tree.process(4, 3, "autark-bar", 0);
+        tree.process(5, 3, "autark-launcher", 0);
+        tree.process(20, 5, "kiln", 1_000);
+        tree.process(21, 20, "kiln-worker", 2_000);
+        // Reparented once its launcher had gone.
+        tree.process(30, 999, "autark-files", 0);
+        tree.process(31, 30, "sh", 0);
+        tree.process(40, 3, "autark-wallpape", 0);
+        let mut sampler = tree.sampler();
+        let start = Instant::now();
+        sampler.sample_at(start, None);
+        tree.process(20, 5, "kiln", 1_010);
+        tree.process(21, 20, "kiln-worker", 2_040);
+        let snapshot = sampler.sample_at(start + std::time::Duration::from_secs(1), None);
+
+        for app in &snapshot.apps {
+            assert_eq!(app.cgroups, Vec::<String>::new(), "{}", app.name);
+            assert!(!is_launched_app(&app.id), "{}", app.id);
+        }
+        let kiln = row(&snapshot, "Kiln");
+        assert_eq!(kiln.id, format!("{PREFIX}/session-1.scope#20"));
+        assert_eq!(kiln.desktop_id.as_deref(), Some("kiln.desktop"));
+        assert_eq!(kiln.processes.len(), 2);
+        assert_eq!(kiln.cpu.round(), 50.0);
+        assert_eq!(row(&snapshot, "Files").processes.len(), 2);
+        for part in ["Menu bar", "Launcher", "Wallpaper"] {
+            assert_eq!(row(&snapshot, part).desktop_id, None, "{part}");
+            assert_eq!(row(&snapshot, part).processes.len(), 1, "{part}");
+        }
+        // Its processes read by the same name.
+        assert_eq!(row(&snapshot, "Menu bar").processes[0].name, "Menu bar");
+        assert_eq!(kiln.processes[0].start, 1_021);
+    }
+
+    #[test]
+    fn processes_that_name_each_other_as_parent_still_land_somewhere() {
+        // Pids can be reused while we read.
+        let groups = split_trees(&[(5, 6, "a"), (6, 5, "b"), (7, 7, "c")]);
+        assert_eq!(groups.iter().map(|(_, pids)| pids.len()).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn a_merged_app_keeps_every_cgroup() {
+        let tree = Tree::new("merged");
+        let one = format!("{APPS}/app-gnome-emacs-42.scope");
+        let two = format!("{APPS}/app-autark-emacs-0a1b2c3d.scope");
+        tree.cgroup(&one, &[10]);
+        tree.process(10, 1, "emacs", 0);
+        tree.cgroup(&two, &[11]);
+        tree.process(11, 1, "emacs", 0);
+        // One started bare in the login session is another row: it can't be quit with these.
+        tree.cgroup("session-1.scope", &[12]);
+        tree.process(12, 1, "emacs", 0);
+        let snapshot = tree.sampler().sample(None);
+        let mut cgroups: Vec<Vec<String>> = snapshot
+            .apps
+            .iter()
+            .filter(|app| app.name == "Emacs")
+            .map(|app| {
+                let mut cgroups = app.cgroups.clone();
+                cgroups.sort();
+                cgroups
+            })
+            .collect();
+        cgroups.sort();
+        assert_eq!(
+            cgroups,
+            [
+                vec![],
+                vec![format!("{PREFIX}/{two}"), format!("{PREFIX}/{one}")]
+            ]
+        );
+    }
+
+    #[test]
+    fn temperature_pressure_and_time_left_are_read() {
+        let tree = Tree::new("laptop");
+        tree.put("sys/class/hwmon/hwmon0/name", "coretemp\n");
+        tree.put("sys/class/hwmon/hwmon0/temp1_input", "61000\n");
+        tree.put("sys/class/hwmon/hwmon0/temp2_input", "88000\n");
+        let battery = "sys/class/power_supply/BAT0";
+        tree.put(&format!("{battery}/type"), "Battery\n");
+        tree.put(&format!("{battery}/capacity"), "58\n");
+        tree.put(&format!("{battery}/status"), "Discharging\n");
+        tree.put(&format!("{battery}/energy_now"), "28800000\n");
+        tree.put(&format!("{battery}/power_now"), "36000000\n");
+        let pressure = |some: f64| {
+            tree.put(
+                "proc/pressure/memory",
+                &format!(
+                    "some avg10={some} avg60=0 avg300=0 total=1\nfull avg10=0 avg60=0 avg300=0 total=1\n"
+                ),
+            );
+        };
+        pressure(25.0);
+        let mut sampler = tree.sampler();
+        let snapshot = sampler.sample(None);
+        assert_eq!(snapshot.cpu.temperature, Some(88.0));
+        assert_eq!(snapshot.memory.pressure, Pressure::Tight);
+        assert_eq!(snapshot.battery.unwrap().seconds_left, Some(2880));
+        // The same hysteresis as the pressure alert: still tight a little below where it began.
+        pressure(15.0);
+        assert_eq!(sampler.sample(None).memory.pressure, Pressure::Tight);
+        pressure(1.0);
+        assert_eq!(sampler.sample(None).memory.pressure, Pressure::Normal);
+        // Nothing to say while charging, and an older kind of battery counts charge instead.
+        tree.put(&format!("{battery}/status"), "Charging\n");
+        assert_eq!(sampler.sample(None).battery.unwrap().seconds_left, None);
+        tree.put(&format!("{battery}/status"), "Discharging\n");
+        std::fs::remove_file(tree.root.join(format!("{battery}/energy_now"))).unwrap();
+        std::fs::remove_file(tree.root.join(format!("{battery}/power_now"))).unwrap();
+        tree.put(&format!("{battery}/charge_now"), "3000000\n");
+        tree.put(&format!("{battery}/current_now"), "1500000\n");
+        tree.put(&format!("{battery}/voltage_now"), "12000000\n");
+        assert_eq!(
+            sampler.sample(None).battery.unwrap().seconds_left,
+            Some(7200)
         );
     }
 }
