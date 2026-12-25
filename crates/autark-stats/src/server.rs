@@ -125,7 +125,7 @@ pub enum Action {
     ForceQuit,
     /// Free up space on this mount.
     FreeUp(String),
-    /// Open the system monitor, for an alert about the processor.
+    /// Open Activity on the cause, for an alert about the processor.
     OpenMonitor,
 }
 
@@ -147,7 +147,7 @@ impl Action {
             Action::FreeUp(mount) => ["autark-launch", "--", "autark-reclaim", "--pick", mount]
                 .map(String::from)
                 .to_vec(),
-            Action::OpenMonitor => ["autark-launch", "--", "autark-monitor"]
+            Action::OpenMonitor => ["autark-launch", "--", "autark-monitor", "--cause"]
                 .map(String::from)
                 .to_vec(),
         }
@@ -173,6 +173,8 @@ pub const FORCE_QUIT: &str = "force-quit";
 pub const FREE_UP: &str = "free-up";
 /// The action key of an alert's button that opens the monitor.
 pub const OPEN_MONITOR: &str = "open-monitor";
+/// The one button of an alert: its action key and its words.
+const ALERT_ACTIONS: [&str; 2] = [OPEN_MONITOR, "Open Activity"];
 /// What the button runs: Force Quit, in a scope of its own like any app.
 pub const FORCE_QUIT_COMMAND: [&str; 4] = ["autark-launch", "--", "autark-monitor", "--force-quit"];
 
@@ -186,7 +188,7 @@ pub struct Notice {
 pub const NOTICE: Notice = Notice {
     summary: "Memory is running low",
     body: "Apps are slowing down. Autark won't close anything by itself; you can choose an app to force quit.",
-    actions: [FORCE_QUIT, "Force Quit…"],
+    actions: [FORCE_QUIT, "Force quit…"],
 };
 
 /// What a change of memory pressure does to [`NOTICE`]: ask (again), close the one shown now that the level is normal,
@@ -296,7 +298,7 @@ pub async fn notify_alert(
             alert.icon,
             &alert.summary,
             &alert.body,
-            &[OPEN_MONITOR, "Open Monitor"],
+            &ALERT_ACTIONS,
             hints,
             -1,
         )
@@ -359,8 +361,9 @@ mod tests {
         assert_eq!(Action::OpenMonitor.key(), OPEN_MONITOR);
         assert_eq!(
             Action::OpenMonitor.command(),
-            ["autark-launch", "--", "autark-monitor"]
+            ["autark-launch", "--", "autark-monitor", "--cause"]
         );
+        assert_eq!(ALERT_ACTIONS, [OPEN_MONITOR, "Open Activity"]);
         let actions = Actions::default();
         actions.lock().unwrap().insert(3, Action::OpenMonitor);
         assert_eq!(
@@ -373,7 +376,7 @@ mod tests {
     #[test]
     fn the_notice_offers_force_quit_and_nothing_else() {
         assert_eq!(NOTICE.actions[0], FORCE_QUIT);
-        assert!(NOTICE.actions[1].starts_with("Force Quit"));
+        assert_eq!(NOTICE.actions[1], "Force quit…");
         assert_eq!(FORCE_QUIT_COMMAND[2..], ["autark-monitor", "--force-quit"]);
     }
 }
