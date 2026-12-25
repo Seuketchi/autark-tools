@@ -10,7 +10,8 @@ use autark_common::stats::{App, Snapshot};
 use gtk::pango;
 use gtk::prelude::*;
 
-use crate::force_quit::cgroup_of;
+use crate::actions::say;
+use crate::force_quit::{Failure, cgroup_of};
 use crate::ports::{Entry, Proto};
 use crate::stats::model::Column;
 use crate::table::{
@@ -27,13 +28,50 @@ const STOP: i32 = 120;
 /// What a Stop is asked of: the process, and the port it holds.
 type Asked = (u32, u16, Proto);
 
+/// What has been asked of the listeners: who is waited on, and what to say of a Stop that did nothing.
+#[derive(Default)]
+struct Stops {
+    /// The listeners asked to stop, and when.
+    asked: BTreeMap<Asked, Instant>,
+    /// Why the last Stop did nothing, and when.
+    said: Option<(String, Instant)>,
+}
+
+impl Stops {
+    /// Asks what holds `entry` to end.
+    fn press(
+        &mut self,
+        entry: &Entry,
+        name: &str,
+        stop: impl FnOnce(&Entry) -> Result<(), Failure>,
+        now: Instant,
+    ) {
+        self.said = None;
+        match stop(entry) {
+            Ok(()) => {
+                if let Some(key) = stopping(entry) {
+                    self.asked.insert(key, now);
+                }
+            }
+            Err(failure) => self.said = Some((say("stop", name, &failure), now)),
+        }
+    }
+
+    /// What to say of the last Stop, for as long as a row would say "Stopping…".
+    fn said(&self, now: Instant) -> Option<&str> {
+        let fresh = |at: Instant| now.duration_since(at) < PATIENCE;
+        (self.said.as_ref())
+            .filter(|(_, at)| fresh(*at))
+            .map(|(said, _)| said.as_str())
+    }
+}
+
 pub struct PortsPage {
     list: List,
     calls: ListCallbacks,
     /// Where /proc is (`ports::proc_root`).
     proc: PathBuf,
-    /// The listeners asked to stop, and when.
-    asked: Rc<RefCell<BTreeMap<Asked, Instant>>>,
+    stops: Rc<RefCell<Stops>>,
 }
 
 /// The picture beside a holder's name.
@@ -50,7 +88,7 @@ impl PortsPage {
             list,
             calls,
             proc: crate::ports::proc_root(),
-            asked: Rc::default(),
+            stops: Rc::default(),
         }
     }
 
@@ -71,9 +109,14 @@ impl PortsPage {
             return;
         };
         // A listener that has gone did stop.
-        self.asked
-            .borrow_mut()
+        (self.stops.borrow_mut().asked)
             .retain(|asked, _| (ports.iter()).any(|entry| stopping(entry).as_ref() == Some(asked)));
+        // Above the list: the row the words are about may be gone by this look.
+        if let Some(said) = self.stops.borrow().said(Instant::now()) {
+            let notice = words(said, "row-flag");
+            notice.add_css_class("notice");
+            out.append(&notice);
+        }
         if ports.is_empty() {
             out.append(&message("No listening ports", None));
             return;
@@ -130,9 +173,9 @@ impl PortsPage {
     fn row(&self, entry: &Entry, name: &str, picture: Picture) -> gtk::Box {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         row.add_css_class("row");
-        // Its Stop is for this pid and port: a row with others is another row.
+        // Its Stop is for this socket, its holder and the holder's name: a row with others is another row.
         row.set_widget_name(&format!(
-            "port:{:?}:{}:{:?}:{}",
+            "port:{:?}:{}:{:?}:{}:{name}",
             entry.pid, entry.port, entry.proto, entry.address
         ));
         let picture = match picture {
@@ -140,7 +183,7 @@ impl PortsPage {
             Picture::Sign(sign) => tile(sign).upcast(),
         };
         let identity = identity(&picture, name);
-        let asked = stopping(entry).and_then(|key| self.asked.borrow().get(&key).copied());
+        let asked = stopping(entry).and_then(|key| self.stops.borrow().asked.get(&key).copied());
         let waiting = asked.is_some_and(|at| at.elapsed() < PATIENCE);
         if asked.is_some() {
             let said = if waiting {
@@ -186,18 +229,17 @@ impl PortsPage {
         stop.set_sensitive(kept.is_none() && !waiting);
         let ask = format!("Ask {name} to end and free port {}", entry.port);
         stop.set_tooltip_text(Some(kept.unwrap_or(&ask)));
-        if let Some(key @ (pid, ..)) = stopping(entry) {
-            let (asked, changed) = (self.asked.clone(), self.calls.on_changed.clone());
-            stop.connect_clicked(move |_| {
-                match crate::ports::stop(pid) {
-                    Ok(()) => {
-                        asked.borrow_mut().insert(key, Instant::now());
-                    }
-                    Err(err) => eprintln!("monitor: stopping {pid}: {err}"),
-                }
-                changed();
-            });
-        }
+        let (stops, changed) = (self.stops.clone(), self.calls.on_changed.clone());
+        let (row_entry, holder_name) = (entry.clone(), name.to_owned());
+        stop.connect_clicked(move |_| {
+            stops.borrow_mut().press(
+                &row_entry,
+                &holder_name,
+                crate::ports::stop_entry,
+                Instant::now(),
+            );
+            changed();
+        });
         holder.append(&stop);
         row.append(&holder);
         row
@@ -346,6 +388,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stop_hands_over_the_whole_row_and_waits_on_it() {
+        let row = entry(3000, "127.0.0.1", Some(9_100_000));
+        let mut stops = Stops::default();
+        let mut handed = None;
+        let now = Instant::now();
+        stops.press(
+            &row,
+            "Terminal",
+            |entry| {
+                handed = Some(entry.clone());
+                Ok(())
+            },
+            now,
+        );
+        assert_eq!(handed, Some(row));
+        assert_eq!(stops.asked.get(&(9_100_000, 3000, Proto::Tcp)), Some(&now));
+        assert_eq!(stops.said(now), None);
+    }
+
+    #[test]
+    fn a_stop_that_does_nothing_says_why_for_a_while() {
+        let row = entry(8939, "*", Some(9_100_000));
+        let mut stops = Stops::default();
+        let now = Instant::now();
+        stops.press(&row, "Chorus", |_| Err(Failure::Gone), now);
+        assert!(stops.asked.is_empty(), "nothing is waited on");
+        assert_eq!(stops.said(now), Some("Chorus has already quit"));
+        assert_eq!(stops.said(now + PATIENCE), None);
+        stops.press(&row, "Chorus", |_| Err(Failure::Failed("no".into())), now);
+        assert_eq!(stops.said(now), Some("Couldn't stop Chorus"));
+        // The next Stop that is sent takes the words away.
+        stops.press(&row, "Chorus", |_| Ok(()), now);
+        assert_eq!(stops.said(now), None);
+    }
+
     fn page(proc: &Path, cleared: &Rc<std::cell::Cell<u32>>) -> PortsPage {
         let cleared = cleared.clone();
         let calls = ListCallbacks {
@@ -455,7 +533,7 @@ mod tests {
         };
         // As a click on Stop leaves it; no signal is sent here.
         let key = (pids[3], 3000, Proto::Tcp);
-        page.asked.borrow_mut().insert(key, Instant::now());
+        page.stops.borrow_mut().asked.insert(key, Instant::now());
         page.update(&view);
         let row = page.list.rows.first_child().expect("a row");
         assert!(
@@ -465,9 +543,8 @@ mod tests {
         );
         assert!(!stops(&page)[0].0);
         let long_ago = Instant::now().checked_sub(PATIENCE + Duration::from_millis(1));
-        page.asked
-            .borrow_mut()
-            .insert(key, long_ago.expect("a clock that has run that long"));
+        let long_ago = long_ago.expect("a clock that has run that long");
+        page.stops.borrow_mut().asked.insert(key, long_ago);
         page.update(&view);
         assert!(
             texts(&row).contains(&"Still listening".to_owned()),
@@ -480,8 +557,33 @@ mod tests {
             ports: Some(&[]),
             ..View::of(&state)
         });
-        assert!(page.asked.borrow().is_empty());
+        assert!(page.stops.borrow().asked.is_empty());
         assert_eq!(texts(&page.list.rows), ["No listening ports"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn stop_on_a_listener_that_has_gone_says_so_above_the_list() {
+        gtk::init().expect("a display");
+        let (root, pids) = tree("ports-gone");
+        // Past pid_max: no process has it, so the real Stop finds nothing to signal.
+        assert!(pids[3] > 4_194_304);
+        let ports = [entry(3000, "127.0.0.1", Some(pids[3]))];
+        let state = State::default();
+        let page = page(&root, &Rc::default());
+        let view = View {
+            ports: Some(&ports),
+            ..View::of(&state)
+        };
+        page.update(&view);
+        let row = page.list.rows.first_child().expect("a row");
+        let stop = row.last_child().and_then(|holder| holder.first_child());
+        let stop = stop.and_downcast::<gtk::Button>().expect("a Stop");
+        stop.emit_clicked();
+        page.update(&view);
+        assert_eq!(texts(&page.list.rows)[0], "http-server has already quit");
+        assert!(page.stops.borrow().asked.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

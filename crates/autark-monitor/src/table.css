@@ -203,6 +203,12 @@ window.activity:backdrop .rows .row.selected .sign-tile {
   color: @text;
 }
 
+/* What a Stop that did nothing says, above the ports. */
+.rows .notice {
+  min-height: 28px;
+  padding: 0 12px;
+}
+
 .rows .network-note {
   min-height: 28px;
   padding: 0 12px 0 36px;
