@@ -185,7 +185,8 @@ pub fn dialog(
     window.set_child(Some(&content));
 
     let apps = Rc::new(apps);
-    if let Some(row) = starting_row(&apps, select).and_then(|index| list.row_at_index(index as i32)) {
+    if let Some(row) = starting_row(&apps, select).and_then(|index| list.row_at_index(index as i32))
+    {
         list.select_row(Some(&row));
     }
     let update_label = {
@@ -335,8 +336,14 @@ mod tests {
             app("/app.slice/app-big-1.scope", 300, &[]),
             app("/app.slice/app-small-1.scope", 10, &[]),
         ];
-        assert_eq!(starting_row(&apps, Some("/app.slice/autark-bar.service")), None);
-        assert_eq!(starting_row(&apps, Some("/app.slice/app-small-1.scope")), Some(1));
+        assert_eq!(
+            starting_row(&apps, Some("/app.slice/autark-bar.service")),
+            None
+        );
+        assert_eq!(
+            starting_row(&apps, Some("/app.slice/app-small-1.scope")),
+            Some(1)
+        );
         // Opened with no app in mind, as when memory runs low, it starts at the biggest.
         assert_eq!(starting_row(&apps, None), Some(0));
         assert_eq!(starting_row(&[], None), None);

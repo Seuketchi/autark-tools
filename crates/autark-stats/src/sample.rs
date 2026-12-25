@@ -691,6 +691,10 @@ mod tests {
             ["app-gnome-emacs-42.scope", "emacs.service"],
             ["app-emacs@autostart.service", "app-gnome-emacs-42.scope"],
             ["app-emacs-autostart.service", "app-gnome-emacs-42.scope"],
+            [
+                "app-emacs.slice/app-emacs@autostart.service",
+                "app-gnome-emacs-42.scope",
+            ],
         ] {
             let mut apps = Vec::new();
             add_app(&mut apps, app(units[0], 1));

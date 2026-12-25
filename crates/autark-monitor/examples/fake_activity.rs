@@ -1,7 +1,8 @@
 //! A stand-in for `autark-stats`' `org.autark.Stats1` for the look harness's shots of Activity: `fake_activity --private-bus`
 //! serves six apps and one part of the desktop, whose processes have pids no machine has (above `pid_max`), so a Quit
-//! or a Stop in a shot, by hand or by a script, reaches nothing real. It pairs with `tests/look/prep/ports.sh`, whose made-up `/proc` tree (`AUTARK_PROC_ROOT`)
-//! holds the same pids. It refuses the live session's bus, where the real service owns the name.
+//! or a Stop in a shot, by hand or by a script, reaches nothing real. It pairs with `tests/look/prep/ports.sh`, whose
+//! made-up `/proc` tree (`AUTARK_PROC_ROOT`) holds the same pids. It refuses the live session's bus, where the real
+//! service owns the name.
 
 use autark_common::stats::{App, Cpu, Memory, Process, Rate, Snapshot};
 use zbus::object_server::SignalEmitter;
@@ -73,7 +74,8 @@ fn reading() -> String {
             app("telegram", "Telegram", &[9_000_050], 0.2, GIB / 4),
             // A part of the desktop: listed by Activity, never offered by Force quit or Quit apps.
             App {
-                id: "/user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service".into(),
+                id: "/user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service"
+                    .into(),
                 ..app("autark-bar", "autark-bar", &[9_000_060], 0.3, GIB / 16)
             },
         ],
