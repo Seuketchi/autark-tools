@@ -23,6 +23,8 @@ pub struct Asked {
     /// Card memory used and in all, in bytes.
     pub memory: Option<(u64, u64)>,
     pub watts: Option<f64>,
+    /// Whether it said how busy each process keeps it.
+    pub sampled: bool,
     /// Every process it has a context for, by pid.
     pub processes: HashMap<u32, CardUse>,
 }
@@ -69,6 +71,9 @@ pub struct Watch {
     /// Since when it has answered that nothing runs on it.
     quiet_since: Option<Instant>,
     resting_until: Option<Instant>,
+    /// What happens while the processes are looked at, for a test of the card changing meanwhile.
+    #[cfg(test)]
+    after_look: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Watch {
@@ -85,6 +90,8 @@ impl Watch {
             last: None,
             quiet_since: None,
             resting_until: None,
+            #[cfg(test)]
+            after_look: None,
         }
     }
 
@@ -97,7 +104,7 @@ impl Watch {
         processes: &[(u32, u64)],
     ) -> Option<Reading> {
         let address = self.find(sys)?;
-        let awake = awake(sys, &address);
+        let awake = is_awake(sys, &address);
         // Opening or closing it wakes it: asleep, with no time awake since the last reading, nothing has changed.
         let awake_for = awake_for(sys, &address);
         let ran = awake_for.is_none() || awake_for != self.awake_for;
@@ -109,6 +116,10 @@ impl Watch {
         } else {
             self.looked
                 .retain(|&pid, looked| processes.contains(&(pid, looked.start)));
+        }
+        #[cfg(test)]
+        if let Some(happens) = &mut self.after_look {
+            happens();
         }
         let openers: HashSet<u32> = self
             .looked
@@ -123,8 +134,13 @@ impl Watch {
         }
         self.openers = openers;
 
+        // Looking took a while, and a card that has gone to sleep meanwhile must not be called.
+        let awake = awake && is_awake(sys, &address);
+        self.awake = awake;
         if !awake {
-            self.forget();
+            // Its rest stands: asked as soon as it wakes, it might never sleep for long.
+            self.last = None;
+            self.quiet_since = None;
             return Some(self.reading(Card::default(), Some(IDLE)));
         }
         if self.openers.is_empty() {
@@ -154,7 +170,13 @@ impl Watch {
             memory_total: asked.memory.map(|(_, total)| total),
             watts: asked.watts,
         };
-        let mut reading = self.reading(card, Some(IDLE));
+        // One it lists nothing of is idle only when it says how busy each keeps it.
+        let unlisted = if asked.sampled {
+            IDLE
+        } else {
+            CardUse::default()
+        };
+        let mut reading = self.reading(card, Some(unlisted));
         // The card's own list is the surer one: a process may have opened it since it was looked at.
         for &(pid, _) in processes {
             if let Some(&used) = asked.processes.get(&pid).filter(|_| pid != self.own) {
@@ -175,7 +197,7 @@ impl Watch {
         if self
             .address
             .as_ref()
-            .is_some_and(|address| awake(sys, address))
+            .is_some_and(|address| is_awake(sys, address))
         {
             self.driver.close();
             self.forget();
@@ -287,7 +309,7 @@ fn is_card(sys: &Path, address: &str) -> bool {
 }
 
 /// Powered up. `unsupported` is a card whose power is not managed, which is then always on.
-fn awake(sys: &Path, address: &str) -> bool {
+fn is_awake(sys: &Path, address: &str) -> bool {
     matches!(
         says(device_dir(sys, address).join("power/runtime_status")).as_str(),
         "active" | "unsupported"
@@ -387,12 +409,20 @@ pub mod fake {
             (calls.asked, calls.closed)
         }
 
+        /// From now on the card answers, but says nothing of how busy each process keeps it.
+        pub fn samples_fail(&self) {
+            if let Some(answer) = &mut self.0.lock().unwrap().answer {
+                answer.sampled = false;
+            }
+        }
+
         /// From now on the card answers this: its own use, and each process's use and memory.
         pub fn answers(&self, busy: f64, watts: f64, processes: &[(u32, f64, u64)]) {
             self.0.lock().unwrap().answer = Some(Asked {
                 busy: Some(busy),
                 memory: Some((2_600_000_000, 4_000_000_000)),
                 watts: Some(watts),
+                sampled: true,
                 processes: processes
                     .iter()
                     .map(|&(pid, busy, memory)| {
@@ -516,6 +546,53 @@ mod tests {
             .read(&laptop.root.join("proc"), &sys, laptop.start + 17 * SECOND, &PROCESSES[1..])
             .unwrap();
         assert_eq!(reading.users.keys().collect::<Vec<_>>(), [&12]);
+    }
+
+    #[test]
+    fn a_card_that_falls_asleep_while_it_is_looked_for_is_not_called() {
+        // With someone to ask it for, and with nobody left, which would let go of it.
+        for holder in [true, false] {
+            let mut laptop = Laptop::new(if holder { "dozed" } else { "dozed-alone" });
+            laptop.card("active");
+            if holder {
+                laptop.opens(10, "/dev/nvidia0");
+            }
+            let sys = laptop.root.join("sys");
+            laptop.watch.after_look = Some(Box::new(move || card(&sys, "suspended")));
+            let reading = laptop.read(0);
+            assert!(!reading.card.awake, "{holder}");
+            assert_eq!(laptop.driver.calls(), (0, 0), "{holder}");
+        }
+    }
+
+    #[test]
+    fn its_rest_outlasts_a_sleep() {
+        let mut laptop = Laptop::new("redraws");
+        laptop.card("active");
+        laptop.opens(10, "/dev/nvidia0");
+        laptop.driver.answers(0.0, 5.0, &[(10, 0.0, 100)]);
+        laptop.read(0);
+        laptop.read(5);
+        assert_eq!(laptop.driver.calls(), (2, 1));
+        // It sleeps, and the app draws again: asking must not be what keeps it up this time.
+        laptop.card("suspended");
+        laptop.read(8);
+        laptop.card("active");
+        assert!(laptop.read(10).card.awake);
+        assert_eq!(laptop.driver.calls().0, 2);
+        laptop.read(26);
+        assert_eq!(laptop.driver.calls().0, 3);
+    }
+
+    #[test]
+    fn a_holder_is_not_said_to_be_idle_when_the_card_gives_no_samples() {
+        let mut laptop = Laptop::new("unsampled");
+        laptop.card("active");
+        laptop.opens(10, "/dev/nvidia0");
+        laptop.driver.answers(50.0, 5.0, &[]);
+        assert_eq!(laptop.read(0).users[&10], used(0.0, None));
+        laptop.driver.samples_fail();
+        assert_eq!(laptop.read(1).users[&10], CardUse::default());
     }
 
     #[test]

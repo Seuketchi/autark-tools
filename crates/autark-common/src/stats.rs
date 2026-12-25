@@ -90,7 +90,8 @@ pub struct Rate {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Power {
     pub watts: f64,
-    /// `rapl` (the CPU package's own counter) or `battery` (the whole laptop, on battery).
+    /// `rapl` (the CPU package's own counter, with the graphics card's draw added where the card says it) or
+    /// `battery` (the whole laptop, on battery).
     pub source: String,
 }
 
@@ -148,6 +149,9 @@ pub struct Process {
     /// `None` for a process that does not have the graphics card open.
     #[serde(default)]
     pub card: Option<CardUse>,
+    /// Its share of `power`, worked out as its app's is.
+    #[serde(default)]
+    pub watts: Option<f64>,
 }
 
 /// The parts of the desktop that may run in a scope named like an app's: what Wayfire's `[autostart]` puts through
@@ -316,6 +320,7 @@ mod tests {
         assert_eq!(snapshot.apps[0].cgroups, Vec::<String>::new());
         assert!(!snapshot.apps[0].disk_unknown);
         assert_eq!(snapshot.apps[0].processes[0].start, 0);
+        assert_eq!(snapshot.apps[0].processes[0].watts, None);
         assert_eq!(snapshot.card, None);
         assert_eq!(snapshot.apps[0].card, None);
         assert_eq!(snapshot.apps[0].processes[0].card, None);

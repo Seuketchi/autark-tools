@@ -363,12 +363,6 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
             .processes
             .iter()
             .map(|process| {
-                let part = if app.cpu > 0.0 {
-                    process.cpu / app.cpu
-                } else {
-                    0.0
-                };
-                let watts = app.watts.map(|watts| watts * part);
                 Row {
                     pick: Pick::Process {
                         app: app.id.clone(),
@@ -383,9 +377,9 @@ pub fn rows(snapshot: &Snapshot) -> Vec<Row> {
                     memory: process.memory,
                     share: process.memory as f64 * 100.0 / total_memory,
                     disk: Some(Rate::default()),
-                    watts,
+                    watts: process.watts,
                     card: process.card,
-                    impact: impact(app.watts, app.cpu) * part,
+                    impact: impact(process.watts, process.cpu),
                     processes: 0,
                     children: Vec::new(),
                 }
@@ -755,6 +749,7 @@ mod tests {
                 memory,
                 start: 7,
                 card: None,
+                watts: Some(watts),
             }],
             ..App::default()
         }
@@ -775,6 +770,7 @@ mod tests {
                 memory: 9 * GB,
                 start: 8,
                 card: None,
+                watts: Some(23.0),
             },
             Process {
                 pid: 9_000_101,
@@ -783,6 +779,7 @@ mod tests {
                 memory: 600 * MB,
                 start: 7,
                 card: None,
+                watts: Some(1.0),
             },
         ];
         let service = App {
@@ -1118,6 +1115,27 @@ mod tests {
             ["3%", "2.2 GB", "1.1 W", "2"]
         );
         assert_eq!(background.children.len(), 2);
+    }
+
+    #[test]
+    fn a_process_shows_the_watts_the_reading_gives_it() {
+        let mut laptop = laptop();
+        // The one that does little with the processor draws the most: it is the one on the card.
+        laptop.apps[0].processes[0].watts = Some(4.0);
+        laptop.apps[0].processes[1].watts = Some(20.0);
+        let rows = rows(&laptop);
+        let shown: Vec<(String, String)> = rows[0]
+            .children
+            .iter()
+            .map(|row| (row.cell(Column::Power), row.cell(Column::Impact)))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("20.0 W".into(), "55.6".into()),
+                ("4.0 W".into(), "11.1".into())
+            ]
+        );
     }
 
     #[test]

@@ -85,6 +85,7 @@ fn reading(tick: u64, warm: bool) -> String {
         memory,
         start: 0,
         card: None,
+        watts: None,
     };
     let app = |id: &str, name: &str, cpu: f64, memory: u64, watts: f64| App {
         id: id.into(),

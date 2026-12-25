@@ -224,6 +224,7 @@ impl Driver for Nvml {
             busy: (busy == SUCCESS).then_some(f64::from(utilization.gpu)),
             memory: (used == SUCCESS).then_some((memory.used, memory.total)),
             watts: (watts == SUCCESS).then(|| f64::from(milliwatts) / 1000.0),
+            sampled,
             processes: tally(&contexts, &samples, sampled),
         })
     }

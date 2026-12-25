@@ -52,7 +52,7 @@ type Lookup = fn(&str) -> (Option<String>, Option<String>);
 const MISS_FOR: Duration = Duration::from_secs(60);
 
 /// What a program of the login session is looked past for its name: it says little, what it runs says more.
-const WRAPPERS: [&str; 5] = ["sh", "bash", "zsh", "fish", "env"];
+const WRAPPERS: [&str; 6] = ["sh", "bash", "zsh", "fish", "env", "timeout"];
 
 /// The id a desktop file is looked up by, for a program whose file is named otherwise.
 fn desktop_name(id: &str) -> &str {
@@ -272,6 +272,14 @@ impl Sampler {
             None => Default::default(),
         };
 
+        // A share of the power: the card's part by use of the card, the rest by CPU time.
+        let watts_for = |usec: f64, of_card: f64| {
+            power.as_ref().filter(|_| busy_usec > 0.0).map(|power| {
+                let by_time = (power.watts - card_watts).max(0.0);
+                by_time * (usec / busy_usec).min(1.0) + card_watts * of_card
+            })
+        };
+
         let mut apps: Vec<App> = Vec::new();
         let mut usages = HashMap::new();
         for cgroup in cgroups {
@@ -288,12 +296,13 @@ impl Sampler {
                     .as_ref()
                     .and_then(|graphics| graphics.users.get(&process.pid).copied());
                 used = together(used, on_card);
-                if let Some(graphics) = &graphics
-                    && graphics.busy_in_all > 0.0
-                {
-                    let busy = on_card.and_then(|used| used.busy).unwrap_or(0.0);
-                    of_card += busy / graphics.busy_in_all;
-                }
+                let its_card = match &graphics {
+                    Some(graphics) if graphics.busy_in_all > 0.0 => {
+                        on_card.and_then(|used| used.busy).unwrap_or(0.0) / graphics.busy_in_all
+                    }
+                    _ => 0.0,
+                };
+                of_card += its_card;
                 let then = previous
                     .as_ref()
                     .and_then(|previous| previous.processes.get(&process.pid))
@@ -330,6 +339,7 @@ impl Sampler {
                     memory: process.rss,
                     start: process.start,
                     card: on_card,
+                    watts: watts_for(done as f64 * 1e6 / TICKS_PER_SECOND, its_card),
                 });
             }
             processes.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
@@ -358,13 +368,7 @@ impl Sampler {
                 memory: cgroup.memory,
                 disk: rate(disk.unwrap_or_default(), Some(Rate::default())),
                 disk_unknown: disk.is_none(),
-                watts: power
-                    .as_ref()
-                    .filter(|_| busy_usec > 0.0)
-                    .map(|power| {
-                        let by_time = (power.watts - card_watts).max(0.0);
-                        by_time * (usage as f64 / busy_usec).min(1.0) + card_watts * of_card
-                    }),
+                watts: watts_for(usage as f64, of_card),
                 processes,
                 card: used,
             };
@@ -577,11 +581,25 @@ impl Sampler {
 
     /// A job's name for a unit that has none of its own: its command and subcommand, as in `cargo test`.
     fn job_name(&self, processes: &[Proc]) -> String {
-        let head = processes
+        let mut head = processes
             .iter()
             .filter(|process| !processes.iter().any(|other| other.pid == process.parent))
             .min_by_key(|process| process.pid)
             .unwrap_or(&processes[0]);
+        // A wrapper says little; what it runs says more. A pid reused while we read could make a loop.
+        for _ in 0..processes.len() {
+            if !WRAPPERS.contains(&self.command_name(head.pid, &head.name).as_str()) {
+                break;
+            }
+            let Some(child) = processes
+                .iter()
+                .filter(|child| child.parent == head.pid)
+                .min_by_key(|child| child.pid)
+            else {
+                break;
+            };
+            head = child;
+        }
         let name = self.command_name(head.pid, &head.name);
         let word = self.words(head.pid).into_iter().nth(1).filter(|word| {
             !word.starts_with('-') && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -1792,6 +1810,77 @@ mod tests {
             assert_eq!(row(&snapshot, "Emacs").watts, Some(18.0), "{helper:?}");
             assert_eq!(row(&snapshot, "Files").watts, Some(3.0), "{helper:?}");
         }
+    }
+
+    #[test]
+    fn a_process_takes_its_watts_by_what_it_does_as_its_app_does() {
+        let tree = Tree::new("process-watts");
+        let unit = &format!("{APPS}/app-autark-kiln-0a1b2c3d.scope");
+        tree.cgroup(unit, &[10, 11]);
+        tree.usage(unit, 0);
+        tree.process(10, 1, "kiln", 0);
+        tree.process(11, 10, "kiln-worker", 0);
+        tree.busy(0);
+        tree.opens_card(10);
+        tree.card("active");
+        let driver = FakeDriver::default();
+        driver.answers(50.0, 12.0, &[(10, 30.0, 100)]);
+        let mut sampler = tree.sampler_asking(driver);
+        let start = Instant::now();
+        sampler.sample_at(start, Some(24.0));
+        // The one on the card does a tenth of the processor's work, the other all the rest.
+        tree.busy(200);
+        tree.usage(unit, 2_000_000);
+        tree.process(10, 1, "kiln", 20);
+        tree.process(11, 10, "kiln-worker", 180);
+        let snapshot = sampler.sample_at(start + SECOND, Some(24.0));
+        let kiln = row(&snapshot, "Kiln");
+        let watts = |pid| {
+            let process = kiln.processes.iter().find(|p| p.pid == pid).unwrap();
+            (process.watts.unwrap() * 10.0).round() / 10.0
+        };
+        assert_eq!((watts(10), watts(11)), (14.4, 21.6));
+        assert_eq!(kiln.watts, Some(36.0));
+    }
+
+    #[test]
+    fn a_job_is_named_for_what_its_wrapper_runs() {
+        let tree = Tree::new("wrapped-job");
+        tree.cgroup("user@1000.service/app.slice/run-p40-i41.scope", &[40, 41]);
+        tree.process(40, 1, "timeout", 0);
+        tree.command(40, &["/usr/bin/timeout", "600", "blender", "-b"]);
+        tree.process(41, 40, "blender", 0);
+        tree.command(41, &["/opt/blender/blender", "-b"]);
+        let snapshot = tree.sampler().sample(None);
+        assert_eq!(snapshot.apps[0].name, "blender");
+    }
+
+    #[test]
+    fn a_program_of_the_login_session_is_looked_for_past_timeout() {
+        let tree = Tree::new("timed");
+        tree.cgroup("session-1.scope", &[80, 81]);
+        tree.process(80, 1, "timeout", 0);
+        tree.command(80, &["timeout", "600", "kiln"]);
+        tree.process(81, 80, "kiln", 0);
+        let snapshot = tree.sampler().sample(None);
+        assert_eq!(row(&snapshot, "Kiln").processes.len(), 2);
+    }
+
+    #[test]
+    fn the_card_is_let_go_of_once_nobody_is_looking() {
+        let tree = Tree::new("let-go");
+        let driver = with_a_card(&tree);
+        let mut sampler = tree.sampler_asking(driver.clone());
+        // A reading asked for by itself keeps hold while someone else is watching, and not otherwise.
+        crate::server::one_reading(&mut sampler, None, true);
+        assert_eq!(driver.calls(), (1, 0));
+        crate::server::one_reading(&mut sampler, None, false);
+        assert_eq!(driver.calls().1, 1);
+        // And when the last watcher leaves.
+        sampler.sample(None);
+        let sampler = std::sync::Arc::new(std::sync::Mutex::new(sampler));
+        async_io::block_on(crate::let_go_of_card(sampler));
+        assert_eq!(driver.calls().1, 2);
     }
 
     #[test]
