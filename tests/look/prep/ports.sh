@@ -22,22 +22,26 @@ row() { # slot local state inode
   row 0 00000000:14E9 07 1007 # *:5353
   row 1 00000000:5678 07 1008 # *:22136
 } >"$root/net/udp"
-link() { # pid comm inode...
+# Stop is offered by the holder's cgroup: a launched app, or for avahi-daemon a system service, whose Stop is off.
+apps=/user.slice/user-1000.slice/user@1000.service/app.slice
+link() { # pid comm cgroup inode...
   pid=$1
   comm=$2
-  shift 2
+  cgroup=$3
+  shift 3
   mkdir -p "$root/$pid/fd"
   echo "$comm" >"$root/$pid/comm"
+  echo "0::$cgroup" >"$root/$pid/cgroup"
   n=3
   for inode in "$@"; do
     ln -sf "socket:[$inode]" "$root/$pid/fd/$n"
     n=$((n + 1))
   done
 }
-link 9000001 firefox 1004
-link 9000010 code 1001
-link 9000020 postgres 1003
-link 9000030 syncthing 1006 1008
-link 9000050 telegram 1005
-link 9000060 avahi-daemon 1007
+link 9000001 firefox $apps/app-firefox-1.scope 1004
+link 9000010 code $apps/app-code-1.scope 1001
+link 9000020 postgres $apps/app-postgres-1.scope 1003
+link 9000030 syncthing $apps/app-syncthing-1.scope 1006 1008
+link 9000050 telegram $apps/app-telegram-1.scope 1005
+link 9000060 avahi-daemon /system.slice/avahi-daemon.service 1007
 # 22 is sshd, which this user cannot look inside: no owner.

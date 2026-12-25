@@ -1,11 +1,13 @@
 //! The Ports tab: what listens on this machine. TCP sockets in the listen state and UDP sockets that are bound, read from
 //! `/proc/net/{tcp,tcp6,udp,udp6}`, each matched to the process that holds it through the `socket:[inode]` links in
 //! `/proc/<pid>/fd` (only the user's own processes can be read, so a port of another user's has no app). Stop sends the
-//! process SIGTERM, which it can answer; nothing here kills.
+//! process SIGTERM, which it can answer; nothing here kills. It is off for a service, as the desktop's own parts are.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+
+use crate::force_quit::is_launched_app;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Proto {
@@ -183,10 +185,55 @@ pub fn list(root: &Path) -> Vec<Entry> {
     entries(sockets, &owners(root))
 }
 
-/// Asks the process to end (SIGTERM), never the init process nor this app.
-pub fn stop(pid: u32) -> Result<(), String> {
+/// What [`stop`] says to a process it leaves alone.
+const NOT_STOPPED: &str = "not a process to stop";
+const OWN_PART: &str = "Part of Autark, so it can't be stopped here";
+const SERVICE: &str = "A background service, so it can't be stopped here";
+const UNKNOWN: &str = "Held by the system or another user";
+
+/// Why the process is left alone, if it is, in words for its Stop. A service that was not launched as an app is left
+/// alone, and so is the user's service manager; what is in a scope (a login session, a command run by hand, a
+/// container) was started by someone and can be stopped. With no cgroup to read there is no telling, so it is left.
+pub fn kept(root: &Path, pid: u32) -> Option<&'static str> {
     if pid <= 1 || pid == std::process::id() {
-        return Err("not a process to stop".to_owned());
+        return Some(NOT_STOPPED);
+    }
+    let Ok(text) = std::fs::read_to_string(root.join(pid.to_string()).join("cgroup")) else {
+        return Some(UNKNOWN);
+    };
+    let Some(cgroup) = text.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return Some(UNKNOWN);
+    };
+    let mut units = cgroup
+        .split('/')
+        .filter(|part| !part.is_empty() && !part.ends_with(".slice"));
+    let mut unit = units.next().unwrap_or_default();
+    // The user's manager is itself a service, and the user's units are below it.
+    if unit.starts_with("user@") {
+        unit = units.next().unwrap_or(unit);
+    }
+    // `init.scope` is that manager: it holds the sockets it starts services from, and ending it ends the session.
+    if unit == "init.scope" {
+        return Some(SERVICE);
+    }
+    if !unit.ends_with(".service") || is_launched_app(cgroup) {
+        return None;
+    }
+    Some(if unit.starts_with("autark-") {
+        OWN_PART
+    } else {
+        SERVICE
+    })
+}
+
+/// Asks the process to end (SIGTERM), never the init process, this app nor one that is [`kept`].
+pub fn stop(pid: u32) -> Result<(), String> {
+    stop_in(&proc_root(), pid)
+}
+
+fn stop_in(root: &Path, pid: u32) -> Result<(), String> {
+    if kept(root, pid).is_some() {
+        return Err(NOT_STOPPED.to_owned());
     }
     let status = std::process::Command::new("kill")
         .arg("-TERM")
@@ -329,6 +376,83 @@ mod tests {
     #[test]
     fn a_missing_proc_tree_is_no_ports() {
         assert_eq!(list(Path::new("/nonexistent/proc")), []);
+    }
+
+    /// A made-up `/proc` with one process in each of these cgroups. The pids are above `pid_max`, so no signal from a
+    /// test reaches anything.
+    fn processes_in(name: &str, cgroups: &[&str]) -> (PathBuf, Vec<u32>) {
+        let root = std::env::temp_dir().join(format!("autark-mon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pids = (9_000_000..)
+            .zip(cgroups)
+            .map(|(pid, cgroup)| {
+                let dir = root.join(pid.to_string());
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("cgroup"), format!("0::{cgroup}\n")).unwrap();
+                pid
+            })
+            .collect();
+        (root, pids)
+    }
+
+    const USER: &str = "/user.slice/user-1000.slice/user@1000.service";
+
+    #[test]
+    fn a_desktop_service_is_not_stopped() {
+        let cgroups = [
+            format!("{USER}/app.slice/autark-bar.service"),
+            format!("{USER}/app.slice/oo7-daemon.service"),
+            format!("{USER}/app.slice/ssh-agent.service"),
+            format!("{USER}/app.slice/docker.service"),
+            format!("{USER}/app.slice/docker.service/rootlesskit"),
+            format!("{USER}/session.slice/pipewire.service"),
+            format!("{USER}/app.slice/app-polkit@autostart.service"),
+            // The user's service manager holds the sockets it starts services from: ending it ends the session.
+            format!("{USER}/init.scope"),
+            "/system.slice/sshd.service".to_owned(),
+            USER.to_owned(),
+        ];
+        let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
+        let (root, pids) = processes_in("kept", &cgroups);
+        for (pid, cgroup) in pids.iter().zip(&cgroups) {
+            assert_eq!(
+                stop_in(&root, *pid),
+                Err(NOT_STOPPED.to_owned()),
+                "{cgroup}"
+            );
+        }
+        // Nor one whose cgroup can't be read, as there is no telling what it is.
+        assert_eq!(stop_in(&root, 9_100_000), Err(NOT_STOPPED.to_owned()));
+        assert_eq!(kept(&root, 9_100_000), Some(UNKNOWN));
+        std::fs::write(root.join("9000000/cgroup"), "1:name=systemd:/x\n").unwrap();
+        assert_eq!(kept(&root, 9_000_000), Some(UNKNOWN));
+        // The words on its Stop say which it is.
+        assert_eq!(kept(&root, 9_000_001), Some(SERVICE));
+        std::fs::write(
+            root.join("9000000/cgroup"),
+            format!("0::{USER}/app.slice/autark-bar.service\n"),
+        )
+        .unwrap();
+        assert_eq!(kept(&root, 9_000_000), Some(OWN_PART));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_was_started_by_hand_can_be_stopped() {
+        let cgroups = [
+            // A dev server from a terminal of the login session, or from one that was launched.
+            "/user.slice/user-1000.slice/session-1.scope".to_owned(),
+            format!("{USER}/app.slice/app-autark-autark\\x2dterminal-0a1b2c3d.scope"),
+            format!("{USER}/app.slice/run-p706169-i13300475.scope"),
+            format!("{USER}/app.slice/app-org.kde.konsole.slice/app-org.kde.konsole@5f0c.service"),
+            format!("{USER}/user.slice/docker-02e6be954ab7.scope"),
+        ];
+        let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
+        let (root, pids) = processes_in("stopped", &cgroups);
+        for (pid, cgroup) in pids.iter().zip(&cgroups) {
+            assert_eq!(kept(&root, *pid), None, "{cgroup}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

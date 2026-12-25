@@ -63,7 +63,7 @@ pub fn kill(app: &App) -> Result<(), String> {
 /// those is `app-…`, a scope or a service (Autark's launch, Flatpak, a browser or a desktop making its own). The
 /// slice does not say it: a user service goes to `app.slice` too unless its unit says otherwise, as the bar, the lock
 /// screen and the keyring do. A program that starts with the session (`…@autostart.service`) was not launched either.
-fn is_launched_app(id: &str) -> bool {
+pub(crate) fn is_launched_app(id: &str) -> bool {
     let Some((_, below)) = id.split_once("/app.slice/") else {
         return false;
     };

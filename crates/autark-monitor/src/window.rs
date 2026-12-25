@@ -637,8 +637,11 @@ impl Monitor {
             stop.set_halign(gtk::Align::End);
             stop.set_hexpand(true);
             stop.set_valign(gtk::Align::Center);
-            stop.set_sensitive(entry.pid.is_some());
-            stop.set_tooltip_text(Some(&format!("Ask {name} to end (SIGTERM)")));
+            // Off for a desktop service, and the tip says so.
+            let kept = entry.pid.and_then(|pid| crate::ports::kept(&root, pid));
+            stop.set_sensitive(entry.pid.is_some() && kept.is_none());
+            let ask = format!("Ask {name} to end (SIGTERM)");
+            stop.set_tooltip_text(Some(kept.unwrap_or(&ask)));
             if let Some(pid) = entry.pid {
                 let weak = Rc::downgrade(self);
                 stop.connect_clicked(move |_| {

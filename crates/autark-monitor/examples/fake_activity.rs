@@ -76,7 +76,7 @@ fn reading() -> String {
             App {
                 id: "/user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service"
                     .into(),
-                ..app("autark-bar", "autark-bar", &[9_000_060], 0.3, GIB / 16)
+                ..app("autark-bar", "autark-bar", &[9_000_070], 0.3, GIB / 16)
             },
         ],
     };
