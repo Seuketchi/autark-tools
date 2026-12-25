@@ -257,6 +257,7 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Wi-Fi", "wifi"),
     ("Known networks", "wifi"),
     ("Join a hidden network", "wifi"),
+    ("Airplane mode", "network"),
     ("Wired", "network"),
     ("IP address", "network"),
     ("DNS", "network"),
@@ -399,6 +400,8 @@ pub const INDEX: &[(&str, &str)] = &[
 const ALIASES: &[(&str, &str)] = &[
     ("Wireless", "wifi"),
     ("Internet", "network"),
+    ("Aeroplane mode", "network"),
+    ("Flight mode", "network"),
     ("Ethernet cable", "network"),
     ("Colours", "appearance"),
     ("Background", "appearance"),
@@ -432,6 +435,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("Yahoo", "accounts"),
     ("Manor", "accounts"),
     ("Contacts", "accounts"),
+    ("WireGuard", "vpn"),
+    ("wg", "vpn"),
     ("Upgrade", "updates"),
     ("Packages", "features"),
     ("Version", "about"),
@@ -719,6 +724,17 @@ mod tests {
     }
 
     #[test]
+    fn airplane_mode_is_found_on_network() {
+        for query in ["airplane", "airplane mode"] {
+            let hit = search(query).into_iter().next().expect(query);
+            assert_eq!((hit.pane, hit.row), ("network", Some("Airplane mode")), "{query}");
+        }
+        for query in ["aeroplane mode", "flight mode"] {
+            assert_eq!(first(query), Some("network"), "{query}");
+        }
+    }
+
+    #[test]
     fn the_terminals_settings_are_found() {
         assert_eq!(first("terminal"), Some("terminal"));
         assert_eq!(first("iterm"), Some("terminal"));
@@ -748,6 +764,13 @@ mod tests {
         assert_eq!(first("e-cores"), Some("power"));
         assert_eq!(first("dock & desktop"), Some("dock"), "the `&` is no word");
         assert_eq!(first("Desktop & Dock"), Some("dock"));
+    }
+
+    #[test]
+    fn wireguard_is_found_on_vpn() {
+        for query in ["wireguard", "WireGuard", "wg"] {
+            assert_eq!(first(query), Some("vpn"), "{query}");
+        }
     }
 
     #[test]

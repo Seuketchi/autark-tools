@@ -1,12 +1,15 @@
 //! Root helper for the VPN GUI, started by D-Bus on demand as `org.autark.Vpn1` on the system bus. It connects the
-//! caller's own OpenVPN profiles (`~/.config/openvpn/<name>/<name>.ovpn`, as autark-vpn.sh keeps them), after polkit
-//! agrees, and stays while a tunnel is up; it exits after a minute with no tunnel and no calls, counting a call as
-//! busy until it has answered (Connect waits on polkit's password prompt for as long as the person takes).
+//! caller's own OpenVPN profiles (`~/.config/openvpn/<name>/<name>.ovpn`, as autark-vpn.sh keeps them) and WireGuard
+//! ones (`~/.config/wireguard/<name>/<name>.conf`), after polkit agrees, and stays while a tunnel is up; it exits after
+//! a minute with no tunnel and no calls, counting a call as busy until it has answered (Connect waits on polkit's
+//! password prompt for as long as the person takes).
 //!   List        the caller's profiles, their state, and whether a login is saved
-//!   Connect     starts one; what openvpn asks for comes back as the NeedsInput signal, to the caller alone
-//!   Answer      gives openvpn what NeedsInput asked for
+//!   Connect     starts one; what the tunnel asks for comes back as the NeedsInput signal, to the caller alone
+//!   Answer      gives the tunnel what NeedsInput asked for
 //!   Disconnect  stops one
-//! Only the user who connected a tunnel can answer for it or stop it.
+//! Only the user who connected a tunnel can answer for it or stop it. WireGuard tunnels live in networkd, not in this
+//! process: what a helper that died left is removed when the next one starts, and by `--cleanup`, which the unit runs
+//! as the helper stops.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -221,7 +224,10 @@ impl Helper {
     ) -> Result<(), Error> {
         let _busy = self.busy();
         let uid = self.caller(connection, &sender(&header)?).await?;
-        self.manager.disconnect(uid, &name).map_err(Error::Failed)
+        let manager = self.manager.clone();
+        blocking::unblock(move || manager.disconnect(uid, &name))
+            .await
+            .map_err(Error::Failed)
     }
 
     async fn answer(
@@ -233,8 +239,10 @@ impl Helper {
     ) -> Result<(), Error> {
         let _busy = self.busy();
         let uid = self.caller(connection, &sender(&header)?).await?;
-        self.manager
-            .answer(uid, &name, &values)
+        let manager = self.manager.clone();
+        // A WireGuard tunnel is built as its keys come: not on the bus's own thread.
+        blocking::unblock(move || manager.answer(uid, &name, &values))
+            .await
             .map_err(Error::Failed)
     }
 }
@@ -307,6 +315,10 @@ fn signals(
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--cleanup") {
+        Manager::new(Config::system(), |_| {}).sweep();
+        return;
+    }
     let result = async_io::block_on(async {
         let (send, receive) = std::sync::mpsc::channel();
         let send = Mutex::new(send);
@@ -327,6 +339,9 @@ fn main() {
             .await?;
         let signalling = connection.clone();
         std::thread::spawn(move || signals(signalling, listeners, receive));
+        // Only now that the name is this helper's: another's tunnels are never taken for left behind.
+        let sweeping = manager.clone();
+        blocking::unblock(move || sweeping.sweep()).await;
         loop {
             async_io::Timer::after(Duration::from_secs(10)).await;
             if calls.lock().unwrap().quiet(Instant::now()) && manager.idle() {

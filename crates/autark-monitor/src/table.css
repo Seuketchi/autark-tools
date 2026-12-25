@@ -193,8 +193,8 @@ window.activity .rows .tile,
 
 window.activity .rows .row.selected .tile,
 window.activity .rows .row.selected .sign-tile {
-  background-color: alpha(@on_accent, 0.2);
-  color: @on_accent;
+  background-color: @on_accent;
+  color: @accent;
 }
 
 window.activity:backdrop .rows .row.selected .tile,

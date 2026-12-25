@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
+autark-airplane = { version = "0.0.0", path = "../autark-airplane" }
 autark-pkg = { version = "0.0.0", path = "../autark-pkg", default-features = false }
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "style", "launch"] }
 autark-vpn-helper = { version = "0.0.0", path = "../autark-vpn-helper" }
@@ -28,3 +29,6 @@ libc = "0.2.191"
 # this turns on the matching bindgen feature so a whole-workspace build loads libclang.
 [build-dependencies]
 bindgen = { version = "0.69", default-features = false, features = ["runtime"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
