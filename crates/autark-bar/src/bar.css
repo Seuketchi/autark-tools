@@ -168,6 +168,7 @@ popover.panel switch {
   border: none;
   /* The ring is there on and off, as on the apps' switches. */
   box-shadow: inset 0 0 0 1px @text2;
+  padding: 2px;
   outline-color: alpha(@accent, 0.4);
 }
 
@@ -176,6 +177,9 @@ popover.panel switch:checked {
 }
 
 popover.panel switch slider {
+  min-width: 20px;
+  min-height: 20px;
+  margin: 0;
   box-shadow: 0 0 0 1px @text2;
 }
 
