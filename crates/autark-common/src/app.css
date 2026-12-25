@@ -28,6 +28,7 @@
      button              a control-filled button, no border
      .primary            on a button: accent fill
      .destructive        on a button: danger text
+     .destructive-action on the button that confirms a destructive act: danger fill
      .flat               on a button: no fill until hovered
      .app-segmented      a row of linked toggle buttons, the checked one raised
      .app-card           a card on the window: surface, hairline, card radius
@@ -358,9 +359,20 @@ window.dialog.message .dialog-action-area button.suggested-action:focus-visible 
 }
 
 window.autark-app button.destructive,
-window.autark-app button.destructive-action,
 popover button.destructive {
   color: @danger;
+}
+
+/* Only the button that confirms a destructive act. */
+window.autark-app button.destructive-action {
+  background-color: @danger;
+  color: @on_danger;
+  font-weight: 600;
+}
+
+window.autark-app button.destructive-action:hover {
+  background-color: @danger;
+  filter: brightness(1.06);
 }
 
 window.autark-app button.flat,
@@ -628,7 +640,7 @@ window.dialog.message .dialog-action-area button {
   padding: 0 var(--space-3);
   border: none;
   border-radius: var(--radius-control);
-  background-color: @control;
+  background-color: @track;
   background-image: none;
   box-shadow: none;
   color: @text;
@@ -636,7 +648,7 @@ window.dialog.message .dialog-action-area button {
 
 window.dialog.alert .dialog-action-area button:hover,
 window.dialog.message .dialog-action-area button:hover {
-  background-color: @control_hover;
+  background-color: mix(@track, @text, 0.1);
 }
 
 window.dialog.alert .dialog-action-area button.suggested-action,
@@ -647,7 +659,16 @@ window.dialog.message .dialog-action-area button.suggested-action {
 
 window.dialog.alert .dialog-action-area button.destructive-action,
 window.dialog.message .dialog-action-area button.destructive-action {
-  color: @danger;
+  background-color: @danger;
+  color: @on_danger;
+}
+
+/* The keyboard on the red: the green ring would not show there, so an inset one, as on the green button. */
+window.autark-app button.destructive-action:focus-visible,
+window.dialog.alert .dialog-action-area button.destructive-action:focus-visible,
+window.dialog.message .dialog-action-area button.destructive-action:focus-visible {
+  outline: 2px solid @on_danger;
+  outline-offset: -4px;
 }
 
 /* Empty state */
