@@ -168,6 +168,11 @@ window.activity-question .dialog-action-area {
   padding: 12px 20px 16px;
 }
 
+/* app.css spaces the buttons with border-spacing, which adds to the box's own 8 px: one of the two is enough. */
+window.dialog.message.activity-question .dialog-action-area {
+  border-spacing: 0;
+}
+
 /* The accent ring is too faint round Cancel on the question's glass. */
 window.activity-question .dialog-action-area button:focus-visible:not(.destructive-action):not(.suggested-action) {
   outline: 2px solid @accent_text;

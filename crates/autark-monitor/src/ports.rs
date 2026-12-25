@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use autark_common::stats::{is_desktop_part, is_launched_app};
+use autark_common::stats::{is_desktop_part, is_desktop_program, is_launched_app};
 
 use crate::force_quit::{Failure, Signal, System, cgroup_of};
 
@@ -53,7 +53,10 @@ pub fn proc_root() -> PathBuf {
     )
 }
 
-pub(crate) fn root_from(named: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> PathBuf {
+pub(crate) fn root_from(
+    named: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
     let Some(named) = named.filter(|named| !named.is_empty()) else {
         return PathBuf::from("/proc");
     };
@@ -231,6 +234,13 @@ pub fn kept(root: &Path, pid: Option<u32>) -> Option<&'static str> {
     if unit.starts_with("user@") {
         unit = units.next().unwrap_or(unit);
     }
+    // The login session's scope holds the desktop's own programs beside what was started by hand.
+    if unit.starts_with("session-") && unit.ends_with(".scope") {
+        let name = std::fs::read_to_string(root.join(pid.to_string()).join("comm"));
+        if is_desktop_program(name.unwrap_or_default().trim_end()) {
+            return Some(OWN_PART);
+        }
+    }
     // `init.scope` is that manager: it holds the sockets it starts services from, and ending it ends the session.
     if is_launched_app(&cgroup) || unit.ends_with(".scope") && unit != "init.scope" {
         return None;
@@ -351,7 +361,11 @@ mod tests {
     fn a_holder_that_is_a_part_of_the_desktop_now_is_left() {
         let machine = Machine::new("port-part");
         let entry = listener(&machine, 9_001_301);
-        machine.process(9_001_301, "user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service", 1);
+        machine.process(
+            9_001_301,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service",
+            1,
+        );
         assert_eq!(
             stop_entry_in(&machine.system(), &entry),
             Err(Failure::Failed(OWN_PART.to_owned()))
@@ -562,6 +576,23 @@ mod tests {
         for (pid, cgroup) in pids.iter().zip(&cgroups) {
             assert_eq!(kept(&root, Some(*pid)), None, "{cgroup}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_part_of_the_desktop_in_the_login_session_is_not_stopped() {
+        let session = "/user.slice/user-1000.slice/session-1.scope";
+        let (root, pids) = processes_in("session-parts", &[session; 4]);
+        // A process's name is cut at 15 characters.
+        let named = ["wayfire", "ssh-agent", "autark-nightlig", "python3"];
+        for (pid, comm) in pids.iter().zip(named) {
+            std::fs::write(root.join(format!("{pid}/comm")), format!("{comm}\n")).unwrap();
+        }
+        for (pid, comm) in pids.iter().zip(named).take(3) {
+            assert_eq!(kept(&root, Some(*pid)), Some(OWN_PART), "{comm}");
+            assert!(stop_in(&root, *pid).is_err(), "{comm}");
+        }
+        assert_eq!(kept(&root, Some(pids[3])), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

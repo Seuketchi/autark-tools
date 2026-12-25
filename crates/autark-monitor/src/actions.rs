@@ -10,7 +10,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 
 use crate::force_quit::{Failure, System, kill_in, kill_process_in, quittable};
-use crate::quit_apps::{Which, ask, asked, quit};
+use crate::quit_apps::{Which, ask, asked, latest, quit};
 use crate::stats::model::{self, Off, Pick};
 use crate::window::{View, app_icon, lists_apps, picked_app};
 
@@ -102,9 +102,7 @@ pub fn sensitivity(view: &View) -> Sensitivity {
         None => Some("Select an app first"),
         Some(None) => None,
         Some(Some(Off::OwnPart)) => Some("Part of Autark, so it can't be quit here"),
-        Some(Some(Off::Outside)) => {
-            Some("Started outside the launcher, so it can't be quit here")
-        }
+        Some(Some(Off::Outside)) => Some("Started outside the launcher, so it can't be quit here"),
         Some(Some(Off::Group)) => Some("Open the group to quit one thing in it"),
     };
     Sensitivity {
@@ -199,11 +197,7 @@ pub(crate) struct Question {
 /// Shows the question. It is a window built by hand, since GTK's own alert can't make one button red; it has the alert's
 /// classes, so the shared sheet's rules for a question's buttons hold. Cancel has the keyboard when it opens, and the
 /// button that says yes is off while the figures are old.
-pub(crate) fn question(
-    lent: &Lent,
-    parent: Option<&gtk::Window>,
-    asked: Question,
-) -> gtk::Window {
+pub(crate) fn question(lent: &Lent, parent: Option<&gtk::Window>, asked: Question) -> gtk::Window {
     let window = gtk::Window::builder()
         .application(&lent.app)
         .title(&asked.title)
@@ -343,8 +337,37 @@ fn report(
     (lent.changed)();
 }
 
+/// What a picked row was called when it was clicked on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Called {
+    /// The app's name.
+    app: String,
+    /// The row's own: a process row's process, else the app again.
+    row: String,
+}
+
+/// What `pick` is called now; none when its row is not there.
+fn called(apps: &[App], pick: &Pick) -> Option<Called> {
+    let app = apps
+        .iter()
+        .find(|app| Some(app.id.as_str()) == picked_app(pick))?;
+    let row = match pick {
+        Pick::Process { pid, start, .. } => app
+            .processes
+            .iter()
+            .find(|process| process.pid == *pid && process.start == *start)?
+            .name
+            .clone(),
+        _ => app.name.clone(),
+    };
+    Some(Called {
+        app: app.name.clone(),
+        row,
+    })
+}
+
 /// Quit: the picked app is asked to quit at once.
-fn quit_now(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick) {
+fn quit_now(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick, called: &Called) {
     let Pick::App(id) = pick else { return };
     if (lent.figures_old)() {
         return;
@@ -353,6 +376,11 @@ fn quit_now(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick) {
         .into_iter()
         .filter(|app| app.id == *id)
         .collect();
+    if apps.is_empty() {
+        // The row left while its menu was open.
+        tell(lent, parent, say("quit", &called.app, &Failure::Gone));
+        return;
+    }
     let failures = quit(&System::real(), &apps);
     report(lent, parent, apps.len(), failures);
 }
@@ -382,6 +410,8 @@ pub(crate) fn ask_quit_all(lent: &Lent, parent: Option<&gtk::Window>, which: &Wh
                 label: named.confirm,
                 destructive: false,
                 act: Box::new(move || {
+                    let running = quittable(&(again.apps)());
+                    let apps: Vec<App> = apps.iter().map(|app| latest(&running, app)).collect();
                     let failures = quit(&System::real(), &apps);
                     report(&again, over.as_ref(), apps.len(), failures);
                 }),
@@ -391,12 +421,16 @@ pub(crate) fn ask_quit_all(lent: &Lent, parent: Option<&gtk::Window>, which: &Wh
 }
 
 /// "Force quit…" on a row: an app, or one process of it.
-fn ask_force_quit(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick) {
+fn ask_force_quit(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick, called: &Called) {
     if (lent.figures_old)() {
         return;
     }
+    let Some(id) = picked_app(pick) else { return };
+    // The row may have left while its menu was open.
+    let gone = |name: &str| tell(lent, parent, say("force quit", name, &Failure::Gone));
     let apps = quittable(&(lent.apps)());
-    let Some(app) = apps.into_iter().find(|app| Some(app.id.as_str()) == picked_app(pick)) else {
+    let Some(app) = apps.into_iter().find(|app| app.id == id) else {
+        gone(&called.app);
         return;
     };
     let (title, body, name) = match pick {
@@ -406,20 +440,22 @@ fn ask_force_quit(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick) {
                 .iter()
                 .find(|process| process.pid == *pid && process.start == *start)
             else {
+                gone(&called.row);
                 return;
             };
             (
                 format!("Force quit the process {}?", process.name),
-                format!("{} may stop working. Unsaved changes can be lost.", app.name),
+                format!(
+                    "{} may stop working. Unsaved changes can be lost.",
+                    app.name
+                ),
                 process.name.clone(),
             )
         }
         _ => {
             let body = match app.processes.len() {
                 0 | 1 => "Unsaved changes will be lost.".to_owned(),
-                n => format!(
-                    "All {n} of its processes end at once. Unsaved changes will be lost."
-                ),
+                n => format!("All {n} of its processes end at once. Unsaved changes will be lost."),
             };
             (format!("Force quit {}?", app.name), body, app.name.clone())
         }
@@ -437,6 +473,7 @@ fn ask_force_quit(lent: &Lent, parent: Option<&gtk::Window>, pick: &Pick) {
                 destructive: true,
                 act: Box::new(move || {
                     let system = System::real();
+                    let app = latest(&quittable(&(again.apps)()), &app);
                     let done = match pick {
                         Pick::Process { pid, start, .. } => {
                             kill_process_in(&system, &app.cgroups, pid, start)
@@ -502,7 +539,8 @@ pub struct Actions {
     details: gtk::Button,
     more: gtk::Button,
     host: Rc<Host>,
-    pick: Rc<RefCell<Option<Pick>>>,
+    /// The picked row, and what it was called while it was there.
+    pick: Rc<RefCell<Option<(Pick, Called)>>>,
     on: RefCell<Sensitivity>,
 }
 
@@ -521,13 +559,13 @@ impl Actions {
         for button in [&quit, &force_quit, &details, &more] {
             root.append(button);
         }
-        let pick: Rc<RefCell<Option<Pick>>> = Rc::default();
-        let act = |button: &gtk::Button, act: fn(&Lent, Option<&gtk::Window>, &Pick)| {
+        let pick: Rc<RefCell<Option<(Pick, Called)>>> = Rc::default();
+        let act = |button: &gtk::Button, act: fn(&Lent, Option<&gtk::Window>, &Pick, &Called)| {
             let (lent, picked) = (host.clone(), pick.clone());
             button.connect_clicked(move |_| {
-                let pick = picked.borrow().clone();
-                if let Some(pick) = pick {
-                    act(&lent.lent(), (lent.window)().as_ref(), &pick);
+                let picked = picked.borrow().clone();
+                if let Some((pick, was)) = picked {
+                    act(&lent.lent(), (lent.window)().as_ref(), &pick, &was);
                 }
             });
         };
@@ -585,7 +623,19 @@ impl Actions {
     }
 
     pub fn update(&self, view: &View) {
-        self.pick.replace(view.pick.cloned());
+        let kept = self
+            .pick
+            .borrow()
+            .as_ref()
+            .filter(|(pick, _)| Some(pick) == view.pick)
+            .map(|(_, was)| was.clone());
+        let picked = view.pick.map(|pick| {
+            let now = view
+                .snapshot
+                .and_then(|snapshot| called(&snapshot.apps, pick));
+            (pick.clone(), now.or(kept).unwrap_or_default())
+        });
+        self.pick.replace(picked);
         let on = sensitivity(view);
         self.on.replace(on);
         for (button, sensitive) in [
@@ -615,13 +665,15 @@ impl Actions {
         let Some(point) = widget.compute_point(&self.root, &point) else {
             return;
         };
-        let item = |label, sensitive, act: fn(&Lent, Option<&gtk::Window>, &Pick)| {
-            let (host, pick) = (self.host.clone(), pick.clone());
+        // Read as the menu opens: the row may leave while it is up.
+        let was = called(&(self.host.apps)(), pick).unwrap_or_default();
+        let item = |label, sensitive, act: fn(&Lent, Option<&gtk::Window>, &Pick, &Called)| {
+            let (host, pick, was) = (self.host.clone(), pick.clone(), was.clone());
             Item {
                 label,
                 on: sensitive,
                 tip: on.tip.filter(|_| !sensitive),
-                act: Box::new(move || act(&host.lent(), (host.window)().as_ref(), &pick)),
+                act: Box::new(move || act(&host.lent(), (host.window)().as_ref(), &pick, &was)),
             }
         };
         let host = self.host.clone();
@@ -759,7 +811,10 @@ mod tests {
         pick(&mut state, LAUNCHED);
         assert_eq!(tip(&state), None);
         pick(&mut state, PART);
-        assert_eq!(tip(&state), Some("Part of Autark, so it can't be quit here"));
+        assert_eq!(
+            tip(&state),
+            Some("Part of Autark, so it can't be quit here")
+        );
         pick(&mut state, OUTSIDE);
         assert_eq!(
             tip(&state),
@@ -768,7 +823,10 @@ mod tests {
         state.picked = Some(Pick::Background);
         assert_eq!(tip(&state), Some("Open the group to quit one thing in it"));
         state.picked = process(PART, 9_000_002);
-        assert_eq!(tip(&state), Some("Part of Autark, so it can't be quit here"));
+        assert_eq!(
+            tip(&state),
+            Some("Part of Autark, so it can't be quit here")
+        );
     }
 
     #[test]
@@ -878,5 +936,84 @@ mod tests {
         assert!(!confirm.is_sensitive());
         confirm.emit_clicked();
         assert_eq!(yes.get(), 0);
+    }
+
+    #[test]
+    fn what_a_row_is_called_is_its_apps_name_and_its_own() {
+        let apps = [App {
+            id: LAUNCHED.into(),
+            name: "Kiln".into(),
+            processes: vec![Process {
+                pid: 9_000_001,
+                name: "kiln-worker".into(),
+                start: 1,
+                ..Process::default()
+            }],
+            ..App::default()
+        }];
+        let named = |app: &str, row: &str| {
+            Some(Called {
+                app: app.into(),
+                row: row.into(),
+            })
+        };
+        let of = |pick: Option<Pick>| called(&apps, &pick.expect("a pick"));
+        assert_eq!(of(Some(Pick::App(LAUNCHED.into()))), named("Kiln", "Kiln"));
+        assert_eq!(
+            of(process(LAUNCHED, 9_000_001)),
+            named("Kiln", "kiln-worker")
+        );
+        assert_eq!(of(Some(Pick::App("gone".into()))), None);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_row_that_left_while_its_menu_was_open_is_said_to_have_quit() {
+        gtk::init().expect("a display");
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gtk::gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        let running: Rc<RefCell<Vec<App>>> = Rc::default();
+        let lent = Lent {
+            app: app.clone(),
+            apps: {
+                let running = running.clone();
+                Rc::new(move || running.borrow().clone())
+            },
+            figures_old: Rc::new(|| false),
+            changed: Rc::new(|| {}),
+        };
+        // What the window that came up says, which is then closed.
+        let said = || {
+            spin(100);
+            let windows = app.windows();
+            let titles: Vec<String> = windows
+                .iter()
+                .filter_map(|window| window.title().map(String::from))
+                .collect();
+            windows.iter().for_each(|window| window.destroy());
+            titles
+        };
+        let kiln = Pick::App(LAUNCHED.into());
+        let worker = process(LAUNCHED, 9_000_001).expect("a pick");
+        let named = |row: &str| Called {
+            app: "Kiln".into(),
+            row: row.into(),
+        };
+        quit_now(&lent, None, &kiln, &named("Kiln"));
+        assert_eq!(said(), ["Kiln has already quit"]);
+        ask_force_quit(&lent, None, &kiln, &named("Kiln"));
+        assert_eq!(said(), ["Kiln has already quit"]);
+        ask_force_quit(&lent, None, &worker, &named("kiln-worker"));
+        assert_eq!(said(), ["Kiln has already quit"]);
+        // The app is still there, and the process is not.
+        running.replace(vec![App {
+            id: LAUNCHED.into(),
+            cgroups: vec![LAUNCHED.into()],
+            name: "Kiln".into(),
+            ..App::default()
+        }]);
+        ask_force_quit(&lent, None, &worker, &named("kiln-worker"));
+        assert_eq!(said(), ["kiln-worker has already quit"]);
     }
 }

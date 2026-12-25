@@ -11,6 +11,7 @@ use gtk::prelude::*;
 use gtk::{glib, pango};
 
 use crate::actions::{Lent, close_on_escape, error_line, say, show_error};
+use crate::quit_apps::latest;
 use crate::wayfire::Window;
 use crate::window::app_icon;
 
@@ -132,7 +133,10 @@ fn procs(root: &Path, cgroup: &str, pids: &mut Vec<u32>) {
     }
     let dir = root.join(cgroup);
     if let Ok(text) = std::fs::read_to_string(dir.join("cgroup.procs")) {
-        pids.extend(text.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+        pids.extend(
+            text.lines()
+                .filter_map(|line| line.trim().parse::<u32>().ok()),
+        );
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -144,6 +148,18 @@ fn procs(root: &Path, cgroup: &str, pids: &mut Vec<u32>) {
             procs(root, &format!("{cgroup}/{name}"), pids);
         }
     }
+}
+
+/// Whether `pid` is in one of these cgroups now, or in one below it, and that is a launched app's.
+pub(crate) fn within(proc: &Path, pid: u32, cgroups: &[String]) -> bool {
+    cgroup_of(proc, pid).is_some_and(|now| {
+        is_launched_app(&now)
+            && cgroups.iter().any(|cgroup| {
+                now.trim_start_matches('/')
+                    .strip_prefix(cgroup.trim_start_matches('/'))
+                    .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+            })
+    })
 }
 
 /// Kills every process an app has now: through each of its cgroups' `cgroup.kill`, or one process at a time where that
@@ -164,13 +180,15 @@ pub(crate) fn kill_in(system: &System, cgroups: &[String]) -> Result<(), Failure
         }
     }
     let mut problem = Ok(());
-    // Read again: what took the write is gone by now, and these may have started more.
-    for pid in pids_now(system, &left) {
-        if pid <= 1 || pid == me {
-            continue;
-        }
-        if let Err(err) = system.signal(Signal::Kill, pid) {
-            problem = Err(Failure::Failed(err));
+    // Each is read again just before its turn: what took the write is gone by now, and these may have started more.
+    for cgroup in &left {
+        for pid in pids_now(system, std::slice::from_ref(cgroup)) {
+            if pid <= 1 || pid == me || !within(&system.proc, pid, cgroups) {
+                continue;
+            }
+            if let Err(err) = system.signal(Signal::Kill, pid) {
+                problem = Err(Failure::Failed(err));
+            }
         }
     }
     problem
@@ -186,16 +204,7 @@ pub(crate) fn kill_process_in(
 ) -> Result<(), Failure> {
     // A start time of 0 was never read, and says nothing about which process this is.
     let same = start != 0 && process_start(&system.proc, pid) == Some(start);
-    let apps = cgroup_of(&system.proc, pid).is_some_and(|now| {
-        let within = |cgroup: &String| {
-            let cgroup = cgroup.trim_start_matches('/');
-            now.trim_start_matches('/')
-                .strip_prefix(cgroup)
-                .is_some_and(|below| below.is_empty() || below.starts_with('/'))
-        };
-        is_launched_app(&now) && cgroups.iter().any(within)
-    });
-    if !same || !apps {
+    if !same || !within(&system.proc, pid, cgroups) {
         return Err(Failure::Gone);
     }
     system.signal(Signal::Kill, pid).map_err(Failure::Failed)
@@ -215,8 +224,11 @@ pub fn quittable(apps: &[App]) -> Vec<App> {
     let me = std::process::id();
     let mut apps: Vec<App> = apps
         .iter()
+        // One with no cgroup has nothing that could be ended.
         .filter(|app| {
-            is_launched_app(&app.id) && !app.processes.iter().any(|process| process.pid == me)
+            is_launched_app(&app.id)
+                && !app.cgroups.is_empty()
+                && !app.processes.iter().any(|process| process.pid == me)
         })
         .cloned()
         .collect();
@@ -386,6 +398,8 @@ pub(crate) fn dialog(
         if (again.figures_old)() {
             return;
         }
+        // The list was filled when the window opened; the app may have more cgroups by now.
+        let app = latest(&quittable(&(again.apps)()), &app);
         match kill_in(&System::real(), &app.cgroups) {
             Ok(()) => {
                 if let Some(window) = weak.upgrade() {
@@ -445,7 +459,8 @@ pub(crate) mod made_up {
 
     impl Machine {
         pub fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("autark-mon-{name}-{}", std::process::id()));
+            let root =
+                std::env::temp_dir().join(format!("autark-mon-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             Self {
@@ -473,7 +488,11 @@ pub(crate) mod made_up {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("cgroup"), format!("0::/{cgroup}\n")).unwrap();
             let zeros = "0 ".repeat(18);
-            std::fs::write(dir.join("stat"), format!("{pid} (a b) S {zeros}{start} 0 0\n")).unwrap();
+            std::fs::write(
+                dir.join("stat"),
+                format!("{pid} (a b) S {zeros}{start} 0 0\n"),
+            )
+            .unwrap();
         }
 
         /// What was written to the cgroup's `cgroup.kill`.
@@ -537,6 +556,7 @@ mod tests {
     fn app(id: &str, memory: u64, pids: &[u32]) -> App {
         App {
             id: id.to_owned(),
+            cgroups: vec![id.to_owned()],
             name: id.to_owned(),
             memory,
             processes: pids
@@ -800,7 +820,10 @@ mod tests {
         machine.cgroup(&format!("{kiln}/worker"), &[9_000_202]);
         machine.refuse_whole_kill(&kiln);
         // As a cgroup is written by `/proc`, with a leading slash, or by the service, without.
-        assert_eq!(kill_in(&machine.system(), &own(&[&format!("/{kiln}")])), Ok(()));
+        assert_eq!(
+            kill_in(&machine.system(), &own(&[&format!("/{kiln}")])),
+            Ok(())
+        );
         // Invariant 4: never the init process, never this one.
         assert_eq!(
             *machine.sent.borrow(),
@@ -826,7 +849,11 @@ mod tests {
         machine.cgroup(&kiln, &[]);
         let system = machine.system();
         for cgroups in [own(&[&kiln]), own(&[&scope("never")]), Vec::new()] {
-            assert_eq!(kill_in(&system, &cgroups), Err(Failure::Gone), "{cgroups:?}");
+            assert_eq!(
+                kill_in(&system, &cgroups),
+                Err(Failure::Gone),
+                "{cgroups:?}"
+            );
         }
         assert_eq!(machine.killed(&kiln), None);
         assert_eq!(*machine.sent.borrow(), []);
@@ -874,6 +901,37 @@ mod tests {
         machine.process(std::process::id(), &kiln, 401);
         assert!(matches!(kill(std::process::id()), Err(Failure::Failed(_))));
         assert_eq!(*machine.sent.borrow(), []);
+    }
+
+    #[test]
+    fn an_app_with_no_cgroup_to_end_is_not_offered() {
+        let mut none = app("/app.slice/app-none-1.scope", 1, &[]);
+        none.cgroups.clear();
+        assert_eq!(ids(&quittable(&[none])), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn one_at_a_time_each_cgroup_is_read_at_its_turn_and_a_moved_process_is_left() {
+        let machine = Rc::new(Machine::new("one-by-one"));
+        let (first, second) = (scope("kiln"), scope("kiln-helper"));
+        machine.cgroup(&first, &[9_000_501]);
+        machine.cgroup(&second, &[9_000_502, 9_000_503]);
+        machine.process(9_000_503, &scope("lantern"), 1);
+        machine.refuse_whole_kill(&first);
+        machine.refuse_whole_kill(&second);
+        let mut system = machine.system();
+        let (during, helper) = (machine.clone(), second.clone());
+        system.send = Box::new(move |signal, pid| {
+            during.sent.borrow_mut().push((signal, pid));
+            // While the first cgroup is gone through, the second gets another process.
+            if pid == 9_000_501 {
+                during.cgroup(&helper, &[9_000_502, 9_000_504]);
+            }
+            Ok(())
+        });
+        assert_eq!(kill_in(&system, &own(&[&first, &second])), Ok(()));
+        let pids: Vec<u32> = machine.sent.borrow().iter().map(|(_, pid)| *pid).collect();
+        assert_eq!(pids, [9_000_501, 9_000_502, 9_000_504]);
     }
 
     #[test]
