@@ -304,20 +304,28 @@ fn open_with(win: &Window, app_id: &str) {
     launch_with(win, &app, &paths);
 }
 
-/// Opens `paths` in `app`, through GIO (the app's own command line, with the files as arguments,
-/// never through a shell).
+/// Opens `paths` in `app` as its launcher does (the app's own command line, with the files as arguments, never
+/// through a shell), so its graphics card switch counts here too.
 fn launch_with(win: &Window, app: &gio::AppInfo, paths: &[PathBuf]) {
-    let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
-    if let Err(err) = app.launch(
-        &files,
-        Some(&WidgetExt::display(&win.window).app_launch_context()),
-    ) {
-        listing::say(
-            win,
-            &format!("Couldn't open with {}: {err}", app.name()),
-            None,
-        );
-    }
+    let uris: Vec<String> = paths
+        .iter()
+        .map(|path| gio::File::for_path(path).uri().into())
+        .collect();
+    let context = WidgetExt::display(&win.window).app_launch_context();
+    let (app, me) = (app.clone(), win.me.clone());
+    glib::spawn_future_local(async move {
+        let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+        let started = autark_common::launch::launch_app(&app, &uris, Some(context.upcast_ref()));
+        if let Err(err) = started.await
+            && let Some(win) = me.upgrade()
+        {
+            listing::say(
+                &win,
+                &format!("Couldn't open with {}: {err}", app.name()),
+                None,
+            );
+        }
+    });
 }
 
 /// Open With → Other App…: any app, with a box to make it the one that opens this kind of file

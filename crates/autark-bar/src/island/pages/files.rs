@@ -1414,12 +1414,16 @@ impl Page {
                                 (path.clone(), weak.clone(), popover2.clone());
                             b.connect_clicked(move |_| {
                                 popover3.popdown();
-                                if let Err(err) = app.launch(
-                                    &[gio::File::for_path(&path)],
-                                    gio::AppLaunchContext::NONE,
-                                ) {
-                                    eprintln!("island: shelf: {err}");
-                                }
+                                // As the launcher starts it, so its graphics card switch counts here too.
+                                let (app, uri) = (app.clone(), gio::File::for_path(&path).uri());
+                                glib::spawn_future_local(async move {
+                                    let uris = [uri.as_str()];
+                                    let started =
+                                        autark_common::launch::launch_app(&app, &uris, None);
+                                    if let Err(err) = started.await {
+                                        eprintln!("island: shelf: {err}");
+                                    }
+                                });
                                 if let Some(page) = weak.upgrade() {
                                     page.tell(PageEvent::Close);
                                 }
