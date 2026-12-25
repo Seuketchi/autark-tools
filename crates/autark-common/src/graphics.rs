@@ -158,6 +158,45 @@ fn named(program: &OsStr, name: &str) -> bool {
     Path::new(program).file_name() == Some(OsStr::new(name))
 }
 
+/// An installed app, as the switches list it.
+pub struct App {
+    /// The desktop id its switch is kept under.
+    pub id: String,
+    pub name: String,
+    pub icon: Option<gio::Icon>,
+    pub exec: String,
+    /// Whether what is started in it takes its choice along.
+    pub terminal: bool,
+}
+
+/// The installed apps that have a place in menus, by name.
+pub fn apps() -> Vec<App> {
+    use gio::prelude::{AppInfoExt, Cast};
+    let mut apps: Vec<App> = gio::AppInfo::all()
+        .into_iter()
+        .filter(|app| app.should_show())
+        .filter_map(|app| {
+            let entry = app.downcast_ref::<gio_unix::DesktopAppInfo>();
+            let terminal = entry
+                .and_then(|entry| entry.categories())
+                .is_some_and(|all| all.split(';').any(|one| one == "TerminalEmulator"));
+            Some(App {
+                id: app.id()?.into(),
+                name: app.display_name().into(),
+                icon: app.icon(),
+                exec: app
+                    .commandline()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                terminal,
+            })
+        })
+        .collect();
+    apps.sort_by_key(|app| app.name.to_lowercase());
+    apps
+}
+
 /// Whether the app with this desktop id starts on the card, as things are now.
 pub fn on_card(id: &str) -> bool {
     Choices::load().on_card(id, ready())
