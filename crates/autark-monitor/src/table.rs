@@ -54,6 +54,8 @@ struct Line {
     open: Option<bool>,
     /// The row a process's row is under.
     parent: Option<Pick>,
+    /// The row's name for a screen reader.
+    said: String,
 }
 
 /// What a key asks of the list.
@@ -83,6 +85,8 @@ pub enum Glyph {
 impl Table {
     pub fn new(calls: ListCallbacks) -> Self {
         let list = List::new(&calls.on_hold);
+        list.rows
+            .set_property("accessible-role", gtk::AccessibleRole::List);
         let shown = Rc::new(RefCell::new(Shown::default()));
         keyboard(&list.rows, shown.clone(), calls.clone());
         Self {
@@ -120,9 +124,22 @@ impl Table {
         } else {
             self.apps(view, snapshot, &headings, &rows)
         };
+        self.list.show(headings, rows);
+        self.say(&lines, view.pick);
         let pick = view.pick.cloned();
         self.shown.replace(Shown { lines, pick });
-        self.list.show(headings, rows);
+    }
+
+    /// Tells a screen reader each row's name and which is picked. After the rows are shown: a row kept from the look
+    /// before is the same widget, and would go on saying what it was made with.
+    fn say(&self, lines: &[Line], pick: Option<&Pick>) {
+        let rows = std::iter::successors(self.list.rows.first_child(), |row| row.next_sibling())
+            .filter(|row| row.has_css_class("row"));
+        for (row, line) in rows.zip(lines) {
+            row.update_property(&[gtk::accessible::Property::Label(&line.said)]);
+            let picked = pick == Some(&line.pick);
+            row.update_state(&[gtk::accessible::State::Selected(Some(picked))]);
+        }
     }
 
     /// The apps under their heading and the Background row, sorted, and what a search leaves of them.
@@ -269,10 +286,12 @@ impl Table {
             &picture.unwrap_or_else(|| tile(Glyph::Layers).upcast()),
             &app.name,
         );
+        let mut said = app.name.clone();
         if let Pick::App(id) = &app.pick
             && let Some(chip) = chip(view, id)
         {
             name.append(&words(&chip, "row-flag"));
+            said = format!("{said}, {chip}");
         }
         row.append(&name);
         cells(&row, app, columns, width, &app.name);
@@ -281,6 +300,7 @@ impl Table {
             pick: app.pick.clone(),
             open: (!app.children.is_empty()).then_some(open),
             parent: None,
+            said,
         });
         if !open {
             return;
@@ -297,13 +317,17 @@ impl Table {
                 pick: process.pick.clone(),
                 open: None,
                 parent: Some(app.pick.clone()),
+                said: process.name.clone(),
             });
         }
     }
 
     /// An empty row for `pick`, marked when it is the picked one, that answers clicks and takes the keyboard.
     fn row(&self, view: &View, pick: &Pick) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .accessible_role(gtk::AccessibleRole::ListItem)
+            .build();
         row.add_css_class("row");
         row.set_widget_name(&row_name(pick));
         row.set_focusable(true);
@@ -895,6 +919,7 @@ mod tests {
             pick: pick.clone(),
             open,
             parent,
+            said: String::new(),
         };
         let lines = [
             line(&kiln(), Some(true), None),
@@ -1057,6 +1082,83 @@ mod tests {
                 assert_eq!(right(heading), right(cell), "{page:?}");
             }
         }
+    }
+
+    /// Whether GTK holds this name and this "selected" for a screen reader; what it holds instead, when not.
+    fn says(widget: &gtk::Widget, name: &str, selected: bool) -> Result<(), String> {
+        use gtk::glib::translate::{FromGlibPtrFull, ToGlibPtr};
+        let accessible: *mut gtk::ffi::GtkAccessible =
+            widget.upcast_ref::<gtk::Accessible>().to_glib_none().0;
+        let expected = std::ffi::CString::new(name).expect("a name");
+        // SAFETY: GTK's own test calls, given a live accessible and the value type each of the two asks for. Each gives
+        // back nothing when the value is as expected, else a string that is ours to free.
+        let wrong = unsafe {
+            [
+                gtk::ffi::gtk_test_accessible_check_property(
+                    accessible,
+                    gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                    expected.as_ptr(),
+                ),
+                gtk::ffi::gtk_test_accessible_check_state(
+                    accessible,
+                    gtk::ffi::GTK_ACCESSIBLE_STATE_SELECTED,
+                    std::ffi::c_int::from(selected),
+                ),
+            ]
+            .map(|held| Option::<glib::GString>::from_glib_full(held))
+        };
+        match wrong {
+            [None, None] => Ok(()),
+            [label, state] => Err(format!("label {label:?}, selected {state:?}")),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn a_screen_reader_hears_each_rows_name_and_which_is_picked() {
+        gtk::init().expect("a display");
+        let table = Table::new(calls(&Told::default()));
+        let mut state = State::default();
+        heard(&mut state, reading(1, 10.0, 5.0));
+        state.expanded.insert(kiln());
+        table.update(&View::of(&state));
+        assert_eq!(table.rows().accessible_role(), gtk::AccessibleRole::List);
+        let rows = || -> Vec<gtk::Widget> {
+            children(table.rows())
+                .into_iter()
+                .filter(|row| row.has_css_class("row"))
+                .collect()
+        };
+        for row in rows() {
+            assert_eq!(row.accessible_role(), gtk::AccessibleRole::ListItem);
+        }
+        let app = row(&table, &kiln());
+        let process = rows()[1].clone();
+        assert!(process.has_css_class("process"));
+        let name = texts(&process)[0].clone();
+        assert_eq!(says(&app, "Kiln", false), Ok(()));
+        assert_eq!(says(&process, &name, false), Ok(()));
+        // The same widgets say what changed.
+        state.picked = Some(kiln());
+        table.update(&View::of(&state));
+        assert_eq!(says(&app, "Kiln", true), Ok(()));
+        assert_eq!(says(&process, &name, false), Ok(()));
+        state.picked = Some(Pick::Background);
+        let id = match kiln() {
+            Pick::App(id) => id,
+            other => panic!("{other:?}"),
+        };
+        let asked = std::collections::HashMap::from([(id, std::time::Instant::now())]);
+        table.update(&View {
+            quitting: Some(&asked),
+            ..View::of(&state)
+        });
+        // The word beside the name is part of it.
+        assert_eq!(says(&app, "Kiln, Closing…", false), Ok(()));
+        assert_eq!(
+            says(&row(&table, &Pick::Background), "Background", true),
+            Ok(())
+        );
     }
 
     #[test]
