@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use autark_common::stats::Snapshot;
 use autark_common::theme;
-use gtk::prelude::*;
 use gtk::pango;
+use gtk::prelude::*;
 
 use crate::sidebar::{Sign, sign};
 use crate::stats::model::{self, Page, Pick, Tone, memory, rate, watts};
@@ -234,7 +234,10 @@ impl Chart {
     pub fn update(&self, view: &View) {
         let head = head(view);
         self.warning.set_visible(head.warn);
-        for widget in [self.title.upcast_ref::<gtk::Widget>(), self.warning.upcast_ref()] {
+        for widget in [
+            self.title.upcast_ref::<gtk::Widget>(),
+            self.warning.upcast_ref(),
+        ] {
             set_class(widget, "warn", head.warn);
         }
         self.title.set_label(&head.title);
@@ -245,7 +248,8 @@ impl Chart {
         self.beside.set_visible(head.beside.is_some());
         self.beside
             .set_label(head.beside.as_deref().unwrap_or_default());
-        self.beside.set_margin_start(if head.strong { 16 } else { 10 });
+        self.beside
+            .set_margin_start(if head.strong { 16 } else { 10 });
         set_class(self.beside.upcast_ref(), "strong", head.strong);
 
         let mut child = self.facts.first_child();
@@ -645,7 +649,9 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     fn scope(name: &str) -> String {
-        format!("user.slice/user-1000.slice/user@1000.service/app.slice/app-autark-{name}-0a1b2c3d.scope")
+        format!(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-autark-{name}-0a1b2c3d.scope"
+        )
     }
 
     fn app(name: &str, share: f64, memory: u64, watts: f64, disk: u64) -> App {
@@ -774,7 +780,10 @@ mod tests {
     fn energy_says_the_share_the_saving_and_the_battery() {
         let head = said(Page::Energy, laptop());
         assert_eq!(head.title, "Kiln is using 67% of the power");
-        assert_eq!(head.beside.as_deref(), Some("Quitting it saves about 24.0 W"));
+        assert_eq!(
+            head.beside.as_deref(),
+            Some("Quitting it saves about 24.0 W")
+        );
         assert_eq!(
             head.facts,
             [
@@ -803,7 +812,10 @@ mod tests {
         let mut less = laptop();
         less.power.as_mut().expect("a figure").watts = 24.0;
         heard(&mut state, less);
-        assert_eq!(super::head(&View::of(&state)).facts[0], "24.0 W now · 30.0 W average");
+        assert_eq!(
+            super::head(&View::of(&state)).facts[0],
+            "24.0 W now · 30.0 W average"
+        );
         let mut long = laptop();
         long.battery.as_mut().expect("a battery").seconds_left = Some(2 * 3600 + 5 * 60);
         assert_eq!(said(Page::Energy, long).facts[3], "2 h 5 min left");
@@ -831,7 +843,10 @@ mod tests {
         assert_eq!(head.app, None);
         assert_eq!(head.facts, ["Last minute"]);
         assert_eq!([61, 600].map(span), ["Last 2 min", "Last 10 minutes"]);
-        assert_eq!([1, 240, 600].map(since), ["1 min ago", "4 min ago", "10 min ago"]);
+        assert_eq!(
+            [1, 240, 600].map(since),
+            ["1 min ago", "4 min ago", "10 min ago"]
+        );
     }
 
     #[test]

@@ -196,12 +196,7 @@ fn mark() -> gtk::DrawingArea {
         theme::set_source(cr, &theme::look().palette.warning, 1.0);
         let _ = cr.fill_preserve();
         let ink = area.color();
-        cr.set_source_rgba(
-            ink.red().into(),
-            ink.green().into(),
-            ink.blue().into(),
-            1.0,
-        );
+        cr.set_source_rgba(ink.red().into(), ink.green().into(), ink.blue().into(), 1.0);
         cr.set_line_width(1.0);
         let _ = cr.stroke();
     });
@@ -384,7 +379,9 @@ impl Resource {
         detail.word.set_label(word.unwrap_or_default());
         let long = word.is_some_and(|word| word.len() > 6);
         let inset = if long { LONG_WORD } else { UNDER_NAME };
-        detail.trouble.set_margin_start(if narrow { 0 } else { inset });
+        detail
+            .trouble
+            .set_margin_start(if narrow { 0 } else { inset });
         detail.trouble.set_halign(if narrow {
             gtk::Align::Center
         } else {
@@ -482,7 +479,8 @@ fn trouble(page: Page, snapshot: &Snapshot) -> Option<&'static str> {
 
 /// A page's last ten minutes and the value at the graph's top. The card has none until it is read.
 fn trend(page: Page, history: &History) -> (Vec<f64>, f64) {
-    let take = |figure: fn(&Sample) -> f64| history.samples.iter().map(figure).collect::<Vec<f64>>();
+    let take =
+        |figure: fn(&Sample) -> f64| history.samples.iter().map(figure).collect::<Vec<f64>>();
     let scaled = |values: Vec<f64>, least: f64| {
         let top = ceiling(values.iter().copied().fold(0.0, f64::max), least);
         (values, top)
