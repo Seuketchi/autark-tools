@@ -14,6 +14,8 @@ window.activity .ports .columns {
 window.activity .columns label.heading,
 window.activity .columns button.heading {
   font-size: 12px;
+  /* The theme makes anything of class "heading" bold: only the sorted one is. */
+  font-weight: 400;
   color: @text2;
 }
 
@@ -25,7 +27,6 @@ window.activity .columns button.heading {
   border-radius: 4px;
   background: none;
   box-shadow: none;
-  font-weight: 400;
 }
 
 window.activity .columns button.heading:hover {

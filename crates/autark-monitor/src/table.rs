@@ -1065,7 +1065,8 @@ mod tests {
         state.expanded.insert(kiln());
         table.update(&View::of(&state));
         let before = row(&table, &kiln());
-        assert_eq!(texts(table.rows().upcast_ref())[..2], ["Apps", "Kiln"]);
+        // With no desktop file the picture is a tile with the first letter.
+        assert_eq!(texts(table.rows().upcast_ref())[..3], ["Apps", "K", "Kiln"]);
         assert!(
             texts(&before).contains(&"10%".to_owned()),
             "{:?}",
