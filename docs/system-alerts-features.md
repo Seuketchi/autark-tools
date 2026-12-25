@@ -9,7 +9,7 @@ wording or its assets.**
 
 | Alert | Where | How it wakes |
 | --- | --- | --- |
-| Memory pressure | `autark-stats` `psi.rs` (already there) | A kernel pressure trigger on the apps' `memory.pressure`: the thread sleeps in `poll` until the kernel fires. A notice offers Force Quit. |
+| Memory pressure | `autark-stats` `psi.rs` (already there) | A kernel pressure trigger on the apps' `memory.pressure`: the thread sleeps in `poll` until the kernel fires. A notice offers Force quit. |
 | Disk space (10 % free, 5 % urgent) | `autark-stats` `space.rs` (already there) | A look every 5 minutes (a minute while something is short). A notice offers Free up space. |
 | Battery below 10 % | `autark-power` (already there) | Once per discharge, from its battery events; the percentage is `low_battery` in `power.toml`. |
 | **CPU overloaded** | `autark-stats` `alerts.rs` (new) | A kernel pressure trigger on `cpu.pressure`; nothing else wakes it. |
@@ -55,7 +55,7 @@ wording or its assets.**
 - Only the processor's temperature is watched, not the disk's, the graphics card's or the battery's.
 - Disk and memory thresholds are the existing fixed ones, and the battery's is in `power.toml`: `alerts.toml` has
   the two new alerts only.
-- The notices are plain: one button, Open Monitor. Nothing is closed or throttled by itself.
+- The notices are plain: one button, Open Activity. Nothing is closed or throttled by itself.
 
 ## What it costs
 
