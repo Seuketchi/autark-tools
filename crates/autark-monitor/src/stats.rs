@@ -84,6 +84,8 @@ pub struct Sample {
     pub disk_write: f64,
     pub received: f64,
     pub sent: f64,
+    /// Use of the graphics card, 0 to 100; 0 while it sleeps.
+    pub card: Option<f64>,
 }
 
 /// One app's share of a reading.
@@ -95,6 +97,8 @@ pub struct AppSample {
     pub watts: Option<f64>,
     /// Read and written, when it can be read.
     pub disk: Option<f64>,
+    /// How busy it keeps the graphics card, when it has it open.
+    pub card: Option<f64>,
 }
 
 impl Sample {
@@ -143,6 +147,12 @@ impl History {
             disk_write: snapshot.disk.write as f64,
             received: snapshot.network.read as f64,
             sent: snapshot.network.write as f64,
+            // A sleeping card is not asked how busy it is: it is doing nothing.
+            card: snapshot.card.as_ref().and_then(
+                |card| {
+                    if card.awake { card.busy } else { Some(0.0) }
+                },
+            ),
         });
         while self.samples.len() > KEPT {
             self.samples.pop_front();
@@ -173,6 +183,7 @@ impl History {
                 memory: app.memory,
                 watts: app.watts,
                 disk: (!app.disk_unknown).then(|| (app.disk.read + app.disk.write) as f64),
+                card: app.card.and_then(|card| card.busy),
             });
             while series.len() > KEPT {
                 series.pop_front();
@@ -200,7 +211,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
-    use autark_common::stats::{App, Cpu, Rate};
+    use autark_common::stats::{App, Card, CardUse, Cpu, Rate};
 
     use super::*;
 
@@ -250,6 +261,45 @@ mod tests {
         }
         assert_eq!(history.app("b").map(VecDeque::len), Some(KEPT));
         assert_eq!(history.samples.len(), KEPT);
+    }
+
+    #[test]
+    fn the_cards_use_is_kept_with_nothing_while_it_sleeps() {
+        let mut history = History::default();
+        let on = |busy| {
+            Some(CardUse {
+                busy: Some(busy),
+                memory: None,
+            })
+        };
+        let mut awake = reading(1_000, &[("a", 0.0), ("b", 0.0)]);
+        awake.card = Some(Card {
+            awake: true,
+            busy: Some(72.0),
+            ..Card::default()
+        });
+        awake.apps[0].card = on(64.0);
+        history.add(&awake);
+        let mut asleep = reading(2_000, &[("a", 0.0), ("b", 0.0)]);
+        asleep.card = Some(Card::default());
+        asleep.apps[0].card = on(0.0);
+        history.add(&asleep);
+        // Awake without saying how busy, and then no card at all.
+        let mut mute = reading(3_000, &[("a", 0.0), ("b", 0.0)]);
+        mute.card = Some(Card {
+            awake: true,
+            ..Card::default()
+        });
+        history.add(&mute);
+        history.add(&reading(4_000, &[("a", 0.0), ("b", 0.0)]));
+        let whole: Vec<_> = history.samples.iter().map(|s| s.card).collect();
+        assert_eq!(whole, [Some(72.0), Some(0.0), None, None]);
+        let app = |id| -> Vec<_> {
+            let series = history.app(id).expect("its history");
+            series.iter().map(|s| s.card).collect()
+        };
+        assert_eq!(app("a"), [Some(64.0), Some(0.0), None, None]);
+        assert_eq!(app("b"), [None; 4]);
     }
 
     #[test]

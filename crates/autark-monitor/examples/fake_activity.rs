@@ -250,7 +250,9 @@ fn apps() -> Vec<App> {
     // Each process's share of its app's watts, as the service works it out.
     for app in &mut apps {
         for process in &mut app.processes {
-            process.watts = app.watts.map(|watts| watts * process.cpu / app.cpu.max(f64::MIN_POSITIVE));
+            process.watts = app
+                .watts
+                .map(|watts| watts * process.cpu / app.cpu.max(f64::MIN_POSITIVE));
         }
     }
     apps
@@ -396,6 +398,17 @@ fn sample(time: u64, past: Option<u64>, graphics: Graphics) -> Snapshot {
     }
 }
 
+/// Past reading number `reading` of `PAST`, the last a second before `now`.
+fn past(now: u64, reading: u64, graphics: Graphics) -> Snapshot {
+    // A card asleep now was in use before, and went to sleep six tenths of the way along.
+    let graphics = match graphics {
+        Graphics::Asleep if reading < PAST * 6 / 10 => Graphics::Awake,
+        other => other,
+    };
+    let time = now.saturating_sub((PAST - reading) * 1000);
+    sample(time, Some(reading), graphics)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let private = args.iter().any(|arg| arg == "--private-bus")
@@ -447,7 +460,7 @@ fn main() {
                 2 => {
                     let now = now();
                     for reading in 0..PAST {
-                        let mut past = sample(now - (PAST - reading) * 1000, Some(reading), graphics);
+                        let mut past = past(now, reading, graphics);
                         // The history is kept by app: without their processes the readings are taken in sooner.
                         for app in &mut past.apps {
                             app.processes.clear();
@@ -528,5 +541,15 @@ mod tests {
             assert_eq!(app.card, None, "{}", app.name);
             assert!(app.processes.iter().all(|process| process.card.is_none()));
         }
+    }
+
+    /// The design's asleep page: the graph shows the card in use, then flat.
+    #[test]
+    fn a_sleeping_cards_past_shows_it_awake_before() {
+        let awake = |reading, graphics| past(0, reading, graphics).card.map(|card| card.awake);
+        assert_eq!(awake(0, Graphics::Asleep), Some(true));
+        assert_eq!(awake(PAST - 1, Graphics::Asleep), Some(false));
+        assert_eq!(awake(PAST - 1, Graphics::Awake), Some(true));
+        assert_eq!(awake(0, Graphics::None), None);
     }
 }
