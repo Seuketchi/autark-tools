@@ -93,6 +93,15 @@ pub fn quittable(apps: &[App]) -> Vec<App> {
     apps
 }
 
+/// The row the dialog opens with: the app asked for, or none when that one is not offered, so that the button never
+/// stands ready for an app nobody picked. With none asked for, the first, which is the biggest memory user.
+fn starting_row(apps: &[App], select: Option<&str>) -> Option<usize> {
+    match select {
+        Some(id) => apps.iter().position(|app| app.id == id),
+        None => (!apps.is_empty()).then_some(0),
+    }
+}
+
 /// Shows the dialog. `flagged` says which apps get a "High CPU" note.
 pub fn dialog(
     app: &gtk::Application,
@@ -176,10 +185,7 @@ pub fn dialog(
     window.set_child(Some(&content));
 
     let apps = Rc::new(apps);
-    let selected = select
-        .and_then(|id| apps.iter().position(|app| app.id == id))
-        .unwrap_or(0);
-    if let Some(row) = list.row_at_index(selected as i32) {
+    if let Some(row) = starting_row(&apps, select).and_then(|index| list.row_at_index(index as i32)) {
         list.select_row(Some(&row));
     }
     let update_label = {
@@ -222,6 +228,11 @@ pub fn dialog(
         glib::Propagation::Proceed
     });
     window.add_controller(keys);
+    // A window opens with the keyboard on its first row, and a list selects the row it is focused on. With no row to
+    // start at, Cancel takes the keyboard instead.
+    if list.selected_row().is_none() {
+        gtk::prelude::GtkWindowExt::set_focus(&window, Some(&cancel));
+    }
     window.present();
 }
 
@@ -316,6 +327,57 @@ mod tests {
         ];
         let apps: Vec<App> = units.iter().map(|unit| recorded(unit)).collect();
         assert_eq!(ids(&quittable(&apps)), ids(&apps));
+    }
+
+    #[test]
+    fn an_app_that_was_asked_for_and_is_not_offered_leaves_nothing_selected() {
+        let apps = [
+            app("/app.slice/app-big-1.scope", 300, &[]),
+            app("/app.slice/app-small-1.scope", 10, &[]),
+        ];
+        assert_eq!(starting_row(&apps, Some("/app.slice/autark-bar.service")), None);
+        assert_eq!(starting_row(&apps, Some("/app.slice/app-small-1.scope")), Some(1));
+        // Opened with no app in mind, as when memory runs low, it starts at the biggest.
+        assert_eq!(starting_row(&apps, None), Some(0));
+        assert_eq!(starting_row(&[], None), None);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_dialog_opens_with_no_row_selected_for_an_app_it_does_not_offer() {
+        gtk::init().expect("a display");
+        let application = gtk::Application::new(None::<&str>, Default::default());
+        application
+            .register(None::<&gtk::gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        fn find<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+            widget.clone().downcast::<T>().ok().or_else(|| {
+                let mut child = widget.first_child();
+                while let Some(widget) = child {
+                    if let Some(found) = find(&widget) {
+                        return Some(found);
+                    }
+                    child = widget.next_sibling();
+                }
+                None
+            })
+        }
+        let apps = [app("/app.slice/app-a-1.scope", 1, &[])];
+        dialog(
+            &application,
+            None,
+            apps.to_vec(),
+            |_| false,
+            Some("/app.slice/autark-bar.service"),
+        );
+        let window = application.windows().pop().expect("the dialog");
+        let context = glib::MainContext::default();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < until {
+            context.iteration(false);
+        }
+        let list: gtk::ListBox = find(window.upcast_ref()).expect("the list");
+        assert_eq!(list.selected_row().map(|row| row.index()), None);
     }
 
     #[test]
