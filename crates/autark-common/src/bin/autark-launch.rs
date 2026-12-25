@@ -15,6 +15,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+use autark_common::graphics;
 use autark_common::launch::{self, Limits, Options, Request};
 use gio::prelude::{AppInfoExt, Cast};
 
@@ -94,6 +95,11 @@ async fn program(args: Vec<OsString>) -> Result<(), String> {
     }
     let mut request = Request::program(argv);
     if let Some(app) = app {
+        // A shortcut names its app, whose graphics switch then counts as it does from the dock. A name no entry goes
+        // by, as the session's own programs have, leaves the environment as it is.
+        if let Some(id) = graphics::installed_entry(&app) {
+            graphics::prepare(&mut request, graphics::on_card(&id));
+        }
         request.app = app;
     }
     let options = Options {

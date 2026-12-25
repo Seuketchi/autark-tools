@@ -162,6 +162,8 @@ use async_io::Timer;
 use futures_lite::{FutureExt, StreamExt};
 use zbus::{OwnedObjectPath, Variant as Value};
 
+use crate::graphics;
+
 /// The gate: `org.autark.NetPolicy1` on the system bus, at `/org/autark/NetPolicy1` (M6-03, the firewall).
 ///
 /// `Admit(s scope, u pid) -> ()` is called once the scope exists and holds the app, which is still stopped. `scope` is
@@ -926,8 +928,8 @@ pub enum Started {
 }
 
 /// Starts `app` with `uris` in its own scope, as [`launch`] does, with the environment of `context` (the startup
-/// notification, the activation token) when there is one. Entries that cannot be scoped are started by GIO (see
-/// [`Entry::unscoped_reason`]).
+/// notification, the activation token) when there is one, and on the graphics card unless the owner turned it off
+/// (see [`graphics`]). Entries that cannot be scoped are started by GIO (see [`Entry::unscoped_reason`]).
 pub async fn launch_app(
     app: &gio::AppInfo,
     uris: &[&str],
@@ -935,8 +937,11 @@ pub async fn launch_app(
 ) -> Result<Started, Error> {
     use gio::prelude::{AppInfoExt, AppLaunchContextExt};
     let entry = Entry::from_app_info(app);
+    let card = graphics::on_card(&entry.id);
     if let Some(reason) = entry.unscoped_reason() {
-        app.launch_uris(uris, context).map_err(Error::Gio)?;
+        let context = context.cloned().unwrap_or_else(gio::AppLaunchContext::new);
+        graphics::prepare_context(&context, card);
+        app.launch_uris(uris, Some(&context)).map_err(Error::Gio)?;
         return Ok(Started::Unscoped(reason));
     }
     // Asking for the startup id is what makes the compositor's activation token appear in the context's environment. GIO
@@ -955,7 +960,7 @@ pub async fn launch_app(
     let uris: Vec<String> = uris.iter().map(|uri| uri.to_string()).collect();
     let started = async {
         let mut launched = Vec::new();
-        for request in entry.requests(&uris, env)? {
+        for request in requests_on(&entry, &uris, env, card)? {
             launched.push(launch(&request).await?);
         }
         Ok(Started::Scoped(launched))
@@ -968,6 +973,20 @@ pub async fn launch_app(
         context.launch_failed(id);
     }
     started
+}
+
+/// The entry's requests, each to start on the graphics card or off it (see [`graphics`]).
+fn requests_on(
+    entry: &Entry,
+    uris: &[String],
+    env: Option<Vec<(OsString, OsString)>>,
+    card: bool,
+) -> Result<Vec<Request>, Error> {
+    let mut requests = entry.requests(uris, env)?;
+    for request in &mut requests {
+        graphics::prepare(request, card);
+    }
+    Ok(requests)
 }
 
 /// The app that opens `uri`: the default for its content type if it is a file, else for its scheme.
@@ -2241,6 +2260,23 @@ mod tests {
         assert!(entry.terminal && entry.dbus_activatable);
         assert_eq!(entry.exec, "/bin/sh -c true");
         assert_eq!(entry.path, Some(path));
+    }
+
+    #[test]
+    fn an_entrys_requests_start_on_the_card_or_off_it() {
+        let solid = entry("prime-run solidcraft %F");
+        let inherited = || Some(vec![("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into())]);
+        let offload = |request: &Request| {
+            let env = request.env.as_ref().expect("an environment of its own");
+            env.iter()
+                .any(|(name, _)| name == "__NV_PRIME_RENDER_OFFLOAD")
+        };
+        let off = requests_on(&solid, &[], inherited(), false).unwrap();
+        assert_eq!(off[0].argv, ["solidcraft"]);
+        assert!(!offload(&off[0]));
+        let on = requests_on(&solid, &[], None, true).unwrap();
+        assert_eq!(on[0].argv, ["prime-run", "solidcraft"]);
+        assert!(offload(&on[0]));
     }
 
     #[test]
