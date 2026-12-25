@@ -85,3 +85,23 @@ pub struct Process {
     pub cpu: f64,
     pub memory: u64,
 }
+
+/// Whether `id`, a cgroup, is in a unit made for something that was launched as an app, the only kind that may be
+/// offered for quitting: systemd's name for those is `app-…`, a scope or a service (Autark's launch, Flatpak, a browser
+/// or a desktop making its own). The slice does not say it: a user service goes to `app.slice` too unless its unit says
+/// otherwise, as the bar, the lock screen and the keyring do. A program that starts with the session
+/// (`…@autostart.service`) was not launched either.
+pub fn is_launched_app(id: &str) -> bool {
+    let Some((_, below)) = id.split_once("/app.slice/") else {
+        return false;
+    };
+    // The unit is the first part that is not a slice; what is below it is the unit's own cgroups.
+    let Some(unit) = below.split('/').find(|part| !part.ends_with(".slice")) else {
+        return false;
+    };
+    unit.starts_with("app-")
+        && (unit.ends_with(".scope")
+            || unit.ends_with(".service")
+                && !unit.ends_with("@autostart.service")
+                && !unit.ends_with("-autostart.service"))
+}

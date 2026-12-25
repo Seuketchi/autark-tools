@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use autark_common::stats::{App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot};
+use autark_common::stats::{
+    App, Battery, Cpu, Memory, Power, Process, Rate, Snapshot, is_launched_app,
+};
 
 /// `/proc` reports CPU time in these ticks on every architecture Autark runs on.
 const TICKS_PER_SECOND: f64 = 100.0;
@@ -326,18 +328,6 @@ fn add_app(apps: &mut Vec<App>, app: App) {
         }
         None => apps.push(app),
     }
-}
-
-/// Whether the cgroup `id` is in a unit that was launched as an app: an `app-…` scope or service that did not start
-/// with the session.
-fn is_launched_app(id: &str) -> bool {
-    id.split_once("/app.slice/")
-        .and_then(|(_, below)| below.split('/').find(|part| !part.ends_with(".slice")))
-        .is_some_and(|unit| {
-            unit.starts_with("app-")
-                && !unit.ends_with("@autostart.service")
-                && !unit.ends_with("-autostart.service")
-        })
 }
 
 struct Cgroup {
