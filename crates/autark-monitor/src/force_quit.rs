@@ -59,6 +59,25 @@ pub fn kill(app: &App) -> Result<(), String> {
     }
 }
 
+/// Whether `id`, an app's cgroup, is in a unit made for something that was launched as an app: systemd's name for
+/// those is `app-…`, a scope or a service (Autark's launch, Flatpak, a browser or a desktop making its own). The
+/// slice does not say it: a user service goes to `app.slice` too unless its unit says otherwise, as the bar, the lock
+/// screen and the keyring do. A program that starts with the session (`…@autostart.service`) was not launched either.
+fn is_launched_app(id: &str) -> bool {
+    let Some((_, below)) = id.split_once("/app.slice/") else {
+        return false;
+    };
+    // The unit is the first part that is not a slice; what is below it is the unit's own cgroups.
+    let Some(unit) = below.split('/').find(|part| !part.ends_with(".slice")) else {
+        return false;
+    };
+    unit.starts_with("app-")
+        && (unit.ends_with(".scope")
+            || unit.ends_with(".service")
+                && !unit.ends_with("@autostart.service")
+                && !unit.ends_with("-autostart.service"))
+}
+
 /// Apps worth offering: ones the user started, not the desktop's own services or this app. The biggest
 /// memory user comes first, which is where the dialog starts when memory runs low.
 pub fn quittable(apps: &[App]) -> Vec<App> {
@@ -66,7 +85,7 @@ pub fn quittable(apps: &[App]) -> Vec<App> {
     let mut apps: Vec<App> = apps
         .iter()
         .filter(|app| {
-            app.id.contains("/app.slice/") && !app.processes.iter().any(|process| process.pid == me)
+            is_launched_app(&app.id) && !app.processes.iter().any(|process| process.pid == me)
         })
         .cloned()
         .collect();
@@ -234,27 +253,78 @@ mod tests {
     #[test]
     fn the_biggest_memory_user_comes_first() {
         let apps = [
-            app("/app.slice/small.scope", 10, &[]),
-            app("/app.slice/big.scope", 300, &[]),
-            app("/app.slice/middle.scope", 20, &[]),
+            app("/app.slice/app-small-1.scope", 10, &[]),
+            app("/app.slice/app-big-1.scope", 300, &[]),
+            app("/app.slice/app-middle-1.scope", 20, &[]),
         ];
         assert_eq!(
             ids(&quittable(&apps)),
             [
-                "/app.slice/big.scope",
-                "/app.slice/middle.scope",
-                "/app.slice/small.scope"
+                "/app.slice/app-big-1.scope",
+                "/app.slice/app-middle-1.scope",
+                "/app.slice/app-small-1.scope"
             ]
         );
+    }
+
+    /// Cgroups as they were recorded on a running Autark (2026-12-25), below the user's manager: the desktop's own
+    /// parts and other services, beside apps that were launched. systemd puts a user service in `app.slice` unless its
+    /// unit says otherwise.
+    fn recorded(unit: &str) -> App {
+        app(
+            &format!("/user.slice/user-1000.slice/user@1000.service/{unit}"),
+            1,
+            &[],
+        )
+    }
+
+    #[test]
+    fn the_desktops_parts_and_services_are_never_offered() {
+        let units = [
+            "app.slice/autark-bar.service",
+            "app.slice/autark-dock.service",
+            "app.slice/autark-lock.service",
+            "app.slice/autark-notifyd.service",
+            "app.slice/oo7-daemon.service",
+            "app.slice/ssh-agent.service",
+            "app.slice/docker.service",
+            // A service that splits itself into cgroups of its own.
+            "app.slice/docker.service/app-shim.scope",
+            "app.slice/dbus-:1.2-org.a11y.atspi.Registry.slice/dbus-:1.2-org.a11y.atspi.Registry@0.service",
+            "app.slice/tmux-main.service",
+            "app.slice/run-p706169-i13300475.scope",
+            "app.slice/app-polkit\\x2dgnome\\x2dauthentication\\x2dagent\\x2d1@autostart.service",
+            "app.slice/app-gnome\\x2dkeyring\\x2dssh-autostart.service",
+            "app.slice/app-gnome-thing-1.socket",
+            "session.slice/dbus.service",
+            "session.slice/app-inside-session.scope",
+            "user.slice/docker-02e6be954ab7.scope",
+            "init.scope",
+        ];
+        let apps: Vec<App> = units.iter().map(|unit| recorded(unit)).collect();
+        assert_eq!(ids(&quittable(&apps)), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn launched_apps_are_offered() {
+        let units = [
+            "app.slice/app-autark-firefox-e220ffcf.scope",
+            "app.slice/app-autark-kicad-0a1b2c3d.scope",
+            "app.slice/app-org.chromium.Chromium-2218381.scope",
+            "app.slice/app-flatpak-org.kicad.KiCad-4242.scope",
+            "app.slice/app-org.kde.konsole.slice/app-org.kde.konsole@5f0c.service",
+        ];
+        let apps: Vec<App> = units.iter().map(|unit| recorded(unit)).collect();
+        assert_eq!(ids(&quittable(&apps)), ids(&apps));
     }
 
     #[test]
     fn services_and_this_app_are_not_offered() {
         let apps = [
             app("/system.slice/huge.service", 1000, &[]),
-            app("/app.slice/me.scope", 500, &[std::process::id()]),
-            app("/app.slice/other.scope", 5, &[]),
+            app("/app.slice/app-me-1.scope", 500, &[std::process::id()]),
+            app("/app.slice/app-other-1.scope", 5, &[]),
         ];
-        assert_eq!(ids(&quittable(&apps)), ["/app.slice/other.scope"]);
+        assert_eq!(ids(&quittable(&apps)), ["/app.slice/app-other-1.scope"]);
     }
 }

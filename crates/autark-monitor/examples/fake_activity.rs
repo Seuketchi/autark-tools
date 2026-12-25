@@ -1,6 +1,6 @@
 //! A stand-in for `autark-stats`' `org.autark.Stats1` for the look harness's shots of Activity: `fake_activity --private-bus`
-//! serves six apps whose processes have pids no machine has (above `pid_max`), so a Quit or a Stop in a shot, by hand or by a
-//! script, reaches nothing real. It pairs with `tests/look/prep/ports.sh`, whose made-up `/proc` tree (`AUTARK_PROC_ROOT`)
+//! serves six apps and one part of the desktop, whose processes have pids no machine has (above `pid_max`), so a Quit
+//! or a Stop in a shot, by hand or by a script, reaches nothing real. It pairs with `tests/look/prep/ports.sh`, whose made-up `/proc` tree (`AUTARK_PROC_ROOT`)
 //! holds the same pids. It refuses the live session's bus, where the real service owns the name.
 
 use autark_common::stats::{App, Cpu, Memory, Process, Rate, Snapshot};
@@ -24,7 +24,7 @@ impl Control {
 
 fn reading() -> String {
     let app = |id: &str, name: &str, pids: &[u32], cpu: f64, memory: u64| App {
-        id: format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{id}.scope"),
+        id: format!("/user.slice/user-1000.slice/user@1000.service/app.slice/app-{id}-1.scope"),
         name: name.into(),
         desktop_id: None,
         cpu,
@@ -71,6 +71,11 @@ fn reading() -> String {
             app("syncthing", "Syncthing", &[9_000_030], 0.5, GIB / 8),
             app("kitty", "kitty", &[9_000_040], 0.4, GIB / 10),
             app("telegram", "Telegram", &[9_000_050], 0.2, GIB / 4),
+            // A part of the desktop: listed by Activity, never offered by Force quit or Quit apps.
+            App {
+                id: "/user.slice/user-1000.slice/user@1000.service/app.slice/autark-bar.service".into(),
+                ..app("autark-bar", "autark-bar", &[9_000_060], 0.3, GIB / 16)
+            },
         ],
     };
     serde_json::to_string(&snapshot).unwrap_or_default()
