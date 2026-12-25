@@ -747,7 +747,11 @@ impl Dock {
                     .get(index)
                     .and_then(|app| app.info.as_ref()?.id());
                 if let Some(entry) = entry
-                    && let Err(error) = graphics::save(Switch::App(&entry, !card.ticked))
+                    && let Err(error) = card_picked(
+                        &autark_common::config::paths("graphics"),
+                        &graphics::switch_id(&entry),
+                        *card,
+                    )
                 {
                     eprintln!("dock: the graphics card switch was not saved: {error}");
                 }
@@ -1398,7 +1402,7 @@ fn card_now(app: &gio::AppInfo, open: bool) -> Option<CardLine> {
         })
         .flatten();
     Some(card_line(
-        choices.app_on(&id),
+        choices.app_on(&graphics::switch_id(&id)),
         choices.locked(ready),
         ready,
         running,
@@ -1474,6 +1478,11 @@ fn card_note(note: &str) -> gtk::Label {
     label.set_xalign(0.0);
     label.add_css_class("note");
     label
+}
+
+/// Saves the switch of the app `id` the other way from what `line` shows, into the first of `paths`.
+fn card_picked(paths: &[std::path::PathBuf], id: &str, line: CardLine) -> Result<(), String> {
+    graphics::save_in(paths, Switch::App(id, !line.ticked))
 }
 
 /// The pinned list with the app of this desktop file name taken off, or added at the end when it isn't there.
@@ -2172,6 +2181,20 @@ mod tests {
             card_line(true, true, false, Some(false)),
             line(false, false, Some("The card isn't ready"))
         );
+    }
+
+    #[test]
+    fn picking_the_graphics_line_saves_the_switch_the_other_way() {
+        let folder =
+            std::env::temp_dir().join(format!("autark-dock-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let paths = [folder.join("graphics.toml")];
+        let saved = || std::fs::read_to_string(&paths[0]).unwrap_or_default();
+        card_picked(&paths, "kiln.desktop", card_line(true, false, true, None)).unwrap();
+        assert!(saved().contains("\"kiln.desktop\" = false"), "{}", saved());
+        card_picked(&paths, "kiln.desktop", card_line(false, false, true, None)).unwrap();
+        assert!(!saved().contains("kiln.desktop"), "{}", saved());
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
