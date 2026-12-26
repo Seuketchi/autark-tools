@@ -268,7 +268,7 @@ unpack() {
   take "$1"
   bsdtar -xpf "$arch/cache/$(file "$1")" -C "$arch/root"
   version "$1" >"$db/$1"
-  (cd "$dir/files" && find . ! -type d | sed 's|^\./||') >"$db/$1.files"
+  (cd "$dir/files" && find . ! -type d | sed 's|^\./||' | LC_ALL=C sort) >"$db/$1.files"
   local d; for d in $(deps "$1"); do [ -e "$db/$d" ] || unpack "$d"; done
 }
 outdated() { local n; for n in $(installed); do [ -e "$FAKE/dropped/$n" ] || [ "$(cat "$db/$n")" = "$(version "$n")" ] || echo "$n"; done; }
