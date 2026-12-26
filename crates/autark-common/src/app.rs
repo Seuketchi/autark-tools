@@ -335,6 +335,56 @@ mod tests {
     }
 
     #[test]
+    fn only_the_button_that_confirms_a_destructive_act_is_solid_red() {
+        let all = rules(CSS);
+        // Where the last rule listing `wanted` stands, and what every rule listing it says.
+        let listing = |wanted: &str| {
+            let found: Vec<(usize, &str)> = all
+                .iter()
+                .enumerate()
+                .filter(|(_, (selector, _))| selector.split(',').any(|part| part.trim() == wanted))
+                .map(|(at, (_, body))| (at, body.as_str()))
+                .collect();
+            let (at, _) = *found.last().unwrap_or_else(|| panic!("no rule for {wanted}"));
+            let bodies: Vec<&str> = found.iter().map(|(_, body)| *body).collect();
+            (at, bodies.join("\n"))
+        };
+        let says = |selector: &str, wants: &[&str]| {
+            let (_, body) = listing(selector);
+            for want in wants {
+                assert!(body.contains(want), "{selector} lacks {want}: {body}");
+            }
+        };
+        const RED: [&str; 2] = ["background-color: @danger;", "color: @on_danger;"];
+        const RING: [&str; 2] = ["outline: 2px solid @on_danger;", "outline-offset: -4px;"];
+
+        // Delete and the like keep red words on the button's own fill.
+        for words in ["window.autark-app button.destructive", "popover button.destructive"] {
+            assert_eq!(listing(words).1, "color: @danger;", "{words}");
+        }
+        let confirm = "window.autark-app button.destructive-action";
+        says(confirm, &RED);
+        says(confirm, &["font-weight: 600;"]);
+        says(
+            &format!("{confirm}:hover"),
+            &["background-color: @danger;", "filter: brightness(1.06);"],
+        );
+        says(&format!("{confirm}:focus-visible"), &RING);
+        for dialog in ["alert", "message"] {
+            let button = format!("window.dialog.{dialog} .dialog-action-area button");
+            says(&button, &["background-color: @track;"]);
+            let hover = format!("{button}:hover");
+            says(&hover, &["background-color: mix(@track, @text, 0.1);"]);
+            let red = format!("{button}.destructive-action");
+            says(&red, &RED);
+            says(&format!("{red}:focus-visible"), &RING);
+            // As strong as the pointer's rule and after it, so the button stays red under the pointer.
+            assert!(specificity(&red) >= specificity(&hover), "{red}");
+            assert!(listing(&red).0 > listing(&hover).0, "{red}");
+        }
+    }
+
+    #[test]
     fn a_picked_row_stays_the_accent_under_the_pointer() {
         let all = rules(CSS);
         for (picked, hover) in [

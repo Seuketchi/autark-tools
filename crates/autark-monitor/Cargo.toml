@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+# The pretend computer's own tests run with the crate's.
+[[example]]
+name = "fake_activity"
+test = true
+
 [dependencies]
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["style"] }
 futures-util = "0.3.34"

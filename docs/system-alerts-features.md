@@ -9,7 +9,7 @@ wording or its assets.**
 
 | Alert | Where | How it wakes |
 | --- | --- | --- |
-| Memory pressure | `autark-stats` `psi.rs` (already there) | A kernel pressure trigger on the apps' `memory.pressure`: the thread sleeps in `poll` until the kernel fires. A notice offers Force Quit. |
+| Memory pressure | `autark-stats` `psi.rs` (already there) | A kernel pressure trigger on the apps' `memory.pressure`: the thread sleeps in `poll` until the kernel fires. A notice offers Force quit. |
 | Disk space (10 % free, 5 % urgent) | `autark-stats` `space.rs` (already there) | A look every 5 minutes (a minute while something is short). A notice offers Free up space. |
 | Battery below 10 % | `autark-power` (already there) | Once per discharge, from its battery events; the percentage is `low_battery` in `power.toml`. |
 | **CPU overloaded** | `autark-stats` `alerts.rs` (new) | A kernel pressure trigger on `cpu.pressure`; nothing else wakes it. |
@@ -19,8 +19,7 @@ wording or its assets.**
 
 - **CPU overloaded.** A trigger fires when tasks were kept waiting for a processor for `cpu_pressure` percent (50 by
   default) of a ten second window, at most once a window. Triggers that follow each other, each within 15 s of the last,
-  are a run; a run of `cpu_minutes` (2) is one notice, "The processor is overloaded", with a button that opens the
-  monitor. A minute without a trigger ends the episode (and takes the notice down); a shorter break does not start a
+  are a run; a run of `cpu_minutes` (2) is one notice, "The processor is overloaded", with an **Open Activity** button. A minute without a trigger ends the episode (and takes the notice down); a shorter break does not start a
   second notice. The thread sleeps in `poll` with no timeout while nothing fires, so an idle or a merely busy machine
   costs no wakeups.
 - **Temperature.** Every `temperature_check` seconds (60, never less) the hottest processor sensor is read: the `hwmon`
@@ -40,6 +39,9 @@ wording or its assets.**
   ```
 
   Values outside the ranges are brought inside them, so a typo cannot make the service busy.
+- **Open Activity on the cause.** The button of both alerts runs `autark-monitor --cause`: Activity opens its Processor
+  page, clears the search, closes Details and picks the app the page's first line names. When the line names no app,
+  nothing is picked.
 - **Not tied to a watcher.** Autark-stats samples its numbers only while something watches (the Monitor, the Island's
   System page). The alerts are not: they have to work when nobody is looking, so they run on their own wake-ups, the
   kernel's for the CPU and a slow one for the temperature.
@@ -55,7 +57,7 @@ wording or its assets.**
 - Only the processor's temperature is watched, not the disk's, the graphics card's or the battery's.
 - Disk and memory thresholds are the existing fixed ones, and the battery's is in `power.toml`: `alerts.toml` has
   the two new alerts only.
-- The notices are plain: one button, Open Monitor. Nothing is closed or throttled by itself.
+- The notices are plain: one button, Open Activity. Nothing is closed or throttled by itself.
 
 ## What it costs
 

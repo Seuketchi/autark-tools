@@ -83,6 +83,9 @@ fn reading(tick: u64, warm: bool) -> String {
         name: name.into(),
         cpu,
         memory,
+        start: 0,
+        card: None,
+        watts: None,
     };
     let app = |id: &str, name: &str, cpu: f64, memory: u64, watts: f64| App {
         id: id.into(),
@@ -93,6 +96,7 @@ fn reading(tick: u64, warm: bool) -> String {
         disk: Rate::default(),
         watts: Some(watts),
         processes: vec![process(1000 + (memory / GIB) as u32, name, cpu, memory)],
+        ..App::default()
     };
     let snapshot = Snapshot {
         time: tick,
@@ -101,6 +105,7 @@ fn reading(tick: u64, warm: bool) -> String {
             cores: (0..8)
                 .map(|i| (cpu + f64::from(i) * 3.0 - 10.0).clamp(0.0, 100.0))
                 .collect(),
+            temperature: None,
         },
         memory: Memory {
             total,
@@ -108,6 +113,7 @@ fn reading(tick: u64, warm: bool) -> String {
             available: total - used,
             swap_total: 4 * GIB,
             swap_used: GIB / 4,
+            pressure: Default::default(),
         },
         disk: Rate {
             read: wave(17.0, 0.0, 40.0e6) as u64,
@@ -127,6 +133,7 @@ fn reading(tick: u64, warm: bool) -> String {
             health: Some(91.0),
             cycles: Some(212),
             watts: Some(wave(30.0, 4.0, 18.0)),
+            seconds_left: None,
         }),
         apps: vec![
             app("firefox", "Firefox", cpu * 0.45, 2 * GIB + GIB / 3, 4.2),
@@ -136,6 +143,7 @@ fn reading(tick: u64, warm: bool) -> String {
             app("telegram", "Telegram", cpu * 0.03, GIB / 3, 0.3),
             app("mpv", "mpv", cpu * 0.02, GIB / 6, 0.2),
         ],
+        card: None,
     };
     serde_json::to_string(&snapshot).unwrap_or_default()
 }

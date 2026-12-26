@@ -1,14 +1,21 @@
 //! Activity, the task manager: apps and processes with CPU, memory, disk, network and energy
 //! impact, read from `autark-stats`, and force quit. `autark-monitor --force-quit` opens just
-//! the force-quit dialog, and `--quit-apps` the Quit apps list, `--tab ports` opens on a tab; the compositor binds Ctrl+Alt+Esc to it.
+//! the force-quit dialog, and `--quit-apps` the Quit apps list; the compositor binds Ctrl+Alt+Esc to the first.
+//! `--tab NAME` opens on a page, and `--cause` on the app the Processor page's first line names.
 
+mod actions;
+mod chart;
+mod details;
 mod force_quit;
 #[cfg(test)]
 #[path = "../../autark-common/testing/pane_check.rs"]
 mod pane_check;
 mod ports;
+mod ports_page;
 mod quit_apps;
+mod sidebar;
 mod stats;
+mod table;
 mod wayfire;
 mod window;
 
@@ -17,6 +24,16 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
+
+/// The window's own styles: the frame, then each part's.
+const CSS: &str = concat!(
+    include_str!("monitor.css"),
+    include_str!("sidebar.css"),
+    include_str!("chart.css"),
+    include_str!("table.css"),
+    include_str!("dialogs.css"),
+    include_str!("details.css"),
+);
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
@@ -68,6 +85,10 @@ fn main() -> glib::ExitCode {
                 monitor.select_tab(name);
             }
             monitor.show_window();
+            // Over `--tab`: the alert's button opens on what the alert is about.
+            if arguments.iter().any(|arg| arg.to_str() == Some("--cause")) {
+                monitor.open_cause();
+            }
         }
         glib::ExitCode::SUCCESS
     });
@@ -75,5 +96,5 @@ fn main() -> glib::ExitCode {
 }
 
 fn load_css() {
-    autark_common::app::install(include_str!("monitor.css"));
+    autark_common::app::install(CSS);
 }

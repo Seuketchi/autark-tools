@@ -3,6 +3,8 @@
 //! something is watching, so it costs nothing when no one looks.
 
 mod alerts;
+mod card;
+mod nvml;
 mod oom;
 mod power;
 mod psi;
@@ -81,7 +83,8 @@ async fn run() -> zbus::Result<()> {
         loop {
             let interval = watchers.lock().unwrap().values().min().copied();
             let Some(interval) = interval else {
-                // Nobody is looking: sleep until someone calls Watch.
+                // Nobody is looking: let go of the graphics card, and sleep until someone calls Watch.
+                let_go_of_card(sampler.clone()).await;
                 let _ = woken.recv().await;
                 continue;
             };
@@ -292,6 +295,12 @@ async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
         })
         .ok()?;
     answer.recv().await.ok()
+}
+
+/// Lets go of the graphics card, for when nobody is looking.
+async fn let_go_of_card(sampler: Arc<Mutex<Sampler>>) {
+    // Not on a thread of `blocking`'s pool, which would stay while nobody is looking.
+    let _ = apart(move || sampler.lock().unwrap().let_go()).await;
 }
 
 /// What the processor alerts say, for the notices.

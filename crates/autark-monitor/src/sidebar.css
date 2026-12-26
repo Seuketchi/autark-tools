@@ -1,0 +1,90 @@
+/* The sidebar's pages: a name line, then the word for trouble and the last ten minutes. The green is on the picked
+   page's name line; narrow, on the whole of it. */
+
+window.activity .resources {
+  padding: 0 8px;
+}
+
+window.activity .resources button.resource {
+  min-height: 64px;
+  margin-bottom: 8px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: @text;
+}
+
+window.activity .resources button.resource.plain {
+  min-height: 28px;
+}
+
+window.activity .resources.narrow button.resource.plain {
+  min-height: 64px;
+}
+
+window.activity .resources .resource-detail {
+  padding: 0 10px;
+}
+
+window.activity .resources.narrow .resource-detail {
+  padding: 0;
+}
+
+window.activity .resource-name {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+window.activity .resources.narrow .resource-name {
+  min-height: 0;
+  padding: 0;
+}
+
+.resource-name .figure {
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+
+.resources.narrow .figure {
+  font-size: 12px;
+}
+
+.resource .trouble {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.activity .resources:not(.narrow) button.resource:not(.current):hover .resource-name,
+window.activity .resources.narrow button.resource:not(.current):hover {
+  background-color: alpha(@text, 0.05);
+}
+
+.resource.current .resource-name .name {
+  font-weight: 600;
+}
+
+window.activity .resources:not(.narrow) button.resource.current .resource-name,
+window.activity .resources.narrow button.resource.current {
+  background-color: @accent;
+}
+
+window.activity .resources:not(.narrow) button.resource.current .resource-name,
+window.activity .resources.narrow button.resource.current,
+window.activity .resources.narrow button.resource.current .resource-name,
+window.activity .resources.narrow button.resource.current .trouble {
+  color: @on_accent;
+}
+
+/* A window behind another has its picked page grey, as its picked rows are. */
+window.activity:backdrop .resources:not(.narrow) button.resource.current .resource-name,
+window.activity:backdrop .resources.narrow button.resource.current {
+  background-color: @selection_inactive;
+}
+
+window.activity:backdrop .resources button.resource.current .resource-name,
+window.activity:backdrop .resources.narrow button.resource.current,
+window.activity:backdrop .resources.narrow button.resource.current .trouble {
+  color: @text;
+}

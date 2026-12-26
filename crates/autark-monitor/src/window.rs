@@ -1,120 +1,695 @@
-//! The Activity window: apps and their processes, measured five ways, with a ten-minute chart
-//! and a summary along the bottom.
+//! The Activity window: the resources down a full-height sidebar, a toolbar over the sheet, and on the sheet the
+//! page's graph and list, or Details. This file holds the frame and what the window is showing. Each part is a module
+//! with a `widget()` and an `update(&View)`, which says what happens through callbacks and never calls one from inside
+//! its `update`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use autark_common::stats::{App, Snapshot};
 use autark_common::theme;
 use gtk::prelude::*;
-use gtk::{gio, pango};
+use gtk::{gdk, gio, glib, pango};
 
-use crate::stats::{Event, History, Sample};
+use crate::actions::{self, Actions, Host};
+use crate::chart::Chart;
+use crate::details::Details;
+use crate::ports::Entry;
+use crate::ports_page::PortsPage;
+use crate::sidebar::Sidebar;
+use crate::stats::model::{self, Column, Page, Pick};
+use crate::stats::{Event, History};
+use crate::table::Table;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Cpu,
-    Memory,
-    Energy,
-    Disk,
-    Network,
-    Ports,
+/// Below this width the sidebar and the columns draw in.
+const NARROW: i32 = 1100;
+const SIDEBAR: i32 = 232;
+const SIDEBAR_NARROW: i32 = 96;
+
+/// What has been heard from `autark-stats`.
+#[derive(Debug, PartialEq)]
+pub enum Phase {
+    /// Nothing yet.
+    Waiting,
+    /// It isn't running, and there are no figures; the text says why.
+    Stopped(String),
+    Live,
+    /// It stopped after figures were shown: the last ones stay.
+    Old,
 }
 
-const TABS: [(Tab, &str); 6] = [
-    (Tab::Cpu, "CPU"),
-    (Tab::Memory, "Memory"),
-    (Tab::Energy, "Energy"),
-    (Tab::Disk, "Disk"),
-    (Tab::Network, "Network"),
-    (Tab::Ports, "Ports"),
-];
+/// What the window is showing, apart from its widgets.
+#[derive(Default)]
+pub struct State {
+    pub page: Page,
+    /// Stays picked from page to page.
+    pub picked: Option<Pick>,
+    /// Whether Details has the sheet.
+    pub details: bool,
+    pub query: String,
+    pub snapshot: Option<Snapshot>,
+    pub history: History,
+    /// The rows whose processes are shown.
+    pub expanded: HashSet<Pick>,
+    problem: Option<String>,
+    /// The column and direction of each page whose heading was clicked.
+    sort: HashMap<Page, (Column, bool)>,
+    /// `--cause` came before the first figures.
+    cause_asked: bool,
+}
 
-/// One measurement in a row: the text, a width, and an optional bar from 0 to 100.
-struct Measure {
-    text: String,
-    width: i32,
-    bar: Option<(f64, bool)>,
+impl State {
+    pub fn receive(&mut self, event: Event) {
+        match event {
+            Event::Snapshot(snapshot) => {
+                self.history.add(&snapshot);
+                self.snapshot = Some(*snapshot);
+                self.problem = None;
+                if std::mem::take(&mut self.cause_asked) {
+                    self.pick_cause();
+                }
+                self.keep_pick_shown();
+            }
+            Event::Unavailable(problem) => self.problem = Some(problem),
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        match (&self.snapshot, &self.problem) {
+            (None, None) => Phase::Waiting,
+            (None, Some(problem)) => Phase::Stopped(problem.clone()),
+            (Some(_), None) => Phase::Live,
+            (Some(_), Some(_)) => Phase::Old,
+        }
+    }
+
+    pub fn show_page(&mut self, page: Page) {
+        self.page = page;
+        self.details = false;
+        self.cause_asked = false;
+        self.keep_pick_shown();
+    }
+
+    pub fn search(&mut self, query: &str) {
+        query.clone_into(&mut self.query);
+        self.keep_pick_shown();
+    }
+
+    /// `--cause`: the Processor page with the app its first line names picked, as soon as there are figures.
+    pub fn cause(&mut self) {
+        self.page = Page::Processor;
+        self.query.clear();
+        self.details = false;
+        self.picked = None;
+        self.cause_asked = self.snapshot.is_none();
+        self.pick_cause();
+    }
+
+    fn pick_cause(&mut self) {
+        self.picked = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| model::first_line(Page::Processor, snapshot, None))
+            .and_then(|line| line.app);
+    }
+
+    /// The column this page is sorted by, and whether the largest is first.
+    pub fn sort(&self) -> (Column, bool) {
+        self.sort
+            .get(&self.page)
+            .copied()
+            .unwrap_or((self.page.columns()[0], true))
+    }
+
+    /// A click on a heading: the largest first (names from A), and the other way round on the next.
+    pub fn sort_by(&mut self, column: Column) {
+        let (now, descending) = self.sort();
+        let descending = if now == column {
+            !descending
+        } else {
+            column != Column::Name
+        };
+        self.sort.insert(self.page, (column, descending));
+    }
+
+    /// The app the first line names, clicked: a search that hides it gives way.
+    pub fn pick_from_line(&mut self, pick: Pick) {
+        self.query.clear();
+        self.picked = Some(pick);
+    }
+
+    /// The window was closed: the next one opens with no search and on the list.
+    pub fn window_closed(&mut self) {
+        self.query.clear();
+        self.details = false;
+    }
+
+    /// A search that hides the picked app unpicks it.
+    fn keep_pick_shown(&mut self) {
+        if !lists_apps(self.page) || self.query.is_empty() {
+            return;
+        }
+        let Some(id) = self.picked.as_ref().and_then(picked_app) else {
+            return;
+        };
+        let query = self.query.to_lowercase();
+        let hidden = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.apps.iter().find(|app| app.id == id))
+            .is_some_and(|app| !matches(app, &query));
+        if hidden {
+            self.picked = None;
+            self.details = false;
+        }
+    }
+}
+
+/// What a part of the window is shown.
+// Some of it is read only by parts that are stubs so far.
+#[allow(dead_code)]
+pub struct View<'a> {
+    pub snapshot: Option<&'a Snapshot>,
+    pub history: &'a History,
+    /// Why `autark-stats` isn't there, when it isn't.
+    pub problem: Option<&'a str>,
+    pub page: Page,
+    pub query: &'a str,
+    pub pick: Option<&'a Pick>,
+    pub expanded: &'a HashSet<Pick>,
+    pub sort: (Column, bool),
+    /// The pointer is on the list: its rows keep their places.
+    pub hold: bool,
+    /// The figures are old: the service stopped after they were read.
+    pub stale: bool,
+    pub details: bool,
+    /// The window is narrow.
+    pub narrow: bool,
+    /// What listens; `None` until it has been read.
+    pub ports: Option<&'a [Entry]>,
+    pub ports_count: Option<usize>,
+    /// The apps that were asked to quit, by `App::id`, and when.
+    pub quitting: Option<&'a HashMap<String, Instant>>,
+}
+
+impl<'a> View<'a> {
+    /// What `state` says; the rest is the window's own, and empty here.
+    pub fn of(state: &'a State) -> Self {
+        Self {
+            snapshot: state.snapshot.as_ref(),
+            history: &state.history,
+            problem: state.problem.as_deref(),
+            page: state.page,
+            query: &state.query,
+            pick: state.picked.as_ref(),
+            expanded: &state.expanded,
+            sort: state.sort(),
+            hold: false,
+            stale: state.phase() == Phase::Old,
+            details: state.details,
+            narrow: false,
+            ports: None,
+            ports_count: None,
+            quitting: None,
+        }
+    }
+}
+
+/// A row's menu asked for: what was picked, and where.
+pub type Context = dyn Fn(Pick, &gtk::Widget, f64, f64);
+
+/// What the app list and the ports list tell the window.
+#[derive(Clone)]
+// `on_sort` waits for headings that can be clicked.
+#[allow(dead_code)]
+pub struct ListCallbacks {
+    pub on_pick: Rc<dyn Fn(Pick)>,
+    /// A double click, or Enter.
+    pub on_activate: Rc<dyn Fn(Pick)>,
+    /// A right click on `widget` at `x`, `y`, or the Menu key.
+    pub on_context: Rc<Context>,
+    /// The pointer came onto the list, or left it.
+    pub on_hold: Rc<dyn Fn(bool)>,
+    pub on_sort: Rc<dyn Fn(Column)>,
+    /// Shows or folds the processes of an app's row, or the Background row.
+    pub on_expand: Rc<dyn Fn(Pick)>,
+    /// "Clear search", for a search that shows nothing.
+    pub on_clear_search: Rc<dyn Fn()>,
+    /// Something was done that the next look at the figures may show.
+    pub on_changed: Rc<dyn Fn()>,
+}
+
+/// Whether the page lists apps: Network and Ports don't.
+pub fn lists_apps(page: Page) -> bool {
+    !matches!(page, Page::Network | Page::Ports)
+}
+
+/// The app a pick is, or belongs to.
+pub fn picked_app(pick: &Pick) -> Option<&str> {
+    match pick {
+        Pick::App(app) | Pick::Process { app, .. } => Some(app),
+        Pick::Background => None,
+    }
+}
+
+/// Whether a search for `query`, in lower case, shows `app`: by its name or one of its processes'.
+pub fn matches(app: &App, query: &str) -> bool {
+    query.is_empty()
+        || app.name.to_lowercase().contains(query)
+        || app
+            .processes
+            .iter()
+            .any(|process| process.name.to_lowercase().contains(query))
+}
+
+/// The page on Alt and this digit, in the sidebar's order.
+pub fn page_for_digit(digit: u32) -> Option<Page> {
+    const SIDEBAR: [Option<Page>; 7] = [
+        Some(Page::Processor),
+        Some(Page::Memory),
+        Some(Page::Card),
+        Some(Page::Energy),
+        Some(Page::Disk),
+        Some(Page::Network),
+        Some(Page::Ports),
+    ];
+    *SIDEBAR.get(digit.checked_sub(1)? as usize)?
+}
+
+/// Whether the laptop has a graphics card with a page of its own: its readings say something about one.
+pub fn has_card(snapshot: Option<&Snapshot>) -> bool {
+    snapshot.is_some_and(|s| s.card.is_some())
+}
+
+/// The page Alt and this digit go to: none for a page the sidebar leaves out.
+pub fn page_for_key(digit: u32, snapshot: Option<&Snapshot>) -> Option<Page> {
+    page_for_digit(digit).filter(|page| Page::listed(has_card(snapshot)).contains(page))
+}
+
+/// The page `--tab` names: its title in any case, or `cpu`.
+pub fn page_named(name: &str) -> Option<Page> {
+    if name.eq_ignore_ascii_case("cpu") {
+        return Some(Page::Processor);
+    }
+    Page::ALL
+        .into_iter()
+        .find(|page| page.title().eq_ignore_ascii_case(name))
+}
+
+/// What the sheet says in place of the figures while there are none: a title and a line under it.
+pub fn message(view: &View) -> Option<(&'static str, Option<&'static str>)> {
+    if view.snapshot.is_some() || view.page == Page::Ports {
+        return None;
+    }
+    Some(match view.problem {
+        None => ("Reading your apps…", None),
+        Some(_) => (
+            "No figures to show",
+            Some("The service Activity reads from isn't running. Activity keeps trying."),
+        ),
+    })
+}
+
+#[cfg(test)]
+mod shell {
+    use autark_common::stats::{Cpu, Process};
+
+    use super::*;
+
+    fn scope(name: &str) -> String {
+        format!(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-autark-{name}-0a1b2c3d.scope"
+        )
+    }
+
+    /// Two launched apps on 4 cores; Kiln takes `share` percent of the processor.
+    pub(crate) fn reading(share: f64) -> Snapshot {
+        let app = |name: &str, pid: u32, share: f64| {
+            let id = scope(&name.to_lowercase());
+            App {
+                cgroups: vec![id.clone()],
+                id,
+                name: name.into(),
+                cpu: share * 4.0,
+                processes: vec![Process {
+                    pid,
+                    name: format!("{}-worker", name.to_lowercase()),
+                    ..Process::default()
+                }],
+                ..App::default()
+            }
+        };
+        Snapshot {
+            cpu: Cpu {
+                total: share,
+                cores: vec![share; 4],
+                temperature: None,
+            },
+            apps: vec![
+                app("Kiln", 9_000_001, share),
+                app("Lantern", 9_000_002, 2.0),
+            ],
+            ..Snapshot::default()
+        }
+    }
+
+    fn heard(state: &mut State, snapshot: Snapshot) {
+        state.receive(Event::Snapshot(Box::new(snapshot)));
+    }
+
+    fn kiln() -> Option<Pick> {
+        Some(Pick::App(scope("kiln")))
+    }
+
+    #[test]
+    fn what_has_been_heard_says_which_state_shows() {
+        let mut state = State::default();
+        assert_eq!(state.page, Page::Processor);
+        assert_eq!(state.phase(), Phase::Waiting);
+        state.receive(Event::Unavailable("no service".into()));
+        assert_eq!(state.phase(), Phase::Stopped("no service".into()));
+        heard(&mut state, reading(10.0));
+        assert_eq!(state.phase(), Phase::Live);
+        // The last figures stay.
+        state.receive(Event::Unavailable("it stopped".into()));
+        assert_eq!(state.phase(), Phase::Old);
+        assert!(state.snapshot.is_some());
+    }
+
+    #[test]
+    fn a_search_that_hides_the_picked_app_unpicks_it() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.picked = kiln();
+        state.search("ki");
+        assert_eq!(state.picked, kiln());
+        // By one of its processes' names too.
+        state.search("kiln-worker");
+        assert_eq!(state.picked, kiln());
+        state.search("lantern");
+        assert_eq!(state.picked, None);
+    }
+
+    #[test]
+    fn a_search_hides_nothing_where_no_apps_are_listed() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.picked = kiln();
+        state.show_page(Page::Ports);
+        state.search("8939");
+        assert_eq!(state.picked, kiln());
+        // Back among the apps, the search hides it.
+        state.show_page(Page::Memory);
+        assert_eq!(state.picked, None);
+    }
+
+    #[test]
+    fn a_pick_from_the_first_line_clears_a_search_that_hides_it() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.search("lantern");
+        state.pick_from_line(Pick::App(scope("kiln")));
+        assert_eq!(state.query, "");
+        assert_eq!(state.picked, kiln());
+    }
+
+    #[test]
+    fn a_closed_window_forgets_the_search_and_details() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.picked = kiln();
+        state.search("kiln");
+        state.details = true;
+        state.window_closed();
+        assert_eq!((state.query.as_str(), state.details), ("", false));
+    }
+
+    #[test]
+    fn the_picked_app_stays_picked_from_page_to_page_and_details_closes() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.picked = kiln();
+        state.details = true;
+        state.show_page(Page::Disk);
+        assert_eq!((state.page, state.details), (Page::Disk, false));
+        assert_eq!(state.picked, kiln());
+    }
+
+    #[test]
+    fn cause_waits_for_the_figures_and_picks_the_app_they_name() {
+        let mut state = State::default();
+        state.show_page(Page::Disk);
+        state.cause();
+        assert_eq!((state.page, &state.picked), (Page::Processor, &None));
+        heard(&mut state, reading(80.0));
+        assert_eq!(state.picked, kiln());
+        // Once: a later reading leaves the pick to the person.
+        state.picked = None;
+        heard(&mut state, reading(80.0));
+        assert_eq!(state.picked, None);
+    }
+
+    #[test]
+    fn cause_on_an_open_window_leaves_where_it_was() {
+        let mut state = State::default();
+        heard(&mut state, reading(80.0));
+        state.show_page(Page::Memory);
+        state.search("lantern");
+        state.details = true;
+        state.cause();
+        assert_eq!(state.page, Page::Processor);
+        assert_eq!((state.query.as_str(), state.details), ("", false));
+        assert_eq!(state.picked, kiln());
+    }
+
+    #[test]
+    fn cause_picks_nothing_when_no_app_is_named() {
+        let mut state = State::default();
+        heard(&mut state, reading(10.0));
+        state.picked = kiln();
+        state.cause();
+        assert_eq!(state.picked, None);
+    }
+
+    #[test]
+    fn a_heading_sorts_largest_first_and_again_turns_it_round() {
+        let mut state = State::default();
+        assert_eq!(state.sort(), (Column::Processor, true));
+        state.sort_by(Column::Memory);
+        assert_eq!(state.sort(), (Column::Memory, true));
+        state.sort_by(Column::Memory);
+        assert_eq!(state.sort(), (Column::Memory, false));
+        // Names start at A, and each page keeps its own.
+        state.sort_by(Column::Name);
+        assert_eq!(state.sort(), (Column::Name, false));
+        state.show_page(Page::Disk);
+        assert_eq!(state.sort(), (Column::Read, true));
+        state.show_page(Page::Processor);
+        assert_eq!(state.sort(), (Column::Name, false));
+    }
+
+    #[test]
+    fn alt_and_a_digit_go_down_the_sidebar() {
+        let pages: Vec<Option<Page>> = (1..=8).map(page_for_digit).collect();
+        assert_eq!(
+            pages,
+            [
+                Some(Page::Processor),
+                Some(Page::Memory),
+                Some(Page::Card),
+                Some(Page::Energy),
+                Some(Page::Disk),
+                Some(Page::Network),
+                Some(Page::Ports),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_graphics_cards_key_does_nothing_on_a_laptop_without_one() {
+        let laptop = reading(10.0);
+        assert_eq!(page_for_key(3, Some(&laptop)), None);
+        assert_eq!(page_for_key(3, None), None);
+        assert_eq!(page_for_key(2, None), Some(Page::Memory));
+        assert_eq!(page_for_key(4, Some(&laptop)), Some(Page::Energy));
+    }
+
+    #[test]
+    fn a_laptop_with_a_graphics_card_has_its_key() {
+        let mut laptop = reading(10.0);
+        laptop.card = Some(Default::default());
+        assert_eq!(page_for_key(3, Some(&laptop)), Some(Page::Card));
+    }
+
+    #[test]
+    fn a_tab_is_named_by_its_page_or_by_cpu() {
+        assert_eq!(page_named("cpu"), Some(Page::Processor));
+        assert_eq!(page_named("Processor"), Some(Page::Processor));
+        assert_eq!(page_named("ports"), Some(Page::Ports));
+        assert_eq!(page_named("bogus"), None);
+    }
+
+    #[test]
+    fn with_no_figures_the_sheet_says_why() {
+        let mut state = State::default();
+        let waiting = message(&View::of(&state));
+        assert_eq!(waiting, Some(("Reading your apps…", None)));
+        state.receive(Event::Unavailable("no service".into()));
+        assert_eq!(
+            message(&View::of(&state)),
+            Some((
+                "No figures to show",
+                Some("The service Activity reads from isn't running. Activity keeps trying.")
+            ))
+        );
+        // The ports are read by Activity itself, so their page is shown anyway.
+        state.show_page(Page::Ports);
+        assert_eq!(message(&View::of(&state)), None);
+        state.show_page(Page::Processor);
+        heard(&mut state, reading(10.0));
+        assert_eq!(message(&View::of(&state)), None);
+    }
+}
+
+/// The window's parts.
+struct Ui {
+    side: gtk::Box,
+    name: gtk::Label,
+    sidebar: Sidebar,
+    title: gtk::Label,
+    actions: Actions,
+    search: gtk::SearchEntry,
+    message: gtk::Box,
+    message_title: gtk::Label,
+    message_body: gtk::Label,
+    chart: Chart,
+    table: Table,
+    ports: PortsPage,
+    details: Details,
+    /// Whether Details had the sheet at the last look.
+    details_shown: Cell<bool>,
+}
+
+impl Ui {
+    fn show(&self, view: &View) {
+        let width = if view.narrow { SIDEBAR_NARROW } else { SIDEBAR };
+        self.side.set_size_request(width, -1);
+        self.name.set_visible(!view.narrow);
+        self.title.set_label(view.page.title());
+        self.sidebar.update(view);
+        self.actions.update(view);
+
+        let message = message(view).filter(|_| !view.details);
+        self.message.set_visible(message.is_some());
+        if let Some((title, body)) = message {
+            self.message_title.set_label(title);
+            self.message_body.set_visible(body.is_some());
+            self.message_body.set_label(body.unwrap_or_default());
+            self.message.set_tooltip_text(view.problem);
+        }
+        let figures = view.snapshot.is_some() && view.page != Page::Ports && !view.details;
+        self.chart.widget().set_visible(figures);
+        self.table.widget().set_visible(figures);
+        self.ports
+            .widget()
+            .set_visible(view.page == Page::Ports && !view.details);
+        self.details.widget().set_visible(view.details);
+        if self.details_shown.replace(view.details) && !view.details {
+            self.details.close();
+        }
+        if figures {
+            self.chart.update(view);
+            self.table.update(view);
+        } else if view.details {
+            self.details.update(view);
+        } else if view.page == Page::Ports {
+            self.ports.update(view);
+        }
+    }
 }
 
 pub struct Monitor {
-    pub window: RefCell<Option<gtk::ApplicationWindow>>,
+    window: RefCell<Option<gtk::ApplicationWindow>>,
     app: gtk::Application,
-    snapshot: RefCell<Option<Snapshot>>,
-    history: RefCell<History>,
-    problem: RefCell<Option<String>>,
-    tab: Cell<Tab>,
-    selected: RefCell<Option<String>>,
-    expanded: RefCell<HashSet<String>>,
-    widgets: RefCell<Option<Widgets>>,
-    /// The Ports tab's list, read off the main thread: reading it walks every open file of every process.
-    ports: RefCell<Vec<crate::ports::Entry>>,
+    state: RefCell<State>,
+    ui: RefCell<Option<Rc<Ui>>>,
+    hold: Cell<bool>,
+    narrow: Cell<bool>,
+    /// What listens, read off the main thread: reading it walks every open file of every process. Kept when the
+    /// service is down, since Activity reads it itself.
+    ports: RefCell<Option<Vec<Entry>>>,
     ports_busy: Cell<bool>,
-    ports_at: Cell<Option<std::time::Instant>>,
-}
-
-struct Widgets {
-    subtitle: gtk::Label,
-    search: gtk::SearchEntry,
-    first_column: gtk::Label,
-    columns: gtk::Box,
-    rows: gtk::Box,
-    chart_title: gtk::Label,
-    chart_caption: gtk::Label,
-    chart: gtk::DrawingArea,
-    cards: gtk::Box,
-    footer: gtk::Box,
+    ports_at: Cell<Option<Instant>>,
 }
 
 impl Monitor {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
-        let monitor = Rc::new(Self {
-            window: RefCell::default(),
-            app: app.clone(),
-            snapshot: RefCell::default(),
-            history: RefCell::default(),
-            problem: RefCell::default(),
-            tab: Cell::new(Tab::Energy),
-            selected: RefCell::default(),
-            expanded: RefCell::default(),
-            widgets: RefCell::default(),
-            ports: RefCell::default(),
-            ports_busy: Cell::new(false),
-            ports_at: Cell::new(None),
-        });
+        let monitor = Self::unfed(app);
         let weak = Rc::downgrade(&monitor);
         crate::stats::follow(move |event| {
-            let Some(monitor) = weak.upgrade() else {
-                return;
-            };
-            match event {
-                Event::Snapshot(snapshot) => {
-                    monitor.history.borrow_mut().add(&snapshot);
-                    monitor.snapshot.replace(Some(*snapshot));
-                    monitor.problem.replace(None);
-                }
-                Event::Unavailable(problem) => {
-                    monitor.problem.replace(Some(problem));
-                }
+            if let Some(monitor) = weak.upgrade() {
+                monitor.state.borrow_mut().receive(event);
+                monitor.refresh();
             }
-            monitor.refresh();
         });
         monitor
     }
 
-    /// Opens on the tab with this name (`--tab ports`); a name that isn't one is ignored.
-    pub fn select_tab(&self, name: &str) {
-        if let Some((tab, _)) = TABS
-            .iter()
-            .find(|(_, label)| label.eq_ignore_ascii_case(name))
-        {
-            self.tab.set(*tab);
+    /// One that hears nothing from `autark-stats`: the tests give it their own readings.
+    fn unfed(app: &gtk::Application) -> Rc<Self> {
+        Rc::new(Self {
+            window: RefCell::default(),
+            app: app.clone(),
+            state: RefCell::default(),
+            ui: RefCell::default(),
+            hold: Cell::new(false),
+            narrow: Cell::new(false),
+            ports: RefCell::default(),
+            ports_busy: Cell::new(false),
+            ports_at: Cell::new(None),
+        })
+    }
+
+    /// Goes to the page with this name (`--tab ports`); a name that isn't one is ignored.
+    pub fn select_tab(self: &Rc<Self>, name: &str) {
+        if let Some(page) = page_named(name) {
+            self.show_page(page);
+        }
+    }
+
+    /// Goes to what the alert is about (`--cause`), in the open window.
+    pub fn open_cause(&self) {
+        self.state.borrow_mut().cause();
+        self.empty_entry();
+        self.refresh();
+    }
+
+    fn clear_search(&self) {
+        self.state.borrow_mut().search("");
+        self.empty_entry();
+        self.refresh();
+    }
+
+    /// The first line's app was clicked.
+    fn pick_from_line(&self, pick: Pick) {
+        self.state.borrow_mut().pick_from_line(pick);
+        self.empty_entry();
+        self.refresh();
+    }
+
+    /// Empties the search field. Called with the state free: an emptied entry says so at once.
+    fn empty_entry(&self) {
+        let ui = self.ui.borrow().clone();
+        if let Some(ui) = ui {
+            ui.search.set_text("");
         }
     }
 
     pub fn has_snapshot(&self) -> bool {
-        self.snapshot.borrow().is_some()
+        self.state.borrow().snapshot.is_some()
     }
 
     pub fn show_window(self: &Rc<Self>) {
@@ -126,55 +701,148 @@ impl Monitor {
         window.present();
         self.window.replace(Some(window));
         self.refresh();
+        self.load_ports();
     }
 
     /// The force-quit dialog, over the window if it's open.
     pub fn show_force_quit(self: &Rc<Self>) {
-        let apps = self
-            .snapshot
-            .borrow()
-            .as_ref()
-            .map(|snapshot| crate::force_quit::quittable(&snapshot.apps))
-            .unwrap_or_default();
-        let window = self
-            .window
-            .borrow()
-            .clone()
-            .map(|window| window.upcast::<gtk::Window>());
-        let weak = Rc::downgrade(self);
-        let flagged = move |id: &str| {
-            weak.upgrade()
-                .is_some_and(|monitor| monitor.history.borrow().flag(id).is_some())
-        };
-        crate::force_quit::dialog(
-            &self.app,
-            window.as_ref(),
-            apps,
-            flagged,
-            self.selected.borrow().as_deref(),
-        );
+        let picked = self.state.borrow().picked.clone();
+        actions::open_force_quit(&self.host(), picked.as_ref());
     }
 
     /// The Quit apps dialog, over the window if it's open.
     pub fn show_quit_apps(self: &Rc<Self>) {
-        let window = self
-            .window
-            .borrow()
-            .clone()
-            .map(|window| window.upcast::<gtk::Window>());
+        actions::open_quit_apps(&self.host());
+    }
+
+    /// What the actions are lent.
+    fn host(self: &Rc<Self>) -> Host {
+        let window = Rc::downgrade(self);
+        let apps = Rc::downgrade(self);
+        let flagged = Rc::downgrade(self);
+        let old = Rc::downgrade(self);
+        let details = Rc::downgrade(self);
+        let changed = Rc::downgrade(self);
+        Host {
+            app: self.app.clone(),
+            window: Box::new(move || {
+                let monitor = window.upgrade()?;
+                let window = monitor.window.borrow().clone()?;
+                Some(window.upcast())
+            }),
+            apps: Rc::new(move || {
+                apps.upgrade()
+                    .and_then(|monitor| {
+                        let state = monitor.state.borrow();
+                        state.snapshot.as_ref().map(|s| s.apps.clone())
+                    })
+                    .unwrap_or_default()
+            }),
+            flagged: Rc::new(move |id| {
+                flagged
+                    .upgrade()
+                    .is_some_and(|monitor| monitor.state.borrow().history.flag(id).is_some())
+            }),
+            figures_old: Rc::new(move || {
+                old.upgrade()
+                    .is_none_or(|monitor| monitor.state.borrow().phase() != Phase::Live)
+            }),
+            details: Box::new(move || {
+                if let Some(monitor) = details.upgrade() {
+                    let open = monitor.state.borrow().details;
+                    if open {
+                        monitor.close_details();
+                    } else {
+                        monitor.open_details();
+                    }
+                }
+            }),
+            changed: Rc::new(move || {
+                if let Some(monitor) = changed.upgrade() {
+                    monitor.refresh();
+                }
+            }),
+        }
+    }
+
+    /// A callback that does `act` while the window's state is still there.
+    fn hook<T>(self: &Rc<Self>, act: impl Fn(&Rc<Self>, T) + 'static) -> impl Fn(T) + 'static {
         let weak = Rc::downgrade(self);
-        let apps = Rc::new(move || {
-            weak.upgrade()
-                .and_then(|monitor| {
-                    monitor
-                        .snapshot
-                        .borrow()
-                        .as_ref()
-                        .map(|snapshot| snapshot.apps.clone())
-                })
-                .unwrap_or_default()
-        });
-        crate::quit_apps::dialog(&self.app, window.as_ref(), apps);
+        move |value| {
+            if let Some(monitor) = weak.upgrade() {
+                act(&monitor, value);
+            }
+        }
+    }
+
+    fn list_callbacks(self: &Rc<Self>) -> ListCallbacks {
+        let context = Rc::downgrade(self);
+        let changed = self.hook(|monitor, ()| monitor.refresh());
+        let clear = self.hook(|monitor, ()| monitor.clear_search());
+        ListCallbacks {
+            on_pick: Rc::new(self.hook(|monitor, pick| monitor.pick(pick))),
+            on_activate: Rc::new(self.hook(|monitor, pick| {
+                monitor.pick(pick);
+                monitor.open_details();
+            })),
+            on_context: Rc::new(move |pick: Pick, widget: &gtk::Widget, x, y| {
+                if let Some(monitor) = context.upgrade() {
+                    monitor.pick(pick.clone());
+                    let ui = monitor.ui.borrow().clone();
+                    if let Some(ui) = ui {
+                        ui.actions.context(&pick, widget, x, y);
+                    }
+                }
+            }),
+            on_hold: Rc::new(self.hook(|monitor, hold| monitor.hold.set(hold))),
+            on_sort: Rc::new(self.hook(|monitor, column| {
+                monitor.state.borrow_mut().sort_by(column);
+                monitor.refresh();
+            })),
+            on_expand: Rc::new(self.hook(|monitor, pick| {
+                let mut state = monitor.state.borrow_mut();
+                if !state.expanded.remove(&pick) {
+                    state.expanded.insert(pick);
+                }
+                drop(state);
+                monitor.refresh();
+            })),
+            on_clear_search: Rc::new(move || clear(())),
+            on_changed: Rc::new(move || changed(())),
+        }
+    }
+
+    fn show_page(self: &Rc<Self>, page: Page) {
+        self.state.borrow_mut().show_page(page);
+        self.refresh();
+        self.load_ports();
+    }
+
+    fn pick(&self, pick: Pick) {
+        self.state.borrow_mut().picked = Some(pick);
+        self.refresh();
+    }
+
+    /// Gives the sheet to Details of the picked app, if an app is picked.
+    fn open_details(&self) {
+        let pick = {
+            let mut state = self.state.borrow_mut();
+            let pick = state.picked.clone().filter(|pick| {
+                lists_apps(state.page) && state.snapshot.is_some() && picked_app(pick).is_some()
+            });
+            state.details = pick.is_some();
+            pick
+        };
+        let ui = self.ui.borrow().clone();
+        if let (Some(ui), Some(pick)) = (ui, pick) {
+            ui.details.open(&pick);
+        }
+        self.refresh();
+    }
+
+    fn close_details(&self) {
+        self.state.borrow_mut().details = false;
+        self.refresh();
     }
 
     fn build(self: &Rc<Self>) -> gtk::ApplicationWindow {
@@ -187,978 +855,257 @@ impl Monitor {
         window.add_css_class("activity");
         autark_common::app::adopt(&window);
         window.add_css_class("app-pane");
+        window.set_size_request(960, 540);
+        // No title bar: the window buttons sit at the top of the sidebar, or in Linen at the toolbar's end.
+        window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
-        let labels: Vec<&str> = TABS.iter().map(|(_, label)| *label).collect();
-        let tabs = autark_common::app::segmented(&labels);
-        tabs.add_css_class("tabs");
-        let mut button = tabs.first_child();
-        for (tab, _) in TABS {
-            let Some(current) = button.and_then(|b| b.downcast::<gtk::ToggleButton>().ok()) else {
-                break;
-            };
-            current.set_active(tab == self.tab.get());
-            let weak = Rc::downgrade(self);
-            current.connect_toggled(move |button| {
+        let on_page = self.hook(|monitor, page| monitor.show_page(page));
+        let sidebar = Sidebar::new(on_page);
+        let chart = Chart::new(self.hook(|monitor, pick| monitor.pick_from_line(pick)));
+        let lists = self.list_callbacks();
+        let table = Table::new(lists.clone());
+        let ports = PortsPage::new(lists);
+        let actions = Actions::new(self.host());
+        let close = self.hook(|monitor, ()| monitor.close_details());
+        let details = Details::new(move || close(()));
+
+        let name = gtk::Label::new(Some("Activity"));
+        name.add_css_class("app-title");
+        name.add_css_class("app-name");
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        head.add_css_class("side-head");
+        head.append(&name);
+        let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        side.add_css_class("side");
+        side.set_hexpand(false);
+        side.append(&gtk::WindowHandle::builder().child(&head).build());
+        side.append(sidebar.widget());
+
+        let title = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(pango::EllipsizeMode::End)
+            .build();
+        title.add_css_class("page-title");
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search")
+            .width_request(160)
+            .max_width_chars(12)
+            .valign(gtk::Align::Center)
+            .build();
+        search.add_css_class("app-search");
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        toolbar.add_css_class("app-header");
+        toolbar.add_css_class("toolbar");
+        toolbar.append(&title);
+        toolbar.append(actions.widget());
+        toolbar.append(&search);
+        place_controls(&head, &toolbar);
+
+        let message_title = gtk::Label::new(None);
+        message_title.add_css_class("sheet-message-title");
+        let message_body = gtk::Label::builder()
+            .wrap(true)
+            .justify(gtk::Justification::Center)
+            .build();
+        message_body.add_css_class("sheet-message-body");
+        let message = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        message.add_css_class("sheet-message");
+        message.set_vexpand(true);
+        message.set_valign(gtk::Align::Center);
+        message.append(&message_title);
+        message.append(&message_body);
+
+        let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sheet.add_css_class("app-content");
+        sheet.add_css_class("app-sheet");
+        sheet.set_overflow(gtk::Overflow::Hidden);
+        sheet.set_vexpand(true);
+        sheet.append(&message);
+        sheet.append(chart.widget());
+        sheet.append(table.widget());
+        sheet.append(ports.widget());
+        sheet.append(details.widget());
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.set_hexpand(true);
+        column.append(&gtk::WindowHandle::builder().child(&toolbar).build());
+        column.append(&sheet);
+        let frame = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        frame.append(&side);
+        frame.append(&column);
+
+        // Nothing is drawn on it: it says how wide the window is.
+        let width = gtk::DrawingArea::new();
+        width.set_can_target(false);
+        let weak = Rc::downgrade(self);
+        width.connect_resize(move |_, width, _| {
+            let weak = weak.clone();
+            // Sizes can't be changed while they are being given out.
+            glib::idle_add_local_once(move || {
                 if let Some(monitor) = weak.upgrade()
-                    && button.is_active()
+                    && monitor.narrow.replace(width < NARROW) != (width < NARROW)
                 {
-                    monitor.tab.set(tab);
                     monitor.refresh();
                 }
             });
-            button = current.next_sibling();
-        }
-
-        let search = gtk::SearchEntry::builder()
-            .placeholder_text("Search")
-            .width_request(200)
-            .build();
-        let force_quit = gtk::Button::builder().build();
-        let force_label = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        force_label.append(&gtk::Image::from_icon_name("process-stop-symbolic"));
-        force_label.append(&gtk::Label::new(Some("Force quit")));
-        force_quit.set_child(Some(&force_label));
-        force_quit.add_css_class("force-quit-button");
-        force_quit.add_css_class("destructive");
-        force_quit.set_tooltip_text(Some("Force quit an app (Ctrl+Alt+Esc)"));
-        let quit_apps = gtk::Button::builder().label("Quit apps").build();
-        quit_apps.add_css_class("quit-apps-button");
-        quit_apps.set_tooltip_text(Some("Ask apps to close, one or all"));
-
-        let header = autark_common::app::Header::new("Activity")
-            .subtitle("")
-            .class("header")
-            .segmented(&tabs)
-            .search(&search)
-            .end(&quit_apps)
-            .end(&force_quit)
-            .install(&window);
-        // Linen's own rules name the title and subtitle by these.
-        header.title.add_css_class("title");
-        header.subtitle.add_css_class("subtitle");
-        let subtitle = header.subtitle;
-
-        let first_column = gtk::Label::builder().xalign(0.0).hexpand(true).build();
-        let columns = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let column_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        column_row.add_css_class("columns");
-        column_row.append(&first_column);
-        column_row.append(&columns);
-        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        rows.add_css_class("rows");
-        let scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&rows)
-            .build();
-
-        let chart_title = gtk::Label::builder().xalign(0.0).hexpand(true).build();
-        chart_title.add_css_class("card-title");
-        let chart_caption = gtk::Label::new(None);
-        chart_caption.add_css_class("caption");
-        let chart_head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        chart_head.append(&chart_title);
-        chart_head.append(&chart_caption);
-        let chart = gtk::DrawingArea::builder().vexpand(true).build();
-        theme::redraw_on_change(&chart);
-        let chart_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        chart_card.add_css_class("card");
-        chart_card.add_css_class("app-card");
-        chart_card.set_hexpand(true);
-        chart_card.append(&chart_head);
-        chart_card.append(&chart);
-        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        cards.set_homogeneous(true);
-        cards.set_hexpand(true);
-        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-        footer.add_css_class("footer");
-        // The chart fills the footer, but the footer keeps its height; the list gets the rest.
-        footer.set_vexpand(false);
-        footer.set_size_request(-1, 168);
-        footer.set_homogeneous(true);
-        footer.append(&chart_card);
-        footer.append(&cards);
-
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.add_css_class("app-content");
-        content.add_css_class("app-sheet");
-        content.set_overflow(gtk::Overflow::Hidden);
-        content.append(&column_row);
-        content.append(&scroller);
-        content.append(&footer);
-        window.set_child(Some(&content));
-
-        let weak = Rc::downgrade(self);
-        chart.set_draw_func(move |_, cr, width, height| {
-            if let Some(monitor) = weak.upgrade() {
-                monitor.draw_chart(cr, width as f64, height as f64);
-            }
         });
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&frame));
+        overlay.add_overlay(&width);
+        window.set_child(Some(&overlay));
+
         let weak = Rc::downgrade(self);
-        search.connect_search_changed(move |_| {
+        search.connect_search_changed(move |entry| {
             if let Some(monitor) = weak.upgrade() {
+                monitor.state.borrow_mut().search(&entry.text());
                 monitor.refresh();
             }
         });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        quit_apps.connect_clicked(move |_| {
-            if let Some(monitor) = weak.upgrade() {
-                monitor.show_quit_apps();
-            }
+        keys.connect_key_pressed(move |_, key, _, held| match weak.upgrade() {
+            Some(monitor) => monitor.key(key, held),
+            None => glib::Propagation::Proceed,
         });
-        let weak = Rc::downgrade(self);
-        force_quit.connect_clicked(move |_| {
-            if let Some(monitor) = weak.upgrade() {
-                monitor.show_force_quit();
-            }
-        });
+        window.add_controller(keys);
         let weak = Rc::downgrade(self);
         window.connect_close_request(move |_| {
             if let Some(monitor) = weak.upgrade() {
                 monitor.window.replace(None);
-                monitor.widgets.replace(None);
+                monitor.ui.replace(None);
+                monitor.state.borrow_mut().window_closed();
+                monitor.hold.set(false);
             }
-            gtk::glib::Propagation::Proceed
+            glib::Propagation::Proceed
         });
-        self.widgets.replace(Some(Widgets {
-            subtitle,
+
+        let ui = Rc::new(Ui {
+            side,
+            name,
+            sidebar,
+            title,
+            actions,
             search,
-            first_column,
-            columns,
-            rows,
-            chart_title,
-            chart_caption,
+            message,
+            message_title,
+            message_body,
             chart,
-            cards,
-            footer,
-        }));
+            table,
+            ports,
+            details,
+            details_shown: Cell::new(false),
+        });
+        // The sidebar counts the ports, so they are looked at for as long as the window is there.
+        let (weak, shown) = (Rc::downgrade(self), Rc::downgrade(&ui));
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            match (weak.upgrade(), shown.upgrade()) {
+                (Some(monitor), Some(_)) => {
+                    monitor.load_ports();
+                    glib::ControlFlow::Continue
+                }
+                _ => glib::ControlFlow::Break,
+            }
+        });
+        self.ui.replace(Some(ui));
         window
     }
 
-    /// Shows the latest. What is built goes into fresh boxes first, then onto the window's own rows, where a row that is
-    /// still there is kept and only its text changes: a click or the keyboard focus on it outlives the update.
-    fn refresh(self: &Rc<Self>) {
-        let widgets = self.widgets.borrow();
-        let Some(w) = widgets.as_ref() else { return };
-        let out = Fresh::default();
-        self.fill(w, &out);
-        patch(&w.rows, &out.rows);
-        patch(&w.columns, &out.columns);
-        patch(&w.cards, &out.cards);
+    /// Alt+1 to 7 go to the pages, Ctrl+F to the search, and Escape leaves Details.
+    fn key(self: &Rc<Self>, key: gdk::Key, held: gdk::ModifierType) -> glib::Propagation {
+        let digit = key.to_unicode().and_then(|c| c.to_digit(10));
+        let page =
+            digit.and_then(|digit| page_for_key(digit, self.state.borrow().snapshot.as_ref()));
+        if held.contains(gdk::ModifierType::ALT_MASK)
+            && let Some(page) = page
+        {
+            self.show_page(page);
+        } else if held.contains(gdk::ModifierType::CONTROL_MASK)
+            && matches!(key, gdk::Key::f | gdk::Key::F)
+        {
+            let ui = self.ui.borrow().clone();
+            if let Some(ui) = ui {
+                ui.search.grab_focus();
+            }
+        } else if key == gdk::Key::Escape && self.state.borrow().details {
+            self.close_details();
+        } else {
+            return glib::Propagation::Proceed;
+        }
+        glib::Propagation::Stop
     }
 
-    fn fill(self: &Rc<Self>, w: &Widgets, out: &Fresh) {
-        let snapshot = self.snapshot.borrow();
-        let tab = self.tab.get();
-
-        w.footer.set_visible(tab != Tab::Ports);
-        if tab == Tab::Ports {
-            self.ports_rows(w, out, snapshot.as_ref());
-            return;
-        }
-        let Some(snapshot) = snapshot.as_ref() else {
-            let text = self
-                .problem
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| "Waiting for autark-stats…".to_owned());
-            let label = gtk::Label::new(Some(&text));
-            label.add_css_class("empty");
-            out.rows.append(&label);
+    /// Shows the latest.
+    fn refresh(&self) {
+        let Some(ui) = self.ui.borrow().clone() else {
             return;
         };
-        let processes: usize = snapshot.apps.iter().map(|app| app.processes.len()).sum();
-        w.subtitle.set_label(&format!(
-            "{} apps  ·  {processes} processes",
-            snapshot.apps.len()
-        ));
-
-        let columns: &[(&str, i32)] = match tab {
-            Tab::Cpu => &[("% CPU", 110), ("Processes", 100), ("Memory", 110)],
-            Tab::Memory => &[("Memory", 120), ("% of RAM", 100), ("Processes", 100)],
-            Tab::Energy => &[("Energy impact", 170), ("Power", 90), ("% CPU", 90)],
-            Tab::Disk => &[("Read", 120), ("Written", 120), ("Processes", 100)],
-            Tab::Network | Tab::Ports => &[("Received", 130), ("Sent", 130)],
-        };
-        w.first_column.set_label(if tab == Tab::Network {
-            "INTERFACE"
-        } else {
-            "APP"
+        let quitting = ui.actions.quitting();
+        let state = self.state.borrow();
+        let ports = self.ports.borrow();
+        ui.show(&View {
+            hold: self.hold.get(),
+            narrow: self.narrow.get(),
+            ports: ports.as_deref(),
+            ports_count: ports.as_ref().map(Vec::len),
+            quitting: Some(&quitting),
+            ..View::of(&state)
         });
-        for (label, width) in columns {
-            let header = gtk::Label::builder()
-                .label(label.to_uppercase())
-                .xalign(1.0)
-                .width_request(*width)
-                .build();
-            out.columns.append(&header);
-        }
-
-        if tab == Tab::Network {
-            let cells = vec![
-                Measure {
-                    text: rate(snapshot.network.read as f64),
-                    width: 130,
-                    bar: None,
-                },
-                Measure {
-                    text: rate(snapshot.network.write as f64),
-                    width: 130,
-                    bar: None,
-                },
-            ];
-            out.rows
-                .append(&self.row(None, "All network interfaces", None, cells, false));
-            let note = gtk::Label::builder()
-                .label("Per-app network needs a kernel probe; it comes after the first release.")
-                .xalign(0.0)
-                .build();
-            note.add_css_class("note");
-            out.rows.append(&note);
-        } else {
-            let query = w.search.text().to_lowercase();
-            let total_cpu: f64 = snapshot.apps.iter().map(|app| app.cpu).sum();
-            let impact = |app: &App| match (&snapshot.power, app.watts) {
-                (Some(power), Some(watts)) if power.watts > 0.0 => watts / power.watts * 100.0,
-                _ if total_cpu > 0.0 => app.cpu / total_cpu * 100.0,
-                _ => 0.0,
-            };
-            let mut apps: Vec<&App> = snapshot
-                .apps
-                .iter()
-                .filter(|app| {
-                    query.is_empty()
-                        || app.name.to_lowercase().contains(&query)
-                        || app
-                            .processes
-                            .iter()
-                            .any(|p| p.name.to_lowercase().contains(&query))
-                })
-                .collect();
-            let key = |app: &App| match tab {
-                Tab::Cpu => app.cpu,
-                Tab::Memory => app.memory as f64,
-                Tab::Energy => impact(app),
-                _ => (app.disk.read + app.disk.write) as f64,
-            };
-            apps.sort_by(|a, b| key(b).total_cmp(&key(a)));
-            let total_memory = snapshot.memory.total.max(1) as f64;
-            for app in apps {
-                let cells = match tab {
-                    Tab::Cpu => vec![
-                        cell(format!("{:.1}", app.cpu), 110),
-                        cell(app.processes.len().to_string(), 100),
-                        cell(bytes(app.memory), 110),
-                    ],
-                    Tab::Memory => vec![
-                        cell(bytes(app.memory), 120),
-                        cell(
-                            format!("{:.1}%", app.memory as f64 * 100.0 / total_memory),
-                            100,
-                        ),
-                        cell(app.processes.len().to_string(), 100),
-                    ],
-                    Tab::Energy => {
-                        let value = impact(app);
-                        vec![
-                            Measure {
-                                text: format!("{value:.1}"),
-                                width: 170,
-                                bar: Some((value, value > 40.0)),
-                            },
-                            cell(
-                                app.watts
-                                    .map_or("—".to_owned(), |watts| format!("{watts:.1} W")),
-                                90,
-                            ),
-                            cell(format!("{:.1}", app.cpu), 90),
-                        ]
-                    }
-                    _ => vec![
-                        cell(rate(app.disk.read as f64), 120),
-                        cell(rate(app.disk.write as f64), 120),
-                        cell(app.processes.len().to_string(), 100),
-                    ],
-                };
-                let open = self.expanded.borrow().contains(&app.id);
-                let flag = self.history.borrow().flag(&app.id);
-                out.rows
-                    .append(&self.row(Some(app), &app.name, flag.as_deref(), cells, open));
-                if open {
-                    for process in &app.processes {
-                        let cells = match tab {
-                            Tab::Cpu => vec![
-                                cell(format!("{:.1}", process.cpu), 110),
-                                cell(String::new(), 100),
-                                cell(bytes(process.memory), 110),
-                            ],
-                            Tab::Memory => vec![
-                                cell(bytes(process.memory), 120),
-                                cell(
-                                    format!("{:.1}%", process.memory as f64 * 100.0 / total_memory),
-                                    100,
-                                ),
-                                cell(String::new(), 100),
-                            ],
-                            Tab::Energy => {
-                                let share = if app.cpu > 0.0 {
-                                    process.cpu / app.cpu
-                                } else {
-                                    0.0
-                                };
-                                let value = impact(app) * share;
-                                vec![
-                                    Measure {
-                                        text: format!("{value:.1}"),
-                                        width: 170,
-                                        bar: Some((value, false)),
-                                    },
-                                    cell(
-                                        app.watts.map_or(String::new(), |watts| {
-                                            format!("{:.1} W", watts * share)
-                                        }),
-                                        90,
-                                    ),
-                                    cell(format!("{:.1}", process.cpu), 90),
-                                ]
-                            }
-                            _ => vec![
-                                cell(String::new(), 120),
-                                cell(String::new(), 120),
-                                cell(String::new(), 100),
-                            ],
-                        };
-                        out.rows
-                            .append(&process_row(&process.name, process.pid, cells));
-                    }
-                }
-            }
-        }
-
-        let (title, caption) = self.chart_text(snapshot);
-        w.chart_title.set_label(&title);
-        w.chart_caption.set_label(&caption);
-        w.chart.queue_draw();
-        for (title, big, lines, meter) in self.cards(snapshot) {
-            out.cards.append(&card(&title, &big, &lines, meter));
-        }
     }
 
-    /// The Ports tab: what listens, and the app behind each port with a Stop.
-    fn ports_rows(self: &Rc<Self>, w: &Widgets, out: &Fresh, snapshot: Option<&Snapshot>) {
-        w.first_column.set_label("APP");
-        for (label, width) in [("Port", 90), ("Protocol", 90), ("Address", 160), ("", 90)] {
-            let header = gtk::Label::builder()
-                .label(label.to_uppercase())
-                .xalign(1.0)
-                .width_request(width)
-                .build();
-            out.columns.append(&header);
-        }
-        let root = crate::ports::proc_root();
-        let query = w.search.text().to_lowercase();
-        let named = |pid: u32| -> String {
-            snapshot
-                .and_then(|snapshot| {
-                    snapshot
-                        .apps
-                        .iter()
-                        .find(|app| app.processes.iter().any(|process| process.pid == pid))
-                        .map(|app| app.name.clone())
-                })
-                .or_else(|| {
-                    std::fs::read_to_string(root.join(pid.to_string()).join("comm"))
-                        .ok()
-                        .map(|name| name.trim().to_owned())
-                })
-                .unwrap_or_else(|| "—".to_owned())
+    /// Reads what listens in a thread and shows it when it's done: every second on the Ports page, else every ten.
+    fn load_ports(self: &Rc<Self>) {
+        let age = match self.state.borrow().page {
+            Page::Ports => Duration::from_millis(900),
+            _ => Duration::from_secs(10),
         };
-        self.load_ports(root.clone());
-        let entries: Vec<(crate::ports::Entry, String)> = self
-            .ports
-            .borrow()
-            .iter()
-            .cloned()
-            .map(|entry| {
-                let name = entry.pid.map_or_else(|| "—".to_owned(), &named);
-                (entry, name)
-            })
-            .filter(|(entry, name)| {
-                query.is_empty()
-                    || entry.port.to_string().contains(&query)
-                    || name.to_lowercase().contains(&query)
-            })
-            .collect();
-        w.subtitle
-            .set_label(&format!("{} listening ports", entries.len()));
-        if entries.is_empty() {
-            let note = gtk::Label::builder()
-                .label(if self.ports_busy.get() && self.ports.borrow().is_empty() {
-                    "Looking…"
-                } else {
-                    "Nothing is listening"
-                })
-                .xalign(0.0)
-                .build();
-            note.add_css_class("note");
-            out.rows.append(&note);
-        }
-        for (entry, name) in entries {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            row.add_css_class("row");
-            // Its Stop is for this pid: a row with another is another row.
-            row.set_widget_name(&format!(
-                "port:{:?}:{}:{:?}",
-                entry.pid, entry.port, entry.proto
-            ));
-            let label = gtk::Label::builder()
-                .label(&name)
-                .xalign(0.0)
-                .hexpand(true)
-                .ellipsize(pango::EllipsizeMode::End)
-                .tooltip_text(entry.pid.map_or(String::new(), |pid| format!("pid {pid}")))
-                .build();
-            label.add_css_class("name");
-            row.append(&label);
-            append_cells(
-                &row,
-                vec![
-                    cell(entry.port.to_string(), 90),
-                    cell(entry.proto.label().to_owned(), 90),
-                    cell(entry.address.clone(), 160),
-                ],
-            );
-            let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            holder.set_size_request(90, -1);
-            // Columns keep their width; a button that expands would take it from the others.
-            holder.set_hexpand(false);
-            let stop = gtk::Button::with_label("Stop");
-            stop.add_css_class("stop-button");
-            stop.set_halign(gtk::Align::End);
-            stop.set_hexpand(true);
-            stop.set_valign(gtk::Align::Center);
-            // Off for a desktop service, and the tip says so.
-            let kept = crate::ports::kept(&root, entry.pid);
-            stop.set_sensitive(entry.pid.is_some() && kept.is_none());
-            let ask = format!("Ask {name} to end (SIGTERM)");
-            stop.set_tooltip_text(Some(kept.unwrap_or(&ask)));
-            if let Some(pid) = entry.pid {
-                let weak = Rc::downgrade(self);
-                stop.connect_clicked(move |_| {
-                    if let Err(err) = crate::ports::stop(pid) {
-                        eprintln!("monitor: stopping {pid}: {err}");
-                    }
-                    if let Some(monitor) = weak.upgrade() {
-                        monitor.refresh();
-                    }
-                });
-            }
-            holder.append(&stop);
-            row.append(&holder);
-            out.rows.append(&row);
-        }
-    }
-
-    /// Reads the listening ports in a thread, at most once a second, and shows them when it's done.
-    fn load_ports(self: &Rc<Self>, root: std::path::PathBuf) {
-        let recent = self
-            .ports_at
-            .get()
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(900));
+        let recent = self.ports_at.get().is_some_and(|at| at.elapsed() < age);
         if self.ports_busy.get() || recent {
             return;
         }
         self.ports_busy.set(true);
-        self.ports_at.set(Some(std::time::Instant::now()));
+        self.ports_at.set(Some(Instant::now()));
         let weak = Rc::downgrade(self);
-        gtk::glib::spawn_future_local(async move {
+        glib::spawn_future_local(async move {
+            let root = crate::ports::proc_root();
             let list = gio::spawn_blocking(move || crate::ports::list(&root))
                 .await
                 .unwrap_or_default();
             if let Some(monitor) = weak.upgrade() {
-                monitor.ports.replace(list);
+                monitor.ports.replace(Some(list));
                 monitor.ports_busy.set(false);
-                if monitor.tab.get() == Tab::Ports {
-                    monitor.refresh();
-                }
+                monitor.refresh();
             }
         });
     }
+}
 
-    fn row(
-        self: &Rc<Self>,
-        app: Option<&App>,
-        name: &str,
-        flag: Option<&str>,
-        cells: Vec<Measure>,
-        open: bool,
-    ) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.add_css_class("row");
-        let id = app.map(|app| app.id.clone());
-        if let Some(id) = &id {
-            row.set_widget_name(&format!("app:{id}"));
-        }
-        if id.is_some() && *self.selected.borrow() == id {
-            row.add_css_class("selected");
-        }
-        if let Some(app) = app {
-            let chevron = gtk::Button::from_icon_name(if open {
-                "pan-down-symbolic"
-            } else {
-                "pan-end-symbolic"
-            });
-            chevron.add_css_class("chevron");
-            chevron.add_css_class("flat");
-            chevron.set_sensitive(!app.processes.is_empty());
-            let (weak, id) = (Rc::downgrade(self), app.id.clone());
-            chevron.connect_clicked(move |_| {
-                if let Some(monitor) = weak.upgrade() {
-                    let mut expanded = monitor.expanded.borrow_mut();
-                    if !expanded.remove(&id) {
-                        expanded.insert(id.clone());
-                    }
-                    drop(expanded);
-                    monitor.refresh();
-                }
-            });
-            row.append(&chevron);
-            row.append(&app_icon(app, 22));
-        }
-        let name_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        name_box.set_hexpand(true);
-        let label = gtk::Label::builder()
-            .label(name)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .build();
-        label.add_css_class("name");
-        name_box.append(&label);
-        if let Some(flag) = flag {
-            let chip = gtk::Label::new(Some(flag));
-            chip.add_css_class("flag");
-            name_box.append(&chip);
-        }
-        row.append(&name_box);
-        append_cells(&row, cells);
-        if let Some(id) = id {
-            let click = gtk::GestureClick::new();
-            let weak = Rc::downgrade(self);
-            click.connect_released(move |_, _, _, _| {
-                if let Some(monitor) = weak.upgrade() {
-                    monitor.selected.replace(Some(id.clone()));
-                    monitor.refresh();
-                }
-            });
-            row.add_controller(click);
-        }
-        row
-    }
-
-    /// The series the chart shows for the current tab, and a second line for disk and network.
-    fn series(&self) -> (Vec<f64>, Option<Vec<f64>>, Option<f64>) {
-        let history = self.history.borrow();
-        let take = |f: fn(&Sample) -> f64| history.samples.iter().map(f).collect::<Vec<f64>>();
-        match self.tab.get() {
-            Tab::Cpu => (take(|s| s.cpu), None, Some(100.0)),
-            Tab::Memory => (take(|s| s.memory), None, Some(100.0)),
-            Tab::Energy => (take(|s| s.watts.unwrap_or(0.0)), None, None),
-            Tab::Disk => (take(|s| s.disk_read), Some(take(|s| s.disk_write)), None),
-            Tab::Network | Tab::Ports => (take(|s| s.received), Some(take(|s| s.sent)), None),
-        }
-    }
-
-    fn draw_chart(&self, cr: &gtk::cairo::Context, width: f64, height: f64) {
-        let (values, second, fixed) = self.series();
-        if values.len() < 2 {
+/// The window buttons: at the top of the sidebar as Frost's dots, else at the end of the toolbar.
+fn place_controls(head: &gtk::Box, toolbar: &gtk::Box) {
+    let controls = autark_common::chrome::controls(true);
+    let (head, toolbar, weak) = (head.downgrade(), toolbar.downgrade(), controls.downgrade());
+    // Weak: the listener outlives the window.
+    let place = move |dots: bool| {
+        let (Some(head), Some(toolbar), Some(controls)) =
+            (head.upgrade(), toolbar.upgrade(), weak.upgrade())
+        else {
             return;
-        }
-        let peak = values
-            .iter()
-            .chain(second.iter().flatten())
-            .copied()
-            .fold(0.0, f64::max);
-        let max = fixed.unwrap_or((peak * 1.15).max(1e-9));
-        let point = |i: usize, count: usize, v: f64| {
-            (
-                i as f64 / (count - 1) as f64 * width,
-                height - 2.0 - (v / max).min(1.0) * (height - 4.0),
-            )
         };
-        let trace = |series: &[f64]| {
-            for (i, &v) in series.iter().enumerate() {
-                let (x, y) = point(i, series.len(), v);
-                if i == 0 {
-                    cr.move_to(x, y)
-                } else {
-                    cr.line_to(x, y)
-                }
-            }
-        };
-        trace(&values);
-        cr.line_to(width, height);
-        cr.line_to(0.0, height);
-        cr.close_path();
-        let palette = &theme::look().palette;
-        theme::set_source(cr, &palette.accent, 0.14);
-        let _ = cr.fill();
-        cr.set_line_width(2.0);
-        trace(&values);
-        theme::set_source(cr, &palette.accent, 1.0);
-        let _ = cr.stroke();
-        if let Some(second) = second {
-            trace(&second);
-            theme::set_source(cr, &palette.warning, 1.0);
-            let _ = cr.stroke();
+        if let Some(parent) = controls.parent().and_downcast::<gtk::Box>() {
+            parent.remove(&controls);
         }
-    }
-
-    fn chart_text(&self, snapshot: &Snapshot) -> (String, String) {
-        let minutes = (self.history.borrow().samples.len() as f64 / 60.0)
-            .ceil()
-            .max(1.0) as u64;
-        let span = if minutes >= 10 {
-            "LAST 10 MINUTES".to_owned()
+        if dots {
+            head.remove_css_class("bare");
+            head.prepend(&controls);
         } else {
-            format!("LAST {minutes} MIN")
-        };
-        let watts: Vec<f64> = self
-            .history
-            .borrow()
-            .samples
-            .iter()
-            .filter_map(|s| s.watts)
-            .collect();
-        match self.tab.get() {
-            Tab::Cpu => (
-                format!("CPU LOAD, {span}"),
-                format!(
-                    "Now {:.0}%  ·  {} cores",
-                    snapshot.cpu.total,
-                    snapshot.cpu.cores.len()
-                ),
-            ),
-            Tab::Memory => (
-                format!("MEMORY USED, {span}"),
-                format!(
-                    "{} of {}",
-                    bytes(snapshot.memory.used),
-                    bytes(snapshot.memory.total)
-                ),
-            ),
-            Tab::Energy => (
-                format!("POWER DRAW, {span}"),
-                match &snapshot.power {
-                    Some(power) => format!(
-                        "Now {:.1} W  ·  average {:.1} W",
-                        power.watts,
-                        watts.iter().sum::<f64>() / watts.len().max(1) as f64
-                    ),
-                    None => "Not measurable on AC without the power helper".to_owned(),
-                },
-            ),
-            Tab::Disk => (
-                format!("READ AND WRITTEN, {span}"),
-                format!(
-                    "Read {}  ·  written {}",
-                    rate(snapshot.disk.read as f64),
-                    rate(snapshot.disk.write as f64)
-                ),
-            ),
-            Tab::Network | Tab::Ports => (
-                format!("RECEIVED AND SENT, {span}"),
-                format!(
-                    "In {}  ·  out {}",
-                    rate(snapshot.network.read as f64),
-                    rate(snapshot.network.write as f64)
-                ),
-            ),
+            head.add_css_class("bare");
+            toolbar.append(&controls);
         }
-    }
-
-    /// The summary cards for the current tab: title, big figure, lines, and a meter (0 to 100).
-    fn cards(&self, s: &Snapshot) -> Vec<(String, String, Vec<String>, Option<f64>)> {
-        let busiest = s.apps.iter().max_by(|a, b| a.cpu.total_cmp(&b.cpu));
-        let history = self.history.borrow();
-        match self.tab.get() {
-            Tab::Cpu => {
-                let busiest_core = s.cpu.cores.iter().copied().fold(0.0, f64::max);
-                let mut cards = Vec::new();
-                if let Some(app) = busiest {
-                    let mut lines = vec![format!("{:.0}% of a core", app.cpu)];
-                    lines.extend(history.flag(&app.id));
-                    cards.push(("BUSIEST APP".to_owned(), app.name.clone(), lines, None));
-                }
-                cards.push((
-                    "CORES".to_owned(),
-                    format!("{:.0}%", s.cpu.total),
-                    vec![
-                        format!("{} cores", s.cpu.cores.len()),
-                        format!("Busiest core {busiest_core:.0}%"),
-                    ],
-                    Some(s.cpu.total),
-                ));
-                cards
-            }
-            Tab::Memory => {
-                let top = s.apps.iter().max_by_key(|app| app.memory);
-                let used = s.memory.used as f64 * 100.0 / s.memory.total.max(1) as f64;
-                let swap = s.memory.swap_used as f64 * 100.0 / s.memory.swap_total.max(1) as f64;
-                vec![
-                    (
-                        "IN USE".to_owned(),
-                        bytes(s.memory.used),
-                        vec![
-                            format!("{} available", bytes(s.memory.available)),
-                            top.map_or(String::new(), |app| format!("{} uses the most", app.name)),
-                        ],
-                        Some(used),
-                    ),
-                    (
-                        "SWAP".to_owned(),
-                        bytes(s.memory.swap_used),
-                        vec![format!("of {}", bytes(s.memory.swap_total))],
-                        Some(swap),
-                    ),
-                ]
-            }
-            Tab::Energy => {
-                let battery = match &s.battery {
-                    Some(b) => {
-                        let mut lines = vec![match b.watts {
-                            Some(watts) => format!("{}  ·  {watts:.1} W", b.status),
-                            None => b.status.clone(),
-                        }];
-                        let health = [
-                            b.health.map(|h| format!("Health {h:.0}%")),
-                            b.cycles.map(|c| format!("{c} cycles")),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join("  ·  ");
-                        if !health.is_empty() {
-                            lines.push(health);
-                        }
-                        (
-                            "BATTERY".to_owned(),
-                            format!("{:.0}%", b.percent),
-                            lines,
-                            Some(b.percent),
-                        )
-                    }
-                    None => (
-                        "BATTERY".to_owned(),
-                        "None".to_owned(),
-                        vec!["Running on AC power".to_owned()],
-                        None,
-                    ),
-                };
-                let significant: Vec<&App> = s
-                    .apps
-                    .iter()
-                    .filter(|app| match (&s.power, app.watts) {
-                        (Some(power), Some(watts)) => watts / power.watts.max(1e-9) > 0.2,
-                        _ => app.cpu > 50.0,
-                    })
-                    .collect();
-                let mut lines = Vec::new();
-                if let Some(app) = significant.first() {
-                    match (&s.power, app.watts) {
-                        (Some(power), Some(watts)) => {
-                            lines.push(format!(
-                                "{}: {:.0}% of the power drawn",
-                                app.name,
-                                watts / power.watts.max(1e-9) * 100.0
-                            ));
-                            lines.push(format!("Quitting it saves about {watts:.1} W"));
-                        }
-                        _ => lines.push(format!("{}: {:.0}% of a core", app.name, app.cpu)),
-                    }
-                } else {
-                    lines.push("Nothing is draining the battery".to_owned());
-                }
-                let count = significant.len();
-                let big = match count {
-                    0 => "None".to_owned(),
-                    1 => "1 app".to_owned(),
-                    n => format!("{n} apps"),
-                };
-                vec![battery, ("SIGNIFICANT ENERGY".to_owned(), big, lines, None)]
-            }
-            Tab::Disk => {
-                let top = s
-                    .apps
-                    .iter()
-                    .max_by_key(|app| app.disk.read + app.disk.write);
-                let mut cards = vec![(
-                    "NOW".to_owned(),
-                    rate((s.disk.read + s.disk.write) as f64),
-                    vec![
-                        format!("Read {}", rate(s.disk.read as f64)),
-                        format!("Written {}", rate(s.disk.write as f64)),
-                    ],
-                    None,
-                )];
-                if let Some(app) = top.filter(|app| app.disk.read + app.disk.write > 0) {
-                    cards.push((
-                        "BUSIEST APP".to_owned(),
-                        app.name.clone(),
-                        vec![
-                            format!("Reading {}", rate(app.disk.read as f64)),
-                            format!("Writing {}", rate(app.disk.write as f64)),
-                        ],
-                        None,
-                    ));
-                }
-                cards
-            }
-            Tab::Network | Tab::Ports => vec![(
-                "NOW".to_owned(),
-                rate((s.network.read + s.network.write) as f64),
-                vec![
-                    format!("Received {}", rate(s.network.read as f64)),
-                    format!("Sent {}", rate(s.network.write as f64)),
-                ],
-                None,
-            )],
-        }
-    }
+    };
+    place(theme::look().theme.dots());
+    theme::on_change(move |look| place(look.theme.dots()));
 }
-
-fn cell(text: String, width: i32) -> Measure {
-    Measure {
-        text,
-        width,
-        bar: None,
-    }
-}
-
-fn append_cells(row: &gtk::Box, cells: Vec<Measure>) {
-    for cell in cells {
-        let holder = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        holder.set_size_request(cell.width, -1);
-        // Columns keep their width; only the name stretches.
-        holder.set_hexpand(false);
-        if let Some((value, warm)) = cell.bar {
-            let bar = meter((value * 1.4).min(100.0), warm);
-            bar.set_size_request(70, 6);
-            bar.set_valign(gtk::Align::Center);
-            holder.append(&bar);
-        }
-        let label = gtk::Label::builder()
-            .label(&cell.text)
-            .xalign(1.0)
-            .hexpand(true)
-            .build();
-        label.add_css_class("number");
-        holder.append(&label);
-        row.append(&holder);
-    }
-}
-
-fn process_row(name: &str, pid: u32, cells: Vec<Measure>) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    row.add_css_class("row");
-    row.add_css_class("process");
-    row.set_widget_name(&format!("pid:{pid}"));
-    let label = gtk::Label::builder()
-        .label(name)
-        .xalign(0.0)
-        .hexpand(true)
-        .ellipsize(pango::EllipsizeMode::End)
-        .tooltip_text(format!("pid {pid}"))
-        .build();
-    label.add_css_class("name");
-    row.append(&label);
-    append_cells(&row, cells);
-    row
-}
-
-fn card(title: &str, big: &str, lines: &[String], meter: Option<f64>) -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    card.add_css_class("card");
-    card.add_css_class("app-card");
-    let title = gtk::Label::builder().label(title).xalign(0.0).build();
-    title.add_css_class("card-title");
-    let big = gtk::Label::builder()
-        .label(big)
-        .xalign(0.0)
-        .ellipsize(pango::EllipsizeMode::End)
-        .build();
-    big.add_css_class("big");
-    card.append(&title);
-    card.append(&big);
-    for line in lines {
-        let label = gtk::Label::builder()
-            .label(line)
-            .xalign(0.0)
-            .ellipsize(pango::EllipsizeMode::End)
-            .build();
-        label.add_css_class("line");
-        card.append(&label);
-    }
-    if let Some(value) = meter {
-        let spacer = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        spacer.set_vexpand(true);
-        card.append(&spacer);
-        let bar = self::meter(value, false);
-        bar.set_size_request(-1, 6);
-        card.append(&bar);
-    }
-    card
-}
-
-/// A rounded bar filled `value` percent, sage or, when `warm`, amber.
-fn meter(value: f64, warm: bool) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    // What it draws is in its draw function, which can't be read back; the name lets a refresh see it is the same.
-    area.set_widget_name(&format!("meter:{value:.1}:{warm}"));
-    area.set_draw_func(move |_, cr, width, height| {
-        let (width, height) = (width as f64, height as f64);
-        let rounded = |w: f64| {
-            let r = (height / 2.0).min(w / 2.0);
-            cr.new_sub_path();
-            cr.arc(
-                w - r,
-                r,
-                r,
-                -std::f64::consts::FRAC_PI_2,
-                std::f64::consts::FRAC_PI_2,
-            );
-            cr.arc(
-                r,
-                r,
-                r,
-                std::f64::consts::FRAC_PI_2,
-                3.0 * std::f64::consts::FRAC_PI_2,
-            );
-            cr.close_path();
-        };
-        rounded(width);
-        let palette = &theme::look().palette;
-        theme::set_source(cr, &palette.text, 0.08);
-        let _ = cr.fill();
-        let filled = width * value.clamp(0.0, 100.0) / 100.0;
-        if filled >= 1.0 {
-            rounded(filled.max(height));
-            theme::set_source(
-                cr,
-                if warm {
-                    &palette.warning
-                } else {
-                    &palette.accent
-                },
-                1.0,
-            );
-            let _ = cr.fill();
-        }
-    });
-    // Built afresh on every refresh; the listener goes with the meter.
-    theme::redraw_on_change(&area);
-    area
-}
-
 /// The app's own icon from its desktop file, or a tile with its first letter.
 pub fn app_icon(app: &App, size: i32) -> gtk::Widget {
     if let Some(icon) = app.desktop_id.as_deref().and_then(desktop_icon) {
@@ -1198,54 +1145,65 @@ fn desktop_icon(desktop_id: &str) -> Option<gio::Icon> {
     })
 }
 
-/// Three new boxes a refresh builds into, before `patch` moves what changed onto the window.
-struct Fresh {
-    rows: gtk::Box,
-    columns: gtk::Box,
-    cards: gtk::Box,
-}
-
-impl Default for Fresh {
-    fn default() -> Self {
-        let new = || gtk::Box::new(gtk::Orientation::Vertical, 0);
-        Self {
-            rows: new(),
-            columns: new(),
-            cards: new(),
+/// Which of the old children each new one keeps, by their keys: the one next in line if it is the same, else, for a
+/// `named` one, the same one wherever it is. So a widget that moved, or that another came in above, is still itself,
+/// and keeps the keyboard focus.
+fn keeps<K: PartialEq>(old: &[K], new: &[K], named: impl Fn(&K) -> bool) -> Vec<Option<usize>> {
+    let mut free = vec![true; old.len()];
+    let mut keep = |key: &K| {
+        let next = free.iter().position(|free| *free);
+        let found = next.filter(|&at| old[at] == *key).or_else(|| {
+            let same = |at: &usize| free[*at] && old[*at] == *key;
+            named(key).then(|| (0..old.len()).find(same)).flatten()
+        });
+        if let Some(at) = found {
+            free[at] = false;
         }
-    }
+        found
+    };
+    new.iter().map(&mut keep).collect()
 }
 
 /// Makes `target`'s children look like `fresh`'s, keeping each one that is the same kind of widget with the same name and
 /// changing only its text, icon, classes and the like; the rest are swapped for the new ones. `fresh` ends up empty. A
 /// widget's name is its key: one whose handlers hold something (an app's id, a pid) is named after it.
 pub fn patch(target: &gtk::Box, fresh: &gtk::Box) {
-    let mut old = target.first_child();
+    let (old, new) = (children(target), children(fresh));
+    let key = |widget: &gtk::Widget| (widget.type_(), widget.widget_name());
+    let keys = |widgets: &[gtk::Widget]| widgets.iter().map(key).collect::<Vec<_>>();
+    // A widget never given a name answers with its type's.
+    let kept = keeps(&keys(&old), &keys(&new), |(kind, name)| {
+        name.as_str() != kind.name()
+    });
     let mut before: Option<gtk::Widget> = None;
-    while let Some(new) = fresh.first_child() {
+    for (new, kept) in new.into_iter().zip(kept) {
         fresh.remove(&new);
-        match old.take() {
-            Some(kept) if same(&kept, &new) => {
-                sync(&kept, &new);
-                old = kept.next_sibling();
-                before = Some(kept);
-            }
-            Some(gone) => {
-                old = gone.next_sibling();
-                target.insert_child_after(&new, before.as_ref());
-                target.remove(&gone);
-                before = Some(new);
+        let child = match kept {
+            Some(at) => {
+                // Moved within its box, a widget stays in the window and keeps the focus.
+                target.reorder_child_after(&old[at], before.as_ref());
+                sync(&old[at], &new);
+                old[at].clone()
             }
             None => {
-                target.append(&new);
-                before = Some(new);
+                target.insert_child_after(&new, before.as_ref());
+                new
             }
-        }
+        };
+        before = Some(child);
     }
-    while let Some(gone) = old {
-        old = gone.next_sibling();
+    // What is left after the last was wanted nowhere.
+    let after = |before: &Option<gtk::Widget>| match before {
+        Some(last) => last.next_sibling(),
+        None => target.first_child(),
+    };
+    while let Some(gone) = after(&before) {
         target.remove(&gone);
     }
+}
+
+fn children(of: &gtk::Box) -> Vec<gtk::Widget> {
+    std::iter::successors(of.first_child(), |child| child.next_sibling()).collect()
 }
 
 fn same(old: &gtk::Widget, new: &gtk::Widget) -> bool {
@@ -1305,26 +1263,45 @@ fn sync(old: &gtk::Widget, new: &gtk::Widget) {
     }
 }
 
-fn bytes(n: u64) -> String {
-    let n = n as f64;
-    if n >= 1e9 {
-        format!("{:.1} GB", n / 1e9)
-    } else {
-        format!("{:.0} MB", n / 1e6)
-    }
-}
-
-fn rate(n: f64) -> String {
-    if n >= 1e6 {
-        format!("{:.1} MB/s", n / 1e6)
-    } else {
-        format!("{:.0} KB/s", n / 1e3)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_app(cpu: f64) -> Event {
+        Event::Snapshot(Box::new(Snapshot {
+            apps: vec![App {
+                id: "/app.slice/a.scope".into(),
+                name: "A".into(),
+                cpu,
+                ..App::default()
+            }],
+            ..Snapshot::default()
+        }))
+    }
+
+    #[test]
+    fn a_named_child_is_kept_wherever_it_went_and_an_unnamed_one_only_in_its_place() {
+        // A leading underscore stands for a widget with no name of its own.
+        let kept = |old: &[&str], new: &[&str]| keeps(old, new, |key| !key.starts_with('_'));
+        assert_eq!(
+            kept(&["a", "b", "c"], &["c", "a", "b"]),
+            [Some(2), Some(0), Some(1)]
+        );
+        assert_eq!(
+            kept(&["a", "b"], &["new", "a", "b"]),
+            [None, Some(0), Some(1)]
+        );
+        assert_eq!(
+            kept(&["a", "b"], &["_notice", "a", "b"]),
+            [None, Some(0), Some(1)]
+        );
+        assert_eq!(kept(&["a", "b"], &["b"]), [Some(1)]);
+        assert_eq!(kept(&["x", "x"], &["x", "x"]), [Some(0), Some(1)]);
+        assert_eq!(
+            kept(&["_words", "_box"], &["_box", "_words"]),
+            [None, Some(0)]
+        );
+    }
 
     #[test]
     #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
@@ -1333,52 +1310,78 @@ mod tests {
         let app = gtk::Application::new(None::<&str>, Default::default());
         app.register(None::<&gio::Cancellable>)
             .expect("an application with no ID registers without a bus");
-        let monitor = Monitor::new(&app);
-        monitor.tab.set(Tab::Cpu);
-        let snapshot = |cpu: f64| Snapshot {
-            apps: vec![App {
-                id: "/app.slice/a.scope".into(),
-                name: "A".into(),
-                cpu,
-                ..App::default()
-            }],
-            ..Snapshot::default()
-        };
-        monitor.snapshot.replace(Some(snapshot(5.0)));
+        let monitor = Monitor::unfed(&app);
+        monitor.state.borrow_mut().receive(one_app(5.0));
         let _window = monitor.build();
         monitor.refresh();
-        let rows = monitor
-            .widgets
-            .borrow()
-            .as_ref()
-            .expect("widgets")
-            .rows
-            .clone();
-        let row = rows.first_child().expect("a row");
-        monitor.snapshot.replace(Some(snapshot(42.0)));
+        let ui = monitor.ui.borrow().clone().expect("the parts");
+        // This program was not launched as an app: it is in the Background row, at the end of the list.
+        let row = ui.table.rows().last_child().expect("a row");
+        monitor.state.borrow_mut().receive(one_app(42.0));
         monitor.refresh();
         assert_eq!(
-            rows.first_child().as_ref(),
+            ui.table.rows().last_child().as_ref(),
             Some(&row),
             "the row was rebuilt"
         );
-        assert!(
-            texts(&row).contains(&"42.0".to_owned()),
-            "{:?}",
-            texts(&row)
-        );
-        // A tab with other columns gives the headers their own widths.
-        monitor.tab.set(Tab::Memory);
+        assert!(texts(&row).contains(&"42%".to_owned()), "{:?}", texts(&row));
+        // A page with other columns gives the headers their own widths.
+        monitor.show_page(Page::Memory);
+        let last = ui.table.columns().last_child().expect("a header");
+        assert_eq!(last.width_request(), 160);
+    }
+
+    /// An application and a window's state with one app, picked.
+    fn picked() -> (gtk::Application, Rc<Monitor>) {
+        gtk::init().expect("a display");
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gio::Cancellable>)
+            .expect("an application with no ID registers without a bus");
+        let monitor = Monitor::unfed(&app);
+        monitor.state.borrow_mut().receive(one_app(5.0));
+        monitor.state.borrow_mut().picked = Some(Pick::App("/app.slice/a.scope".into()));
+        (app, monitor)
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn details_is_told_once_that_it_was_left() {
+        let (_app, monitor) = picked();
+        let _window = monitor.build();
         monitor.refresh();
-        let columns = monitor
-            .widgets
-            .borrow()
-            .as_ref()
-            .expect("widgets")
-            .columns
-            .clone();
-        let first = columns.first_child().expect("a header");
-        assert_eq!(first.width_request(), 120);
+        let ui = monitor.ui.borrow().clone().expect("the parts");
+        assert_eq!(ui.details.closes.get(), 0);
+        monitor.open_details();
+        monitor.show_page(Page::Memory);
+        monitor.refresh();
+        monitor.refresh();
+        assert_eq!(ui.details.closes.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/session.sh)"]
+    fn the_search_is_emptied_by_clear_search_and_by_closing_the_window() {
+        let (_app, monitor) = picked();
+        monitor.show_window();
+        let ui = monitor.ui.borrow().clone().expect("the parts");
+        let search = |text: &str| {
+            ui.search.set_text(text);
+            monitor.state.borrow_mut().search(text);
+        };
+        search("nothing");
+        (monitor.list_callbacks().on_clear_search)();
+        assert_eq!(ui.search.text(), "");
+        assert_eq!(monitor.state.borrow().query, "");
+
+        monitor.state.borrow_mut().picked = Some(Pick::App("/app.slice/a.scope".into()));
+        monitor.open_details();
+        search("a");
+        monitor.hold.set(true);
+        let window = monitor.window.borrow().clone().expect("the window");
+        window.close();
+        assert_eq!(monitor.state.borrow().query, "");
+        assert!(!monitor.state.borrow().details);
+        assert!(!monitor.hold.get());
     }
 
     fn texts(widget: &gtk::Widget) -> Vec<String> {
@@ -1405,35 +1408,38 @@ mod pane {
     #[test]
     #[ignore = "needs a display and a throwaway HOME"]
     fn frosts_window_is_one_pane() {
-        let app = check::frost_app("org.autark.Activity.PaneTest", include_str!("monitor.css"));
-        let monitor = Monitor::new(&app);
-        monitor.tab.set(Tab::Cpu);
-        monitor.snapshot.replace(Some(Snapshot {
-            apps: vec![App {
-                id: "/app.slice/a.scope".into(),
-                name: "A".into(),
-                cpu: 5.0,
-                ..App::default()
-            }],
-            ..Snapshot::default()
-        }));
+        let app = check::frost_app("org.autark.Activity.PaneTest", crate::CSS);
+        let monitor = Monitor::unfed(&app);
+        monitor
+            .state
+            .borrow_mut()
+            .receive(Event::Snapshot(Box::new(Snapshot {
+                apps: vec![App {
+                    id: "/app.slice/a.scope".into(),
+                    name: "A".into(),
+                    cpu: 5.0,
+                    ..App::default()
+                }],
+                ..Snapshot::default()
+            })));
         let window = monitor.build();
         window.present();
         monitor.refresh();
         check::spin();
         let palette = theme::look().palette.clone();
-        let header = check::find(&window, "app-header");
+        let toolbar = check::find(&window, "toolbar");
+        let side = check::find(&window, "side");
         check::pane(
             &window,
             &[
+                &check::find(&window, "chart"),
                 &check::find(&window, "columns"),
-                &check::find(&window, "footer"),
             ],
-            &[&header],
+            &[&toolbar, &side],
             &palette.surface,
         );
         let seen = check::inks(&window);
-        for word in ["Activity", "Quit apps", "Force quit", "Memory"] {
+        for word in ["Activity", "Processor", "Force quit…", "Memory"] {
             assert!(seen.contains(&word.to_owned()), "{word}: {seen:?}");
         }
     }
