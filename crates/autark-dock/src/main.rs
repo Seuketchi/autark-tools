@@ -573,6 +573,13 @@ impl Dock {
             }
         });
         item.add_controller(click);
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_leave(|pointer| {
+            if let Some(item) = pointer.widget().and_downcast::<gtk::Box>() {
+                pointer_left(&item);
+            }
+        });
+        item.add_controller(pointer);
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed({
             let (dock, item) = (Rc::downgrade(self), item.downgrade());
@@ -717,6 +724,9 @@ impl Dock {
         popover.set_parent(item);
         // Gone once closed, so menus don't pile up on an icon that stays.
         popover.connect_closed(|popover| {
+            if let Some(item) = popover.parent().and_downcast::<gtk::Box>() {
+                return_tooltip(&item);
+            }
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
         });
@@ -724,7 +734,9 @@ impl Dock {
             let popover = popover.clone();
             move |_| popover.unparent()
         });
+        let hovered = item.state_flags().contains(gtk::StateFlags::PRELIGHT);
         popover.popup();
+        hush_tooltip(item, hovered);
     }
 
     /// Does what was picked in an app's menu.
@@ -1346,7 +1358,45 @@ fn show_app(item: &gtk::Box, app: &App) {
     }
     let text = tooltip(&app_name(app), &app.windows);
     if item.tooltip_text().as_deref() != Some(text.as_str()) {
+        // Setting the text brings the tooltip back, so one put away for a menu (see [`hush_tooltip`]) is put away again.
+        let hushed = item.tooltip_text().is_some() && !item.has_tooltip();
         item.set_tooltip_text(Some(&text));
+        if hushed {
+            item.set_has_tooltip(false);
+        }
+    }
+}
+
+/// On an icon whose tooltip is put away: the pointer has been off it, so the tooltip is due back once no menu is open.
+const POINTER_LEFT: &str = "pointer-left";
+
+/// Puts an icon's tooltip away as its menu opens, as it would draw over the dock, until the menu is closed and the
+/// pointer has left the icon. `hovered`: the pointer was on the icon as the menu opened. Call it with the menu already
+/// up, as popping it up makes a leave of its own, with the pointer where it was.
+fn hush_tooltip(item: &gtk::Box, hovered: bool) {
+    if hovered {
+        item.remove_css_class(POINTER_LEFT);
+    } else {
+        item.add_css_class(POINTER_LEFT);
+    }
+    item.set_has_tooltip(false);
+}
+
+/// The pointer left the icon.
+fn pointer_left(item: &gtk::Box) {
+    if !item.has_tooltip() {
+        item.add_css_class(POINTER_LEFT);
+        return_tooltip(item);
+    }
+}
+
+/// Gives back a tooltip that was put away, if it is due (see [`hush_tooltip`]).
+fn return_tooltip(item: &gtk::Box) {
+    let menu_open = std::iter::successors(item.first_child(), |child| child.next_sibling())
+        .any(|child| child.is::<gtk::Popover>() && child.is_visible());
+    if !menu_open && item.has_css_class(POINTER_LEFT) {
+        item.remove_css_class(POINTER_LEFT);
+        item.set_has_tooltip(true);
     }
 }
 
@@ -2025,6 +2075,8 @@ mod tests {
         assert!(runtime.starts_with("/tmp/lk."), "not a private desktop: {runtime}");
         gtk::init().expect("a display to draw on");
         load_css();
+        a_title_changing_leaves_a_put_away_tooltip_away();
+        a_put_away_tooltip_comes_back_once_the_pointer_has_left();
         for class in [&["dock"][..], &["dock", "frost"]] {
             the_lines_of_a_menu_start_together(class);
         }
@@ -2070,6 +2122,57 @@ mod tests {
             .expect("the card's label");
         assert_eq!(start(&plain), start(&words), "{classes:?}");
         popover.unparent();
+        window.destroy();
+    }
+
+    fn a_title_changing_leaves_a_put_away_tooltip_away() {
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        show_app(&item, &app("x", false, vec![window(1, "x", "One")]));
+        assert!(item.has_tooltip());
+        item.set_has_tooltip(false);
+        show_app(&item, &app("x", false, vec![window(1, "x", "Two")]));
+        assert!(!item.has_tooltip(), "the new title brought the tooltip back");
+        assert!(item.tooltip_text().is_some_and(|text| text.contains("Two")));
+    }
+
+    fn a_put_away_tooltip_comes_back_once_the_pointer_has_left() {
+        let window = gtk::Window::new();
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        item.set_tooltip_text(Some("Editor"));
+        window.set_child(Some(&item));
+        let menu = gtk::Popover::builder()
+            .child(&gtk::Button::with_label("New window"))
+            .build();
+        menu.set_parent(&item);
+        window.present();
+        settle();
+        let open = |hovered| {
+            menu.popup();
+            hush_tooltip(&item, hovered);
+            assert!(!item.has_tooltip(), "shown beside the open menu");
+        };
+        let close = || {
+            menu.popdown();
+            return_tooltip(&item);
+        };
+
+        // Closed with the pointer still on the icon: away until it leaves.
+        open(true);
+        close();
+        assert!(!item.has_tooltip(), "back under a pointer that never left");
+        pointer_left(&item);
+        assert!(item.has_tooltip());
+        // Left while the menu was open: back when it closes, not before.
+        open(true);
+        pointer_left(&item);
+        assert!(!item.has_tooltip(), "back while the menu is open");
+        close();
+        assert!(item.has_tooltip());
+        // Opened from the keyboard with the pointer elsewhere: there is nothing to leave.
+        open(false);
+        close();
+        assert!(item.has_tooltip());
+        menu.unparent();
         window.destroy();
     }
 
