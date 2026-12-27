@@ -24,6 +24,8 @@ const GAP: i32 = 8;
 const SPREAD: f64 = 2.2;
 /// The gap between the dock and its edge of the screen.
 const MARGIN: i32 = 6;
+/// How far Frost's menu stands off its icon: the shelf's padding and the gap the design draws above it.
+const MENU_OFFSET: i32 = 31;
 /// How long the pointer must be gone before a hiding dock goes.
 const HIDE_AFTER: Duration = Duration::from_millis(400);
 
@@ -720,6 +722,17 @@ impl Dock {
             {
                 list.append(&card_note(note));
             }
+        }
+        // Frost's menu is the shell's glass panel (frost.css): no arrow, and held clear of the shelf.
+        if frost() {
+            let (side, x, y) = match self.config.borrow().position {
+                Position::Bottom => (gtk::PositionType::Top, 0, -MENU_OFFSET),
+                Position::Left => (gtk::PositionType::Right, MENU_OFFSET, 0),
+                Position::Right => (gtk::PositionType::Left, -MENU_OFFSET, 0),
+            };
+            popover.set_has_arrow(false);
+            popover.set_position(side);
+            popover.set_offset(x, y);
         }
         popover.set_parent(item);
         // Gone once closed, so menus don't pile up on an icon that stays.
@@ -2063,6 +2076,20 @@ mod tests {
         assert!(tooltip.contains("background-color: @glass;"), "{tooltip}");
         assert!(tooltip.contains("border-radius: 12px;"), "{tooltip}");
         assert!(tooltip.contains("color: @text;"), "{tooltip}");
+    }
+
+    #[test]
+    fn frosts_menu_is_the_shells_menu_glass() {
+        let menu = frost_rule("window.dock.frost popover.windows > contents");
+        assert!(menu.contains("background-color: @glass_menu;"), "{menu}");
+        assert!(menu.contains("border: 1px solid @glass_line;"), "{menu}");
+        assert!(menu.contains("border-radius: var(--radius-panel);"), "{menu}");
+        assert!(menu.contains("box-shadow: var(--shadow-panel);"), "{menu}");
+        let line = frost_rule("window.dock.frost popover.windows button");
+        assert!(line.contains("border-radius: var(--radius-control);"), "{line}");
+        // The menu hangs from its icon, so the shelf's tile rule reaches its tick too.
+        let tick = frost_rule("window.dock.frost .panel popover.windows image");
+        assert!(tick.contains("background-color: transparent;"), "{tick}");
     }
 
     /// What needs real widgets. Run it in a private headless desktop (tests/look/session.sh) with `LOOK=frost`, never on
