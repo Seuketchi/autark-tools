@@ -3,6 +3,23 @@
 The Hardware window (`autark-hw`) shows what needs attention, the laptop's own controls and every device. This file
 covers what it does beyond what the kernel's standard interfaces offer; `hardware/README.md` has the rest.
 
+## iPhone fast charging
+
+The kernel's `apple_mfi_fastcharge` driver runs a plugged-in iPhone or iPad but leaves its power supply on `Trickle`.
+`./install.sh --root` installs `/usr/lib/udev/rules.d/70-autark-iphone-charge.rules`, which sets `charge_type` to `Fast` when
+the supply appears, and applies it to one that is plugged in already. The device's row then says "Fast charging"; it is
+read from the supply itself, so it shows only while that is what the supply is set to.
+
+Rolling the root pieces back removes the rule; an iPhone that is plugged in keeps charging fast until it is unplugged.
+
+The driver takes the USB device itself, not one of its interfaces, so the list reads both when it says what runs a
+device.
+
+## Parts that need no driver
+
+Some parts, such as a chipset's shared memory, have no driver and don't need one. Each card folds them into one line at
+its end ("3 parts need no driver"), which opens on a click.
+
 ## Keyboard light
 
 A card shown when the laptop has MSI's four-zone "MysticLight MS-1565" controller (USB `1462:1601`), which no kernel
