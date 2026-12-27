@@ -11,6 +11,7 @@
 //! `terminal.toml` (see `config.rs`).
 
 mod check;
+mod clip;
 mod colors;
 mod config;
 mod drop;
