@@ -114,6 +114,10 @@ echo "su $*" >> "$STUB_LOG/su.log"
 if [ "$1" = -s ]; then exec bash -c "$5"; fi
 exit 0
 EOS
+cat > "$S/udevadm" << 'EOS'
+#!/bin/bash
+echo "udevadm $*" >> "$STUB_LOG/udevadm.log"
+EOS
 cat > "$S/fc-cache" << 'EOS'
 #!/bin/bash
 # fc-cache -f DIR: logs its arguments; fails when STUB_FC_FAIL is set
@@ -174,6 +178,7 @@ mkrepo() { # dir
   mkdir -p "$R/crates/autark-reclaim/data/reclaim.d"
   printf '[[entry]]\nid = "trash"\nkind = "trash"\nauto = true\n' > "$R/crates/autark-reclaim/data/reclaim.d/00-autark.toml"
   echo '<policyconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.netpolicy.policy"
+  mkdir -p "$R/crates/autark-hw/data"; cp "$ROOT/crates/autark-hw/data/70-autark-kbd-light.rules" "$R/crates/autark-hw/data/"
   mkdir -p "$R/plugins/autark-decor"
   echo "project('autark-decor', 'cpp')" > "$R/plugins/autark-decor/meson.build"
   echo '<wayfire/>' > "$R/plugins/autark-decor/autark-decor.xml"
@@ -709,7 +714,7 @@ runroot() { # a --root command, with the real system folders moved into $RFS and
   i=${i//\/var\/lib\/autark-tools/$RFS/var/lib/autark-tools}
   AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT=$RFS timeout 120 bash -c "$i" 2>&1
 }
-: > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"; : > "$STUB_LOG/systemd-run.log"
+: > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"; : > "$STUB_LOG/systemd-run.log"; : > "$STUB_LOG/udevadm.log"
 mkdir -p "$RFS/var/cache/private/autark-tools-build/cargo-home"; echo '[build]' > "$RFS/var/cache/private/autark-tools-build/cargo-home/config.toml"
 export STUB_VER=7
 out=$(runroot); rc=$?
@@ -795,6 +800,12 @@ has "root run: daemon-reload and D-Bus reload ran" "$(cat "$STUB_LOG/systemctl.l
 has "root run: " "$(cat "$STUB_LOG/systemctl.log")" "systemctl reload dbus.service"
 lacks "root run: nothing enabled or restarted" "$(cat "$STUB_LOG/systemctl.log")" "enable"
 lacks "root run: nothing restarted" "$(cat "$STUB_LOG/systemctl.log")" "restart"
+KBD=$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules
+check "root run: the keyboard light's udev rule is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw/data/70-autark-kbd-light.rules)" "$(cat "$KBD" 2> /dev/null)"
+check "root run: the udev rule is mode 644" 644 "$(stat -c %a "$KBD" 2> /dev/null)"
+# the keyboard is built in and cannot be plugged in again, so udev is told to look at it now
+check "root run: udev reads the rules and looks at the hidraw devices again" \
+  "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw" "$(cat "$STUB_LOG/udevadm.log")"
 out=$(cd "$R" && AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT=$RFS ./install.sh --list)
 has "list: shows the root pieces" "$out" "root pieces: commit $SHA"
 has "list: and that they match" "$out" "ok       /usr/libexec/autark/autark-settings-helper"
@@ -827,6 +838,7 @@ absent "root rollback: installed-root.toml goes with the only run left" "$RS/ins
 check "root rollback: the old hw helper is back" "OLD hw helper" "$(cat "$RFS/usr/libexec/autark-hw-helper")"
 check "root rollback: the old unit is back" "OLD unit" "$(cat "$RFS/usr/lib/systemd/system/autark-hw-helper.service")"
 absent "root rollback: a file that was new is removed" "$RFS/usr/share/polkit-1/actions/org.autark.hardware.policy"
+absent "root rollback: and the keyboard light's udev rule" "$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules"
 for p in usr/share/xdg-desktop-portal/portals/autark.portal usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service \
   usr/lib/systemd/user/autark-files-picker.service usr/bin/autark-files-picker; do
   absent "root rollback: the file chooser goes whole: /$p" "$RFS/$p"
@@ -1000,11 +1012,16 @@ for f in "$ROOT"/crates/*/data/*; do
       | org.autark.Vpn1.conf | org.autark.vpn.policy) continue ;;                    # --root installs these
     autark-netpolicy.service | org.autark.NetPolicy1.conf | org.autark.netpolicy.policy | autark-app.nft) continue ;;   # netpolicy: --root (not enabled)
     autark-files-picker.service | org.freedesktop.impl.portal.desktop.autark.service) continue ;;   # the file chooser: --root, with its .portal
+    70-autark-kbd-light.rules) continue ;;                                           # the keyboard light's udev rule: --root
     install-helper.sh) continue ;;                                                   # run by hand, as root
   esac
   unclassified+=" $base"
 done
 check "this repo: every data file is installed, on the root list, or a known config" "" "$unclassified"
+# the keyboard light's udev rule: one line, for that one USB device, numbered before 73-seat-late.rules, which is what acts on uaccess
+check "this repo: the udev rule lets the seat's user reach the MS-1565 and nothing else" \
+  'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="1601", TAG+="uaccess"' \
+  "$(grep -hv -e '^#' -e '^$' "$ROOT"/crates/autark-hw/data/*.rules 2> /dev/null)"
 # what is planned for the user must not look like something root runs
 bad_units=
 for f in "$ROOT"/crates/*/data/*.service "$ROOT"/crates/*/data/*.timer; do
