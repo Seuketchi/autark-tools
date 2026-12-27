@@ -112,7 +112,7 @@ as this is an MSI laptop that may not power the GPU down well.
 
 ## 5. The keyboard lights and the rest of the MSI controls
 
-Two separate things, neither done, both blocked on facts that can't be guessed:
+Two separate things: the first still needs its module installed, the second is built.
 
 - **The embedded controller** (`msi_ec`: fan modes, shift mode, keyboard backlight, charge limit): **upstream's newer driver has this
   laptop's firmware** (checked 2026-10-19). BeardOverflow/msi-ec lists `15K1IMS1.113` explicitly, under the Cyborg 15 (A13VF), with its own
@@ -124,13 +124,9 @@ Two separate things, neither done, both blocked on facts that can't be guessed:
   modprobe prefers it to the kernel's own. `build` and `check` were run here; `install` and `load` need root and haven't been. Loading only reads
   the controller (one bit check at init); nothing is written until someone sets a fan mode, charge limit or backlight, and `remove` puts the
   kernel's own driver back. A kernel build wipes the module with the rest of `/usr/lib/modules/<kver>`, so run it again after one.
-- **The RGB controller** (`1462:1601`, `MysticLight MS-1565`) has no published protocol that I could find; one OpenRGB
-  report describes an MSI Mystic Light device becoming unresponsive after an effect was sent. Nothing is written to it.
-  The Hardware window says plainly that it's a separate controller needing a driver profile.
-
-When a verified definition exists, the intended shape is data, not code: a profile file matching the laptop by DMI or
-USB ID that says which `hidraw` reports to send, plus a generated udev rule giving the logged-in user access to just
-that device. That's how a new laptop would be supported without touching the program.
+- **The RGB controller** (`1462:1601`, `MysticLight MS-1565`): the Hardware window's **Keyboard light** card sets its
+  effect, zone colours, speed and brightness, over `hidraw`, after `./install.sh --root` has installed the udev rule for
+  that one device. See `docs/hardware-features.md`, which also says what is still untried on the keyboard itself.
 
 ## Disk
 
