@@ -8,7 +8,12 @@ publish = false
 
 [dependencies]
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["toplevels", "watch", "style", "launch"] }
+# `wayland_crate`: the dock's surface as wayland-client's, for the place each window minimises to (see `aim`).
+gdk-wayland = { version = "0.11.5", package = "gdk4-wayland", features = ["wayland_crate"] }
+glib-unix = "0.22"
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
 gtk4-layer-shell = "0.8.1"
 serde = { version = "1.0.229", features = ["derive"] }
 toml_edit = "0.25"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
