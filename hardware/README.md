@@ -16,7 +16,7 @@ All of this was read from the machine, not assumed.
 | Mesa builds Intel graphics only (`gallium-drivers=iris,llvmpipe`, `vulkan-drivers=intel,swrast`), and LLVM only for the host target. | No NVIDIA or AMD graphics on any machine. |
 | The **NVIDIA RTX 3050** (`10de:25a2`) has no driver bound. nouveau is already built as a module in the base config; the kernel was just trimmed past it. The GSP firmware it needs (`nvidia/ga102/gsp/gsp-570.144.bin`, shared by GA107) is in the firmware tarball. | Generic kernel + firmware + Mesa NVK gives it a driver, with no new kernel options. |
 | The kernel's `msi_ec` driver (fans, keyboard light, battery limit) refuses this laptop: *Firmware version is not supported: '15K1IMS1.113'*. No `15K1` entry exists in 7.1.8. | The keyboard light, fan modes and charge limit aren't offered by the kernel here. |
-| The keyboard's lights are a USB device, `MysticLight MS-1565` (`1462:1601`), with a root-only `/dev/hidraw0`. | No standard interface; needs a driver profile, and a udev rule to let the user talk to it. |
+| The keyboard's lights are a USB device, `MysticLight MS-1565` (`1462:1601`), whose `hidraw` node is root's (its number varies). | No standard interface: the Hardware window drives it, once `./install.sh --root` has installed a udev rule that lets the user talk to it (section 5). |
 | Modules must be **signed** (`MODULE_SIG_FORCE`), with a key made fresh by each kernel build and kept in `/root/kernel-keys`. | New or out-of-tree modules need that key; a kernel rebuild signs everything it builds. |
 | `lspci` and `lsusb` aren't installed. (`modprobe`, `lsmod` and `depmod` are, in `/usr/sbin`.) | Added below. |
 | `/home` is nearly full (8.8 GB disk, 95% used). | See "Disk" at the end. |
@@ -112,7 +112,7 @@ as this is an MSI laptop that may not power the GPU down well.
 
 ## 5. The keyboard lights and the rest of the MSI controls
 
-Two separate things, neither done, both blocked on facts that can't be guessed:
+Two separate things: the first still needs its module installed, the second is built.
 
 - **The embedded controller** (`msi_ec`: fan modes, shift mode, keyboard backlight, charge limit): **upstream's newer driver has this
   laptop's firmware** (checked 2026-10-19). BeardOverflow/msi-ec lists `15K1IMS1.113` explicitly, under the Cyborg 15 (A13VF), with its own
@@ -124,13 +124,9 @@ Two separate things, neither done, both blocked on facts that can't be guessed:
   modprobe prefers it to the kernel's own. `build` and `check` were run here; `install` and `load` need root and haven't been. Loading only reads
   the controller (one bit check at init); nothing is written until someone sets a fan mode, charge limit or backlight, and `remove` puts the
   kernel's own driver back. A kernel build wipes the module with the rest of `/usr/lib/modules/<kver>`, so run it again after one.
-- **The RGB controller** (`1462:1601`, `MysticLight MS-1565`) has no published protocol that I could find; one OpenRGB
-  report describes an MSI Mystic Light device becoming unresponsive after an effect was sent. Nothing is written to it.
-  The Hardware window says plainly that it's a separate controller needing a driver profile.
-
-When a verified definition exists, the intended shape is data, not code: a profile file matching the laptop by DMI or
-USB ID that says which `hidraw` reports to send, plus a generated udev rule giving the logged-in user access to just
-that device. That's how a new laptop would be supported without touching the program.
+- **The RGB controller** (`1462:1601`, `MysticLight MS-1565`): the Hardware window's **Keyboard light** card sets its
+  effect, zone colours, speed and brightness, over `hidraw`, after `./install.sh --root` has installed the udev rule for
+  that one device. See `docs/hardware-features.md`, which also says what is still untried on the keyboard itself.
 
 ## Disk
 

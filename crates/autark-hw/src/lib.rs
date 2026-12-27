@@ -8,4 +8,5 @@ pub mod controls;
 pub mod devices;
 pub mod doctor;
 pub mod hotplug;
+pub mod kbd_light;
 pub mod kernel_log;

@@ -65,6 +65,8 @@
 #        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
 #        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
 #        /usr/share/autark/reclaim.d/00-autark.toml        (the rules of "Free up space"; without them the cleaner says so)
+#        /usr/lib/udev/rules.d/70-autark-kbd-light.rules   (lets whoever is at the machine set the keyboard's light: USB 1462:1601's
+#                                                       hidraw node only; udev then looks at the hidraw devices again)
 #        autark-netpolicy (the per-app firewall): /usr/bin/autark-netpolicy, /usr/lib/systemd/system/autark-netpolicy.service,
 #                                                       its D-Bus policy and org.autark.netpolicy.policy. NOT enabled: it fails
 #                                                       closed, so the owner turns it on by hand (systemctl enable --now autark-netpolicy)
@@ -75,7 +77,7 @@
 #        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
 #                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
-#      atomic rename. Then `systemctl daemon-reload` and a D-Bus config reload. It enables and restarts nothing: a shell UI that
+#      atomic rename. Then `systemctl daemon-reload`, a D-Bus config reload and a udev one. It enables and restarts nothing: a shell UI that
 #      is running has the old file's inode, which the Gate does not take, so log out and back in (or restart the four) after it.
 #   4. leaves /var/lib/autark-tools/installed-root.toml and /var/lib/autark-tools/rollback.sh; the latter undoes the run:
 #        su - -c 'sh /var/lib/autark-tools/rollback.sh [TS]'
@@ -137,7 +139,7 @@ ROOT_BINS="autark-hw-helper autark-vpn-helper autark-stats-power autark-settings
 SHELL_UI="autark-launcher autark-dock autark-notifyd autark-bar"
 SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
 # Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
-SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service"
+SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service 70-autark-kbd-light.rules"
 
 # Files of an earlier version that are brought up to date where they are found, as <name>:<sha256>; anything else that is
 # there is left as it is. clipsend is the script from before it was in this repository; clipsend-watch started at login
@@ -262,6 +264,7 @@ data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/syst
 data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
 data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
+data:crates/autark-hw/data/70-autark-kbd-light.rules:/usr/lib/udev/rules.d/70-autark-kbd-light.rules
 bin:autark-netpolicy:/usr/bin/autark-netpolicy
 data:crates/autark-netpolicy/data/autark-netpolicy.service:/usr/lib/systemd/system/autark-netpolicy.service
 data:crates/autark-netpolicy/data/org.autark.NetPolicy1.conf:/usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf
@@ -282,6 +285,9 @@ reload_system() {
   systemctl reload dbus.service 2> /dev/null ||
     busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 ||
     warn "could not reload the D-Bus configuration; the new policy applies after a reboot"
+  # The keyboard is built in and can't be plugged in again, so udev is asked to look at it now.
+  { udevadm control --reload && udevadm trigger --subsystem-match=hidraw; } ||
+    warn "could not reload udev; the keyboard light is reachable after a reboot"
 }
 
 # Every other program goes to /usr/bin too: one install place, the one the session's systemd PATH and a fresh Autark install use.
@@ -322,7 +328,7 @@ do_root() {
     if [ -e "$dest" ]; then state=replace; else state=new; fi
     say "      $state  $dest"
   done < <(root_files)
-  say "  - run systemctl daemon-reload and reload D-Bus; write /var/lib/autark-tools/installed-root.toml and rollback.sh."
+  say "  - run systemctl daemon-reload, reload D-Bus and udev; write /var/lib/autark-tools/installed-root.toml and rollback.sh."
   say "  Afterwards log out and back in (or restart $UI_NAMES): a shell UI that is already running has the old file's inode,"
   say "  and the Gate approves nothing from it until it is restarted."
   say
@@ -366,6 +372,7 @@ state() {
   else echo -; fi
 }
 tab=$(printf '\t')
+udev=
 while IFS="$tab" read -r kind dest newsha oldsha idx meta; do
   [ "$kind" = file ] || continue
   path=$ROOT_FS$dest
@@ -385,6 +392,7 @@ while IFS="$tab" read -r kind dest newsha oldsha idx meta; do
     tmp=$(dirname "$path")/.rollback.$$.$(basename "$path")
     cp -a "$dir/files/$idx" "$tmp" && mv -f "$tmp" "$path"; echo "restored: $dest"
   fi
+  case $dest in /usr/lib/udev/rules.d/*) udev=1 ;; esac
 done < "$dir/manifest"
 if grep -q "^backup = \"$ts\"" "$STATE/installed-root.toml" 2> /dev/null; then
   if [ -f "$dir/installed-root.toml.before" ]; then cp -a "$dir/installed-root.toml.before" "$STATE/installed-root.toml"; else rm -f "$STATE/installed-root.toml"; fi
@@ -392,6 +400,10 @@ fi
 : > "$dir/rolled-back"
 systemctl daemon-reload || echo "rollback.sh: systemctl daemon-reload failed" >&2
 systemctl reload dbus.service 2> /dev/null || busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 || true
+if [ -n "$udev" ]; then
+  { udevadm control --reload && udevadm trigger --subsystem-match=hidraw; } || echo "rollback.sh: could not reload udev" >&2
+  echo "access a removed udev rule had already given (the keyboard light's controller) lasts until a reboot"
+fi
 echo "rolled back $ts. A helper that is running keeps the binary it started with until it exits; log out and back in (or restart the shell UI: autark-launcher, autark-dock, autark-notifyd and autark-bar) if /usr/bin's changed."
 EOS
   } > "$1"
