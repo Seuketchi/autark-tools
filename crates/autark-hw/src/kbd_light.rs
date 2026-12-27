@@ -184,13 +184,28 @@ impl Effect {
             Effect::Off => "off",
             Effect::Static => "static",
             Effect::Breathing => "breathing",
-            Effect::ColorCycle => "color-cycle",
+            Effect::ColorCycle => "colour-cycle",
             Effect::Wave => "wave",
         }
     }
 
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|effect| effect.name() == name)
+    }
+
+    /// Whether it shows the zones' own colours.
+    pub fn uses_zones(self) -> bool {
+        matches!(self, Effect::Static | Effect::Breathing)
+    }
+
+    /// Whether it moves, so has a speed.
+    pub fn uses_speed(self) -> bool {
+        matches!(self, Effect::Breathing | Effect::ColorCycle | Effect::Wave)
+    }
+
+    /// Whether it lights anything, so has a brightness.
+    pub fn uses_brightness(self) -> bool {
+        self != Effect::Off
     }
 }
 
@@ -572,6 +587,28 @@ mod tests {
         for direction in [Direction::Left, Direction::Right] {
             assert_eq!(Direction::named(direction.name()), Some(direction));
         }
+    }
+
+    #[test]
+    fn each_effect_has_a_use_for_only_some_of_a_setting() {
+        // Zones' colours, speed, brightness.
+        let uses = Effect::ALL.map(|effect| {
+            (
+                effect.uses_zones(),
+                effect.uses_speed(),
+                effect.uses_brightness(),
+            )
+        });
+        assert_eq!(
+            uses,
+            [
+                (false, false, false),
+                (true, false, true),
+                (true, true, true),
+                (false, true, true),
+                (false, true, true),
+            ]
+        );
     }
 
     #[test]

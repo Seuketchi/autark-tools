@@ -159,6 +159,33 @@ window:not(.frost) switch slider {
   padding: 0 16px 14px;
 }
 
+/* The keyboard light's four zones, and what an effect has no use for. */
+.zones colorswatch {
+  min-width: 32px;
+  min-height: 20px;
+  border-radius: 6px;
+}
+
+.zones button {
+  min-height: 0;
+  min-width: 0;
+  padding: 3px;
+}
+
+window:not(.frost) .zones button {
+  border: none;
+  border-radius: 8px;
+  background-image: none;
+  background-color: alpha(@text, 0.08);
+  box-shadow: none;
+}
+
+.line:disabled .name,
+.line:disabled .detail,
+.line:disabled .slider {
+  opacity: 0.45;
+}
+
 /* Frost: what the sheet doesn't know about. */
 
 /* The title starts 16 px in, as Files' and Notes' do (Linen's 14px 16px above is the same inset). */
