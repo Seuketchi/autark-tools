@@ -250,6 +250,7 @@ fn scheme_css(p: &Palette) -> String {
     format!(
         "{w} .paste-warning {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .paste-warning label {{ color: {danger}; }}
+{w} .paste-notice {{ background-color: {raised}; border-bottom-color: {border}; color: {text}; }}
 {w} .find-bar {{ background-color: {raised}; border-color: {border}; color: {text}; }}
 {w} .find-bar entry {{ background-color: {surface}; border-color: {border}; color: {text}; }}
 {w} .find-bar button {{ color: {text2}; }}

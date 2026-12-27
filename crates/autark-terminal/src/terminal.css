@@ -81,6 +81,13 @@ vte-terminal.autark-terminal {
   color: @danger;
 }
 
+.paste-notice {
+  background-color: @raised;
+  border-bottom: 1px solid @border;
+  padding: 8px 12px;
+  color: @text;
+}
+
 /* The find bar, floating at the top right of its pane. Scoped to the window, so these win over the app sheet's fields and
    buttons in Frost. */
 window.terminal-window .find-bar {
