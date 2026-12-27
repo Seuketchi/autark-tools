@@ -152,7 +152,16 @@ fn start(app: &gtk::Application) {
             }
         }
     };
-    motion.connect_enter(moved.clone());
+    // Once a menu has closed, GTK makes enters of its own where the pointer last was on the dock, wherever it is now:
+    // only one the compositor bears out is the pointer. Its movements are always real.
+    motion.connect_enter({
+        let (dock, moved) = (Rc::downgrade(&dock), moved.clone());
+        move |motion, x, y| {
+            if dock.upgrade().is_some_and(|dock| pointer_on(&dock.window)) {
+                moved(motion, x, y);
+            }
+        }
+    });
     motion.connect_motion(moved);
     motion.connect_leave({
         let dock = Rc::downgrade(&dock);
@@ -381,8 +390,9 @@ impl Dock {
             0
         });
         // A hiding dock stays up while the pointer is on it: a change of look must not pull it away.
-        self.revealer
-            .set_reveal_child(!config.autohide || self.pointer.get().is_some());
+        self.revealer.set_reveal_child(
+            !config.autohide || self.pointer.get().is_some() || self.menu_open(),
+        );
     }
 
     /// Brings the icons up to date with the pinned list and the open windows. The icons are only made again when the
@@ -687,6 +697,15 @@ impl Dock {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let popover = gtk::Popover::builder().child(&list).build();
         popover.add_css_class("windows");
+        // However the menu goes (picked, dismissed, or its icon made again), a dock that waited for it may hide.
+        popover.connect_unmap({
+            let dock = Rc::downgrade(self);
+            move |_| {
+                if let Some(dock) = dock.upgrade() {
+                    dock.hide_soon();
+                }
+            }
+        });
         let mut after_windows = false;
         for (label, pick) in entries {
             let window = matches!(pick, Pick::Window(_));
@@ -833,6 +852,11 @@ impl Dock {
         self.revealer.set_reveal_child(true);
     }
 
+    /// Whether an icon's menu is up. It hangs from the dock, so the dock stays shown under it.
+    fn menu_open(&self) -> bool {
+        self.items.borrow().first().is_some_and(menu_open)
+    }
+
     fn hide_soon(self: &Rc<Self>) {
         if !self.config.borrow().autohide {
             return;
@@ -844,7 +868,7 @@ impl Dock {
         let id = glib::timeout_add_local_once(HIDE_AFTER, move || {
             if let Some(dock) = dock.upgrade() {
                 dock.hide_timer.borrow_mut().take();
-                if dock.pointer.get().is_none() {
+                if dock.pointer.get().is_none() && !dock.menu_open() {
                     dock.revealer.set_reveal_child(false);
                     dock.update_input_region();
                 }
@@ -1001,6 +1025,17 @@ impl Dock {
             &self.region,
             pad,
         );
+    }
+}
+
+/// Whether the compositor has the pointer on the window's own surface; a menu is a surface of its own.
+fn pointer_on(window: &gtk::ApplicationWindow) -> bool {
+    let pointer = WidgetExt::display(window)
+        .default_seat()
+        .and_then(|seat| seat.pointer());
+    match (window.surface(), pointer) {
+        (Some(surface), Some(pointer)) => surface.device_position(&pointer).is_some(),
+        _ => false,
     }
 }
 
@@ -1451,13 +1486,17 @@ fn pointer_left(item: &gtk::Box) {
     }
 }
 
-/// Gives back the tooltips that were put away and are due (see [`hush_tooltips`]), on the dock `item` is in.
-fn return_tooltips(item: &gtk::Box) {
-    let menu_open = icons(item).any(|icon| {
+/// Whether a menu is open on any icon of the dock that `item` is one of.
+fn menu_open(item: &gtk::Box) -> bool {
+    icons(item).any(|icon| {
         std::iter::successors(icon.first_child(), |child| child.next_sibling())
             .any(|child| child.is::<gtk::Popover>() && child.is_visible())
-    });
-    if menu_open {
+    })
+}
+
+/// Gives back the tooltips that were put away and are due (see [`hush_tooltips`]), on the dock `item` is in.
+fn return_tooltips(item: &gtk::Box) {
+    if menu_open(item) {
         return;
     }
     for icon in icons(item).filter(|icon| icon.has_css_class(POINTER_LEFT)) {
