@@ -2015,6 +2015,64 @@ mod tests {
         assert!(tooltip.contains("color: @text;"), "{tooltip}");
     }
 
+    /// What needs real widgets. Run it in a private headless desktop (tests/look/session.sh) with `LOOK=frost`, never on
+    /// a desktop in use: `cargo test -p autark-dock --no-run`, then the test binary with `--ignored --exact
+    /// tests::the_menu_and_the_tooltip_on_a_display`.
+    #[test]
+    #[ignore = "opens windows: only in a private headless desktop"]
+    fn the_menu_and_the_tooltip_on_a_display() {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        assert!(runtime.starts_with("/tmp/lk."), "not a private desktop: {runtime}");
+        gtk::init().expect("a display to draw on");
+        load_css();
+        for class in [&["dock"][..], &["dock", "frost"]] {
+            the_lines_of_a_menu_start_together(class);
+        }
+    }
+
+    /// Lets GTK lay out what was just put on screen.
+    fn settle() {
+        let context = glib::MainContext::default();
+        for _ in 0..30 {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The words of the graphics card's line start where those of the menu's other lines do.
+    fn the_lines_of_a_menu_start_together(classes: &[&str]) {
+        let window = gtk::Window::builder()
+            .css_classes(classes.to_vec())
+            .build();
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.set_child(Some(&item));
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let popover = gtk::Popover::builder().child(&list).build();
+        popover.add_css_class("windows");
+        popover.set_parent(&item);
+        let plain = gtk::Button::with_label("Keep in Dock");
+        let card = card_button("Use the graphics card", card_line(true, false, true, None));
+        for button in [&plain, &card] {
+            button.add_css_class("flat");
+            list.append(button);
+        }
+        window.present();
+        popover.popup();
+        settle();
+        let start = |widget: &gtk::Widget| {
+            let bounds = widget.compute_bounds(&list).expect("laid out");
+            bounds.x()
+        };
+        let plain = plain.child().expect("a label");
+        let words = card
+            .child()
+            .and_then(|content| content.first_child()?.first_child())
+            .expect("the card's label");
+        assert_eq!(start(&plain), start(&words), "{classes:?}");
+        popover.unparent();
+        window.destroy();
+    }
+
     #[test]
     fn frosts_sheet_uses_tokens_and_lengths_that_exist() {
         use autark_common::theme::{Design, Palette, lengths};
