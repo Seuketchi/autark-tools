@@ -178,7 +178,7 @@ mkrepo() { # dir
   mkdir -p "$R/crates/autark-reclaim/data/reclaim.d"
   printf '[[entry]]\nid = "trash"\nkind = "trash"\nauto = true\n' > "$R/crates/autark-reclaim/data/reclaim.d/00-autark.toml"
   echo '<policyconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.netpolicy.policy"
-  mkdir -p "$R/crates/autark-hw/data"; cp "$ROOT/crates/autark-hw/data/70-autark-kbd-light.rules" "$R/crates/autark-hw/data/"
+  mkdir -p "$R/crates/autark-hw/data"; cp "$ROOT"/crates/autark-hw/data/*.rules "$R/crates/autark-hw/data/"
   mkdir -p "$R/plugins/autark-decor"
   echo "project('autark-decor', 'cpp')" > "$R/plugins/autark-decor/meson.build"
   echo '<wayfire/>' > "$R/plugins/autark-decor/autark-decor.xml"
@@ -803,9 +803,13 @@ lacks "root run: nothing restarted" "$(cat "$STUB_LOG/systemctl.log")" "restart"
 KBD=$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules
 check "root run: the keyboard light's udev rule is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw/data/70-autark-kbd-light.rules)" "$(cat "$KBD" 2> /dev/null)"
 check "root run: the udev rule is mode 644" 644 "$(stat -c %a "$KBD" 2> /dev/null)"
-# the keyboard is built in and cannot be plugged in again, so udev is told to look at it now
-check "root run: udev reads the rules and looks at the hidraw devices again" \
-  "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw" "$(cat "$STUB_LOG/udevadm.log")"
+PHONE=$RFS/usr/lib/udev/rules.d/70-autark-iphone-charge.rules
+check "root run: the iPhone charging udev rule is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw/data/70-autark-iphone-charge.rules)" "$(cat "$PHONE" 2> /dev/null)"
+check "root run: the charging rule is mode 644" 644 "$(stat -c %a "$PHONE" 2> /dev/null)"
+# the keyboard is built in and cannot be plugged in again, and a phone may already be plugged in: udev is told to look now
+check "root run: udev reads the rules, looks at the hidraw devices again and adds a plugged-in iPhone's supply again" \
+  "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw"$'\n'"udevadm trigger --action=add --subsystem-match=power_supply --sysname-match=apple_mfi_fastcharge*" \
+  "$(cat "$STUB_LOG/udevadm.log")"
 out=$(cd "$R" && AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT=$RFS ./install.sh --list)
 has "list: shows the root pieces" "$out" "root pieces: commit $SHA"
 has "list: and that they match" "$out" "ok       /usr/libexec/autark/autark-settings-helper"
@@ -837,6 +841,7 @@ out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
 check "root rollback: with the udev rule gone, udev reads the rules and looks at the hidraw devices again" \
   "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw" "$(cat "$STUB_LOG/udevadm.log")"
 has "root rollback: and says the access already given stays for now" "$out" "lasts until a reboot"
+has "root rollback: and that a plugged-in iPhone keeps charging fast for now" "$out" "until it is unplugged"
 has "root rollback of the first run: restores" "$out" "restored: /usr/libexec/autark-hw-helper"
 has "root rollback of the first run: leaves what changed since" "$out" "left alone (changed since): /usr/lib/systemd/system/autark-stats-power.service"
 check "root rollback: and it is still the changed file" "tampered" "$(cat "$RFS/usr/lib/systemd/system/autark-stats-power.service")"
@@ -845,6 +850,7 @@ check "root rollback: the old hw helper is back" "OLD hw helper" "$(cat "$RFS/us
 check "root rollback: the old unit is back" "OLD unit" "$(cat "$RFS/usr/lib/systemd/system/autark-hw-helper.service")"
 absent "root rollback: a file that was new is removed" "$RFS/usr/share/polkit-1/actions/org.autark.hardware.policy"
 absent "root rollback: and the keyboard light's udev rule" "$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules"
+absent "root rollback: and the iPhone charging rule" "$RFS/usr/lib/udev/rules.d/70-autark-iphone-charge.rules"
 for p in usr/share/xdg-desktop-portal/portals/autark.portal usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service \
   usr/lib/systemd/user/autark-files-picker.service usr/bin/autark-files-picker; do
   absent "root rollback: the file chooser goes whole: /$p" "$RFS/$p"
@@ -1018,7 +1024,7 @@ for f in "$ROOT"/crates/*/data/*; do
       | org.autark.Vpn1.conf | org.autark.vpn.policy) continue ;;                    # --root installs these
     autark-netpolicy.service | org.autark.NetPolicy1.conf | org.autark.netpolicy.policy | autark-app.nft) continue ;;   # netpolicy: --root (not enabled)
     autark-files-picker.service | org.freedesktop.impl.portal.desktop.autark.service) continue ;;   # the file chooser: --root, with its .portal
-    70-autark-kbd-light.rules) continue ;;                                           # the keyboard light's udev rule: --root
+    70-autark-kbd-light.rules | 70-autark-iphone-charge.rules) continue ;;           # the udev rules: --root
     install-helper.sh) continue ;;                                                   # run by hand, as root
   esac
   unclassified+=" $base"
@@ -1027,7 +1033,10 @@ check "this repo: every data file is installed, on the root list, or a known con
 # the keyboard light's udev rule: one line, for that one USB device, numbered before 73-seat-late.rules, which is what acts on uaccess
 check "this repo: the udev rule lets the seat's user reach the MS-1565 and nothing else" \
   'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="1601", TAG+="uaccess"' \
-  "$(grep -hv -e '^#' -e '^$' "$ROOT"/crates/autark-hw/data/*.rules 2> /dev/null)"
+  "$(grep -hv -e '^#' -e '^$' "$ROOT"/crates/autark-hw/data/70-autark-kbd-light.rules 2> /dev/null)"
+check "this repo: the udev rule starts an iPhone on fast charging, and does nothing else" \
+  'SUBSYSTEM=="power_supply", KERNEL=="apple_mfi_fastcharge*", ACTION=="add", ATTR{charge_type}="Fast"' \
+  "$(grep -hv -e '^#' -e '^$' "$ROOT"/crates/autark-hw/data/70-autark-iphone-charge.rules 2> /dev/null)"
 # what is planned for the user must not look like something root runs
 bad_units=
 for f in "$ROOT"/crates/*/data/*.service "$ROOT"/crates/*/data/*.timer; do
