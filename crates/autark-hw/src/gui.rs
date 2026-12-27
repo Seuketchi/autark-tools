@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use autark_common::slider::Slider;
 use autark_hw::controls::{self, Controls};
-use autark_hw::devices::Class;
 use autark_hw::doctor::{self, Finding, Machine, Status};
 use autark_hw::kbd_light::{self, Device, Direction, Effect, Hidraw, Rgb, Setting};
 use autark_hw::{aliases, devices, kernel_log};
@@ -664,39 +663,8 @@ impl Hardware {
         *self.controls.borrow_mut() = controls;
         self.refresh_live();
 
-        // Every device, by kind.
         clear(&self.list);
-        let mut shown: Option<Class> = None;
-        let mut group = card();
-        for finding in &shot.findings {
-            if shown != Some(finding.device.class) {
-                if shown.is_some() {
-                    self.list.append(&group);
-                }
-                shown = Some(finding.device.class);
-                group = card();
-                let title = gtk::Label::builder()
-                    .label(finding.device.class.label())
-                    .xalign(0.0)
-                    .build();
-                title.add_css_class("group");
-                group.append(&title);
-            }
-            let drivers = if finding.device.drivers.is_empty() {
-                "no driver".to_owned()
-            } else {
-                finding.device.drivers.join(", ")
-            };
-            let row = line(
-                &finding.device.title(),
-                &format!("{} · {drivers}", finding.device.id),
-                Some(status_chip(finding).upcast_ref()),
-            );
-            group.append(&row);
-        }
-        if shown.is_some() {
-            self.list.append(&group);
-        }
+        fill_devices(&self.list, &shot.findings, Path::new("/sys"));
     }
 
     /// The keyboard light's card, if its controller is here.
@@ -749,6 +717,72 @@ impl Hardware {
         }
         self.live.set_visible(self.live.first_child().is_some());
     }
+}
+
+/// What a device's row says under its name: its ID, what runs it and, for an iPhone set to it, that it charges fast.
+fn device_detail(device: &autark_hw::devices::Device, sys: &Path) -> String {
+    let drivers = if device.drivers.is_empty() {
+        "no driver".to_owned()
+    } else {
+        device.drivers.join(", ")
+    };
+    let mut detail = format!("{} · {drivers}", device.id);
+    if controls::fast_charging(sys, &device.path) {
+        detail.push_str(" · Fast charging");
+    }
+    detail
+}
+
+/// Every device, a card for each kind, with the parts that need no driver folded into one line at the card's end.
+/// `findings` come sorted by kind.
+fn fill_devices(list: &gtk::Box, findings: &[Finding], sys: &Path) {
+    for kind in findings.chunk_by(|a, b| a.device.class == b.device.class) {
+        let group = card();
+        let title = gtk::Label::builder()
+            .label(kind[0].device.class.label())
+            .xalign(0.0)
+            .build();
+        title.add_css_class("group");
+        group.append(&title);
+        let (idle, shown): (Vec<&Finding>, Vec<&Finding>) = kind
+            .iter()
+            .partition(|finding| finding.status == Status::Quiet && !finding.is_problem());
+        for finding in shown {
+            group.append(&device_row(finding, sys));
+        }
+        if !idle.is_empty() {
+            group.append(&fold(&idle, sys));
+        }
+        list.append(&group);
+    }
+}
+
+/// The parts that need no driver: one line, which opens on a click to their rows.
+fn fold(idle: &[&Finding], sys: &Path) -> gtk::Expander {
+    let count = idle.len();
+    let title = gtk::Label::new(Some(&if count == 1 {
+        "1 part needs no driver".to_owned()
+    } else {
+        format!("{count} parts need no driver")
+    }));
+    title.add_css_class("detail");
+    let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    for finding in idle {
+        rows.append(&device_row(finding, sys));
+    }
+    let fold = gtk::Expander::new(None);
+    fold.set_label_widget(Some(&title));
+    fold.set_child(Some(&rows));
+    fold.add_css_class("fold");
+    fold
+}
+
+fn device_row(finding: &Finding, sys: &Path) -> gtk::Box {
+    line(
+        &finding.device.title(),
+        &device_detail(&finding.device, sys),
+        Some(status_chip(finding).upcast_ref()),
+    )
 }
 
 /// A slider that sets a backlight or LED as you drag, and says where it is.
@@ -808,7 +842,7 @@ mod tests {
 
     use autark_hw::kbd_light::{self, Device, Hidraw, Report, Setting};
 
-    use super::{no_backlight_note, plain_choice, radio_words, set_keyboard};
+    use super::{device_detail, no_backlight_note, plain_choice, radio_words, set_keyboard};
 
     /// The header's left inset in Frost is 16 px, as Files' and Notes' are: the shared header's 8 px put the title
     /// further left than theirs.
@@ -870,6 +904,34 @@ mod tests {
         assert!(!keyboard.0.is_empty());
         assert_eq!(kbd_light::load(&file), Some(setting));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_iphones_row_says_it_charges_fast() {
+        let sys = std::env::temp_dir().join(format!("autark-hw-row-{}", std::process::id()));
+        let supply = sys.join("devices/usb1/1-5/power_supply/apple_mfi_fastcharge_1-10");
+        std::fs::create_dir_all(&supply).unwrap();
+        std::fs::write(supply.join("charge_type"), "Fast\n").unwrap();
+        let mut phone = autark_hw::devices::Device {
+            path: "/devices/usb1/1-5".into(),
+            bus: autark_hw::devices::Bus::Usb,
+            address: "1-5".into(),
+            id: "05ac:12a8".into(),
+            vendor: String::new(),
+            model: String::new(),
+            class: autark_hw::devices::Class::Audio,
+            drivers: vec!["apple-mfi-fastcharge".into()],
+            modaliases: Vec::new(),
+        };
+        assert_eq!(
+            device_detail(&phone, &sys),
+            "05ac:12a8 · apple-mfi-fastcharge · Fast charging"
+        );
+        std::fs::write(supply.join("charge_type"), "Trickle\n").unwrap();
+        assert_eq!(device_detail(&phone, &sys), "05ac:12a8 · apple-mfi-fastcharge");
+        phone.drivers.clear();
+        assert_eq!(device_detail(&phone, &sys), "05ac:12a8 · no driver");
+        std::fs::remove_dir_all(&sys).unwrap();
     }
 
     #[test]
@@ -1395,6 +1457,91 @@ mod keyboard {
         assert!(row(&card, "Wave direction").is_visible());
         assert!(all::<gtk::Switch>(card.upcast_ref())[0].is_active());
         assert_eq!(shown(&card), [Rgb(1, 2, 3); 4]);
+    }
+}
+
+/// The list of every device. Needs a display (tests/look/session.sh) and to be run by name (`--ignored folded`).
+#[cfg(test)]
+mod folded {
+    use autark_hw::devices::{Bus, Class, Device};
+
+    use super::*;
+
+    fn all<T: IsA<gtk::Widget>>(root: &gtk::Widget) -> Vec<T> {
+        let mut found = Vec::new();
+        if let Some(widget) = root.downcast_ref::<T>() {
+            found.push(widget.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(all::<T>(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    fn names(root: &impl IsA<gtk::Widget>) -> Vec<String> {
+        all::<gtk::Label>(root.upcast_ref())
+            .into_iter()
+            .filter(|label| label.has_css_class("name"))
+            .map(|label| label.label().to_string())
+            .collect()
+    }
+
+    fn part(model: &str, class: Class, status: Status) -> Finding {
+        Finding {
+            device: Device {
+                path: String::new(),
+                bus: Bus::Pci,
+                address: model.to_owned(),
+                id: "8086:0000".into(),
+                vendor: String::new(),
+                model: model.to_owned(),
+                class,
+                drivers: Vec::new(),
+                modaliases: Vec::new(),
+            },
+            status,
+            missing_firmware: Vec::new(),
+            unsupported: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn parts_that_need_no_driver_are_folded_into_one_line_at_the_end() {
+        gtk::init().unwrap();
+        let mut wants = part("Firmware", Class::Other, Status::Quiet);
+        wants.missing_firmware = vec!["x.bin".into()];
+        let findings = [
+            part("LPC", Class::Bridge, Status::Quiet),
+            part("Hub", Class::Bridge, Status::Working),
+            part("eSPI", Class::Bridge, Status::Quiet),
+            part("GNA", Class::Other, Status::Quiet),
+            wants,
+        ];
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        fill_devices(&list, &findings, Path::new("/nonexistent-sys"));
+        let folds = all::<gtk::Expander>(list.upcast_ref());
+        let titles: Vec<String> = folds
+            .iter()
+            .filter_map(|fold| Some(fold.label()?.to_string()))
+            .collect();
+        assert_eq!(titles, ["2 parts need no driver", "1 part needs no driver"]);
+        for (fold, inside) in folds.iter().zip([vec!["LPC", "eSPI"], vec!["GNA"]]) {
+            assert!(!fold.is_expanded());
+            // At the end of its card.
+            assert!(fold.next_sibling().is_none());
+            fold.set_expanded(true);
+            assert_eq!(names(&fold.child().unwrap()), inside);
+        }
+        // What isn't folded: the part a driver runs, and the one with something to say.
+        let outside: Vec<String> = all::<gtk::Box>(list.upcast_ref())
+            .into_iter()
+            .filter(|row| row.has_css_class("line") && row.ancestor(gtk::Expander::static_type()).is_none())
+            .flat_map(|row| names(&row))
+            .collect();
+        assert_eq!(outside, ["Hub", "Firmware"]);
     }
 }
 
