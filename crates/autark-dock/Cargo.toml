@@ -8,7 +8,16 @@ publish = false
 
 [dependencies]
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["toplevels", "watch", "style", "launch"] }
+# `wayland_crate`: the dock's surface as wayland-client's, for the place each window minimises to (see `aim`).
+gdk-wayland = { version = "0.11.5", package = "gdk4-wayland", features = ["wayland_crate"] }
+glib-unix = "0.22"
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
 gtk4-layer-shell = "0.8.1"
 serde = { version = "1.0.229", features = ["derive"] }
 toml_edit = "0.25"
+# `dlopen`: `wayland_crate` brings libwayland-client in, for every tool built along with the dock. Linked, it can come before
+# gtk4-layer-shell, which then does nothing, and the bar and the launcher open as plain windows
+# (tests/look/test_layer_surfaces.sh). Loaded while running, it can't.
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

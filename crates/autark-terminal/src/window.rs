@@ -19,7 +19,10 @@ use crate::pane::Pane;
 use crate::split::{Axis, Splits};
 use crate::status::{self, Status};
 use crate::tabs::Tabs;
-use crate::{check, colors, tab};
+use crate::{check, clip, colors, tab};
+
+/// How long a word on a paste or copy that didn't happen stays up.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// What a yes to the question closes.
 enum Closing {
@@ -39,6 +42,10 @@ pub struct Window {
     status: Rc<Status>,
     warning: gtk::Revealer,
     warning_text: gtk::Label,
+    /// A word on a paste or copy that didn't happen, gone after a while.
+    notice: gtk::Revealer,
+    notice_text: gtk::Label,
+    notice_timer: Rc<RefCell<Option<glib::SourceId>>>,
     /// The paste waiting for a yes, with the terminal it was meant for.
     held: RefCell<Option<(Terminal, String)>>,
     zoom: Cell<f64>,
@@ -82,11 +89,28 @@ impl Window {
             ))
             .build();
 
+        let notice_text = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .build();
+        let notice_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        notice_row.add_css_class("paste-notice");
+        notice_row.append(&notice_text);
+        let notice = gtk::Revealer::builder()
+            .child(&notice_row)
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(autark_common::motion::millis(
+                autark_common::motion::STANDARD,
+            ))
+            .build();
+
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // Its bottom corners are the window's (terminal.css): what is painted in it stays inside them.
         column.add_css_class("terminal-column");
         column.set_overflow(gtk::Overflow::Hidden);
         column.append(&warning);
+        column.append(&notice);
         column.append(&framed(&notebook));
         let status = Status::new();
         column.append(&status.bar);
@@ -162,6 +186,9 @@ impl Window {
             status,
             warning,
             warning_text,
+            notice,
+            notice_text,
+            notice_timer: Rc::default(),
             held: RefCell::default(),
             zoom: Cell::new(1.0),
             link: RefCell::default(),
@@ -343,11 +370,7 @@ impl Window {
             action.connect_activate(move |_, _| act(&this));
             self.window.add_action(&action);
         };
-        add("copy", |this| {
-            if let Some(terminal) = this.current() {
-                terminal.copy_clipboard_format(vte::Format::Text);
-            }
-        });
+        add("copy", |this| this.copy());
         add("paste", |this| this.paste(false));
         add("select-all", |this| {
             if let Some(terminal) = this.current() {
@@ -617,9 +640,14 @@ impl Window {
         } else {
             terminal.clipboard()
         };
-        source.read_text_async(None::<&gio::Cancellable>, move |result| {
-            let Ok(Some(text)) = result else { return };
-            let text = text.to_string();
+        clip::read(&source, move |result| {
+            let text = match result {
+                Ok(text) => text,
+                Err(clip::Unpastable::Empty) if selection => {
+                    return this.say("Nothing to paste: nothing is selected.");
+                }
+                Err(why) => return this.say(&why.say()),
+            };
             if !check::runs_itself(&text) {
                 terminal.paste_text(&text);
                 return;
@@ -635,6 +663,44 @@ impl Window {
                 None => terminal.paste_text(&text),
             }
         });
+    }
+
+    /// Ctrl+Shift+C and the menu's Copy: the selection to the clipboard. VTE drops a selection when what is under it
+    /// changes (a program redraws), and a program that takes the mouse gets the drag: either way there is nothing to
+    /// copy, which is said rather than nothing done.
+    fn copy(&self) {
+        let Some(terminal) = self.current() else {
+            return;
+        };
+        let selected = terminal
+            .text_selected(vte::Format::Text)
+            .is_some_and(|text| !text.is_empty());
+        if selected {
+            terminal.copy_clipboard_format(vte::Format::Text);
+        } else {
+            self.say(
+                "Nothing selected to copy. Where a program uses the mouse, hold Shift to select.",
+            );
+        }
+    }
+
+    /// Says `text` above the terminals for a few seconds.
+    fn say(&self, text: &str) {
+        self.notice_text.set_label(text);
+        self.notice.set_reveal_child(true);
+        if let Some(timer) = self.notice_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let notice = self.notice.downgrade();
+        let timer = self.notice_timer.clone();
+        *self.notice_timer.borrow_mut() =
+            Some(glib::timeout_add_local_once(NOTICE_FOR, move || {
+                // It has fired: nothing is left to remove.
+                timer.borrow_mut().take();
+                if let Some(notice) = notice.upgrade() {
+                    notice.set_reveal_child(false);
+                }
+            }));
     }
 
     fn paste_held(&self) {
@@ -692,11 +758,7 @@ impl Window {
                         .present();
                 }
             }
-            Action::Copy => {
-                if let Some(terminal) = self.current() {
-                    terminal.copy_clipboard_format(vte::Format::Text);
-                }
-            }
+            Action::Copy => self.copy(),
             Action::Paste => self.paste(false),
             Action::PasteSelection => self.paste(true),
             Action::Search => self.open_find(),
@@ -2226,5 +2288,260 @@ pub(crate) mod tests {
         window.closing.set(true);
         window.window.close();
         std::fs::remove_dir_all(folder).expect("tidied");
+    }
+
+    /// A copy of `data` as the one type `mime`, held by another program (wl-copy) until it is killed.
+    fn offer(window: &Window, mime: &str, data: &[u8]) -> std::process::Child {
+        use std::io::Write;
+        let mut child = std::process::Command::new("wl-copy")
+            .args(["--foreground", "--type", mime])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("wl-copy");
+        child
+            .stdin
+            .take()
+            .expect("its stdin")
+            .write_all(data)
+            .expect("the copy");
+        let clipboard = window.window.clipboard();
+        until(mime, || clipboard.formats().contain_mime_type(mime));
+        child
+    }
+
+    /// A window whose one pane runs `cat`, which shows what is pasted as it is.
+    fn catting() -> Rc<Window> {
+        let home = std::env::var("HOME").expect("HOME");
+        assert!(
+            home.starts_with("/tmp/lk."),
+            "this sets the clipboard: run it only in the sealed session, not with HOME={home}"
+        );
+        let window = Window::new(&app(), None, Some(&["cat".to_owned()]));
+        window.window.present();
+        let terminal = window.current().expect("a pane");
+        until("cat starts", || {
+            tab::running(&terminal).as_deref() == Some("cat")
+        });
+        until("the window has the keyboard", || window.window.is_active());
+        window
+    }
+
+    fn screen(window: &Window) -> String {
+        window
+            .current()
+            .and_then(|terminal| terminal.text_format(vte::Format::Text))
+            .map(|text| text.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Pastes what `mime` holds and says what the screen shows after.
+    fn pasted(window: &Rc<Window>, mime: &str, data: &[u8]) -> String {
+        let mut source = offer(window, mime, data);
+        window.act(Action::Paste);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) && screen(window).trim().is_empty() {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settled();
+        let _ = source.kill();
+        let _ = source.wait();
+        let text = screen(window);
+        // Ctrl+U: cat's line is had back empty for the next one.
+        if let Some(terminal) = window.current() {
+            terminal.feed_child(b"\x15");
+            terminal.reset(true, true);
+        }
+        settled();
+        text.trim().to_owned()
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/terminal-paste.sh)"]
+    fn clipboard_text_in_any_text_type_pastes() {
+        let window = catting();
+        let mut missed = Vec::new();
+        for (n, mime) in [
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+            "TEXT",
+            "text/plain;charset=UTF-8",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = format!("pasted-{n}");
+            let got = pasted(&window, mime, text.as_bytes());
+            if !got.contains(&text) {
+                missed.push(format!("{mime}: {got:?}"));
+            }
+        }
+        window.closing.set(true);
+        window.window.close();
+        assert!(missed.is_empty(), "nothing pasted from {missed:#?}");
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/terminal-paste.sh)"]
+    fn clipboard_files_paste_as_their_paths_quoted() {
+        let window = catting();
+        let got = pasted(
+            &window,
+            "text/uri-list",
+            b"# a comment\r\nfile:///tmp/a%20b\r\nfile:///tmp/it's\r\nfile:///tmp/plain\r\n",
+        );
+        window.closing.set(true);
+        window.window.close();
+        assert_eq!(got, r#"'/tmp/a b' '/tmp/it'\''s' /tmp/plain"#);
+    }
+
+    /// Presses `key` in the sealed session's compositor, as the user would (tests/look/wf.py).
+    fn press(key: &str) {
+        let wf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/look/wf.py");
+        let status = std::process::Command::new("python3")
+            .arg("-I")
+            .arg(wf)
+            .args(["key", key])
+            .status()
+            .expect("wf.py");
+        assert!(status.success(), "wf.py key {key}");
+        settled();
+    }
+
+    /// What another program gets when it pastes, given 3 s.
+    fn read_from_outside() -> String {
+        let child = std::process::Command::new("timeout")
+            .args(["3", "wl-paste", "--no-newline"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("wl-paste");
+        let child = RefCell::new(Some(child));
+        let done = RefCell::new(None);
+        until("wl-paste ends", || {
+            let mut slot = child.borrow_mut();
+            if let Some(running) = slot.as_mut()
+                && running.try_wait().expect("waited").is_some()
+            {
+                *done.borrow_mut() = slot.take();
+            }
+            slot.is_none()
+        });
+        let output = done
+            .take()
+            .expect("ended")
+            .wait_with_output()
+            .expect("its output");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/terminal-paste.sh)"]
+    fn clipboard_copy_outlives_the_pane_it_was_made_in() {
+        let window = catting();
+        window.act(Action::Split(Axis::Across));
+        let pane = window.current().expect("a second pane");
+        until("its shell starts", || tab::groups(&pane).is_some());
+        pane.feed_child(b"echo copied-here\n");
+        until("the echo", || screen(&window).contains("\ncopied-here"));
+        // A key of the user's, as with Ctrl+Shift+C: Wayland takes a copy only from the app the last input went to.
+        press("KEY_LEFTSHIFT");
+        pane.select_all();
+        window.act(Action::Copy);
+        settled();
+        assert!(
+            read_from_outside().contains("copied-here"),
+            "not even before the pane closed"
+        );
+        window.close_pane(&pane);
+        settled();
+        let got = read_from_outside();
+        window.closing.set(true);
+        window.window.close();
+        assert!(
+            got.contains("copied-here"),
+            "after the pane closed, the clipboard held {got:?}"
+        );
+    }
+
+    /// What the window says about a paste or copy that didn't happen, while it says it.
+    fn notice(window: &Window) -> Option<String> {
+        window
+            .notice
+            .reveals_child()
+            .then(|| window.notice_text.label().to_string())
+    }
+
+    /// Pastes from a clipboard that can give nothing to paste, and says what the window said; the screen stays empty.
+    fn refused(window: &Rc<Window>) -> String {
+        window.act(Action::Paste);
+        let start = Instant::now();
+        while start.elapsed() < clip::ANSWER_WITHIN + Duration::from_secs(2)
+            && notice(window).is_none()
+        {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settled();
+        assert_eq!(screen(window).trim(), "", "something was pasted");
+        let said = notice(window).unwrap_or_default();
+        window.notice.set_reveal_child(false);
+        said
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display: run in the sealed session (tests/look/terminal-paste.sh)"]
+    fn clipboard_what_cannot_paste_says_why() {
+        let window = catting();
+
+        let mut picture = offer(&window, "image/png", b"\x89PNG\r\n");
+        let said = refused(&window);
+        let _ = (picture.kill(), picture.wait());
+        assert!(said.contains("picture"), "{said:?}");
+
+        // An app that never hands its copy over (stopped, here).
+        let mut stuck = offer(&window, "text/plain;charset=utf-8", b"never");
+        let stopped = std::process::Command::new("kill")
+            .args(["-STOP", &stuck.id().to_string()])
+            .status()
+            .expect("kill");
+        assert!(stopped.success());
+        let said = refused(&window);
+        let _ = (stuck.kill(), stuck.wait());
+        assert!(said.contains("didn't hand it over"), "{said:?}");
+
+        // Emptied, as when the app that copied has closed.
+        let cleared = std::process::Command::new("wl-copy")
+            .arg("--clear")
+            .status()
+            .expect("wl-copy --clear");
+        assert!(cleared.success());
+        let clipboard = window.window.clipboard();
+        until("the clipboard empties", || {
+            clipboard.formats().mime_types().is_empty()
+        });
+        let said = refused(&window);
+        assert!(said.contains("empty"), "{said:?}");
+
+        // And after all that, a paste that can happen does.
+        assert!(pasted(&window, "text/plain;charset=utf-8", b"fine-after").contains("fine-after"));
+
+        // GNOME's list of copied files by itself.
+        let got = pasted(
+            &window,
+            "x-special/gnome-copied-files",
+            b"copy\nfile:///tmp/x%20y",
+        );
+        assert_eq!(got, "'/tmp/x y'");
+
+        // A copy with nothing selected says so.
+        window.current().expect("a pane").unselect_all();
+        window.act(Action::Copy);
+        let said = notice(&window).unwrap_or_default();
+        window.closing.set(true);
+        window.window.close();
+        assert!(said.contains("Nothing selected"), "{said:?}");
     }
 }
