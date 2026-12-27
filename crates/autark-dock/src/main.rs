@@ -1,6 +1,7 @@
 //! Dock with magnification and running-app indicators, at the bottom or either side of the screen, shown
 //! always or only when the pointer reaches its edge. `dock.toml` is watched, so Settings' changes apply at once.
 
+mod aim;
 mod config;
 mod speak;
 
@@ -12,9 +13,11 @@ use std::time::Duration;
 use autark_common::graphics::{self, Change as Switch, Choices};
 use autark_common::motion::{self, Drive, SPRING_FOLLOW, SPRING_SETTLE, Spring, SpringValue};
 use autark_common::toplevels::{self, Toplevels, Window};
+use gdk_wayland::prelude::*;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use wayland_client::protocol::wl_output::WlOutput;
 
 use config::Position;
 
@@ -75,6 +78,8 @@ struct Dock {
     /// The open windows as last reported, to rebuild from when the config changes.
     windows: RefCell<Vec<Window>>,
     toplevels: RefCell<Option<Toplevels>>,
+    /// Tells the compositor where each window goes when it is minimised (see [`Dock::aim`]).
+    aim: RefCell<Option<Rc<aim::Aim>>>,
     /// The pointer in the window while it's over the dock.
     pointer: Cell<Option<(f64, f64)>>,
     /// The desktop file of each app id seen, `None` when it had none; the misses are forgotten when the number of
@@ -133,6 +138,7 @@ fn start(app: &gtk::Application) {
         apps: RefCell::default(),
         windows: RefCell::default(),
         toplevels: RefCell::default(),
+        aim: RefCell::default(),
         pointer: Cell::new(None),
         desktop_ids: RefCell::default(),
         installed_count: Cell::new(0),
@@ -190,14 +196,33 @@ fn start(app: &gtk::Application) {
             let Some(surface) = window.surface() else {
                 return;
             };
-            let (dock, size) = (dock.clone(), Cell::new((0, 0)));
-            surface.connect_layout(move |_, width, height| {
-                if size.replace((width, height)) != (width, height)
-                    && let Some(dock) = dock.upgrade()
-                {
-                    dock.update_input_region();
+            surface.connect_layout({
+                let (dock, size) = (dock.clone(), Cell::new((0, 0)));
+                move |_, width, height| {
+                    if size.replace((width, height)) != (width, height)
+                        && let Some(dock) = dock.upgrade()
+                    {
+                        dock.update_input_region();
+                    }
                 }
             });
+            surface.connect_enter_monitor({
+                let dock = dock.clone();
+                move |_, _| {
+                    if let Some(dock) = dock.upgrade() {
+                        dock.aim(true);
+                    }
+                }
+            });
+            // Whatever moved the icons drew a frame, and by its end they are laid out.
+            if let Some(clock) = window.frame_clock() {
+                let dock = dock.clone();
+                clock.connect_after_paint(move |_| {
+                    if let Some(dock) = dock.upgrade() {
+                        dock.aim(false);
+                    }
+                });
+            }
         }
     });
 
@@ -264,6 +289,7 @@ fn start(app: &gtk::Application) {
             }
             *dock.windows.borrow_mut() = windows.to_vec();
             dock.update();
+            dock.aim(true);
         }
     }) {
         Ok(toplevels) => *dock.toplevels.borrow_mut() = Some(toplevels),
@@ -272,6 +298,12 @@ fn start(app: &gtk::Application) {
             dock.update();
         }
     }
+    let watched = Rc::downgrade(&dock);
+    *dock.aim.borrow_mut() = aim::Aim::new(&WidgetExt::display(&dock.window), move || {
+        if let Some(dock) = watched.upgrade() {
+            dock.aim(false);
+        }
+    });
     dock.window.present();
     // Everything else holds the dock weakly; it lives as long as the program.
     DOCK.set(Some(dock));
@@ -1012,6 +1044,68 @@ impl Dock {
         !launching.is_empty()
     }
 
+    /// Tells the compositor where each window goes when it is minimised and comes from when it is restored: its app's
+    /// icon, where it is while the dock is shown, or the middle of the dock's edge for one with no icon here. `again`:
+    /// also the windows whose icon has not moved (see [`aim::Aim::point`]).
+    fn aim(&self, again: bool) {
+        // Not on every frame of the magnification: the icons are pointed at once they have settled.
+        if self.moving.get() {
+            return;
+        }
+        let (aim, surface) = (self.aim.borrow(), self.window.surface());
+        let (Some(aim), Some(surface)) = (&*aim, surface) else {
+            return;
+        };
+        // GTK doesn't lay out what a hidden dock doesn't show: icons made since it hid, or all of them if it started so.
+        if !self.panel.is_mapped() {
+            let (_, width, ..) = self.panel.measure(gtk::Orientation::Horizontal, -1);
+            let (_, height, ..) = self.panel.measure(gtk::Orientation::Vertical, width);
+            self.panel.allocate(width, height, -1, None);
+        }
+        let window = (surface.width(), surface.height());
+        let Some(shelf) = bounds(&self.panel, &self.panel).filter(|_| window.0 > 0) else {
+            return;
+        };
+        let Some(wl_surface) = surface
+            .downcast_ref::<gdk_wayland::WaylandSurface>()
+            .and_then(|surface| surface.wl_surface())
+        else {
+            return;
+        };
+        let display = WidgetExt::display(&self.window);
+        let ours = display.monitor_at_surface(&surface);
+        let config = self.config.borrow();
+        let (apps, icons) = (self.apps.borrow(), self.icons.borrow());
+        aim.point(&wl_surface, again, |app_id, outputs| {
+            let size = |monitor: &gdk::Monitor| {
+                let geometry = monitor.geometry();
+                (geometry.width(), geometry.height())
+            };
+            let ours = ours.as_ref()?;
+            let away = monitor_away(&display, ours, outputs);
+            let icon = apps
+                .iter()
+                .position(|app| app.windows.iter().any(|window| window.app_id == app_id))
+                .and_then(|index| icons.get(index));
+            match (away, icon) {
+                // Made again and not laid out yet: the frame that does it comes here too.
+                (None, Some(icon)) => bounds(icon, &self.panel)
+                    .map(|icon| aim::slot(config.position, window, shelf, icon)),
+                (away, _) => {
+                    let theirs = away.as_ref().unwrap_or(ours);
+                    let (ours, theirs) = (size(ours), size(theirs));
+                    Some(aim::edge(
+                        config.position,
+                        window,
+                        ours,
+                        theirs,
+                        config.size,
+                    ))
+                }
+            }
+        });
+    }
+
     fn update_input_region(&self) {
         let pad = if self.moving.get() {
             self.config.borrow().size
@@ -1026,6 +1120,42 @@ impl Dock {
             pad,
         );
     }
+}
+
+/// Where `widget` is laid out, measured from `from`. None before it has been.
+fn bounds(widget: &impl IsA<gtk::Widget>, from: &gtk::Box) -> Option<aim::Rect> {
+    let bounds = widget.compute_bounds(from)?;
+    let round = |value: f32| value.round() as i32;
+    (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| {
+        (
+            round(bounds.x()),
+            round(bounds.y()),
+            round(bounds.width()),
+            round(bounds.height()),
+        )
+    })
+}
+
+/// The monitor a window on `outputs` is on, unless that is `ours`, the dock's.
+fn monitor_away(
+    display: &gdk::Display,
+    ours: &gdk::Monitor,
+    outputs: &[WlOutput],
+) -> Option<gdk::Monitor> {
+    let is_on = |monitor: &gdk::Monitor| {
+        monitor
+            .downcast_ref::<gdk_wayland::WaylandMonitor>()
+            .and_then(|monitor| monitor.wl_output())
+            .is_some_and(|output| outputs.contains(&output))
+    };
+    if is_on(ours) {
+        return None;
+    }
+    display
+        .monitors()
+        .iter::<gdk::Monitor>()
+        .flatten()
+        .find(is_on)
 }
 
 /// Whether the compositor has the pointer on the window's own surface; a menu is a surface of its own.
