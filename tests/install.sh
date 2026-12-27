@@ -825,12 +825,18 @@ export STUB_VER=8; out=$(runroot); rc=$?
 check "root run over the kept build folder: exits 0" 0 "$rc"
 check "root run over the kept build folder: installs this build, not the last one" "$(printf '\177ELF autark-settings-helper v8')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
 check "root run over the kept build folder: the plugin too" "$(printf '\177ELF libautark-decor.so v8')" "$(cat "$RFS/usr/lib/wayfire/libautark-decor.so")"
+: > "$STUB_LOG/udevadm.log"
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" 2>&1); rc=$?
 check "root rollback: exits 0" 0 "$rc"
 has "root rollback: names the run" "$out" "rolled back"
+check "root rollback: a run that changed no udev rule leaves udev alone" "" "$(cat "$STUB_LOG/udevadm.log")"
 check "root rollback.sh (newest run): the v7 helper is back" "$(printf '\177ELF autark-settings-helper v7')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
 echo tampered > "$RFS/usr/lib/systemd/system/autark-stats-power.service"
+: > "$STUB_LOG/udevadm.log"
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
+check "root rollback: with the udev rule gone, udev reads the rules and looks at the hidraw devices again" \
+  "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw" "$(cat "$STUB_LOG/udevadm.log")"
+has "root rollback: and says the access already given stays for now" "$out" "lasts until a reboot"
 has "root rollback of the first run: restores" "$out" "restored: /usr/libexec/autark-hw-helper"
 has "root rollback of the first run: leaves what changed since" "$out" "left alone (changed since): /usr/lib/systemd/system/autark-stats-power.service"
 check "root rollback: and it is still the changed file" "tampered" "$(cat "$RFS/usr/lib/systemd/system/autark-stats-power.service")"
