@@ -1,6 +1,7 @@
 //! The Hardware window: what needs attention first, then the laptop's controls and gauges, then every device.
 
 use std::cell::{Cell, RefCell};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -10,7 +11,7 @@ use autark_common::slider::Slider;
 use autark_hw::controls::{self, Controls};
 use autark_hw::devices::Class;
 use autark_hw::doctor::{self, Finding, Machine, Status};
-use autark_hw::kbd_light::{self, Direction, Effect, Hidraw, Rgb, Setting};
+use autark_hw::kbd_light::{self, Device, Direction, Effect, Hidraw, Rgb, Setting};
 use autark_hw::{aliases, devices, kernel_log};
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
@@ -624,7 +625,7 @@ impl Hardware {
             }
         }
 
-        self.show_keyboard(keyboard);
+        self.show_keyboard(keyboard.is_some());
 
         // Radios.
         clear(&self.radios);
@@ -698,19 +699,22 @@ impl Hardware {
         }
     }
 
-    /// The keyboard light's card, if its controller's hidraw node is here.
-    fn show_keyboard(self: &Rc<Self>, node: Option<PathBuf>) {
+    /// The keyboard light's card, if its controller is here.
+    fn show_keyboard(self: &Rc<Self>, present: bool) {
         clear(&self.keyboard);
-        self.keyboard.set_visible(node.is_some());
-        let Some(node) = node else { return };
+        self.keyboard.set_visible(present);
+        if !present {
+            return;
+        }
         self.keyboard.append(&heading("Keyboard light"));
         let me = Rc::downgrade(self);
+        let find = || kbd_light::find(Path::new("/sys"), Path::new("/dev"));
         self.keyboard.append(&keyboard_for(
-            node,
+            find,
             kbd_light::config_path(),
-            move |error| {
+            move |outcome| {
                 if let Some(me) = me.upgrade() {
-                    me.say(error);
+                    report(&me.message, outcome);
                 }
             },
         ));
@@ -799,6 +803,11 @@ pub fn run() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use autark_hw::kbd_light::{self, Device, Hidraw, Report, Setting};
+
     use super::{no_backlight_note, plain_choice, radio_words, set_keyboard};
 
     /// The header's left inset in Frost is 16 px, as Files' and Notes' are: the shared header's 8 px put the title
@@ -813,19 +822,53 @@ mod tests {
         assert!(body.contains("padding-left: var(--space-4);"), "{body}");
     }
 
+    /// A keyboard that takes everything, and keeps it.
+    #[derive(Default)]
+    struct Taken(Vec<Report>);
+
+    impl Device for Taken {
+        fn send_feature(&mut self, report: &Report) -> io::Result<()> {
+            self.0.push(*report);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn a_choice_the_keyboard_did_not_take_is_said_and_not_remembered() {
-        // A plain file stands in for the hidraw node: the kernel refuses it the report.
+    fn a_choice_is_remembered_only_if_the_keyboard_took_it() {
         let dir = std::env::temp_dir().join(format!("autark-hw-set-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (node, file) = (dir.join("hidraw0"), dir.join("keyboard-light.toml"));
         std::fs::write(&node, "").unwrap();
-        let said = set_keyboard(&node, Some(&file), &Default::default()).unwrap_err();
+        let setting = Setting::default();
+        let mut keyboard = Taken::default();
+
+        // The controller has gone.
+        let said = set_keyboard(None, |_| Ok(&mut keyboard), Some(&file), &setting).unwrap_err();
+        assert!(said.contains("isn’t there"), "{said}");
+        // A node that isn't it: the real opener asks a plain file who it is, and it can't say.
+        let said = set_keyboard(Some(node), Hidraw::open, Some(&file), &setting).unwrap_err();
         assert!(
             said.starts_with("Couldn’t set the keyboard light: "),
             "{said}"
         );
-        assert!(!file.exists());
+        assert!(!file.exists() && keyboard.0.is_empty());
+
+        // The node found is the one opened.
+        let mut opened = None;
+        let found = PathBuf::from("/somewhere/hidraw5");
+        set_keyboard(
+            Some(found.clone()),
+            |node| {
+                opened = Some(node.to_owned());
+                Ok(&mut keyboard)
+            },
+            Some(&file),
+            &setting,
+        )
+        .unwrap();
+        assert_eq!(opened, Some(found));
+        assert!(!keyboard.0.is_empty());
+        assert_eq!(kbd_light::load(&file), Some(setting));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1072,11 +1115,16 @@ fn keyboard_card(saved: Option<Setting>, send: impl Fn(&Setting) + 'static) -> g
     card
 }
 
-/// What stands under the keyboard light's heading: the card, or why this user has none yet. `failed` is told what went
-/// wrong with a pick.
-fn keyboard_for(node: PathBuf, file: Option<PathBuf>, failed: impl Fn(&str) + 'static) -> gtk::Box {
+/// What stands under the keyboard light's heading: the card, or why this user has none yet. `find` says where the
+/// controller's node is, and is asked again for each pick, as the number can move while the window is open. `done` is
+/// told how each pick went.
+fn keyboard_for(
+    find: impl Fn() -> Option<PathBuf> + 'static,
+    file: Option<PathBuf>,
+    done: impl Fn(Result<(), String>) + 'static,
+) -> gtk::Box {
     // Opening it sends nothing; it only says whether the udev rule has let this user in.
-    if !controls::writable(&node) {
+    if find().is_some_and(|node| !controls::writable(&node)) {
         let card = card();
         card.append(&line(
             "Not allowed yet",
@@ -1087,10 +1135,19 @@ fn keyboard_for(node: PathBuf, file: Option<PathBuf>, failed: impl Fn(&str) + 's
     }
     let saved = file.as_deref().and_then(kbd_light::load);
     keyboard_card(saved, move |setting| {
-        if let Err(error) = set_keyboard(&node, file.as_deref(), setting) {
-            failed(&error);
-        }
+        done(set_keyboard(find(), Hidraw::open, file.as_deref(), setting));
     })
+}
+
+/// Shows what went wrong with a pick, and takes it down when a later one works.
+fn report(message: &gtk::Label, outcome: Result<(), String>) {
+    match outcome {
+        Ok(()) => message.set_visible(false),
+        Err(error) => {
+            message.set_text(&error);
+            message.set_visible(true);
+        }
+    }
 }
 
 /// What to say in the laptop's card when the kernel offers no keyboard backlight: nothing if it does, or if the
@@ -1107,9 +1164,18 @@ fn no_backlight_note(offered: bool, own_card: bool, lighting: &[String]) -> Opti
     Some(why)
 }
 
-/// Sets the keyboard at `node` and remembers the choice in `file`. One the keyboard didn't take isn't remembered.
-fn set_keyboard(node: &Path, file: Option<&Path>, setting: &Setting) -> Result<(), String> {
-    Hidraw::open(node)
+/// Sets the keyboard at `node`, opened by `open`, and remembers the choice in `file`. One the keyboard didn't take isn't
+/// remembered.
+fn set_keyboard<D: Device>(
+    node: Option<PathBuf>,
+    open: impl FnOnce(&Path) -> io::Result<D>,
+    file: Option<&Path>,
+    setting: &Setting,
+) -> Result<(), String> {
+    let Some(node) = node else {
+        return Err("Couldn’t set the keyboard light: its controller isn’t there.".to_owned());
+    };
+    open(&node)
         .and_then(|mut keyboard| kbd_light::apply(&mut keyboard, setting))
         .map_err(|error| format!("Couldn’t set the keyboard light: {error}"))?;
     let Some(file) = file else {
@@ -1268,23 +1334,47 @@ mod keyboard {
         std::fs::create_dir_all(&dir).unwrap();
         let (node, file) = (dir.join("hidraw0"), dir.join("keyboard-light.toml"));
         std::fs::write(&node, "").unwrap();
-        let said = Rc::new(RefCell::new(Vec::<String>::new()));
+        let said = Rc::new(RefCell::new(Vec::<Result<(), String>>::new()));
+        // Where the controller is now, asked of each time.
+        let at = Rc::new(RefCell::new(Some(node.clone())));
         let offered = || {
-            let said = said.clone();
-            keyboard_for(node.clone(), Some(file.clone()), move |error| {
-                said.borrow_mut().push(error.to_owned())
-            })
+            let (said, at) = (said.clone(), at.clone());
+            keyboard_for(
+                move || at.borrow().clone(),
+                Some(file.clone()),
+                move |outcome| said.borrow_mut().push(outcome),
+            )
+        };
+        let last = || {
+            said.borrow()
+                .last()
+                .cloned()
+                .expect("an outcome")
+                .unwrap_err()
         };
         // A node this user may not write (as before the udev rule): no controls, and why.
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o400)).unwrap();
         let card = offered();
         assert!(row(&card, "Not allowed yet").is_visible());
         assert!(all::<gtk::ToggleButton>(card.upcast_ref()).is_empty());
-        // One it may: the controls, and a keyboard that refuses is said. A plain file refuses the report.
+        // One it may: the controls, and a keyboard that refuses is said. A plain file is no keyboard.
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
-        click(&offered(), "Static");
+        let card = offered();
+        click(&card, "Static");
         assert_eq!(said.borrow().len(), 1);
-        assert!(said.borrow()[0].starts_with("Couldn’t set the keyboard light"));
+        assert!(last().starts_with("Couldn’t set the keyboard light"));
+        // The node is looked for again at each pick, not remembered from when the card was made.
+        *at.borrow_mut() = None;
+        click(&card, "Static");
+        assert!(last().contains("isn’t there"), "{}", last());
+
+        // What went wrong goes once a later pick works.
+        let message = gtk::Label::new(None);
+        message.set_visible(false);
+        report(&message, Err("no".to_owned()));
+        assert!(message.is_visible() && message.text() == "no");
+        report(&message, Ok(()));
+        assert!(!message.is_visible());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

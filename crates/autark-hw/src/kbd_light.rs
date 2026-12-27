@@ -342,16 +342,45 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
 
+/// `HIDIOCGRAWINFO`: read (2), the size of `RawInfo`, hidraw's letter and the request's number.
+const RAW_INFO: c_ulong =
+    (2 << 30) | ((size_of::<RawInfo>() as c_ulong) << 16) | ((b'H' as c_ulong) << 8) | 0x03;
+
+/// linux/hidraw.h's `struct hidraw_devinfo`.
+#[repr(C)]
+#[derive(Default)]
+struct RawInfo {
+    bus: u32,
+    vendor: i16,
+    product: i16,
+}
+
+/// Whether a node that says this about itself is the keyboard's controller: bus 3 is USB, and the ids are unsigned
+/// numbers the kernel hands out as signed ones.
+fn is_keyboard(bus: u32, vendor: i16, product: i16) -> bool {
+    bus == 3 && vendor as u16 == VENDOR && product as u16 == PRODUCT
+}
+
 /// The keyboard itself, through its hidraw node.
 pub struct Hidraw(fs::File);
 
 impl Hidraw {
+    /// Opens `node` and asks it who it is: hidraw numbers move as devices come and go, and these reports must reach
+    /// nothing else.
     pub fn open(node: &Path) -> io::Result<Self> {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(node)
-            .map(Self)
+        let file = fs::OpenOptions::new().read(true).write(true).open(node)?;
+        let mut info = RawInfo::default();
+        // SAFETY: the request writes one `RawInfo`, whose size is in its number, to the pointer given.
+        if unsafe { ioctl(file.as_raw_fd(), RAW_INFO, &raw mut info) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !is_keyboard(info.bus, info.vendor, info.product) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "that device is not the keyboard’s controller",
+            ));
+        }
+        Ok(Self(file))
     }
 }
 
@@ -700,15 +729,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_keyboard_s_own_node_is_taken() {
+        // HIDIOCGRAWINFO, from linux/hidraw.h.
+        assert_eq!(RAW_INFO, 0x8008_4803);
+        assert!(is_keyboard(3, 0x1462, 0x1601));
+        assert!(!is_keyboard(3, 0x046d, 0x1601), "another vendor");
+        assert!(!is_keyboard(3, 0x1462, 0x7d25), "another product");
+        assert!(!is_keyboard(5, 0x1462, 0x1601), "another bus");
+    }
+
+    #[test]
     fn the_reports_go_out_as_hidraw_s_set_feature_request() {
         // HIDIOCSFEATURE(64), from linux/hidraw.h.
         assert_eq!(SET_FEATURE, 0xc040_4806);
-        // A plain file is no hidraw node: the kernel refuses the request, and that is said.
+        // A plain file is no hidraw node: it can't say what it is, so it isn't opened.
         let dir = folder("plain");
         let node = dir.join("hidraw0");
         fs::write(&node, "").unwrap();
-        let error = Hidraw::open(&node)
-            .unwrap()
+        let error = Hidraw::open(&node).map(drop).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(25), "ENOTTY: {error}");
+        // And were one opened regardless, the kernel would refuse the report, and that is said.
+        let mut unchecked = Hidraw(fs::OpenOptions::new().write(true).open(&node).unwrap());
+        let error = unchecked
             .send_feature(&select_report(ALL_ZONES))
             .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(25), "ENOTTY: {error}");
