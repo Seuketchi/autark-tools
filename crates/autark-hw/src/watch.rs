@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use autark_hw::doctor::{self, Finding, Machine, Status};
-use autark_hw::{aliases, devices, hotplug, kernel_log};
+use autark_hw::{aliases, devices, hotplug, kbd_light, kernel_log};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
@@ -78,7 +78,20 @@ fn notify(summary: &str, body: &str) {
     );
 }
 
+/// Sets the keyboard light as it was last chosen, at login. The controller is said to keep it by itself; if it
+/// doesn't, this is what brings it back.
+fn restore_keyboard_light() {
+    let Some(file) = kbd_light::config_path() else {
+        return;
+    };
+    let (sys, dev) = (Path::new("/sys"), Path::new("/dev"));
+    if let Err(error) = kbd_light::restore(&file, sys, dev, kbd_light::Hidraw::open) {
+        eprintln!("hardware: keyboard light: {error}");
+    }
+}
+
 pub fn run() -> ExitCode {
+    restore_keyboard_light();
     let mut monitor = match Command::new("udevadm")
         .args([
             "monitor",
