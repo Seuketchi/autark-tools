@@ -1,0 +1,3 @@
+# Lets whoever is at the machine set the keyboard's light from the Hardware app: the MysticLight MS-1565 controller's
+# hidraw node, and nothing else. Numbered before 73-seat-late.rules, which is what acts on the uaccess tag.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="1601", TAG+="uaccess"
