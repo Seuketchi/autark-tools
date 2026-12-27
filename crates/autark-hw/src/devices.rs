@@ -61,7 +61,7 @@ pub struct Device {
     pub vendor: String,
     pub model: String,
     pub class: Class,
-    /// The drivers bound, once each; a USB device's are its interfaces'.
+    /// The drivers bound, once each; a USB device's are its own, unless that is the core's "usb", and its interfaces'.
     pub drivers: Vec<String>,
     /// What kernel modules are looked up by: the device's own, and for USB its interfaces'.
     pub modaliases: Vec<String>,
@@ -230,7 +230,14 @@ pub fn devices_from(records: &[Record]) -> Vec<Device> {
                     vendor: name(env, "ID_VENDOR_FROM_DATABASE", "ID_VENDOR"),
                     model: name(env, "ID_MODEL_FROM_DATABASE", "ID_MODEL"),
                     class,
-                    drivers: Vec::new(),
+                    // Most are bound to the USB core's own "usb" driver, which runs none of them; a driver that takes the
+                    // whole device (an iPhone's fast charging) does.
+                    drivers: env
+                        .get("DRIVER")
+                        .filter(|driver| *driver != "usb")
+                        .cloned()
+                        .into_iter()
+                        .collect(),
                     modaliases: env.get("MODALIAS").cloned().into_iter().collect(),
                 });
             }

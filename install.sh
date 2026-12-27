@@ -67,6 +67,8 @@
 #        /usr/share/autark/reclaim.d/00-autark.toml        (the rules of "Free up space"; without them the cleaner says so)
 #        /usr/lib/udev/rules.d/70-autark-kbd-light.rules   (lets whoever is at the machine set the keyboard's light: USB 1462:1601's
 #                                                       hidraw node only; udev then looks at the hidraw devices again)
+#        /usr/lib/udev/rules.d/70-autark-iphone-charge.rules  (starts an iPhone or iPad on fast charging; one already plugged in
+#                                                       too)
 #        autark-netpolicy (the per-app firewall): /usr/bin/autark-netpolicy, /usr/lib/systemd/system/autark-netpolicy.service,
 #                                                       its D-Bus policy and org.autark.netpolicy.policy. NOT enabled: it fails
 #                                                       closed, so the owner turns it on by hand (systemctl enable --now autark-netpolicy)
@@ -139,7 +141,7 @@ ROOT_BINS="autark-hw-helper autark-vpn-helper autark-stats-power autark-settings
 SHELL_UI="autark-launcher autark-dock autark-notifyd autark-bar"
 SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
 # Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
-SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service 70-autark-kbd-light.rules"
+SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service 70-autark-kbd-light.rules 70-autark-iphone-charge.rules"
 
 # Files of an earlier version that are brought up to date where they are found, as <name>:<sha256>; anything else that is
 # there is left as it is. clipsend is the script from before it was in this repository; clipsend-watch started at login
@@ -265,6 +267,7 @@ data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
 data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
 data:crates/autark-hw/data/70-autark-kbd-light.rules:/usr/lib/udev/rules.d/70-autark-kbd-light.rules
+data:crates/autark-hw/data/70-autark-iphone-charge.rules:/usr/lib/udev/rules.d/70-autark-iphone-charge.rules
 bin:autark-netpolicy:/usr/bin/autark-netpolicy
 data:crates/autark-netpolicy/data/autark-netpolicy.service:/usr/lib/systemd/system/autark-netpolicy.service
 data:crates/autark-netpolicy/data/org.autark.NetPolicy1.conf:/usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf
@@ -285,9 +288,11 @@ reload_system() {
   systemctl reload dbus.service 2> /dev/null ||
     busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 ||
     warn "could not reload the D-Bus configuration; the new policy applies after a reboot"
-  # The keyboard is built in and can't be plugged in again, so udev is asked to look at it now.
-  { udevadm control --reload && udevadm trigger --subsystem-match=hidraw; } ||
-    warn "could not reload udev; the keyboard light is reachable after a reboot"
+  # The keyboard is built in and can't be plugged in again, so udev is asked to look at it now. So is an iPhone that
+  # is plugged in already: its rule acts when the power supply is added.
+  { udevadm control --reload && udevadm trigger --subsystem-match=hidraw &&
+    udevadm trigger --action=add --subsystem-match=power_supply --sysname-match='apple_mfi_fastcharge*'; } ||
+    warn "could not reload udev; the keyboard light and iPhone fast charging work after a reboot"
 }
 
 # Every other program goes to /usr/bin too: one install place, the one the session's systemd PATH and a fresh Autark install use.
@@ -403,6 +408,7 @@ systemctl reload dbus.service 2> /dev/null || busctl --system call org.freedeskt
 if [ -n "$udev" ]; then
   { udevadm control --reload && udevadm trigger --subsystem-match=hidraw; } || echo "rollback.sh: could not reload udev" >&2
   echo "access a removed udev rule had already given (the keyboard light's controller) lasts until a reboot"
+  echo "an iPhone that is plugged in keeps charging fast until it is unplugged"
 fi
 echo "rolled back $ts. A helper that is running keeps the binary it started with until it exits; log out and back in (or restart the shell UI: autark-launcher, autark-dock, autark-notifyd and autark-bar) if /usr/bin's changed."
 EOS
