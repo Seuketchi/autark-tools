@@ -16,7 +16,7 @@ All of this was read from the machine, not assumed.
 | Mesa builds Intel graphics only (`gallium-drivers=iris,llvmpipe`, `vulkan-drivers=intel,swrast`), and LLVM only for the host target. | No NVIDIA or AMD graphics on any machine. |
 | The **NVIDIA RTX 3050** (`10de:25a2`) has no driver bound. nouveau is already built as a module in the base config; the kernel was just trimmed past it. The GSP firmware it needs (`nvidia/ga102/gsp/gsp-570.144.bin`, shared by GA107) is in the firmware tarball. | Generic kernel + firmware + Mesa NVK gives it a driver, with no new kernel options. |
 | The kernel's `msi_ec` driver (fans, keyboard light, battery limit) refuses this laptop: *Firmware version is not supported: '15K1IMS1.113'*. No `15K1` entry exists in 7.1.8. | The keyboard light, fan modes and charge limit aren't offered by the kernel here. |
-| The keyboard's lights are a USB device, `MysticLight MS-1565` (`1462:1601`), with a root-only `/dev/hidraw0`. | No standard interface; needs a driver profile, and a udev rule to let the user talk to it. |
+| The keyboard's lights are a USB device, `MysticLight MS-1565` (`1462:1601`), whose `hidraw` node is root's (its number varies). | No standard interface: the Hardware window drives it, once `./install.sh --root` has installed a udev rule that lets the user talk to it (section 5). |
 | Modules must be **signed** (`MODULE_SIG_FORCE`), with a key made fresh by each kernel build and kept in `/root/kernel-keys`. | New or out-of-tree modules need that key; a kernel rebuild signs everything it builds. |
 | `lspci` and `lsusb` aren't installed. (`modprobe`, `lsmod` and `depmod` are, in `/usr/sbin`.) | Added below. |
 | `/home` is nearly full (8.8 GB disk, 95% used). | See "Disk" at the end. |

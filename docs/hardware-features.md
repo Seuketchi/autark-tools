@@ -26,10 +26,12 @@ been checked on the keyboard.
 
 **Permission.** The controller's `hidraw` node is root's. `./install.sh --root` installs
 `/usr/lib/udev/rules.d/70-autark-kbd-light.rules`, which gives whoever is at the machine that one device and no other.
-Until then the card says it is not allowed yet.
+Until then the card says it is not allowed yet. Rolling the root pieces back removes the rule; access already given
+lasts until a reboot.
 
 **How it talks to the keyboard.** Two 64-byte HID feature reports (`crates/autark-hw/src/kbd_light.rs`): one names the
-zones, one the effect, its cycle and its keyframes. The byte layout was learnt from
+zones, one the effect, its cycle and its keyframes. `hidraw` numbers move as devices come and go, so the controller is
+looked for at each pick and the node is asked who it is before anything is written: all but USB `1462:1601` is refused. The byte layout was learnt from
 [OpenRGB's controller](https://gitlab.com/CalcProgrammer1/OpenRGB/-/tree/master/Controllers/MSIKeyboardController/MSIKeyboard1565Controller)
 (GPL-2.0-or-later); the code here is our own.
 

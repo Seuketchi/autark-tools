@@ -166,10 +166,11 @@ window:not(.frost) switch slider {
   border-radius: 6px;
 }
 
-.zones button {
+/* The same inset all round: the sheet's button rule, which pads the sides only, is outranked. */
+window.hw .zones button {
   min-height: 0;
   min-width: 0;
-  padding: 3px;
+  padding: 4px;
 }
 
 window:not(.frost) .zones button {
@@ -182,7 +183,8 @@ window:not(.frost) .zones button {
 
 .line:disabled .name,
 .line:disabled .detail,
-.line:disabled .slider {
+.line:disabled .slider,
+.line:disabled switch {
   opacity: 0.45;
 }
 
