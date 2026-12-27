@@ -77,7 +77,8 @@ echo "the keyboard opened it"
 # The menu: Keep in Dock writes the pin to dock.toml, and Quit closes the window.
 python3 -I "$here/wf.py" click 640 758 BTN_RIGHT
 sleep 1
-python3 -I "$here/wf.py" click 640 654
+# Keep in Dock, above the graphics card's line, which every installed app's menu has.
+python3 -I "$here/wf.py" click 640 618
 sleep 1
 grep -q 'org.autark.FakeTitle.desktop' "$HOME/.config/autark/dock.toml" || {
   echo "dock-clicks.sh: Keep in Dock did not pin the app" >&2
