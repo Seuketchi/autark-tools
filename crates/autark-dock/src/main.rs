@@ -576,6 +576,11 @@ impl Dock {
         });
         item.add_controller(click);
         let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter(|pointer, _, _| {
+            if let Some(item) = pointer.widget().and_downcast::<gtk::Box>() {
+                pointer_entered(&item);
+            }
+        });
         pointer.connect_leave(|pointer| {
             if let Some(item) = pointer.widget().and_downcast::<gtk::Box>() {
                 pointer_left(&item);
@@ -734,11 +739,22 @@ impl Dock {
             popover.set_position(side);
             popover.set_offset(x, y);
         }
+        // In the menu the pointer is off the icon, which is not always told (see [`pointer_entered`]).
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter({
+            let (item, popover) = (item.downgrade(), popover.downgrade());
+            move |_, x, y| {
+                if let (Some(item), Some(popover)) = (item.upgrade(), popover.upgrade()) {
+                    menu_entered(&item, &popover, x, y);
+                }
+            }
+        });
+        popover.add_controller(pointer);
         popover.set_parent(item);
         // Gone once closed, so menus don't pile up on an icon that stays.
         popover.connect_closed(|popover| {
             if let Some(item) = popover.parent().and_downcast::<gtk::Box>() {
-                return_tooltip(&item);
+                return_tooltips(&item);
             }
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
@@ -749,7 +765,7 @@ impl Dock {
         });
         let hovered = item.state_flags().contains(gtk::StateFlags::PRELIGHT);
         popover.popup();
-        hush_tooltip(item, hovered);
+        hush_tooltips(item, hovered);
     }
 
     /// Does what was picked in an app's menu.
@@ -1371,7 +1387,7 @@ fn show_app(item: &gtk::Box, app: &App) {
     }
     let text = tooltip(&app_name(app), &app.windows);
     if item.tooltip_text().as_deref() != Some(text.as_str()) {
-        // Setting the text brings the tooltip back, so one put away for a menu (see [`hush_tooltip`]) is put away again.
+        // Setting the text brings the tooltip back, so one put away for a menu (see [`hush_tooltips`]) is put away again.
         let hushed = item.tooltip_text().is_some() && !item.has_tooltip();
         item.set_tooltip_text(Some(&text));
         if hushed {
@@ -1380,36 +1396,73 @@ fn show_app(item: &gtk::Box, app: &App) {
     }
 }
 
-/// On an icon whose tooltip is put away: the pointer has been off it, so the tooltip is due back once no menu is open.
+/// On an icon whose tooltip is put away: it is due back once no menu of the dock is open.
 const POINTER_LEFT: &str = "pointer-left";
 
-/// Puts an icon's tooltip away as its menu opens, as it would draw over the dock, until the menu is closed and the
-/// pointer has left the icon. `hovered`: the pointer was on the icon as the menu opened. Call it with the menu already
-/// up, as popping it up makes a leave of its own, with the pointer where it was.
-fn hush_tooltip(item: &gtk::Box, hovered: bool) {
-    if hovered {
-        item.remove_css_class(POINTER_LEFT);
-    } else {
-        item.add_css_class(POINTER_LEFT);
+/// The icons of the dock that `item` is one of, itself among them: what has a tooltip on its shelf.
+fn icons(item: &gtk::Box) -> impl Iterator<Item = gtk::Box> {
+    let first = item.parent().and_then(|shelf| shelf.first_child());
+    std::iter::successors(first, |child| child.next_sibling())
+        .filter_map(|child| child.downcast::<gtk::Box>().ok())
+        .filter(|icon| icon.tooltip_text().is_some())
+}
+
+/// Puts every icon's tooltip away as a menu opens on `item`, as one would draw over the dock. They come back as the
+/// menu closes, but that of the menu's own icon waits until the pointer has left the icon too. `hovered`: the pointer
+/// was on the icon as the menu opened. Call it with the menu already up, as popping it up makes a leave of its own,
+/// with the pointer where it was.
+fn hush_tooltips(item: &gtk::Box, hovered: bool) {
+    for icon in icons(item) {
+        if icon == *item {
+            if hovered {
+                icon.remove_css_class(POINTER_LEFT);
+            } else {
+                icon.add_css_class(POINTER_LEFT);
+            }
+        } else if icon.has_tooltip() {
+            // Nothing to leave. One already put away keeps waiting as it was.
+            icon.add_css_class(POINTER_LEFT);
+        }
+        icon.set_has_tooltip(false);
     }
-    item.set_has_tooltip(false);
+}
+
+/// The pointer is on this icon, so it has left the others: popping a menu up already told GTK the pointer was off the
+/// menu's icon, and going straight on to another one makes no second leave.
+fn pointer_entered(item: &gtk::Box) {
+    for icon in icons(item).filter(|icon| icon != item) {
+        pointer_left(&icon);
+    }
+}
+
+/// The pointer is in the menu of `item`, at `x`, `y` of it, so it is off the icon. Popping a menu up makes an enter
+/// of its own, before the menu has a size; that one is not the pointer.
+fn menu_entered(item: &gtk::Box, menu: &gtk::Popover, x: f64, y: f64) {
+    if menu.contains(x, y) {
+        pointer_left(item);
+    }
 }
 
 /// The pointer left the icon.
 fn pointer_left(item: &gtk::Box) {
     if !item.has_tooltip() {
         item.add_css_class(POINTER_LEFT);
-        return_tooltip(item);
+        return_tooltips(item);
     }
 }
 
-/// Gives back a tooltip that was put away, if it is due (see [`hush_tooltip`]).
-fn return_tooltip(item: &gtk::Box) {
-    let menu_open = std::iter::successors(item.first_child(), |child| child.next_sibling())
-        .any(|child| child.is::<gtk::Popover>() && child.is_visible());
-    if !menu_open && item.has_css_class(POINTER_LEFT) {
-        item.remove_css_class(POINTER_LEFT);
-        item.set_has_tooltip(true);
+/// Gives back the tooltips that were put away and are due (see [`hush_tooltips`]), on the dock `item` is in.
+fn return_tooltips(item: &gtk::Box) {
+    let menu_open = icons(item).any(|icon| {
+        std::iter::successors(icon.first_child(), |child| child.next_sibling())
+            .any(|child| child.is::<gtk::Popover>() && child.is_visible())
+    });
+    if menu_open {
+        return;
+    }
+    for icon in icons(item).filter(|icon| icon.has_css_class(POINTER_LEFT)) {
+        icon.remove_css_class(POINTER_LEFT);
+        icon.set_has_tooltip(true);
     }
 }
 
@@ -2104,6 +2157,7 @@ mod tests {
         load_css();
         a_title_changing_leaves_a_put_away_tooltip_away();
         a_put_away_tooltip_comes_back_once_the_pointer_has_left();
+        a_menu_puts_every_icons_tooltip_away();
         for class in [&["dock"][..], &["dock", "frost"]] {
             the_lines_of_a_menu_start_together(class);
         }
@@ -2175,12 +2229,12 @@ mod tests {
         settle();
         let open = |hovered| {
             menu.popup();
-            hush_tooltip(&item, hovered);
+            hush_tooltips(&item, hovered);
             assert!(!item.has_tooltip(), "shown beside the open menu");
         };
         let close = || {
             menu.popdown();
-            return_tooltip(&item);
+            return_tooltips(&item);
         };
 
         // Closed with the pointer still on the icon: away until it leaves.
@@ -2199,6 +2253,59 @@ mod tests {
         open(false);
         close();
         assert!(item.has_tooltip());
+        menu.unparent();
+        window.destroy();
+    }
+
+    fn a_menu_puts_every_icons_tooltip_away() {
+        let window = gtk::Window::new();
+        let panel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        window.set_child(Some(&panel));
+        let [icon, other] = ["Editor", "Files"].map(|name| {
+            let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            item.set_tooltip_text(Some(name));
+            panel.append(&item);
+            item
+        });
+        let menu = gtk::Popover::builder()
+            .child(&gtk::Button::with_label("New window"))
+            .build();
+        menu.set_parent(&icon);
+        window.present();
+        settle();
+
+        menu.popup();
+        hush_tooltips(&icon, true);
+        assert!(!other.has_tooltip(), "another icon's tooltip beside the menu");
+        // The pointer crosses the other icon and goes: its tooltip waits for the menu to close.
+        pointer_left(&other);
+        assert!(!other.has_tooltip(), "back while a menu of the dock is open");
+        show_app(&other, &app("x", false, vec![self::window(1, "x", "Two")]));
+        assert!(!other.has_tooltip(), "the new title brought it back");
+        menu.popdown();
+        return_tooltips(&icon);
+        assert!(other.has_tooltip(), "not back with the menu closed");
+        assert!(!icon.has_tooltip(), "back under a pointer that never left");
+        pointer_left(&icon);
+        assert!(icon.has_tooltip());
+        // Popping up left the icon as far as GTK knows, so going on to another one makes no second leave.
+        menu.popup();
+        hush_tooltips(&icon, true);
+        pointer_entered(&other);
+        assert!(!icon.has_tooltip(), "back while the menu is open");
+        menu.popdown();
+        return_tooltips(&icon);
+        assert!(icon.has_tooltip(), "the pointer has been on another icon");
+        // Into the menu, likewise. The enter GTK makes at (-1, -1) as the menu pops up is not the pointer.
+        for (at, left) in [(-1.0, false), (10.0, true)] {
+            menu.popup();
+            hush_tooltips(&icon, true);
+            settle();
+            menu_entered(&icon, &menu, at, at);
+            menu.popdown();
+            return_tooltips(&icon);
+            assert_eq!(icon.has_tooltip(), left, "entered at {at}");
+        }
         menu.unparent();
         window.destroy();
     }
