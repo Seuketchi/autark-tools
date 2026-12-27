@@ -521,12 +521,11 @@ impl Hardware {
             ));
         }
         let keyboard = kbd_light::find(Path::new("/sys"), Path::new("/dev"));
-        // Where the keyboard light has its own card below, there's nothing to explain.
-        if controls.lights.is_empty() && keyboard.is_none() {
-            let mut why = "The kernel doesn’t offer one for this laptop.".to_owned();
-            if !shot.lighting.is_empty() {
-                why.push_str(&format!("\nThe lighting here is a separate controller ({}), which needs a driver profile that hasn’t been written for it yet.", shot.lighting.join(", ")));
-            }
+        if let Some(why) = no_backlight_note(
+            !controls.lights.is_empty(),
+            keyboard.is_some(),
+            &shot.lighting,
+        ) {
             self.laptop.append(&line("Keyboard backlight", &why, None));
         }
         match &controls.profile {
@@ -705,27 +704,16 @@ impl Hardware {
         self.keyboard.set_visible(node.is_some());
         let Some(node) = node else { return };
         self.keyboard.append(&heading("Keyboard light"));
-        // Opening it sends nothing; it only says whether the udev rule has let this user in.
-        if !controls::writable(&node) {
-            let card = card();
-            card.append(&line(
-                "Not allowed yet",
-                "Your account can’t reach the keyboard’s controller. ./install.sh --root in autark-tools installs the permission.",
-                None,
-            ));
-            self.keyboard.append(&card);
-            return;
-        }
-        let file = kbd_light::config_path();
-        let saved = file.as_deref().and_then(kbd_light::load);
         let me = Rc::downgrade(self);
-        self.keyboard.append(&keyboard_card(saved, move |setting| {
-            if let Err(error) = set_keyboard(&node, file.as_deref(), setting)
-                && let Some(me) = me.upgrade()
-            {
-                me.say(&error);
-            }
-        }));
+        self.keyboard.append(&keyboard_for(
+            node,
+            kbd_light::config_path(),
+            move |error| {
+                if let Some(me) = me.upgrade() {
+                    me.say(error);
+                }
+            },
+        ));
     }
 
     /// The gauges: battery, fans and temperatures as they are now.
@@ -811,7 +799,7 @@ pub fn run() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{plain_choice, radio_words, set_keyboard};
+    use super::{no_backlight_note, plain_choice, radio_words, set_keyboard};
 
     /// The header's left inset in Frost is 16 px, as Files' and Notes' are: the shared header's 8 px put the title
     /// further left than theirs.
@@ -839,6 +827,19 @@ mod tests {
         );
         assert!(!file.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_backlight_is_explained_only_where_nothing_else_covers_it() {
+        let controller = ["MSI MysticLight".to_owned()];
+        assert_eq!(no_backlight_note(true, false, &controller), None);
+        assert_eq!(no_backlight_note(false, true, &controller), None);
+        assert_eq!(
+            no_backlight_note(false, false, &[]).as_deref(),
+            Some("The kernel doesn’t offer one for this laptop.")
+        );
+        let note = no_backlight_note(false, false, &controller).unwrap();
+        assert!(note.contains("(MSI MysticLight)"), "{note}");
     }
 
     #[test]
@@ -1071,6 +1072,41 @@ fn keyboard_card(saved: Option<Setting>, send: impl Fn(&Setting) + 'static) -> g
     card
 }
 
+/// What stands under the keyboard light's heading: the card, or why this user has none yet. `failed` is told what went
+/// wrong with a pick.
+fn keyboard_for(node: PathBuf, file: Option<PathBuf>, failed: impl Fn(&str) + 'static) -> gtk::Box {
+    // Opening it sends nothing; it only says whether the udev rule has let this user in.
+    if !controls::writable(&node) {
+        let card = card();
+        card.append(&line(
+            "Not allowed yet",
+            "Your account can’t reach the keyboard’s controller. ./install.sh --root in autark-tools installs the permission.",
+            None,
+        ));
+        return card;
+    }
+    let saved = file.as_deref().and_then(kbd_light::load);
+    keyboard_card(saved, move |setting| {
+        if let Err(error) = set_keyboard(&node, file.as_deref(), setting) {
+            failed(&error);
+        }
+    })
+}
+
+/// What to say in the laptop's card when the kernel offers no keyboard backlight: nothing if it does, or if the
+/// keyboard light's own card is there. `lighting` names the lighting controllers found.
+fn no_backlight_note(offered: bool, own_card: bool, lighting: &[String]) -> Option<String> {
+    // Where the keyboard light has its own card, there's nothing to explain.
+    if offered || own_card {
+        return None;
+    }
+    let mut why = "The kernel doesn’t offer one for this laptop.".to_owned();
+    if !lighting.is_empty() {
+        why.push_str(&format!("\nThe lighting here is a separate controller ({}), which needs a driver profile that hasn’t been written for it yet.", lighting.join(", ")));
+    }
+    Some(why)
+}
+
 /// Sets the keyboard at `node` and remembers the choice in `file`. One the keyboard didn't take isn't remembered.
 fn set_keyboard(node: &Path, file: Option<&Path>, setting: &Setting) -> Result<(), String> {
     Hidraw::open(node)
@@ -1216,6 +1252,40 @@ mod keyboard {
         assert_eq!(last().effect, Effect::Off);
         assert!(!row(&card, "Brightness").is_sensitive());
         assert!(!row(&card, "Speed").is_sensitive());
+
+        // Linking zones that already match changes nothing.
+        let before = count();
+        same.set_active(true);
+        assert_eq!(count(), before);
+
+        the_node_decides_what_is_offered();
+    }
+
+    fn the_node_decides_what_is_offered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("autark-hw-card-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (node, file) = (dir.join("hidraw0"), dir.join("keyboard-light.toml"));
+        std::fs::write(&node, "").unwrap();
+        let said = Rc::new(RefCell::new(Vec::<String>::new()));
+        let offered = || {
+            let said = said.clone();
+            keyboard_for(node.clone(), Some(file.clone()), move |error| {
+                said.borrow_mut().push(error.to_owned())
+            })
+        };
+        // A node this user may not write (as before the udev rule): no controls, and why.
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let card = offered();
+        assert!(row(&card, "Not allowed yet").is_visible());
+        assert!(all::<gtk::ToggleButton>(card.upcast_ref()).is_empty());
+        // One it may: the controls, and a keyboard that refuses is said. A plain file refuses the report.
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o600)).unwrap();
+        click(&offered(), "Static");
+        assert_eq!(said.borrow().len(), 1);
+        assert!(said.borrow()[0].starts_with("Couldn’t set the keyboard light"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn opens_on_the_last_choice_without_sending_it() {
