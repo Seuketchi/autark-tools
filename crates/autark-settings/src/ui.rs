@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+pub mod live;
+
 thread_local! {
     static PUTTING_BACK: Cell<bool> = const { Cell::new(false) };
 }
