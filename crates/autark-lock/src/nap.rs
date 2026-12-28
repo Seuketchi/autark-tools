@@ -7,14 +7,14 @@ use std::time::Duration;
 /// Two clocks are read one after the other, so they may seem to part by a little without a sleep.
 const JITTER: Duration = Duration::from_millis(250);
 
-/// How long the laptop has slept in all since it was started.
-pub type Slept = Arc<dyn Fn() -> Duration + Send + Sync>;
+/// How long the laptop has slept in all since it was started. `None` if its clocks can't be read.
+pub type Slept = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
 /// A moment to look back to.
 #[derive(Clone)]
 pub struct Nap {
     slept: Slept,
-    then: Duration,
+    then: Option<Duration>,
 }
 
 impl Nap {
@@ -25,14 +25,19 @@ impl Nap {
 
     /// Whether the laptop has slept since that moment.
     pub fn taken(&self) -> bool {
-        (self.slept)().saturating_sub(self.then) > JITTER
+        match (self.then, (self.slept)()) {
+            (Some(then), Some(now)) => now.saturating_sub(then) > JITTER,
+            // They could be read before, so something is wrong: better to ask once more.
+            (Some(_), None) => true,
+            // They never could: if that counted, no password would unlock the laptop.
+            (None, _) => false,
+        }
     }
 }
 
-/// How long this laptop has slept, by its own clocks. If they can't be read it never slept: otherwise no password would
-/// ever unlock it.
+/// How long this laptop has slept, by its own clocks.
 pub fn slept() -> Slept {
-    Arc::new(|| clocks().map_or(Duration::ZERO, |(all, awake)| all.saturating_sub(awake)))
+    Arc::new(|| clocks().map(|(all, awake)| all.saturating_sub(awake)))
 }
 
 /// The time since the laptop was started, with the time asleep (CLOCK_BOOTTIME) and without it (CLOCK_MONOTONIC).
@@ -64,7 +69,7 @@ pub mod tests {
 
         pub fn slept(&self) -> Slept {
             let slept = self.0.clone();
-            Arc::new(move || Duration::from_millis(slept.load(Ordering::SeqCst)))
+            Arc::new(move || Some(Duration::from_millis(slept.load(Ordering::SeqCst))))
         }
     }
 
@@ -79,6 +84,20 @@ pub mod tests {
         laptop.sleep(Duration::from_secs(2));
         assert!(nap.taken());
         assert!(!Nap::since_now(laptop.slept()).taken());
+    }
+
+    #[test]
+    fn clocks_that_can_no_longer_be_read_count_as_a_sleep() {
+        let readable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let slept: Slept = Arc::new({
+            let readable = readable.clone();
+            move || readable.load(Ordering::SeqCst).then_some(Duration::ZERO)
+        });
+        let nap = Nap::since_now(slept.clone());
+        readable.store(false, Ordering::SeqCst);
+        assert!(nap.taken());
+        // Never readable: no password would unlock the laptop if that counted too.
+        assert!(!Nap::since_now(slept).taken());
     }
 
     #[test]

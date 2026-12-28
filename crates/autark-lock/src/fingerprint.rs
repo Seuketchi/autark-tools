@@ -56,6 +56,13 @@ pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
     .await
 }
 
+/// Sets the sensor to wait for a finger. The moment to look back to comes first, so that a sleep on the way counts.
+async fn start(device: &DeviceProxy<'_>, slept: &Slept) -> zbus::Result<Nap> {
+    let nap = Nap::since_now(slept.clone());
+    device.verify_start("any").await?;
+    Ok(nap)
+}
+
 async fn watch_on(
     connection: zbus::Connection,
     slept: Slept,
@@ -79,8 +86,7 @@ async fn watch_on(
     }
     device.claim(user).await?;
     let mut statuses = device.receive_verify_status().await?;
-    device.verify_start("any").await?;
-    let mut nap = Nap::since_now(slept.clone());
+    let mut nap = start(&device, &slept).await?;
     on_event(Event::Ready);
 
     let mut misses = 0;
@@ -88,10 +94,9 @@ async fn watch_on(
         let args = status.args()?;
         match (args.result, args.done) {
             ("verify-match", _) if nap.taken() => {
-                on_event(Event::Slept);
                 device.verify_stop().await?;
-                nap = Nap::since_now(slept.clone());
-                device.verify_start("any").await?;
+                nap = start(&device, &slept).await?;
+                on_event(Event::Slept);
             }
             ("verify-match", _) => {
                 on_event(Event::Matched);
@@ -105,7 +110,7 @@ async fn watch_on(
                     break;
                 }
                 on_event(Event::NotRecognised);
-                device.verify_start("any").await?;
+                nap = start(&device, &slept).await?;
             }
             // Short swipes and the like: the scan simply continues.
             (_, false) => {}
@@ -139,9 +144,9 @@ mod tests {
         }
     }
 
-    /// A sensor: what it was told, in order.
+    /// A sensor: what it was told, in order. The laptop sleeps as it's first set to wait.
     #[derive(Clone, Default)]
-    struct FakeDevice(Arc<Mutex<Vec<&'static str>>>);
+    struct FakeDevice(Arc<Mutex<Vec<&'static str>>>, Laptop);
 
     #[zbus::interface(name = "net.reactivated.Fprint.Device")]
     impl FakeDevice {
@@ -151,7 +156,11 @@ mod tests {
         fn claim(&self, _username: String) {}
         fn release(&self) {}
         fn verify_start(&self, _finger_name: String) {
-            self.0.lock().unwrap().push("start");
+            let mut told = self.0.lock().unwrap();
+            if told.is_empty() {
+                self.1.sleep(Duration::from_secs(60));
+            }
+            told.push("start");
         }
         fn verify_stop(&self) {
             self.0.lock().unwrap().push("stop");
@@ -181,23 +190,28 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-            let laptop = Laptop::default();
+            let laptop = device.1.clone();
             let (events, heard) = async_channel::unbounded();
             let watch = watch_on(connection, laptop.slept(), "someone", |event| {
                 events.try_send(event).unwrap();
             });
             let person = async {
                 assert_eq!(heard.recv().await, Ok(Event::Ready));
-                laptop.sleep(Duration::from_secs(60));
                 FakeDevice::verify_status(&sensor, "verify-match", true)
                     .await
                     .unwrap();
                 assert_eq!(heard.recv().await, Ok(Event::Slept));
-                // The sensor waits for a finger again, and that one counts.
-                while device.0.lock().unwrap().len() < 3 {
+                // The person is asked for a finger once the sensor waits for one again.
+                assert_eq!(*device.0.lock().unwrap(), ["start", "stop", "start"]);
+                // A finger that isn't known has it wait anew as well, and then the right one counts.
+                laptop.sleep(Duration::from_secs(60));
+                FakeDevice::verify_status(&sensor, "verify-no-match", true)
+                    .await
+                    .unwrap();
+                assert_eq!(heard.recv().await, Ok(Event::NotRecognised));
+                while device.0.lock().unwrap().len() < 5 {
                     gtk::glib::timeout_future(Duration::from_millis(10)).await;
                 }
-                assert_eq!(*device.0.lock().unwrap(), ["start", "stop", "start"]);
                 FakeDevice::verify_status(&sensor, "verify-match", true)
                     .await
                     .unwrap();
