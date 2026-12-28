@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use zbus::OwnedFd;
 
 use crate::screen::{Locking, Said, Screen};
@@ -17,6 +17,8 @@ const START_WAIT: Duration = Duration::from_secs(20);
 const HINT_WAIT: Duration = Duration::from_secs(1);
 /// The same for a notification.
 const WARN_WAIT: Duration = Duration::from_secs(1);
+/// How long after a lock screen that did not come up at the start the next one is tried.
+const RETRY: Duration = Duration::from_secs(30);
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -53,7 +55,8 @@ trait Session {
     fn lock(&self) -> zbus::Result<()>;
 }
 
-/// What logind says about the session, which root set when the session was made and the user cannot change.
+/// What logind says about the session, which root set when the session was made and the user cannot change, all but
+/// `locked`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SessionFacts {
     /// The PAM service that opened the session (`login` for getty's login).
@@ -67,6 +70,9 @@ pub struct SessionFacts {
     pub getty_authenticates: bool,
     /// Whether the screen was locked when the daemon started (`Hint` says so). It then stands in for one that died, and
     /// whose lock screen systemd stopped with it: the compositor still has the screen locked, with nowhere to type.
+    ///
+    /// Any program of the user's can set it, so it may only add a lock. It says nothing about how the login went and has
+    /// no place in `authenticated`.
     pub locked: bool,
 }
 
@@ -242,6 +248,7 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     let mut screen = Screen::new(lock_screen());
     let mut said = screen.said().boxed_local().fuse();
     let mut hint = Hint::new(&session);
+    let mut retry = Retry::new(RETRY);
     if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
         let locking = hint.lock(&mut screen, START_WAIT).await;
         if locking != Locking::Locked {
@@ -254,11 +261,14 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                 return Ok(());
             }
             warn("The lock screen could not start again").await;
+            retry.later();
         }
     }
 
     loop {
+        retry.settle(&screen);
         futures_util::select! {
+            () = &mut retry.due => retry.now(&mut hint, &mut screen, SLEEP_WAIT).await,
             changed = changes.next() => {
                 // The watch ending (an inotify error) leaves the setting as it is.
                 if changed.is_none() {
@@ -308,6 +318,42 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     }
     drop(delay);
     Ok(())
+}
+
+/// Another try, some time later, at a lock screen that did not come up at the start: the compositor may have the screen
+/// locked with nowhere to type.
+struct Retry {
+    every: Duration,
+    /// Never ready while there is nothing to try.
+    due: futures_util::future::Fuse<futures_util::future::LocalBoxFuture<'static, ()>>,
+}
+
+impl Retry {
+    fn new(every: Duration) -> Self {
+        Self {
+            every,
+            due: futures_util::future::Fuse::terminated(),
+        }
+    }
+
+    fn later(&mut self) {
+        self.due = gtk::glib::timeout_future(self.every).boxed_local().fuse();
+    }
+
+    /// Tries now, and again later if that fails.
+    async fn now(&mut self, hint: &mut Hint<'_>, screen: &mut Screen, wait: Duration) {
+        if hint.lock(screen, wait).await != Locking::Locked {
+            eprintln!("lock: the lock screen still doesn't come up");
+            self.later();
+        }
+    }
+
+    /// Drops the try once a lock screen has locked, whoever asked for it: after that the person may have unlocked.
+    fn settle(&mut self, screen: &Screen) {
+        if screen.locked() {
+            self.due = futures_util::future::Fuse::terminated();
+        }
+    }
 }
 
 /// Locks the screen before sleep and lets go of the sleep `delay`.
@@ -425,6 +471,7 @@ pub fn only_daemon() -> Option<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::future::FusedFuture;
     use std::io::BufRead;
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
@@ -665,6 +712,53 @@ mod tests {
                 assert_eq!(told.is_none(), locks, "{script}");
             });
         }
+    }
+
+    #[test]
+    fn a_lock_screen_that_did_not_come_up_at_the_start_is_tried_again_until_it_does() {
+        let runs = std::env::temp_dir().join(format!("autark-lock-retry-{}", std::process::id()));
+        std::fs::write(&runs, "").unwrap();
+        // Two runs a try: the first two tries fail, the third locks.
+        let script = format!(
+            "echo run >> {0}; [ $(wc -l < {0}) -gt 4 ] || exit 1; echo locked; echo unlocked",
+            runs.display()
+        );
+        with_logind(&script, async |logind, screen, hint| {
+            let mut retry = Retry::new(Duration::from_millis(50));
+            assert!(retry.due.is_terminated());
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Failed);
+            retry.later();
+            for left in [true, false] {
+                assert!(!retry.due.is_terminated());
+                (&mut retry.due).await;
+                retry.now(hint, screen, WAIT).await;
+                assert_eq!(retry.due.is_terminated(), !left);
+            }
+            assert_eq!(logind.told(), [true]);
+        });
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
+    fn a_lock_screen_that_came_up_after_all_is_not_tried_again() {
+        with_logind(
+            "sleep 0.3; echo locked; echo unlocked",
+            async |_, screen, hint| {
+                let mut retry = Retry::new(WAIT);
+                assert_eq!(
+                    hint.lock(screen, Duration::from_millis(50)).await,
+                    Locking::Slow
+                );
+                retry.later();
+                retry.settle(screen);
+                assert!(!retry.due.is_terminated());
+                let (run, word) = screen.said().recv().await.unwrap();
+                assert_eq!(word, Said::Locked);
+                hint.heard(screen, run, word).await;
+                retry.settle(screen);
+                assert!(retry.due.is_terminated());
+            },
+        );
     }
 
     /// The notification service: what it was told, and whether it never answers.
