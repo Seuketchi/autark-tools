@@ -35,6 +35,13 @@ const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// second lock until it has taken in the first one's unlock, which it surely has once that run is gone.
 const CLOSING: Duration = Duration::from_secs(1);
 
+/// An unlock this soon after a lock request is of a password or finger that was accepted before the request, or as it
+/// came: the lock that was asked for would be gone at once.
+const ACCEPTED: Duration = Duration::from_secs(1);
+/// How long after waking up an "unlocked" from before the sleep may still be on its way. Short, as a finger on the sensor
+/// unlocks soon after that.
+const WAKING: Duration = Duration::from_millis(300);
+
 /// Whether a run that ended may be started again, given when the earlier restarts were.
 pub fn may_restart(unlocked: bool, restarts: &[Instant], now: Instant) -> bool {
     !unlocked
@@ -54,6 +61,10 @@ pub struct Screen {
     unlocked: bool,
     /// Whether the screen is locked. A run that ends without "unlocked" leaves it so: the compositor sees to that.
     locked: bool,
+    /// The laptop is going to sleep, or sleeps, and is to be locked when it wakes up.
+    asleep: bool,
+    /// Until when an unlock came too late: someone had asked for a lock already.
+    keep_until: Option<Instant>,
     restarts: Vec<Instant>,
     sender: async_channel::Sender<(u64, Said)>,
     receiver: async_channel::Receiver<(u64, Said)>,
@@ -70,6 +81,8 @@ impl Screen {
             said_locked: false,
             unlocked: false,
             locked: false,
+            asleep: false,
+            keep_until: None,
             restarts: Vec::new(),
             sender,
             receiver,
@@ -79,6 +92,14 @@ impl Screen {
     /// What every run says, tagged with the run, for `heard`.
     pub fn said(&self) -> async_channel::Receiver<(u64, Said)> {
         self.receiver.clone()
+    }
+
+    /// Says that the laptop is going to sleep with the screen locked, or has woken up.
+    pub fn sleeping(&mut self, asleep: bool) {
+        if self.asleep && !asleep {
+            self.keep_until = Some(Instant::now() + WAKING);
+        }
+        self.asleep = asleep;
     }
 
     /// Whether the screen is locked, as far as the lock screens have said.
@@ -111,6 +132,7 @@ impl Screen {
         self.up = true;
         self.said_locked = false;
         self.unlocked = false;
+        self.keep_until = None;
         let (run, sender, stdout) = (self.run, self.sender.clone(), child.stdout.take());
         std::thread::spawn(move || {
             if let Some(stdout) = stdout {
@@ -163,6 +185,9 @@ impl Screen {
             while self.up && self.hear(closed).await {}
             self.up = false;
         }
+        if self.up && self.said_locked {
+            self.keep_until = Some(Instant::now() + ACCEPTED);
+        }
         let mut starts = 0;
         loop {
             if !self.up {
@@ -203,13 +228,24 @@ impl Screen {
         }
     }
 
-    /// Takes in what a run said outside `lock`. Returns true when the current run ended without an unlock and may be
-    /// started again (the caller then calls `lock`), counting that restart.
+    /// Takes in what a run said outside `lock`. Returns true when the caller is to call `lock`: the current run ended
+    /// without an unlock and may be started again (this counts that restart), or it unlocked just after someone had asked
+    /// for a lock, or while the laptop goes to sleep.
     pub fn heard(&mut self, run: u64, said: Said) -> bool {
-        if !self.take(run, said) || said != Said::Ended || self.unlocked {
+        if !self.take(run, said) {
             return false;
         }
         let now = Instant::now();
+        if said == Said::Unlocked {
+            let keep = self.asleep || self.keep_until.is_some_and(|until| now < until);
+            if keep {
+                eprintln!("lock: unlocked just as a lock was asked for; locking again");
+            }
+            return keep;
+        }
+        if said != Said::Ended || self.unlocked {
+            return false;
+        }
         if !may_restart(self.unlocked, &self.restarts, now) {
             eprintln!("lock: the lock screen keeps ending; not starting it again");
             return false;
@@ -361,6 +397,85 @@ mod tests {
             assert_eq!(screen.lock(WAIT).await, Locking::Locked);
             assert_eq!(runs.count(), 2);
             assert!(screen.locked());
+        });
+    }
+
+    /// Hears the lock screen's next word; says whether to lock again.
+    async fn hear_next(screen: &mut Screen, expected: Said) -> bool {
+        let (run, word) = screen.said().recv().await.unwrap();
+        assert_eq!(word, expected);
+        screen.heard(run, word)
+    }
+
+    #[test]
+    fn an_unlock_just_after_a_lock_request_is_followed_by_another_lock() {
+        // The password was accepted as the request came, so "Locked" was true for a moment only.
+        let (mut screen, runs) = first_then(
+            "accepted",
+            "echo locked; sleep 0.3; echo unlocked",
+            "echo locked; sleep 0.3; echo unlocked",
+        );
+        block_on(async {
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            assert_eq!(runs.count(), 1);
+            assert!(hear_next(&mut screen, Said::Unlocked).await);
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            assert_eq!(runs.count(), 2);
+            assert!(screen.locked());
+            // The new lock screen has answered the request: unlocking that one is the person's own doing.
+            assert!(!hear_next(&mut screen, Said::Unlocked).await);
+        });
+    }
+
+    #[test]
+    fn an_unlock_well_after_a_lock_request_stands() {
+        let mut screen = sh("echo locked; sleep 1.4; echo unlocked");
+        block_on(async {
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            assert!(!hear_next(&mut screen, Said::Unlocked).await);
+            assert!(!screen.locked());
+        });
+    }
+
+    #[test]
+    fn an_unlock_while_the_laptop_goes_to_sleep_is_followed_by_another_lock() {
+        let mut screen = sh("echo locked; sleep 1.4; echo unlocked");
+        block_on(async {
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            screen.sleeping(true);
+            assert!(hear_next(&mut screen, Said::Unlocked).await);
+        });
+    }
+
+    #[test]
+    fn an_unlock_from_before_sleep_that_is_heard_on_waking_is_followed_by_another_lock() {
+        let mut screen = sh("echo locked; echo unlocked");
+        block_on(async {
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            unheard(&screen, 1).await;
+            screen.sleeping(true);
+            screen.sleeping(false);
+            assert!(hear_next(&mut screen, Said::Unlocked).await);
+        });
+    }
+
+    #[test]
+    fn an_unlock_after_waking_stands() {
+        let mut screen = sh("echo locked; sleep 0.6; echo unlocked");
+        block_on(async {
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            screen.sleeping(true);
+            screen.sleeping(false);
+            assert!(!hear_next(&mut screen, Said::Unlocked).await);
+        });
+        // A wake-up from a sleep the screen wasn't locked for changes nothing.
+        let mut screen = sh("echo locked; echo unlocked");
+        block_on(async {
+            assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+            screen.sleeping(false);
+            assert!(!hear_next(&mut screen, Said::Unlocked).await);
         });
     }
 
