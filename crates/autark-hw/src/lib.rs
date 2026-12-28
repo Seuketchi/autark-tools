@@ -3,6 +3,7 @@
 //! described as well as one everybody has.
 
 pub mod aliases;
+pub mod apply;
 pub mod blocklist;
 pub mod controls;
 pub mod devices;
@@ -10,3 +11,4 @@ pub mod doctor;
 pub mod hotplug;
 pub mod kbd_light;
 pub mod kernel_log;
+pub mod rules;

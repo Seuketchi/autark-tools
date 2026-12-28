@@ -622,6 +622,7 @@ dependencies = [
  "autark-accounts",
  "autark-airplane",
  "autark-common",
+ "autark-hw",
  "autark-pkg",
  "autark-reclaim",
  "autark-vpn-helper",
