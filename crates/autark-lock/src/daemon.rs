@@ -17,9 +17,9 @@ const START_WAIT: Duration = Duration::from_secs(20);
 const LATE_UNLOCK: Duration = Duration::from_millis(500);
 /// How long logind may take to accept the locked hint; zbus itself would wait for ever.
 const HINT_WAIT: Duration = Duration::from_secs(1);
-/// How long logind may take over any other call. At the start no answer ends the daemon, and systemd starts it again.
+/// How long logind may take over any other call.
 const LOGIND_WAIT: Duration = Duration::from_secs(2);
-/// How long after logind gave no answer about the sleep delay it is asked again.
+/// How long after logind gave no answer it is asked again.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// The same for a notification.
 const WARN_WAIT: Duration = Duration::from_secs(1);
@@ -281,6 +281,77 @@ pub async fn run(lock_on_sleep: bool) -> zbus::Result<()> {
     .await
 }
 
+/// What the daemon needs of logind before it can go by it.
+struct Logind {
+    manager: ManagerProxy<'static>,
+    session: SessionProxy<'static>,
+    facts: SessionFacts,
+    locks: LockStream,
+    sleeps: PrepareForSleepStream,
+}
+
+impl Logind {
+    async fn ask(connection: &zbus::Connection) -> zbus::Result<Logind> {
+        let manager = ManagerProxy::new(connection).await?;
+        let session = SessionProxy::builder(connection)
+            .path(manager.get_session("auto").await?)
+            // zbus fills its cache of properties with a call that the time limit doesn't cover.
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
+        Ok(Logind {
+            facts: facts(&session).await?,
+            locks: session.receive_lock().await?,
+            sleeps: manager.receive_prepare_for_sleep().await?,
+            manager,
+            session,
+        })
+    }
+}
+
+/// Whether `error` says that the connection to the bus is gone, and not only that logind didn't answer.
+fn closed(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::InputOutput(_)) && !timed_out(error)
+}
+
+/// Locks a session of which logind doesn't say whether its login was authenticated, and asks logind again until it does:
+/// the lock screen doesn't need logind, and an open session can't wait for it. Also says whether a lock screen has locked
+/// by then; whoever got past that one has given the password.
+async fn ask_behind_lock(
+    connection: &zbus::Connection,
+    screen: &mut Screen,
+    said: &mut (impl futures_util::stream::FusedStream<Item = (u64, Said)> + Unpin),
+    warn: &impl AsyncFn(&str),
+) -> zbus::Result<(Logind, bool)> {
+    let mut locked = screen.lock(START_WAIT).await == Locking::Locked;
+    if !locked {
+        warn("The screen could not be locked").await;
+    }
+    let mut ask = timer(ASK_AGAIN);
+    loop {
+        futures_util::select! {
+            () = &mut ask => {
+                match Logind::ask(connection).await {
+                    Ok(logind) => return Ok((logind, locked)),
+                    Err(error) if closed(&error) => return Err(error),
+                    Err(error) => eprintln!("lock: still nothing from logind: {error}"),
+                }
+                if !locked {
+                    locked = screen.lock(SLEEP_WAIT).await == Locking::Locked;
+                }
+                ask = timer(ASK_AGAIN);
+            }
+            heard = said.next() => {
+                let Some((run, word)) = heard else { continue };
+                locked |= word == Said::Locked;
+                if screen.heard(run, word) && screen.lock(SLEEP_WAIT).await != Locking::Locked {
+                    warn("The lock screen could not start again").await;
+                }
+            }
+        }
+    }
+}
+
 /// `run` with what a test stands in for: the bus logind is on, the lock screen, changes of `lock.toml` and the
 /// notification.
 async fn run_on(
@@ -293,26 +364,35 @@ async fn run_on(
     let mut changes = changes.fuse();
     let mut asleep = false;
     let connection = bus.method_timeout(LOGIND_WAIT).build().await?;
-    let manager = ManagerProxy::new(&connection).await?;
-    let session = SessionProxy::builder(&connection)
-        .path(manager.get_session("auto").await?)
-        // zbus fills its cache of properties with a call that the time limit doesn't cover.
-        .cache_properties(zbus::proxy::CacheProperties::No)
-        .build()
-        .await?;
-    let facts = facts(&session).await?;
-    let mut locks = session.receive_lock().await?.fuse();
-    let mut sleeps = manager.receive_prepare_for_sleep().await?.fuse();
+    let mut said = screen.said().boxed_local().fuse();
+    let (logind, locked) = match Logind::ask(&connection).await {
+        Ok(logind) => (logind, false),
+        Err(error) if closed(&error) => return Err(error),
+        Err(error) => {
+            eprintln!("lock: logind doesn't say how this session began ({error}); locking it");
+            ask_behind_lock(&connection, &mut screen, &mut said, &warn).await?
+        }
+    };
+    let Logind {
+        manager,
+        session,
+        facts,
+        locks,
+        sleeps,
+    } = logind;
+    let (mut locks, mut sleeps) = (locks.fuse(), sleeps.fuse());
+    let mut again = Timer::terminated();
     let mut delay = if lock_on_sleep {
-        Some(inhibit(&manager).await?)
+        hold_delay(&manager, &mut again).await
     } else {
         None
     };
-    let mut again = Timer::terminated();
-    let mut said = screen.said().boxed_local().fuse();
     let mut hint = Hint::new(&session);
     let mut retry = Retry::new(RETRY);
-    if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
+    if locked {
+        // Whoever unlocked it, or will, has given the password: how the login went no longer matters.
+        hint.tell(screen.locked()).await;
+    } else if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
         let locking = hint.lock(&mut screen, START_WAIT).await;
         if locking != Locking::Locked {
             if ends_unlocked(&facts) {
@@ -707,6 +787,10 @@ pub mod tests {
         silent: Arc<Mutex<Silent>>,
         /// logind's end of every sleep delay it was asked for.
         delays: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
+        /// The hints it was given.
+        told: Arc<Mutex<Vec<bool>>>,
+        /// What the daemon warned the person of.
+        warnings: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeLogind {
@@ -719,6 +803,11 @@ pub mod tests {
                 .build()
                 .await
                 .unwrap()
+        }
+
+        /// The warnings since the last time; a test that expects any has to ask for them.
+        fn warned(&self) -> Vec<String> {
+            std::mem::take(&mut *self.warnings.lock().unwrap())
         }
 
         async fn answer(&self, what: Silent) {
@@ -795,7 +884,9 @@ pub mod tests {
             false
         }
 
-        fn set_locked_hint(&self, _locked: bool) {}
+        fn set_locked_hint(&self, locked: bool) {
+            self.0.told.lock().unwrap().push(locked);
+        }
     }
 
     /// Runs the whole daemon with a lock screen that is `script` and a logind that is `silent`, next to `test`, until
@@ -811,6 +902,8 @@ pub mod tests {
             address: address.clone(),
             silent: Arc::new(Mutex::new(silent)),
             delays: Arc::default(),
+            told: Arc::default(),
+            warnings: Arc::default(),
         };
         gtk::glib::MainContext::new().block_on(async {
             let connection = logind.serve().await;
@@ -821,7 +914,8 @@ pub mod tests {
                 "-c".into(),
                 script.to_owned().into(),
             ]);
-            let warn = async |summary: &str| panic!("the daemon warned: {summary}");
+            let warn =
+                async |summary: &str| logind.warnings.lock().unwrap().push(summary.to_owned());
             let run = std::pin::pin!(run_on(
                 bus,
                 screen,
@@ -831,33 +925,121 @@ pub mod tests {
             ));
             let test = std::pin::pin!(test(&logind, &emitter));
             let both = futures_util::future::select(run, test);
-            match gtk::glib::future_with_timeout(WAIT * 2, both)
+            let ended = match gtk::glib::future_with_timeout(WAIT * 2, both)
                 .await
                 .expect("the daemon is stuck")
             {
                 futures_util::future::Either::Left((ended, _)) => Some(ended),
                 futures_util::future::Either::Right(_) => None,
-            }
+            };
+            assert_eq!(logind.warned(), [] as [&str; 0]);
+            ended
         })
     }
 
-    #[test]
-    fn a_logind_that_never_answers_at_the_start_ends_the_daemon() {
-        // systemd starts it again a second later.
-        for silent in [Silent::GetSession, Silent::Properties, Silent::Inhibit] {
-            let mark =
-                std::env::temp_dir().join(format!("autark-lock-start-{}", std::process::id()));
-            let _ = std::fs::remove_file(&mark);
-            let asked = std::time::Instant::now();
-            let ended = with_daemon(
-                &format!(": > {}; echo locked", mark.display()),
-                silent,
-                async |_, _| std::future::pending().await,
-            );
-            assert!(matches!(ended, Some(Err(_))), "{silent:?}: {ended:?}");
-            assert!(asked.elapsed() < Duration::from_secs(4), "{silent:?}");
-            assert!(!mark.exists(), "{silent:?}");
+    /// A lock screen that is `first` on its first `times` runs and `then` afterwards, and the file that counts the runs.
+    fn first_then(
+        name: &str,
+        times: usize,
+        first: &str,
+        then: &str,
+    ) -> (String, std::path::PathBuf) {
+        let runs =
+            std::env::temp_dir().join(format!("autark-lock-daemon-{name}-{}", std::process::id()));
+        std::fs::write(&runs, "").unwrap();
+        let script = format!(
+            "echo run >> {0}; if [ $(wc -l < {0}) -le {times} ]; then {first}; else {then}; fi",
+            runs.display()
+        );
+        (script, runs)
+    }
+
+    fn count(runs: &std::path::Path) -> usize {
+        std::fs::read_to_string(runs).unwrap().lines().count()
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + WAIT;
+        while !done() {
+            assert!(std::time::Instant::now() < end, "never: {what}");
+            gtk::glib::timeout_future(Duration::from_millis(20)).await;
         }
+    }
+
+    #[test]
+    fn a_logind_that_is_silent_at_the_start_is_asked_again_behind_a_lock_screen() {
+        for silent in [Silent::GetSession, Silent::Properties] {
+            // The first lock screen crashes while logind is still silent.
+            let (script, runs) =
+                first_then("silent", 1, "echo locked", "echo locked; exec sleep 15");
+            let ended = with_daemon(&script, silent, async |logind, emitter| {
+                until("a second lock screen", || count(&runs) == 2).await;
+                assert_eq!(logind.delays().0, 0);
+                *logind.silent.lock().unwrap() = Silent::Nothing;
+                // From here on it's the daemon it would have been.
+                logind.until((1, true)).await;
+                until("the hint", || *logind.told.lock().unwrap() == [true]).await;
+                FakeLogind::prepare_for_sleep(emitter, true).await.unwrap();
+                logind.until((1, false)).await;
+                assert_eq!(count(&runs), 2);
+            });
+            assert!(ended.is_none(), "{silent:?}: {ended:?}");
+            std::fs::remove_file(&runs).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_password_given_while_logind_was_silent_is_not_asked_for_again() {
+        // logind then says the login asked for none, but the lock screen has.
+        let (script, runs) = first_then("given", 9, "echo locked; echo unlocked", "exit 1");
+        let ended = with_daemon(&script, Silent::GetSession, async |logind, _| {
+            until("a lock screen", || count(&runs) == 1).await;
+            *logind.silent.lock().unwrap() = Silent::Nothing;
+            logind.until((1, true)).await;
+            gtk::glib::timeout_future(Duration::from_millis(300)).await;
+            assert_eq!(count(&runs), 1);
+            assert_eq!(*logind.told.lock().unwrap(), [] as [bool; 0]);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
+    fn a_lock_screen_that_fails_while_logind_is_silent_is_tried_again() {
+        let (script, runs) = first_then("fails", 2, "exit 1", "echo locked; exec sleep 15");
+        let ended = with_daemon(&script, Silent::GetSession, async |logind, _| {
+            until("a third try", || count(&runs) == 3).await;
+            assert_eq!(logind.delays().0, 0);
+            assert_eq!(logind.warned().len(), 1);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
+    fn a_bus_that_closes_while_logind_is_silent_ends_the_daemon_with_an_error() {
+        let (script, runs) = first_then("closes", 9, "echo locked; exec sleep 12", "exit 1");
+        let ended = with_daemon(&script, Silent::GetSession, async |logind, _| {
+            until("a lock screen", || count(&runs) == 1).await;
+            let _ = logind.bus.lock().unwrap().0.kill();
+            std::future::pending().await
+        });
+        assert!(matches!(ended, Some(Err(_))), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
+    fn a_logind_that_gives_no_sleep_delay_at_the_start_is_asked_again() {
+        let ended = with_daemon(
+            "echo locked; exec sleep 15",
+            Silent::Inhibit,
+            async |logind, _| {
+                until("the first time", || logind.delays().0 == 1).await;
+                *logind.silent.lock().unwrap() = Silent::Nothing;
+                logind.until((2, true)).await;
+            },
+        );
+        assert!(ended.is_none(), "{ended:?}");
     }
 
     #[test]
