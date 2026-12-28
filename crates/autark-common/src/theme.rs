@@ -745,7 +745,8 @@ pub struct Palette {
     pub knob: String,
     /// The light behind something lit in a picture, in the accent's brighter shade.
     pub glow: String,
-    /// Something running hot.
+    /// Something running hot. Its words go on a `bubble`, never straight on the picture: there they are under
+    /// 3:1 over many wallpapers.
     pub heat: String,
     /// Words written straight on the picture.
     pub on_picture: String,
@@ -898,7 +899,7 @@ impl Palette {
 
     /// The tokens of a page's picture and of the controls, which differ between the looks only in the shades given.
     fn set_picture(&mut self, dark: bool, night_bubble: &str, control_on: &str, glow: &str) {
-        self.veil = rgba(&self.surface, 0.60);
+        self.veil = rgba(&self.surface, 0.64);
         (self.bubble, self.bubble_line, self.heat) = if dark {
             (
                 rgba(night_bubble, 0.60),
@@ -1028,10 +1029,8 @@ impl Palette {
             palette.surface.clone()
         };
         palette.set_picture(dark, &control_on, &control_on, glow);
-        if dark {
-            // Linen's night surface is lighter than Frost's: more of it has to lie over a pale wallpaper.
-            palette.veil = rgba(&palette.surface, 0.68);
-        }
+        // Linen's night surface is lighter than Frost's: more of it has to lie over a pale photo.
+        palette.veil = rgba(&palette.surface, 0.70);
         palette.legible_accent_text(dark, None);
         palette.set_on_danger();
         if contrast {
@@ -2861,11 +2860,36 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert_ne!(light.manor[..20], dark.manor[..20]);
     }
 
-    /// What lies on a page's picture (the wallpaper under the veil) reads, plain and in a bubble: over every sky the
-    /// desktop ships, and over the darkest and lightest the design measured its Frost picture at under the veil.
+    /// Every colour a shipped scene is drawn with.
+    fn scene_colours() -> Vec<&'static str> {
+        use crate::wallpaper::{Art, FROST_DARK, LINEN_DARK, SCENES};
+        SCENES
+            .iter()
+            .chain([&LINEN_DARK, &FROST_DARK])
+            .flat_map(|scene| match scene.art {
+                Art::Hills {
+                    sky,
+                    band,
+                    sun,
+                    hills,
+                } => [sky, band, sun].into_iter().chain(hills).collect(),
+                Art::Fields {
+                    top,
+                    bottom,
+                    fields,
+                    sweep,
+                } => [top, bottom, sweep.from, sweep.to]
+                    .into_iter()
+                    .chain(fields.iter().map(|field| field.colour))
+                    .collect::<Vec<_>>(),
+            })
+            .collect()
+    }
+
+    /// What lies on a page's picture (the wallpaper under the veil) reads, plain and in a bubble: over every colour of
+    /// every scene, and over black and white, which bound any photo.
     #[test]
     fn what_lies_on_a_picture_reads_in_both_looks() {
-        let under_veil = [["#B7D0F9", "#F5F8FC"], ["#121725", "#35345E"]];
         for design in [Design::Linen, Design::Frost] {
             for dark in [false, true] {
                 let theme = Theme {
@@ -2875,32 +2899,19 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 };
                 let palette = theme.palette();
                 let token = |name| token(&palette, name);
-                let skies = crate::wallpaper::SCENES
-                    .iter()
-                    .filter_map(|scene| match scene.art {
-                        crate::wallpaper::Art::Hills { sky, .. } => Some(sky),
-                        _ => None,
-                    });
-                let grounds = skies
-                    .map(|sky| over(token("veil"), sky))
-                    .chain(under_veil[usize::from(dark)].map(String::from));
-                for ground in grounds {
+                for colour in scene_colours().into_iter().chain(["#000000", "#FFFFFF"]) {
+                    let ground = over(token("veil"), colour);
                     let bubble = over(token("bubble"), &ground);
                     for (ink, under, least) in [
                         ("on_picture", &ground, 4.5),
                         ("text", &bubble, 4.5),
-                        // A large figure.
-                        ("heat", &ground, 3.0),
+                        // A large figure, which is written on a bubble only.
+                        ("heat", &bubble, 3.0),
                     ] {
-                        // The heat is only drawn on the Frost picture's own grounds.
-                        if ink == "heat" && !under_veil[usize::from(dark)].contains(&under.as_str())
-                        {
-                            continue;
-                        }
                         let ratio = contrast_ratio(token(ink), under);
                         assert!(
                             ratio >= least,
-                            "{design:?} dark {dark}: {ink} on {under} is {ratio:.2}"
+                            "{design:?} dark {dark}: {ink} on {under}, over {colour}, is {ratio:.2}"
                         );
                     }
                 }

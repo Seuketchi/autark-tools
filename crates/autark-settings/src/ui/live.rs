@@ -86,7 +86,8 @@ pub fn bubble(cr: &gtk::cairo::Context, x: f64, y: f64, radius: f64) {
 
 /// Calls `step` on every frame of `widget`'s with the seconds since it started, and redraws it, for as long as `step`
 /// returns true. Only while the widget is mapped and motion is on: otherwise no tick callback stays on it, and the
-/// picture rests as it was built. A new map starts again from nought.
+/// picture rests as it was built. A new map starts again from nought. Turning Reduce motion off while the page is open
+/// leaves its picture still until then.
 pub fn animate(widget: &impl IsA<gtk::Widget>, step: impl FnMut(f64) -> bool + 'static) {
     let step = Rc::new(RefCell::new(step));
     let drive = motion::Drive::default();
@@ -200,10 +201,10 @@ mod tests {
         settle(400);
         // With its hairline.
         assert_eq!(frame.measure(gtk::Orientation::Vertical, -1).1, LINE);
-        // Daylight's sky, #DCE6F2, under 60 % of Linen's white.
+        // Daylight's sky, #DCE6F2, under 70 % of Linen's white.
         let colour = shown(&frame, 20, 20);
         assert!(
-            near(colour, [241, 245, 250]),
+            near(colour, [245, 248, 251]),
             "the scene, veiled: {colour:?}"
         );
 
@@ -221,7 +222,7 @@ mod tests {
         settle(1500);
         let colour = shown(&frame, 20, 20);
         assert!(
-            near(colour, [255, 153, 153]),
+            near(colour, [255, 179, 179]),
             "the picture, veiled: {colour:?}"
         );
         window.close();
