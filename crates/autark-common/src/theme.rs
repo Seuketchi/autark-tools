@@ -2893,7 +2893,8 @@ windowcontrols:not(.autark-controls) button.close:hover {
                         ("heat", &ground, 3.0),
                     ] {
                         // The heat is only drawn on the Frost picture's own grounds.
-                        if ink == "heat" && !under_veil[usize::from(dark)].contains(&under.as_str()) {
+                        if ink == "heat" && !under_veil[usize::from(dark)].contains(&under.as_str())
+                        {
                             continue;
                         }
                         let ratio = contrast_ratio(token(ink), under);
@@ -2905,7 +2906,10 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 }
                 // The choice that is on, in a segmented control.
                 let on = over(token("control_on"), &palette.surface);
-                assert!(contrast_ratio(&palette.text, &on) >= 4.5, "{design:?} dark {dark}: {on}");
+                assert!(
+                    contrast_ratio(&palette.text, &on) >= 4.5,
+                    "{design:?} dark {dark}: {on}"
+                );
             }
         }
     }

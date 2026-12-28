@@ -25,8 +25,8 @@ pub fn picture(height: i32) -> gtk::Overlay {
     scene.add_css_class("wall");
     scene.set_draw_func(|_, cr, width, height| {
         let look = theme::look();
-        let scene = wallpaper::scene_for(&look.theme.wallpaper, look.dark)
-            .unwrap_or(&wallpaper::SCENES[0]);
+        let scene =
+            wallpaper::scene_for(&look.theme.wallpaper, look.dark).unwrap_or(&wallpaper::SCENES[0]);
         wallpaper::draw(cr, scene, width.into(), height.into());
     });
     let own = gtk::Picture::new();
@@ -202,7 +202,10 @@ mod tests {
         assert_eq!(frame.measure(gtk::Orientation::Vertical, -1).1, LINE);
         // Daylight's sky, #DCE6F2, under 60 % of Linen's white.
         let colour = shown(&frame, 20, 20);
-        assert!(near(colour, [241, 245, 250]), "the scene, veiled: {colour:?}");
+        assert!(
+            near(colour, [241, 245, 250]),
+            "the scene, veiled: {colour:?}"
+        );
 
         let red = std::path::PathBuf::from(&home).join("red.png");
         gtk::gdk::MemoryTexture::new(
@@ -217,7 +220,10 @@ mod tests {
         theme(red.to_str().unwrap());
         settle(1500);
         let colour = shown(&frame, 20, 20);
-        assert!(near(colour, [255, 153, 153]), "the picture, veiled: {colour:?}");
+        assert!(
+            near(colour, [255, 153, 153]),
+            "the picture, veiled: {colour:?}"
+        );
         window.close();
     }
 

@@ -196,7 +196,10 @@ mod tests {
 
     fn words(widget: &impl IsA<gtk::Widget>) -> Vec<String> {
         let mut found = Vec::new();
-        if let Some(label) = widget.upcast_ref::<gtk::Widget>().downcast_ref::<gtk::Label>() {
+        if let Some(label) = widget
+            .upcast_ref::<gtk::Widget>()
+            .downcast_ref::<gtk::Label>()
+        {
             found.push(label.label().to_string());
         }
         let mut child = widget.upcast_ref::<gtk::Widget>().first_child();
@@ -287,8 +290,15 @@ mod tests {
     fn a_notice_says_what_is_wrong_and_offers_the_way_out() {
         gtk::init().expect("a display");
         let action = gtk::Button::with_label("Restart it");
-        let notice = notice("The service stopped", Some("Nothing is saved."), Some(&action));
-        assert_eq!(words(&notice)[..2], ["The service stopped", "Nothing is saved."]);
+        let notice = notice(
+            "The service stopped",
+            Some("Nothing is saved."),
+            Some(&action),
+        );
+        assert_eq!(
+            words(&notice)[..2],
+            ["The service stopped", "Nothing is saved."]
+        );
         assert!(action.is_ancestor(&notice));
         let bare = super::notice("The service stopped", None, None);
         assert_eq!(words(&bare), ["The service stopped"]);

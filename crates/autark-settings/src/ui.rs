@@ -1389,4 +1389,3 @@ pub(crate) mod tests {
         assert_eq!(second.as_ref(), Some(status.upcast_ref::<gtk::Widget>()));
     }
 }
-
