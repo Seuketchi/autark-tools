@@ -13,6 +13,8 @@ use crate::screen::{Locking, Said, Screen};
 /// session a cold start may be slow.
 const SLEEP_WAIT: Duration = Duration::from_secs(4);
 const START_WAIT: Duration = Duration::from_secs(20);
+/// How long sleep is held for an unlock that may be on its way from a lock screen that was up already.
+const LATE_UNLOCK: Duration = Duration::from_millis(500);
 /// How long logind may take to accept the locked hint; zbus itself would wait for ever.
 const HINT_WAIT: Duration = Duration::from_secs(1);
 /// How long logind may take over any other call. At the start no answer ends the daemon, and systemd starts it again.
@@ -437,7 +439,15 @@ async fn lock_for_sleep<D>(
     warn: impl AsyncFnOnce(&str),
 ) {
     screen.sleeping(true);
-    let locking = hint.lock(screen, wait).await;
+    let until = std::time::Instant::now() + wait;
+    let was_up = screen.holds();
+    let mut locking = hint.lock(screen, wait).await;
+    // A password or finger may have been accepted just before: its "unlocked" is waited for, so that the laptop doesn't
+    // sleep before the next lock screen is up. One that has only just come up can't have been unlocked yet.
+    if was_up && locking == Locking::Locked && !screen.keeps(LATE_UNLOCK).await {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        locking = hint.lock(screen, left).await;
+    }
     // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not wait longer anyway.
     // Nothing else comes before this.
     *delay = None;
@@ -558,7 +568,7 @@ pub fn only_daemon() -> Option<std::fs::File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use futures_util::future::FusedFuture;
     use std::io::BufRead;
@@ -607,7 +617,7 @@ mod tests {
 "#;
 
     /// Its process is stopped when the test ends, however it ends.
-    struct Daemon(Child);
+    pub struct Daemon(Child);
 
     impl Drop for Daemon {
         fn drop(&mut self) {
@@ -654,7 +664,7 @@ mod tests {
     const SESSION: &str = "/org/freedesktop/login1/session/s1";
 
     /// A bus of the test's own, and its address.
-    fn private_bus() -> (Daemon, String) {
+    pub fn private_bus() -> (Daemon, String) {
         let dir = std::env::temp_dir().join(format!(
             "autark-lock-hint-{}-{:?}",
             std::process::id(),
@@ -1093,7 +1103,8 @@ mod tests {
     #[test]
     fn a_password_accepted_as_the_laptop_goes_to_sleep_does_not_leave_it_open() {
         with_logind(
-            "echo locked; sleep 0.3; echo unlocked",
+            // Later than sleep is held for it.
+            "echo locked; sleep 0.8; echo unlocked",
             async |logind, screen, hint| {
                 assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
                 let mut delay = Some(());
@@ -1108,6 +1119,46 @@ mod tests {
                 assert_eq!(logind.told(), [true, false, true, false, true]);
             },
         );
+    }
+
+    #[test]
+    fn sleep_waits_for_an_unlock_that_is_on_its_way() {
+        // The first lock screen unlocks, or crashes, just as the laptop goes to sleep. The next one stays.
+        for end in ["echo unlocked", "exit 1"] {
+            let runs =
+                std::env::temp_dir().join(format!("autark-lock-late-{}", std::process::id()));
+            std::fs::write(&runs, "").unwrap();
+            let script = format!(
+                "echo run >> {0}; echo locked; [ $(wc -l < {0}) -eq 1 ] || exec sleep 2; sleep 0.2; {end}",
+                runs.display()
+            );
+            with_logind(&script, async |_, screen, hint| {
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                let mut delay = Some(());
+                lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+                assert!(delay.is_none());
+                let started = std::fs::read_to_string(&runs).unwrap().lines().count();
+                assert_eq!(started, 2, "{end}");
+                assert!(screen.holds(), "{end}");
+            });
+            std::fs::remove_file(&runs).unwrap();
+        }
+    }
+
+    #[test]
+    fn sleep_does_not_wait_long_for_a_lock_screen_that_stays() {
+        with_logind("echo locked; exec sleep 2", async |_, screen, hint| {
+            let mut delay = Some(());
+            let asked = std::time::Instant::now();
+            lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+            // It has only just come up, so nobody can have typed a password.
+            assert!(asked.elapsed() < Duration::from_millis(400));
+            let mut delay = Some(());
+            let asked = std::time::Instant::now();
+            lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+            assert!(asked.elapsed() < Duration::from_millis(900));
+            assert!(delay.is_none() && screen.holds());
+        });
     }
 
     #[test]
