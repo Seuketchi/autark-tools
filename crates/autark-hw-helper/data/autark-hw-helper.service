@@ -1,4 +1,6 @@
-# systemd unit for the hardware helper, started by D-Bus on demand.
+# systemd unit for the hardware helper, started by D-Bus on demand. While a program holds a setting, such as Cooler
+# Boost, it stays; however it ends, ExecStopPost puts the setting back, and autark-hw-helper-revert.service does after a
+# power cut.
 [Unit]
 Description=Autark hardware helper (load a driver, set a power profile or charge limit)
 
@@ -6,7 +8,12 @@ Description=Autark hardware helper (load a driver, set a power profile or charge
 Type=dbus
 BusName=org.autark.Hardware1
 ExecStart=/usr/libexec/autark-hw-helper
+# Run however the helper ended, a crash included.
+ExecStopPost=/usr/libexec/autark-hw-helper --revert
 User=root
+# What the settings held now were before.
+StateDirectory=autark-hw-helper
+StateDirectoryMode=0700
 # Loading a module is the one thing that needs a capability (modprobe is a child of the helper, so it's ambient too);
 # writing the few sysfs files it may set needs none, as root owns them.
 CapabilityBoundingSet=CAP_SYS_MODULE
