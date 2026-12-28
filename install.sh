@@ -61,6 +61,8 @@
 #        /usr/bin/autark-*, every other program         (root:root 0755; a copy with the same bytes but another owner, group or mode,
 #                                                       or a link, is replaced; a path that is not a file or a link stops the run)
 #        /usr/lib/systemd/system/autark-{hw-helper,vpn-helper,stats-power}.service
+#        /usr/lib/systemd/system/autark-hw-helper-revert.service   (ENABLED: at boot it puts back what the helper held when
+#                                                       the laptop went off)
 #        /usr/share/dbus-1/system-services/org.autark.{Hardware1,Vpn1,StatsPower1}.service   (system D-Bus activation)
 #        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
 #        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
@@ -79,7 +81,7 @@
 #        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
 #                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
-#      atomic rename. Then `systemctl daemon-reload`, a D-Bus config reload and a udev one. It enables and restarts nothing: a shell UI that
+#      atomic rename. Then `systemctl daemon-reload`, a D-Bus config reload and a udev one. It enables only autark-hw-helper-revert.service, and restarts nothing: a shell UI that
 #      is running has the old file's inode, which the Gate does not take, so log out and back in (or restart the four) after it.
 #   4. leaves /var/lib/autark-tools/installed-root.toml and /var/lib/autark-tools/rollback.sh; the latter undoes the run:
 #        su - -c 'sh /var/lib/autark-tools/rollback.sh [TS]'
@@ -255,6 +257,7 @@ bin:autark-bar:/usr/bin/autark-bar
 lib:libautark-decor.so:/usr/lib/wayfire/libautark-decor.so
 data:plugins/autark-decor/autark-decor.xml:/usr/share/wayfire/metadata/autark-decor.xml
 data:crates/autark-hw-helper/data/autark-hw-helper.service:/usr/lib/systemd/system/autark-hw-helper.service
+data:crates/autark-hw-helper/data/boot/autark-hw-helper-revert.service:/usr/lib/systemd/system/autark-hw-helper-revert.service
 data:crates/autark-vpn-helper/data/autark-vpn-helper.service:/usr/lib/systemd/system/autark-vpn-helper.service
 data:crates/autark-stats/data/autark-stats-power.service:/usr/lib/systemd/system/autark-stats-power.service
 data:crates/autark-hw-helper/data/org.autark.Hardware1.service:/usr/share/dbus-1/system-services/org.autark.Hardware1.service
@@ -327,12 +330,13 @@ do_root() {
   say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked). cargo's downloads and build folder are kept in"
   say "    /var/cache/private/autark-tools-build: delete it if you stop trusting a crate or commit that was built there;"
   say "  - install these (the programs root:root 0755 in /usr/bin, the one place they live; the Gate wants the UI there), copying any that differ"
-  say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing enabled or restarted):"
+  say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing restarted):"
   while IFS= read -r line; do
     kind=${line%%:*} src=${line#*:} dest=${src#*:}
     if [ -e "$dest" ]; then state=replace; else state=new; fi
     say "      $state  $dest"
   done < <(root_files)
+  say "  - systemctl enable autark-hw-helper-revert.service (at a boot it puts back what the helper still held when the laptop went off);"
   say "  - run systemctl daemon-reload, reload D-Bus and udev; write /var/lib/autark-tools/installed-root.toml and rollback.sh."
   say "  Afterwards log out and back in (or restart $UI_NAMES): a shell UI that is already running has the old file's inode,"
   say "  and the Gate approves nothing from it until it is restarted."
@@ -392,6 +396,10 @@ while IFS="$tab" read -r kind dest newsha oldsha idx meta; do
   if [ "$oldsha" != - ] && [ "$cur" = "$oldsha" ]; then echo "already as before: $dest"; continue; fi
   if [ "$cur" != "$newsha" ] && [ "$cur" != - ]; then echo "left alone (changed since): $dest"; continue; fi
   if [ "$oldsha" = - ]; then
+    # disabled while the unit is still there to say what enabling it made
+    if [ "$dest" = /usr/lib/systemd/system/autark-hw-helper-revert.service ]; then
+      systemctl disable autark-hw-helper-revert.service || echo "rollback.sh: could not disable autark-hw-helper-revert.service" >&2
+    fi
     rm -f "$path"; echo "removed: $dest"
   else
     tmp=$(dirname "$path")/.rollback.$$.$(basename "$path")
@@ -523,6 +531,8 @@ do_root_apply() {
     built+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
   done < <(root_files)
   rm -rf "$BUILD_OUT"
+  # Every run, and before the one that finds nothing to install ends: an enable that failed last time is tried again.
+  systemctl enable autark-hw-helper-revert.service || warn "could not enable autark-hw-helper-revert.service: what the helper holds when the laptop goes off is not put back at the next boot"
   if [ "$idx" = 0 ]; then
     rm -rf "$dir"; ts=-
     say "nothing differs: no backup was made and nothing was changed"
@@ -535,7 +545,7 @@ do_root_apply() {
   mv -f "$STATE_ROOT/installed-root.toml.new" "$STATE_ROOT/installed-root.toml"; chmod 0644 "$STATE_ROOT/installed-root.toml"
   if [ "$ts" != - ]; then reload_system; fi
   say
-  say "root pieces installed (run $ts). Nothing was enabled or restarted: a helper that is running keeps its old binary until it exits"
+  say "root pieces installed (run $ts). Nothing was restarted, and only autark-hw-helper-revert was enabled: a helper that is running keeps its old binary until it exits"
   say "(\`systemctl restart autark-hw-helper\` if one is). Undo: su - -c 'sh /var/lib/autark-tools/rollback.sh'"
   say "The per-app firewall (autark-netpolicy) is installed but off; it fails closed, so turn it on by hand:"
   say "  systemctl enable --now autark-netpolicy"
