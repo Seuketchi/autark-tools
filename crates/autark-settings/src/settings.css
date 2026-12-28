@@ -284,6 +284,11 @@ window.settings switch:checked slider {
   box-shadow: none;
 }
 
+/* As high as the knob and no more, so a slider's row is 44 like every other. */
+window.settings scale {
+  padding: 6px 12px;
+}
+
 window.settings scale trough {
   min-height: 5px;
   border: none;

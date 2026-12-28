@@ -383,7 +383,8 @@ pub fn slider(
     }
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
     scale.set_value(value);
-    scale.set_width_request(220);
+    // The design's 168 px track, and the sheet's 12 beside each end of it.
+    scale.set_width_request(192);
     scale.set_draw_value(false);
     wheel_needs_focus(&scale);
     scale.connect_value_changed(move |scale| changed(scale.value()));
@@ -1295,6 +1296,36 @@ pub(crate) mod tests {
             assert_eq!(wide as i32, cards, "in a window {window} wide");
             holder.destroy();
         }
+    }
+
+    /// The design's slider row is 44 px like every other, with a track of 168.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_slider_row_is_44_high_with_a_168_px_track() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let (scrolled, column) = page();
+        let card = group();
+        let line = slider(0.0, 100.0, 1.0, 40.0, "", "", |_| {});
+        let scale = line
+            .first_child()
+            .and_downcast::<gtk::Scale>()
+            .expect("the scale");
+        let row = row("A slider", None, &line);
+        card.append(&row);
+        column.append(&card);
+        let holder = gtk::Window::new();
+        // As `settings`, whose sheet the rows are drawn by.
+        holder.add_css_class("settings");
+        autark_common::app::adopt(&holder);
+        holder.set_default_size(960 - 252, 400);
+        holder.set_child(Some(&scrolled));
+        holder.present();
+        settle(400);
+        // The only row of its card, so no hairline under it.
+        let high = row.compute_bounds(&column).expect("laid out").height();
+        assert_eq!((high as i32, scale.range_rect().width()), (44, 168));
+        holder.destroy();
     }
 
     /// S49: the wheel over a slider without focus scrolls the page and leaves the value; with focus the slider takes it.
