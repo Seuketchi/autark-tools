@@ -7,7 +7,12 @@ use std::rc::Rc;
 use gtk::prelude::*;
 
 mod clamp;
+mod kit;
 pub mod live;
+
+// The kit comes before the pages that use it.
+#[allow(unused_imports)]
+pub use kit::*;
 
 thread_local! {
     static PUTTING_BACK: Cell<bool> = const { Cell::new(false) };
