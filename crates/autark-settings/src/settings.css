@@ -175,6 +175,17 @@ window.settings .group > .row:last-child {
   border-bottom: none;
 }
 
+/* A tinted row at an end of the card (found, or a door under the pointer) stays inside its corners. */
+window.settings .group > .row:first-child {
+  border-top-left-radius: 9px;
+  border-top-right-radius: 9px;
+}
+
+window.settings .group > .row:last-child {
+  border-bottom-left-radius: 9px;
+  border-bottom-right-radius: 9px;
+}
+
 /* A row with a sign before it (ui/kit.rs): the 32 px tile and 6 above and below make its 44. */
 window.settings .row.item {
   min-height: 32px;
@@ -191,16 +202,6 @@ window.settings button.row.door {
 
 window.settings button.row.door:hover {
   background-color: alpha(@text, 0.03);
-}
-
-window.settings .group > button.row.door:first-child {
-  border-top-left-radius: 9px;
-  border-top-right-radius: 9px;
-}
-
-window.settings .group > button.row.door:last-child {
-  border-bottom-left-radius: 9px;
-  border-bottom-right-radius: 9px;
 }
 
 /* A row that was searched for, or whose picture is playing above. */

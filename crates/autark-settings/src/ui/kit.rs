@@ -30,6 +30,8 @@ fn drawing(size: i32) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
         .content_width(size)
         .content_height(size)
+        // Never stretched by what holds it: a sign is drawn as wide as it is given.
+        .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
@@ -334,6 +336,57 @@ mod tests {
             .map(|channel| (channel * 255.0).round() as u8);
         // Clear of the sign across the middle and of the round corners.
         assert_eq!(shown(&tile, 16, 4), [r, g, b]);
+        window.close();
+    }
+
+    /// A sign stretched by the button it is in would be drawn large and cut off.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_sign_of_the_way_back_is_drawn_square() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let back = back("Network", |_| {});
+        back.set_halign(gtk::Align::Start);
+        back.set_valign(gtk::Align::Start);
+        let window = gtk::Window::new();
+        window.add_css_class("settings");
+        window.set_child(Some(&back));
+        window.present();
+        settle(300);
+        let sign = back.child().expect("the sign");
+        assert_eq!((sign.width(), sign.height()), (16, 16));
+        window.close();
+    }
+
+    /// A tinted row at the foot of a card stays inside its rounded corners.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_found_row_keeps_to_the_cards_corners() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let card = super::super::group();
+        let row = super::super::row("Found", None, &gtk::Switch::new());
+        row.add_css_class("found");
+        card.append(&row);
+        let window = gtk::Window::new();
+        window.add_css_class("settings");
+        autark_common::app::adopt(&window);
+        card.set_valign(gtk::Align::Start);
+        window.set_child(Some(&card));
+        window.present();
+        settle(400);
+        let (width, height) = (card.width() as usize, card.height() as usize);
+        let middle = shown(&card, width / 2, height - 3);
+        // Two pixels in from each corner is outside its 10 px curve.
+        for x in [2, width - 3] {
+            for y in [2, height - 3] {
+                assert_ne!(
+                    shown(&card, x, y),
+                    middle,
+                    "the corner at {x}, {y} is tinted"
+                );
+            }
+        }
         window.close();
     }
 }
