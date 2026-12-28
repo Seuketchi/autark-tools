@@ -7,7 +7,7 @@
 //! Online), and put only its application (client) ID in `client_id`: `client_secret` stays empty, and
 //! PKCE takes its place.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +51,9 @@ pub struct Account {
     /// A manor's `https://` address, without a trailing slash; empty for every other account.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// The provider has refused the refresh token: nothing works until the person signs in again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_expired: bool,
 }
 
 impl Account {
@@ -99,8 +102,12 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load() -> File {
-    let path = path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    load_from(&path())
+}
+
+/// The accounts file at `path`; an empty one if it can't be read.
+pub fn load_from(path: &Path) -> File {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return File::default();
     };
     toml::from_str(&text).unwrap_or_else(|err| {
@@ -111,8 +118,11 @@ pub fn load() -> File {
 
 /// Saves the file, readable only by you, replacing the old one in one step.
 pub fn save(file: &File) -> Result<(), String> {
+    save_to(&path(), file)
+}
+
+pub fn save_to(path: &Path, file: &File) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let path = path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
@@ -121,7 +131,7 @@ pub fn save(file: &File) -> Result<(), String> {
     std::fs::write(&temporary, text).map_err(|err| format!("{}: {err}", temporary.display()))?;
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
         .map_err(|err| format!("{}: {err}", temporary.display()))?;
-    std::fs::rename(&temporary, &path).map_err(|err| format!("{}: {err}", path.display()))
+    std::fs::rename(&temporary, path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// An id from the address and provider that no other account has: `ada-gmail`, `ada-gmail-2`.
@@ -427,6 +437,11 @@ mod tests {
         };
         file.account
             .push(preset("fastmail", "ada@fastmail.com").unwrap());
+        let text = toml::to_string_pretty(&file).unwrap();
+        assert_eq!(toml::from_str::<File>(&text).unwrap(), file);
+        // The mark of a sign-in that ran out is written only where there is one.
+        assert!(!text.contains("sign_in_expired"), "{text}");
+        file.account[0].sign_in_expired = true;
         let text = toml::to_string_pretty(&file).unwrap();
         assert_eq!(toml::from_str::<File>(&text).unwrap(), file);
         assert_eq!(

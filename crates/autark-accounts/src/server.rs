@@ -1,6 +1,7 @@
 //! `org.autark.Accounts1`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,8 @@ pub struct Accounts {
     /// Held while the accounts file is changed. Calls run side by side and may wait on the keyring in between,
     /// so without it two could pick one id, or one could save over the other.
     writing: AsyncMutex<()>,
+    /// The accounts file (`model::path`; a test's is elsewhere).
+    file: PathBuf,
 }
 
 impl Default for Accounts {
@@ -54,7 +57,16 @@ impl Accounts {
         Accounts {
             tokens: Mutex::new(HashMap::new()),
             writing: AsyncMutex::new(()),
+            file: model::path(),
         }
+    }
+
+    fn load(&self) -> model::File {
+        model::load_from(&self.file)
+    }
+
+    fn save(&self, file: &model::File) -> Result<(), String> {
+        model::save_to(&self.file, file)
     }
 
     fn cached(&self, id: &str) -> Option<String> {
@@ -102,7 +114,8 @@ fn failed(why: String) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(why)
 }
 
-/// Says that an account was added, removed or signed in again. The change is made either way.
+/// Says that an account was added, removed or signed in again, or that its sign-in ran out. The change is made either
+/// way.
 async fn say_changed(emitter: &SignalEmitter<'_>) {
     if let Err(err) = Accounts::accounts_changed(emitter).await {
         eprintln!("accounts: could not signal the change: {err}");
@@ -151,10 +164,92 @@ fn open_in_browser(url: &str) {
     }
 }
 
+impl Accounts {
+    /// A new refresh token for an account that is here already. The caller holds `writing`.
+    async fn signed_in_again(
+        &self,
+        connection: &zbus::Connection,
+        emitter: &SignalEmitter<'_>,
+        id: &str,
+        email: &str,
+        refresh: &str,
+    ) -> Result<(), String> {
+        let label = format!("{email} (Autark)");
+        secrets::store(connection, id, "refresh_token", &label, refresh).await?;
+        self.mark(id, false);
+        say_changed(emitter).await;
+        Ok(())
+    }
+
+    /// Writes down on the account whether its sign-in has run out, and says whether that is news. The caller holds
+    /// `writing`.
+    fn mark(&self, id: &str, expired: bool) -> bool {
+        let mut file = self.load();
+        let Some(account) = file
+            .account
+            .iter_mut()
+            .find(|account| account.id == id && account.sign_in_expired != expired)
+        else {
+            return false;
+        };
+        account.sign_in_expired = expired;
+        self.save(&file)
+            .inspect_err(|err| eprintln!("accounts: {id}: {err}"))
+            .is_ok()
+    }
+
+    /// An access token for an OAuth account: the one still good, else a new one from its refresh token.
+    async fn access_token(
+        &self,
+        connection: &zbus::Connection,
+        emitter: &SignalEmitter<'_>,
+        file: &model::File,
+        account: &Account,
+        spec: &'static oauth::Provider,
+    ) -> Result<String, String> {
+        let id = &account.id;
+        if let Some(token) = self.cached(id) {
+            return Ok(token);
+        }
+        let refresh = secrets::read_or_unlock(connection, id, "refresh_token").await?;
+        let client = oauth_client(file, &account.provider)?;
+        let used = refresh.clone();
+        let reply = blocking::unblock(move || oauth::refresh(spec, &client, &used)).await;
+        if let Err(oauth::Failed::GrantRefused(_)) = &reply {
+            let _writing = self.writing.lock().await;
+            // While the request was out the person may have signed in again, or another app's request got a new
+            // refresh token: then what was refused is no longer what the account signs in with.
+            let same = secrets::read(connection, id, "refresh_token")
+                .await
+                .is_ok_and(|now| now == refresh);
+            if same && self.mark(id, true) {
+                say_changed(emitter).await;
+            }
+        }
+        let (access, rotated) = reply.map_err(oauth::Failed::why)?;
+        // Microsoft hands out a new refresh token and drops the old one: keep it, or the account
+        // stops working. The access token is good either way, so a failure here is only reported.
+        if let Some(rotated) = rotated {
+            let label = format!("{} (Autark)", account.email);
+            if let Err(err) =
+                secrets::store(connection, id, "refresh_token", &label, &rotated).await
+            {
+                eprintln!("accounts: could not keep the new refresh token for {id}: {err}");
+            }
+        }
+        self.keep(id, &access);
+        let _writing = self.writing.lock().await;
+        if self.mark(id, false) {
+            say_changed(emitter).await;
+        }
+        Ok(access.token)
+    }
+}
+
 #[zbus::interface(name = "org.autark.Accounts1")]
 impl Accounts {
     async fn list(&self) -> String {
-        serde_json::to_string(&model::load().account).unwrap_or_else(|_| "[]".to_owned())
+        serde_json::to_string(&self.load().account).unwrap_or_else(|_| "[]".to_owned())
     }
 
     async fn add_oauth(
@@ -163,7 +258,7 @@ impl Accounts {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         provider: String,
     ) -> zbus::fdo::Result<String> {
-        let file = model::load();
+        let file = self.load();
         let client = oauth_client(&file, &provider).map_err(failed)?;
         let spec = oauth::provider(&provider).map_err(failed)?;
         let (access, refresh) =
@@ -182,20 +277,13 @@ impl Accounts {
         };
         let _writing = self.writing.lock().await;
         // Read the file again: it may have changed while the browser was open.
-        let mut file = model::load();
+        let mut file = self.load();
         if let Some(existing) = file.account.iter().find(|account| {
             account.provider == provider && account.email.eq_ignore_ascii_case(&email)
         }) {
-            secrets::store(
-                connection,
-                &existing.id.clone(),
-                "refresh_token",
-                &format!("{email} (Autark)"),
-                &refresh,
-            )
-            .await
-            .map_err(failed)?;
-            say_changed(&emitter).await;
+            self.signed_in_again(connection, &emitter, &existing.id, &email, &refresh)
+                .await
+                .map_err(failed)?;
             return Ok(existing.id.clone());
         }
         let mut account = model::preset(&provider, &email).map_err(failed)?;
@@ -212,7 +300,7 @@ impl Accounts {
         self.keep(&account.id, &access);
         let id = account.id.clone();
         file.account.push(account);
-        model::save(&file).map_err(failed)?;
+        self.save(&file).map_err(failed)?;
         say_changed(&emitter).await;
         Ok(id)
     }
@@ -253,7 +341,7 @@ impl Accounts {
             ));
         }
         let _writing = self.writing.lock().await;
-        let mut file = model::load();
+        let mut file = self.load();
         account.id = model::make_id(&file, &provider, &email);
         secrets::store(
             connection,
@@ -266,7 +354,7 @@ impl Accounts {
         .map_err(failed)?;
         let id = account.id.clone();
         file.account.push(account);
-        model::save(&file).map_err(failed)?;
+        self.save(&file).map_err(failed)?;
         say_changed(&emitter).await;
         Ok(id)
     }
@@ -282,7 +370,7 @@ impl Accounts {
         let token = model::manor_token(&token).map_err(failed)?;
         let mut account = model::manor(&address, token.is_some()).map_err(failed)?;
         let _writing = self.writing.lock().await;
-        account.id = model::make_id(&model::load(), model::MANOR, &account.name);
+        account.id = model::make_id(&self.load(), model::MANOR, &account.name);
         if let Some(token) = token {
             let label = format!("{} (Autark)", account.name);
             secrets::store(connection, &account.id, "token", &label, token)
@@ -290,10 +378,10 @@ impl Accounts {
                 .map_err(failed)?;
         }
         // Read after the keyring: the file may have been edited while it asked for its password.
-        let mut file = model::load();
+        let mut file = self.load();
         let id = account.id.clone();
         file.account.push(account);
-        model::save(&file).map_err(failed)?;
+        self.save(&file).map_err(failed)?;
         say_changed(&emitter).await;
         Ok(id)
     }
@@ -307,7 +395,7 @@ impl Accounts {
         id: String,
     ) -> zbus::fdo::Result<()> {
         let _writing = self.writing.lock().await;
-        let Some(auth) = model::load()
+        let Some(auth) = self.load()
             .account
             .iter()
             .find(|account| account.id == id)
@@ -320,9 +408,9 @@ impl Accounts {
                 .await
                 .map_err(|why| failed(format!("“{id}” was not removed: {why}")))?;
         }
-        let mut file = model::load();
+        let mut file = self.load();
         file.account.retain(|account| account.id != id);
-        model::save(&file).map_err(failed)?;
+        self.save(&file).map_err(failed)?;
         self.tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -331,7 +419,8 @@ impl Accounts {
         Ok(())
     }
 
-    /// An account was added, removed or signed in again. It says nothing about which: ask `List`.
+    /// An account was added, removed or signed in again, or its sign-in ran out (`sign_in_expired` in `List`). It says
+    /// nothing about which: ask `List`.
     #[zbus(signal)]
     async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
@@ -353,10 +442,11 @@ impl Accounts {
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         id: String,
     ) -> zbus::fdo::Result<(String, String, String)> {
         let program = program_of(connection, &header).await.map_err(failed)?;
-        let file = model::load();
+        let file = self.load();
         let found: Option<Account> = file
             .account
             .iter()
@@ -388,30 +478,12 @@ impl Accounts {
                 Ok(("password".to_owned(), account.user().to_owned(), password))
             }
             Auth::OAuth => {
-                if let Some(token) = self.cached(&id) {
-                    return Ok(("oauth".to_owned(), account.user().to_owned(), token));
-                }
-                let refresh = secrets::read_or_unlock(connection, &id, "refresh_token")
+                let spec = oauth::provider(&account.provider).map_err(failed)?;
+                let token = self
+                    .access_token(connection, &emitter, &file, &account, spec)
                     .await
                     .map_err(failed)?;
-                let spec = oauth::provider(&account.provider).map_err(failed)?;
-                let client = oauth_client(&file, &account.provider).map_err(failed)?;
-                let (access, rotated) =
-                    blocking::unblock(move || oauth::refresh(spec, &client, &refresh))
-                        .await
-                        .map_err(failed)?;
-                // Microsoft hands out a new refresh token and drops the old one: keep it, or the account
-                // stops working. The access token is good either way, so a failure here is only reported.
-                if let Some(rotated) = rotated {
-                    let label = format!("{} (Autark)", account.email);
-                    if let Err(err) =
-                        secrets::store(connection, &id, "refresh_token", &label, &rotated).await
-                    {
-                        eprintln!("accounts: could not keep the new refresh token for {id}: {err}");
-                    }
-                }
-                self.keep(&id, &access);
-                Ok(("oauth".to_owned(), account.user().to_owned(), access.token))
+                Ok(("oauth".to_owned(), account.user().to_owned(), token))
             }
         }
     }
@@ -468,5 +540,407 @@ mod tests {
         assert_eq!(oauth_client(&file, "outlook").unwrap().client_id, "m");
         assert!(oauth_client(&file, "icloud").is_err());
         assert!(oauth_client(&file, "").is_err());
+    }
+
+    /// What the service records about a sign-in. The accounts file, the keyring and the provider are all stand-ins: a
+    /// temporary folder, a private bus with no service folders (so no real keyring can be started on it) and a token
+    /// page on this computer.
+    mod sign_in {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use futures_util::StreamExt;
+        use futures_util::future::{Either, select};
+        use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+
+        use super::*;
+        use crate::client::{AccountsChangedStream, AccountsProxy};
+
+        const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
+        const ITEM: &str = "/org/freedesktop/secrets/collection/login/1";
+        const EXPIRED: (u16, &str) = (
+            400,
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
+        );
+        const GOOD: (u16, &str) = (200, r#"{"access_token":"at","expires_in":3600}"#);
+
+        /// The one refresh token the stand-in keyring holds.
+        type Kept = Arc<Mutex<String>>;
+
+        fn at(path: &str) -> OwnedObjectPath {
+            OwnedObjectPath::try_from(path.to_owned()).unwrap()
+        }
+
+        struct Service;
+
+        #[zbus::interface(name = "org.freedesktop.Secret.Service")]
+        impl Service {
+            fn search_items(
+                &self,
+                _attributes: HashMap<String, String>,
+            ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
+                (vec![at(ITEM)], vec![])
+            }
+
+            fn open_session(
+                &self,
+                _algorithm: String,
+                _input: OwnedVariant,
+            ) -> (OwnedVariant, OwnedObjectPath) {
+                (
+                    OwnedVariant::try_from(Variant::from("")).unwrap(),
+                    at("/org/freedesktop/secrets/session/1"),
+                )
+            }
+
+            fn read_alias(&self, _name: String) -> OwnedObjectPath {
+                at(COLLECTION)
+            }
+
+            fn unlock(
+                &self,
+                objects: Vec<OwnedObjectPath>,
+            ) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
+                (objects, at("/"))
+            }
+        }
+
+        struct Item(Kept);
+
+        #[zbus::interface(name = "org.freedesktop.Secret.Item")]
+        impl Item {
+            fn get_secret(
+                &self,
+                session: OwnedObjectPath,
+            ) -> (OwnedObjectPath, Vec<u8>, Vec<u8>, String) {
+                let token = self.0.lock().unwrap().clone().into_bytes();
+                (session, vec![], token, "text/plain".to_owned())
+            }
+        }
+
+        struct Collection(Kept);
+
+        #[zbus::interface(name = "org.freedesktop.Secret.Collection")]
+        impl Collection {
+            fn create_item(
+                &self,
+                _properties: HashMap<String, OwnedVariant>,
+                secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
+                _replace: bool,
+            ) -> (OwnedObjectPath, OwnedObjectPath) {
+                *self.0.lock().unwrap() = String::from_utf8(secret.2).unwrap();
+                (at(ITEM), at("/"))
+            }
+        }
+
+        /// The provider's token page: what it answers, and a token the keyring is given while a request is out.
+        #[derive(Clone)]
+        struct Page {
+            reply: Arc<Mutex<(u16, &'static str)>>,
+            meanwhile: Arc<Mutex<Option<&'static str>>>,
+        }
+
+        fn serve(page: Page, kept: Kept) -> &'static oauth::Provider {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}/token", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; length]).unwrap();
+                    if let Some(token) = page.meanwhile.lock().unwrap().take() {
+                        *kept.lock().unwrap() = token.to_owned();
+                    }
+                    let (status, body) = *page.reply.lock().unwrap();
+                    let _ = reader.get_mut().write_all(
+                        format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            });
+            provider_at(url)
+        }
+
+        fn provider_at(url: String) -> &'static oauth::Provider {
+            Box::leak(Box::new(oauth::Provider {
+                token_url: url.leak(),
+                ..oauth::GOOGLE
+            }))
+        }
+
+        /// The service with one Google account, on a bus of its own.
+        struct World {
+            accounts: Accounts,
+            connection: zbus::Connection,
+            _keyring: zbus::Connection,
+            changes: AccountsChangedStream,
+            kept: Kept,
+            page: Page,
+            provider: &'static oauth::Provider,
+            folder: PathBuf,
+            bus: Child,
+        }
+
+        impl Drop for World {
+            fn drop(&mut self) {
+                let _ = self.bus.kill();
+                let _ = self.bus.wait();
+                let _ = std::fs::remove_dir_all(&self.folder);
+            }
+        }
+
+        impl World {
+            async fn start() -> Option<World> {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let folder = std::env::temp_dir().join(format!(
+                    "autark-accounts-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::SeqCst)
+                ));
+                std::fs::create_dir_all(&folder).unwrap();
+                let config = folder.join("bus.conf");
+                std::fs::write(
+                    &config,
+                    format!(
+                        "<busconfig><type>session</type><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+                         <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                         <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                        folder.display()
+                    ),
+                )
+                .unwrap();
+                let Ok(mut bus) = Command::new("dbus-daemon")
+                    .arg(format!("--config-file={}", config.display()))
+                    .args(["--nofork", "--print-address=1"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    eprintln!("skipped: no dbus-daemon to run a private bus");
+                    return None;
+                };
+                let mut address = String::new();
+                BufReader::new(bus.stdout.take().unwrap())
+                    .read_line(&mut address)
+                    .unwrap();
+                let address = address.trim();
+                assert!(!address.is_empty(), "the private bus didn't start");
+                let builder = || zbus::connection::Builder::address(address);
+
+                let kept: Kept = Arc::new(Mutex::new("r0".to_owned()));
+                let keyring = builder()
+                    .name("org.freedesktop.secrets")
+                    .serve_at("/org/freedesktop/secrets", Service)
+                    .serve_at(COLLECTION, Collection(kept.clone()))
+                    .serve_at(ITEM, Item(kept.clone()))
+                    .build()
+                    .await
+                    .unwrap();
+                let connection = builder()
+                    .name("org.autark.Accounts1")
+                    .build()
+                    .await
+                    .unwrap();
+                let watcher = builder().build().await.unwrap();
+                let changes = AccountsProxy::new(&watcher)
+                    .await
+                    .unwrap()
+                    .receive_accounts_changed()
+                    .await
+                    .unwrap();
+
+                let accounts = Accounts {
+                    file: folder.join("accounts.toml"),
+                    ..Accounts::new()
+                };
+                let mut account = model::preset("google", "ada@gmail.com").unwrap();
+                account.id = "ada".to_owned();
+                let mut file = model::File::default();
+                file.google.client_id = "client".to_owned();
+                file.account.push(account);
+                accounts.save(&file).unwrap();
+
+                let page = Page {
+                    reply: Arc::new(Mutex::new(EXPIRED)),
+                    meanwhile: Arc::default(),
+                };
+                let provider = serve(page.clone(), kept.clone());
+                Some(World {
+                    accounts,
+                    connection,
+                    _keyring: keyring,
+                    changes,
+                    kept,
+                    page,
+                    provider,
+                    folder,
+                    bus,
+                })
+            }
+
+            fn emitter(&self) -> SignalEmitter<'static> {
+                SignalEmitter::new(&self.connection, PATH).unwrap().into_owned()
+            }
+
+            /// What an app asking for the account's token gets.
+            async fn ask_of(&self, provider: &'static oauth::Provider) -> Result<String, String> {
+                let file = self.accounts.load();
+                let account = file.account[0].clone();
+                self.accounts
+                    .access_token(&self.connection, &self.emitter(), &file, &account, provider)
+                    .await
+            }
+
+            async fn ask(&self) -> Result<String, String> {
+                self.ask_of(self.provider).await
+            }
+
+            fn set_expired(&self) {
+                let mut file = self.accounts.load();
+                file.account[0].sign_in_expired = true;
+                self.accounts.save(&file).unwrap();
+            }
+
+            fn expired(&self) -> bool {
+                self.accounts.load().account[0].sign_in_expired
+            }
+
+            /// Whether `AccountsChanged` comes: long enough for one that was sent, short enough to say none was.
+            async fn told(&mut self) -> bool {
+                let wait = async_io::Timer::after(Duration::from_millis(500));
+                matches!(select(self.changes.next(), wait).await, Either::Left((Some(_), _)))
+            }
+        }
+
+        #[test]
+        fn a_refused_refresh_token_is_recorded_listed_and_said_once() {
+            async_io::block_on(async {
+                let Some(mut world) = World::start().await else {
+                    return;
+                };
+                assert!(!world.accounts.list().await.contains("sign_in_expired"));
+                let why = world.ask().await.unwrap_err();
+                assert!(why.contains("Token has been expired or revoked."), "{why}");
+                assert!(world.expired());
+                assert!(world.accounts.list().await.contains(r#""sign_in_expired":true"#));
+                assert!(world.told().await);
+                // Asked again, refused again: nothing new to say.
+                assert!(world.ask().await.is_err());
+                assert!(world.expired());
+                assert!(!world.told().await);
+            });
+        }
+
+        #[test]
+        fn the_next_good_refresh_clears_it() {
+            async_io::block_on(async {
+                let Some(mut world) = World::start().await else {
+                    return;
+                };
+                world.set_expired();
+                *world.page.reply.lock().unwrap() = GOOD;
+                assert_eq!(world.ask().await.as_deref(), Ok("at"));
+                assert!(!world.expired());
+                assert!(world.told().await);
+            });
+        }
+
+        #[test]
+        fn a_good_refresh_of_an_account_in_good_standing_says_nothing() {
+            async_io::block_on(async {
+                let Some(mut world) = World::start().await else {
+                    return;
+                };
+                *world.page.reply.lock().unwrap() = GOOD;
+                assert_eq!(world.ask().await.as_deref(), Ok("at"));
+                assert!(!world.expired());
+                assert!(!world.told().await);
+            });
+        }
+
+        #[test]
+        fn a_failure_that_is_not_a_refusal_of_the_token_records_nothing() {
+            async_io::block_on(async {
+                let Some(mut world) = World::start().await else {
+                    return;
+                };
+                for reply in [
+                    (400, r#"{"error":"invalid_client"}"#),
+                    (503, r#"{"error":"temporarily_unavailable"}"#),
+                    (502, "Bad gateway"),
+                ] {
+                    *world.page.reply.lock().unwrap() = reply;
+                    assert!(world.ask().await.is_err(), "{reply:?}");
+                    assert!(!world.expired(), "{reply:?}");
+                }
+                // No network: nothing listens here any more.
+                let port = TcpListener::bind(("127.0.0.1", 0))
+                    .unwrap()
+                    .local_addr()
+                    .unwrap();
+                let nowhere = provider_at(format!("http://{port}/token"));
+                let why = world.ask_of(nowhere).await.unwrap_err();
+                assert!(why.contains("/token"), "{why}");
+                assert!(!world.expired());
+                assert!(!world.told().await);
+            });
+        }
+
+        #[test]
+        fn signing_in_again_clears_it() {
+            async_io::block_on(async {
+                let Some(mut world) = World::start().await else {
+                    return;
+                };
+                world.set_expired();
+                world
+                    .accounts
+                    .signed_in_again(
+                        &world.connection,
+                        &world.emitter(),
+                        "ada",
+                        "ada@gmail.com",
+                        "r1",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(*world.kept.lock().unwrap(), "r1");
+                assert!(!world.expired());
+                assert!(world.told().await);
+                assert!(!world.told().await, "said once");
+            });
+        }
+
+        #[test]
+        fn a_refusal_of_a_token_that_has_been_replaced_meanwhile_records_nothing() {
+            async_io::block_on(async {
+                let Some(mut world) = World::start().await else {
+                    return;
+                };
+                // Signed in again, or rotated by another app's request, while this one was out.
+                *world.page.meanwhile.lock().unwrap() = Some("r1");
+                assert!(world.ask().await.is_err());
+                assert!(!world.expired());
+                assert!(!world.told().await);
+            });
+        }
     }
 }
