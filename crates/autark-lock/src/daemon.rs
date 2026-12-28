@@ -15,6 +15,8 @@ const SLEEP_WAIT: Duration = Duration::from_secs(4);
 const START_WAIT: Duration = Duration::from_secs(20);
 /// How long logind may take to accept the locked hint; zbus itself would wait for ever.
 const HINT_WAIT: Duration = Duration::from_secs(1);
+/// The same for a notification.
+const WARN_WAIT: Duration = Duration::from_secs(1);
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -297,12 +299,7 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                     continue;
                 }
                 if signal.args()?.start {
-                    if hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked {
-                        warn("The screen could not be locked before sleep").await;
-                    }
-                    // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not
-                    // wait longer anyway.
-                    delay = None;
+                    lock_for_sleep(&mut hint, &mut screen, &mut delay, SLEEP_WAIT, warn).await;
                 } else {
                     delay = hold_delay(&manager).await;
                 }
@@ -311,6 +308,23 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     }
     drop(delay);
     Ok(())
+}
+
+/// Locks the screen before sleep and lets go of the sleep `delay`.
+async fn lock_for_sleep<D>(
+    hint: &mut Hint<'_>,
+    screen: &mut Screen,
+    delay: &mut Option<D>,
+    wait: Duration,
+    warn: impl AsyncFnOnce(&str),
+) {
+    let locking = hint.lock(screen, wait).await;
+    // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not wait longer anyway.
+    // Nothing else comes before this.
+    *delay = None;
+    if locking != Locking::Locked {
+        warn("The screen could not be locked before sleep").await;
+    }
 }
 
 /// What logind says about this session. Whatever it can't say stays empty, which counts as not authenticated.
@@ -358,11 +372,17 @@ trait Notifications {
     ) -> zbus::Result<u32>;
 }
 
-/// Logs it and says it in a critical notification, which stays until dismissed.
+/// Logs it and says it in a critical notification, which stays until dismissed. A notification service that doesn't answer
+/// within `WARN_WAIT` is left be: the daemon has the screen to look after.
 async fn warn(summary: &str) {
+    warn_on(zbus::Connection::session(), summary).await;
+}
+
+/// `warn` on the bus that `connection` gives.
+async fn warn_on(connection: impl Future<Output = zbus::Result<zbus::Connection>>, summary: &str) {
     eprintln!("lock: {summary}");
     let sent = async {
-        let connection = zbus::Connection::session().await?;
+        let connection = connection.await?;
         let notifications = NotificationsProxy::new(&connection).await?;
         let hints = std::collections::HashMap::from([("urgency", zbus::Variant::from(2u8))]);
         notifications
@@ -378,8 +398,10 @@ async fn warn(summary: &str) {
             )
             .await
     };
-    if let Err(err) = sent.await {
-        eprintln!("lock: notifying: {err}");
+    match gtk::glib::future_with_timeout(WARN_WAIT, sent).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => eprintln!("lock: notifying: {err}"),
+        Err(_) => eprintln!("lock: notifying: no answer"),
     }
 }
 
@@ -624,6 +646,84 @@ mod tests {
                 assert_eq!(logind.told(), [true, false, true]);
             },
         );
+    }
+
+    #[test]
+    fn sleep_is_let_go_before_the_person_is_told_the_screen_did_not_lock() {
+        for (script, locks) in [("echo locked", true), ("exit 1", false), ("sleep 1", false)] {
+            with_logind(script, async |_, screen, hint| {
+                let mut delay = Some(std::rc::Rc::new(()));
+                let held = std::rc::Rc::downgrade(delay.as_ref().unwrap());
+                let mut told = None;
+                let warn = async |summary: &str| {
+                    assert_eq!(held.strong_count(), 0, "sleep was still held: {script}");
+                    told = Some(summary.to_owned());
+                };
+                let wait = Duration::from_millis(500);
+                lock_for_sleep(hint, screen, &mut delay, wait, warn).await;
+                assert!(delay.is_none());
+                assert_eq!(told.is_none(), locks, "{script}");
+            });
+        }
+    }
+
+    /// The notification service: what it was told, and whether it never answers.
+    #[derive(Clone, Default)]
+    struct FakeNotifications {
+        told: Arc<Mutex<Vec<String>>>,
+        silent: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl FakeNotifications {
+        #[allow(clippy::too_many_arguments)]
+        async fn notify(
+            &self,
+            _app_name: String,
+            _replaces_id: u32,
+            _app_icon: String,
+            summary: String,
+            _body: String,
+            _actions: Vec<String>,
+            _hints: std::collections::HashMap<String, zbus::OwnedVariant>,
+            _expire_timeout: i32,
+        ) -> u32 {
+            self.told.lock().unwrap().push(summary);
+            if self.silent {
+                std::future::pending::<()>().await;
+            }
+            1
+        }
+    }
+
+    #[test]
+    fn a_notification_service_that_never_answers_does_not_hold_the_daemon_up() {
+        for silent in [false, true] {
+            with_logind("exit 1", async |_, _, hint| {
+                let bus = hint.session.inner().connection().clone();
+                let service = FakeNotifications {
+                    silent,
+                    ..Default::default()
+                };
+                bus.object_server()
+                    .at("/org/freedesktop/Notifications", service.clone())
+                    .await
+                    .unwrap();
+                bus.request_name("org.freedesktop.Notifications")
+                    .await
+                    .unwrap();
+                let asked = std::time::Instant::now();
+                warn_on(async { Ok(bus) }, "It did not lock").await;
+                assert!(asked.elapsed() < Duration::from_secs(2));
+                assert_eq!(*service.told.lock().unwrap(), ["It did not lock"]);
+            });
+        }
+        // Nor does a bus that never lets it in.
+        with_logind("exit 1", async |_, _, _| {
+            let asked = std::time::Instant::now();
+            warn_on(std::future::pending(), "It did not lock").await;
+            assert!(asked.elapsed() < Duration::from_secs(2));
+        });
     }
 
     #[test]
