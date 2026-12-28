@@ -142,13 +142,9 @@ async fn hold_delay(manager: &ManagerProxy<'_>) -> Option<OwnedFd> {
 
 /// Tells logind whether the screen is locked (the session's `LockedHint`), for programs that act on it.
 ///
-/// Only what the lock screen itself says counts. One that is up may not have locked yet, or may just have unlocked, and
-/// one that crashes while locked leaves the screen locked: the compositor sees to that.
+/// Only what the lock screen itself says counts, as `Screen::locked` has it.
 struct Hint<'a> {
     session: &'a SessionProxy<'a>,
-    /// Whether a lock screen is running, locked or not.
-    up: bool,
-    locked: bool,
     /// What logind last took, or `None` after a call that failed: it may have taken that one all the same. A new daemon
     /// starts from false and says nothing until a lock screen has, so a hint left true by one that died while locked
     /// stays: the compositor still keeps the screen locked.
@@ -159,8 +155,6 @@ impl<'a> Hint<'a> {
     fn new(session: &'a SessionProxy<'a>) -> Self {
         Self {
             session,
-            up: false,
-            locked: false,
             told: Some(false),
         }
     }
@@ -168,38 +162,29 @@ impl<'a> Hint<'a> {
     /// Puts the lock screen up, as `Screen::lock`.
     async fn lock(&mut self, screen: &mut Screen, wait: Duration) -> Locking {
         let locking = screen.lock(wait).await;
-        // With one up already there was nothing to start, so `Locked` says nothing new.
-        if !self.up {
-            self.up = locking != Locking::Failed;
-            self.locked |= locking == Locking::Locked;
-        }
-        self.tell().await;
+        self.tell(screen.locked()).await;
         locking
     }
 
     /// Takes in what the lock screen said, as `Screen::heard`.
     async fn heard(&mut self, screen: &mut Screen, run: u64, word: Said) -> bool {
-        match word {
-            Said::Locked => self.locked = true,
-            Said::Unlocked => self.locked = false,
-            Said::Ended => self.up = false,
-        }
-        self.tell().await;
-        screen.heard(run, word)
+        let again = screen.heard(run, word);
+        self.tell(screen.locked()).await;
+        again
     }
 
     /// Gives logind the hint if it doesn't have it. A failure, or no answer within `HINT_WAIT`, is logged and tried again
     /// at the next word or lock; it is no reason to stop the daemon or to keep it from the lock screen.
-    async fn tell(&mut self) {
-        if self.told == Some(self.locked) {
+    async fn tell(&mut self, locked: bool) {
+        if self.told == Some(locked) {
             return;
         }
         self.told = None;
-        let telling = self.session.set_locked_hint(self.locked);
+        let telling = self.session.set_locked_hint(locked);
         match gtk::glib::future_with_timeout(HINT_WAIT, telling).await {
-            Ok(Ok(())) => self.told = Some(self.locked),
-            Ok(Err(error)) => eprintln!("lock: telling logind locked={}: {error}", self.locked),
-            Err(_) => eprintln!("lock: telling logind locked={}: no answer", self.locked),
+            Ok(Ok(())) => self.told = Some(locked),
+            Ok(Err(error)) => eprintln!("lock: telling logind locked={locked}: {error}"),
+            Err(_) => eprintln!("lock: telling logind locked={locked}: no answer"),
         }
     }
 }
@@ -588,9 +573,10 @@ mod tests {
                     hint.lock(screen, Duration::from_millis(100)).await,
                     Locking::Slow
                 );
-                // Asked again, `Screen` has nothing to start; that doesn't make it locked.
-                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
                 assert_eq!(logind.told(), [] as [bool; 0]);
+                // Asked again, the same one is waited for.
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                assert_eq!(logind.told(), [true]);
                 hear_out(screen, hint).await;
                 assert_eq!(logind.told(), [true, false]);
             },
@@ -598,16 +584,17 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_screen_on_its_way_out_is_not_locked_again() {
+    fn a_lock_asked_for_while_the_lock_screen_closes_is_told_too() {
         with_logind(
-            "echo locked; echo unlocked; sleep 1",
+            "echo locked; echo unlocked; sleep 0.3",
             async |logind, screen, hint| {
                 assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
                 let (run, word) = screen.said().recv().await.unwrap();
                 assert_eq!(word, Said::Unlocked);
                 assert!(!hint.heard(screen, run, word).await);
-                hint.lock(screen, WAIT).await;
                 assert_eq!(logind.told(), [true, false]);
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                assert_eq!(logind.told(), [true, false, true]);
             },
         );
     }
