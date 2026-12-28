@@ -65,6 +65,12 @@ impl Accounts {
         model::load_from(&self.file)
     }
 
+    /// The file as it is, before anything is changed. One that can't be read, taken for empty, would give out an id
+    /// that is in use, and the keyring would be written under it.
+    fn read(&self) -> Result<model::File, String> {
+        model::try_load(&self.file)
+    }
+
     fn save(&self, file: &model::File) -> Result<(), String> {
         model::save_to(&self.file, file)
     }
@@ -181,6 +187,45 @@ impl Accounts {
         Ok(())
     }
 
+    /// What a sign-in in the browser brought: a new refresh token for the account with that address, else a new
+    /// account.
+    async fn signed_in(
+        &self,
+        connection: &zbus::Connection,
+        emitter: &SignalEmitter<'_>,
+        provider: &str,
+        email: &str,
+        access: &oauth::Access,
+        refresh: &str,
+    ) -> Result<String, String> {
+        let _writing = self.writing.lock().await;
+        // Read the file again: it may have changed while the browser was open.
+        let mut file = self.read()?;
+        if let Some(existing) = file.account.iter().find(|account| {
+            account.provider == provider && account.email.eq_ignore_ascii_case(email)
+        }) {
+            self.signed_in_again(connection, emitter, &existing.id, email, refresh)
+                .await?;
+            return Ok(existing.id.clone());
+        }
+        let mut account = model::preset(provider, email)?;
+        account.id = model::make_id(&file, provider, email);
+        secrets::store(
+            connection,
+            &account.id,
+            "refresh_token",
+            &format!("{email} (Autark)"),
+            refresh,
+        )
+        .await?;
+        self.keep(&account.id, access);
+        let id = account.id.clone();
+        file.account.push(account);
+        self.save(&file)?;
+        say_changed(emitter).await;
+        Ok(id)
+    }
+
     /// Writes down on the account whether its sign-in has run out, and says whether that is news. The caller holds
     /// `writing`.
     fn mark(&self, id: &str, expired: bool) -> bool {
@@ -266,7 +311,7 @@ impl Accounts {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         provider: String,
     ) -> zbus::fdo::Result<String> {
-        let file = self.load();
+        let file = self.read().map_err(failed)?;
         let client = oauth_client(&file, &provider).map_err(failed)?;
         let spec = oauth::provider(&provider).map_err(failed)?;
         let (access, refresh) =
@@ -283,34 +328,9 @@ impl Accounts {
                     .map_err(failed)?
             }
         };
-        let _writing = self.writing.lock().await;
-        // Read the file again: it may have changed while the browser was open.
-        let mut file = self.load();
-        if let Some(existing) = file.account.iter().find(|account| {
-            account.provider == provider && account.email.eq_ignore_ascii_case(&email)
-        }) {
-            self.signed_in_again(connection, &emitter, &existing.id, &email, &refresh)
-                .await
-                .map_err(failed)?;
-            return Ok(existing.id.clone());
-        }
-        let mut account = model::preset(&provider, &email).map_err(failed)?;
-        account.id = model::make_id(&file, &provider, &email);
-        secrets::store(
-            connection,
-            &account.id,
-            "refresh_token",
-            &format!("{email} (Autark)"),
-            &refresh,
-        )
-        .await
-        .map_err(failed)?;
-        self.keep(&account.id, &access);
-        let id = account.id.clone();
-        file.account.push(account);
-        self.save(&file).map_err(failed)?;
-        say_changed(&emitter).await;
-        Ok(id)
+        self.signed_in(connection, &emitter, &provider, &email, &access, &refresh)
+            .await
+            .map_err(failed)
     }
 
     async fn add_password(
@@ -349,7 +369,7 @@ impl Accounts {
             ));
         }
         let _writing = self.writing.lock().await;
-        let mut file = self.load();
+        let mut file = self.read().map_err(failed)?;
         account.id = model::make_id(&file, &provider, &email);
         secrets::store(
             connection,
@@ -378,7 +398,7 @@ impl Accounts {
         let token = model::manor_token(&token).map_err(failed)?;
         let mut account = model::manor(&address, token.is_some()).map_err(failed)?;
         let _writing = self.writing.lock().await;
-        account.id = model::make_id(&self.load(), model::MANOR, &account.name);
+        account.id = model::make_id(&self.read().map_err(failed)?, model::MANOR, &account.name);
         if let Some(token) = token {
             let label = format!("{} (Autark)", account.name);
             secrets::store(connection, &account.id, "token", &label, token)
@@ -386,7 +406,7 @@ impl Accounts {
                 .map_err(failed)?;
         }
         // Read after the keyring: the file may have been edited while it asked for its password.
-        let mut file = self.load();
+        let mut file = self.read().map_err(failed)?;
         let id = account.id.clone();
         file.account.push(account);
         self.save(&file).map_err(failed)?;
@@ -403,7 +423,9 @@ impl Accounts {
         id: String,
     ) -> zbus::fdo::Result<()> {
         let _writing = self.writing.lock().await;
-        let Some(auth) = self.load()
+        let Some(auth) = self
+            .read()
+            .map_err(failed)?
             .account
             .iter()
             .find(|account| account.id == id)
@@ -416,7 +438,7 @@ impl Accounts {
                 .await
                 .map_err(|why| failed(format!("“{id}” was not removed: {why}")))?;
         }
-        let mut file = self.load();
+        let mut file = self.read().map_err(failed)?;
         file.account.retain(|account| account.id != id);
         self.save(&file).map_err(failed)?;
         self.tokens
@@ -836,6 +858,62 @@ mod tests {
                 let wait = async_io::Timer::after(Duration::from_millis(500));
                 matches!(select(self.changes.next(), wait).await, Either::Left((Some(_), _)))
             }
+        }
+
+        #[test]
+        fn nothing_is_written_to_the_keyring_while_the_file_cannot_be_read() {
+            async_io::block_on(async {
+                let Some(world) = World::start().await else {
+                    return;
+                };
+                let broken = "[[account]]\nid = \"ada-fastmail\"\n[google]\nclient_secret = \"half\n";
+                std::fs::write(&world.accounts.file, broken).unwrap();
+                let (accounts, bus) = (&world.accounts, &world.connection);
+                let access = oauth::Access {
+                    token: "at".to_owned(),
+                    expires_in: 3600,
+                    email: None,
+                };
+                let text = |text: &str| text.to_owned();
+                let refused = [
+                    accounts
+                        .add_password(
+                            bus,
+                            world.emitter(),
+                            text("fastmail"),
+                            text("ada@fastmail.com"),
+                            text("new password"),
+                            String::new(),
+                        )
+                        .await
+                        .map_err(|err| err.to_string()),
+                    accounts
+                        .add_manor(bus, world.emitter(), text("https://wall.example.org"), text("token"))
+                        .await
+                        .map_err(|err| err.to_string()),
+                    // Before the browser opens: this one would not come back from it.
+                    accounts
+                        .add_oauth(bus, world.emitter(), text("google"))
+                        .await
+                        .map_err(|err| err.to_string()),
+                    // The file broke while the browser was open.
+                    accounts
+                        .signed_in(bus, &world.emitter(), "google", "ada@gmail.com", &access, "new refresh")
+                        .await,
+                    accounts
+                        .remove(bus, world.emitter(), text("ada"))
+                        .await
+                        .map(|()| String::new())
+                        .map_err(|err| err.to_string()),
+                ];
+                for why in refused {
+                    let why = why.unwrap_err();
+                    assert!(why.contains("accounts.toml: line 4: "), "{why}");
+                    assert!(!why.contains("half"), "{why}");
+                }
+                assert_eq!(*world.kept.lock().unwrap(), "r0");
+                assert_eq!(std::fs::read_to_string(&world.accounts.file).unwrap(), broken);
+            });
         }
 
         #[test]
