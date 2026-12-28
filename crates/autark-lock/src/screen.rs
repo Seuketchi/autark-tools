@@ -111,6 +111,11 @@ impl Screen {
         self.locked
     }
 
+    /// Whether a run is up that has locked the screen and not unlocked it, so there is a place to type.
+    pub fn holds(&self) -> bool {
+        self.up && self.said_locked && !self.unlocked
+    }
+
     /// Whether a run is up now.
     #[cfg(test)]
     pub fn up(&self) -> bool {
@@ -212,6 +217,13 @@ impl Screen {
                 return Locking::Locked;
             }
         }
+    }
+
+    /// Whether the lock screen that is up still holds the screen `wait` from now. False as soon as it unlocks or ends.
+    pub async fn keeps(&mut self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        while self.holds() && self.hear(until).await {}
+        self.holds()
     }
 
     /// Takes in the current run's next word, or gives up `until` then and says false.

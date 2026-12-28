@@ -4,6 +4,8 @@
 use futures_util::StreamExt;
 use zbus::OwnedObjectPath;
 
+use crate::nap::{self, Nap, Slept};
+
 #[zbus::proxy(
     interface = "net.reactivated.Fprint.Manager",
     default_service = "net.reactivated.Fprint",
@@ -27,10 +29,13 @@ trait Device {
     fn verify_status(&self, result: &str, done: bool) -> zbus::Result<()>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// The sensor is waiting for a finger.
     Ready,
     Matched,
+    /// It matched, but the laptop has slept since the sensor was set to wait: that finger may have been there before.
+    Slept,
     NotRecognised,
     /// Too many failed scans; only the password works now.
     GaveUp,
@@ -42,7 +47,21 @@ const ATTEMPTS: u32 = 5;
 /// Watches the sensor until a finger matches or it gives up. Returns quietly when there's no
 /// sensor or no enrolled finger.
 pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
-    let connection = zbus::Connection::system().await?;
+    watch_on(
+        zbus::Connection::system().await?,
+        nap::slept(),
+        user,
+        on_event,
+    )
+    .await
+}
+
+async fn watch_on(
+    connection: zbus::Connection,
+    slept: Slept,
+    user: &str,
+    on_event: impl Fn(Event),
+) -> zbus::Result<()> {
     let Ok(path) = ManagerProxy::new(&connection)
         .await?
         .get_default_device()
@@ -61,12 +80,19 @@ pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
     device.claim(user).await?;
     let mut statuses = device.receive_verify_status().await?;
     device.verify_start("any").await?;
+    let mut nap = Nap::since_now(slept.clone());
     on_event(Event::Ready);
 
     let mut misses = 0;
     while let Some(status) = statuses.next().await {
         let args = status.args()?;
         match (args.result, args.done) {
+            ("verify-match", _) if nap.taken() => {
+                on_event(Event::Slept);
+                device.verify_stop().await?;
+                nap = Nap::since_now(slept.clone());
+                device.verify_start("any").await?;
+            }
             ("verify-match", _) => {
                 on_event(Event::Matched);
                 break;
@@ -93,4 +119,96 @@ pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
     let _ = device.verify_stop().await;
     let _ = device.release().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nap::tests::Laptop;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const DEVICE: &str = "/net/reactivated/Fprint/Device/0";
+
+    struct FakeManager;
+
+    #[zbus::interface(name = "net.reactivated.Fprint.Manager")]
+    impl FakeManager {
+        fn get_default_device(&self) -> OwnedObjectPath {
+            OwnedObjectPath::try_from(DEVICE).unwrap()
+        }
+    }
+
+    /// A sensor: what it was told, in order.
+    #[derive(Clone, Default)]
+    struct FakeDevice(Arc<Mutex<Vec<&'static str>>>);
+
+    #[zbus::interface(name = "net.reactivated.Fprint.Device")]
+    impl FakeDevice {
+        fn list_enrolled_fingers(&self, _username: String) -> Vec<String> {
+            vec!["right-index-finger".to_owned()]
+        }
+        fn claim(&self, _username: String) {}
+        fn release(&self) {}
+        fn verify_start(&self, _finger_name: String) {
+            self.0.lock().unwrap().push("start");
+        }
+        fn verify_stop(&self) {
+            self.0.lock().unwrap().push("stop");
+        }
+        #[zbus(signal)]
+        async fn verify_status(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            result: &str,
+            done: bool,
+        ) -> zbus::Result<()>;
+    }
+
+    #[test]
+    fn a_finger_from_before_a_sleep_does_not_unlock() {
+        let (_daemon, address) = crate::daemon::tests::private_bus();
+        gtk::glib::MainContext::new().block_on(async {
+            let device = FakeDevice::default();
+            let fprintd = zbus::connection::Builder::address(address.as_str())
+                .serve_at("/net/reactivated/Fprint/Manager", FakeManager)
+                .serve_at(DEVICE, device.clone())
+                .name("net.reactivated.Fprint")
+                .build()
+                .await
+                .unwrap();
+            let sensor = zbus::object_server::SignalEmitter::new(&fprintd, DEVICE).unwrap();
+            let connection = zbus::connection::Builder::address(address.as_str())
+                .build()
+                .await
+                .unwrap();
+            let laptop = Laptop::default();
+            let (events, heard) = async_channel::unbounded();
+            let watch = watch_on(connection, laptop.slept(), "someone", |event| {
+                events.try_send(event).unwrap();
+            });
+            let person = async {
+                assert_eq!(heard.recv().await, Ok(Event::Ready));
+                laptop.sleep(Duration::from_secs(60));
+                FakeDevice::verify_status(&sensor, "verify-match", true)
+                    .await
+                    .unwrap();
+                assert_eq!(heard.recv().await, Ok(Event::Slept));
+                // The sensor waits for a finger again, and that one counts.
+                while device.0.lock().unwrap().len() < 3 {
+                    gtk::glib::timeout_future(Duration::from_millis(10)).await;
+                }
+                assert_eq!(*device.0.lock().unwrap(), ["start", "stop", "start"]);
+                FakeDevice::verify_status(&sensor, "verify-match", true)
+                    .await
+                    .unwrap();
+                assert_eq!(heard.recv().await, Ok(Event::Matched));
+            };
+            let both = futures_util::future::join(watch, person);
+            gtk::glib::future_with_timeout(Duration::from_secs(10), both)
+                .await
+                .expect("the sensor's watch is stuck")
+                .0
+                .unwrap();
+        });
+    }
 }
