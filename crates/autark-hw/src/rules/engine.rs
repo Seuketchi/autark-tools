@@ -3,13 +3,14 @@
 //!
 //! The daemon calls [`Engine::step`] every 5 seconds and on every change (a lock, the charger, an edited file), carries
 //! the actions out before it takes the next readings, and calls [`Engine::release`] before sleep and on the way out. A
-//! rule whose action failed goes in [`Readings::unavailable`] until it can be tried again.
+//! rule whose action failed goes in [`Readings::unavailable`] until it can be tried again. What it has been told to
+//! change it keeps renewing until it is told to put it back, or to let go of it ([`Action::LetGo`]).
 //!
 //! What wins, highest first: a rule that can't run or whose switch is off; the person changing by hand what a rule had
 //! set (the rule is paused until its reason has passed, or its switch is turned off and on; the CPU cap's reason never
 //! passes, so only its switch); the rule's own condition. No two rules write the same setting.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::config::Config;
@@ -43,8 +44,11 @@ pub enum Action {
     CpuCap(Option<u32>),
     /// Both keyboard lights: the kernel's backlight and the RGB one.
     KeyboardDark(bool),
-    /// The background slices' share of the processor.
+    /// The background slices' share of the processor, and a ceiling on the memory they may take (`MemoryHigh`).
     SlowBackground(bool),
+    /// The person changed by hand what this rule had set: stop holding it, and put nothing back over what they chose.
+    /// Of the keyboard only the backlight can be changed so as to be seen, so its RGB light is still to be put back.
+    LetGo(Rule),
 }
 
 /// Cooler Boost goes by the average temperature over this long, and goes off after this long cool.
@@ -97,6 +101,24 @@ impl Latch {
     }
 }
 
+/// What to do about a setting that is on or off.
+#[derive(Clone, Copy)]
+enum Turn {
+    On,
+    PutBack,
+    LetGo,
+}
+
+impl Turn {
+    fn action(self, rule: Rule, set: fn(bool) -> Action) -> Action {
+        match self {
+            Self::On => set(true),
+            Self::PutBack => set(false),
+            Self::LetGo => Action::LetGo(rule),
+        }
+    }
+}
+
 /// What the engine has done about a setting that is on or off.
 #[derive(Default)]
 struct Hold {
@@ -107,26 +129,22 @@ struct Hold {
 }
 
 impl Hold {
-    /// `Some(true)` to change the setting, `Some(false)` to put it back.
-    fn turn(&mut self, now: Instant, allowed: bool, wanted: bool, by_hand: bool) -> Option<bool> {
-        if !allowed {
-            self.paused = false;
-            return self.since.take().map(|_| false);
-        }
+    fn turn(&mut self, now: Instant, allowed: bool, wanted: bool, by_hand: bool) -> Option<Turn> {
         if by_hand {
-            // It is theirs now: nothing is put back.
-            self.since = None;
-            self.paused = true;
+            // It is theirs now: nothing is put back, even if the rule stops at the same moment.
+            let held = self.since.take().is_some();
+            self.paused = allowed && wanted;
+            return held.then_some(Turn::LetGo);
         }
-        if !wanted {
+        if !allowed || !wanted {
             self.paused = false;
-            return self.since.take().map(|_| false);
+            return self.since.take().map(|_| Turn::PutBack);
         }
         if self.paused || self.since.is_some() {
             return None;
         }
         self.since = Some(now);
-        Some(true)
+        Some(Turn::On)
     }
 }
 
@@ -137,6 +155,8 @@ struct Cap {
     step: usize,
     /// What the engine has it set to.
     held: Option<u32>,
+    /// The limit that was in force when the engine first set it. It never asks for that much or more.
+    before: Option<u32>,
     paused: bool,
     at_ceiling: Timer,
     under_it: Timer,
@@ -145,20 +165,23 @@ struct Cap {
 }
 
 impl Cap {
-    /// `Some` of what to set the cap to, or of `None` to put it back.
     fn turn(
         &mut self,
         now: Instant,
         allowed: bool,
         config: &Config,
         readings: &Readings,
-    ) -> Option<Option<u32>> {
-        if !allowed {
-            return std::mem::take(self).held.map(|_| None);
-        }
+    ) -> Option<Action> {
+        // Theirs now, whether or not the rule may still run.
         if self.held.is_some() && readings.cpu_cap.is_some() && readings.cpu_cap != self.held {
-            self.held = None;
-            self.paused = true;
+            *self = Self {
+                paused: allowed,
+                ..Self::default()
+            };
+            return Some(Action::LetGo(Rule::Cooler));
+        }
+        if !allowed {
+            return std::mem::take(self).held.map(|_| Action::CpuCap(None));
         }
         if self.paused {
             return None;
@@ -178,13 +201,21 @@ impl Cap {
         }
         self.lowered = (self.step > 0).then(|| self.lowered.unwrap_or(now));
         let cap = CAPS[self.step];
-        // A lower limit that someone else set stays.
-        let theirs = self.held.is_none() && readings.cpu_cap.is_some_and(|there| there <= cap);
-        if theirs || self.held == Some(cap) {
+        // A lower limit that someone else set stays: a step that reaches it gives back what was there.
+        let limit = if self.held.is_some() {
+            self.before
+        } else {
+            readings.cpu_cap
+        };
+        let want = limit.is_none_or(|limit| cap < limit).then_some(cap);
+        if want == self.held {
             return None;
         }
-        self.held = Some(cap);
-        Some(Some(cap))
+        if self.held.is_none() {
+            self.before = readings.cpu_cap;
+        }
+        self.held = want;
+        Some(Action::CpuCap(want))
     }
 }
 
@@ -217,6 +248,8 @@ pub struct Engine {
     pressed: Latch,
     background: Hold,
     standings: Vec<(Rule, Standing)>,
+    /// Each rule's "on since" on the wall clock as first said, with the moment it is about.
+    said: BTreeMap<Rule, (Instant, u64)>,
 }
 
 impl Engine {
@@ -246,10 +279,10 @@ impl Engine {
         let turn = self
             .boost
             .turn(now, allowed(config.boost, Rule::Boost), hot, by_hand);
-        actions.extend(turn.map(Action::CoolerBoost));
+        actions.extend(turn.map(|turn| turn.action(Rule::Boost, Action::CoolerBoost)));
 
         let may = allowed(config.cooler, Rule::Cooler);
-        actions.extend(self.cap.turn(now, may, config, readings).map(Action::CpuCap));
+        actions.extend(self.cap.turn(now, may, config, readings));
 
         // No `theirs` here: the backlight can read off while the RGB light is on.
         let by_hand = self.keyboard.since.is_some() && readings.keyboard_dark == Some(false);
@@ -259,12 +292,12 @@ impl Engine {
             readings.locked || readings.idle,
             by_hand,
         );
-        actions.extend(turn.map(Action::KeyboardDark));
+        actions.extend(turn.map(|turn| turn.action(Rule::KeyboardIdle, Action::KeyboardDark)));
 
         let pressed = self.under_pressure(now, readings.pressure);
         let may = allowed(config.background, Rule::Background);
         let turn = self.background.turn(now, may, pressed, false);
-        actions.extend(turn.map(Action::SlowBackground));
+        actions.extend(turn.map(|turn| turn.action(Rule::Background, Action::SlowBackground)));
 
         let hold = |rule, switch, hold: &Hold| {
             (rule, standing(why(rule), switch, hold.paused, hold.since))
@@ -302,8 +335,13 @@ impl Engine {
         if !self.temperatures.front().is_some_and(|&(at, _)| old(at)) {
             return self.hot.set;
         }
-        let sum: f64 = self.temperatures.iter().map(|&(_, t)| t).sum();
-        let average = sum / self.temperatures.len() as f64;
+        // Each reading counts for the time since the one before it, as far back as half a minute.
+        let age = |at: Instant| now.duration_since(at).min(BOOST_AVERAGE).as_secs_f64();
+        let pairs = self.temperatures.iter().zip(self.temperatures.iter().skip(1));
+        let sum: f64 = pairs
+            .map(|(&(before, _), &(at, t))| t * (age(before) - age(at)))
+            .sum();
+        let average = sum / BOOST_AVERAGE.as_secs_f64();
         let (turns, long) = if self.hot.set {
             (average <= f64::from(config.boost_off), BOOST_COOL)
         } else {
@@ -341,20 +379,26 @@ impl Engine {
     }
 
     /// How each rule stood at the last step. `now` and `unix` are the same moment on the two clocks.
-    pub fn state(&self, now: Instant, unix: u64) -> State {
-        let status = |standing: &Standing| match standing {
+    pub fn state(&mut self, now: Instant, unix: u64) -> State {
+        let said = &mut self.said;
+        let mut status = |rule: Rule, standing: &Standing| match standing {
             Standing::Off => Status::Off,
             Standing::Waiting => Status::Waiting,
-            Standing::On(at) => Status::On {
-                since: unix.saturating_sub(now.duration_since(*at).as_secs()),
-            },
+            Standing::On(at) => {
+                let since = match said.get(&rule) {
+                    Some(&(same, since)) if same == *at => since,
+                    _ => unix.saturating_sub(now.duration_since(*at).as_secs()),
+                };
+                said.insert(rule, (*at, since));
+                Status::On { since }
+            }
             Standing::Paused => Status::Paused,
             Standing::Unavailable(why) => Status::Unavailable(why.clone()),
         };
         State(
             self.standings
                 .iter()
-                .map(|(rule, standing)| (*rule, status(standing)))
+                .map(|(rule, standing)| (*rule, status(*rule, standing)))
                 .collect(),
         )
     }
@@ -362,7 +406,7 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::Action::{CoolerBoost, CpuCap, KeyboardDark, SlowBackground};
+    use super::Action::{CoolerBoost, CpuCap, KeyboardDark, LetGo, SlowBackground};
     use super::*;
 
     const UNIX: u64 = 1_766_934_000;
@@ -376,6 +420,8 @@ mod tests {
         readings: Readings,
         start: Instant,
         seconds: u64,
+        /// The cap that was there when it was first held, as the helper keeps it.
+        prior: Option<u32>,
     }
 
     impl Fake {
@@ -401,6 +447,7 @@ mod tests {
                 },
                 start: Instant::now(),
                 seconds: 0,
+                prior: None,
             }
         }
 
@@ -412,9 +459,18 @@ mod tests {
             for action in actions {
                 match *action {
                     CoolerBoost(on) => self.readings.cooler_boost = Some(on),
-                    CpuCap(cap) => self.readings.cpu_cap = Some(cap.unwrap_or(FIRMWARE_CAP)),
+                    CpuCap(Some(cap)) => {
+                        let there = self.readings.cpu_cap.unwrap_or(FIRMWARE_CAP);
+                        let prior = *self.prior.get_or_insert(there);
+                        assert!(cap <= prior, "the helper refuses {cap} W over {prior} W");
+                        self.readings.cpu_cap = Some(cap);
+                    }
+                    CpuCap(None) => {
+                        self.readings.cpu_cap = Some(self.prior.take().unwrap_or(FIRMWARE_CAP));
+                    }
                     KeyboardDark(dark) => self.readings.keyboard_dark = Some(dark),
-                    SlowBackground(_) => {}
+                    LetGo(Rule::Cooler) => self.prior = None,
+                    SlowBackground(_) | LetGo(_) => {}
                 }
             }
         }
@@ -442,7 +498,7 @@ mod tests {
             self.run(seconds)
         }
 
-        fn status(&self, rule: Rule) -> Status {
+        fn status(&mut self, rule: Rule) -> Status {
             self.engine.state(self.now(), UNIX + self.seconds).0[&rule].clone()
         }
 
@@ -470,9 +526,42 @@ mod tests {
         assert_eq!(fake.at_temperature(60.0, 60), []);
         // Just under, for as long as you like.
         assert_eq!(fake.at_temperature(87.0, 300), []);
-        // 87 and 90 average 88 once more than a third of the half minute is at 90.
-        assert_eq!(fake.at_temperature(90.0, 60), [(15, CoolerBoost(true))]);
-        assert_eq!(fake.status(Rule::Boost), fake.since(380));
+        // 87 and 90 average 88 once a third of the half minute is at 90.
+        assert_eq!(fake.at_temperature(90.0, 60), [(10, CoolerBoost(true))]);
+        let since = fake.since(375);
+        assert_eq!(fake.status(Rule::Boost), since);
+    }
+
+    #[test]
+    fn readings_taken_close_together_do_not_weigh_more() {
+        let mut fake = Fake::with(Rule::Boost);
+        fake.step();
+        assert_eq!(fake.at_temperature(87.0, 60), []);
+        // A burst of events: many readings, no time.
+        fake.readings.temperature = Some(99.0);
+        for _ in 0..20 {
+            assert_eq!(fake.step(), []);
+        }
+    }
+
+    #[test]
+    fn a_rule_keeps_the_time_it_first_said_it_came_on() {
+        let mut fake = boosting();
+        let since = fake.since(30);
+        assert_eq!(fake.status(Rule::Boost), since);
+        fake.run(5);
+        // The two clocks round differently, or the wall clock is set.
+        for unix in [UNIX + 36, UNIX + 3600] {
+            let state = fake.engine.state(fake.now(), unix);
+            assert_eq!(state.0[&Rule::Boost], since);
+        }
+        // Off and on again is a new time.
+        fake.readings.plugged_in = false;
+        fake.run(5);
+        fake.readings.plugged_in = true;
+        fake.run(5);
+        let again = fake.since(45);
+        assert_eq!(fake.status(Rule::Boost), again);
     }
 
     #[test]
@@ -494,7 +583,7 @@ mod tests {
         assert_eq!(fake.at_temperature(82.0, 60), []);
         // The average gets to 75 some seconds after the reading does.
         let done = fake.at_temperature(70.0, 300);
-        assert_eq!(done, [(205, CoolerBoost(false))]);
+        assert_eq!(done, [(200, CoolerBoost(false))]);
         assert_eq!(fake.status(Rule::Boost), Status::Waiting);
     }
 
@@ -523,12 +612,44 @@ mod tests {
     fn a_change_by_hand_pauses_the_rule_until_its_reason_has_passed() {
         let mut fake = boosting();
         fake.readings.cooler_boost = Some(false);
-        assert_eq!(fake.run(600), []);
+        assert_eq!(fake.run(600), [(5, LetGo(Rule::Boost))]);
         assert_eq!(fake.status(Rule::Boost), Status::Paused);
+        assert_eq!(fake.engine.release(), []);
+        let mut fake = boosting();
+        fake.readings.cooler_boost = Some(false);
+        fake.run(600);
         // It cools: the pause is over, and the next heat is the rule's again.
         assert_eq!(fake.at_temperature(60.0, 300), []);
         assert_eq!(fake.status(Rule::Boost), Status::Waiting);
         assert_eq!(fake.at_temperature(95.0, 60).len(), 1);
+    }
+
+    #[test]
+    fn a_change_by_hand_is_let_go_even_when_the_rule_stops_at_the_same_moment() {
+        let mut fake = boosting();
+        fake.readings.cooler_boost = Some(false);
+        fake.readings.plugged_in = false;
+        assert_eq!(fake.step(), [LetGo(Rule::Boost)]);
+        assert_eq!(fake.status(Rule::Boost), Status::Waiting);
+
+        let mut fake = boosting();
+        fake.readings.cooler_boost = Some(false);
+        fake.config.boost = false;
+        assert_eq!(fake.step(), [LetGo(Rule::Boost)]);
+
+        let mut fake = Fake::with(Rule::Cooler);
+        fake.step();
+        fake.readings.cpu_cap = Some(100);
+        fake.config.cooler = false;
+        assert_eq!(fake.step(), [LetGo(Rule::Cooler)]);
+        assert_eq!(fake.status(Rule::Cooler), Status::Off);
+
+        let mut fake = Fake::with(Rule::KeyboardIdle);
+        fake.readings.locked = true;
+        fake.step();
+        fake.readings.keyboard_dark = Some(false);
+        fake.readings.locked = false;
+        assert_eq!(fake.step(), [LetGo(Rule::KeyboardIdle)]);
     }
 
     #[test]
@@ -618,7 +739,8 @@ mod tests {
             fake.at_temperature(90.0, 600),
             [(65, CpuCap(Some(35))), (125, CpuCap(Some(25)))]
         );
-        assert_eq!(fake.status(Rule::Cooler), fake.since(665));
+        let since = fake.since(665);
+        assert_eq!(fake.status(Rule::Cooler), since);
         // Warm, but neither at the ceiling nor well under it: it stays.
         assert_eq!(fake.at_temperature(85.0, 900), []);
         // Five minutes well under it for each step back up.
@@ -650,6 +772,20 @@ mod tests {
         assert_eq!(fake.status(Rule::Cooler), Status::Waiting);
         // Only the step that is lower still is taken.
         assert_eq!(fake.run(60), [(35, CpuCap(Some(25)))]);
+        // On the way back the next step would pass their 30 W: what they had goes back instead.
+        assert_eq!(fake.at_temperature(80.0, 900), [(305, CpuCap(None))]);
+        assert_eq!(fake.readings.cpu_cap, Some(30));
+        assert_eq!(fake.status(Rule::Cooler), Status::Waiting);
+        assert_eq!(fake.engine.release(), []);
+    }
+
+    #[test]
+    fn a_step_that_only_reaches_the_persons_limit_puts_it_back() {
+        let mut fake = Fake::with(Rule::Cooler);
+        fake.readings.cpu_cap = Some(35);
+        assert_eq!(fake.step(), []);
+        assert_eq!(fake.at_temperature(95.0, 200), [(125, CpuCap(Some(25)))]);
+        assert_eq!(fake.at_temperature(80.0, 400), [(305, CpuCap(None))]);
     }
 
     #[test]
@@ -657,7 +793,7 @@ mod tests {
         let mut fake = Fake::with(Rule::Cooler);
         fake.step();
         fake.readings.cpu_cap = Some(100);
-        assert_eq!(fake.at_temperature(95.0, 600), []);
+        assert_eq!(fake.at_temperature(95.0, 600), [(5, LetGo(Rule::Cooler))]);
         assert_eq!(fake.status(Rule::Cooler), Status::Paused);
         assert_eq!(fake.at_temperature(60.0, 600), []);
         assert_eq!(fake.status(Rule::Cooler), Status::Paused);
@@ -693,7 +829,8 @@ mod tests {
         assert_eq!(fake.step(), []);
         fake.readings.idle = true;
         assert_eq!(fake.step(), [KeyboardDark(true)]);
-        assert_eq!(fake.status(Rule::KeyboardIdle), fake.since(0));
+        let since = fake.since(0);
+        assert_eq!(fake.status(Rule::KeyboardIdle), since);
         // Locked as well, then back at the keys but not unlocked: it stays dark.
         fake.readings.locked = true;
         assert_eq!(fake.step(), []);
@@ -710,7 +847,7 @@ mod tests {
         fake.readings.locked = true;
         fake.step();
         fake.readings.keyboard_dark = Some(false);
-        assert_eq!(fake.run(60), []);
+        assert_eq!(fake.run(60), [(5, LetGo(Rule::KeyboardIdle))]);
         assert_eq!(fake.status(Rule::KeyboardIdle), Status::Paused);
         fake.readings.locked = false;
         assert_eq!(fake.step(), []);
@@ -736,7 +873,8 @@ mod tests {
         assert_eq!(fake.run(5), []);
         fake.readings.pressure = Some(35.0);
         assert_eq!(fake.run(60), [(15, SlowBackground(true))]);
-        assert_eq!(fake.status(Rule::Background), fake.since(30));
+        let since = fake.since(30);
+        assert_eq!(fake.status(Rule::Background), since);
         // Between the two, and two minutes short of easing: still slowed.
         fake.readings.pressure = Some(10.0);
         assert_eq!(fake.run(600), []);
