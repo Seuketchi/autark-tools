@@ -216,6 +216,7 @@ fn call(from: &zbus::Connection, method: &str, args: &[&str]) -> Result<(), Stri
 }
 
 const DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+const FAILED: &str = "org.freedesktop.DBus.Error.Failed";
 const INVALID: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const UNAUTHORIZED: &str = "org.freedesktop.DBus.Error.AuthFailed";
 
@@ -310,6 +311,29 @@ fn a_setting_written_by_hand_ends_the_hold_and_stays() {
     call(&engine, "Release", &[TCC_OFFSET]).unwrap();
     assert!(bus.look(Instant::now() + LEASE));
     assert_eq!(bus.fake.get(TCC_OFFSET), "5");
+}
+
+#[test]
+fn a_hold_is_forgotten_only_by_its_caller_and_only_once_the_setting_was_changed() {
+    let bus = Bus::new("forget");
+    let engine = bus.connect();
+    let path = POWER_LIMITS[0];
+    call(&engine, "Hold", &[path, "15000000"]).unwrap();
+    let asked = bus.authority.asked.lock().unwrap().len();
+    assert_eq!(call(&engine, "Forget", &[path]), Err(FAILED.to_owned()));
+    bus.fake.put(path, "55000000\n");
+    assert_eq!(
+        call(&bus.connect(), "Forget", &[path]),
+        Err(DENIED.to_owned())
+    );
+    call(&engine, "Forget", &[path]).unwrap();
+    assert_eq!(bus.authority.asked.lock().unwrap().len(), asked);
+    // Neither the lease, nor the caller leaving, nor a helper that starts again brings the old value back.
+    assert!(bus.look(Instant::now() + LEASE));
+    zbus::block_on(engine.close()).unwrap();
+    assert!(bus.look(Instant::now()));
+    drop(Helper::new(&bus.fake.sys(), &bus.fake.state()));
+    assert_eq!(bus.fake.get(path), "55000000");
 }
 
 #[test]

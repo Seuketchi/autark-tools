@@ -20,8 +20,10 @@ struct Hold {
     path: String,
     /// What the setting was before it was first held.
     prior: String,
-    /// What it's held at.
+    /// What it's held at, as asked for.
     value: String,
+    /// What it read just after it was set, which the kernel may have rounded. `None` if it couldn't be read.
+    left: Option<String>,
     /// The caller's unique bus name; `None` once the hold has ended and the setting is still to be put back.
     by: Option<String>,
     until: Instant,
@@ -32,6 +34,15 @@ pub struct Holds {
     /// One line a hold: the path, a tab, and what the setting was before.
     file: PathBuf,
     held: Vec<Hold>,
+    /// Reads a setting; a test stands in for a kernel that rounds what it's given.
+    read: fn(&Path) -> Result<String, Error>,
+}
+
+/// What a setting is now.
+fn read(file: &Path) -> Result<String, Error> {
+    std::fs::read_to_string(file)
+        .map(|text| text.trim().to_owned())
+        .map_err(|error| Error::Failed(format!("{}: {error}", file.display())))
 }
 
 /// Writes a setting that's there; it never makes a file.
@@ -61,6 +72,7 @@ impl Holds {
                 path: path.to_owned(),
                 prior: prior.to_owned(),
                 value: String::new(),
+                left: None,
                 by: None,
                 until: Instant::now(),
             })
@@ -69,6 +81,7 @@ impl Holds {
             sys: sys.to_owned(),
             file: file.to_owned(),
             held,
+            read,
         }
     }
 
@@ -118,10 +131,7 @@ impl Holds {
                 return Ok(());
             }
             Some(hold) => hold.prior.clone(),
-            None => std::fs::read_to_string(&file)
-                .map_err(|error| Error::Failed(format!("{}: {error}", file.display())))?
-                .trim()
-                .to_owned(),
+            None => (self.read)(&file)?,
         };
         if prior.is_empty() {
             return Err(Error::Failed("that setting has no value now".to_owned()));
@@ -137,6 +147,7 @@ impl Holds {
                 path: path.to_owned(),
                 prior,
                 value: String::new(),
+                left: None,
                 by: None,
                 until: now,
             });
@@ -155,21 +166,24 @@ impl Holds {
             }
             return Err(error);
         }
+        let left = (self.read)(&file).ok();
         let hold = &mut self.held[at];
         hold.value = value;
+        hold.left = left;
         hold.by = Some(by.to_owned());
         hold.until = now + LEASE;
         Ok(())
     }
 
-    /// Ends `by`'s hold on `path` and puts back what was there before it. Nothing held is nothing to do.
-    pub fn release(&mut self, by: &str, path: &str) -> Result<(), Error> {
+    /// Where `by`'s hold on `path` is in the list, and the setting's file. `None` if nobody holds it, and an error if
+    /// someone else does.
+    fn own(&self, by: &str, path: &str) -> Result<Option<(usize, PathBuf)>, Error> {
         let Some(at) = self
             .held
             .iter()
             .position(|hold| hold.path == path && hold.by.is_some())
         else {
-            return Ok(());
+            return Ok(None);
         };
         if self.held[at].by.as_deref() != Some(by) {
             return Err(Error::AccessDenied(
@@ -178,14 +192,46 @@ impl Holds {
         }
         let file = policy::holdable(&self.sys, path)
             .ok_or_else(|| Error::InvalidArgs("that setting can't be held".to_owned()))?;
+        Ok(Some((at, file)))
+    }
+
+    /// Ends `by`'s hold on `path` and puts back what was there before it. Nothing held is nothing to do.
+    pub fn release(&mut self, by: &str, path: &str) -> Result<(), Error> {
+        let Some((at, file)) = self.own(by, path)? else {
+            return Ok(());
+        };
         write(&file, &self.held[at].prior)?;
         self.held.remove(at);
         self.save_ended();
         Ok(())
     }
 
+    /// Ends `by`'s hold on `path` and leaves the setting as it is, for one that was changed by hand while it was held.
+    /// Refused unless it can be seen to have changed: otherwise a program could hold the CPU at its slowest, let go, and
+    /// leave it so for good.
+    pub fn let_go(&mut self, by: &str, path: &str) -> Result<(), Error> {
+        let Some((at, file)) = self.own(by, path)? else {
+            return Ok(());
+        };
+        let now = (self.read)(&file)?;
+        if self.held[at].left.as_ref().is_none_or(|left| *left == now) {
+            return Err(Error::Failed(
+                "that setting is still as the hold left it; release it instead".to_owned(),
+            ));
+        }
+        let hold = self.held.remove(at);
+        // While it's on record, the next start would put the old value back over the change.
+        if let Err(error) = self.save() {
+            self.held.insert(at, hold);
+            // The record may be gone already, and the hold is still there.
+            self.save_ended();
+            return Err(Error::Failed(format!("{}: {error}", self.file.display())));
+        }
+        Ok(())
+    }
+
     /// Ends a hold on `path` without putting anything back: someone has just chosen another value for it.
-    pub fn forget(&mut self, path: &str) {
+    pub fn drop_record(&mut self, path: &str) {
         let before = self.held.len();
         self.held.retain(|hold| hold.path != path);
         if self.held.len() != before {
@@ -432,12 +478,152 @@ pub mod tests {
         holds.hold(":1.5", COOLER_BOOST, "on", now).unwrap();
         holds.hold(":1.5", TCC_OFFSET, "10", now).unwrap();
         fake.put(TCC_OFFSET, "15\n");
-        holds.forget(TCC_OFFSET);
+        holds.drop_record(TCC_OFFSET);
         holds.release(":1.5", TCC_OFFSET).unwrap();
         holds.end(now + LEASE, &[]);
         assert_eq!(fake.get(TCC_OFFSET), "15");
         assert_eq!(fake.get(COOLER_BOOST), "off");
         assert!(!fake.state().exists());
+    }
+
+    #[test]
+    fn a_change_made_by_hand_stays_once_its_hold_is_let_go() {
+        let fake = Fake::new("let-go");
+        let mut holds = fake.open();
+        let now = Instant::now();
+        for (path, value, by_hand) in [
+            (COOLER_BOOST, "on", "off"),
+            (TCC_OFFSET, "10", "7"),
+            (POWER_LIMITS[0], "25000000", "55000000"),
+        ] {
+            holds.hold(":1.5", path, value, now).unwrap();
+            fake.put(path, &format!("{by_hand}\n"));
+        }
+        holds
+            .hold(":1.5", POWER_LIMITS[1], "25000000", now)
+            .unwrap();
+        for path in [COOLER_BOOST, TCC_OFFSET, POWER_LIMITS[0]] {
+            holds.let_go(":1.5", path).unwrap();
+        }
+        // The one still held is the only one on record, for the lease and for a helper that starts again.
+        let saved = fs::read_to_string(fake.state()).unwrap();
+        assert_eq!(saved, format!("{}\t120000000\n", POWER_LIMITS[1]));
+        assert!(fake.open().put_back());
+        holds.end(now + LEASE, &[]);
+        assert!(!fake.state().exists());
+        assert!(fake.open().put_back());
+        assert_eq!(fake.get(COOLER_BOOST), "off");
+        assert_eq!(fake.get(FAN_MODE), "silent");
+        assert_eq!(fake.get(TCC_OFFSET), "7");
+        assert_eq!(fake.get(POWER_LIMITS[0]), "55000000");
+        assert_eq!(fake.get(POWER_LIMITS[1]), "120000000");
+        // Nothing held is nothing to let go of: the lease may have run out a moment ago.
+        holds.let_go(":1.5", POWER_LIMITS[1]).unwrap();
+    }
+
+    #[test]
+    fn a_setting_that_is_as_its_hold_left_it_is_not_let_go() {
+        let fake = Fake::new("let-go-unchanged");
+        let mut holds = fake.open();
+        let now = Instant::now();
+        for value in ["25000000", "15000000"] {
+            holds.hold(":1.5", POWER_LIMITS[0], value, now).unwrap();
+            assert!(holds.let_go(":1.5", POWER_LIMITS[0]).is_err());
+        }
+        // Renewing it changes nothing about that.
+        holds
+            .hold(":1.5", POWER_LIMITS[0], "15000000", now)
+            .unwrap();
+        assert!(holds.let_go(":1.5", POWER_LIMITS[0]).is_err());
+        assert_eq!(holds.holders(), [":1.5"]);
+        holds.end(now + LEASE, &[]);
+        assert_eq!(fake.get(POWER_LIMITS[0]), "120000000");
+    }
+
+    #[test]
+    fn a_value_the_kernel_rounded_does_not_pass_for_a_change() {
+        let fake = Fake::new("let-go-rounded");
+        let mut holds = fake.open();
+        // Power limits come in eighths of a watt.
+        holds.read = |file| {
+            let microwatts: u64 = read(file)?.parse().unwrap();
+            Ok((microwatts / 125_000 * 125_000).to_string())
+        };
+        let now = Instant::now();
+        holds
+            .hold(":1.5", POWER_LIMITS[0], "15100000", now)
+            .unwrap();
+        assert!(holds.let_go(":1.5", POWER_LIMITS[0]).is_err());
+        fake.put(POWER_LIMITS[0], "20000000\n");
+        holds.let_go(":1.5", POWER_LIMITS[0]).unwrap();
+        assert_eq!(fake.get(POWER_LIMITS[0]), "20000000");
+    }
+
+    #[test]
+    fn a_hold_whose_setting_cannot_be_read_is_not_let_go() {
+        let fake = Fake::new("let-go-unreadable");
+        let mut holds = fake.open();
+        let now = Instant::now();
+        holds.hold(":1.5", TCC_OFFSET, "10", now).unwrap();
+        // It can't be read now.
+        holds.read = |_| Err(Error::Failed("no".to_owned()));
+        assert!(holds.let_go(":1.5", TCC_OFFSET).is_err());
+        // It couldn't be read when it was set, so there's nothing to compare with.
+        holds.hold(":1.5", TCC_OFFSET, "15", now).unwrap();
+        holds.read = read;
+        fake.put(TCC_OFFSET, "7\n");
+        assert!(holds.let_go(":1.5", TCC_OFFSET).is_err());
+        assert_eq!(holds.holders(), [":1.5"]);
+    }
+
+    #[test]
+    fn a_hold_is_let_go_by_its_caller_alone() {
+        let fake = Fake::new("let-go-owner");
+        let mut holds = fake.open();
+        holds
+            .hold(":1.5", TCC_OFFSET, "10", Instant::now())
+            .unwrap();
+        fake.put(TCC_OFFSET, "7\n");
+        assert!(holds.let_go(":1.6", TCC_OFFSET).is_err());
+        assert_eq!(holds.holders(), [":1.5"]);
+    }
+
+    #[test]
+    fn a_hold_whose_record_cannot_be_removed_is_not_let_go() {
+        let fake = Fake::new("let-go-record");
+        let mut holds = fake.open();
+        holds
+            .hold(":1.5", TCC_OFFSET, "10", Instant::now())
+            .unwrap();
+        fake.put(TCC_OFFSET, "7\n");
+        // A folder in the record's place: it can't be removed as a file.
+        fs::remove_file(fake.state()).unwrap();
+        fs::create_dir(fake.state()).unwrap();
+        assert!(holds.let_go(":1.5", TCC_OFFSET).is_err());
+        assert_eq!(holds.holders(), [":1.5"]);
+    }
+
+    #[test]
+    fn a_record_that_went_before_letting_go_failed_is_written_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::new("let-go-again");
+        let folder = fake.root.join("state");
+        let mut holds = fake.open();
+        let now = Instant::now();
+        holds.hold(":1.5", COOLER_BOOST, "on", now).unwrap();
+        holds.hold(":1.5", TCC_OFFSET, "10", now).unwrap();
+        let before = fs::read_to_string(fake.state()).unwrap();
+        fake.put(TCC_OFFSET, "7\n");
+        // The new record can be put in its place, but the folder can't be opened to be synced.
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+        let root = fs::File::open(&folder).is_ok();
+        let gone = holds.let_go(":1.5", TCC_OFFSET);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        if root {
+            return; // root opens it all the same
+        }
+        assert!(gone.is_err());
+        assert_eq!(fs::read_to_string(fake.state()).unwrap(), before);
     }
 
     #[test]
