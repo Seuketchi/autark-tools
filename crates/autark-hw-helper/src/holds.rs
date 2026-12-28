@@ -223,13 +223,15 @@ impl Holds {
         // While it's on record, the next start would put the old value back over the change.
         if let Err(error) = self.save() {
             self.held.insert(at, hold);
+            // The record may be gone already, and the hold is still there.
+            self.save_ended();
             return Err(Error::Failed(format!("{}: {error}", self.file.display())));
         }
         Ok(())
     }
 
     /// Ends a hold on `path` without putting anything back: someone has just chosen another value for it.
-    pub fn forget(&mut self, path: &str) {
+    pub fn drop_record(&mut self, path: &str) {
         let before = self.held.len();
         self.held.retain(|hold| hold.path != path);
         if self.held.len() != before {
@@ -476,7 +478,7 @@ pub mod tests {
         holds.hold(":1.5", COOLER_BOOST, "on", now).unwrap();
         holds.hold(":1.5", TCC_OFFSET, "10", now).unwrap();
         fake.put(TCC_OFFSET, "15\n");
-        holds.forget(TCC_OFFSET);
+        holds.drop_record(TCC_OFFSET);
         holds.release(":1.5", TCC_OFFSET).unwrap();
         holds.end(now + LEASE, &[]);
         assert_eq!(fake.get(TCC_OFFSET), "15");
@@ -599,6 +601,29 @@ pub mod tests {
         fs::create_dir(fake.state()).unwrap();
         assert!(holds.let_go(":1.5", TCC_OFFSET).is_err());
         assert_eq!(holds.holders(), [":1.5"]);
+    }
+
+    #[test]
+    fn a_record_that_went_before_letting_go_failed_is_written_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = Fake::new("let-go-again");
+        let folder = fake.root.join("state");
+        let mut holds = fake.open();
+        let now = Instant::now();
+        holds.hold(":1.5", COOLER_BOOST, "on", now).unwrap();
+        holds.hold(":1.5", TCC_OFFSET, "10", now).unwrap();
+        let before = fs::read_to_string(fake.state()).unwrap();
+        fake.put(TCC_OFFSET, "7\n");
+        // The new record can be put in its place, but the folder can't be opened to be synced.
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+        let root = fs::File::open(&folder).is_ok();
+        let gone = holds.let_go(":1.5", TCC_OFFSET);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        if root {
+            return; // root opens it all the same
+        }
+        assert!(gone.is_err());
+        assert_eq!(fs::read_to_string(fake.state()).unwrap(), before);
     }
 
     #[test]

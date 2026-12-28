@@ -205,7 +205,7 @@ impl Helper {
         .await?;
         let mut holds = self.holds.lock().unwrap();
         holds::write(&file, &text)?;
-        holds.forget(&path);
+        holds.drop_record(&path);
         Ok(())
     }
 
