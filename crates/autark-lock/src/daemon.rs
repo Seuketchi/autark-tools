@@ -1,5 +1,6 @@
-//! `autark-lock --daemon`: locks at the start of the session unless the login was authenticated, when logind asks
-//! (`loginctl lock-session`, idle tools) and, holding a sleep delay, before the laptop sleeps.
+//! `autark-lock --daemon`: locks at the start of the session unless the login was authenticated, when it starts in place
+//! of one that died while the screen was locked, when logind asks (`loginctl lock-session`, idle tools) and, holding a
+//! sleep delay, before the laptop sleeps.
 
 use std::time::Duration;
 
@@ -42,6 +43,8 @@ trait Session {
     fn remote(&self) -> zbus::Result<bool>;
     #[zbus(property, name = "TTY")]
     fn tty(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn locked_hint(&self) -> zbus::Result<bool>;
     fn terminate(&self) -> zbus::Result<()>;
     fn set_locked_hint(&self, locked: bool) -> zbus::Result<()>;
     #[zbus(signal)]
@@ -60,12 +63,15 @@ pub struct SessionFacts {
     pub remote: bool,
     /// Whether getty on the session's tty is set up so that `login` asks for a password (see `getty::authenticates`).
     pub getty_authenticates: bool,
+    /// Whether the screen was locked when the daemon started (`Hint` says so). It then stands in for one that died, and
+    /// whose lock screen systemd stopped with it: the compositor still has the screen locked, with nowhere to type.
+    pub locked: bool,
 }
 
 /// Why the lock screen might be wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// The daemon has just started, with the session.
+    /// The daemon has just started, with the session or after one that died.
     SessionStart,
     /// `loginctl lock-session`, an idle tool or the lock key.
     LockRequest,
@@ -91,14 +97,21 @@ pub fn authenticated(session: &SessionFacts) -> bool {
         && session.getty_authenticates
 }
 
-/// Whether to put the lock screen up. Only the start of the session depends on how the login went; a lock request and
-/// sleep are always locked (sleep when the settings ask for it).
+/// Whether to put the lock screen up. Only the daemon's start depends on how the login went, and on whether the screen was
+/// locked already; a lock request and sleep are always locked (sleep when the settings ask for it).
 pub fn wants_lock(reason: Reason, session: &SessionFacts, lock_on_sleep: bool) -> bool {
     match reason {
-        Reason::SessionStart => !authenticated(session),
+        Reason::SessionStart => !authenticated(session) || session.locked,
         Reason::LockRequest => true,
         Reason::Sleep => lock_on_sleep,
     }
+}
+
+/// Whether a session whose lock screen does not come up at the start is ended. One the person logged in to with a
+/// password is not: it is only being locked again after the daemon died, the compositor still has it locked, and ending
+/// it would lose their work.
+fn ends_unlocked(session: &SessionFacts) -> bool {
+    !authenticated(session)
 }
 
 /// What a change of `lock_on_sleep` does to the sleep delay: it is held while the setting is on.
@@ -230,10 +243,15 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
         let locking = hint.lock(&mut screen, START_WAIT).await;
         if locking != Locking::Locked {
-            // A session that needed the lock and cannot have it is ended, never left open.
-            eprintln!("lock: the lock screen did not come up ({locking:?}); ending the session");
-            session.terminate().await?;
-            return Ok(());
+            if ends_unlocked(&facts) {
+                // A session that needed the lock and cannot have it is ended, never left open.
+                eprintln!(
+                    "lock: the lock screen did not come up ({locking:?}); ending the session"
+                );
+                session.terminate().await?;
+                return Ok(());
+            }
+            warn("The lock screen could not start again").await;
         }
     }
 
@@ -306,6 +324,8 @@ async fn facts(session: &SessionProxy<'_>) -> SessionFacts {
             Ok(tty) => crate::getty::tty_authenticates(&tty),
             Err(_) => false,
         },
+        // Not knowing locks: asking for the password once more is better than a screen nobody can open.
+        locked: session.locked_hint().await.unwrap_or(true),
     }
 }
 
@@ -393,6 +413,7 @@ mod tests {
         told: Arc<Mutex<Vec<bool>>>,
         refuses: Arc<Mutex<bool>>,
         silent: Arc<Mutex<bool>>,
+        hint: Arc<Mutex<bool>>,
     }
 
     #[zbus::interface(name = "org.freedesktop.login1.Session")]
@@ -405,7 +426,13 @@ mod tests {
             if *self.refuses.lock().unwrap() {
                 return Err(zbus::fdo::Error::AccessDenied("no".to_owned()));
             }
+            *self.hint.lock().unwrap() = locked;
             Ok(())
+        }
+
+        #[zbus(property)]
+        fn locked_hint(&self) -> bool {
+            *self.hint.lock().unwrap()
         }
     }
 
@@ -600,6 +627,69 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_started_while_the_screen_is_locked_puts_the_lock_screen_up() {
+        with_logind("echo locked", async |logind, screen, hint| {
+            assert!(!facts(hint.session).await.locked);
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            // That daemon dies here, and systemd stops its lock screen with it; nobody has unlocked. The next one
+            // knows only what logind does.
+            let found = SessionFacts {
+                locked: facts(hint.session).await.locked,
+                ..console_login()
+            };
+            assert!(wants_lock(Reason::SessionStart, &found, true));
+            let mut screen = Screen::new(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo locked; echo unlocked".into(),
+            ]);
+            let mut hint = Hint::new(hint.session);
+            assert_eq!(hint.lock(&mut screen, WAIT).await, Locking::Locked);
+            assert!(!hear_out(&mut screen, &mut hint).await);
+            assert_eq!(logind.told(), [true, true, false]);
+            // Once it's unlocked, a daemon that starts has nothing to put back.
+            assert!(!facts(hint.session).await.locked);
+        });
+    }
+
+    #[test]
+    fn a_hint_that_cannot_be_read_counts_as_locked() {
+        with_logind("exit 1", async |_, _, hint| {
+            let nobody = SessionProxy::builder(hint.session.inner().connection())
+                .path("/org/freedesktop/login1/session/none")
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            assert!(facts(&nobody).await.locked);
+        });
+    }
+
+    #[test]
+    fn a_new_lock_screen_that_does_not_come_up_leaves_logind_its_hint() {
+        with_logind("exit 1", async |logind, screen, hint| {
+            *logind.hint.lock().unwrap() = true;
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Failed);
+            assert!(facts(hint.session).await.locked);
+        });
+    }
+
+    #[test]
+    fn only_a_session_whose_login_asked_for_no_password_is_ended_without_its_lock_screen() {
+        // The other one's screen is still locked by the compositor, and the person's work is behind it.
+        let found = SessionFacts {
+            locked: true,
+            ..console_login()
+        };
+        assert!(!ends_unlocked(&found));
+        assert!(ends_unlocked(&SessionFacts::default()));
+        assert!(ends_unlocked(&SessionFacts {
+            locked: true,
+            ..SessionFacts::default()
+        }));
+    }
+
+    #[test]
     fn a_logind_that_never_answers_does_not_keep_a_crashed_lock_screen_down() {
         let mark = std::env::temp_dir().join(format!("autark-lock-silent-{}", std::process::id()));
         let _ = std::fs::remove_file(&mark);
@@ -660,6 +750,7 @@ mod tests {
             class: "user".into(),
             remote: false,
             getty_authenticates: true,
+            locked: false,
         }
     }
 
