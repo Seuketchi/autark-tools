@@ -24,6 +24,11 @@
 #   BLUR           0 to leave the blur plugin out
 #   WLR_RENDER_DRM_DEVICE  the GPU's render node (default: the first one an Intel or AMD GPU drives, which is printed)
 #   KEEP           1 to leave $LK_TMP (the logs, the screenshots) behind and print where it is
+#   SCALE          the output's scale (default 1); SIZE stays in device pixels
+#   LK_HOME        the session's HOME, instead of one under $LK_TMP (it is not removed with the session)
+#   LK_BUS_CONFIG  a dbus-daemon config for the private buses, instead of the standard session one
+#   LK_SYSTEM_BUS  1 for a second private bus, as DBUS_SYSTEM_BUS_ADDRESS
+# The last four are what tests/look/settings.sh uses in its sandbox.
 # Needs wayfire, dbus-daemon and python3.
 
 LK_HERE=$(cd "$(dirname "${LK_SOURCE:-$0}")" && pwd)
@@ -64,16 +69,17 @@ session_start() {
     return 1
   }
   LK_TMP=$(mktemp -d /tmp/lk.XXXXXX)
-  mkdir -p "$LK_TMP/run" "$LK_TMP/home/.config/autark" "$LK_TMP/home/Pictures"
+  lk_home=${LK_HOME:-$LK_TMP/home}
+  mkdir -p "$LK_TMP/run" "$lk_home/.config/autark" "$lk_home/Pictures"
   chmod 700 "$LK_TMP/run"
   {
     printf 'theme = "%s"\n' "$theme"
     [ -z "${LOOK:-}" ] || printf 'look = "%s"\n' "$LOOK"
     [ -z "${THEME_EXTRA:-}" ] || printf '%s\n' "$THEME_EXTRA"
-  } >"$LK_TMP/home/.config/autark/theme.toml"
+  } >"$lk_home/.config/autark/theme.toml"
 
-  export XDG_RUNTIME_DIR=$LK_TMP/run HOME=$LK_TMP/home XDG_CONFIG_HOME=$LK_TMP/home/.config
-  export XDG_DATA_HOME=$LK_TMP/home/.local/share XDG_CACHE_HOME=$LK_TMP/home/.cache XDG_STATE_HOME=$LK_TMP/home/.local/state
+  export XDG_RUNTIME_DIR="$LK_TMP/run" HOME="$lk_home" XDG_CONFIG_HOME="$lk_home/.config"
+  export XDG_DATA_HOME="$lk_home/.local/share" XDG_CACHE_HOME="$lk_home/.cache" XDG_STATE_HOME="$lk_home/.local/state"
   export WLR_BACKENDS=headless WLR_RENDERER=gles2 GDK_BACKEND=wayland
   if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
     # None of those (a virtual machine's GPU, say): the first node, as before.
@@ -84,9 +90,16 @@ session_start() {
   # Nothing from the desktop this runs on may leak in: its sockets would take our clicks and keys.
   unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS WAYFIRE_SOCKET WAYFIRE_CONFIG_FILE SWAYSOCK XDG_SESSION_ID XDG_SESSION_TYPE
 
-  dbus-daemon --session --fork --print-address=3 --print-pid=4 3>"$LK_TMP/bus.addr" 4>"$LK_TMP/bus.pid"
+  lk_config=--session
+  [ -z "${LK_BUS_CONFIG:-}" ] || lk_config=--config-file=$LK_BUS_CONFIG
+  dbus-daemon "$lk_config" --fork --print-address=3 --print-pid=4 3>"$LK_TMP/bus.addr" 4>"$LK_TMP/bus.pid"
   DBUS_SESSION_BUS_ADDRESS=$(cat "$LK_TMP/bus.addr")
   export DBUS_SESSION_BUS_ADDRESS
+  if [ "${LK_SYSTEM_BUS:-}" = 1 ]; then
+    dbus-daemon "$lk_config" --fork --print-address=3 --print-pid=4 3>"$LK_TMP/system-bus.addr" 4>"$LK_TMP/system-bus.pid"
+    DBUS_SYSTEM_BUS_ADDRESS=$(cat "$LK_TMP/system-bus.addr")
+    export DBUS_SYSTEM_BUS_ADDRESS
+  fi
 
   ini=${WAYFIRE_INI:-}
   if [ -z "$ini" ]; then
@@ -101,6 +114,7 @@ preferred_decoration_mode = client
 [output:HEADLESS-1]
 mode = ${SIZE:-1280x800}@60000
 position = 0,0
+scale = ${SCALE:-1}
 
 EOF
     if [ -n "${BLUR_INI:-}" ]; then
@@ -180,7 +194,9 @@ session_stop() {
   # Apps first, so the bus is still there while they quit; then the compositor and the bus.
   for pid in $LK_PIDS; do kill "$pid" 2>/dev/null || true; done
   [ -z "${LK_WAYFIRE:-}" ] || kill "$LK_WAYFIRE" 2>/dev/null || true
-  [ ! -s "$LK_TMP/bus.pid" ] || kill "$(cat "$LK_TMP/bus.pid")" 2>/dev/null || true
+  for lk_bus in "$LK_TMP/bus.pid" "$LK_TMP/system-bus.pid"; do
+    [ ! -s "$lk_bus" ] || kill "$(cat "$lk_bus")" 2>/dev/null || true
+  done
   lk_try=0
   while [ $lk_try -lt 20 ]; do
     LK_LEFT=$(session_members)
