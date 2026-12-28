@@ -871,8 +871,8 @@ pub(crate) mod tests {
         holder.set_default_size(708, 300);
         holder.set_child(Some(&row));
         holder.present();
-        let context = gtk::glib::MainContext::default();
-        while context.iteration(false) {}
+        // Until the compositor has given the window its size.
+        settle(300);
         let one_line = end.layout().line_count() == 1;
         let whole = end.measure(gtk::Orientation::Horizontal, -1).1;
         assert!(one_line, "'Autark 0.1' is on one line");
@@ -960,6 +960,8 @@ pub(crate) mod tests {
                 || widget.is::<gtk::PasswordEntry>()
                 || widget.is::<gtk::SpinButton>()
                 || widget.is::<gtk::MenuButton>()
+                // The file picker a "Choose…" button opens: GTK's own, all of it.
+                || widget.type_().name().starts_with("GtkFileChooser")
         }
 
         pub fn unnamed(root: &gtk::Widget) -> Vec<String> {
@@ -1025,25 +1027,47 @@ pub(crate) mod tests {
         }
     }
 
-    /// #82 G32. Opens the real window on every pane, so it only runs on a private Broadway display and refuses
-    /// anything else, the desktop you are sitting at included. It needs a throwaway HOME, a private session bus and
-    /// no system bus: `gtk4-broadwayd :7 &`, then `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config
+    /// The words of a button that asks for more before it does anything (a dialog, or fields in the pane): they end in
+    /// "…", as the desktop's buttons do, or are one of the few that say it another way.
+    fn asks(label: &str) -> bool {
+        label.ends_with('…') || label.starts_with("Add ") || label == "Set"
+    }
+
+    /// The buttons now on screen under `root` that [`asks`] picks, by their words.
+    fn askers(root: &gtk::Widget) -> Vec<(String, gtk::Button)> {
+        all_under(root)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .filter(|button| button.is_mapped() && button.is_sensitive())
+            .filter_map(|button| Some((button.label()?.to_string(), button)))
+            .filter(|(label, _)| asks(label))
+            .collect()
+    }
+
+    /// #82 G32. Opens the real window on every pane and presses every button that asks for more, so it only runs on a
+    /// private display, a throwaway HOME and no real system bus: `tests/look/settings.sh test every_control`, or
+    /// `gtk4-broadwayd :7 &` and then `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config
     /// DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 dbus-run-session --
     /// cargo test -p autark-settings every_control -- --ignored`.
     #[test]
-    #[ignore = "needs GDK_BACKEND=broadway"]
+    #[ignore = "needs a private display"]
     fn every_control_in_every_pane_has_a_name() {
-        assert_eq!(
-            std::env::var("GDK_BACKEND").as_deref(),
-            Ok("broadway"),
-            "this test opens windows: run it on a private Broadway display (see its doc comment)"
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        assert!(
+            var("GDK_BACKEND") == "broadway" || var("XDG_RUNTIME_DIR").starts_with("/tmp/lk."),
+            "this test opens windows: run it on a private display (see its doc comment)"
         );
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = var("HOME");
         assert!(
             home.starts_with("/tmp"),
             "run in a throwaway HOME, not {home}"
         );
-        gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
+        let bus = var("DBUS_SYSTEM_BUS_ADDRESS");
+        assert!(
+            bus.starts_with("unix:path=/tmp/") || bus == "unix:path=/nonexistent",
+            "this test presses buttons: no real system bus, not {bus:?}"
+        );
+        gtk::init().expect("a private display");
         crate::load_css();
         // A button's words are its LABELLED_BY, which would be read instead of the name.
         let worded = gtk::Button::with_label("Forget");
@@ -1059,50 +1083,55 @@ pub(crate) mod tests {
         app.register(gtk::gio::Cancellable::NONE).expect("register");
         let shell = crate::window::Shell::new(&app);
         shell.window.present();
+        let window = shell.window.upcast_ref::<gtk::Widget>();
         let mut missing = Vec::new();
+        let mut opened = Vec::new();
         for pane in crate::panes::PANES {
             shell.show(pane.id);
             settle(400);
-            let found = tree::unnamed(shell.window.upcast_ref());
+            let found = tree::unnamed(window);
             missing.extend(found.into_iter().map(|it| format!("{}: {it}", pane.id)));
-        }
-        // What is built later: the dialogs a button opens, and a new snippet's fields.
-        for (pane, button) in [
-            ("keyboard", "Add a layout…"),
-            ("keyboard", "Add a shortcut…"),
-            ("keyboard", "Set"),
-            ("users", "Add an account…"),
-            ("lock", "Change password…"),
-            ("launcher", "Add a snippet"),
-            ("accounts", "Add account…"),
-        ] {
-            shell.show(pane);
-            settle(400);
-            all_under(shell.window.upcast_ref())
-                .into_iter()
-                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-                .find(|it| it.label().is_some_and(|label| label == button))
-                .unwrap_or_else(|| panic!("no {button:?} button in {pane}"))
-                .emit_clicked();
-            settle(400);
-            let dialogs: Vec<gtk::Window> = gtk::Window::list_toplevels()
-                .into_iter()
-                .filter_map(|top| top.downcast::<gtk::Window>().ok())
-                .filter(|top| top.is_visible() && top != shell.window.upcast_ref::<gtk::Window>())
-                .collect();
-            // The snippet is added to the pane; every other one opens a dialog.
-            assert_eq!(dialogs.len(), usize::from(pane != "launcher"), "{button}");
-            let root = dialogs.first().unwrap_or(shell.window.upcast_ref());
-            let found = tree::unnamed(root.upcast_ref());
-            missing.extend(
-                found
+            // What is built later: the dialogs a button opens, and fields it adds. One button of each wording.
+            let mut wordings: Vec<String> =
+                askers(window).into_iter().map(|(label, _)| label).collect();
+            wordings.dedup();
+            for wording in wordings {
+                shell.show(pane.id);
+                settle(400);
+                let Some((_, button)) = askers(window).into_iter().find(|(it, _)| *it == wording)
+                else {
+                    continue;
+                };
+                button.emit_clicked();
+                settle(400);
+                let dialogs: Vec<gtk::Window> = gtk::Window::list_toplevels()
                     .into_iter()
-                    .map(|it| format!("{pane}, {button}: {it}")),
-            );
-            for dialog in dialogs {
-                dialog.destroy();
+                    .filter_map(|top| top.downcast::<gtk::Window>().ok())
+                    .filter(|top| {
+                        top.is_visible() && top != shell.window.upcast_ref::<gtk::Window>()
+                    })
+                    .collect();
+                let roots = if dialogs.is_empty() {
+                    vec![window.clone()]
+                } else {
+                    opened.push(format!("{}: {wording}", pane.id));
+                    dialogs.iter().map(|it| it.clone().upcast()).collect()
+                };
+                for root in roots {
+                    let found = tree::unnamed(&root);
+                    missing.extend(
+                        found
+                            .into_iter()
+                            .map(|it| format!("{}, {wording}: {it}", pane.id)),
+                    );
+                }
+                for dialog in dialogs {
+                    dialog.destroy();
+                }
             }
         }
+        println!("dialogs opened: {opened:#?}");
+        assert!(!opened.is_empty(), "no button opened a dialog");
         // A kept pane stays in the window, so it is found again on each later pane: each once.
         let mut seen = std::collections::HashSet::new();
         missing.retain(|it| seen.insert(it.split_once(": ").map(|(_, what)| what.to_owned())));
@@ -1216,8 +1245,8 @@ pub(crate) mod tests {
         holder.set_default_size(700, 400);
         holder.set_child(Some(&scrolled));
         holder.present();
-        let context = gtk::glib::MainContext::default();
-        while context.iteration(false) {}
+        // Until the compositor has given the window its size.
+        settle(300);
         let scale = slider
             .first_child()
             .and_then(|first| first.next_sibling())
@@ -1291,3 +1320,4 @@ pub(crate) mod tests {
         assert_eq!(second.as_ref(), Some(status.upcast_ref::<gtk::Widget>()));
     }
 }
+
