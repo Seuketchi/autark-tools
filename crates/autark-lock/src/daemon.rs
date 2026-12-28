@@ -15,6 +15,10 @@ const SLEEP_WAIT: Duration = Duration::from_secs(4);
 const START_WAIT: Duration = Duration::from_secs(20);
 /// How long logind may take to accept the locked hint; zbus itself would wait for ever.
 const HINT_WAIT: Duration = Duration::from_secs(1);
+/// How long logind may take over any other call. At the start no answer ends the daemon, and systemd starts it again.
+const LOGIND_WAIT: Duration = Duration::from_secs(2);
+/// How long after logind gave no answer about the sleep delay it is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// The same for a notification.
 const WARN_WAIT: Duration = Duration::from_secs(1);
 /// How long after a lock screen that did not come up at the start the next one is tried.
@@ -149,13 +153,29 @@ async fn inhibit(manager: &ManagerProxy<'_>) -> zbus::Result<OwnedFd> {
         .await
 }
 
+/// Rings once, and never while it is `terminated`.
+type Timer = futures_util::future::Fuse<futures_util::future::LocalBoxFuture<'static, ()>>;
+
+fn timer(wait: Duration) -> Timer {
+    gtk::glib::timeout_future(wait).boxed_local().fuse()
+}
+
+/// Whether logind gave no answer within `LOGIND_WAIT`.
+fn timed_out(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
+}
+
 /// Takes the sleep delay again after a resume or a settings change. A failure (logind busy, a refused call) is logged and
-/// leaves no delay, to be tried at the next resume or change; it is no reason to stop the daemon.
-async fn hold_delay(manager: &ManagerProxy<'_>) -> Option<OwnedFd> {
+/// leaves no delay, to be tried at the next resume or change; it is no reason to stop the daemon. If logind only didn't
+/// answer, `again` rings when it's time to ask once more: until then the laptop could sleep before the screen is locked.
+async fn hold_delay(manager: &ManagerProxy<'_>, again: &mut Timer) -> Option<OwnedFd> {
     match inhibit(manager).await {
         Ok(delay) => Some(delay),
         Err(error) => {
             eprintln!("lock: not holding the sleep delay: {error}");
+            if timed_out(&error) {
+                *again = timer(ASK_AGAIN);
+            }
             None
         }
     }
@@ -215,11 +235,11 @@ fn lock_on_sleep_now() -> bool {
     autark_common::config::load::<crate::config::Lock>("lock").lock_on_sleep
 }
 
-pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
+pub async fn run(lock_on_sleep: bool) -> zbus::Result<()> {
     // The setting is read again when `lock.toml` changes, so Settings' switch takes effect without a new login. The
     // watch is one stream made once: `Changes::next` settles for a moment before it answers, and a future built anew
     // on every pass of the loop below would lose a change that another signal interrupted during that moment.
-    let mut changes = match autark_common::changes::Changes::config("lock") {
+    let changes = match autark_common::changes::Changes::config("lock") {
         Ok(changes) => futures_util::stream::unfold(changes, |mut changes| async move {
             changes.next().await.ok().map(|()| ((), changes))
         })
@@ -228,16 +248,38 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
             eprintln!("lock: not watching lock.toml: {error}");
             futures_util::stream::pending().boxed_local()
         }
-    }
-    .fuse();
+    };
+    let bus = zbus::connection::Builder::system();
+    run_on(
+        bus,
+        Screen::new(lock_screen()),
+        changes,
+        warn,
+        lock_on_sleep,
+    )
+    .await
+}
+
+/// `run` with what a test stands in for: the bus logind is on, the lock screen, changes of `lock.toml` and the
+/// notification.
+async fn run_on(
+    bus: zbus::connection::Builder<'_>,
+    mut screen: Screen,
+    changes: impl futures_util::Stream<Item = ()> + Unpin,
+    warn: impl AsyncFn(&str),
+    mut lock_on_sleep: bool,
+) -> zbus::Result<()> {
+    let mut changes = changes.fuse();
     let mut asleep = false;
-    let connection = zbus::Connection::system().await?;
+    let connection = bus.method_timeout(LOGIND_WAIT).build().await?;
     let manager = ManagerProxy::new(&connection).await?;
     let session = SessionProxy::builder(&connection)
         .path(manager.get_session("auto").await?)
+        // zbus fills its cache of properties with a call that the time limit doesn't cover.
+        .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
-    let facts = facts(&session).await;
+    let facts = facts(&session).await?;
     let mut locks = session.receive_lock().await?.fuse();
     let mut sleeps = manager.receive_prepare_for_sleep().await?.fuse();
     let mut delay = if lock_on_sleep {
@@ -245,7 +287,7 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     } else {
         None
     };
-    let mut screen = Screen::new(lock_screen());
+    let mut again = Timer::terminated();
     let mut said = screen.said().boxed_local().fuse();
     let mut hint = Hint::new(&session);
     let mut retry = Retry::new(RETRY);
@@ -269,6 +311,10 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
         retry.settle(&screen);
         futures_util::select! {
             () = &mut retry.due => retry.now(&mut hint, &mut screen, SLEEP_WAIT).await,
+            // The setting may have changed since, or the laptop may be going to sleep again.
+            () = &mut again => if hold(lock_on_sleep, delay.is_some(), asleep) == Hold::Take {
+                delay = hold_delay(&manager, &mut again).await;
+            },
             changed = changes.next() => {
                 // The watch ending (an inotify error) leaves the setting as it is.
                 if changed.is_none() {
@@ -277,7 +323,7 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                 }
                 lock_on_sleep = lock_on_sleep_now();
                 match hold(lock_on_sleep, delay.is_some(), asleep) {
-                    Hold::Take => delay = hold_delay(&manager).await,
+                    Hold::Take => delay = hold_delay(&manager, &mut again).await,
                     Hold::Release => delay = None,
                     Hold::Keep => {}
                 }
@@ -312,9 +358,9 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                     continue;
                 }
                 if signal.args()?.start {
-                    lock_for_sleep(&mut hint, &mut screen, &mut delay, SLEEP_WAIT, warn).await;
+                    lock_for_sleep(&mut hint, &mut screen, &mut delay, SLEEP_WAIT, &warn).await;
                 } else {
-                    wake(&mut screen, &mut delay, hold_delay(&manager)).await;
+                    wake(&mut screen, &mut delay, hold_delay(&manager, &mut again)).await;
                 }
             }
         }
@@ -328,19 +374,19 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
 struct Retry {
     every: Duration,
     /// Never ready while there is nothing to try.
-    due: futures_util::future::Fuse<futures_util::future::LocalBoxFuture<'static, ()>>,
+    due: Timer,
 }
 
 impl Retry {
     fn new(every: Duration) -> Self {
         Self {
             every,
-            due: futures_util::future::Fuse::terminated(),
+            due: Timer::terminated(),
         }
     }
 
     fn later(&mut self) {
-        self.due = gtk::glib::timeout_future(self.every).boxed_local().fuse();
+        self.due = timer(self.every);
     }
 
     /// Tries now, and again later if that fails.
@@ -354,7 +400,7 @@ impl Retry {
     /// Drops the try once a lock screen has locked, whoever asked for it: after that the person may have unlocked.
     fn settle(&mut self, screen: &Screen) {
         if screen.locked() {
-            self.due = futures_util::future::Fuse::terminated();
+            self.due = Timer::terminated();
         }
     }
 }
@@ -388,20 +434,25 @@ async fn wake<D>(
     screen.sleeping(false);
 }
 
-/// What logind says about this session. Whatever it can't say stays empty, which counts as not authenticated.
-async fn facts(session: &SessionProxy<'_>) -> SessionFacts {
-    SessionFacts {
-        service: session.service().await.unwrap_or_default(),
-        kind: session.kind().await.unwrap_or_default(),
-        class: session.class().await.unwrap_or_default(),
-        remote: session.remote().await.unwrap_or(true),
-        getty_authenticates: match session.tty().await {
-            Ok(tty) => crate::getty::tty_authenticates(&tty),
-            Err(_) => false,
-        },
-        // Not knowing locks: asking for the password once more is better than a screen nobody can open.
-        locked: session.locked_hint().await.unwrap_or(true),
+/// What logind says about this session. Whatever it can't say stays empty, which counts as not authenticated. No answer at
+/// all is an error.
+async fn facts(session: &SessionProxy<'_>) -> zbus::Result<SessionFacts> {
+    fn or<T>(answer: zbus::Result<T>, unknown: T) -> zbus::Result<T> {
+        match answer {
+            Err(error) if timed_out(&error) => Err(error),
+            answer => Ok(answer.unwrap_or(unknown)),
+        }
     }
+    let tty = or(session.tty().await.map(Some), None)?;
+    Ok(SessionFacts {
+        service: or(session.service().await, String::new())?,
+        kind: or(session.kind().await, String::new())?,
+        class: or(session.class().await, String::new())?,
+        remote: or(session.remote().await, true)?,
+        getty_authenticates: tty.is_some_and(|tty| crate::getty::tty_authenticates(&tty)),
+        // Not knowing locks: asking for the password once more is better than a screen nobody can open.
+        locked: or(session.locked_hint().await, true)?,
+    })
 }
 
 /// This binary without `--daemon`, which is the lock screen.
@@ -545,6 +596,41 @@ mod tests {
     /// Runs `test` with a lock screen that is `script`, on a bus of its own with a stand-in for logind's session. The
     /// system's bus and logind are never touched.
     fn with_logind(script: &str, test: impl AsyncFnOnce(&FakeSession, &mut Screen, &mut Hint<'_>)) {
+        let (_daemon, address) = private_bus();
+        let logind = FakeSession::default();
+        gtk::glib::MainContext::new().block_on(async {
+            let _logind = zbus::connection::Builder::address(address.as_str())
+                .serve_at(SESSION, logind.clone())
+                .name("org.freedesktop.login1")
+                .build()
+                .await
+                .unwrap();
+            let connection = zbus::connection::Builder::address(address.as_str())
+                .build()
+                .await
+                .unwrap();
+            let session = SessionProxy::builder(&connection)
+                .path(SESSION)
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            let mut screen = Screen::new(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.to_owned().into(),
+            ]);
+            let mut hint = Hint::new(&session);
+            gtk::glib::future_with_timeout(WAIT * 2, test(&logind, &mut screen, &mut hint))
+                .await
+                .expect("the daemon is stuck");
+        });
+    }
+
+    const SESSION: &str = "/org/freedesktop/login1/session/s1";
+
+    /// A bus of the test's own, and its address.
+    fn private_bus() -> (Daemon, String) {
         let dir = std::env::temp_dir().join(format!(
             "autark-lock-hint-{}-{:?}",
             std::process::id(),
@@ -566,35 +652,191 @@ mod tests {
             .read_line(&mut address)
             .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let logind = FakeSession::default();
+        (daemon, address.trim().to_owned())
+    }
+
+    /// What of logind never answers.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Silent {
+        Nothing,
+        GetSession,
+        Properties,
+        Inhibit,
+    }
+
+    /// logind as the whole daemon sees it: the manager, and at `SESSION` the session.
+    #[derive(Clone)]
+    struct FakeLogind {
+        silent: Arc<Mutex<Silent>>,
+        /// logind's end of every sleep delay it was asked for.
+        delays: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    }
+
+    impl FakeLogind {
+        async fn answer(&self, what: Silent) {
+            if *self.silent.lock().unwrap() == what {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        /// How many sleep delays were asked for, and whether the last one is held now.
+        fn delays(&self) -> (usize, bool) {
+            use std::io::Read;
+            let delays = self.delays.lock().unwrap();
+            let held = delays.last().is_some_and(|mut last| {
+                last.set_nonblocking(true).unwrap();
+                last.read(&mut [0])
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+            });
+            (delays.len(), held)
+        }
+
+        async fn until(&self, delays: (usize, bool)) {
+            let end = std::time::Instant::now() + WAIT;
+            while self.delays() != delays {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "{:?}, not {delays:?}",
+                    self.delays()
+                );
+                gtk::glib::timeout_future(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl FakeLogind {
+        async fn get_session(&self, _session_id: String) -> zbus::OwnedObjectPath {
+            self.answer(Silent::GetSession).await;
+            zbus::OwnedObjectPath::try_from(SESSION).unwrap()
+        }
+
+        async fn inhibit(
+            &self,
+            _what: String,
+            _who: String,
+            _why: String,
+            _mode: String,
+        ) -> OwnedFd {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            self.delays.lock().unwrap().push(ours);
+            self.answer(Silent::Inhibit).await;
+            std::os::fd::OwnedFd::from(theirs).into()
+        }
+
+        #[zbus(signal)]
+        async fn prepare_for_sleep(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            start: bool,
+        ) -> zbus::Result<()>;
+    }
+
+    struct FakeProperties(FakeLogind);
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl FakeProperties {
+        #[zbus(property)]
+        async fn service(&self) -> String {
+            self.0.answer(Silent::Properties).await;
+            "greetd".to_owned()
+        }
+
+        #[zbus(property)]
+        async fn locked_hint(&self) -> bool {
+            self.0.answer(Silent::Properties).await;
+            false
+        }
+
+        fn set_locked_hint(&self, _locked: bool) {}
+    }
+
+    /// Runs the whole daemon with a lock screen that is `script` and a logind that is `silent`, next to `test`, until
+    /// either ends. What the daemon ended with, if it was the first.
+    fn with_daemon(
+        script: &str,
+        silent: Silent,
+        test: impl AsyncFnOnce(&FakeLogind, &zbus::object_server::SignalEmitter<'_>),
+    ) -> Option<zbus::Result<()>> {
+        let (_daemon, address) = private_bus();
+        let logind = FakeLogind {
+            silent: Arc::new(Mutex::new(silent)),
+            delays: Arc::default(),
+        };
         gtk::glib::MainContext::new().block_on(async {
-            const PATH: &str = "/org/freedesktop/login1/session/s1";
-            let _logind = zbus::connection::Builder::address(address.trim())
-                .serve_at(PATH, logind.clone())
+            const MANAGER: &str = "/org/freedesktop/login1";
+            let connection = zbus::connection::Builder::address(address.as_str())
+                .serve_at(MANAGER, logind.clone())
+                .serve_at(SESSION, FakeProperties(logind.clone()))
                 .name("org.freedesktop.login1")
                 .build()
                 .await
                 .unwrap();
-            let connection = zbus::connection::Builder::address(address.trim())
-                .build()
-                .await
-                .unwrap();
-            let session = SessionProxy::builder(&connection)
-                .path(PATH)
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build()
-                .await
-                .unwrap();
-            let mut screen = Screen::new(vec![
+            let emitter = zbus::object_server::SignalEmitter::new(&connection, MANAGER).unwrap();
+            let bus = zbus::connection::Builder::address(address.as_str());
+            let screen = Screen::new(vec![
                 "/bin/sh".into(),
                 "-c".into(),
                 script.to_owned().into(),
             ]);
-            let mut hint = Hint::new(&session);
-            gtk::glib::future_with_timeout(WAIT * 2, test(&logind, &mut screen, &mut hint))
+            let warn = async |summary: &str| panic!("the daemon warned: {summary}");
+            let run = std::pin::pin!(run_on(
+                bus,
+                screen,
+                futures_util::stream::pending(),
+                warn,
+                true
+            ));
+            let test = std::pin::pin!(test(&logind, &emitter));
+            let both = futures_util::future::select(run, test);
+            match gtk::glib::future_with_timeout(WAIT * 2, both)
                 .await
-                .expect("the daemon is stuck");
-        });
+                .expect("the daemon is stuck")
+            {
+                futures_util::future::Either::Left((ended, _)) => Some(ended),
+                futures_util::future::Either::Right(_) => None,
+            }
+        })
+    }
+
+    #[test]
+    fn a_logind_that_never_answers_at_the_start_ends_the_daemon() {
+        // systemd starts it again a second later.
+        for silent in [Silent::GetSession, Silent::Properties, Silent::Inhibit] {
+            let mark =
+                std::env::temp_dir().join(format!("autark-lock-start-{}", std::process::id()));
+            let _ = std::fs::remove_file(&mark);
+            let asked = std::time::Instant::now();
+            let ended = with_daemon(
+                &format!(": > {}; echo locked", mark.display()),
+                silent,
+                async |_, _| std::future::pending().await,
+            );
+            assert!(matches!(ended, Some(Err(_))), "{silent:?}: {ended:?}");
+            assert!(asked.elapsed() < Duration::from_secs(4), "{silent:?}");
+            assert!(!mark.exists(), "{silent:?}");
+        }
+    }
+
+    #[test]
+    fn a_logind_that_does_not_answer_on_waking_is_asked_for_the_delay_again() {
+        let ended = with_daemon(
+            "echo locked; exec sleep 15",
+            Silent::Nothing,
+            async |logind, emitter| {
+                logind.until((1, true)).await;
+                // The screen locks at the start, as greetd's login isn't taken for one. Then sleep lets the delay go.
+                FakeLogind::prepare_for_sleep(emitter, true).await.unwrap();
+                logind.until((1, false)).await;
+                *logind.silent.lock().unwrap() = Silent::Inhibit;
+                FakeLogind::prepare_for_sleep(emitter, false).await.unwrap();
+                while logind.delays().0 < 2 {
+                    gtk::glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                *logind.silent.lock().unwrap() = Silent::Nothing;
+                logind.until((3, true)).await;
+            },
+        );
+        assert!(ended.is_none(), "{ended:?}");
     }
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -877,12 +1119,12 @@ mod tests {
     #[test]
     fn a_daemon_started_while_the_screen_is_locked_puts_the_lock_screen_up() {
         with_logind("echo locked", async |logind, screen, hint| {
-            assert!(!facts(hint.session).await.locked);
+            assert!(!facts(hint.session).await.unwrap().locked);
             assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
             // That daemon dies here, and systemd stops its lock screen with it; nobody has unlocked. The next one
             // knows only what logind does.
             let found = SessionFacts {
-                locked: facts(hint.session).await.locked,
+                locked: facts(hint.session).await.unwrap().locked,
                 ..console_login()
             };
             assert!(wants_lock(Reason::SessionStart, &found, true));
@@ -896,7 +1138,7 @@ mod tests {
             assert!(!hear_out(&mut screen, &mut hint).await);
             assert_eq!(logind.told(), [true, true, false]);
             // Once it's unlocked, a daemon that starts has nothing to put back.
-            assert!(!facts(hint.session).await.locked);
+            assert!(!facts(hint.session).await.unwrap().locked);
         });
     }
 
@@ -909,7 +1151,7 @@ mod tests {
                 .build()
                 .await
                 .unwrap();
-            assert!(facts(&nobody).await.locked);
+            assert!(facts(&nobody).await.unwrap().locked);
         });
     }
 
@@ -918,7 +1160,7 @@ mod tests {
         with_logind("exit 1", async |logind, screen, hint| {
             *logind.hint.lock().unwrap() = true;
             assert_eq!(hint.lock(screen, WAIT).await, Locking::Failed);
-            assert!(facts(hint.session).await.locked);
+            assert!(facts(hint.session).await.unwrap().locked);
         });
     }
 
