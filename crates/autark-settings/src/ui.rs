@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+mod clamp;
 pub mod live;
 
 thread_local! {
@@ -461,9 +462,12 @@ pub fn clear(container: &gtk::Box) {
 /// The least width a pane asks of the window, in px: with the sidebar's 252, a window of 640 (half a 1.5-scaled screen).
 const PANE_MIN_WIDTH: i32 = 380;
 
+/// The widest a pane's column is: the design's cards, 620, and 40 of padding each side (settings.css's `.page`).
+const SHEET_WIDTH: i32 = 620 + 2 * 40;
+
 /// The pane's content in a scrolled column, as every pane is laid out.
 pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 20);
     column.add_css_class("page");
     // The pane's width is the window's, never its own: with `Never` the stack asks for the widest pane built so far,
     // and the window grows to it and stays (V2). Wrapped text gives way; whatever can't (a wide control) scrolls
@@ -472,7 +476,7 @@ pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .min_content_width(PANE_MIN_WIDTH)
         .propagate_natural_width(false)
-        .child(&column)
+        .child(&clamp::clamp(&column, SHEET_WIDTH))
         .vexpand(true)
         .build();
     (scrolled, column)
@@ -1020,7 +1024,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn settle(ms: u64) {
+    pub fn settle(ms: u64) {
         let context = gtk::glib::MainContext::default();
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < until {
@@ -1141,6 +1145,37 @@ pub(crate) mod tests {
         shell.window.close();
     }
 
+    /// The colour `widget` shows at `x`, `y`, as (red, green, blue).
+    pub fn shown(widget: &impl IsA<gtk::Widget>, x: usize, y: usize) -> [u8; 3] {
+        let widget = widget.upcast_ref::<gtk::Widget>();
+        let (width, height) = (widget.width(), widget.height());
+        let snapshot = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(widget)).snapshot(
+            &snapshot,
+            f64::from(width),
+            f64::from(height),
+        );
+        let texture = widget
+            .native()
+            .and_then(|native| native.renderer())
+            .expect("a renderer")
+            .render_texture(
+                snapshot.to_node().expect("something drawn"),
+                Some(&gtk::graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                )),
+            );
+        let stride = width as usize * 4;
+        let mut data = vec![0; stride * height as usize];
+        texture.download(&mut data, stride);
+        // Blue, green, red, alpha.
+        let at = y * stride + x * 4;
+        [data[at + 2], data[at + 1], data[at]]
+    }
+
     /// The widgets under `root`, depth first.
     fn all_under(root: &gtk::Widget) -> Vec<gtk::Widget> {
         let mut found = vec![root.clone()];
@@ -1228,6 +1263,33 @@ pub(crate) mod tests {
         }
         println!("scrolls sideways in a half-screen window (over {PANE_MIN_WIDTH}): {over_half:?}");
         assert!(too_wide.is_empty(), "wider than the window: {too_wide:?}");
+    }
+
+    /// The design's sheet: cards 620 wide, however wide the window, and no wider than a narrow one leaves.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_cards_are_620_wide_at_most() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        for (window, cards) in [(1400, 620), (500, 420)] {
+            let (scrolled, column) = page();
+            let card = group();
+            card.append(&row(
+                "A label",
+                Some("A note that is far longer than a card is wide, and then some more of it, so that it has to be wrapped onto lines"),
+                &value("42"),
+            ));
+            column.append(&card);
+            let holder = gtk::Window::new();
+            holder.set_default_size(window, 400);
+            holder.set_child(Some(&scrolled));
+            holder.present();
+            settle(400);
+            // With its border.
+            let wide = card.compute_bounds(&column).expect("laid out").width();
+            assert_eq!(wide as i32, cards, "in a window {window} wide");
+            holder.destroy();
+        }
     }
 
     /// S49: the wheel over a slider without focus scrolls the page and leaves the value; with focus the slider takes it.

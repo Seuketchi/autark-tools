@@ -125,16 +125,8 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    use super::super::tests::{settle, shown};
     use super::*;
-
-    fn settle(ms: u64) {
-        let context = gtk::glib::MainContext::default();
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-        while std::time::Instant::now() < until {
-            context.iteration(false);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
 
     /// How many steps come in the next 300 ms.
     fn moved(steps: &Cell<u32>) -> u32 {
@@ -171,37 +163,6 @@ mod tests {
             assert_eq!(pixel(&mut surface, 10, 10), centre, "{colour}");
             assert_eq!(pixel(&mut surface, 1, 1), [0, 0, 0, 0], "round: {colour}");
         }
-    }
-
-    /// The colour `widget` shows at `x`, `y`, as (red, green, blue).
-    fn shown(widget: &impl IsA<gtk::Widget>, x: usize, y: usize) -> [u8; 3] {
-        let widget = widget.upcast_ref::<gtk::Widget>();
-        let (width, height) = (widget.width(), widget.height());
-        let snapshot = gtk::Snapshot::new();
-        gtk::WidgetPaintable::new(Some(widget)).snapshot(
-            &snapshot,
-            f64::from(width),
-            f64::from(height),
-        );
-        let texture = widget
-            .native()
-            .and_then(|native| native.renderer())
-            .expect("a renderer")
-            .render_texture(
-                snapshot.to_node().expect("something drawn"),
-                Some(&gtk::graphene::Rect::new(
-                    0.0,
-                    0.0,
-                    width as f32,
-                    height as f32,
-                )),
-            );
-        let stride = width as usize * 4;
-        let mut data = vec![0; stride * height as usize];
-        texture.download(&mut data, stride);
-        // Blue, green, red, alpha.
-        let at = y * stride + x * 4;
-        [data[at + 2], data[at + 1], data[at]]
     }
 
     fn near(colour: [u8; 3], to: [u8; 3]) -> bool {
