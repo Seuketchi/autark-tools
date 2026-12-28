@@ -38,6 +38,9 @@ const CLOSING: Duration = Duration::from_secs(1);
 /// An unlock this soon after a lock request is of a password or finger that was accepted before the request, or as it
 /// came: the lock that was asked for would be gone at once.
 const ACCEPTED: Duration = Duration::from_secs(1);
+/// How long the laptop may take to go to sleep and to say that it has woken up. The clock stands still while it sleeps.
+/// After this no wake-up is coming (logind was restarted, say), and an unlock is the person's own doing.
+const SLEEPING: Duration = Duration::from_secs(30);
 /// How long after waking up an "unlocked" from before the sleep may still be on its way. Short, as a finger on the sensor
 /// unlocks soon after that.
 const WAKING: Duration = Duration::from_millis(300);
@@ -61,8 +64,8 @@ pub struct Screen {
     unlocked: bool,
     /// Whether the screen is locked. A run that ends without "unlocked" leaves it so: the compositor sees to that.
     locked: bool,
-    /// The laptop is going to sleep, or sleeps, and is to be locked when it wakes up.
-    asleep: bool,
+    /// Since when the laptop is going to sleep, or sleeps, and is to be locked when it wakes up.
+    asleep: Option<Instant>,
     /// Until when an unlock came too late: someone had asked for a lock already.
     keep_until: Option<Instant>,
     restarts: Vec<Instant>,
@@ -81,7 +84,7 @@ impl Screen {
             said_locked: false,
             unlocked: false,
             locked: false,
-            asleep: false,
+            asleep: None,
             keep_until: None,
             restarts: Vec::new(),
             sender,
@@ -96,10 +99,11 @@ impl Screen {
 
     /// Says that the laptop is going to sleep with the screen locked, or has woken up.
     pub fn sleeping(&mut self, asleep: bool) {
-        if self.asleep && !asleep {
-            self.keep_until = Some(Instant::now() + WAKING);
+        let now = Instant::now();
+        if self.asleep.is_some() && !asleep {
+            self.keep_until = Some(now + WAKING);
         }
-        self.asleep = asleep;
+        self.asleep = asleep.then_some(now);
     }
 
     /// Whether the screen is locked, as far as the lock screens have said.
@@ -237,7 +241,10 @@ impl Screen {
         }
         let now = Instant::now();
         if said == Said::Unlocked {
-            let keep = self.asleep || self.keep_until.is_some_and(|until| now < until);
+            let asleep = self
+                .asleep
+                .is_some_and(|since| now.duration_since(since) < SLEEPING);
+            let keep = asleep || self.keep_until.is_some_and(|until| now < until);
             if keep {
                 eprintln!("lock: unlocked just as a lock was asked for; locking again");
             }
@@ -459,6 +466,20 @@ mod tests {
             screen.sleeping(false);
             assert!(hear_next(&mut screen, Said::Unlocked).await);
         });
+    }
+
+    #[test]
+    fn an_unlock_stands_when_the_wake_up_never_came() {
+        // logind was restarted in between, say. Every right password would bring up another lock screen.
+        for (seconds, again) in [(20, true), (31, false)] {
+            let mut screen = sh("echo locked; echo unlocked");
+            block_on(async {
+                assert_eq!(screen.lock(WAIT).await, Locking::Locked);
+                screen.sleeping(true);
+                screen.asleep = Some(Instant::now() - Duration::from_secs(seconds));
+                assert_eq!(hear_next(&mut screen, Said::Unlocked).await, again);
+            });
+        }
     }
 
     #[test]
