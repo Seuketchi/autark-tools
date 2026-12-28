@@ -1056,29 +1056,47 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// #82 G32. Opens the real window on every pane and presses every button that asks for more, so it only runs on a
-    /// private display, a throwaway HOME and no real system bus: `tests/look/settings.sh test every_control`, or
-    /// `gtk4-broadwayd :7 &` and then `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config
-    /// DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 dbus-run-session --
-    /// cargo test -p autark-settings every_control -- --ignored`.
+    /// Why a test that presses buttons must not run here, going by the environment, if it must not.
+    fn not_the_sandbox(var: impl Fn(&str) -> String) -> Option<String> {
+        if !var("XDG_RUNTIME_DIR").starts_with("/tmp/lk.") {
+            return Some("not the sandbox's runtime folder".into());
+        }
+        if !var("HOME").starts_with("/tmp") {
+            return Some(format!("not a throwaway HOME: {}", var("HOME")));
+        }
+        let bus = var("DBUS_SYSTEM_BUS_ADDRESS");
+        (!(bus.starts_with("unix:path=/tmp/") || bus == "unix:path=/nonexistent"))
+            .then(|| format!("a real system bus: {bus:?}"))
+    }
+
+    /// A Broadway display leaves the session bus the desktop's own, so only the fake laptop will do.
     #[test]
-    #[ignore = "needs a private display"]
+    fn buttons_are_pressed_in_the_sandbox_only() {
+        let env = |backend: &'static str, runtime: &'static str| {
+            move |name: &str| {
+                match name {
+                    "GDK_BACKEND" => backend,
+                    "XDG_RUNTIME_DIR" => runtime,
+                    "HOME" => "/tmp/home",
+                    "DBUS_SYSTEM_BUS_ADDRESS" => "unix:path=/tmp/dbus-fake",
+                    _ => "",
+                }
+                .to_owned()
+            }
+        };
+        assert_eq!(not_the_sandbox(env("wayland", "/tmp/lk.abc")), None);
+        assert!(not_the_sandbox(env("broadway", "/run/user/1000")).is_some());
+    }
+
+    /// #82 G32. Opens the real window on every pane and presses every button that asks for more, so it only runs on the
+    /// fake laptop: `tests/look/settings.sh test every_control`.
+    #[test]
+    #[ignore = "needs the fake laptop's sandbox"]
     fn every_control_in_every_pane_has_a_name() {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
-        assert!(
-            var("GDK_BACKEND") == "broadway" || var("XDG_RUNTIME_DIR").starts_with("/tmp/lk."),
-            "this test opens windows: run it on a private display (see its doc comment)"
-        );
-        let home = var("HOME");
-        assert!(
-            home.starts_with("/tmp"),
-            "run in a throwaway HOME, not {home}"
-        );
-        let bus = var("DBUS_SYSTEM_BUS_ADDRESS");
-        assert!(
-            bus.starts_with("unix:path=/tmp/") || bus == "unix:path=/nonexistent",
-            "this test presses buttons: no real system bus, not {bus:?}"
-        );
+        if let Some(why) = not_the_sandbox(var) {
+            panic!("this test presses buttons and opens windows: {why}");
+        }
         gtk::init().expect("a private display");
         crate::load_css();
         // A button's words are its LABELLED_BY, which would be read instead of the name.
