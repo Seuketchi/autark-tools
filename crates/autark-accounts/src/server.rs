@@ -238,9 +238,17 @@ impl Accounts {
             }
         }
         self.keep(id, &access);
-        let _writing = self.writing.lock().await;
-        if self.mark(id, false) {
-            say_changed(emitter).await;
+        // `writing` may be held through a keyring prompt: only an account that has something to clear waits for it.
+        if self
+            .load()
+            .account
+            .iter()
+            .any(|account| account.id == *id && account.sign_in_expired)
+        {
+            let _writing = self.writing.lock().await;
+            if self.mark(id, false) {
+                say_changed(emitter).await;
+            }
         }
         Ok(access.token)
     }
@@ -873,6 +881,24 @@ mod tests {
                 assert_eq!(world.ask().await.as_deref(), Ok("at"));
                 assert!(!world.expired());
                 assert!(!world.told().await);
+            });
+        }
+
+        #[test]
+        fn a_good_refresh_of_an_account_in_good_standing_does_not_wait_for_the_file() {
+            async_io::block_on(async {
+                let Some(world) = World::start().await else {
+                    return;
+                };
+                *world.page.reply.lock().unwrap() = GOOD;
+                // As another call holds it while the keyring asks for its password.
+                let _writing = world.accounts.writing.lock().await;
+                let wait = std::pin::pin!(async_io::Timer::after(Duration::from_secs(10)));
+                let ask = std::pin::pin!(world.ask());
+                match select(ask, wait).await {
+                    Either::Left((token, _)) => assert_eq!(token.as_deref(), Ok("at")),
+                    Either::Right(_) => panic!("waited for the accounts file"),
+                }
             });
         }
 

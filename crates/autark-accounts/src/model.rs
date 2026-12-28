@@ -122,14 +122,22 @@ pub fn save(file: &File) -> Result<(), String> {
 }
 
 pub fn save_to(path: &Path, file: &File) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
     let text = toml::to_string_pretty(file).map_err(|err| format!("accounts: {err}"))?;
     let temporary = path.with_extension("toml.new");
-    std::fs::write(&temporary, text).map_err(|err| format!("{}: {err}", temporary.display()))?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+    // It holds a client secret, so it is made private rather than made private afterwards. One that a save cut short
+    // left behind goes first; if it can't, making the new one says why.
+    let _ = std::fs::remove_file(&temporary);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut new| new.write_all(text.as_bytes()))
         .map_err(|err| format!("{}: {err}", temporary.display()))?;
     std::fs::rename(&temporary, path).map_err(|err| format!("{}: {err}", path.display()))
 }
@@ -300,6 +308,32 @@ pub fn host_port(text: &str, default: u16) -> Result<(String, u16), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_is_private_from_its_first_byte() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("autark-accounts-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // What a save that was cut short left, which someone else could read and has open.
+        let left = dir.join("accounts.toml.new");
+        std::fs::write(&left, "left over").unwrap();
+        std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut open = std::fs::File::open(&left).unwrap();
+
+        let mut file = File::default();
+        file.google.client_secret = "made up".to_owned();
+        let path = dir.join("accounts.toml");
+        save_to(&path, &file).unwrap();
+
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "left over");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(load_from(&path), file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn presets_fill_in_servers() {
