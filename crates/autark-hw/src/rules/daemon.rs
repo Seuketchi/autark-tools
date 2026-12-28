@@ -2,9 +2,10 @@
 //! Cooler Boost and the CPU's power limit are held through the root helper, the keyboard goes dark through logind and
 //! its RGB controller, and background work is slowed through the user's systemd.
 //!
-//! It steps every 5 seconds and on every change, and renews the helper's holds only then, after the settings have been
-//! read, so that a change made by hand is seen first. Before sleep and on the way out it puts everything back. What the
-//! helper doesn't keep (the keyboard, the slices) is also written down, for the next start to put back after a crash.
+//! It steps every 5 seconds and on every change. The helper's holds are renewed only in a step, after the settings have
+//! been read, so that a change made by hand is seen first. Before sleep and on the way out it puts everything back, and
+//! a call that fails is made again at each step. What the helper doesn't keep (the keyboard, the slices) is also written
+//! down until it has been put back, for the next start to do after a crash or an exit that could not.
 //!
 //! How each rule stands is in [`state_file`], rewritten at every step: a file older than 15 seconds means no daemon is
 //! running. It is removed on the way out.
@@ -31,8 +32,16 @@ const POWER_LIMITS: [&str; 2] = [
 const SLICES: [&str; 2] = ["background.slice", "kitchen.slice"];
 /// The share of the processor a slowed slice gets; everyone else has 100.
 const SLOW_WEIGHT: u64 = 20;
-/// A slowed slice may keep at least this much memory: a ceiling near nothing would stop it altogether.
-const LEAST_MEMORY: u64 = 256 << 20;
+/// Only a slice that uses this much gets a memory ceiling: holding a small one down gains nothing.
+const CEILING_FROM: u64 = 1 << 30;
+/// How long a ceiling stays. A slice held at one counts towards the very pressure that slowed it, so left there the rule
+/// could keep itself on; the smaller share of the processor stays for as long as the rule does.
+const CEILING_FOR: Duration = Duration::from_secs(3 * 60);
+/// How long after the helper was last told of a hold it is told again. Its lease is 120 seconds.
+const RENEW: Duration = Duration::from_secs(40);
+/// How long the laptop may take to go to sleep and to say that it has woken up; the clock stands still while it sleeps.
+/// After this no word of waking is coming (logind was restarted, say).
+const SLEEPING: Duration = Duration::from_secs(30);
 /// How long after a rule's action failed it is tried again.
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -56,9 +65,9 @@ trait Outside {
     async fn set_brightness(&mut self, led: &str, level: u32) -> Result<(), String>;
     /// Sends `setting` to the keyboard's RGB controller.
     fn set_light(&mut self, setting: &Setting) -> Result<(), String>;
-    /// `None` for a unit that isn't running.
+    /// `None` for a unit that isn't active.
     async fn slice(&mut self, unit: &str) -> Option<Slice>;
-    async fn set_slice(&mut self, unit: &str, weight: u64, memory_high: u64) -> Result<(), String>;
+    async fn set_slice(&mut self, unit: &str, weight: u64, memory_high: Option<u64>) -> Result<(), String>;
 }
 
 /// Where the daemon reads and writes.
@@ -81,17 +90,23 @@ struct Changed {
     backlight: Option<(String, u32)>,
     /// Whether the RGB light was switched off.
     light: bool,
-    /// Each slowed unit, with the CPU weight and memory ceiling it had.
-    slices: Vec<(String, u64, u64)>,
+    /// Each slowed unit, with the CPU weight it had, and the memory ceiling it had while it is held at another.
+    slices: Vec<(String, u64, Option<u64>)>,
 }
 
 struct Daemon<O> {
     outside: O,
     files: Files,
     engine: Engine,
-    /// What the helper holds for this daemon, and at what value.
-    held: BTreeMap<&'static str, String>,
+    /// What the helper holds for this daemon: at what value, and when it was last told.
+    held: BTreeMap<&'static str, (String, Instant)>,
+    /// Holds on settings changed by hand that the helper has not ended yet, with what each was held at.
+    letting_go: BTreeMap<&'static str, String>,
     changed: Changed,
+    /// Whether the keyboard is meant to be dark. What was switched off is put back while it isn't.
+    dark: bool,
+    /// Since when background work is meant to be slowed.
+    slowed: Option<Instant>,
     /// The rules whose last action failed, when and why.
     failed: BTreeMap<Rule, (Instant, String)>,
 }
@@ -103,7 +118,10 @@ impl<O: Outside> Daemon<O> {
             files,
             engine: Engine::new(),
             held: BTreeMap::new(),
+            letting_go: BTreeMap::new(),
             changed: Changed::default(),
+            dark: false,
+            slowed: None,
             failed: BTreeMap::new(),
         }
     }
@@ -113,15 +131,25 @@ impl<O: Outside> Daemon<O> {
     async fn step(&mut self, now: Instant, unix: u64, locked: bool, idle: bool) {
         let config = Config::load_from(&self.files.config);
         self.failed.retain(|_, (at, _)| now.duration_since(*at) < RETRY);
+        // What did not work before is tried again, before anything new is done.
+        self.put_back(now).await;
         let readings = self.readings(locked, idle).await;
         for action in self.engine.step(now, &config, &readings) {
             self.carry_out(now, action).await;
         }
         // Only here, where the settings have just been read: a change by hand has been seen and let go of above.
-        for (path, value) in self.held.clone() {
-            if let Err(why) = self.outside.hold(path, &value).await {
-                let rule = if path == COOLER_BOOST { Rule::Boost } else { Rule::Cooler };
-                self.fail(now, rule, why);
+        for (path, (value, told)) in self.held.clone() {
+            if now.duration_since(told) < RENEW {
+                continue;
+            }
+            match self.outside.hold(path, &value).await {
+                Ok(()) => {
+                    self.held.insert(path, (value, now));
+                }
+                Err(why) => {
+                    let rule = if path == COOLER_BOOST { Rule::Boost } else { Rule::Cooler };
+                    self.fail(now, rule, why);
+                }
             }
         }
         let text = self.engine.state(now, unix).to_text();
@@ -134,6 +162,22 @@ impl<O: Outside> Daemon<O> {
         for action in self.engine.release() {
             self.carry_out(now, action).await;
         }
+        self.put_back(now).await;
+    }
+
+    /// Puts back whatever is still changed though nothing wants it changed: a call that failed is made again.
+    async fn put_back(&mut self, now: Instant) {
+        for path in self.letting_go.keys().copied().collect::<Vec<_>>() {
+            self.end_hold(path).await;
+        }
+        if !self.dark {
+            self.relight(now).await;
+        }
+        match self.slowed {
+            None => self.unslow().await,
+            Some(since) if now.duration_since(since) >= CEILING_FOR => self.lift_ceilings().await,
+            Some(_) => {}
+        }
     }
 
     /// Puts everything back and takes the state file away, on the way out.
@@ -145,8 +189,7 @@ impl<O: Outside> Daemon<O> {
     /// Puts back what a daemon that died had changed. Its holds are the helper's to end.
     async fn recover(&mut self) {
         self.changed = Changed::from_text(&std::fs::read_to_string(self.undo_file()).unwrap_or_default());
-        self.relight(Instant::now()).await;
-        self.unslow().await;
+        self.put_back(Instant::now()).await;
     }
 
     async fn readings(&mut self, locked: bool, idle: bool) -> Readings {
@@ -210,10 +253,22 @@ impl<O: Outside> Daemon<O> {
                     self.give_back(path).await;
                 }
             }
-            Action::KeyboardDark(true) => self.darken(now).await,
-            Action::KeyboardDark(false) => self.relight(now).await,
-            Action::SlowBackground(true) => self.slow(now).await,
-            Action::SlowBackground(false) => self.unslow().await,
+            Action::KeyboardDark(true) => {
+                self.dark = true;
+                self.darken(now).await;
+            }
+            Action::KeyboardDark(false) => {
+                self.dark = false;
+                self.relight(now).await;
+            }
+            Action::SlowBackground(true) => {
+                self.slowed = Some(now);
+                self.slow(now).await;
+            }
+            Action::SlowBackground(false) => {
+                self.slowed = None;
+                self.unslow().await;
+            }
             Action::LetGo(Rule::Boost) => self.let_go(COOLER_BOOST).await,
             Action::LetGo(Rule::Cooler) => {
                 for path in POWER_LIMITS {
@@ -222,6 +277,7 @@ impl<O: Outside> Daemon<O> {
             }
             Action::LetGo(Rule::KeyboardIdle) => {
                 // The backlight is theirs now. The RGB light they could not have switched on themselves.
+                self.dark = false;
                 self.changed.backlight = None;
                 self.restore_light(now);
                 self.save_changed();
@@ -239,7 +295,8 @@ impl<O: Outside> Daemon<O> {
     async fn hold(&mut self, now: Instant, rule: Rule, path: &'static str, value: String) {
         match self.outside.hold(path, &value).await {
             Ok(()) => {
-                self.held.insert(path, value);
+                self.letting_go.remove(path);
+                self.held.insert(path, (value, now));
             }
             Err(why) => self.fail(now, rule, why),
         }
@@ -255,19 +312,31 @@ impl<O: Outside> Daemon<O> {
         }
     }
 
-    /// Ends a hold on a setting the person has changed, without writing over their choice. A path that still reads what
-    /// was held is not one they changed: that one is given back.
+    /// Ends a hold on a setting the person has changed, without writing over their choice.
     async fn let_go(&mut self, path: &'static str) {
-        let Some(value) = self.held.get(path) else {
+        if let Some((value, _)) = self.held.remove(path) {
+            self.letting_go.insert(path, value);
+            self.end_hold(path).await;
+        }
+    }
+
+    /// Has the helper end a hold that is let go of. Until that works it is tried at each step: the helper would write
+    /// the old value back when the hold runs out. A path that reads what was held is not one they changed: that one is
+    /// given back.
+    async fn end_hold(&mut self, path: &'static str) {
+        let Some(value) = self.letting_go.get(path) else {
             return;
         };
-        if text(&self.sys(path)).as_ref() == Some(value) {
-            self.give_back(path).await;
+        let ended = if text(&self.sys(path)).as_ref() == Some(value) {
+            self.outside.release(path).await
         } else {
-            self.held.remove(path);
-            if let Err(why) = self.outside.forget(path).await {
-                eprintln!("hardware: rules: forgetting {path}: {why}");
+            self.outside.forget(path).await
+        };
+        match ended {
+            Ok(()) => {
+                self.letting_go.remove(path);
             }
+            Err(why) => eprintln!("hardware: rules: letting go of {path}: {why}"),
         }
     }
 
@@ -292,11 +361,22 @@ impl<O: Outside> Daemon<O> {
         }
     }
 
+    /// Puts back what `darken` switched off. Each is written down until that has worked.
     async fn relight(&mut self, now: Instant) {
-        if let Some((led, level)) = self.changed.backlight.take()
-            && let Err(why) = self.outside.set_brightness(&led, level).await
-        {
-            self.fail(now, Rule::KeyboardIdle, why);
+        if self.changed.backlight.is_none() && !self.changed.light {
+            return;
+        }
+        if let Some((led, level)) = self.changed.backlight.clone() {
+            let lit = text(&self.files.sys.join("class/leds").join(&led).join("brightness"));
+            // Lit since: whoever did that chose the level.
+            if lit.is_some_and(|lit| lit != "0") {
+                self.changed.backlight = None;
+            } else {
+                match self.outside.set_brightness(&led, level).await {
+                    Ok(()) => self.changed.backlight = None,
+                    Err(why) => self.fail(now, Rule::KeyboardIdle, why),
+                }
+            }
         }
         self.restore_light(now);
         self.save_changed();
@@ -304,11 +384,13 @@ impl<O: Outside> Daemon<O> {
 
     /// Sets the RGB light as it was last chosen, if it was switched off here.
     fn restore_light(&mut self, now: Instant) {
-        if std::mem::take(&mut self.changed.light)
+        if self.changed.light
             && let Some(saved) = self.light()
-            && let Err(why) = self.outside.set_light(&saved)
         {
-            self.fail(now, Rule::KeyboardIdle, why);
+            match self.outside.set_light(&saved) {
+                Ok(()) => self.changed.light = false,
+                Err(why) => self.fail(now, Rule::KeyboardIdle, why),
+            }
         }
     }
 
@@ -317,25 +399,52 @@ impl<O: Outside> Daemon<O> {
             let Some(was) = self.outside.slice(unit).await else {
                 continue;
             };
-            if !self.changed.slices.iter().any(|(slowed, ..)| slowed == unit) {
-                self.changed.slices.push((unit.to_owned(), was.weight, was.memory_high));
-                self.save_changed();
-            }
             // Held to what it uses now: it can't grow, and little of what it has is taken from it.
-            let ceiling = was.memory_current.max(LEAST_MEMORY).min(was.memory_high);
+            let ceiling = (was.memory_current >= CEILING_FROM).then(|| was.memory_current.min(was.memory_high));
+            let at = match self.changed.slices.iter().position(|(slowed, ..)| slowed == unit) {
+                Some(at) => at,
+                None => {
+                    self.changed.slices.push((unit.to_owned(), was.weight, None));
+                    self.changed.slices.len() - 1
+                }
+            };
+            if ceiling.is_some() {
+                self.changed.slices[at].2.get_or_insert(was.memory_high);
+            }
+            self.save_changed();
             if let Err(why) = self.outside.set_slice(unit, SLOW_WEIGHT, ceiling).await {
                 self.fail(now, Rule::Background, why);
             }
         }
     }
 
-    async fn unslow(&mut self) {
-        for (unit, weight, memory_high) in std::mem::take(&mut self.changed.slices) {
-            if let Err(why) = self.outside.set_slice(&unit, weight, memory_high).await {
-                eprintln!("hardware: rules: giving {unit} back: {why}");
+    /// Gives slowed units their memory ceilings back, and leaves them the smaller share of the processor.
+    async fn lift_ceilings(&mut self) {
+        for at in 0..self.changed.slices.len() {
+            let (unit, _, Some(high)) = self.changed.slices[at].clone() else {
+                continue;
+            };
+            match self.outside.set_slice(&unit, SLOW_WEIGHT, Some(high)).await {
+                Ok(()) => {
+                    self.changed.slices[at].2 = None;
+                    self.save_changed();
+                }
+                Err(why) => eprintln!("hardware: rules: giving {unit} its memory back: {why}"),
             }
         }
-        self.save_changed();
+    }
+
+    /// Gives slowed units back what they had. Each is written down until that has worked.
+    async fn unslow(&mut self) {
+        for (unit, weight, memory_high) in self.changed.slices.clone() {
+            match self.outside.set_slice(&unit, weight, memory_high).await {
+                Ok(()) => {
+                    self.changed.slices.retain(|(slowed, ..)| *slowed != unit);
+                    self.save_changed();
+                }
+                Err(why) => eprintln!("hardware: rules: giving {unit} back: {why}"),
+            }
+        }
     }
 
     /// Where `path`, which starts `/sys/` as the helper takes it, is on this machine or a test's.
@@ -377,14 +486,17 @@ impl<O: Outside> Daemon<O> {
 }
 
 impl Changed {
-    /// A line for each thing: `backlight <led> <level>`, `light`, `slice <unit> <weight> <memory high>`.
+    /// A line for each thing: `backlight <led> <level>`, `light`, `slice <unit> <weight> <memory high, or ->`.
     fn to_text(&self) -> String {
         let backlight = self.backlight.iter().map(|(led, level)| format!("backlight {led} {level}\n"));
         let light = self.light.then(|| "light\n".to_owned());
         let slices = self
             .slices
             .iter()
-            .map(|(unit, weight, high)| format!("slice {unit} {weight} {high}\n"));
+            .map(|(unit, weight, high)| {
+                let high = high.map_or("-".to_owned(), |high| high.to_string());
+                format!("slice {unit} {weight} {high}\n")
+            });
         backlight.chain(light).chain(slices).collect()
     }
 
@@ -397,14 +509,28 @@ impl Changed {
                 }
                 ["light"] => changed.light = true,
                 ["slice", unit, weight, high] => {
-                    if let (Ok(weight), Ok(high)) = (weight.parse(), high.parse()) {
-                        changed.slices.push((unit.to_owned(), weight, high));
+                    if let Ok(weight) = weight.parse() {
+                        changed.slices.push((unit.to_owned(), weight, high.parse().ok()));
                     }
                 }
                 _ => {}
             }
         }
         changed
+    }
+}
+
+/// Whether the laptop still counts as going to sleep or asleep, by the word that came at `since`.
+fn still_asleep(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|since| now.duration_since(since) < SLEEPING)
+}
+
+/// What `answer` says, or `None` if it takes longer than `limit`: zbus fills its cache of properties with a call that
+/// its own time limit doesn't cover.
+async fn within<T>(limit: Duration, answer: impl Future<Output = T>) -> Option<T> {
+    match futures_util::future::select(std::pin::pin!(answer), async_io::Timer::after(limit)).await {
+        futures_util::future::Either::Left((value, _)) => Some(value),
+        futures_util::future::Either::Right(_) => None,
     }
 }
 
@@ -544,6 +670,15 @@ trait SliceUnit {
     fn memory_current(&self) -> zbus::Result<u64>;
 }
 
+#[zbus::proxy(
+    interface = "org.freedesktop.systemd1.Unit",
+    default_service = "org.freedesktop.systemd1"
+)]
+trait Unit {
+    #[zbus(property)]
+    fn active_state(&self) -> zbus::Result<String>;
+}
+
 /// What a refused call says, without the D-Bus error name in front.
 fn said(error: zbus::Error) -> String {
     match error {
@@ -619,27 +754,33 @@ impl Outside for Real {
         let read = async {
             let path = SystemdProxy::new(&self.systemd).await?.get_unit(unit).await?;
             // systemd says nothing when these change, so they are asked for each time.
+            let state = UnitProxy::builder(&self.systemd)
+                .path(path.clone())
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await?;
+            if state.active_state().await? != "active" {
+                return zbus::Result::Ok(None);
+            }
             let slice = SliceUnitProxy::builder(&self.systemd)
                 .path(path)
                 .cache_properties(zbus::proxy::CacheProperties::No)
                 .build()
                 .await?;
-            zbus::Result::Ok(Slice {
+            zbus::Result::Ok(Some(Slice {
                 weight: slice.cpu_weight().await?,
                 memory_high: slice.memory_high().await?,
                 memory_current: slice.memory_current().await?,
-            })
+            }))
         };
         // A unit that isn't loaded has nothing to slow.
-        read.await.ok()
+        read.await.ok().flatten()
     }
 
-    async fn set_slice(&mut self, unit: &str, weight: u64, memory_high: u64) -> Result<(), String> {
+    async fn set_slice(&mut self, unit: &str, weight: u64, memory_high: Option<u64>) -> Result<(), String> {
         let set = async {
-            let properties = [
-                ("CPUWeight", zbus::Variant::from(weight)),
-                ("MemoryHigh", zbus::Variant::from(memory_high)),
-            ];
+            let mut properties = vec![("CPUWeight", zbus::Variant::from(weight))];
+            properties.extend(memory_high.map(|high| ("MemoryHigh", zbus::Variant::from(high))));
             SystemdProxy::new(&self.systemd)
                 .await?
                 .set_unit_properties(unit, true, &properties)
@@ -723,8 +864,13 @@ mod idle {
             }
         }
 
-        /// Waits for the compositor to say something, and returns whether no one is there.
-        pub async fn changed(&mut self) -> Result<bool, String> {
+        /// Whether no one is there, as far as the compositor has said.
+        pub fn away(&self) -> bool {
+            self.state.idle
+        }
+
+        /// Waits until that changes.
+        pub async fn changed(&mut self) -> Result<(), String> {
             let failed = |error: &dyn std::fmt::Display| format!("Wayland: {error}");
             let was = self.state.idle;
             while self.state.idle == was {
@@ -746,7 +892,7 @@ mod idle {
                     Err(error) => return Err(failed(&error)),
                 }
             }
-            Ok(self.state.idle)
+            Ok(())
         }
     }
 
@@ -803,11 +949,11 @@ enum Wake {
     Look,
     /// Going to sleep, or awake again.
     Sleep(bool),
-    Idle(Result<bool, String>),
+    Idle(Result<(), String>),
     Stop,
 }
 
-async fn idle_changed(idle: Option<&mut idle::Idle>) -> Result<bool, String> {
+async fn idle_changed(idle: Option<&mut idle::Idle>) -> Result<(), String> {
     match idle {
         Some(idle) => idle.changed().await,
         None => std::future::pending().await,
@@ -892,14 +1038,20 @@ async fn daemon() -> Result<(), String> {
     daemon.recover().await;
 
     let mut delay = inhibit(&manager).await;
-    let (mut asleep, mut away) = (false, false);
+    // When the word came that the laptop is going to sleep.
+    let mut since = None;
     loop {
-        if !asleep {
+        if since.is_some() && !still_asleep(since, Instant::now()) {
+            since = None;
+            delay = inhibit(&manager).await;
+        }
+        if since.is_none() {
             if let Some(idle) = idle.as_mut() {
                 let minutes = Config::load_from(&daemon.files.config).idle_minutes;
                 idle.after(Duration::from_secs(u64::from(minutes) * 60));
             }
-            let locked = session.locked_hint().await.unwrap_or(false);
+            let away = idle.as_ref().is_some_and(idle::Idle::away);
+            let locked = within(ANSWER, session.locked_hint()).await.and_then(Result::ok).unwrap_or(false);
             let unix = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
@@ -924,18 +1076,18 @@ async fn daemon() -> Result<(), String> {
             Wake::Look => {}
             Wake::Sleep(true) => {
                 daemon.release().await;
-                asleep = true;
+                since = Some(Instant::now());
                 // Sleep may go ahead once everything is back.
                 delay = None;
             }
             Wake::Sleep(false) => {
-                asleep = false;
+                since = None;
                 delay = inhibit(&manager).await;
             }
-            Wake::Idle(Ok(idle)) => away = idle,
+            Wake::Idle(Ok(())) => {}
             Wake::Idle(Err(why)) => {
                 eprintln!("hardware: rules: only a lock counts as away: {why}");
-                (idle, away) = (None, false);
+                idle = None;
             }
             Wake::Stop => break,
         }
@@ -959,10 +1111,21 @@ pub fn run() -> ExitCode {
 mod tests {
     use std::collections::BTreeSet;
 
-    use async_io::block_on;
     use autark_hw::rules::{State, Status};
+    use futures_util::future::{Either, select};
 
     use super::*;
+
+    /// Runs `work` for ten seconds at the most: a test that waits for what never comes fails, and holds up nothing behind it.
+    fn block_on<T>(work: impl Future<Output = T>) -> T {
+        async_io::block_on(async {
+            let limit = async_io::Timer::after(Duration::from_secs(10));
+            match select(std::pin::pin!(work), limit).await {
+                Either::Left((value, _)) => value,
+                Either::Right(_) => panic!("still waiting after 10 seconds"),
+            }
+        })
+    }
 
     const UNIX: u64 = 1_766_934_000;
     const WATTS_120: &str = "120000000";
@@ -1066,10 +1229,11 @@ mod tests {
             self.slices.get(unit).copied()
         }
 
-        async fn set_slice(&mut self, unit: &str, weight: u64, memory_high: u64) -> Result<(), String> {
-            self.ask(format!("slice {unit} {weight} {memory_high}"))?;
+        async fn set_slice(&mut self, unit: &str, weight: u64, memory_high: Option<u64>) -> Result<(), String> {
+            let high = memory_high.map_or("-".to_owned(), |high| high.to_string());
+            self.ask(format!("slice {unit} {weight} {high}"))?;
             let slice = self.slices.get_mut(unit).unwrap();
-            (slice.weight, slice.memory_high) = (weight, memory_high);
+            (slice.weight, slice.memory_high) = (weight, memory_high.unwrap_or(slice.memory_high));
             Ok(())
         }
     }
@@ -1217,13 +1381,15 @@ mod tests {
     }
 
     #[test]
-    fn a_hot_processor_has_cooler_boost_held_renewed_at_each_step_and_released_when_cool() {
+    fn a_hot_processor_has_cooler_boost_held_renewed_every_40_seconds_and_released_when_cool() {
         let mut rig = Rig::new("boost");
         rig.on("boost");
         rig.temperature(92);
         let said = rig.run(35);
         assert_eq!(said.iter().filter(|call| *call == "hold boost on").count(), 1, "{said:?}");
-        assert_eq!(rig.step(), ["renew boost"]);
+        // Every 40 seconds: the lease is 120.
+        assert_eq!(rig.run(35), Vec::<String>::new());
+        assert_eq!(rig.run(80), ["renew boost", "renew boost"]);
         assert_eq!(rig.status(Rule::Boost), Status::On { since: UNIX + 35 });
         rig.temperature(60);
         let said = rig.run(240);
@@ -1258,6 +1424,7 @@ mod tests {
         let mut rig = Rig::new("cap");
         rig.on("cooler");
         assert_eq!(rig.step()[..2], ["hold msr 45000000", "hold mmio 45000000"]);
+        assert_eq!(rig.run(35), Vec::<String>::new());
         assert_eq!(rig.step(), ["renew mmio", "renew msr"]);
         rig.temperature(95);
         let said = rig.run(65);
@@ -1323,7 +1490,7 @@ mod tests {
         let mut rig = Rig::new("refused");
         rig.daemon.outside.refuses.insert("hold mmio");
         rig.on("cooler");
-        assert_eq!(rig.step(), ["hold msr 45000000", "hold mmio 45000000", "renew msr"]);
+        assert_eq!(rig.step(), ["hold msr 45000000", "hold mmio 45000000"]);
         // The limit still reads what it was, so there is nothing to put back where the hold failed.
         assert_eq!(rig.step(), ["release msr"]);
         assert_eq!(rig.status(Rule::Cooler), Status::Unavailable("refused".to_owned()));
@@ -1337,7 +1504,7 @@ mod tests {
     fn a_renewal_that_fails_is_said() {
         let mut rig = Rig::boosting("renew-fails");
         rig.daemon.outside.refuses.insert("renew");
-        rig.step();
+        assert_eq!(rig.run(40), ["renew boost"]);
         rig.daemon.outside.refuses.clear();
         rig.step();
         assert_eq!(rig.status(Rule::Boost), Status::Unavailable("refused".to_owned()));
@@ -1392,17 +1559,17 @@ mod tests {
     #[test]
     fn background_work_is_slowed_under_pressure_and_given_what_it_had_back() {
         let mut rig = Rig::new("slices");
-        // One has a ceiling of its own, below what it uses now; the other uses almost nothing.
+        // One has a ceiling of its own, below what it uses now; the other uses too little for one.
         let slices = &mut rig.daemon.outside.slices;
         slices.insert("background.slice".to_owned(), Slice { weight: 50, memory_high: 1 << 29, memory_current: 1 << 30 });
-        slices.get_mut("kitchen.slice").unwrap().memory_current = 4096;
+        slices.get_mut("kitchen.slice").unwrap().memory_current = (1 << 30) - 1;
         rig.on("background");
         rig.pressure(30);
         assert_eq!(
             rig.run(20),
             [
                 format!("slice background.slice 20 {}", 1u64 << 29),
-                format!("slice kitchen.slice 20 {}", 256u64 << 20),
+                "slice kitchen.slice 20 -".to_owned(),
             ]
         );
         rig.pressure(0);
@@ -1410,7 +1577,7 @@ mod tests {
             rig.run(130),
             [
                 format!("slice background.slice 50 {}", 1u64 << 29),
-                format!("slice kitchen.slice {} {}", u64::MAX, u64::MAX),
+                format!("slice kitchen.slice {} -", u64::MAX),
             ]
         );
     }
@@ -1477,12 +1644,205 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_ceiling_is_given_back_after_three_minutes_though_pressure_stays() {
+        let mut rig = Rig::new("ceiling");
+        rig.on("background");
+        rig.pressure(30);
+        let full = 1u64 << 30;
+        assert_eq!(
+            rig.run(20),
+            [format!("slice background.slice 20 {full}"), format!("slice kitchen.slice 20 {full}")]
+        );
+        assert_eq!(rig.run(170), Vec::<String>::new());
+        rig.daemon.outside.refuses.insert("slice kitchen");
+        let high = u64::MAX;
+        let lifted = [format!("slice background.slice 20 {high}"), format!("slice kitchen.slice 20 {high}")];
+        assert_eq!(rig.run(10), [lifted[0].clone(), lifted[1].clone(), lifted[1].clone()]);
+        rig.daemon.outside.refuses.clear();
+        assert_eq!(rig.step(), [lifted[1].clone()]);
+        // The smaller share of the processor stays.
+        assert_eq!(rig.run(60), Vec::<String>::new());
+        assert!(rig.daemon.outside.slices.values().all(|slice| (slice.weight, slice.memory_high) == (20, high)));
+        rig.pressure(0);
+        assert_eq!(
+            rig.run(130),
+            [format!("slice background.slice {} -", u64::MAX), format!("slice kitchen.slice {} -", u64::MAX)]
+        );
+    }
+
+    #[test]
+    fn a_keyboard_that_could_not_be_put_back_is_tried_again_at_each_step() {
+        let mut rig = Rig::new("keys-again");
+        rig.on("keyboard_idle");
+        rig.locked = true;
+        rig.step();
+        rig.locked = false;
+        rig.daemon.outside.refuses.extend(["brightness", "light"]);
+        assert_eq!(rig.step(), ["brightness 2", "light breathing"]);
+        assert_eq!(rig.step(), ["brightness 2", "light breathing"]);
+        assert!(rig.daemon.undo_file().exists());
+        rig.daemon.outside.refuses.clear();
+        assert_eq!(rig.step(), ["brightness 2", "light breathing"]);
+        assert_eq!(rig.led(), "2");
+        assert!(!rig.daemon.undo_file().exists());
+        assert_eq!(rig.step(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_level_chosen_after_a_put_back_failed_is_left() {
+        let mut rig = Rig::new("keys-chosen");
+        rig.on("keyboard_idle");
+        rig.locked = true;
+        rig.step();
+        rig.locked = false;
+        rig.daemon.outside.refuses.insert("brightness");
+        rig.step();
+        put(&rig.sys("class/leds").join(LED).join("brightness"), "3");
+        rig.daemon.outside.refuses.clear();
+        assert_eq!(rig.step(), Vec::<String>::new());
+        assert_eq!(rig.led(), "3");
+    }
+
+    #[test]
+    fn the_rgb_light_is_tried_again_after_the_backlight_was_turned_on_by_hand() {
+        let mut rig = Rig::new("keys-hand-again");
+        rig.on("keyboard_idle");
+        rig.locked = true;
+        rig.step();
+        put(&rig.sys("class/leds").join(LED).join("brightness"), "1");
+        rig.daemon.outside.refuses.insert("light");
+        assert_eq!(rig.step(), ["light breathing"]);
+        rig.daemon.outside.refuses.clear();
+        assert_eq!(rig.step(), ["light breathing"]);
+        assert_eq!(rig.step(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_slice_that_could_not_be_given_back_is_tried_again() {
+        let mut rig = Rig::new("slice-again");
+        rig.on("background");
+        rig.pressure(30);
+        rig.run(20);
+        rig.daemon.outside.refuses.insert("slice kitchen");
+        rig.on("");
+        assert_eq!(rig.step().len(), 2);
+        assert_eq!(rig.step().len(), 1);
+        rig.daemon.outside.refuses.clear();
+        assert_eq!(rig.step(), [format!("slice kitchen.slice {0} {0}", u64::MAX)]);
+        assert_eq!(rig.step(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_slice_slowed_again_before_it_was_given_back_keeps_what_it_had_first() {
+        let mut rig = Rig::new("slice-twice");
+        rig.on("background");
+        rig.pressure(30);
+        rig.run(20);
+        rig.daemon.outside.refuses.insert("slice");
+        rig.on("");
+        rig.step();
+        rig.daemon.outside.refuses.clear();
+        // Pressed again before the next step could give them back: what they read now is this daemon's own doing.
+        block_on(async {
+            rig.daemon.slowed = Some(rig.start);
+            rig.daemon.slow(rig.start).await;
+            rig.daemon.slowed = None;
+            rig.daemon.unslow().await;
+        });
+        for slice in rig.daemon.outside.slices.values() {
+            assert_eq!((slice.weight, slice.memory_high), (u64::MAX, u64::MAX));
+        }
+    }
+
+    #[test]
+    fn sleeping_tries_again_what_could_not_be_put_back() {
+        let mut rig = Rig::new("sleep-again");
+        rig.on("keyboard_idle");
+        rig.locked = true;
+        rig.step();
+        rig.locked = false;
+        rig.daemon.outside.refuses.insert("brightness");
+        rig.step();
+        rig.daemon.outside.refuses.clear();
+        block_on(rig.daemon.release());
+        assert_eq!(rig.led(), "2");
+    }
+
+    #[test]
+    fn what_could_not_be_put_back_at_the_end_is_finished_by_the_next_start() {
+        let mut rig = busy("stop-fails");
+        rig.daemon.outside.refuses.extend(["brightness", "light", "slice"]);
+        block_on(rig.daemon.stop());
+        assert_eq!(rig.led(), "0");
+        assert!(rig.daemon.undo_file().exists());
+        rig.daemon.outside.refuses.clear();
+        rig.daemon.outside.sent.clear();
+        let fake = std::mem::replace(&mut rig.daemon.outside, Rig::fake(&rig.root));
+        rig.daemon = Daemon::new(fake, Rig::files(&rig.root));
+        block_on(rig.daemon.recover());
+        assert_as_it_was(&rig);
+        assert!(!rig.daemon.undo_file().exists());
+    }
+
+    #[test]
+    fn a_forget_that_failed_is_made_again_until_it_works() {
+        let mut rig = Rig::boosting("forget-again");
+        rig.daemon.outside.refuses.insert("forget");
+        put(&rig.sys(COOLER_BOOST), "off");
+        assert_eq!(rig.step(), ["forget boost"]);
+        assert_eq!(rig.step(), ["forget boost"]);
+        rig.daemon.outside.refuses.clear();
+        assert_eq!(rig.step(), ["forget boost"]);
+        assert_eq!(rig.step(), Vec::<String>::new());
+        assert!(rig.daemon.outside.holds.is_empty());
+    }
+
+    #[test]
+    fn a_setting_back_at_what_was_held_is_released_instead() {
+        let mut rig = Rig::boosting("forget-back");
+        rig.daemon.outside.refuses.insert("forget");
+        put(&rig.sys(COOLER_BOOST), "off");
+        rig.step();
+        put(&rig.sys(COOLER_BOOST), "on");
+        assert_eq!(rig.step(), ["release boost"]);
+        assert_eq!(read(&rig.sys(COOLER_BOOST)), "off");
+        assert_eq!(rig.step(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn holding_a_setting_again_ends_the_wait_to_forget_it() {
+        let mut rig = Rig::boosting("forget-held");
+        rig.daemon.outside.refuses.insert("forget");
+        put(&rig.sys(COOLER_BOOST), "off");
+        rig.step();
+        rig.on("");
+        let now = rig.start + Duration::from_secs(rig.seconds);
+        block_on(rig.daemon.hold(now, Rule::Boost, COOLER_BOOST, "on".to_owned()));
+        rig.said();
+        assert_eq!(rig.step(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_sleep_counts_for_30_seconds_without_a_word_of_waking() {
+        let now = Instant::now();
+        assert!(!still_asleep(None, now));
+        assert!(still_asleep(Some(now), now + Duration::from_secs(29)));
+        assert!(!still_asleep(Some(now), now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_read_that_is_never_answered_is_given_up_on() {
+        assert_eq!(block_on(within(Duration::from_millis(10), std::future::pending::<u8>())), None);
+        assert_eq!(block_on(within(Duration::from_secs(5), std::future::ready(5))), Some(5));
+    }
+
+    #[test]
     fn the_charger_and_the_config_are_read_at_every_step() {
         let mut rig = Rig::boosting("unplug");
         put(&rig.sys("class/power_supply/ADP1/online"), "0\n");
         assert_eq!(rig.step(), ["release boost"]);
         // No charger listed at all is a machine that is always plugged in.
         std::fs::remove_dir_all(rig.sys("class/power_supply/ADP1")).unwrap();
-        assert_eq!(rig.step(), ["hold boost on", "renew boost"]);
+        assert_eq!(rig.step(), ["hold boost on"]);
     }
 }
