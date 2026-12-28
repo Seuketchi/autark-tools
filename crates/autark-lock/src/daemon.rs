@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use zbus::OwnedFd;
 
-use crate::screen::{Locking, Screen};
+use crate::screen::{Locking, Said, Screen};
 
 /// How long the lock screen has to say "locked": before sleep logind waits only a few seconds; at the start of the
 /// session a cold start may be slow.
@@ -41,6 +41,7 @@ trait Session {
     #[zbus(property, name = "TTY")]
     fn tty(&self) -> zbus::Result<String>;
     fn terminate(&self) -> zbus::Result<()>;
+    fn set_locked_hint(&self, locked: bool) -> zbus::Result<()>;
     #[zbus(signal)]
     fn lock(&self) -> zbus::Result<()>;
 }
@@ -137,6 +138,66 @@ async fn hold_delay(manager: &ManagerProxy<'_>) -> Option<OwnedFd> {
     }
 }
 
+/// Tells logind whether the screen is locked (the session's `LockedHint`), for programs that act on it.
+///
+/// Only what the lock screen itself says counts. One that is up may not have locked yet, or may just have unlocked, and
+/// one that crashes while locked leaves the screen locked: the compositor sees to that.
+struct Hint<'a> {
+    session: &'a SessionProxy<'a>,
+    /// Whether a lock screen is running, locked or not.
+    up: bool,
+    locked: bool,
+    /// What logind was last told. Before the first word that is nothing, and so false: a hint that a daemon before this
+    /// one left true is right, as its lock screen went with it and never unlocked.
+    told: bool,
+}
+
+impl<'a> Hint<'a> {
+    fn new(session: &'a SessionProxy<'a>) -> Self {
+        Self {
+            session,
+            up: false,
+            locked: false,
+            told: false,
+        }
+    }
+
+    /// Puts the lock screen up, as `Screen::lock`.
+    async fn lock(&mut self, screen: &mut Screen, wait: Duration) -> Locking {
+        let locking = screen.lock(wait).await;
+        // With one up already there was nothing to start, so `Locked` says nothing new.
+        if !self.up {
+            self.up = locking != Locking::Failed;
+            self.locked |= locking == Locking::Locked;
+        }
+        self.tell().await;
+        locking
+    }
+
+    /// Takes in what the lock screen said, as `Screen::heard`.
+    async fn heard(&mut self, screen: &mut Screen, run: u64, word: Said) -> bool {
+        match word {
+            Said::Locked => self.locked = true,
+            Said::Unlocked => self.locked = false,
+            Said::Ended => self.up = false,
+        }
+        self.tell().await;
+        screen.heard(run, word)
+    }
+
+    /// Gives logind the hint if it doesn't have it. A failure is logged and tried again at the next word or lock; it is no
+    /// reason to stop the daemon.
+    async fn tell(&mut self) {
+        if self.told == self.locked {
+            return;
+        }
+        match self.session.set_locked_hint(self.locked).await {
+            Ok(()) => self.told = self.locked,
+            Err(error) => eprintln!("lock: telling logind locked={}: {error}", self.locked),
+        }
+    }
+}
+
 /// `lock_on_sleep` as `lock.toml` says it now.
 fn lock_on_sleep_now() -> bool {
     autark_common::config::load::<crate::config::Lock>("lock").lock_on_sleep
@@ -174,8 +235,9 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
     };
     let mut screen = Screen::new(lock_screen());
     let mut said = screen.said().boxed_local().fuse();
+    let mut hint = Hint::new(&session);
     if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
-        let locking = screen.lock(START_WAIT).await;
+        let locking = hint.lock(&mut screen, START_WAIT).await;
         if locking != Locking::Locked {
             // A session that needed the lock and cannot have it is ended, never left open.
             eprintln!("lock: the lock screen did not come up ({locking:?}); ending the session");
@@ -201,7 +263,9 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
             }
             heard = said.next() => {
                 let Some((run, word)) = heard else { break };
-                if screen.heard(run, word) && screen.lock(SLEEP_WAIT).await != Locking::Locked {
+                if hint.heard(&mut screen, run, word).await
+                    && hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked
+                {
                     warn("The lock screen could not start again").await;
                 }
             }
@@ -210,7 +274,7 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                     break;
                 }
                 if wants_lock(Reason::LockRequest, &facts, lock_on_sleep)
-                    && screen.lock(SLEEP_WAIT).await != Locking::Locked
+                    && hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked
                 {
                     warn("The screen could not be locked").await;
                 }
@@ -224,7 +288,7 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                     continue;
                 }
                 if signal.args()?.start {
-                    if screen.lock(SLEEP_WAIT).await != Locking::Locked {
+                    if hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked {
                         warn("The screen could not be locked before sleep").await;
                     }
                     // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not
@@ -328,6 +392,235 @@ pub fn only_daemon() -> Option<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    /// logind's session, as far as the hint goes: what it was told, and whether it refuses.
+    #[derive(Clone, Default)]
+    struct FakeSession {
+        told: Arc<Mutex<Vec<bool>>>,
+        refuses: Arc<Mutex<bool>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl FakeSession {
+        fn set_locked_hint(&self, locked: bool) -> zbus::fdo::Result<()> {
+            self.told.lock().unwrap().push(locked);
+            if *self.refuses.lock().unwrap() {
+                return Err(zbus::fdo::Error::AccessDenied("no".to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    const BUS: &str = r#"<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+    /// Its process is stopped when the test ends, however it ends.
+    struct Daemon(Child);
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Runs `test` with a lock screen that is `script`, on a bus of its own with a stand-in for logind's session. The
+    /// system's bus and logind are never touched.
+    fn with_logind(script: &str, test: impl AsyncFnOnce(&FakeSession, &mut Screen, &mut Hint<'_>)) {
+        let dir = std::env::temp_dir().join(format!(
+            "autark-lock-hint-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("bus.conf");
+        std::fs::write(&config, BUS).unwrap();
+        let mut daemon = Daemon(
+            Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("dbus-daemon"),
+        );
+        let mut address = String::new();
+        std::io::BufReader::new(daemon.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let logind = FakeSession::default();
+        gtk::glib::MainContext::new().block_on(async {
+            const PATH: &str = "/org/freedesktop/login1/session/s1";
+            let _logind = zbus::connection::Builder::address(address.trim())
+                .serve_at(PATH, logind.clone())
+                .name("org.freedesktop.login1")
+                .build()
+                .await
+                .unwrap();
+            let connection = zbus::connection::Builder::address(address.trim())
+                .build()
+                .await
+                .unwrap();
+            let session = SessionProxy::builder(&connection)
+                .path(PATH)
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            let mut screen = Screen::new(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.to_owned().into(),
+            ]);
+            test(&logind, &mut screen, &mut Hint::new(&session)).await;
+        });
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    impl FakeSession {
+        fn told(&self) -> Vec<bool> {
+            self.told.lock().unwrap().clone()
+        }
+    }
+
+    /// Hears the lock screen out until it ends; says whether it should be started again.
+    async fn hear_out(screen: &mut Screen, hint: &mut Hint<'_>) -> bool {
+        let said = screen.said();
+        loop {
+            let (run, word) = said.recv().await.unwrap();
+            let again = hint.heard(screen, run, word).await;
+            if word == Said::Ended {
+                return again;
+            }
+        }
+    }
+
+    #[test]
+    fn logind_hears_of_the_lock_and_of_the_unlock() {
+        with_logind(
+            "echo locked; echo unlocked",
+            async |logind, screen, hint| {
+                for _ in 0..2 {
+                    assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                    assert_eq!(logind.told().last(), Some(&true));
+                    assert!(!hear_out(screen, hint).await);
+                    assert_eq!(logind.told().last(), Some(&false));
+                }
+                assert_eq!(logind.told(), [true, false, true, false]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_lock_screen_that_crashes_leaves_the_screen_locked_until_the_next_one_unlocks() {
+        let mark = std::env::temp_dir().join(format!("autark-lock-crash-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let script = format!(
+            "echo locked; [ -e {0} ] && echo unlocked; : > {0}",
+            mark.display()
+        );
+        with_logind(&script, async |logind, screen, hint| {
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            assert!(hear_out(screen, hint).await);
+            assert_eq!(logind.told(), [true]);
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            assert_eq!(logind.told(), [true]);
+            assert!(!hear_out(screen, hint).await);
+            assert_eq!(logind.told(), [true, false]);
+        });
+        std::fs::remove_file(&mark).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_lock_screen_that_cannot_start_again_still_counts_as_locked() {
+        let mark = std::env::temp_dir().join(format!("autark-lock-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let script = format!("[ -e {0} ] && exit 1; : > {0}; echo locked", mark.display());
+        with_logind(&script, async |logind, screen, hint| {
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            assert!(hear_out(screen, hint).await);
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Failed);
+            assert_eq!(logind.told(), [true]);
+        });
+        std::fs::remove_file(&mark).unwrap();
+    }
+
+    #[test]
+    fn a_lock_screen_that_never_locked_is_not_a_locked_screen() {
+        with_logind("exit 1", async |logind, screen, hint| {
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Failed);
+            assert_eq!(logind.told(), [] as [bool; 0]);
+        });
+    }
+
+    #[test]
+    fn a_slow_lock_screen_counts_from_when_it_says_locked() {
+        with_logind(
+            "sleep 1; echo locked; echo unlocked",
+            async |logind, screen, hint| {
+                assert_eq!(
+                    hint.lock(screen, Duration::from_millis(100)).await,
+                    Locking::Slow
+                );
+                // Asked again, `Screen` has nothing to start; that doesn't make it locked.
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                assert_eq!(logind.told(), [] as [bool; 0]);
+                hear_out(screen, hint).await;
+                assert_eq!(logind.told(), [true, false]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_lock_screen_on_its_way_out_is_not_locked_again() {
+        with_logind(
+            "echo locked; echo unlocked; sleep 1",
+            async |logind, screen, hint| {
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                let (run, word) = screen.said().recv().await.unwrap();
+                assert_eq!(word, Said::Unlocked);
+                assert!(!hint.heard(screen, run, word).await);
+                hint.lock(screen, WAIT).await;
+                assert_eq!(logind.told(), [true, false]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_hint_that_logind_refused_is_given_again_and_never_stops_the_lock() {
+        with_logind(
+            "echo locked; echo unlocked",
+            async |logind, screen, hint| {
+                *logind.refuses.lock().unwrap() = true;
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                *logind.refuses.lock().unwrap() = false;
+                assert!(!hear_out(screen, hint).await);
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                assert_eq!(logind.told(), [true, true]);
+                // The unlock is refused; the lock screen's end is the next chance to say it.
+                *logind.refuses.lock().unwrap() = true;
+                let said = screen.said();
+                let (run, word) = said.recv().await.unwrap();
+                hint.heard(screen, run, word).await;
+                *logind.refuses.lock().unwrap() = false;
+                assert!(!hear_out(screen, hint).await);
+                assert_eq!(logind.told(), [true, true, false, false]);
+            },
+        );
+    }
 
     #[test]
     fn the_sleep_delay_follows_the_setting() {
