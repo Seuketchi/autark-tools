@@ -3,6 +3,7 @@
 //!   WriteSetting  sets a power profile, a battery charge limit, charging behaviour or the CPU's temperature offset
 //!   Hold          sets Cooler Boost or one of the CPU's heat limits until the caller calls Release, leaves the bus or
 //!                 doesn't ask again for two minutes; then what was there is put back (see `holds`)
+//!                 (`Forget` ends a hold without that, once someone has changed the setting by hand)
 //!   LoadModule    loads a kernel module that drives hardware that's here
 //! and answers `Loadable` for anyone: the modules that could be loaded for the hardware that's here.
 //!
@@ -204,7 +205,7 @@ impl Helper {
         .await?;
         let mut holds = self.holds.lock().unwrap();
         holds::write(&file, &text)?;
-        holds.forget(&path);
+        holds.drop_record(&path);
         Ok(())
     }
 
@@ -246,6 +247,19 @@ impl Helper {
         *self.called.lock().unwrap() = Instant::now();
         let caller = sender(&header)?;
         self.holds.lock().unwrap().release(&caller, &path)
+    }
+
+    /// Ends the caller's own hold and leaves the setting as it is: for one that someone changed by hand while it was held,
+    /// which `Release` would undo. Refused while the setting still is what the hold made it, or any program could use a
+    /// hold to change it for good. Only the caller that holds it can, so polkit isn't asked.
+    async fn forget(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        path: String,
+    ) -> zbus::fdo::Result<()> {
+        *self.called.lock().unwrap() = Instant::now();
+        let caller = sender(&header)?;
+        self.holds.lock().unwrap().let_go(&caller, &path)
     }
 
     /// Loads `name`, but only if it's one that `Loadable` lists: hardware that's here has it for a driver.

@@ -11,7 +11,8 @@ use crate::controls;
 /// installed that's said plainly, as that's the likeliest reason it fails.
 ///
 /// The call runs in the background and `done` gets its result on the window's thread: polkit may ask for a password
-/// and wait up to two minutes for it, and the window keeps drawing meanwhile.
+/// and wait up to two minutes for it, and the window keeps drawing meanwhile. With no system bus to call, `done` may run
+/// before this returns.
 pub fn helper(
     method: &str,
     arguments: glib::Variant,
