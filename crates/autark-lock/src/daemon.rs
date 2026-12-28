@@ -165,6 +165,25 @@ fn timed_out(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::InputOutput(error) if error.kind() == std::io::ErrorKind::TimedOut)
 }
 
+/// Whether logind never got to answer: it took too long, or it was restarted and is not back yet. Anything else is its
+/// answer, such as a refusal, and asking again would bring the same.
+fn unanswered(error: &zbus::Error) -> bool {
+    use zbus::fdo::Error as Bus;
+    match error {
+        zbus::Error::InputOutput(_) => true,
+        zbus::Error::FDO(error) => matches!(
+            **error,
+            Bus::NoReply(_)
+                | Bus::ServiceUnknown(_)
+                | Bus::NameHasNoOwner(_)
+                | Bus::Timeout(_)
+                | Bus::TimedOut(_)
+                | Bus::Disconnected(_)
+        ),
+        _ => false,
+    }
+}
+
 /// Takes the sleep delay again after a resume or a settings change. A failure (logind busy, a refused call) is logged and
 /// leaves no delay, to be tried at the next resume or change; it is no reason to stop the daemon. If logind only didn't
 /// answer, `again` rings when it's time to ask once more: until then the laptop could sleep before the screen is locked.
@@ -173,7 +192,7 @@ async fn hold_delay(manager: &ManagerProxy<'_>, again: &mut Timer) -> Option<Own
         Ok(delay) => Some(delay),
         Err(error) => {
             eprintln!("lock: not holding the sleep delay: {error}");
-            if timed_out(&error) {
+            if unanswered(&error) {
                 *again = timer(ASK_AGAIN);
             }
             None
@@ -627,6 +646,7 @@ mod tests {
         });
     }
 
+    const MANAGER: &str = "/org/freedesktop/login1";
     const SESSION: &str = "/org/freedesktop/login1/session/s1";
 
     /// A bus of the test's own, and its address.
@@ -667,12 +687,24 @@ mod tests {
     /// logind as the whole daemon sees it: the manager, and at `SESSION` the session.
     #[derive(Clone)]
     struct FakeLogind {
+        address: String,
         silent: Arc<Mutex<Silent>>,
         /// logind's end of every sleep delay it was asked for.
         delays: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
     }
 
     impl FakeLogind {
+        /// Takes logind's place on the bus.
+        async fn serve(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.address.as_str())
+                .serve_at(MANAGER, self.clone())
+                .serve_at(SESSION, FakeProperties(self.clone()))
+                .name("org.freedesktop.login1")
+                .build()
+                .await
+                .unwrap()
+        }
+
         async fn answer(&self, what: Silent) {
             if *self.silent.lock().unwrap() == what {
                 std::future::pending::<()>().await;
@@ -759,18 +791,12 @@ mod tests {
     ) -> Option<zbus::Result<()>> {
         let (_daemon, address) = private_bus();
         let logind = FakeLogind {
+            address: address.clone(),
             silent: Arc::new(Mutex::new(silent)),
             delays: Arc::default(),
         };
         gtk::glib::MainContext::new().block_on(async {
-            const MANAGER: &str = "/org/freedesktop/login1";
-            let connection = zbus::connection::Builder::address(address.as_str())
-                .serve_at(MANAGER, logind.clone())
-                .serve_at(SESSION, FakeProperties(logind.clone()))
-                .name("org.freedesktop.login1")
-                .build()
-                .await
-                .unwrap();
+            let connection = logind.serve().await;
             let emitter = zbus::object_server::SignalEmitter::new(&connection, MANAGER).unwrap();
             let bus = zbus::connection::Builder::address(address.as_str());
             let screen = Screen::new(vec![
@@ -815,6 +841,30 @@ mod tests {
             assert!(asked.elapsed() < Duration::from_secs(4), "{silent:?}");
             assert!(!mark.exists(), "{silent:?}");
         }
+    }
+
+    #[test]
+    fn a_logind_that_restarts_on_waking_is_asked_for_the_delay_again() {
+        let ended = with_daemon(
+            "echo locked; exec sleep 15",
+            Silent::Nothing,
+            async |logind, emitter| {
+                logind.until((1, true)).await;
+                FakeLogind::prepare_for_sleep(emitter, true).await.unwrap();
+                logind.until((1, false)).await;
+                *logind.silent.lock().unwrap() = Silent::Inhibit;
+                FakeLogind::prepare_for_sleep(emitter, false).await.unwrap();
+                while logind.delays().0 < 2 {
+                    gtk::glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                // It goes with the call unanswered, and the bus says so before the time is up.
+                emitter.connection().clone().close().await.unwrap();
+                *logind.silent.lock().unwrap() = Silent::Nothing;
+                let _logind = logind.serve().await;
+                logind.until((3, true)).await;
+            },
+        );
+        assert!(ended.is_none(), "{ended:?}");
     }
 
     #[test]
