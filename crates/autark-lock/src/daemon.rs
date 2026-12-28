@@ -384,8 +384,12 @@ async fn run_on(
             }
         }
     }
-    drop(delay);
-    Ok(())
+    // No signal can come any more. An error, as systemd restarts only a daemon that failed.
+    Err(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "the system bus closed the connection",
+    )
+    .into())
 }
 
 /// Another try, some time later, at a lock screen that did not come up at the start: the compositor may have the screen
@@ -687,6 +691,8 @@ mod tests {
     /// logind as the whole daemon sees it: the manager, and at `SESSION` the session.
     #[derive(Clone)]
     struct FakeLogind {
+        /// The bus it's on, which ends with the last copy of this.
+        bus: Arc<Mutex<Daemon>>,
         address: String,
         silent: Arc<Mutex<Silent>>,
         /// logind's end of every sleep delay it was asked for.
@@ -789,8 +795,9 @@ mod tests {
         silent: Silent,
         test: impl AsyncFnOnce(&FakeLogind, &zbus::object_server::SignalEmitter<'_>),
     ) -> Option<zbus::Result<()>> {
-        let (_daemon, address) = private_bus();
+        let (daemon, address) = private_bus();
         let logind = FakeLogind {
+            bus: Arc::new(Mutex::new(daemon)),
             address: address.clone(),
             silent: Arc::new(Mutex::new(silent)),
             delays: Arc::default(),
@@ -841,6 +848,21 @@ mod tests {
             assert!(asked.elapsed() < Duration::from_secs(4), "{silent:?}");
             assert!(!mark.exists(), "{silent:?}");
         }
+    }
+
+    #[test]
+    fn a_bus_that_closes_ends_the_daemon_with_an_error() {
+        // systemd leaves a daemon that ended well where it is, and this one has to come back.
+        let ended = with_daemon(
+            "echo locked; exec sleep 3",
+            Silent::Nothing,
+            async |logind, _| {
+                logind.until((1, true)).await;
+                let _ = logind.bus.lock().unwrap().0.kill();
+                std::future::pending().await
+            },
+        );
+        assert!(matches!(ended, Some(Err(_))), "{ended:?}");
     }
 
     #[test]
