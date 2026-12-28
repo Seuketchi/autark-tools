@@ -306,12 +306,15 @@ pub async fn run(mut lock_on_sleep: bool) -> zbus::Result<()> {
                 };
                 asleep = signal.args()?.start;
                 if !wants_lock(Reason::Sleep, &facts, lock_on_sleep) {
+                    if !asleep {
+                        screen.sleeping(false);
+                    }
                     continue;
                 }
                 if signal.args()?.start {
                     lock_for_sleep(&mut hint, &mut screen, &mut delay, SLEEP_WAIT, warn).await;
                 } else {
-                    delay = hold_delay(&manager).await;
+                    wake(&mut screen, &mut delay, hold_delay(&manager)).await;
                 }
             }
         }
@@ -364,6 +367,7 @@ async fn lock_for_sleep<D>(
     wait: Duration,
     warn: impl AsyncFnOnce(&str),
 ) {
+    screen.sleeping(true);
     let locking = hint.lock(screen, wait).await;
     // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not wait longer anyway.
     // Nothing else comes before this.
@@ -371,6 +375,17 @@ async fn lock_for_sleep<D>(
     if locking != Locking::Locked {
         warn("The screen could not be locked before sleep").await;
     }
+}
+
+/// Takes the sleep delay again after waking up. The daemon hears no lock screen while logind takes its time over that, so
+/// the wake-up counts from its answer: an "unlocked" from before the sleep may have been waiting all along.
+async fn wake<D>(
+    screen: &mut Screen,
+    delay: &mut Option<D>,
+    hold_delay: impl Future<Output = Option<D>>,
+) {
+    *delay = hold_delay.await;
+    screen.sleeping(false);
 }
 
 /// What logind says about this session. Whatever it can't say stays empty, which counts as not authenticated.
@@ -759,6 +774,45 @@ mod tests {
                 assert!(retry.due.is_terminated());
             },
         );
+    }
+
+    #[test]
+    fn a_password_accepted_as_the_laptop_goes_to_sleep_does_not_leave_it_open() {
+        with_logind(
+            "echo locked; sleep 0.3; echo unlocked",
+            async |logind, screen, hint| {
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                let mut delay = Some(());
+                lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+                assert!(delay.is_none());
+                for _ in 0..2 {
+                    let (run, word) = screen.said().recv().await.unwrap();
+                    assert_eq!(word, Said::Unlocked);
+                    assert!(hint.heard(screen, run, word).await);
+                    assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                }
+                assert_eq!(logind.told(), [true, false, true, false, true]);
+            },
+        );
+    }
+
+    #[test]
+    fn an_unlock_from_before_sleep_does_not_stand_however_slow_logind_is_on_waking() {
+        with_logind("echo locked; echo unlocked", async |_, screen, hint| {
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            let mut delay = None;
+            screen.sleeping(true);
+            // The daemon hears nothing while it waits for logind.
+            let slow = async {
+                gtk::glib::timeout_future(Duration::from_millis(600)).await;
+                Some(())
+            };
+            wake(screen, &mut delay, slow).await;
+            assert!(delay.is_some());
+            let (run, word) = screen.said().recv().await.unwrap();
+            assert_eq!(word, Said::Unlocked);
+            assert!(hint.heard(screen, run, word).await);
+        });
     }
 
     /// The notification service: what it was told, and whether it never answers.
