@@ -392,8 +392,9 @@ probe() {
   holds=$(cd /run && find . -mindepth 1 | sort)
   [ "$holds" = "$(printf './lk-dir\n./lk-dir/probe\n./lk-link')" ] || no "/run holds more than the fake: $holds"
   [ "$(cat /run/lk-link)" = probe ] || no "a fake link in /run is not a link"
-  holds=$(cd /var && find . -mindepth 1 -not -path './cache/fontconfig*' | sort)
-  [ "$holds" = "$(printf './cache\n./lib\n./lib/lk-probe\n./run')" ] || no "/var holds more than the fake: $holds"
+  # ./cache is there only when the real fontconfig cache is, which is bound on purpose.
+  holds=$(cd /var && find . -mindepth 1 -not -path ./cache -not -path './cache/fontconfig*' | sort)
+  [ "$holds" = "$(printf './lib\n./lib/lk-probe\n./run')" ] || no "/var holds more than the fake: $holds"
   [ "$(cat /etc/lk-probe)" = probe ] || no "a new file in /etc is missing"
   [ -e /etc/fstab ] && [ -e /etc/group ] || no "merging lost what /etc had"
   [ "$(cat /etc/machine-id)" = 00000000000000000000000000000000 ] || no "the real machine id"
