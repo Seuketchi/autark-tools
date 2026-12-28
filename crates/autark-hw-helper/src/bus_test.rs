@@ -2,8 +2,11 @@
 //! polkit and hardware are never touched.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +22,7 @@ const PATH: &str = "/org/autark/Hardware1";
 
 const CONFIG: &str = r#"<busconfig>
   <type>session</type>
-  <listen>unix:tmpdir=/tmp</listen>
+  <listen>unix:path=BUS</listen>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -51,12 +54,47 @@ impl FakeAuthority {
     }
 }
 
+/// Passes on what comes from `from` to `to`, until `stalled`: from then on nothing arrives and nothing is closed.
+fn relay(mut from: UnixStream, mut to: UnixStream, stalled: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut bytes = [0; 4096];
+        while let Ok(count) = from.read(&mut bytes) {
+            while stalled.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if count == 0 || to.write_all(&bytes[..count]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    });
+}
+
+/// Another way to the bus at `bus`, for one connection, that can be made to stall.
+fn way_in(bus: &Path, stalled: &Arc<AtomicBool>) -> String {
+    let path = bus.with_extension("relay");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (bus, stalled) = (UnixStream::connect(bus).unwrap(), stalled.clone());
+    std::thread::spawn(move || {
+        let (caller, _) = listener.accept().unwrap();
+        relay(
+            caller.try_clone().unwrap(),
+            bus.try_clone().unwrap(),
+            stalled.clone(),
+        );
+        relay(bus, caller, stalled);
+    });
+    format!("unix:path={}", path.display())
+}
+
 /// A private bus with the helper and the fake polkitd on it.
 struct Bus {
     daemon: Child,
     address: String,
     authority: FakeAuthority,
     helper: zbus::Connection,
+    /// Once true, the helper hears nothing more from the bus, and its calls get no answer.
+    stalled: Arc<AtomicBool>,
     _polkitd: zbus::Connection,
     fake: Fake,
 }
@@ -72,7 +110,12 @@ impl Bus {
     fn new(name: &str) -> Bus {
         let fake = Fake::new(&format!("bus-{name}"));
         let config = fake.root.join("bus.conf");
-        std::fs::write(&config, CONFIG).unwrap();
+        let socket = fake.root.join("bus");
+        std::fs::write(
+            &config,
+            CONFIG.replace("BUS", &socket.display().to_string()),
+        )
+        .unwrap();
         let mut daemon = Command::new("dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
             .args(["--nofork", "--print-address=1"])
@@ -95,8 +138,9 @@ impl Bus {
                 .build(),
         )
         .unwrap();
+        let stalled = Arc::new(AtomicBool::new(false));
         let helper = zbus::block_on(
-            zbus::connection::Builder::address(address.as_str())
+            zbus::connection::Builder::address(way_in(&socket, &stalled).as_str())
                 .serve_at(PATH, Helper::new(&fake.sys(), &fake.state()))
                 .name(NAME)
                 .build(),
@@ -107,6 +151,7 @@ impl Bus {
             address,
             authority,
             helper,
+            stalled,
             _polkitd: polkitd,
             fake,
         }
@@ -118,18 +163,24 @@ impl Bus {
 
     /// What the helper's own loop does every few seconds, as if it were `now`; says whether it would then exit.
     fn look(&self, now: Instant) -> bool {
-        zbus::block_on(async {
-            let iface = self
-                .helper
-                .object_server()
-                .interface::<_, Helper>(PATH)
-                .await
-                .unwrap();
-            let helper = iface.get().await;
-            helper.end_holds(&self.helper, now).await;
-            *helper.called.lock().unwrap() = Instant::now() - Duration::from_secs(3600);
-            helper.idle()
-        })
+        let connection = self.helper.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            zbus::block_on(async {
+                let iface = connection
+                    .object_server()
+                    .interface::<_, Helper>(PATH)
+                    .await
+                    .unwrap();
+                let helper = iface.get().await;
+                helper.end_holds(&connection, now).await;
+                *helper.called.lock().unwrap() = Instant::now() - Duration::from_secs(3600);
+                let _ = send.send(helper.idle());
+            })
+        });
+        receive
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the helper's loop is stuck")
     }
 
     /// Looks until the bus has noticed that a caller left.
@@ -233,6 +284,20 @@ fn a_lease_ends_even_when_the_bus_does_not_answer() {
     bus.daemon.wait().unwrap();
     bus.look(held + LEASE);
     assert_eq!(bus.fake.get(TCC_OFFSET), "3");
+}
+
+#[test]
+fn a_bus_that_stalls_neither_stops_the_loop_nor_keeps_a_lease_alive() {
+    let bus = Bus::new("stalled");
+    let engine = bus.connect();
+    call(&engine, "Hold", &[POWER_LIMITS[0], "35000000"]).unwrap();
+    let held = Instant::now();
+    bus.stalled.store(true, Ordering::Relaxed);
+    // Nobody can say whether the caller is still there, so its lease decides.
+    bus.look(held);
+    assert_eq!(bus.fake.get(POWER_LIMITS[0]), "35000000");
+    bus.look(held + LEASE);
+    assert_eq!(bus.fake.get(POWER_LIMITS[0]), "120000000");
 }
 
 #[test]

@@ -86,7 +86,12 @@ impl Holds {
             writeln!(file, "{}\t{}", hold.path, hold.prior)?;
         }
         file.sync_all()?;
-        std::fs::rename(&new, &self.file)
+        std::fs::rename(&new, &self.file)?;
+        // The new name is only safe from a power cut once the folder is on disk too.
+        match self.file.parent() {
+            Some(folder) => std::fs::File::open(folder)?.sync_all(),
+            None => Ok(()),
+        }
     }
 
     /// Saves after a hold has ended. If that fails the setting is put back once more by the next start, which is no
@@ -138,6 +143,8 @@ impl Holds {
             // Before the setting changes, so there's no moment when only this process knows what it was.
             if let Err(error) = self.save() {
                 self.held.pop();
+                // It may have got as far as the new file; nothing changed, so there's nothing to put back.
+                self.save_ended();
                 return Err(Error::Failed(format!("{}: {error}", self.file.display())));
             }
         }

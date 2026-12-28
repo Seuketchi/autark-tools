@@ -11,6 +11,8 @@ Before=systemd-user-sessions.service autark-hw-helper.service
 
 [Service]
 Type=oneshot
+# Started by hand while the helper runs, it would undo what is held right now: then it's skipped.
+ExecCondition=/bin/sh -c '! systemctl is-active --quiet autark-hw-helper.service'
 ExecStart=/usr/libexec/autark-hw-helper --revert
 User=root
 StateDirectory=autark-hw-helper

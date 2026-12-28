@@ -1,6 +1,6 @@
 //! Root helper for autark-hw, started by D-Bus on demand as `org.autark.Hardware1` on the system bus; it exits after a
 //! minute without calls. It does three things, each only for what `policy` allows and only after polkit agrees:
-//!   WriteSetting  sets a power profile, a battery charge limit or charging behaviour
+//!   WriteSetting  sets a power profile, a battery charge limit, charging behaviour or the CPU's temperature offset
 //!   Hold          sets Cooler Boost or one of the CPU's heat limits until the caller calls Release, leaves the bus or
 //!                 doesn't ask again for two minutes; then what was there is put back (see `holds`)
 //!   LoadModule    loads a kernel module that drives hardware that's here
@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use autark_hw::doctor::{self, Machine, Status};
@@ -28,6 +29,8 @@ use zbus::message::Header;
 const IDLE: Duration = Duration::from_secs(60);
 /// How often holds are looked at: a lapsed lease or a caller that left is noticed within this.
 const CHECK: Duration = Duration::from_secs(10);
+/// How long the bus may take to say whether a caller is still on it; zbus itself would wait for ever.
+const ANSWER: Duration = Duration::from_secs(2);
 /// What the settings that are held now were before; the unit's StateDirectory.
 const HOLDS: &str = "/var/lib/autark-hw-helper/holds";
 
@@ -84,6 +87,17 @@ async fn authorize(
     }
 }
 
+/// What `future` gives, or `None` if that takes longer than `limit`.
+async fn within<T>(limit: Duration, future: impl Future<Output = T>) -> Option<T> {
+    let mut future = std::pin::pin!(future);
+    let mut timer = std::pin::pin!(async_io::Timer::after(limit));
+    std::future::poll_fn(|context| match future.as_mut().poll(context) {
+        Poll::Ready(value) => Poll::Ready(Some(value)),
+        Poll::Pending => timer.as_mut().poll(context).map(|_| None),
+    })
+    .await
+}
+
 struct Helper {
     called: Mutex<Instant>,
     /// Where `/sys` is; a test points it elsewhere.
@@ -118,14 +132,15 @@ impl Helper {
         Ok(gone)
     }
 
-    /// Ends the holds whose lease is over at `now` or whose caller has left the bus. A bus that doesn't answer keeps no
-    /// lease alive.
+    /// Ends the holds whose lease is over at `now`, then those whose caller has left the bus. The leases come first and
+    /// the bus gets only `ANSWER` to say who is there, so one that stalls keeps no lease alive, now or the next time.
     async fn end_holds(&self, connection: &zbus::Connection, now: Instant) {
-        let gone = self.gone(connection).await.unwrap_or_else(|error| {
-            eprintln!("hardware helper: who is still on the bus: {error}");
-            Vec::new()
-        });
-        self.holds.lock().unwrap().end(now, &gone);
+        self.holds.lock().unwrap().end(now, &[]);
+        match within(ANSWER, self.gone(connection)).await {
+            Some(Ok(gone)) => self.holds.lock().unwrap().end(now, &gone),
+            Some(Err(error)) => eprintln!("hardware helper: who is still on the bus: {error}"),
+            None => eprintln!("hardware helper: the bus doesn't say who is still on it"),
+        }
     }
 
     /// Whether nothing is held and no one has called for a while.
