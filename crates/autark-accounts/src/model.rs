@@ -106,13 +106,42 @@ pub fn load() -> File {
     load_from(&path())
 }
 
-/// The accounts file at `path`; an empty one if it can't be read.
-pub fn load_from(path: &Path) -> File {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return File::default();
+/// What is wrong with `text`, and on which line, without quoting it: the parser's own report shows the line, and the
+/// file holds a client secret.
+fn what_is_wrong(text: &str, message: &str, span: Option<std::ops::Range<usize>>) -> String {
+    // A value of the wrong kind is in the message itself, so only what was expected is kept of that one.
+    let message = match message.rsplit_once(", expected ") {
+        Some((said, wanted)) if said.starts_with("invalid ") || said.starts_with("unknown variant") => {
+            format!("expected {wanted}")
+        }
+        _ => message.to_owned(),
     };
-    toml::from_str(&text).unwrap_or_else(|err| {
-        eprintln!("accounts: {}: {err}", path.display());
+    match span.and_then(|span| text.get(..span.start)) {
+        Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+        None => message,
+    }
+}
+
+/// `text` read as the accounts file.
+fn parse(text: &str) -> Result<File, String> {
+    toml::from_str(text).map_err(|err| what_is_wrong(text, err.message(), err.span()))
+}
+
+/// The accounts file at `path`; an empty one where there is no file.
+pub(crate) fn try_load(path: &Path) -> Result<File, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
+        Err(err) => Err(err.to_string()),
+    }
+    .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+/// The accounts file at `path`; an empty one if it can't be read. For looking only: before a change, read it with
+/// `try_load`.
+pub fn load_from(path: &Path) -> File {
+    try_load(path).unwrap_or_else(|why| {
+        eprintln!("accounts: {why}");
         File::default()
     })
 }
@@ -127,7 +156,7 @@ fn new_table(account: &Account) -> Result<Table, String> {
     let written: DocumentMut = toml::to_string(account)
         .map_err(|err| err.to_string())?
         .parse()
-        .map_err(|err: toml_edit::TomlError| err.to_string())?;
+        .map_err(|err: toml_edit::TomlError| err.message().to_owned())?;
     let mut table = Table::new();
     for (key, item) in written.iter() {
         table.insert(key, item.clone());
@@ -145,7 +174,7 @@ fn apply(table: &mut dyn TableLike, before: &toml::Table, after: &toml::Table) -
         let mut new: toml_edit::Value = value
             .to_string()
             .parse()
-            .map_err(|err: toml_edit::TomlError| err.to_string())?;
+            .map_err(|err: toml_edit::TomlError| err.message().to_owned())?;
         match table.get_mut(key).and_then(Item::as_value_mut) {
             Some(old) => {
                 *new.decor_mut() = old.decor().clone();
@@ -182,10 +211,10 @@ fn heading(text: &str) -> &str {
 /// `text` with what differs between the accounts it holds and `file` written into it, and everything else (comments,
 /// keys and tables of the person's own, how it is laid out) as it was.
 fn updated(text: &str, file: &File) -> Result<String, String> {
-    let before: File = toml::from_str(text).map_err(|err| err.to_string())?;
+    let before = parse(text)?;
     let mut document: DocumentMut = text
         .parse()
-        .map_err(|err: toml_edit::TomlError| err.to_string())?;
+        .map_err(|err: toml_edit::TomlError| what_is_wrong(text, err.message(), err.span()))?;
     if before.account != file.account {
         let item = document
             .entry("account")
@@ -592,6 +621,33 @@ key = 1
             assert_eq!(std::fs::read(&path).unwrap(), text);
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn an_error_about_the_file_never_quotes_it() {
+        const SECRET: &str = "GOCSPX-made-up";
+        for (n, text) in [
+            format!("[google]\nclient_secret = \"{SECRET}\n"),
+            format!("[google]\nclient_secret = {SECRET}\n"),
+            // Values of the wrong kind are quoted by the message itself.
+            format!("\ngoogle = \"{SECRET}\"\n"),
+            format!("[[account]]\nauth = \"{SECRET}\"\n"),
+            "[google]\nclient_secret = 8675309\n".to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = written(&format!("quiet-{n}"), text.as_bytes());
+            // What a read logs, and what a save says (which goes over the bus, to Settings and to the log).
+            for why in [try_load(&path).unwrap_err(), save_to(&path, &File::default()).unwrap_err()] {
+                assert!(!why.contains(SECRET) && !why.contains("8675309"), "{why}");
+                assert!(why.contains("accounts.toml: line 2: "), "{why}");
+            }
+            assert_eq!(load_from(&path), File::default());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        assert_eq!(try_load(Path::new("/nonexistent/accounts.toml")), Ok(File::default()));
+        assert!(try_load(Path::new("/")).is_err());
     }
 
     #[test]
