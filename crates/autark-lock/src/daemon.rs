@@ -12,6 +12,8 @@ use crate::screen::{Locking, Said, Screen};
 /// session a cold start may be slow.
 const SLEEP_WAIT: Duration = Duration::from_secs(4);
 const START_WAIT: Duration = Duration::from_secs(20);
+/// How long logind may take to accept the locked hint; zbus itself would wait for ever.
+const HINT_WAIT: Duration = Duration::from_secs(1);
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
@@ -147,9 +149,10 @@ struct Hint<'a> {
     /// Whether a lock screen is running, locked or not.
     up: bool,
     locked: bool,
-    /// What logind was last told. Before the first word that is nothing, and so false: a hint that a daemon before this
-    /// one left true is right, as its lock screen went with it and never unlocked.
-    told: bool,
+    /// What logind last took, or `None` after a call that failed: it may have taken that one all the same. A new daemon
+    /// starts from false and says nothing until a lock screen has, so a hint left true by one that died while locked
+    /// stays: the compositor still keeps the screen locked.
+    told: Option<bool>,
 }
 
 impl<'a> Hint<'a> {
@@ -158,7 +161,7 @@ impl<'a> Hint<'a> {
             session,
             up: false,
             locked: false,
-            told: false,
+            told: Some(false),
         }
     }
 
@@ -185,15 +188,18 @@ impl<'a> Hint<'a> {
         screen.heard(run, word)
     }
 
-    /// Gives logind the hint if it doesn't have it. A failure is logged and tried again at the next word or lock; it is no
-    /// reason to stop the daemon.
+    /// Gives logind the hint if it doesn't have it. A failure, or no answer within `HINT_WAIT`, is logged and tried again
+    /// at the next word or lock; it is no reason to stop the daemon or to keep it from the lock screen.
     async fn tell(&mut self) {
-        if self.told == self.locked {
+        if self.told == Some(self.locked) {
             return;
         }
-        match self.session.set_locked_hint(self.locked).await {
-            Ok(()) => self.told = self.locked,
-            Err(error) => eprintln!("lock: telling logind locked={}: {error}", self.locked),
+        self.told = None;
+        let telling = self.session.set_locked_hint(self.locked);
+        match gtk::glib::future_with_timeout(HINT_WAIT, telling).await {
+            Ok(Ok(())) => self.told = Some(self.locked),
+            Ok(Err(error)) => eprintln!("lock: telling logind locked={}: {error}", self.locked),
+            Err(_) => eprintln!("lock: telling logind locked={}: no answer", self.locked),
         }
     }
 }
@@ -396,17 +402,21 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
 
-    /// logind's session, as far as the hint goes: what it was told, and whether it refuses.
+    /// logind's session, as far as the hint goes: what it was told, and whether it refuses or never answers.
     #[derive(Clone, Default)]
     struct FakeSession {
         told: Arc<Mutex<Vec<bool>>>,
         refuses: Arc<Mutex<bool>>,
+        silent: Arc<Mutex<bool>>,
     }
 
     #[zbus::interface(name = "org.freedesktop.login1.Session")]
     impl FakeSession {
-        fn set_locked_hint(&self, locked: bool) -> zbus::fdo::Result<()> {
+        async fn set_locked_hint(&self, locked: bool) -> zbus::fdo::Result<()> {
             self.told.lock().unwrap().push(locked);
+            if *self.silent.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
             if *self.refuses.lock().unwrap() {
                 return Err(zbus::fdo::Error::AccessDenied("no".to_owned()));
             }
@@ -484,7 +494,10 @@ mod tests {
                 "-c".into(),
                 script.to_owned().into(),
             ]);
-            test(&logind, &mut screen, &mut Hint::new(&session)).await;
+            let mut hint = Hint::new(&session);
+            gtk::glib::future_with_timeout(WAIT * 2, test(&logind, &mut screen, &mut hint))
+                .await
+                .expect("the daemon is stuck");
         });
     }
 
@@ -600,6 +613,27 @@ mod tests {
     }
 
     #[test]
+    fn a_logind_that_never_answers_does_not_keep_a_crashed_lock_screen_down() {
+        let mark = std::env::temp_dir().join(format!("autark-lock-silent-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let script = format!(
+            "echo locked; [ -e {0} ] && echo unlocked; : > {0}",
+            mark.display()
+        );
+        with_logind(&script, async |logind, screen, hint| {
+            *logind.silent.lock().unwrap() = true;
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            assert!(hear_out(screen, hint).await);
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            // It may have taken the hint without saying so, so the unlock is told whatever came of the lock.
+            *logind.silent.lock().unwrap() = false;
+            assert!(!hear_out(screen, hint).await);
+            assert_eq!(logind.told().last(), Some(&false));
+        });
+        std::fs::remove_file(&mark).unwrap();
+    }
+
+    #[test]
     fn a_hint_that_logind_refused_is_given_again_and_never_stops_the_lock() {
         with_logind(
             "echo locked; echo unlocked",
@@ -608,8 +642,8 @@ mod tests {
                 assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
                 *logind.refuses.lock().unwrap() = false;
                 assert!(!hear_out(screen, hint).await);
+                assert_eq!(logind.told(), [true, false]);
                 assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
-                assert_eq!(logind.told(), [true, true]);
                 // The unlock is refused; the lock screen's end is the next chance to say it.
                 *logind.refuses.lock().unwrap() = true;
                 let said = screen.said();
@@ -617,7 +651,7 @@ mod tests {
                 hint.heard(screen, run, word).await;
                 *logind.refuses.lock().unwrap() = false;
                 assert!(!hear_out(screen, hint).await);
-                assert_eq!(logind.told(), [true, true, false, false]);
+                assert_eq!(logind.told(), [true, false, true, false, false]);
             },
         );
     }
