@@ -3,8 +3,10 @@
 # inside the sandbox, before the private desktop, and writes only to three places:
 #   HOME            the fake person's files and config (not theme.toml: the run writes that from the mode, LOOK and
 #                   THEME_EXTRA)
-#   FAKE_ROOT       laid over /sys, /etc and the like: a file takes the real one's place, a folder is merged with the real
-#                   one, and a folder named in $FAKE_ROOT/.replace shows the fake's content alone
+#   FAKE_ROOT       fake trees under etc, sys, run and var, and nowhere else. Under /etc and /sys a file takes the real
+#                   one's place, a folder is merged with the real one, and a folder named in $FAKE_ROOT/.replace shows the
+#                   fake's content alone. /run and /var start empty and hold the fake's files only (not /run/user, which
+#                   stops the run). A link stays a link, and is followed inside the sandbox
 #   FAKE_BIN        stub commands, first on PATH
 # It starts no process that stays. Every name in it is made up.
 set -eu

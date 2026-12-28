@@ -93,14 +93,15 @@ tests/look/settings.sh selftest                                    # the sandbox
 
 A shot is the window alone at twice the size, as the design's PNGs are, over the wallpaper. Everything runs inside
 bubblewrap: no network, a private session and system D-Bus on which nothing can be started by name (so no keyring
-daemon), a fake `HOME`, a `/dev` with no device of the laptop's but the GPU's render node, and `/sys` and `/etc`
-read-only with fake trees laid over them. The script stops if the real system bus, `/dev/rfkill`, a `/dev/hidraw*` or an
-input device shows inside. It does not hide the processor, the memory, the GPU or the disks' sizes.
+daemon), a fake `HOME`, a `/dev` with no device of the laptop's but the GPU's render node, `/sys` and `/etc` read-only
+with fake trees laid over them, and an empty `/run` and `/var`. The script stops if the real system bus, any socket under
+those four, `/run/user`, `/dev/rfkill`, a `/dev/hidraw*` or an input device shows inside. It does not hide the processor,
+the memory, the GPU or the disks' sizes.
 
 - `prep/settings-base.sh` makes the laptop: a user, a battery, two radios, and stub commands first on `PATH`
   (`sudo`, `pkexec`, `networkctl`, `systemctl`, `wpctl`, ...). `prep/settings-<pane>.sh`, when there is one, runs after
   it and adds what its page needs; a pane id's `-` is `_` in the name. The head of the base script says what a prep may
-  write and how a fake folder replaces the real one or merges with it.
+  write and how a fake folder replaces the real one or merges with it. A fake under `/run/user` stops the run.
 - `examples/fake_settings_base.rs` serves a made-up BlueZ on the private system bus. A shot starts
   `fake_settings_<pane>` (when built) and then `base`; `FAKES=` names others. A new fake refuses to run elsewhere with
   `#[path = "fake_settings_base.rs"] mod base;` and `base::private_bus_only("fake_settings_<pane>")`.
