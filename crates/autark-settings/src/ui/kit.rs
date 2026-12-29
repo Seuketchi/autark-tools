@@ -389,4 +389,34 @@ mod tests {
         }
         window.close();
     }
+
+    /// The card's 45 % greys a locked row once: GTK's disabled colour doesn't grey its words again.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_words_of_a_locked_row_keep_their_colour() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let row = super::super::row("Locked", None, &gtk::Switch::new());
+        lock(&row, true);
+        let window = gtk::Window::new();
+        window.add_css_class("settings");
+        autark_common::app::adopt(&window);
+        window.set_child(Some(&row));
+        window.present();
+        settle(300);
+        let words = row
+            .first_child()
+            .and_then(|text| text.first_child())
+            .expect("the row's words");
+        assert!(words.has_css_class("row-label"));
+        let text = gtk::gdk::RGBA::parse(&theme::look().palette.text).expect("a colour");
+        assert_eq!(words.color(), text);
+        // Words that warn keep their own colour (the graphics page's).
+        lock(&row, false);
+        words.add_css_class("warning");
+        settle(100);
+        let warning = gtk::gdk::RGBA::parse(&theme::look().palette.warning).expect("a colour");
+        assert_eq!(words.color(), warning);
+        window.close();
+    }
 }
