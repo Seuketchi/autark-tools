@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_channel::Sender;
 use pipewire as pw;
@@ -111,12 +112,81 @@ pub fn set_default(id: u32) {
 }
 
 /// Sets an output's or an app's volume, 0 to 1 on the scale shown to people.
+/// An output that leans to one side keeps its balance.
 pub fn set_volume(id: u32, volume: f32) {
-    wpctl(&[
-        "set-volume",
-        &id.to_string(),
-        &format!("{:.2}", volume.max(0.0)),
-    ]);
+    let lean = leans().get(&id).cloned();
+    let lean = lean.as_ref().map(|(name, lean)| (name.as_str(), *lean));
+    let (program, args) = volume_command(id, volume.max(0.0), lean);
+    run(program, args);
+}
+
+/// Each output's name and balance by node id, as last seen or set: `wpctl` sets every channel alike, so a volume
+/// set without its balance would even it out.
+static LEANS: Mutex<BTreeMap<u32, (String, f32)>> = Mutex::new(BTreeMap::new());
+
+fn leans() -> MutexGuard<'static, BTreeMap<u32, (String, f32)>> {
+    LEANS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn volume_command(id: u32, volume: f32, lean: Option<(&str, f32)>) -> (&'static str, Vec<String>) {
+    match lean {
+        Some((name, lean)) if !even(lean) => ("pactl", pactl_args(name, balanced(volume, lean))),
+        _ => {
+            let args = ["set-volume", &id.to_string(), &format!("{volume:.2}")];
+            ("wpctl", args.map(str::to_owned).to_vec())
+        }
+    }
+}
+
+/// A balance too small to tell from none.
+fn even(balance: f32) -> bool {
+    balance.abs() < 0.005
+}
+
+/// `pactl`'s raw full volume, what it shows as 100%.
+const PULSE_FULL: f32 = 65536.0;
+
+/// Steps the default output's volume by `step` with its balance kept, for a program that doesn't watch PipeWire,
+/// and waits for it; the new volume of its louder side. `None`, with nothing changed, when it's even or `pactl`
+/// can't say: the caller's own way does then.
+pub fn step_default_output(step: f32) -> Option<f32> {
+    let said = std::process::Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    let (args, loudest) = step_args(&String::from_utf8_lossy(&said.stdout), step)?;
+    let set = std::process::Command::new("pactl")
+        .args(args)
+        .status()
+        .ok()?;
+    set.success().then_some(loudest)
+}
+
+/// The arguments for [`step_default_output`] from what `pactl get-sink-volume` said, and the new louder side.
+fn step_args(said: &str, step: f32) -> Option<(Vec<String>, f32)> {
+    // "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: …": each raw value is two words before its percent.
+    let words: Vec<&str> = said.lines().next()?.split_whitespace().collect();
+    let channels = words
+        .windows(3)
+        .filter(|w| w[1] == "/" && w[2].ends_with('%'))
+        .map(|w| Some(w[0].parse::<f32>().ok()? / PULSE_FULL))
+        .collect::<Option<Vec<_>>>()?;
+    let [left, right] = channels[..] else {
+        return None;
+    };
+    let lean = balance_of([left, right]);
+    if even(lean) {
+        return None;
+    }
+    let loudest = (left.max(right) + step).clamp(0.0, 1.0);
+    let raw = balanced(loudest, lean).map(|side| format!("{:.0}", side * PULSE_FULL));
+    let args = ["set-sink-volume", "@DEFAULT_SINK@"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(raw)
+        .collect();
+    Some((args, loudest))
 }
 
 pub fn toggle_mute(id: u32) {
@@ -156,11 +226,8 @@ fn pactl_args(name: &str, channels: [f32; 2]) -> Vec<String> {
 /// Sets an output's volume with its balance. `id` and `name` are the same device's; an even balance needs only
 /// `wpctl`.
 pub fn set_balanced(id: u32, name: &str, volume: f32, balance: f32) {
-    if balance.abs() < 0.005 {
-        set_volume(id, volume);
-    } else {
-        run("pactl", pactl_args(name, balanced(volume, balance)));
-    }
+    leans().insert(id, (name.to_owned(), balance));
+    set_volume(id, volume);
 }
 
 /// Watches PipeWire on a thread of its own; a snapshot comes each time something changes. The channel
@@ -357,6 +424,7 @@ fn watch(
                         };
                         state.borrow_mut().devices.insert(id, entry);
                         state.borrow_mut().send();
+                        let name = name.to_owned();
                         let listener = node
                             .add_listener_local()
                             .info({
@@ -401,8 +469,15 @@ fn watch(
                                     let Some(level) = param.and_then(parse_props) else {
                                         return;
                                     };
+                                    let known = leans().get(&id).map_or(0.0, |(_, lean)| *lean);
+                                    let balance =
+                                        param.and_then(|param| parse_balance(param, known));
+                                    if let Some(lean) = balance
+                                        && direction == Direction::Output
+                                    {
+                                        leans().insert(id, (name.clone(), lean));
+                                    }
                                     if let Some(balances) = &balances {
-                                        let balance = param.and_then(parse_balance);
                                         let _ = balances.send_blocking((id, balance));
                                     }
                                     let mut state = state.borrow_mut();
@@ -450,6 +525,8 @@ fn watch(
         })
         .global_remove(move |id| {
             nodes.borrow_mut().remove(&id);
+            // Ids are reused.
+            leans().remove(&id);
             let mut state = state.borrow_mut();
             if state.devices.remove(&id).is_some() {
                 state.send();
@@ -545,12 +622,16 @@ fn volumes(param: &Pod) -> Option<(Vec<f32>, bool)> {
     Some((channels?, muted))
 }
 
-/// The balance from a node's `Props`; only two channels have one.
-fn parse_balance(param: &Pod) -> Option<f32> {
+/// The balance from a node's `Props`; only two channels have one. `known`, the one it had, stays while the
+/// channels are still what it would make to `pactl`'s whole percents: both silent, or so quiet that rounding hides it.
+fn parse_balance(param: &Pod, known: f32) -> Option<f32> {
     let [left, right] = volumes(param)?.0[..] else {
         return None;
     };
-    Some(balance_of([left.cbrt(), right.cbrt()]))
+    let shown = [left.cbrt(), right.cbrt()];
+    let made = balanced(shown[0].max(shown[1]), known);
+    let kept = (0..2).all(|side| (made[side] - shown[side]).abs() <= 0.0101);
+    Some(if kept { known } else { balance_of(shown) })
 }
 
 /// `default.audio.sink` holds JSON such as `{ "name": "alsa_output.pci-0000_00_1f.3.analog-stereo" }`.
@@ -1491,12 +1572,61 @@ mod tests {
     fn a_stereo_nodes_balance_is_read_on_the_scale_shown_to_people() {
         // Linear volumes, whose cube roots are 0.3 and 0.6.
         let stereo = props(vec![0.027, 0.216]);
-        let balance = parse_balance(Pod::from_bytes(&stereo).unwrap()).expect("a balance");
+        let balance = parse_balance(Pod::from_bytes(&stereo).unwrap(), 0.0).expect("a balance");
         assert!((balance - 0.5).abs() < 1e-4, "{balance}");
         for other in [vec![0.5], vec![0.5; 6]] {
             let other = props(other);
-            assert_eq!(parse_balance(Pod::from_bytes(&other).unwrap()), None);
+            assert_eq!(parse_balance(Pod::from_bytes(&other).unwrap(), 0.0), None);
         }
+    }
+
+    #[test]
+    fn a_silent_output_keeps_the_balance_it_had() {
+        let read = |volumes: [f32; 2], known| {
+            let node = props(volumes.map(|shown| shown.powi(3)).to_vec());
+            parse_balance(Pod::from_bytes(&node).unwrap(), known).expect("a balance")
+        };
+        let kept = read([0.0, 0.0], -0.5);
+        assert_eq!(kept, -0.5);
+        assert_eq!(balanced(0.5, kept), [0.5, 0.25]);
+        // So quiet that `pactl`'s whole percents hide the lean.
+        assert_eq!(read([0.01, 0.0], -0.5), -0.5);
+        // Made even by something else.
+        assert!(read([0.5, 0.5], -0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_volume_set_without_a_balance_keeps_the_one_the_output_has() {
+        let (program, args) = volume_command(4242, 0.5, Some(("alsa_output.x", -0.5)));
+        assert_eq!(program, "pactl");
+        assert_eq!(args, ["set-sink-volume", "alsa_output.x", "50%", "25%"]);
+        for even in [None, Some(("alsa_output.x", 0.001))] {
+            let (program, args) = volume_command(4242, 0.5, even);
+            assert_eq!(program, "wpctl");
+            assert_eq!(args, ["set-volume", "4242", "0.50"]);
+        }
+    }
+
+    #[test]
+    fn a_volume_step_moves_both_sides_of_a_leaning_output_together() {
+        let said = "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 16384 /  25% / -36.12 dB\n        balance -0.50\n";
+        let (args, loudest) = step_args(said, 0.25).expect("a leaning output");
+        assert_eq!(
+            args,
+            ["set-sink-volume", "@DEFAULT_SINK@", "49152", "24576"]
+        );
+        assert_eq!(loudest, 0.75);
+        // Never past full.
+        assert_eq!(step_args(said, 0.9).unwrap().1, 1.0);
+        // Even, mono and unreadable ones are the caller's own to step.
+        let even =
+            "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 32768 /  50% / -18.06 dB";
+        assert_eq!(step_args(even, 0.05), None);
+        assert_eq!(
+            step_args("Volume: mono: 32768 /  50% / -18.06 dB", 0.05),
+            None
+        );
+        assert_eq!(step_args("", 0.05), None);
     }
 
     #[test]
