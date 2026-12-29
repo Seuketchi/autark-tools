@@ -5,7 +5,6 @@ use super::super::Names;
 pub const NAMES: Names = Names {
     rows: &[
         ("Web browser", &[]),
-        ("Default apps", &[]),
         ("Terminal", &[]),
         ("Email", &[]),
         ("Files", &[]),
@@ -16,6 +15,12 @@ pub const NAMES: Names = Names {
         ("PDF", &[]),
         ("Archives", &[]),
     ],
-    also: &["Default programs", "Default browser", "Default terminal"],
+    also: &[
+        "Default apps",
+        "Default programs",
+        "Default browser",
+        "Default terminal",
+    ],
+    own_doors: true,
     ..Names::NONE
 };

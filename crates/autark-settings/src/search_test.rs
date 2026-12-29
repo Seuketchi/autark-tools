@@ -165,6 +165,9 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
         || (page == "storage" && (name.starts_with('/') || ["Trash", "Pictures"].contains(&name)))
         || [
             ("updates", "Autark"),
+            // The doors on Apps: each page's own names find it.
+            ("defaults", "Startup apps"),
+            ("defaults", "Optional tools"),
             ("updates", "Packages"),
             ("datetime", "Now"),
             ("accounts", "The keyring is locked"),
