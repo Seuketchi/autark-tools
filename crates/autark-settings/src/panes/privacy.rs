@@ -1,4 +1,4 @@
-//! Privacy & Security: what protects this laptop, and the switches that are yours to turn. The firewall, encrypted DNS
+//! What protects this laptop, and the switches that are yours to turn: shown on Lock & Privacy. The firewall, encrypted DNS
 //! and name broadcasts are root's, so they go through the helper with your password (see `privileged.rs`); the
 //! microphone is PipeWire's. Disk encryption and Secure Boot are chosen when the system is installed, so they're
 //! shown and explained, not offered as switches.
@@ -19,28 +19,32 @@ const TLS: [(&str, &str); 3] = [
     ("no", "Off"),
 ];
 
+/// The "privacy" page, which old links open as Lock & Privacy: the same rows, for the tests of every page.
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title(
-        "Privacy & Security",
-        Some("What protects this laptop, and what you can turn on or off."),
-    ));
+    column.append(&ui::title("Privacy & Security", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
+    sections(&column, &status);
+    ui::status_at_top(&column, &status);
+    page.upcast()
+}
 
+/// Appends what protects the laptop to `column`, as it is now; `status` says what couldn't be changed.
+pub(super) fn sections(column: &gtk::Box, status: &gtk::Label) {
     let device = ui::group();
     let firewall = guarded_switch(
         active("nftables"),
         "turn the firewall on or off",
-        &status,
+        status,
         |on| vec!["service", if on { "enable" } else { "disable" }, "nftables"],
         || active("nftables"),
     );
     device.append(&ui::row(
         "Firewall",
-        Some("Blocks connections nobody asked for (nftables)"),
+        Some("Blocks connections nobody asked for"),
         &firewall,
     ));
     device.append(&ui::row(
@@ -108,7 +112,7 @@ pub fn build() -> gtk::Widget {
     let names = guarded_switch(
         announcing,
         "change whether this laptop announces its name",
-        &status,
+        status,
         |on| vec!["resolved-multicast", if on { "yes" } else { "no" }],
         move || {
             let now = resolved_config();
@@ -116,7 +120,11 @@ pub fn build() -> gtk::Widget {
                 || now.get("MulticastDNS").is_none_or(|value| value != "no")
         },
     );
-    network.append(&ui::row("Announce this laptop's name", Some("LLMNR and mDNS tell everyone on the Wi-Fi what it's called, and can be spoofed. Off is safer."), &names));
+    network.append(&ui::row(
+        "Announce this laptop's name",
+        Some("Tells everyone on the Wi-Fi what it's called, and can be faked. Off is safer."),
+        &names,
+    ));
     column.append(&ui::section("Network", None, &network));
 
     let devices = ui::group();
@@ -145,18 +153,6 @@ pub fn build() -> gtk::Widget {
         &mic,
     ));
     column.append(&ui::section("Microphone", None, &devices));
-
-    let more = ui::group();
-    more.append(&ui::row(
-        "Lock screen and fingerprints",
-        Some("When the screen locks, what it shows, and how you unlock it"),
-        &ui::button("Open…", |button| {
-            let _ = button.activate_action("win.show-pane", Some(&"lock".to_variant()));
-        }),
-    ));
-    column.append(&ui::section("More", None, &more));
-    ui::status_at_top(&column, &status);
-    page.upcast()
 }
 
 /// A switch that runs the helper with `args(on)` when flipped, and shows what is true (`now`) once the helper is done

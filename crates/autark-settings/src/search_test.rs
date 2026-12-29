@@ -184,7 +184,9 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
             ("dock", "Island"),
             ("dock", "Launcher"),
             ("dock", "Terminal"),
-            ("privacy", "Lock screen and fingerprints"),
+            // The door to a page of its own, and a setting whose home is DNS servers, as Lock & Privacy shows them.
+            ("lock", "App access"),
+            ("lock", "Encrypted DNS"),
             ("accessibility", "Reduce motion"),
             ("accessibility", "Increase contrast"),
         ]
@@ -211,19 +213,26 @@ fn search_has_a_name_for_every_row() {
     on_each_page(|pane, page| {
         let mut shown = Vec::new();
         row_names(page, &mut shown);
+        // A page folded into this one keeps the names of its rows.
+        let folded: Vec<_> = PANES
+            .iter()
+            .filter(|child| child.parent == Some(pane.id) && child.names.merged)
+            .collect();
         for (name, row) in shown {
             if not_a_setting(pane.id, &name, &row) {
                 continue;
             }
             let words = panes::plain_words(&name);
-            let names = pane
-                .names
-                .rows
-                .iter()
-                .flat_map(|(row, others)| std::iter::once(row).chain(others.iter()));
             let known = words.is_empty()
-                || names
-                    .chain(pane.names.also)
+                || std::iter::once(pane)
+                    .chain(folded.iter().copied())
+                    .flat_map(|page| {
+                        page.names
+                            .rows
+                            .iter()
+                            .flat_map(|(row, others)| std::iter::once(row).chain(others.iter()))
+                            .chain(page.names.also)
+                    })
                     .any(|known| panes::plain_words(known) == words)
                 || panes::plain_words(pane.label) == words;
             if !known {
