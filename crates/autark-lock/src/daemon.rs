@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use futures_util::future::FusedFuture;
 use futures_util::{FutureExt, StreamExt};
 use zbus::OwnedFd;
 
@@ -21,8 +22,8 @@ const HINT_WAIT: Duration = Duration::from_secs(1);
 const LOGIND_WAIT: Duration = Duration::from_secs(2);
 /// How long after logind gave no answer it is asked again.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
-/// The same for a notification.
-const WARN_WAIT: Duration = Duration::from_secs(1);
+/// How long the notification service may take over a warning. Nothing waits for it; this only keeps them from piling up.
+const WARN_WAIT: Duration = Duration::from_secs(60);
 /// How long after a lock screen that did not come up at the start the next one is tried.
 const RETRY: Duration = Duration::from_secs(30);
 
@@ -337,8 +338,8 @@ async fn ask_behind_lock(
                     Err(error) if closed(&error) => return Err(error),
                     Err(error) => eprintln!("lock: still nothing from logind: {error}"),
                 }
-                if !locked {
-                    locked = screen.lock(SLEEP_WAIT).await == Locking::Locked;
+                if !locked || screen.stranded() {
+                    locked |= screen.lock(SLEEP_WAIT).await == Locking::Locked;
                 }
                 ask = timer(ASK_AGAIN);
             }
@@ -479,8 +480,8 @@ async fn run_on(
     .into())
 }
 
-/// Another try, some time later, at a lock screen that did not come up at the start: the compositor may have the screen
-/// locked with nowhere to type.
+/// Another try, some time later, at a lock screen that did not come up at the start, or that crashed and could not be
+/// started again: the compositor may have the screen locked with nowhere to type.
 struct Retry {
     every: Duration,
     /// Never ready while there is nothing to try.
@@ -507,10 +508,14 @@ impl Retry {
         }
     }
 
-    /// Drops the try once a lock screen has locked, whoever asked for it: after that the person may have unlocked.
+    /// Goes by how the screen is now; called after everything that may have changed it. Drops the try once a lock screen
+    /// is up and has locked, whoever asked for it: after that the person may unlock. Sets one if the screen is locked
+    /// with nowhere to type.
     fn settle(&mut self, screen: &Screen) {
-        if screen.locked() {
+        if screen.holds() {
             self.due = Timer::terminated();
+        } else if screen.stranded() && self.due.is_terminated() {
+            self.later();
         }
     }
 }
@@ -602,16 +607,20 @@ trait Notifications {
     ) -> zbus::Result<u32>;
 }
 
-/// Logs it and says it in a critical notification, which stays until dismissed. A notification service that doesn't answer
-/// within `WARN_WAIT` is left be: the daemon has the screen to look after.
+/// Logs it and says it in a critical notification, which stays until dismissed. The daemon has the screen to look after and
+/// doesn't wait for it; a notification service that is slow to start gets `WARN_WAIT`.
 async fn warn(summary: &str) {
-    warn_on(zbus::Connection::session(), summary).await;
+    warn_on(zbus::Connection::session(), summary);
 }
 
 /// `warn` on the bus that `connection` gives.
-async fn warn_on(connection: impl Future<Output = zbus::Result<zbus::Connection>>, summary: &str) {
+fn warn_on(
+    connection: impl Future<Output = zbus::Result<zbus::Connection>> + 'static,
+    summary: &str,
+) {
     eprintln!("lock: {summary}");
-    let sent = async {
+    let summary = summary.to_owned();
+    let sent = async move {
         let connection = connection.await?;
         let notifications = NotificationsProxy::new(&connection).await?;
         let hints = std::collections::HashMap::from([("urgency", zbus::Variant::from(2u8))]);
@@ -620,7 +629,7 @@ async fn warn_on(connection: impl Future<Output = zbus::Result<zbus::Connection>
                 "Lock screen",
                 0,
                 "system-lock-screen-symbolic",
-                summary,
+                &summary,
                 "Lock the screen yourself before leaving the laptop.",
                 &[],
                 hints,
@@ -628,11 +637,13 @@ async fn warn_on(connection: impl Future<Output = zbus::Result<zbus::Connection>
             )
             .await
     };
-    match gtk::glib::future_with_timeout(WARN_WAIT, sent).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => eprintln!("lock: notifying: {err}"),
-        Err(_) => eprintln!("lock: notifying: no answer"),
-    }
+    gtk::glib::spawn_future_local(async {
+        match gtk::glib::future_with_timeout(WARN_WAIT, sent).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => eprintln!("lock: notifying: {err}"),
+            Err(_) => eprintln!("lock: notifying: no answer"),
+        }
+    });
 }
 
 /// Holds a lock on a file in the runtime folder for as long as the daemon runs, so a second daemon (a user unit and an
@@ -655,7 +666,6 @@ pub fn only_daemon() -> Option<std::fs::File> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use futures_util::future::FusedFuture;
     use std::io::BufRead;
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
@@ -1417,6 +1427,8 @@ pub mod tests {
     #[derive(Clone, Default)]
     struct FakeNotifications {
         told: Arc<Mutex<Vec<String>>>,
+        /// For each one answered, whether whoever sent it was still on the bus.
+        answered: Arc<Mutex<Vec<bool>>>,
         silent: bool,
     }
 
@@ -1425,6 +1437,8 @@ pub mod tests {
         #[allow(clippy::too_many_arguments)]
         async fn notify(
             &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(connection)] connection: &zbus::Connection,
             _app_name: String,
             _replaces_id: u32,
             _app_icon: String,
@@ -1438,38 +1452,143 @@ pub mod tests {
             if self.silent {
                 std::future::pending::<()>().await;
             }
+            // Not on this thread: every connection of the tests is served from it.
+            let (later, wait) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = later.send_blocking(());
+            });
+            wait.recv().await.unwrap();
+            let bus = zbus::fdo::DBusProxy::new(connection).await.unwrap();
+            let sender = header.sender().unwrap().to_owned();
+            let there = bus.name_has_owner(sender.into()).await.unwrap();
+            self.answered.lock().unwrap().push(there);
             1
         }
     }
 
     #[test]
-    fn a_notification_service_that_never_answers_does_not_hold_the_daemon_up() {
-        for silent in [false, true] {
-            with_logind("exit 1", async |_, _, hint| {
-                let bus = hint.session.inner().connection().clone();
+    fn a_notification_is_given_its_time_and_the_daemon_does_not_wait_for_it() {
+        for answers in [true, false] {
+            let (_daemon, address) = private_bus();
+            gtk::glib::MainContext::new().block_on(async {
                 let service = FakeNotifications {
-                    silent,
+                    silent: !answers,
                     ..Default::default()
                 };
-                bus.object_server()
-                    .at("/org/freedesktop/Notifications", service.clone())
-                    .await
-                    .unwrap();
-                bus.request_name("org.freedesktop.Notifications")
+                let _service = zbus::connection::Builder::address(address.as_str())
+                    .serve_at("/org/freedesktop/Notifications", service.clone())
+                    .name("org.freedesktop.Notifications")
+                    .build()
                     .await
                     .unwrap();
                 let asked = std::time::Instant::now();
-                warn_on(async { Ok(bus) }, "It did not lock").await;
-                assert!(asked.elapsed() < Duration::from_secs(2));
-                assert_eq!(*service.told.lock().unwrap(), ["It did not lock"]);
+                let address = address.clone();
+                let bus = async move {
+                    zbus::connection::Builder::address(address.as_str())
+                        .build()
+                        .await
+                };
+                warn_on(bus, "It did not lock");
+                assert!(asked.elapsed() < Duration::from_millis(100));
+                until("the notification", || {
+                    *service.told.lock().unwrap() == ["It did not lock"]
+                })
+                .await;
+                if answers {
+                    // The service takes longer over it than a second, and the daemon is still there to hear it.
+                    until("its answer", || {
+                        !service.answered.lock().unwrap().is_empty()
+                    })
+                    .await;
+                    assert_eq!(*service.answered.lock().unwrap(), [true]);
+                }
             });
         }
-        // Nor does a bus that never lets it in.
-        with_logind("exit 1", async |_, _, _| {
+    }
+
+    #[test]
+    fn a_lock_screen_that_keeps_crashing_is_tried_again_later() {
+        // One run and the five restarts, and then a try that holds.
+        let (script, runs) = first_then("crashing", 6, "echo locked", "echo locked; exec sleep 5");
+        with_logind(&script, async |logind, screen, hint| {
+            let mut retry = Retry::new(Duration::from_millis(100));
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            retry.settle(screen);
+            assert!(retry.due.is_terminated());
+            while hear_out(screen, hint).await {
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                retry.settle(screen);
+            }
+            assert_eq!(count(&runs), 6);
+            assert!(screen.locked() && screen.stranded());
+            retry.settle(screen);
+            assert!(!retry.due.is_terminated());
+            // Other things happen meanwhile, and don't put it off.
+            assert!(futures_util::poll!(&mut retry.due).is_pending());
+            gtk::glib::timeout_future(Duration::from_millis(60)).await;
+            retry.settle(screen);
             let asked = std::time::Instant::now();
-            warn_on(std::future::pending(), "It did not lock").await;
-            assert!(asked.elapsed() < Duration::from_secs(2));
+            (&mut retry.due).await;
+            assert!(asked.elapsed() < Duration::from_millis(90));
+            retry.now(hint, screen, WAIT).await;
+            assert_eq!(count(&runs), 7);
+            retry.settle(screen);
+            assert!(screen.holds() && retry.due.is_terminated());
+            assert_eq!(logind.told(), [true]);
         });
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_lock_screen_that_cannot_start_is_tried_again_later() {
+        let (script, runs) = first_then("cannot", 1, "echo locked", "exit 1");
+        with_logind(&script, async |_, screen, hint| {
+            let mut retry = Retry::new(Duration::from_millis(50));
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+            assert!(hear_out(screen, hint).await);
+            assert_eq!(hint.lock(screen, WAIT).await, Locking::Failed);
+            for _ in 0..2 {
+                retry.settle(screen);
+                assert!(!retry.due.is_terminated());
+                (&mut retry.due).await;
+                retry.now(hint, screen, WAIT).await;
+            }
+            // Two starts a try.
+            assert_eq!(count(&runs), 7);
+        });
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
+    fn a_screen_that_was_unlocked_or_never_locked_is_not_locked_later() {
+        for script in ["echo locked; echo unlocked", "exit 1"] {
+            with_logind(script, async |_, screen, hint| {
+                let mut retry = Retry::new(WAIT);
+                if hint.lock(screen, WAIT).await == Locking::Locked {
+                    hear_out(screen, hint).await;
+                }
+                retry.settle(screen);
+                assert!(retry.due.is_terminated(), "{script}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_lock_screen_that_keeps_crashing_while_logind_is_silent_is_tried_again() {
+        let (script, runs) = first_then(
+            "silent-crash",
+            6,
+            "echo locked",
+            "echo locked; exec sleep 9",
+        );
+        let ended = with_daemon(&script, Silent::GetSession, async |logind, _| {
+            until("six crashes", || count(&runs) == 6).await;
+            until("a seventh try", || count(&runs) == 7).await;
+            assert_eq!(logind.delays().0, 0);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
     }
 
     #[test]
