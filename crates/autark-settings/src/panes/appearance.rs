@@ -1,17 +1,15 @@
 //! Appearance: edits `theme.toml`, which every Autark tool and the wallpaper watch, and passes the theme on to
 //! other GTK apps through their `settings.ini`. The pane follows the file too, so an edit by hand shows here.
 
-mod picture;
+pub(super) mod picture;
 pub mod wallpaper;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use autark_common::theme::{
-    self, ACCENTS, Controls, Design, FROST_ACCENTS, Look, Mode, Theme,
-};
-use gtk::prelude::*;
+use autark_common::theme::{self, ACCENTS, Controls, Design, FROST_ACCENTS, Look, Mode, Theme};
 use gtk::gio;
+use gtk::prelude::*;
 
 use crate::ui::live;
 use crate::{config, ui, wayfire};
@@ -408,7 +406,8 @@ fn auto_note(document: &toml_edit::DocumentMut) -> String {
             format!("Auto is dark from {from} to {to}, the times in Night light's schedule.")
         }
         ("off", true) => {
-            "Night light's schedule is off, so Auto is dark from sunset to sunrise at its location.".into()
+            "Night light's schedule is off, so Auto is dark from sunset to sunrise at its location."
+                .into()
         }
         ("off", false) => format!(
             "Night light's schedule is off and has no location, so Auto is dark from {from} to {to}."
@@ -771,6 +770,16 @@ mod tests {
         })
     }
 
+    fn says(page: &gtk::Widget, text: &str) -> bool {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        found.iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text() == text)
+        })
+    }
+
     #[test]
     #[ignore = "needs a display and a throwaway HOME"]
     fn the_page_opens_on_the_desktop_with_theme_beside_look() {
@@ -801,9 +810,8 @@ mod tests {
         assert!(at(&theme).x() < at(&look).x());
         assert!(at(&desktop).y() < at(&theme).y(), "the picture comes first");
 
-        let above = |text: &str| {
-            std::iter::successors(Some(labelled_as(&page, text)), gtk::Widget::parent)
-        };
+        let above =
+            |text: &str| std::iter::successors(Some(labelled_as(&page, text)), gtk::Widget::parent);
         let locked = |text: &str| above(text).any(|widget| widget.has_css_class("locked"));
         assert!(locked("Blur") && locked("Window buttons"));
         assert!(
@@ -811,7 +819,7 @@ mod tests {
             "the heading dims with its rows"
         );
         assert!(!locked("Accent colour"));
-        labelled_as(&page, "Wallpaper");
+        assert!(!says(&page, "Wallpaper"), "Desktop & Dock has the picker");
 
         // Where Auto's nights come from is said only under Auto, and the picture shows both.
         let schedule = labelled_as(&page, "Night light schedule…");
@@ -850,17 +858,17 @@ mod tests {
 
     #[test]
     fn auto_follows_the_sun_where_there_is_a_location() {
-        let note = auto_note(
-            &document("schedule = \"sun\"\nlatitude = 7.07\nlongitude = 125.6\n"),
-        );
+        let note = auto_note(&document(
+            "schedule = \"sun\"\nlatitude = 7.07\nlongitude = 125.6\n",
+        ));
         assert_eq!(
             note,
             "Auto is dark from sunset to sunrise at the location in Night light's schedule."
         );
         // The schedule being off doesn't change what Auto does.
-        let off = auto_note(
-            &document("schedule = \"off\"\nlatitude = 7.07\nlongitude = 125.6\n"),
-        );
+        let off = auto_note(&document(
+            "schedule = \"off\"\nlatitude = 7.07\nlongitude = 125.6\n",
+        ));
         assert!(off.contains("sunset to sunrise"), "{off}");
         assert!(off.contains("schedule is off"), "{off}");
     }

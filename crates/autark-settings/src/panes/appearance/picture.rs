@@ -135,7 +135,7 @@ fn swept(from: f64, to: f64, seconds: f64) -> f64 {
 }
 
 /// The person's picture, no larger than the picture can use.
-fn load(file: &std::path::Path) -> Option<gtk::cairo::ImageSurface> {
+pub(in crate::panes) fn load(file: &std::path::Path) -> Option<gtk::cairo::ImageSurface> {
     let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_size(file, 1600, 1600).ok()?;
     let texture = gdk::Texture::for_pixbuf(&pixbuf);
     let mut surface = gtk::cairo::ImageSurface::create(
@@ -182,11 +182,60 @@ fn words(cr: &gtk::cairo::Context, colour: &str, x: f64, y: f64, width: f64) {
     fill(cr, colour, [x, y, width, 4.0], 2.0);
 }
 
-/// A dock app: the top and bottom of its tile's colour, and the sign on it.
-type App = (&'static str, &'static str, fn(&gtk::cairo::Context));
+/// A dock app: its name, the top and bottom of its tile's colour, and the sign on it, drawn on a 36 by 36 tile.
+pub(in crate::panes) struct App {
+    pub name: &'static str,
+    shade: (&'static str, &'static str),
+    sign: fn(&gtk::cairo::Context),
+}
 
-/// The desktop under `chosen`, over the whole picture.
+const fn app(
+    name: &'static str,
+    top: &'static str,
+    bottom: &'static str,
+    sign: fn(&gtk::cairo::Context),
+) -> App {
+    App {
+        name,
+        shade: (top, bottom),
+        sign,
+    }
+}
+
+pub(in crate::panes) const APPS: [App; 6] = [
+    app("Files", "#589C81", "#2A6049", folder),
+    app("Browser", "#5A8FB4", "#2A587E", globe),
+    app("Terminal", "#515D69", "#222A32", prompt),
+    app("Messages", "#D49066", "#A45C37", bubbles),
+    app("Notes", "#D9B55E", "#A98129", note),
+    app("Music", "#A0769F", "#654063", wave),
+];
+
+/// The desktop under `chosen`, with its dock at rest.
 fn desktop(
+    cr: &gtk::cairo::Context,
+    chosen: &Theme,
+    own: Option<&gtk::cairo::ImageSurface>,
+    width: f64,
+    height: f64,
+) {
+    backdrop(cr, chosen, own, width, height);
+    let palette = chosen.palette();
+    cr.save().ok();
+    cr.translate(((width - WIDE) / 2.0).round(), -1.0);
+    shelf(cr, &palette, [178.0, 156.0, 265.0, 55.0]);
+    for (index, app) in APPS.iter().enumerate() {
+        let x = 187.0 + 42.0 * index as f64;
+        app_icon(cr, app, x, 164.0, 36.0);
+        if index < 3 {
+            live::disc(cr, x + 18.0, 206.0, 2.0, &palette.text);
+        }
+    }
+    cr.restore().ok();
+}
+
+/// What the dock lies on: the wallpaper, the bar and two windows.
+pub(in crate::panes) fn backdrop(
     cr: &gtk::cairo::Context,
     chosen: &Theme,
     own: Option<&gtk::cairo::ImageSurface>,
@@ -198,8 +247,8 @@ fn desktop(
     match own {
         Some(picture) => cover(cr, picture, width, height),
         None => {
-            let scene = wallpaper::scene_for(&chosen.wallpaper, dark)
-                .unwrap_or(&wallpaper::SCENES[0]);
+            let scene =
+                wallpaper::scene_for(&chosen.wallpaper, dark).unwrap_or(&wallpaper::SCENES[0]);
             wallpaper::draw(cr, scene, width, height);
         }
     }
@@ -209,7 +258,6 @@ fn desktop(
     cr.translate(((width - WIDE) / 2.0).round(), -1.0);
     terminal(cr, dark);
     window(cr, &palette, chosen.dots());
-    dock(cr, &palette);
     cr.restore().ok();
 }
 
@@ -290,7 +338,11 @@ fn window(cr: &gtk::cairo::Context, palette: &Palette, dots: bool) {
 
     faded(cr, &palette.text, 348.0, 56.0, 58.0, 0.8);
     fill(cr, &palette.control, [348.0, 70.0, 156.0, 62.0], 4.0);
-    for (y, width, on) in [(82.0, 54.0, true), (102.0, 70.0, false), (122.0, 44.0, true)] {
+    for (y, width, on) in [
+        (82.0, 54.0, true),
+        (102.0, 70.0, false),
+        (122.0, 44.0, true),
+    ] {
         faded(cr, &palette.text, 358.0, y - 2.0, width, 0.55);
         let track = if on { &palette.accent } else { &palette.track };
         fill(cr, track, [480.0, y - 5.0, 16.0, 10.0], 5.0);
@@ -304,43 +356,37 @@ fn window(cr: &gtk::cairo::Context, palette: &Palette, dots: bool) {
     fill(cr, &palette.accent, [460.0, 140.0, 44.0, 14.0], 4.0);
 }
 
-fn dock(cr: &gtk::cairo::Context, palette: &Palette) {
-    fill(cr, &palette.glass_thin, [178.0, 156.0, 265.0, 55.0], 18.0);
-    shape(cr, [178.5, 156.5, 264.0, 54.0], 17.5);
+/// The dock's sheet of glass.
+pub(in crate::panes) fn shelf(
+    cr: &gtk::cairo::Context,
+    palette: &Palette,
+    [x, y, width, height]: [f64; 4],
+) {
+    fill(cr, &palette.glass_thin, [x, y, width, height], 18.0);
+    shape(cr, [x + 0.5, y + 0.5, width - 1.0, height - 1.0], 17.5);
     live::source(cr, &palette.glass_edge);
     cr.set_line_width(1.0);
     cr.stroke().ok();
-    let apps: [App; 6] = [
-        ("#589C81", "#2A6049", folder),
-        ("#5A8FB4", "#2A587E", globe),
-        ("#515D69", "#222A32", prompt),
-        ("#D49066", "#A45C37", bubbles),
-        ("#D9B55E", "#A98129", note),
-        ("#A0769F", "#654063", wave),
-    ];
-    for (index, (top, bottom, sign)) in apps.into_iter().enumerate() {
-        let x = 187.0 + 42.0 * index as f64;
-        let shade = gtk::cairo::LinearGradient::new(x, 164.0, x, 200.0);
-        let stop = |at, hex| {
-            let [r, g, b] = theme::rgb(hex);
-            shade.add_color_stop_rgb(at, r, g, b);
-        };
-        stop(0.0, top);
-        stop(1.0, bottom);
-        cr.set_source(&shade).ok();
-        shape(cr, [x, 164.0, 36.0, 36.0], 9.0);
-        cr.fill().ok();
-        cr.save().ok();
-        cr.translate(x, 164.0);
-        sign(cr);
-        cr.restore().ok();
-        if index < 3 {
-            live::disc(cr, x + 18.0, 206.0, 2.0, &palette.text);
-        }
-    }
 }
 
-/// The signs on the dock's icons, each drawn on a 36 by 36 tile.
+/// An app's icon, `size` square with its corner at `x`, `y`.
+pub(in crate::panes) fn app_icon(cr: &gtk::cairo::Context, app: &App, x: f64, y: f64, size: f64) {
+    let shade = gtk::cairo::LinearGradient::new(x, y, x, y + size);
+    for (at, hex) in [(0.0, app.shade.0), (1.0, app.shade.1)] {
+        let [r, g, b] = theme::rgb(hex);
+        shade.add_color_stop_rgb(at, r, g, b);
+    }
+    cr.set_source(&shade).ok();
+    shape(cr, [x, y, size, size], size / 4.0);
+    cr.fill().ok();
+    cr.save().ok();
+    cr.translate(x, y);
+    cr.scale(size / 36.0, size / 36.0);
+    (app.sign)(cr);
+    cr.restore().ok();
+}
+
+/// What the signs on the icons are drawn in.
 const PAPER: &str = "#F6F4EF";
 
 fn folder(cr: &gtk::cairo::Context) {
@@ -403,7 +449,13 @@ fn note(cr: &gtk::cairo::Context) {
 }
 
 fn wave(cr: &gtk::cairo::Context) {
-    for (x, height) in [(8.0, 8.0), (12.5, 16.0), (17.0, 22.0), (21.5, 12.0), (26.0, 16.0)] {
+    for (x, height) in [
+        (8.0, 8.0),
+        (12.5, 16.0),
+        (17.0, 22.0),
+        (21.5, 12.0),
+        (26.0, 16.0),
+    ] {
         fill(cr, PAPER, [x, 18.0 - height / 2.0, 2.5, height], 1.25);
     }
 }

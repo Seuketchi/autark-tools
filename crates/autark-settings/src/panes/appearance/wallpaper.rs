@@ -1,5 +1,5 @@
 //! The wallpaper picker: the scenes, and a picture of the person's own. It writes `theme.toml` and follows it, so it
-//! works on whichever page holds it. Appearance does until Desktop & Dock takes it.
+//! works on whichever page holds it: Desktop & Dock does.
 
 use std::rc::Rc;
 
@@ -11,8 +11,8 @@ use gtk::{gdk, gio, glib};
 use super::{card, change, mark};
 
 const PICTURE: &str = "picture";
-/// A little smaller than the design's 140 by 80, so the picture card fits beside the four scenes.
-const WALL: (i32, i32) = (128, 73);
+/// Small enough for the four scenes, Frost and the person's picture to stand in one line.
+const WALL: (i32, i32) = (89, 53);
 
 /// Says whether a change went through, on the page's own status line.
 type Report = Rc<dyn Fn(Result<(), String>)>;
@@ -22,6 +22,7 @@ pub fn picker(report: impl Fn(Result<(), String>) + 'static) -> gtk::Widget {
     let report: Report = Rc::new(report);
     // Cards wrap onto another line when the window is narrow, instead of making it wider.
     let line = gtk::FlowBox::builder()
+        .css_classes(["wallpapers"])
         .selection_mode(gtk::SelectionMode::None)
         .homogeneous(false)
         .max_children_per_line(16)
@@ -116,9 +117,11 @@ fn choose(picture: &gtk::Picture, report: Report) {
         move |chosen| match chosen {
             Ok(file) => {
                 if let Some(path) = file.path() {
-                    change("wallpaper", path.to_string_lossy().as_ref().into(), |result| {
-                        report(result)
-                    });
+                    change(
+                        "wallpaper",
+                        path.to_string_lossy().as_ref().into(),
+                        |result| report(result),
+                    );
                 }
             }
             Err(error)

@@ -1,1 +1,17 @@
 /* The Desktop & Dock page's own style. */
+
+/* The six wallpaper cards stand in one line of the page's 620 px. */
+.wallpapers > flowboxchild {
+  padding: 0;
+}
+
+/* The name over the icon under the pointer, in the picture. */
+.dock-name {
+  padding: 3px 12px;
+  border-radius: 12px;
+  border: 1px solid @bubble_line;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}

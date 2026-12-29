@@ -13,11 +13,12 @@ pub const NAMES: Names = Names {
         ("Magnify icons on hover", &[]),
         ("Show widgets on the desktop", &[]),
         ("Widgets", &[]),
+        ("Wallpaper", &["Background"]),
     ],
+    own_doors: true,
     also: &["Dock size", "Dock position"],
     ..Names::NONE
 };
 
 /// The wallpaper picker is shown here, and no longer on Appearance.
-#[allow(dead_code)]
-pub const SHOWS_WALLPAPER: bool = false;
+pub const SHOWS_WALLPAPER: bool = true;
