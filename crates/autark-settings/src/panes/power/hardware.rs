@@ -189,7 +189,7 @@ fn choices(mode: &Mode, report: Report) -> (gtk::Box, Show) {
                         report(Err(said(label, &error)));
                         let back = known.iter().position(|known| *known == *held.borrow());
                         glib::idle_add_local_once(move || {
-                            slot.put_back(|pill| press(pill, back))
+                            slot.put_back(|pill| ui::press(pill, back))
                         });
                     }
                 }
@@ -201,27 +201,10 @@ fn choices(mode: &Mode, report: Report) -> (gtk::Box, Show) {
         if writing.get() == 0 && *held.borrow() != current {
             held.replace(current.to_owned());
             let index = known.iter().position(|known| known == current);
-            slot.put_back(|pill| press(pill, index));
+            slot.put_back(|pill| ui::press(pill, index));
         }
     });
     (pill, show)
-}
-
-/// Presses the button at `index`, or lets all of them up.
-fn press(pill: &gtk::Box, index: Option<usize>) {
-    let mut next = pill.first_child();
-    let mut at = 0;
-    while let Some(button) = next {
-        next = button.next_sibling();
-        if let Ok(button) = button.downcast::<gtk::ToggleButton>() {
-            if index == Some(at) {
-                button.set_active(true);
-            } else if index.is_none() {
-                button.set_active(false);
-            }
-        }
-        at += 1;
-    }
 }
 
 #[cfg(test)]
@@ -307,9 +290,8 @@ mod tests {
         let ec = controller(sys.path());
         let written = Rc::new(RefCell::new(0));
         let count = written.clone();
-        let (_window, section) = shown(
-            section(sys.path(), move |_| *count.borrow_mut() += 1).expect("a section"),
-        );
+        let (_window, section) =
+            shown(section(sys.path(), move |_| *count.borrow_mut() += 1).expect("a section"));
         let boost = boost_switch(&section);
         assert!(!boost.is_active());
         // The automation turns the fans on, and something else picks a mode.
@@ -357,8 +339,11 @@ mod tests {
         let sys = tempfile::tempdir().expect("a folder");
         let ec = controller(sys.path());
         // Not this user's to write, so it goes through the helper.
-        std::fs::set_permissions(ec.join("cooler_boost"), std::fs::Permissions::from_mode(0o400))
-            .expect("locked");
+        std::fs::set_permissions(
+            ec.join("cooler_boost"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .expect("locked");
         let (_window, section) = shown(section(sys.path(), |_| ()).expect("a section"));
         let boost = boost_switch(&section);
         boost.set_active(true);

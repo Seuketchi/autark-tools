@@ -773,8 +773,8 @@ mod tests {
     }
 
     fn unlock_switch(page: &gtk::Widget) -> (gtk::Widget, gtk::Switch) {
-        let row = crate::window::find_row(page, "Unlock the screen with a fingerprint")
-            .expect("the row");
+        let row =
+            crate::window::find_row(page, "Unlock the screen with a fingerprint").expect("the row");
         let switch = row.last_child().and_downcast().expect("its switch");
         (row, switch)
     }

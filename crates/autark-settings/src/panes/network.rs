@@ -743,6 +743,9 @@ fn airplane_row(status: &airplane::Status, on_anyway: &[String]) -> AirplaneRow 
     }
 }
 
+/// The switches of the radios with no page of their own, each with its radio's index.
+type OtherSwitches = Vec<(u32, ui::Slot<gtk::Switch>)>;
+
 /// The airplane row's parts. The widgets are held weakly, as their own handlers hold this.
 #[derive(Clone)]
 struct AirplaneView {
@@ -758,6 +761,7 @@ struct AirplaneView {
     keep: glib::WeakRef<gtk::Button>,
     stop: glib::WeakRef<gtk::Button>,
     switch: ui::Slot<gtk::Switch>,
+    others: Rc<RefCell<OtherSwitches>>,
     status: gtk::Label,
 }
 
@@ -777,10 +781,16 @@ impl AirplaneView {
         };
         match self.air.status() {
             Ok(mut status) => {
-                let on_anyway: Vec<String> = self
-                    .air
-                    .radios()
-                    .unwrap_or_default()
+                let radios = self.air.radios().unwrap_or_default();
+                for (index, switch) in self.others.borrow().iter() {
+                    if let Some(radio) = radios.iter().find(|radio| radio.index == *index) {
+                        switch.put_back(|switch| {
+                            switch.set_active(!radio.soft_blocked && !radio.hard_blocked);
+                            switch.set_sensitive(!radio.hard_blocked);
+                        });
+                    }
+                }
+                let on_anyway: Vec<String> = radios
                     .iter()
                     .filter(|radio| !radio.soft_blocked && !radio.hard_blocked)
                     .map(|radio| format!("{} ({})", radio.label(), radio.name))
@@ -981,7 +991,7 @@ fn radio_row(
     radio: &airplane::Radio,
     (name, what): (&'static str, &'static str),
     status: gtk::Label,
-) -> gtk::Box {
+) -> (gtk::Box, ui::Slot<gtk::Switch>) {
     let index = radio.index;
     let switch = ui::switch(!radio.soft_blocked && !radio.hard_blocked, move |on| {
         // struct rfkill_event: the radio's index, then type, op (2 is change), soft and hard, a byte each.
@@ -1006,7 +1016,9 @@ fn radio_row(
     } else {
         what
     };
-    ui::row(name, Some(note), &switch)
+    let slot = ui::Slot::default();
+    slot.set(&switch);
+    (ui::row(name, Some(note), &switch), slot)
 }
 
 /// The airplane mode picture and row. None when there is no radio to switch. The picture is the first child and shows
@@ -1048,6 +1060,7 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
         keep: keep.downgrade(),
         stop: stop.downgrade(),
         switch: ui::Slot::default(),
+        others: Rc::default(),
         status: status.clone(),
     };
     keep.connect_clicked({
@@ -1077,6 +1090,7 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
     view.show();
     view.recover();
 
+    let others = view.others.clone();
     // Counts the trial down, and follows changes made elsewhere while the pane is up.
     let shown = row.downgrade();
     glib::timeout_add_seconds_local(1, move || {
@@ -1093,7 +1107,9 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
     group.append(&row);
     for radio in &radios {
         if let Some((name, what)) = other_radio(&radio.kind) {
-            group.append(&radio_row(air.clone(), radio, (name, what), status.clone()));
+            let (row, switch) = radio_row(air.clone(), radio, (name, what), status.clone());
+            others.borrow_mut().push((radio.index, switch));
+            group.append(&row);
         }
     }
     let section = gtk::Box::new(gtk::Orientation::Vertical, 20);
@@ -1594,6 +1610,17 @@ mod tests {
         switch.set_active(true);
         settle();
         assert!(!blocked(), "switched on");
+
+        // Blocked from elsewhere, as airplane mode does, and then let go.
+        let window = gtk::Window::new();
+        window.set_child(Some(&section));
+        window.present();
+        for (soft, on) in [("1", false), ("0", true)] {
+            std::fs::write(wwan.join("soft"), soft).unwrap();
+            crate::ui::tests::settle(1500);
+            assert_eq!(switch.is_active(), on, "soft {soft}");
+            assert_eq!(blocked(), !on, "and nothing was written back");
+        }
     }
 
     #[test]

@@ -368,6 +368,23 @@ pub fn segmented<T>(
     bar
 }
 
+/// Presses the button at `index` of a [`segmented`] choice, or lets all of them up.
+pub fn press(pill: &gtk::Box, index: Option<usize>) {
+    let mut next = pill.first_child();
+    let mut at = 0;
+    while let Some(button) = next {
+        next = button.next_sibling();
+        if let Ok(button) = button.downcast::<gtk::ToggleButton>() {
+            if index == Some(at) {
+                button.set_active(true);
+            } else if index.is_none() {
+                button.set_active(false);
+            }
+        }
+        at += 1;
+    }
+}
+
 /// A slider with words at either end; `changed` fires as it moves.
 pub fn slider(
     min: f64,

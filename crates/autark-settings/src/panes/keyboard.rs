@@ -4,13 +4,14 @@
 pub(super) mod board;
 mod light;
 
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
 use autark_hw::controls;
 use autark_hw::kbd_light::{self, Hidraw, Setting};
-use gtk::gio;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 
 use self::board::Board;
 use super::shortcuts::dialog;
@@ -161,19 +162,34 @@ fn light_card(
         if own_picture {
             board.light(Some(white(now, led.max)));
         }
-        let steps = ui::segmented(&options, &light::nearest(&levels, now), {
-            let (board, report) = (board.clone(), report.clone());
-            move |value| {
-                let Ok(value) = value.parse::<u32>() else {
+        let current = light::nearest(&levels, now);
+        let held = Cell::new(levels.iter().position(|(value, _)| *value == current));
+        let known: Vec<String> = levels.iter().map(|(value, _)| value.clone()).collect();
+        let slot = ui::Slot::<gtk::Box>::default();
+        let steps = ui::segmented(&options, &current, {
+            let (board, report, slot) = (board.clone(), report.clone(), slot.clone());
+            move |word| {
+                if ui::putting_back() {
+                    return;
+                }
+                let Ok(value) = word.parse::<u32>() else {
                     return;
                 };
                 let result = set_led(&led.name, value);
-                if result.is_ok() && own_picture {
-                    board.light(Some(white(value, led.max)));
+                if result.is_ok() {
+                    held.set(known.iter().position(|known| known == word));
+                    if own_picture {
+                        board.light(Some(white(value, led.max)));
+                    }
+                } else {
+                    // Once the press is over: the group is still letting the old one up.
+                    let (slot, back) = (slot.clone(), held.get());
+                    glib::idle_add_local_once(move || slot.put_back(|pill| ui::press(pill, back)));
                 }
                 report(result);
             }
         });
+        slot.set(&steps);
         card.append(&ui::row("Keyboard backlight", None, &steps));
     }
     let Some(node) = node else {
@@ -558,6 +574,50 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs a display and a private bus"]
+    fn a_backlight_step_logind_refuses_is_put_back() {
+        // The private bus has no logind, so the call is refused.
+        assert!(
+            std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
+                .is_ok_and(|address| address.starts_with("unix:path=/tmp/")),
+            "never the real logind"
+        );
+        gtk::init().expect("a display");
+        let (sys, dev) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let led = sys.path().join("class/leds/test::kbd_backlight");
+        std::fs::create_dir_all(&led).unwrap();
+        std::fs::write(led.join("brightness"), "0\n").unwrap();
+        std::fs::write(led.join("max_brightness"), "2\n").unwrap();
+        let errors = Rc::new(std::cell::Cell::new(0));
+        let card = light_card(sys.path(), dev.path(), &Board::new(false), {
+            let errors = errors.clone();
+            Rc::new(move |result: Result<(), String>| {
+                errors.set(errors.get() + usize::from(result.is_err()));
+            })
+        })
+        .expect("a backlight");
+        fn steps(widget: &gtk::Widget, found: &mut Vec<gtk::ToggleButton>) {
+            found.extend(widget.downcast_ref::<gtk::ToggleButton>().cloned());
+            let mut next = widget.first_child();
+            while let Some(child) = next {
+                steps(&child, found);
+                next = child.next_sibling();
+            }
+        }
+        let mut buttons = Vec::new();
+        steps(card.upcast_ref(), &mut buttons);
+        assert!(buttons[0].is_active());
+        buttons[1].set_active(true);
+        crate::ui::tests::settle(200);
+        assert_eq!(
+            errors.get(),
+            1,
+            "refused once, and putting back asks nothing"
+        );
+        assert!(buttons[0].is_active(), "the step the light is still at");
+    }
 
     #[test]
     fn caps_lock_options_swap_and_others_stay() {
