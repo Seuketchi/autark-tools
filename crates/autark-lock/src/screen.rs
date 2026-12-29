@@ -27,7 +27,8 @@ pub enum Locking {
     Slow,
 }
 
-/// Starts after a crash allowed in `RESTART_WINDOW`; past that, the compositor keeps the screen locked and it is left so.
+/// Starts after a crash allowed in `RESTART_WINDOW`; past that, the compositor keeps the screen locked and the daemon tries
+/// again later.
 const RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
@@ -114,6 +115,11 @@ impl Screen {
     /// Whether a run is up that has locked the screen and not unlocked it, so there is a place to type.
     pub fn holds(&self) -> bool {
         self.up && self.said_locked && !self.unlocked
+    }
+
+    /// Whether the screen is locked with nowhere to type: the lock screen is gone, or a new one hasn't locked yet.
+    pub fn stranded(&self) -> bool {
+        self.locked && !self.holds()
     }
 
     /// Whether a run is up now.
