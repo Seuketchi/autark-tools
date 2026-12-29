@@ -30,3 +30,10 @@ app fake-music Music autark-settings 'audio/mpeg;audio/flac;audio/ogg;audio/x-wa
   printf '%s=fake-pictures.desktop\n' image/png image/jpeg
   printf '%s=fake-music.desktop\n' audio/mpeg
 } >"$XDG_CONFIG_HOME/mimeapps.list"
+
+# Two apps that open at log in, for what the Startup apps door says.
+cat >>"$XDG_CONFIG_HOME/wayfire.ini" <<'EOF'
+[autostart]
+autark_startup_fake_mail = autark-launch fake-mail.desktop
+autark_startup_fake_music = autark-launch fake-music.desktop
+EOF

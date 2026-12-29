@@ -3,6 +3,7 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    hidden: true,
+    rows: &[("Startup apps", &["Autostart", "Open at login"])],
+    also: &["Add an app", "Open when you log in"],
     ..Names::NONE
 };

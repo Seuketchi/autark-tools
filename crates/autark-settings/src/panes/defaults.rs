@@ -332,8 +332,12 @@ fn doors() -> gtk::Box {
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     line.set_homogeneous(true);
     if super::find("startup").is_some_and(|pane| !pane.names.hidden) {
-        let (card, _) = door("startup", "Startup apps", |p| &p.sys_orange, WINDOW);
+        let (card, note) = door("startup", "Startup apps", |p| &p.sys_orange, WINDOW);
         line.append(&card);
+        if let Some(said) = super::startup::door_said() {
+            note.set_label(&said);
+            note.set_visible(true);
+        }
     }
     let (card, note) = door("features", "Optional tools", |p| &p.sys_purple, WRENCH);
     line.append(&card);

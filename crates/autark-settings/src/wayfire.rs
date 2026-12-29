@@ -89,7 +89,7 @@ pub fn write(options: &[(&str, String)]) -> Result<(), String> {
 }
 
 /// `write` on any file.
-fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), String> {
+pub fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), String> {
     change(path, |ini| {
         for (option, value) in options {
             let (section, key) = option
@@ -97,6 +97,15 @@ fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), St
                 .ok_or_else(|| format!("{option} isn't section/name"))?;
             ini.set(section, key, value);
         }
+        Ok(())
+    })
+    .map(drop)
+}
+
+/// Takes `key` out of `section` in the file at `path`, with every line its value runs over.
+pub fn remove_in(path: &std::path::Path, section: &str, key: &str) -> Result<(), String> {
+    change(path, |ini| {
+        ini.remove(section, key);
         Ok(())
     })
     .map(drop)
@@ -592,6 +601,17 @@ impl Ini {
             vec![format!("{key} = {}{note}", words.join(" "))]
         };
         self.lines.splice(span, lines);
+    }
+
+    /// Takes the key out, with every line its value runs over. A key that isn't there leaves everything as it is.
+    pub fn remove(&mut self, section: &str, key: &str) {
+        if let Some(mut span) = self.span(section, key) {
+            // As in `set`: comment-only and blank lines after the value stay.
+            while span.len() > 1 && Self::code(&self.lines[span.end - 1]).trim().is_empty() {
+                span.end -= 1;
+            }
+            self.lines.drain(span);
+        }
     }
 
     /// Replaces the key's value (every line of it, when it runs over several), keeping a comment after it, or adds
