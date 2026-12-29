@@ -9,6 +9,7 @@ pub const NAMES: Names = Names {
         ("Tap to click", &[]),
         ("Left-handed", &[]),
         ("Touchpad", &[]),
+        ("Mouse", &[]),
         ("Acceleration", &[]),
         ("Scroll speed", &[]),
         ("Middle click from both buttons", &[]),

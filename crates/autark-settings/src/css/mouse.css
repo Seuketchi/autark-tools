@@ -1,1 +1,18 @@
 /* The Mouse & Touchpad page's own style. */
+
+/* The two cards that choose the device. */
+window.settings button.device-card {
+  min-height: 51px;
+  padding: 1px 12px;
+  border-radius: 10px;
+  border: 1px solid @border;
+  background-color: transparent;
+}
+
+window.settings button.device-card:checked {
+  border: 2px solid @accent;
+  background-color: @accent_soft;
+  padding: 0 11px;
+}
+
+.picture-heading { color: @on_picture; font-size: 14px; font-weight: 600; }

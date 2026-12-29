@@ -700,6 +700,15 @@ fn collect_labels(widget: &gtk::Widget, found: &mut Vec<gtk::Label>) {
     }
 }
 
+/// Turns each stack over `widget` to the child it is in, so that a row on a page of cards is shown.
+pub fn turn_to(widget: &gtk::Widget) {
+    for child in std::iter::successors(Some(widget.clone()), gtk::Widget::parent) {
+        if let Some(stack) = child.parent().and_downcast::<gtk::Stack>() {
+            stack.set_visible_child(&child);
+        }
+    }
+}
+
 /// Finds the row in a pane just opened, scrolls the pane to it and flashes it. A pane that fills in from a service
 /// may not have the row yet, so it is looked for on each frame for a while; none found, the pane stays at its top.
 fn bring_up_row(page: &gtk::Widget, row: &str) {
@@ -718,6 +727,10 @@ fn bring_up_row(page: &gtk::Widget, row: &str) {
     page.add_tick_callback(move |_, _| {
         frames.set(frames.get() + 1);
         if let Some(target) = find_row(&page_widget, &row)
+            && {
+                turn_to(&target);
+                true
+            }
             && let Some(wanted) = scroll_target(&scrolled, &target, 24.0)
         {
             scrolled.vadjustment().set_value(wanted);
