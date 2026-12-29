@@ -4,6 +4,6 @@ use super::super::Names;
 
 pub const NAMES: Names = Names {
     rows: &[("DNS from this link", &[])],
-    also: &["Driver", "Adapter"],
+    also: &["Wi-Fi driver", "Wi-Fi adapter"],
     ..Names::NONE
 };

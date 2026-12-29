@@ -213,7 +213,7 @@ pub const PANES: &[Pane] = &[
     },
     Pane {
         id: "wifi-details",
-        label: "Details",
+        label: "Wi-Fi details",
         glyph: "M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01",
         tile: BLUE,
         names: &names::wifi_details::NAMES,
@@ -826,10 +826,10 @@ mod tests {
                 .count(),
             1
         );
-        // The page of the private Wi-Fi address has the word in its own name, and comes after.
+        // The pages of the link's details and of the private address have the word in their names, and come after.
         assert!(
             hits.iter()
-                .all(|hit| ["wifi", "private-address"].contains(&hit.pane)),
+                .all(|hit| ["wifi", "wifi-details", "private-address"].contains(&hit.pane)),
             "{hits:?}"
         );
         assert_eq!(hits[0].pane, "wifi");

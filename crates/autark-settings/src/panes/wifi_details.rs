@@ -11,7 +11,7 @@ use crate::ui;
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Details", None));
+    column.append(&ui::title("Wi-Fi details", None));
     let body = gtk::Box::new(gtk::Orientation::Vertical, 20);
     column.append(&body);
     let drawn = RefCell::new(read());

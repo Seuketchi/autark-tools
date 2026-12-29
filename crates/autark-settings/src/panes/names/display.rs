@@ -8,7 +8,7 @@ pub const NAMES: Names = Names {
         ("Resolution", &[]),
         ("Refresh rate", &[]),
         ("Scale", &[]),
-        ("Brightness", &["Dim the screen"]),
+        ("Brightness", &["Dim the screen", "Screen brightness"]),
         ("Rotation", &[]),
         ("Night light", &["Night mode"]),
         ("Fade", &[]),

@@ -35,6 +35,13 @@ fn search_finds_the_page_for_the_words_people_type() {
         ("battery percentage", "power"),
         ("app permissions", "app-access"),
         ("automation", "fans"),
+        ("brightness", "display"),
+        ("screen brightness", "display"),
+        ("keyboard brightness", "keyboard"),
+        ("driver", "hardware"),
+        ("wifi driver", "wifi-details"),
+        ("wifi adapter", "wifi-details"),
+        ("wifi details", "wifi-details"),
     ]
     .into_iter()
     .filter(|(query, pane)| first(query) != Some(pane))

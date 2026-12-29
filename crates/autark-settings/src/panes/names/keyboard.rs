@@ -18,11 +18,11 @@ pub const NAMES: Names = Names {
         ("Speed", &[]),
         ("Not allowed yet", &[]),
     ],
-    // The light's "Brightness" and "Colours" are here: those rows are Display's and the Terminal's.
+    // The light's brightness and "Colours" are here: rows of those names are Display's and the Terminal's.
     also: &[
         "Keyboard layouts",
         "Keyboard light",
-        "Brightness",
+        "Keyboard brightness",
         "Colours",
     ],
     own_doors: true,
