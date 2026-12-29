@@ -203,7 +203,11 @@ fn station(cr: &gtk::cairo::Context, drawing: Drawing, seconds: Option<f64>) {
         x,
         y,
         colour,
-        &[(46.0, strength[0]), (60.0, strength[1]), (74.0, strength[2])],
+        &[
+            (46.0, strength[0]),
+            (60.0, strength[1]),
+            (74.0, strength[2]),
+        ],
     );
     if matches!(drawing, Drawing::On) {
         disc(cr, x, y, 32.0, &palette.accent);

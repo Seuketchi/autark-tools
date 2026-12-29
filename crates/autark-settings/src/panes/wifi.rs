@@ -405,9 +405,7 @@ impl Wifi {
                 continue;
             }
             let note = match (powered, in_range) {
-                (false, _) => known
-                    .auto_connect
-                    .then(|| "Joins automatically".to_owned()),
+                (false, _) => known.auto_connect.then(|| "Joins automatically".to_owned()),
                 (true, None) => Some("Not in range".to_owned()),
                 (true, Some(network)) => Some(if known.auto_connect {
                     format!("{} · joins automatically", kind(&network.kind))
@@ -447,11 +445,7 @@ impl Wifi {
         popover.set_halign(gtk::Align::End);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
 
-        let (wifi, path, on) = (
-            Rc::downgrade(self),
-            known.path.clone(),
-            !known.auto_connect,
-        );
+        let (wifi, path, on) = (Rc::downgrade(self), known.path.clone(), !known.auto_connect);
         let shut = popover.downgrade();
         let auto = item(known.auto_connect, "Join automatically", move |_| {
             if let Some(popover) = shut.upgrade() {
@@ -793,7 +787,12 @@ impl Wifi {
                 Err(error) => {
                     let why = joining_failed(&name, passphrase.is_some(), error);
                     // Under the row's own field when it has one, else at the top.
-                    if wifi.asking.borrow().as_ref().is_some_and(|(asked, _)| *asked == path) {
+                    if wifi
+                        .asking
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(asked, _)| *asked == path)
+                    {
                         *wifi.failed.borrow_mut() = Some((path.clone(), why));
                     } else {
                         wifi.report(Some(why));
@@ -1217,12 +1216,20 @@ mod tests {
             .expect("the row has grown");
         let mut inside = Vec::new();
         all(&asking, &mut inside);
-        assert!(inside.iter().any(|widget| widget.is::<gtk::PasswordEntry>()));
+        assert!(
+            inside
+                .iter()
+                .any(|widget| widget.is::<gtk::PasswordEntry>())
+        );
         assert!(button(&wifi, &format!("wifi:cancel:{cafe}")).is_some());
 
         *wifi.failed.borrow_mut() = Some((cafe, "Couldn’t join Cafe Luna.".into()));
         wifi.render();
-        assert!(words(&wifi).iter().any(|word| word == "Couldn’t join Cafe Luna."));
+        assert!(
+            words(&wifi)
+                .iter()
+                .any(|word| word == "Couldn’t join Cafe Luna.")
+        );
     }
 
     #[test]

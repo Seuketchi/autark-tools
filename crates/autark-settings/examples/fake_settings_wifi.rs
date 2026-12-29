@@ -285,7 +285,9 @@ async fn serve(state: String) -> zbus::Result<()> {
             ("pldt", "PLDT_Neighbor", "psk"),
             ("air", "FreeAirport", "open"),
         ] {
-            server.at(at_network(id), Stranger { name, kind, how }).await?;
+            server
+                .at(at_network(id), Stranger { name, kind, how })
+                .await?;
         }
         let mut ordered = vec![("home5g", -4500), ("home", -5000), ("cafe", -6500)];
         ordered.extend([("pldt", -7500), ("air", -7800)]);
