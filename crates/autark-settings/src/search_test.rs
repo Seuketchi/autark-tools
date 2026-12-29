@@ -147,11 +147,8 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
         .iter()
         .any(|app| app.display_name() == name)
         || holds(row, "code")
-        // A shortcut: its card stands under a group heading of the keys' list.
-        || row
-            .parent()
-            .and_then(|card| card.prev_sibling())
-            .is_some_and(|heading| heading.has_css_class("note") && heading.has_css_class("row-label"));
+        // A shortcut, one of the keys' list.
+        || row.has_css_class("shortcut");
     listed
         || matches!(page, "about" | "features")
         || (page == "storage" && (name.starts_with('/') || ["Trash", "Pictures"].contains(&name)))

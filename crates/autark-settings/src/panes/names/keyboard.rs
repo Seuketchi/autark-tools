@@ -13,5 +13,6 @@ pub const NAMES: Names = Names {
         ("Caps Lock key", &[]),
     ],
     also: &["Keyboard layouts", "Keyboard light", "Keyboard backlight"],
+    own_doors: true,
     ..Names::NONE
 };

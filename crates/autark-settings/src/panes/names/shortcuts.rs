@@ -3,6 +3,6 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    hidden: true,
+    also: &["Keyboard shortcuts", "Key bindings"],
     ..Names::NONE
 };

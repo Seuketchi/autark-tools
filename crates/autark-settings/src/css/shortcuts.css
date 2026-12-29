@@ -1,1 +1,43 @@
 /* The Shortcuts page's own style. */
+
+/* The row pointed at, whose keys are lit on the keyboard above. */
+window.settings .row.shortcut.shown {
+  background-color: alpha(@accent, 0.14);
+}
+
+window.settings .row.shortcut.shown .keys .keycap {
+  border-color: @accent;
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.settings .row.shortcut button.keys {
+  min-height: 24px;
+  padding: 0;
+}
+
+window.settings .no-shortcut {
+  padding: 30px 0;
+  font-size: 14px;
+  color: @text;
+}
+
+/* The window that waits for keys. */
+window.settings .press-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: @text;
+}
+
+window.settings .press .keycap.big {
+  min-width: 40px;
+  min-height: 42px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background-color: @control;
+  font-size: 14px;
+}
+
+window.settings .press .keycap.big.lit {
+  background-color: @accent;
+}
