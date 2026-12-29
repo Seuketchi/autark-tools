@@ -5,6 +5,10 @@ use super::super::Names;
 pub const NAMES: Names = Names {
     rows: &[
         ("Battery", &[]),
+        ("Charge limit", &["Battery limit"]),
+        ("Performance mode", &[]),
+        ("Fan mode", &[]),
+        ("Cooler boost", &[]),
         ("Battery health", &[]),
         ("Screen off", &[]),
         ("Sleep", &[]),
@@ -29,11 +33,6 @@ pub const NAMES: Names = Names {
         ("Change power mode with the power source", &[]),
         ("Power mode on battery", &[]),
         ("Power mode when plugged in", &[]),
-        ("Power modes", &[]),
-        (
-            "Charge limit, fans, performance mode and keyboard light",
-            &[],
-        ),
         ("When the battery is almost empty", &[]),
     ],
     also: &[
@@ -44,9 +43,6 @@ pub const NAMES: Names = Names {
         "CPU",
         "Laptop lid",
         "Lid close",
-        "Battery limit",
-        "Charge limit",
-        "Cooler boost",
     ],
     kept: Some("follows UPower from a task that holds the page for good"),
     ..Names::NONE

@@ -98,6 +98,10 @@ fn search_finds_a_row_for_every_name() {
         "Rotation",
         // UPower: the battery.
         "Battery health",
+        // The laptop controller's driver (msi-ec): its modes.
+        "Performance mode",
+        "Fan mode",
+        "Cooler boost",
         // A saved VPN login: its section is there with one.
         "Saved logins",
     ];
