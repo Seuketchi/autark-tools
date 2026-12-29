@@ -163,7 +163,9 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
         // A door on System: each page's own names find it.
         || row.widget_name().starts_with("system:door:")
         // What the laptop has, and the doors to more of it.
-        || row.widget_name().starts_with("hardware:");
+        || row.widget_name().starts_with("hardware:")
+        // A temperature or a fan of this laptop's.
+        || row.widget_name() == "fans:reading";
     listed
         || matches!(page, "about" | "features")
         || (page == "storage" && (name.starts_with('/') || ["Trash", "Pictures"].contains(&name)))
