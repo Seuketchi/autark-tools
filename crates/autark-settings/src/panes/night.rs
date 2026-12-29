@@ -317,16 +317,16 @@ fn hour_of(unix: i64) -> Option<f64> {
     Some(f64::from(time.hour()) + f64::from(time.minute()) / 60.0)
 }
 
-/// Starts the daemon through its unit, or by itself where the unit isn't installed.
-fn start_daemon() -> Result<(), String> {
-    let unit = Command::new("systemctl")
-        .args(["--user", "restart", UNIT])
+/// Starts a daemon through its unit, or by itself (`program` with `args`) where the unit isn't installed.
+pub(super) fn start_service(unit: &str, program: &str, args: &[&str]) -> Result<(), String> {
+    let restarted = Command::new("systemctl")
+        .args(["--user", "restart", unit])
         .status();
-    if unit.is_ok_and(|status| status.success()) {
+    if restarted.is_ok_and(|status| status.success()) {
         return Ok(());
     }
-    Command::new("autark-nightlight")
-        .arg("daemon")
+    Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .spawn()
         .map(drop)
@@ -370,9 +370,10 @@ impl Night {
         let night = self.clone();
         self.gone.set_sensitive(false);
         glib::spawn_future_local(async move {
-            let started = gio::spawn_blocking(start_daemon)
-                .await
-                .unwrap_or_else(|_| Err("it stopped unexpectedly".to_owned()));
+            let started =
+                gio::spawn_blocking(|| start_service(UNIT, "autark-nightlight", &["daemon"]))
+                    .await
+                    .unwrap_or_else(|_| Err("it stopped unexpectedly".to_owned()));
             // Time to take its name on the bus.
             glib::timeout_future_seconds(1).await;
             night.gone.set_sensitive(true);
