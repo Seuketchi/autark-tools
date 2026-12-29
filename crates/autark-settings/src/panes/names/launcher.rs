@@ -9,6 +9,7 @@ pub const NAMES: Names = Names {
         ("Copied links", &[]),
         ("Tracking parameters", &[]),
         ("Tracking", &[]),
+        ("Your tracking parameters", &[]),
         ("Snippets", &[]),
         ("Screenshots", &[]),
         ("Save screenshots in", &[]),

@@ -5,6 +5,7 @@ use super::super::Names;
 pub const NAMES: Names = Names {
     rows: &[
         ("Island", &[]),
+        ("Pages", &["Camera", "Clipboard", "Downloads"]),
         ("Show the Island", &[]),
         ("AI Agents page height", &[]),
         ("Camera for the mirror", &[]),
