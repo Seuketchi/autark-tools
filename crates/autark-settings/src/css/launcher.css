@@ -7,8 +7,8 @@
   color: #FFFFFF;
 }
 
-.mini-glass { color: #FFFFFF; -gtk-icon-size: 16px; }
-.mini-typed { color: #FFFFFF; font-size: 16px; }
+.mini-search .mini-glass { color: #FFFFFF; -gtk-icon-size: 16px; }
+.mini-search .mini-typed { color: #FFFFFF; font-size: 16px; }
 .mini-cursor { background-color: #93CDB1; }
 
 .mini-results {
@@ -27,7 +27,7 @@
   background-color: @accent;
 }
 
-.mini-tile {
+.mini-result .mini-tile {
   min-width: 32px;
   min-height: 32px;
   border-radius: 8px;
@@ -36,9 +36,9 @@
   -gtk-icon-size: 16px;
 }
 
-.mini-name { color: @on_accent; font-weight: 500; }
-.mini-text { color: @on_accent; font-size: 12px; }
-.mini-keyword { color: @on_accent; font-family: "Geist Mono", monospace; font-size: 12px; }
+.mini-result .mini-name { color: @on_accent; font-weight: 500; }
+.mini-result .mini-text { color: @on_accent; font-size: 12px; }
+.mini-result .mini-keyword { color: @on_accent; font-family: "Geist Mono", monospace; font-size: 12px; }
 
 /* The snippet's text box, as the fields above it. */
 window.settings frame.snippet-text {

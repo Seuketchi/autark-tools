@@ -16,10 +16,11 @@ stack.mini-island {
 
 .mini-closed { padding: 0 9px 0 8px; }
 .mini-open { padding: 20px; }
-.mini-open image { color: #FFFFFF; margin-left: 12px; -gtk-icon-size: 14px; }
-.mini-words { color: #FFFFFF; font-size: 12px; }
-.mini-title { color: #FFFFFF; font-size: 14px; font-weight: 500; }
-.mini-page { color: alpha(#FFFFFF, 0.62); font-size: 12px; }
+/* Named from the black island they lie on, so the contrast check reads them there. */
+stack.mini-island .mini-open image { color: #FFFFFF; margin-left: 12px; -gtk-icon-size: 14px; }
+stack.mini-island .mini-words { color: #FFFFFF; font-size: 12px; }
+stack.mini-island .mini-title { color: #FFFFFF; font-size: 14px; font-weight: 500; }
+stack.mini-island .mini-page { color: alpha(#FFFFFF, 0.62); font-size: 12px; }
 
 .mini-cover {
   border-radius: 6px;

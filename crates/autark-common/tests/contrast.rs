@@ -17,11 +17,13 @@ const TEXT: f64 = 4.5;
 const MARK: f64 = 3.0;
 
 /// Rules for something that is not text: a selector ending in one of these needs [`MARK`].
-const MARKS: [(&str, &str); 4] = [
+const MARKS: [(&str, &str); 5] = [
     ("autark-bar/src/bar.css", ".logo"),
     ("autark-bar/src/island/pages/tiles.css", ".island-glyph"),
     ("autark-player/src/player.css", ".glyph"),
     ("autark-settings/src/settings.css", ".mark"),
+    // An app's icon in the picture of the launcher's results.
+    ("autark-settings/src/css/launcher.css", ".mini-tile"),
 ];
 
 /// Rules left out: pictures in the accent as the design draws them, each with its name in text beside it, and text
