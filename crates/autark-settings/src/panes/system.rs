@@ -1,12 +1,15 @@
 //! System: the computer drawn with its name, what runs on it, how full its disk is and whether anything needs you,
 //! over a door to each page under it with a line on how it stands. A line that can't be read is left unsaid.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use autark_common::{theme, wallpaper};
 use gtk::glib;
 use gtk::prelude::*;
 
 use super::storage::FULL;
-use super::{about, datetime, language, storage, updates};
+use super::{about, datetime, hardware, language, storage, updates};
 use crate::ui::{self, live};
 use crate::{icon, panes};
 
@@ -14,7 +17,7 @@ use crate::{icon, panes};
 const HEIGHT: i32 = 200;
 
 /// Storage's sign in the strokes a tile can draw.
-const DISKS: &str =
+pub(super) const DISKS: &str =
     "M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0zM4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0";
 pub(super) const TICK: &str = "M20 6L9 17l-5-5";
 pub(super) const ALERT: &str = "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z";
@@ -26,8 +29,8 @@ struct Standing {
     updates: Option<usize>,
     /// Bytes used, in all, and free to write to on the system's disk.
     disk: Option<(u64, u64, u64)>,
-    /// Devices without a driver.
-    drivers: Option<usize>,
+    /// The devices, and the things about them that need attention: known once they have been looked through.
+    hardware: Option<(usize, usize)>,
 }
 
 impl Standing {
@@ -35,7 +38,7 @@ impl Standing {
         Standing {
             updates: updates::waiting(),
             disk: storage::space("/"),
-            drivers: None,
+            hardware: None,
         }
     }
 
@@ -46,7 +49,11 @@ impl Standing {
     }
 
     fn badge(&self) -> Option<bool> {
-        badge(self.updates, self.full(), self.drivers)
+        badge(
+            self.updates,
+            self.full(),
+            self.hardware.map(|(_, wanting)| wanting),
+        )
     }
 
     /// What `page`'s door says, and whether it asks for you.
@@ -56,6 +63,11 @@ impl Standing {
             "storage" => self.disk.map(|(_, _, free)| {
                 let full = self.full().is_some_and(|full| full > FULL);
                 (format!("{} free", gb(free)), full)
+            }),
+            "hardware" => self.hardware.map(|(devices, wanting)| match wanting {
+                0 => (format!("{devices} devices"), false),
+                1 => ("1 needs attention".to_owned(), true),
+                count => (format!("{count} need attention"), true),
             }),
             "datetime" => glib::DateTime::now_local()
                 .ok()
@@ -96,10 +108,14 @@ pub fn build() -> gtk::Widget {
     let doors = ui::group();
     column.append(&picture);
     column.append(&doors);
+    let hardware = Rc::new(Cell::new(None));
     let fill = {
-        let (picture, doors) = (picture.clone(), doors.clone());
+        let (picture, doors, hardware) = (picture.clone(), doors.clone(), hardware.clone());
         move || {
-            let standing = Standing::read();
+            let standing = Standing {
+                hardware: hardware.get(),
+                ..Standing::read()
+            };
             ui::clear(&picture);
             picture.append(&overview(standing));
             ui::rebuild_keeping_focus(&[&doors], || {
@@ -111,13 +127,28 @@ pub fn build() -> gtk::Widget {
         }
     };
     fill();
+    // Looking through the hardware takes a while, so what it found fills in after.
+    let look = {
+        let fill = fill.clone();
+        move || {
+            let (fill, hardware) = (fill.clone(), hardware.clone());
+            glib::spawn_future_local(async move {
+                let found = hardware::count().await;
+                if found != hardware.get() {
+                    hardware.set(found);
+                    fill();
+                }
+            });
+        }
+    };
     // Read again each time it is shown, and the time once a minute has passed.
     let again = fill.clone();
-    let mapped = std::cell::Cell::new(false);
+    let mapped = Cell::new(false);
     page.connect_map(move |_| {
         if mapped.replace(true) {
             again();
         }
+        look();
     });
     let weak = page.downgrade();
     glib::timeout_add_seconds_local(10, move || {

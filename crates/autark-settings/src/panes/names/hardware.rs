@@ -3,6 +3,6 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    hidden: true,
+    also: &["Drivers", "Driver", "Devices", "Rescan"],
     ..Names::NONE
 };
