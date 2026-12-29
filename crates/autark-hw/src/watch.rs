@@ -55,26 +55,45 @@ fn what(finding: &Finding) -> &'static str {
 /// The ids of the notices sent, so that only a click on one of them is answered.
 type Ours = Rc<RefCell<HashSet<u32>>>;
 
-/// Runs `open` when one of `ours` is clicked, for as long as the result is held.
+/// Runs `open` when one of `ours` is clicked, for as long as the results are held. A closed notice stops being one:
+/// another notification server may give its number again.
 fn on_click(
     bus: &gio::DBusConnection,
     ours: Ours,
     open: impl Fn() + 'static,
-) -> gio::SignalSubscription {
-    bus.subscribe_to_signal(
-        Some("org.freedesktop.Notifications"),
-        Some("org.freedesktop.Notifications"),
-        Some("ActionInvoked"),
-        Some("/org/freedesktop/Notifications"),
-        None,
-        gio::DBusSignalFlags::NONE,
-        move |signal| {
-            let clicked = signal.parameters.get::<(u32, String)>();
-            if clicked.is_some_and(|(id, key)| key == "default" && ours.borrow().contains(&id)) {
-                open();
-            }
-        },
-    )
+) -> [gio::SignalSubscription; 2] {
+    let subscribe = |signal: &str, heard: Box<dyn Fn(&glib::Variant)>| {
+        bus.subscribe_to_signal(
+            Some("org.freedesktop.Notifications"),
+            Some("org.freedesktop.Notifications"),
+            Some(signal),
+            Some("/org/freedesktop/Notifications"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |signal| heard(signal.parameters),
+        )
+    };
+    let shown = ours.clone();
+    [
+        subscribe(
+            "ActionInvoked",
+            Box::new(move |said| {
+                let clicked = said.get::<(u32, String)>();
+                if clicked.is_some_and(|(id, key)| key == "default" && shown.borrow().contains(&id))
+                {
+                    open();
+                }
+            }),
+        ),
+        subscribe(
+            "NotificationClosed",
+            Box::new(move |said| {
+                if let Some((id, _)) = said.get::<(u32, u32)>() {
+                    ours.borrow_mut().remove(&id);
+                }
+            }),
+        ),
+    ]
 }
 
 /// Starts Settings on Hardware, in a scope of its own. On a thread of its own: it talks to systemd, and the watch
@@ -291,17 +310,23 @@ mod tests {
                 let count = opened.clone();
                 let _clicks = on_click(&watcher, ours, move || count.set(count.get() + 1));
                 ask(&watcher, "GetId", None);
-                for (id, key) in [(8u32, "default"), (7, "reply"), (7, "default")] {
+                let emit = |signal: &str, arguments: glib::Variant| {
                     server
                         .emit_signal(
                             None,
                             "/org/freedesktop/Notifications",
                             "org.freedesktop.Notifications",
-                            "ActionInvoked",
-                            Some(&(id, key).to_variant()),
+                            signal,
+                            Some(&arguments),
                         )
                         .expect("sent");
+                };
+                for (id, key) in [(8u32, "default"), (7, "reply"), (7, "default")] {
+                    emit("ActionInvoked", (id, key).to_variant());
                 }
+                // A closed notice's number can be given to another program's.
+                emit("NotificationClosed", (7u32, 2u32).to_variant());
+                emit("ActionInvoked", (7u32, "default").to_variant());
                 server.flush_sync(gio::Cancellable::NONE).expect("flushed");
                 let end = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < end {
