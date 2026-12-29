@@ -1438,13 +1438,6 @@ mod tests {
         shell.window.present();
         shell.show("about");
         let adjustment = shell.side.vadjustment();
-        // The list is laid out and scrolled within a few frames; wait for that, not for a fixed time.
-        until(3000, || adjustment.value() > 0.0);
-        assert!(
-            adjustment.value() > 0.0,
-            "the list is at its top: {}",
-            adjustment.value()
-        );
         // About is a page under System, whose row stands for it.
         let button = &shell
             .nav
@@ -1453,17 +1446,25 @@ mod tests {
             .expect("system")
             .1;
         let content = content_of(&shell.side).expect("content");
-        let top = f64::from(
+        // Whether the row is whole in what the list shows.
+        let in_view = || {
             button
                 .compute_point(&content, &gtk::graphene::Point::new(0.0, 0.0))
-                .expect("point")
-                .y(),
-        );
+                .is_some_and(|point| {
+                    let top = f64::from(point.y());
+                    top >= adjustment.value()
+                        && top + f64::from(button.height())
+                            <= adjustment.value() + adjustment.page_size()
+                })
+        };
+        // The list is laid out and scrolled within a few frames; wait for all of that, not for a fixed time.
+        until(3000, || adjustment.value() > 0.0 && in_view());
         assert!(
-            top >= adjustment.value()
-                && top + f64::from(button.height()) <= adjustment.value() + adjustment.page_size(),
-            "System is whole in the sidebar"
+            adjustment.value() > 0.0,
+            "the list is at its top: {}",
+            adjustment.value()
         );
+        assert!(in_view(), "System is whole in the sidebar");
         assert!(button.has_css_class("current"));
 
         // Opened from another pane, a pane is a new page; opened where it is, it is kept.

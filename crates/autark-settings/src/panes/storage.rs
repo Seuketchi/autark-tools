@@ -1226,6 +1226,19 @@ mod tests {
         assert!(!free_up_question(&summary, &[]).contains("For example"));
     }
 
+    /// [`run_reclaim`] on a script just written: a program another test starts meanwhile can still hold the file open
+    /// for writing, and Linux won't run it until it lets go.
+    fn reclaim(program: &str, apply: bool) -> Result<Summary, String> {
+        loop {
+            match run_reclaim(program, apply) {
+                Err(error) if error.contains("Text file busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[test]
     fn a_real_run_that_was_held_back_says_why_in_the_last_line() {
         let dir = temp("held");
@@ -1236,7 +1249,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let held = run_reclaim(script.to_str().unwrap(), true).unwrap();
+        let held = reclaim(script.to_str().unwrap(), true).unwrap();
         assert!(!held.applied);
         assert_eq!(
             held.held.as_deref(),
@@ -1334,10 +1347,10 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let program = script.to_str().unwrap();
-        let dry = run_reclaim(program, false).unwrap();
+        let dry = reclaim(program, false).unwrap();
         assert!(!dry.applied && dry.items == 4);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "--auto\n");
-        let real = run_reclaim(program, true).unwrap();
+        let real = reclaim(program, true).unwrap();
         assert!(real.applied && real.size == "2.0 GiB");
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
