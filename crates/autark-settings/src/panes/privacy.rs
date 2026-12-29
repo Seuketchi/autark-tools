@@ -79,7 +79,7 @@ pub(super) fn sections(column: &gtk::Box, status: &gtk::Label) {
                     let (slot, first, back) = (slot.clone(), first.clone(), shown.borrow().clone());
                     let put_back = move || slot.put_back_choice(&TLS, &first, &back);
                     if choice == "yes" && dns_mode().0 == "network" {
-                        status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick a provider on the Network pane first.");
+                        status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick a provider under DNS servers first.");
                         status.set_visible(true);
                         put_back();
                         return;

@@ -1,6 +1,6 @@
 //! The people on this laptop: their rows on Accounts, and the forms that change them. Every change is root's, so it
 //! goes through the helper with your password (see `privileged.rs`); the helper refuses what would lock everyone out
-//! (removing yourself or the last administrator). Your own password is changed on Fingerprint & Lock, which can do it
+//! (removing yourself or the last administrator). Your own password is changed on Lock & Privacy, which can do it
 //! without root.
 
 #[cfg(test)]
