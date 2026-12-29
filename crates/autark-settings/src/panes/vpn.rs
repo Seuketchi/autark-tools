@@ -12,15 +12,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use autark_accounts::secrets;
+use autark_common::theme;
 use autark_vpn_helper::client::{
     self, Ask, Failure, Prompt, State, Update, VpnProxy, WireguardImport,
 };
 use autark_vpn_helper::wg_keys;
 use gtk::prelude::*;
 use gtk::{gio, glib};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::{privileged, ui};
+use super::network;
+use crate::ui::chain::{self, Chain, Leg, Node};
+use crate::ui::live;
+use crate::{icon, privileged, ui};
+
+/// The design's padlock, on 24 units.
+const LOCK: &str = "M6 11L18 11L18 21L6 21ZM8.5 11L8.5 8A3.5 3.5 0 0 1 15.5 8L15.5 11";
 
 struct Vpn {
     home: PathBuf,
@@ -33,7 +41,16 @@ struct Vpn {
     prompts: RefCell<HashMap<String, (Prompt, gtk::Window)>>,
     /// Whether the helper can be reached at all; without the bus, the switches can't do anything.
     reachable: Cell<bool>,
+    /// How the laptop is on the network, for the picture.
+    way: RefCell<Way>,
+    picture: chain::Picture,
+    /// What stands for the whole page while there is no profile.
+    empty: gtk::Overlay,
+    /// What only shows with a profile: the profiles, and the word about passwords.
+    listed: [gtk::Widget; 3],
     profiles: gtk::Box,
+    /// Shown while a login is saved.
+    saved: gtk::Box,
     logins: gtk::Box,
     status: gtk::Label,
     page: gtk::ScrolledWindow,
@@ -44,6 +61,14 @@ pub fn build() -> gtk::Widget {
         .map(PathBuf::from)
         .unwrap_or_default();
     let (page, vpn) = Vpn::new(home);
+    page.connect_map({
+        let vpn = Rc::downgrade(&vpn);
+        move |_| {
+            if let Some(vpn) = vpn.upgrade() {
+                glib::spawn_future_local(async move { vpn.find_way().await });
+            }
+        }
+    });
     glib::spawn_future_local(async move { vpn.start().await });
     page
 }
@@ -97,6 +122,200 @@ fn shown(state: Option<&(State, String)>, asking: bool) -> (bool, String) {
     (client::is_on(*state), said)
 }
 
+/// How the laptop is on the network: its name, its address, and the router it sends by.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Way {
+    name: String,
+    address: Option<String>,
+    /// The router's name: the Wi-Fi network's, else "Router". None without a way out.
+    router: Option<String>,
+    gateway: Option<String>,
+}
+
+/// The way out of this laptop: the first link networkctl tells of that has a default route. `list` is
+/// `networkctl list`, `status` what `networkctl status` says of one link.
+fn way_out(name: String, list: Option<&Value>, status: impl Fn(&str) -> Option<Value>) -> Way {
+    let out = list
+        .and_then(|list| list["Interfaces"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|link| link["Name"].as_str())
+        .filter(|&link| link != "lo")
+        .filter_map(status)
+        .find(|detail| network::router(detail).is_some());
+    let Some(detail) = out else {
+        return Way {
+            name,
+            ..Way::default()
+        };
+    };
+    Way {
+        name,
+        address: network::first_ipv4(&detail)
+            .and_then(|address| address.split('/').next().map(str::to_owned)),
+        router: Some(detail["SSID"].as_str().unwrap_or("Router").to_owned()),
+        gateway: network::router(&detail),
+    }
+}
+
+fn read_way(name: String) -> Way {
+    let list = network::json(&["networkctl", "--json=short", "list"]);
+    way_out(name, list.as_ref(), |link| {
+        network::json(&["networkctl", "--json=short", "status", link])
+    })
+}
+
+/// The tunnel the picture shows, with its state: the first that is up, else the first on its way. A state of None is
+/// one still asking for permission.
+fn pictured(
+    profiles: &[Entry],
+    states: &HashMap<String, (State, String)>,
+    asking: &HashSet<String>,
+) -> Option<(String, Option<State>)> {
+    let state = |entry: &Entry| states.get(&entry.name).map(|(state, _)| *state);
+    let up = profiles
+        .iter()
+        .find(|entry| state(entry) == Some(State::Connected))
+        .map(|entry| (entry.name.clone(), Some(State::Connected)));
+    up.or_else(|| {
+        profiles.iter().find_map(|entry| {
+            if asking.contains(&entry.name) {
+                return Some((entry.name.clone(), None));
+            }
+            let state = state(entry).filter(|state| client::is_on(*state))?;
+            Some((entry.name.clone(), Some(state)))
+        })
+    })
+}
+
+/// The picture: this laptop, its router, the tunnel if one is up or coming, and the internet.
+fn chain_of(way: &Way, tunnel: Option<(String, Option<State>)>) -> Chain {
+    let node = |name: &str, said: Option<String>, glyph, filled| Node {
+        name: name.to_owned(),
+        said,
+        glyph,
+        filled,
+    };
+    let mut nodes = vec![
+        node(&way.name, way.address.clone(), chain::LAPTOP, true),
+        node(
+            way.router.as_deref().unwrap_or("No network"),
+            way.gateway.clone(),
+            chain::ROUTER,
+            false,
+        ),
+    ];
+    let legs = match &tunnel {
+        None => vec![Leg::Plain, Leg::Plain],
+        Some((_, None)) => vec![Leg::Plain, Leg::Waiting, Leg::Unreached],
+        Some((_, Some(State::Connected))) => vec![Leg::Sealed, Leg::Sealed, Leg::Plain],
+        Some(_) => vec![Leg::Sealed, Leg::Waiting, Leg::Unreached],
+    };
+    if let Some((name, state)) = tunnel {
+        let up = state == Some(State::Connected);
+        let said = match state {
+            None => "Waiting for permission…",
+            Some(State::Connected) => "VPN",
+            Some(state) => client::label(state),
+        };
+        nodes.push(node(&name, Some(said.to_owned()), chain::SHIELD, up));
+    }
+    nodes.push(node("Internet", None, chain::GLOBE, false));
+    let legs = match way.router {
+        Some(_) => legs,
+        None => vec![Leg::Unreached; legs.len()],
+    };
+    Chain { nodes, legs }
+}
+
+/// A sign drawn before a row's words, or on a button.
+fn sign(glyph: &'static str, size: i32, wide: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(wide)
+        .content_height(size)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    theme::redraw_on_change(&area);
+    area.set_draw_func(move |_, cr, width, _| {
+        theme::set_source(cr, &theme::look().palette.text, 1.0);
+        cr.translate(f64::from(width - size) / 2.0, 0.0);
+        icon::stroke(cr, glyph, f64::from(size));
+    });
+    area
+}
+
+/// Three dots, for the button that holds a row's menu.
+fn dots() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(16)
+        .content_height(16)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    theme::redraw_on_change(&area);
+    area.set_draw_func(|_, cr, _, _| {
+        theme::set_source(cr, &theme::look().palette.text, 1.0);
+        for x in [3.0, 8.0, 13.0] {
+            cr.new_path();
+            cr.arc(x, 8.0, 1.5, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+    });
+    area
+}
+
+/// What the page shows while there is no profile: the shield in its rings, and the way to add one.
+fn empty_state(add: &gtk::Button) -> gtk::Overlay {
+    let frame = live::picture(live::SCENE);
+    let rings = gtk::DrawingArea::builder()
+        .content_width(116)
+        .content_height(116)
+        .halign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    theme::redraw_on_change(&rings);
+    rings.set_draw_func(|_, cr, width, height| {
+        let look = theme::look();
+        let (x, y) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+        cr.set_line_width(1.5);
+        for (radius, seen) in [(36.0, 0.7), (46.0, 0.45), (56.5, 0.28)] {
+            theme::set_source(cr, &look.palette.sys_blue, seen);
+            cr.new_path();
+            cr.arc(x, y, radius, 0.0, std::f64::consts::TAU);
+            let _ = cr.stroke();
+        }
+        live::bubble(cr, x, y, 28.0);
+        theme::set_source(cr, &look.palette.text, 1.0);
+        cr.translate(x - 14.0, y - 14.0);
+        cr.new_path();
+        icon::stroke(cr, chain::SHIELD, 28.0);
+    });
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    column.set_halign(gtk::Align::Center);
+    column.set_valign(gtk::Align::Center);
+    column.append(&rings);
+    for (class, text) in [
+        ("picture-title", "No profiles yet"),
+        (
+            "picture-line",
+            "Add one from the .ovpn or .conf file your provider gave you.",
+        ),
+    ] {
+        let label = gtk::Label::new(Some(text));
+        label.add_css_class(class);
+        label.set_wrap(true);
+        label.set_justify(gtk::Justification::Center);
+        column.append(&label);
+    }
+    add.set_halign(gtk::Align::Center);
+    add.add_css_class("suggested");
+    column.append(add);
+    frame.add_overlay(&column);
+    frame
+}
+
 /// A detail as the line under a name says it: "(the login was turned down)".
 fn why(detail: &str) -> String {
     format!("({})", detail.trim().trim_end_matches('.'))
@@ -106,16 +325,41 @@ impl Vpn {
     /// The pane, showing what's on disk; `start` has it follow the helper.
     fn new(home: PathBuf) -> (gtk::Widget, Rc<Vpn>) {
         let (page, column) = ui::page();
-        column.append(&ui::title(
-            "VPN",
-            Some(
-                "Your OpenVPN and WireGuard profiles. Connecting one asks for an administrator's password first.",
-            ),
-        ));
+        column.append(&ui::title("VPN", None));
         let status = ui::note("");
         status.add_css_class("error");
         status.set_wrap(true);
         status.set_visible(false);
+        let picture = chain::Picture::new();
+        let (profiles, logins) = (ui::group(), ui::group());
+        let listed = ui::section("Profiles", None, &profiles);
+        let saved = ui::section("Saved logins", None, &logins);
+        let asks = ui::note("Connecting a profile asks for an administrator's password first.");
+        let add = || {
+            let add = ui::button("Add profile…", |_| {});
+            add.set_widget_name("vpn:add");
+            add
+        };
+        let (beside, alone) = (add(), add());
+        // The design's button beside the heading.
+        listed
+            .first_child()
+            .and_downcast::<gtk::Box>()
+            .expect("a section's heading line")
+            .append(&beside);
+        let empty = empty_state(&alone);
+        let way = Way {
+            name: std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_default(),
+            ..Way::default()
+        };
+        column.append(&picture.frame);
+        column.append(&listed);
+        column.append(&saved);
+        column.append(&asks);
+        column.append(&empty);
+        ui::status_at_top(&column, &status);
         let vpn = Rc::new(Vpn {
             home,
             proxy: RefCell::default(),
@@ -123,20 +367,38 @@ impl Vpn {
             asking: RefCell::default(),
             prompts: RefCell::default(),
             reachable: Cell::new(false),
-            profiles: ui::group(),
-            logins: ui::group(),
-            status: status.clone(),
+            way: RefCell::new(way),
+            listed: [
+                picture.frame.clone().upcast(),
+                listed.upcast(),
+                asks.upcast(),
+            ],
+            picture,
+            empty,
+            profiles,
+            saved,
+            logins,
+            status,
             page: page.clone(),
         });
-        column.append(&ui::section("Profiles", None, &vpn.profiles));
-        ui::status_at_top(&column, &status);
-        column.append(&ui::section(
-            "Saved logins",
-            Some(&gtk::Label::new(Some("Kept in each profile's folder"))),
-            &vpn.logins,
-        ));
+        for add in [beside, alone] {
+            let weak = Rc::downgrade(&vpn);
+            add.connect_clicked(move |_| {
+                if let Some(vpn) = weak.upgrade() {
+                    vpn.choose();
+                }
+            });
+        }
         vpn.render();
         (page.upcast(), vpn)
+    }
+
+    async fn find_way(self: &Rc<Self>) {
+        let name = self.way.borrow().name.clone();
+        if let Ok(way) = gio::spawn_blocking(move || read_way(name)).await {
+            self.way.replace(way);
+            self.render();
+        }
     }
 
     async fn start(self: &Rc<Self>) {
@@ -222,7 +484,15 @@ impl Vpn {
             client::profiles(&self.home),
             client::wireguard_profiles(&self.home),
         );
-        let openvpn = profiles.iter().any(|profile| !profile.wireguard);
+        let none = profiles.is_empty();
+        self.empty.set_visible(none);
+        for part in &self.listed {
+            part.set_visible(!none);
+        }
+        self.saved
+            .set_visible(profiles.iter().any(|profile| profile.login_saved));
+        let tunnel = pictured(&profiles, &self.states.borrow(), &self.asking.borrow());
+        self.picture.show(chain_of(&self.way.borrow(), tunnel));
         ui::rebuild_keeping_focus(&[&self.profiles, &self.logins], || {
             ui::clear(&self.profiles);
             ui::clear(&self.logins);
@@ -248,121 +518,105 @@ impl Vpn {
                 switch.set_widget_name(&format!("vpn:{}", profile.name));
                 switch.set_sensitive(self.reachable.get());
                 ui::name(&switch, &format!("Connect {}", profile.name));
-                // A tunnel that's up keeps its name: the helper knows it by that, and the switch must still reach it.
-                let end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let actions: &[(&str, bool)] = if profile.wireguard {
-                    &[("Remove…", false)]
-                } else {
-                    &[("Rename…", true), ("Remove…", false)]
-                };
-                for &(label, rename) in actions {
-                    let (weak, name) = (Rc::downgrade(self), profile.name.clone());
-                    let wireguard = profile.wireguard;
-                    let button = ui::button(label, move |_| {
-                        if let Some(vpn) = weak.upgrade() {
-                            if rename {
-                                vpn.rename(&name);
-                            } else if wireguard {
-                                vpn.remove_wireguard(&name);
-                            } else {
-                                vpn.remove(&name);
-                            }
-                        }
-                    });
-                    ui::name(
-                        &button,
-                        &format!("{} {}", label.trim_end_matches('…'), profile.name),
-                    );
-                    let which = if rename { "rename" } else { "remove" };
-                    button.set_widget_name(&format!("{which}:{}", profile.name));
-                    button.set_sensitive(!on);
-                    end.append(&button);
-                }
+                let end = gtk::Box::new(gtk::Orientation::Horizontal, 16);
                 end.append(&switch);
-                self.profiles
-                    .append(&ui::row(&profile.name, Some(&said), &end));
-                if profile.wireguard {
+                end.append(&self.menu(profile, on));
+                self.profiles.append(&ui::item(
+                    &sign(chain::SHIELD, 20, 28),
+                    &profile.name,
+                    Some(&said),
+                    Some(end.upcast_ref()),
+                ));
+                if !profile.login_saved {
                     continue;
                 }
-
-                let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let save = ui::button("Save…", {
+                let forget = ui::button("Forget", {
                     let (weak, name) = (Rc::downgrade(self), profile.name.clone());
-                    move |_| {
-                        if let Some(vpn) = weak.upgrade() {
-                            vpn.save_login(&name);
-                        }
+                    move |button: &gtk::Button| {
+                        let (weak, name) = (weak.clone(), name.clone());
+                        privileged::confirm(
+                            button,
+                            &format!("Forget the login for {name}?"),
+                            "The saved name and password are removed. You're asked for them when you next connect.",
+                            "Forget",
+                            move || {
+                                if let Some(vpn) = weak.upgrade() {
+                                    let forgot = client::forget_login(&vpn.home, &name);
+                                    vpn.say(forgot.err());
+                                    vpn.render();
+                                }
+                            },
+                        );
                     }
                 });
-                save.set_widget_name(&format!("save:{}", profile.name));
-                ui::name(&save, &format!("Save a login for {}", profile.name));
-                buttons.append(&save);
-                if profile.login_saved {
-                    let forget = ui::button("Forget", {
-                        let (weak, name) = (Rc::downgrade(self), profile.name.clone());
-                        move |button: &gtk::Button| {
-                            let (weak, name) = (weak.clone(), name.clone());
-                            privileged::confirm(
-                                button,
-                                &format!("Forget the login for {name}?"),
-                                "The saved name and password are removed. You're asked for them when you next connect.",
-                                "Forget",
-                                move || {
-                                    if let Some(vpn) = weak.upgrade() {
-                                        let forgot = client::forget_login(&vpn.home, &name);
-                                        vpn.say(forgot.err());
-                                        vpn.render();
-                                    }
-                                },
-                            );
-                        }
-                    });
-                    forget.set_widget_name(&format!("forget:{}", profile.name));
-                    ui::name(&forget, &format!("Forget the login for {}", profile.name));
-                    buttons.append(&forget);
+                forget.add_css_class("danger");
+                forget.set_widget_name(&format!("forget:{}", profile.name));
+                ui::name(&forget, &format!("Forget the login for {}", profile.name));
+                self.logins.append(&ui::item(
+                    &sign(LOCK, 20, 28),
+                    &profile.name,
+                    Some("Saved"),
+                    Some(forget.upcast_ref()),
+                ));
+            }
+        });
+    }
+
+    /// The "⋯" at the end of a profile's row: what can be done to it besides connecting.
+    fn menu(self: &Rc<Self>, profile: &Entry, on: bool) -> gtk::MenuButton {
+        let menu = gtk::MenuButton::new();
+        menu.add_css_class("more");
+        menu.set_valign(gtk::Align::Center);
+        menu.set_child(Some(&dots()));
+        menu.set_widget_name(&format!("more:{}", profile.name));
+        ui::name(&menu, &format!("More for {}", profile.name));
+        let popover = gtk::Popover::new();
+        popover.add_css_class("menu");
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let actions: &[(&str, &str)] = if profile.wireguard {
+            &[("Remove…", "remove")]
+        } else {
+            &[
+                ("Rename…", "rename"),
+                ("Remove…", "remove"),
+                ("Save a login…", "save"),
+            ]
+        };
+        for &(label, which) in actions {
+            let (weak, name) = (Rc::downgrade(self), profile.name.clone());
+            let (wireguard, shut) = (profile.wireguard, popover.downgrade());
+            let button = ui::button(label, move |_| {
+                if let Some(popover) = shut.upgrade() {
+                    popover.popdown();
                 }
-                let note = if profile.login_saved {
-                    "Saved"
-                } else {
-                    "Asked each time"
+                let Some(vpn) = weak.upgrade() else {
+                    return;
                 };
-                self.logins
-                    .append(&ui::row(&profile.name, Some(note), &buttons));
-            }
-            if profiles.is_empty() {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-                ui::mark_row(&line);
-                line.append(&ui::note(
-                    "No profiles yet. Add one from the .ovpn or .conf file your provider gave you.",
-                ));
-                self.profiles.append(&line);
-            }
-            if !openvpn {
-                let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-                ui::mark_row(&line);
-                line.append(&ui::note(
-                    "A login can be saved once there's an OpenVPN profile.",
-                ));
-                self.logins.append(&line);
-            }
-            let add = ui::button("Add profile…", {
-                let weak = Rc::downgrade(self);
-                move |_| {
-                    if let Some(vpn) = weak.upgrade() {
-                        vpn.choose();
-                    }
+                match which {
+                    "rename" => vpn.rename(&name),
+                    "save" => vpn.save_login(&name),
+                    _ if wireguard => vpn.remove_wireguard(&name),
+                    _ => vpn.remove(&name),
                 }
             });
-            add.set_widget_name("vpn:add");
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            line.append(&ui::row_label(
-                "Import a .ovpn or WireGuard .conf file",
-                None,
-            ));
-            line.append(&add);
-            self.profiles.append(&line);
-        });
+            button.add_css_class("flat");
+            if let Some(words) = button.child().and_downcast::<gtk::Label>() {
+                words.set_xalign(0.0);
+            }
+            button.set_widget_name(&format!("{which}:{}", profile.name));
+            let about = match which {
+                "rename" => "Rename",
+                "save" => "Save a login for",
+                _ => "Remove",
+            };
+            ui::name(&button, &format!("{about} {}", profile.name));
+            // A tunnel that's up keeps its name: the helper knows it by that, and the switch must still reach it.
+            button.set_sensitive(which == "save" || !on);
+            column.append(&button);
+        }
+        popover.set_child(Some(&column));
+        menu.set_popover(Some(&popover));
+        menu
     }
 
     /// Connects or disconnects `name`, as its switch was flipped.
@@ -911,6 +1165,158 @@ mod tests {
         );
         // Nor is the key promised to be gone for good.
         assert!(body.contains("may remain"), "{body}");
+    }
+
+    fn way() -> Way {
+        Way {
+            name: "autark".into(),
+            address: Some("192.168.1.24".into()),
+            router: Some("Home 5G".into()),
+            gateway: Some("192.168.1.1".into()),
+        }
+    }
+
+    #[test]
+    fn the_way_out_is_the_link_with_a_default_route() {
+        let list = serde_json::json!({"Interfaces": [{"Name": "lo"}, {"Name": "enp3s0"}, {"Name": "wlan0"}]});
+        let status = |link: &str| {
+            Some(match link {
+                "wlan0" => serde_json::json!({
+                    "SSID": "Home 5G",
+                    "Addresses": [{"Family": 2, "AddressString": "192.168.1.24", "PrefixLength": 24}],
+                    "Routes": [{"Family": 2, "DestinationPrefixLength": 0, "Gateway": [192, 168, 1, 1]}],
+                }),
+                _ => serde_json::json!({}),
+            })
+        };
+        assert_eq!(way_out("autark".into(), Some(&list), status), way());
+        let nowhere = Way {
+            name: "autark".into(),
+            ..Way::default()
+        };
+        assert_eq!(way_out("autark".into(), None, status), nowhere);
+    }
+
+    #[test]
+    fn the_picture_follows_the_tunnel() {
+        let drawn = |way: &Way, state: Option<Option<State>>| {
+            let chain = chain_of(way, state.map(|state| ("office".to_owned(), state)));
+            let tunnel = chain
+                .nodes
+                .iter()
+                .find(|node| node.glyph == chain::SHIELD)
+                .map(|node| (node.said.clone().unwrap_or_default(), node.filled));
+            (chain.nodes.len(), tunnel, chain.legs)
+        };
+        let shield = |said: &str, filled| Some((said.to_owned(), filled));
+        use Leg::{Plain, Sealed, Unreached, Waiting};
+        assert_eq!(drawn(&way(), None), (3, None, vec![Plain, Plain]));
+        assert_eq!(
+            drawn(&way(), Some(None)),
+            (
+                4,
+                shield("Waiting for permission…", false),
+                vec![Plain, Waiting, Unreached]
+            )
+        );
+        assert_eq!(
+            drawn(&way(), Some(Some(State::Connecting))),
+            (
+                4,
+                shield("Connecting…", false),
+                vec![Sealed, Waiting, Unreached]
+            )
+        );
+        assert_eq!(
+            drawn(&way(), Some(Some(State::Connected))),
+            (4, shield("VPN", true), vec![Sealed, Sealed, Plain])
+        );
+        let nowhere = Way::default();
+        assert_eq!(chain_of(&nowhere, None).nodes[1].name, "No network");
+        assert_eq!(drawn(&nowhere, None), (3, None, vec![Unreached, Unreached]));
+    }
+
+    #[test]
+    fn the_picture_shows_a_tunnel_that_is_up_before_one_on_its_way() {
+        let listed = entries(Vec::new(), vec!["a".to_owned(), "b".to_owned()]);
+        let states = |all: &[(&str, State)]| {
+            all.iter()
+                .map(|&(name, state)| (name.to_owned(), (state, String::new())))
+                .collect::<HashMap<_, _>>()
+        };
+        let none = HashSet::new();
+        let both = states(&[("a", State::Connecting), ("b", State::Connected)]);
+        assert_eq!(
+            pictured(&listed, &both, &none),
+            Some(("b".to_owned(), Some(State::Connected)))
+        );
+        let asked = HashSet::from(["a".to_owned()]);
+        assert_eq!(
+            pictured(&listed, &states(&[]), &asked),
+            Some(("a".to_owned(), None))
+        );
+        let off = states(&[("a", State::Disconnected)]);
+        assert_eq!(pictured(&listed, &off, &none), None);
+    }
+
+    /// A HOME of its own with these OpenVPN profiles, each with a saved login or not.
+    fn home_with(test: &str, profiles: &[(&str, bool)]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("vpn-page-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for &(name, saved) in profiles {
+            let folder = home.join(".config/openvpn").join(name);
+            std::fs::create_dir_all(&folder).expect("the profile's folder");
+            std::fs::write(folder.join(format!("{name}.ovpn")), "client\n").expect("the profile");
+            if saved {
+                std::fs::write(folder.join("auth"), "me\nnot-a-password\n").expect("the login");
+            }
+        }
+        home
+    }
+
+    fn find(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+        if widget.widget_name() == name {
+            return Some(widget.clone());
+        }
+        std::iter::successors(widget.first_child(), gtk::Widget::next_sibling)
+            .find_map(|child| find(&child, name))
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_profiles_menu_holds_what_can_be_done_to_it() {
+        gtk::init().expect("a display");
+        let home = home_with("menu", &[("lab", false), ("office", true)]);
+        let (page, vpn) = Vpn::new(home.clone());
+        let usable = |name: &str| find(&page, name).map(|widget| widget.get_sensitive());
+        for name in ["rename:office", "remove:office", "save:office", "save:lab"] {
+            assert_eq!(usable(name), Some(true), "{name}");
+        }
+        // Only a saved login is listed to be forgotten.
+        assert!(find(&page, "forget:office").is_some());
+        assert!(find(&page, "forget:lab").is_none());
+        assert!(vpn.saved.get_visible() && !vpn.empty.get_visible());
+        vpn.heard(Update::One {
+            name: "office".into(),
+            state: State::Connected,
+            detail: String::new(),
+        });
+        let usable = |name: &str| find(&page, name).map(|widget| widget.get_sensitive());
+        assert_eq!(usable("rename:office"), Some(false));
+        assert_eq!(usable("remove:office"), Some(false));
+        assert_eq!(usable("save:office"), Some(true));
+        assert_eq!(usable("rename:lab"), Some(true));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn with_no_profile_the_page_asks_for_one() {
+        gtk::init().expect("a display");
+        let (_page, vpn) = Vpn::new(home_with("empty", &[]));
+        assert!(vpn.empty.get_visible());
+        assert!(!vpn.saved.get_visible());
+        assert!(vpn.listed.iter().all(|part| !part.get_visible()));
     }
 
     #[test]

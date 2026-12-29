@@ -1,1 +1,26 @@
 /* The VPN page's own style. */
+
+/* The "⋯" at the end of a profile's row, and its menu. */
+window.settings menubutton.more > button {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 6px;
+  background-color: @control;
+}
+
+window.settings menubutton.more > button:hover {
+  background-color: @control_hover;
+}
+
+window.settings menubutton.more popover button.small.flat {
+  background-color: transparent;
+}
+
+window.settings menubutton.more popover button.small.flat:hover {
+  background-color: @control;
+}
+
+/* The empty page's words, on its picture. */
+.picture-title { color: @on_picture; font-size: 19px; font-weight: 600; }
+.picture-line { color: @on_picture; }

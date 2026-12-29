@@ -98,6 +98,8 @@ fn search_finds_a_row_for_every_name() {
         "Rotation",
         // UPower: the battery.
         "Battery health",
+        // A saved VPN login: its section is there with one.
+        "Saved logins",
     ];
     for label in NEEDS_A_SERVICE {
         assert!(

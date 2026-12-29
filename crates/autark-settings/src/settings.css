@@ -699,3 +699,7 @@ window.settings.frost.app-pane .config-problems {
 .picture-veil { background-color: @veil; }
 .picture.off { background-color: @control; }
 .picture.off .wall, .picture.off .picture-veil { opacity: 0; }
+
+/* The words under a disc of the way traffic goes (ui/chain.rs). */
+.chain-name { color: @on_picture; font-size: 13px; font-weight: 600; }
+.chain-said { color: @on_picture; font-size: 11px; }

@@ -141,7 +141,7 @@ fn status_word<'a>(kind: Option<&str>, operational: &'a str) -> &'a str {
 }
 
 /// The gateway of the link's IPv4 default route, which needn't be whoever handed out the address (the DHCP server).
-fn router(detail: &Value) -> Option<String> {
+pub(super) fn router(detail: &Value) -> Option<String> {
     detail["Routes"]
         .as_array()?
         .iter()
@@ -229,7 +229,7 @@ fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
 }
 
 /// The first IPv4 address with its prefix.
-fn first_ipv4(detail: &Value) -> Option<String> {
+pub(super) fn first_ipv4(detail: &Value) -> Option<String> {
     let addresses = detail["Addresses"].as_array()?;
     let address = addresses.iter().find(|address| address["Family"] == 2)?;
     Some(format!(
@@ -720,7 +720,7 @@ fn text(command: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-fn json(command: &[&str]) -> Option<Value> {
+pub(super) fn json(command: &[&str]) -> Option<Value> {
     serde_json::from_str(&text(command)).ok()
 }
 

@@ -5,12 +5,19 @@ use super::super::Names;
 pub const NAMES: Names = Names {
     rows: &[
         ("VPN", &[]),
-        ("OpenVPN", &[]),
-        ("Add profile", &[]),
+        (
+            "Add profile",
+            &["import", "Import a .ovpn or WireGuard .conf file"],
+        ),
         ("Saved logins", &[]),
-        ("Import a .ovpn or WireGuard .conf file", &[]),
     ],
-    also: &["WireGuard", "wg", "Add a VPN profile", "Saved VPN login"],
+    also: &[
+        "OpenVPN",
+        "WireGuard",
+        "wg",
+        "Add a VPN profile",
+        "Saved VPN login",
+    ],
     kept: Some("client::follow never ends and the page is built from what it hears"),
     ..Names::NONE
 };

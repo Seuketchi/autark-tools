@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+pub mod chain;
 mod clamp;
 mod kit;
 pub mod live;
