@@ -7,7 +7,7 @@
 }
 
 .storage-free { font-size: 24px; font-weight: 700; color: @text; }
-.storage-free.full { color: @heat; }
+.storage-free.full { color: @danger; }
 .storage-used, .storage-bytes { font-size: 13px; color: @text; }
 .storage-part { font-size: 12px; font-weight: 600; color: @text; }
 

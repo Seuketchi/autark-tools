@@ -28,7 +28,7 @@ const MARKS: [(&str, &str); 5] = [
 
 /// Rules left out: pictures in the accent as the design draws them, each with its name in text beside it, and text
 /// whose ground is no colour of the look.
-const LEFT_OUT: [(&str, &str); 14] = [
+const LEFT_OUT: [(&str, &str); 15] = [
     ("autark-files/src/files.css", " .folder-icon"),
     ("autark-files/src/files.css", " .page-icon"),
     ("autark-files/src/files.css", " .glyph"),
@@ -45,6 +45,8 @@ const LEFT_OUT: [(&str, &str); 14] = [
     // White straight on the lock screen's blurred, dimmed wallpaper.
     ("autark-lock/src/lock.css", "window.lock-window.frost"),
     ("autark-lock/src/lock.css", ".frost .hint"),
+    // The part names on the drawn laptop's screen, which is dark in every look.
+    ("autark-settings/src/css/hardware.css", ".hardware-part"),
 ];
 
 fn listed(list: &[(&str, &str)], file: &str, selector: &str) -> bool {
