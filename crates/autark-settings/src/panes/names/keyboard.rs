@@ -11,8 +11,20 @@ pub const NAMES: Names = Names {
         ("Key repeat rate", &[]),
         ("Delay until repeat", &[]),
         ("Caps Lock key", &[]),
+        ("Keyboard backlight", &["Backlight"]),
+        ("Effect", &["Light effect"]),
+        ("Wave direction", &[]),
+        ("Same colour for all zones", &[]),
+        ("Speed", &[]),
+        ("Not allowed yet", &[]),
     ],
-    also: &["Keyboard layouts", "Keyboard light", "Keyboard backlight"],
+    // The light's "Brightness" and "Colours" are here: those rows are Display's and the Terminal's.
+    also: &[
+        "Keyboard layouts",
+        "Keyboard light",
+        "Brightness",
+        "Colours",
+    ],
     own_doors: true,
     ..Names::NONE
 };

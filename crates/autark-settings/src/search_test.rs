@@ -102,6 +102,15 @@ fn search_finds_a_row_for_every_name() {
         "Performance mode",
         "Fan mode",
         "Cooler boost",
+        // The keyboard's light, on a laptop that has one.
+        "Keyboard backlight",
+        "Effect",
+        "Wave direction",
+        "Colours",
+        "Same colour for all zones",
+        "Speed",
+        "Brightness",
+        "Not allowed yet",
         // A saved VPN login: its section is there with one.
         "Saved logins",
     ];

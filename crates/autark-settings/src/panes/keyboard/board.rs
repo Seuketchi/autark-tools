@@ -1,12 +1,14 @@
 //! The keyboard as a picture: its keys, the light behind them and the keys of a shortcut lit.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use autark_common::theme;
+use autark_common::{motion, theme};
+use autark_hw::kbd_light::{Effect, Setting};
 use gtk::prelude::*;
 use gtk::{cairo, gdk};
 
+use super::light::{self, Shine};
 use crate::ui::{self, live};
 
 /// The keys' own size, inside their case.
@@ -170,6 +172,9 @@ pub(in crate::panes) fn lit(caps: &[String]) -> Vec<usize> {
 #[derive(Default)]
 struct State {
     lit: Vec<usize>,
+    /// What the light is set to, and how far into its round the picture is.
+    light: Option<Setting>,
+    seconds: f64,
 }
 
 /// The picture with the keyboard on it.
@@ -178,6 +183,7 @@ pub(in crate::panes) struct Board {
     pub frame: gtk::Overlay,
     area: gtk::DrawingArea,
     state: Rc<RefCell<State>>,
+    drive: motion::Drive,
 }
 
 impl Board {
@@ -195,7 +201,35 @@ impl Board {
         });
         theme::redraw_on_change(&area);
         frame.add_overlay(&area);
-        Self { frame, area, state }
+        let drive = motion::Drive::default();
+        area.connect_map({
+            let (state, drive) = (state.clone(), drive.clone());
+            move |area| play(area, &state, &drive)
+        });
+        area.connect_unmap({
+            let drive = drive.clone();
+            move |_| drive.stop()
+        });
+        Self {
+            frame,
+            area,
+            state,
+            drive,
+        }
+    }
+
+    /// Shows the light as `setting` has it, its effect moving while the page is open and motion is on.
+    pub fn light(&self, setting: Option<Setting>) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.light = setting;
+            state.seconds = 0.0;
+        }
+        self.drive.stop();
+        if self.area.is_mapped() {
+            play(&self.area, &self.state, &self.drive);
+        }
+        self.area.queue_draw();
     }
 
     /// Lights the keys of a shortcut, or none.
@@ -203,6 +237,32 @@ impl Board {
         self.state.borrow_mut().lit = lit(caps);
         self.area.queue_draw();
     }
+}
+
+/// Runs the effect's frames, if it moves.
+fn play(area: &gtk::DrawingArea, state: &Rc<RefCell<State>>, drive: &motion::Drive) {
+    let moves = state.borrow().light.is_some_and(|light| {
+        matches!(
+            light.effect,
+            Effect::Breathing | Effect::ColorCycle | Effect::Wave
+        )
+    });
+    if !moves || !motion::enabled() {
+        return;
+    }
+    let (state, weak, began) = (state.clone(), area.downgrade(), Cell::new(None));
+    drive.start(area, move |now| {
+        if !motion::enabled() {
+            return false;
+        }
+        let first = began.get().unwrap_or(now);
+        began.set(Some(first));
+        state.borrow_mut().seconds = (now - first) as f64 / 1e6;
+        if let Some(area) = weak.upgrade() {
+            area.queue_draw();
+        }
+        true
+    });
 }
 
 fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
@@ -255,6 +315,58 @@ fn write(cr: &cairo::Context, words: &str, key: &Key, bold: bool) {
     let _ = cr.show_text(words);
 }
 
+fn part(value: u8) -> f64 {
+    f64::from(value) / 255.0
+}
+
+/// The light spilling out under the case, each zone's below it.
+fn halo(cr: &cairo::Context, width: f64, height: f64, shine: &Shine) {
+    for (at, zone) in shine.zones.iter().enumerate() {
+        let (x, y) = (width * (2.0 * at as f64 + 1.0) / 8.0, height - 14.0);
+        let spill = cairo::RadialGradient::new(x, y, 0.0, x, y, 84.0);
+        let (r, g, b) = (part(zone.0), part(zone.1), part(zone.2));
+        spill.add_color_stop_rgba(0.0, r, g, b, shine.strength);
+        spill.add_color_stop_rgba(0.45, r, g, b, shine.strength * 0.6);
+        spill.add_color_stop_rgba(1.0, r, g, b, 0.0);
+        let _ = cr.set_source(&spill);
+        cr.rectangle(x - 84.0, y - 84.0, 168.0, 168.0);
+        let _ = cr.fill();
+    }
+}
+
+/// The light between the keys: the four zones left to right, dying away into the edge of the case.
+fn under(cr: &cairo::Context, width: f64, height: f64, shine: &Shine) {
+    let across = cairo::LinearGradient::new(0.0, 0.0, width, 0.0);
+    for (at, zone) in shine.zones.iter().enumerate() {
+        let start = at as f64 / 4.0;
+        for offset in [start + 0.04, start + 0.21] {
+            across.add_color_stop_rgba(
+                offset,
+                part(zone.0),
+                part(zone.1),
+                part(zone.2),
+                shine.strength,
+            );
+        }
+    }
+    rounded(cr, 4.0, 4.0, width - 8.0, height - 8.0, 9.0);
+    let _ = cr.set_source(&across);
+    let _ = cr.fill();
+    for (inset, alpha) in [(5.0, 0.55), (7.0, 0.3), (9.0, 0.15)] {
+        rounded(
+            cr,
+            inset,
+            inset,
+            width - 2.0 * inset,
+            height - 2.0 * inset,
+            8.0,
+        );
+        cr.set_source_rgba(CASE.0, CASE.1, CASE.2, alpha);
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+    }
+}
+
 fn draw(cr: &cairo::Context, width: f64, height: f64, state: &State, faint: bool) {
     let (left, top, right, bottom) = EDGE;
     let (case_w, case_h) = (SIZE.0 + left + right, SIZE.1 + top + bottom);
@@ -265,9 +377,19 @@ fn draw(cr: &cairo::Context, width: f64, height: f64, state: &State, faint: bool
         (height - case_h * scale) / 2.0,
     );
     cr.scale(scale, scale);
+    let shine = state
+        .light
+        .and_then(|setting| light::shine(&setting, state.seconds));
+    if let Some(shine) = &shine {
+        halo(cr, case_w, case_h, shine);
+    }
     rounded(cr, 0.0, 0.0, case_w, case_h, 12.0);
     paint(cr, CASE);
     let _ = cr.fill();
+    if let Some(shine) = &shine {
+        under(cr, case_w, case_h, shine);
+    }
+    let faint = faint && shine.is_none();
     cr.translate(left, top);
     let glow = glow();
     for (at, key) in keys().iter().enumerate() {

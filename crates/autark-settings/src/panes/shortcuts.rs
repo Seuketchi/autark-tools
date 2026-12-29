@@ -413,6 +413,8 @@ impl Shortcuts {
             move |button| page.add_custom(button.root().and_downcast::<gtk::Window>().as_ref())
         });
         ui::name(&add, "Add a shortcut that runs a command");
+        add.set_valign(gtk::Align::Center);
+        search.set_valign(gtk::Align::Center);
         bar.append(&add);
         bar
     }

@@ -1,1 +1,16 @@
 /* The Keyboard page's own style. */
+
+/* The four zones' colours, side by side. */
+window.settings .zones button {
+  min-width: 34px;
+  min-height: 22px;
+  padding: 0;
+  border: 1px solid @track;
+  border-radius: 6px;
+}
+
+window.settings .zones button colorswatch {
+  min-width: 34px;
+  min-height: 22px;
+  border-radius: 5px;
+}

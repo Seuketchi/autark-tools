@@ -2,11 +2,17 @@
 //! them). All of it is Wayfire's, set live over its IPC and kept in `wayfire.ini`.
 
 pub(super) mod board;
+mod light;
 
+use std::path::Path;
 use std::rc::Rc;
 
+use autark_hw::controls;
+use autark_hw::kbd_light::{self, Hidraw, Setting};
+use gtk::gio;
 use gtk::prelude::*;
 
+use self::board::Board;
 use super::shortcuts::dialog;
 use crate::wayfire::{self, Ini};
 use crate::{privileged, ui};
@@ -29,6 +35,10 @@ struct Keyboard {
 }
 
 pub fn build() -> gtk::Widget {
+    make(Path::new("/sys"), Path::new("/dev"))
+}
+
+fn make(sys: &Path, dev: &Path) -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Keyboard", None));
     let status = ui::note("");
@@ -47,6 +57,15 @@ pub fn build() -> gtk::Widget {
             .unwrap_or_else(|| default.to_owned())
     };
 
+    let board = Board::new(false);
+    column.append(&board.frame);
+    let report: Rc<dyn Fn(Result<(), String>)> = Rc::new({
+        let keyboard = keyboard.clone();
+        move |result| keyboard.report(result)
+    });
+    if let Some(card) = light_card(sys, dev, &board, report) {
+        column.append(&ui::section("Keyboard light", None, &card));
+    }
     column.append(&doors());
 
     let typing = ui::group();
@@ -102,6 +121,111 @@ pub fn build() -> gtk::Widget {
     keyboard.show_layouts();
     ui::status_at_top(&column, &keyboard.status);
     page.upcast()
+}
+
+/// The keyboard's light, as far as this laptop has one: its backlight's steps, and the four zones of its controller.
+/// Draws what is set on `board`; showing it sends nothing.
+fn light_card(
+    sys: &Path,
+    dev: &Path,
+    board: &Board,
+    report: Rc<dyn Fn(Result<(), String>)>,
+) -> Option<gtk::Box> {
+    let led = controls::detect(sys)
+        .lights
+        .into_iter()
+        .find(|led| led.name.ends_with("kbd_backlight"));
+    let node = kbd_light::find(sys, dev);
+    if led.is_none() && node.is_none() {
+        return None;
+    }
+    let card = ui::group();
+    let saved = kbd_light::config_path().and_then(|file| kbd_light::load(&file));
+    // A plain backlight is drawn as white under every key, as bright as its step.
+    let white = |step: u32, max: u32| Setting {
+        brightness: (step * 100 / max.max(1)) as u8,
+        ..Setting::default()
+    };
+    if let Some(led) = led {
+        let now =
+            std::fs::read_to_string(sys.join("class/leds").join(&led.name).join("brightness"))
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(0);
+        let levels = light::levels(led.max);
+        let options: Vec<(&str, &str)> = levels
+            .iter()
+            .map(|(value, word)| (value.as_str(), word.as_str()))
+            .collect();
+        let own_picture = node.is_none();
+        if own_picture {
+            board.light(Some(white(now, led.max)));
+        }
+        let steps = ui::segmented(&options, &light::nearest(&levels, now), {
+            let (board, report) = (board.clone(), report.clone());
+            move |value| {
+                let Ok(value) = value.parse::<u32>() else {
+                    return;
+                };
+                let result = set_led(&led.name, value);
+                if result.is_ok() && own_picture {
+                    board.light(Some(white(value, led.max)));
+                }
+                report(result);
+            }
+        });
+        card.append(&ui::row("Keyboard backlight", None, &steps));
+    }
+    let Some(node) = node else {
+        return Some(card);
+    };
+    // Looking sends nothing; it only says whether the udev rule has let this user in.
+    if !controls::writable(&node) {
+        card.append(&ui::row(
+            "Not allowed yet",
+            Some(
+                "Your account can’t reach the keyboard’s controller. ./install.sh --root in autark-tools installs the permission.",
+            ),
+            &gtk::Box::default(),
+        ));
+        return Some(card);
+    }
+    board.light(Some(saved.unwrap_or_default()));
+    let (board, sys, dev) = (board.clone(), sys.to_owned(), dev.to_owned());
+    light::rows(&card, saved, move |setting| {
+        // The controller is looked for at each pick, as its number can move while the page is open.
+        let result = light::set_keyboard(
+            kbd_light::find(&sys, &dev),
+            Hidraw::open,
+            kbd_light::config_path().as_deref(),
+            setting,
+        );
+        if result.is_ok() {
+            board.light(Some(*setting));
+        }
+        report(result);
+    });
+    Some(card)
+}
+
+/// Sets a LED through logind, which lets the person at the keyboard do it without root.
+fn set_led(name: &str, value: u32) -> Result<(), String> {
+    gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE)
+        .and_then(|bus| {
+            bus.call_sync(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1/session/auto",
+                "org.freedesktop.login1.Session",
+                "SetBrightness",
+                Some(&("leds", name, value).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+                gio::Cancellable::NONE,
+            )
+        })
+        .map(|_| ())
+        .map_err(|error| format!("Couldn’t set the keyboard backlight: {}", error.message()))
 }
 
 /// The ways to the pages under this one.
@@ -472,5 +596,120 @@ mod tests {
             ]
         );
         assert_eq!(layouts_of("us", ""), [("us".to_owned(), String::new())]);
+    }
+    /// A fake laptop's /sys and /dev: a keyboard LED, the light's controller, or neither.
+    fn laptop(name: &str, led: bool, node: Option<u32>) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("autark-keyboard-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put("sys/class/leds/.keep", "");
+        put("dev/.keep", "");
+        if led {
+            put("sys/class/leds/platform::kbd_backlight/brightness", "2\n");
+            put(
+                "sys/class/leds/platform::kbd_backlight/max_brightness",
+                "3\n",
+            );
+        }
+        if let Some(mode) = node {
+            put(
+                "sys/class/hidraw/hidraw0/device/uevent",
+                "HID_ID=0003:00001462:00001601\n",
+            );
+            put("dev/hidraw0", "");
+            std::fs::set_permissions(
+                root.join("dev/hidraw0"),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+        }
+        root
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_light_s_rows_are_what_the_laptop_has() {
+        use crate::ui::tests::settle;
+        gtk::init().expect("a display");
+        crate::load_css();
+        let shown = |root: &Path| {
+            let page = make(&root.join("sys"), &root.join("dev"));
+            let window = gtk::Window::new();
+            window.set_default_size(720, 900);
+            window.add_css_class("settings");
+            window.set_child(Some(&page));
+            window.present();
+            settle(300);
+            (window, page)
+        };
+        type Case<'a> = (&'a str, bool, Option<u32>, &'a [&'a str], &'a [&'a str]);
+        let cases: [Case; 4] = [
+            (
+                "none",
+                false,
+                None,
+                &["Typing"],
+                &["Keyboard light", "Effect"],
+            ),
+            (
+                "led",
+                true,
+                None,
+                &["Keyboard light", "Keyboard backlight"],
+                &["Effect"],
+            ),
+            (
+                "refused",
+                false,
+                Some(0o400),
+                &["Not allowed yet"],
+                &["Effect"],
+            ),
+            (
+                "controller",
+                false,
+                Some(0o600),
+                &["Effect", "Brightness"],
+                &["Keyboard backlight"],
+            ),
+        ];
+        for (name, led, node, there, absent) in cases {
+            let root = laptop(name, led, node);
+            let (window, page) = shown(&root);
+            let said = words(&page);
+            for text in there {
+                assert!(
+                    said.iter().any(|said| said == text),
+                    "{name}: {text} in {said:?}"
+                );
+            }
+            for text in absent {
+                assert!(!said.iter().any(|said| said == text), "{name}: {text}");
+            }
+            window.close();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    fn words(root: &gtk::Widget) -> Vec<String> {
+        let mut found = Vec::new();
+        if !root.is_visible() {
+            return found;
+        }
+        if let Some(label) = root.downcast_ref::<gtk::Label>() {
+            found.push(label.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(words(&widget));
+            child = widget.next_sibling();
+        }
+        found
     }
 }
