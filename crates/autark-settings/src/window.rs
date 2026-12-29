@@ -20,8 +20,15 @@ pub struct Shell {
     browse: gtk::Box,
     results: gtk::Box,
     pages: gtk::Stack,
-    /// The open pane's name over its sheet, under Frost.
+    /// The line over the sheet: the way back from a sub-page, and the open page's name.
+    head: gtk::Box,
+    /// Where the way back stands.
+    back: gtk::Box,
+    /// The open page's name, over the sheet.
     heading: gtk::Label,
+    sheet: gtk::Box,
+    /// What the open page is about, for one that shows one of several things (a person).
+    argument: RefCell<Option<String>>,
     /// Config files with a mistake in them, over the open pane.
     problems: gtk::Label,
     search: gtk::SearchEntry,
@@ -38,8 +45,7 @@ const FLASH: Duration = Duration::from_millis(1600);
 /// rows' own background, and installed once for the display.
 const FLASH_CSS: &str =
     "window.settings .search-flash.search-flash { background-color: alpha(@accent, 0.22); }
-window.settings .search-flash { transition: background-color 400ms ease-out; }
-window.settings .nav-heading { font-weight: 600; letter-spacing: 0.02em; }";
+window.settings .search-flash { transition: background-color 400ms ease-out; }";
 
 fn install_flash_css() {
     thread_local! {
@@ -102,20 +108,11 @@ impl Shell {
         let browse = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let mut nav = Vec::new();
         let mut tiles: Vec<gtk::DrawingArea> = Vec::new();
-        for (index, pane) in PANES.iter().enumerate() {
-            if let Some(group) = pane.group {
-                let heading = gtk::Label::builder()
-                    .label(group)
-                    .xalign(0.0)
-                    .margin_start(10)
-                    .margin_top(if index == 0 { 4 } else { 14 })
-                    .margin_bottom(2)
-                    .build();
-                heading.add_css_class("note");
-                heading.add_css_class("nav-heading");
-                browse.append(&heading);
-            }
+        for pane in PANES.iter().filter(|pane| pane.parent.is_none()) {
             let (button, tile) = nav_button(pane);
+            if pane.gap {
+                button.set_margin_top(8);
+            }
             tiles.push(tile);
             browse.append(&button);
             nav.push((pane.id, button));
@@ -160,12 +157,19 @@ impl Shell {
         open.set_overflow(gtk::Overflow::Hidden);
         open.append(&problems);
         open.append(&pages);
-        // Frost's name of the open pane, on the glass over its sheet; Linen shows the pane's own title.
+        // The line over the sheet (`dress`): Frost's name of the open page on the glass, and, in either look, the way
+        // back from a sub-page. Linen otherwise shows the page's own title.
+        let back = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        back.set_visible(false);
         let heading = gtk::Label::builder().xalign(0.0).build();
         heading.add_css_class("pane-title");
         heading.add_css_class("pane-head");
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        head.add_css_class("head-row");
+        head.append(&back);
+        head.append(&heading);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        column.append(&heading);
+        column.append(&head);
         column.append(&open);
         let main = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         main.append(&side);
@@ -184,10 +188,9 @@ impl Shell {
         over.add_overlay(&controls);
         window.set_child(Some(&over));
         let restyle = {
-            let (heading, pages) = (heading.clone(), pages.clone());
+            let (head, sheet, pages) = (head.clone(), open.clone(), pages.clone());
             move |look: &Look| {
-                heading.set_visible(is_frost(look));
-                show_titles(pages.upcast_ref(), !is_frost(look));
+                dress(&head, &sheet, &pages, is_frost(look));
                 dots_gap.set_visible(look.theme.dots());
                 let (top, start, end) = controls_margins(look.theme.dots());
                 controls.set_margin_top(top);
@@ -211,7 +214,11 @@ impl Shell {
             browse,
             results,
             pages,
+            head,
+            back,
             heading,
+            sheet: open,
+            argument: RefCell::new(None),
             problems,
             search,
             side: side_list,
@@ -246,6 +253,25 @@ impl Shell {
             }
         });
         shell.window.add_action(&open);
+        // `win.open-with` opens a page about one of several things: (`person`, a login name).
+        let open = gio::SimpleAction::new(
+            "open-with",
+            Some(&<(String, String)>::static_variant_type()),
+        );
+        open.connect_activate({
+            let shell = Rc::downgrade(&shell);
+            move |_, asked| {
+                if let (Some(shell), Some((id, argument))) = (
+                    shell.upgrade(),
+                    asked.and_then(|asked| asked.get::<(String, String)>()),
+                ) {
+                    shell.open(&id, Some(&argument));
+                }
+            }
+        });
+        shell.window.add_action(&open);
+        // Typing anywhere in the window searches, without the field having the focus.
+        shell.search.set_key_capture_widget(Some(&shell.window));
         for (id, button) in &shell.nav {
             let (shell, id) = (Rc::downgrade(&shell), *id);
             button.connect_clicked(move |_| {
@@ -305,29 +331,45 @@ impl Shell {
         self.problems.set_label(&problems.join("\n"));
     }
 
-    /// Opens a pane, built afresh when it comes from another pane (S22): what was changed elsewhere meanwhile
-    /// (another pane, the keys, a file by hand) shows, and a service that was down when it first opened is tried
-    /// again. Saves still waiting are put through first, so the new page reads them.
+    /// Opens a page, built afresh when it comes from another (S22): what was changed elsewhere meanwhile (another
+    /// page, the keys, a file by hand) shows, and a service that was down when it first opened is tried again. Saves
+    /// still waiting are put through first, so the new page reads them.
     pub fn show(&self, id: &str) {
-        self.open(id);
+        self.open(id, None);
     }
 
-    /// Opens a search result: its pane, scrolled to the row it names, which flashes.
+    /// Opens a page as the command line asks for it: at the row `second` names, or, for a person's page, about them.
+    pub fn show_at(&self, id: &str, second: Option<&str>) {
+        let person = panes::resolve(id).is_some_and(|pane| pane.id == "person");
+        let (argument, row) = if person {
+            (second, None)
+        } else {
+            (None, second)
+        };
+        if let Some(page) = self.open(id, argument)
+            && let Some(row) = row
+        {
+            bring_up_row(&page, row);
+        }
+    }
+
+    /// Opens a search result: its page, scrolled to the row it names, which flashes.
     fn show_hit(&self, hit: &Hit) {
-        if let Some(page) = self.open(hit.pane)
+        if let Some(page) = self.open(hit.pane, None)
             && let Some(row) = hit.row
         {
             bring_up_row(&page, row);
         }
     }
 
-    fn open(&self, id: &str) -> Option<gtk::Widget> {
-        let pane = panes::find(id)?;
+    fn open(&self, id: &str, argument: Option<&str>) -> Option<gtk::Widget> {
+        let pane = panes::resolve(id)?;
         self.check_files();
         let open_now = self
             .pages
             .visible_child_name()
-            .is_some_and(|name| name == pane.id);
+            .is_some_and(|name| name == pane.id)
+            && self.argument.borrow().as_deref() == argument;
         if !open_now {
             ui::flush_pending();
             if panes::rebuilds_on_show(pane.id)
@@ -336,17 +378,41 @@ impl Shell {
                 self.pages.remove(&old);
             }
         }
+        *self.argument.borrow_mut() = argument.map(str::to_owned);
         if self.pages.child_by_name(pane.id).is_none() {
-            let page = panes::build(pane.id);
-            show_titles(&page, !is_frost(&theme::look()));
+            let page = panes::build_with(pane.id, argument);
+            add_doors(&page, pane);
             self.pages.add_named(&page, Some(pane.id));
         }
-        self.heading.set_label(pane.label);
+        let page = self.pages.child_by_name(pane.id)?;
+        // A page about something is called what it calls itself; any other, by its name.
+        let name = argument.and_then(|_| title_of(&page));
+        self.heading
+            .set_label(name.as_deref().unwrap_or(pane.label));
+        ui::clear(&self.back);
+        let parent = pane.parent.and_then(panes::find);
+        self.back.set_visible(parent.is_some());
+        if let Some(parent) = parent {
+            self.back.append(&ui::back(parent.label, move |button| {
+                let _ = button.activate_action("win.show-pane", Some(&parent.id.to_variant()));
+            }));
+        }
         self.pages.set_visible_child_name(pane.id);
+        dress(
+            &self.head,
+            &self.sheet,
+            &self.pages,
+            is_frost(&theme::look()),
+        );
+        let row = panes::root(pane).id;
         for (other, button) in &self.nav {
-            if *other == pane.id {
+            if *other == row {
                 button.add_css_class("current");
                 reveal(&self.side, button);
+                // Settings opens on the page's row, not in the search field.
+                if !self.window.is_mapped() {
+                    gtk::prelude::GtkWindowExt::set_focus(&self.window, Some(button));
+                }
             } else {
                 button.remove_css_class("current");
             }
@@ -354,7 +420,7 @@ impl Shell {
         if !self.search.text().is_empty() {
             self.search.set_text("");
         }
-        self.pages.child_by_name(pane.id)
+        Some(page)
     }
 
     fn searched(self: &Rc<Self>) {
@@ -374,20 +440,41 @@ impl Shell {
     fn list(self: &Rc<Self>, found: &[Hit], note: Option<&str>) {
         *self.first.borrow_mut() = found.first().copied();
         for (index, hit) in found.iter().enumerate() {
-            let content = gtk::Box::new(gtk::Orientation::Vertical, 1);
-            let name = gtk::Label::builder().label(hit.label).xalign(0.0).build();
-            content.append(&name);
-            // A setting says which pane it's in; a pane says which group.
-            let where_ = gtk::Label::builder()
-                .label(if hit.row.is_some() {
-                    panes::find(hit.pane).map_or("", |pane| pane.label)
-                } else {
-                    panes::group_of(hit.pane)
-                })
+            let Some(pane) = panes::find(hit.pane) else {
+                continue;
+            };
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            content.append(&pane_tile(pane, 20));
+            let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            words.set_valign(gtk::Align::Center);
+            words.set_hexpand(true);
+            // A long name takes a second line, and never widens the sidebar.
+            let name = gtk::Label::builder()
+                .label(hit.label)
                 .xalign(0.0)
+                .wrap(true)
+                .max_width_chars(1)
                 .build();
-            where_.add_css_class("pane-name");
-            content.append(&where_);
+            words.append(&name);
+            // The pages that lead there: for a row, its own page too.
+            let mut path = panes::path(pane);
+            if hit.row.is_some() {
+                if !path.is_empty() {
+                    path.push_str(" \u{203a} ");
+                }
+                path.push_str(pane.label);
+            }
+            if !path.is_empty() {
+                let path = gtk::Label::builder()
+                    .label(path)
+                    .xalign(0.0)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .max_width_chars(1)
+                    .build();
+                path.add_css_class("pane-name");
+                words.append(&path);
+            }
+            content.append(&words);
             let button = gtk::Button::builder().child(&content).build();
             button.add_css_class("result");
             if index == 0 {
@@ -413,8 +500,75 @@ impl Shell {
     }
 }
 
-/// Shows or hides the titles of the pages under `widget`, with their column when it holds nothing else: under Frost
-/// the open pane's name is over the sheet instead.
+/// Writes the open page's name in one place: under Frost over the sheet, under Linen as the page's own title, but
+/// for a sub-page, whose name stands over the sheet beside the way back in both looks.
+fn dress(head: &gtk::Box, sheet: &gtk::Box, pages: &gtk::Stack, frost: bool) {
+    let sub = |id: Option<glib::GString>| {
+        id.and_then(|id| panes::find(&id))
+            .is_some_and(|pane| pane.parent.is_some())
+    };
+    let under = sub(pages.visible_child_name());
+    head.set_visible(frost || under);
+    for (widget, class) in [(head, "sub"), (sheet, "under-head")] {
+        if under {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
+    let mut child = pages.first_child();
+    while let Some(page) = child {
+        show_titles(&page, !(frost || sub(pages.page(&page).name())));
+        child = page.next_sibling();
+    }
+}
+
+/// The first widget under `widget`, itself included, that has the class.
+fn with_class(widget: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+    if widget.has_css_class(class) {
+        return Some(widget.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        if let Some(found) = with_class(&next, class) {
+            return Some(found);
+        }
+        child = next.next_sibling();
+    }
+    None
+}
+
+/// What a page is titled.
+fn title_of(page: &gtk::Widget) -> Option<String> {
+    with_class(page, "pane-title")
+        .and_downcast::<gtk::Label>()
+        .map(|label| label.text().to_string())
+}
+
+/// The doors to a page's sub-pages, at its foot, for a page that draws none of its own.
+fn add_doors(page: &gtk::Widget, pane: &panes::Pane) {
+    let doors = panes::doors(pane.id);
+    if doors.is_empty() || pane.names.own_doors {
+        return;
+    }
+    let Some(column) = with_class(page, "page").and_downcast::<gtk::Box>() else {
+        return;
+    };
+    let group = ui::group();
+    for to in doors {
+        group.append(&ui::door(
+            &pane_tile(to, 32),
+            to.label,
+            None,
+            move |button| {
+                let _ = button.activate_action("win.show-pane", Some(&to.id.to_variant()));
+            },
+        ));
+    }
+    column.append(&group);
+}
+
+/// Shows or hides the titles of the pages under `widget`, with their column when it holds nothing else.
 fn show_titles(widget: &gtk::Widget, shown: bool) {
     if widget.has_css_class("pane-title") {
         widget.set_visible(shown);
@@ -504,7 +658,7 @@ fn scroll_target(
 }
 
 /// The row of a pane that a search result means: the label that best fits the words of `row`, and the row it's in.
-fn find_row(page: &gtk::Widget, row: &str) -> Option<gtk::Widget> {
+pub fn find_row(page: &gtk::Widget, row: &str) -> Option<gtk::Widget> {
     let asked = panes::plain_words(row).join(" ");
     let mut best: Option<(u8, gtk::Widget)> = None;
     let mut labels = Vec::new();
@@ -548,7 +702,7 @@ fn collect_labels(widget: &gtk::Widget, found: &mut Vec<gtk::Label>) {
 
 /// Finds the row in a pane just opened, scrolls the pane to it and flashes it. A pane that fills in from a service
 /// may not have the row yet, so it is looked for on each frame for a while; none found, the pane stays at its top.
-fn bring_up_row(page: &gtk::Widget, row: &'static str) {
+fn bring_up_row(page: &gtk::Widget, row: &str) {
     let Some(scrolled) = page
         .downcast_ref::<gtk::ScrolledWindow>()
         .cloned()
@@ -560,10 +714,10 @@ fn bring_up_row(page: &gtk::Widget, row: &'static str) {
         return;
     };
     let frames = Cell::new(0);
-    let page_widget = page.clone();
+    let (page_widget, row) = (page.clone(), row.to_owned());
     page.add_tick_callback(move |_, _| {
         frames.set(frames.get() + 1);
-        if let Some(target) = find_row(&page_widget, row)
+        if let Some(target) = find_row(&page_widget, &row)
             && let Some(wanted) = scroll_target(&scrolled, &target, 24.0)
         {
             scrolled.vadjustment().set_value(wanted);
@@ -589,21 +743,24 @@ fn flash(target: &gtk::Widget) {
     });
 }
 
-/// A pane's sidebar row, and its tile so the look can resize it.
-fn nav_button(pane: &'static panes::Pane) -> (gtk::Button, gtk::DrawingArea) {
+/// A page's tile, `size` px: Linen's gradient square or Frost's flat one, with the page's glyph.
+fn pane_tile(pane: &'static panes::Pane, size: i32) -> gtk::DrawingArea {
     let tile = gtk::DrawingArea::builder()
-        .content_width(24)
-        .content_height(24)
+        .content_width(size)
+        .content_height(size)
+        .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
     tile.set_draw_func(move |_, cr, width, height| {
         let (width, height) = (f64::from(width), f64::from(height));
+        let (radius, glyph) = (width / 4.0, (width * 0.6).round());
         let look = theme::look();
         if is_frost(&look) {
             draw_flat_tile(cr, width, height, pane, &look.palette);
             return;
         }
-        rounded(cr, 0.0, 0.0, width, height, 6.0);
+        rounded(cr, 0.0, 0.0, width, height, radius);
         let gradient = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, height);
         let (top, bottom) = (rgba(pane.tile.0), rgba(pane.tile.1));
         gradient.add_color_stop_rgb(0.0, top.red().into(), top.green().into(), top.blue().into());
@@ -617,13 +774,19 @@ fn nav_button(pane: &'static panes::Pane) -> (gtk::Button, gtk::DrawingArea) {
         cr.fill().ok();
         // The inset highlight along the top.
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.35);
-        cr.rectangle(3.0, 0.0, width - 6.0, 1.0);
+        cr.rectangle(radius / 2.0, 0.0, width - radius, 1.0);
         cr.fill().ok();
         cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.translate((width - 14.0) / 2.0, (height - 14.0) / 2.0);
-        icon::stroke(cr, pane.glyph, 14.0);
+        cr.translate((width - glyph) / 2.0, (height - glyph) / 2.0);
+        icon::stroke(cr, pane.glyph, glyph);
     });
     theme::redraw_on_change(&tile);
+    tile
+}
+
+/// A pane's sidebar row, and its tile so the look can resize it.
+fn nav_button(pane: &'static panes::Pane) -> (gtk::Button, gtk::DrawingArea) {
+    let tile = pane_tile(pane, 24);
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     content.append(&tile);
     content.append(
@@ -647,12 +810,13 @@ fn draw_flat_tile(
     pane: &panes::Pane,
     palette: &Palette,
 ) {
-    rounded(cr, 0.0, 0.0, width, height, 5.0);
+    let glyph = (width * 0.6).round();
+    rounded(cr, 0.0, 0.0, width, height, width / 4.0);
     theme::set_source(cr, sys_colour(palette, pane.tile), 1.0);
     cr.fill().ok();
     cr.set_source_rgb(1.0, 1.0, 1.0);
-    cr.translate((width - 12.0) / 2.0, (height - 12.0) / 2.0);
-    icon::stroke(cr, pane.glyph, 12.0);
+    cr.translate((width - glyph) / 2.0, (height - glyph) / 2.0);
+    icon::stroke(cr, pane.glyph, glyph);
 }
 
 /// The Frost system colour (`sys_*`) a pane's Linen tile stands for.
@@ -1031,6 +1195,21 @@ mod tests {
             middle(&buttons)
         );
 
+        // A sub-page's name and its way back stand where a page's name does.
+        shell.show("vpn");
+        spin(600);
+        let back = self::buttons(&shell.window, "back");
+        assert!(
+            (middle(name) - middle(&buttons)).abs() <= 1.0
+                && (middle(back[0].upcast_ref()) - middle(&buttons)).abs() <= 1.0,
+            "the name at {}, the way back at {}, the buttons at {}",
+            middle(name),
+            middle(back[0].upcast_ref()),
+            middle(&buttons)
+        );
+        shell.show("dock");
+        spin(600);
+
         // The picked pane is filled with the accent, so the keyboard's ring on it is inset, in the ink that reads there.
         let look = theme::look();
         let palette = &look.palette;
@@ -1067,6 +1246,152 @@ mod tests {
         shell.window.close();
     }
 
+    /// The labels mapped under `widget`, in order.
+    fn said(widget: &gtk::Widget) -> Vec<String> {
+        all(widget)
+            .iter()
+            .filter(|widget| widget.is_mapped())
+            .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+            .map(|label| label.text().to_string())
+            .collect()
+    }
+
+    /// The mapped buttons of a class under `widget`.
+    fn buttons(widget: &impl IsA<gtk::Widget>, class: &str) -> Vec<gtk::Button> {
+        all(widget.upcast_ref())
+            .into_iter()
+            .filter(|widget| widget.has_css_class(class) && widget.is_mapped())
+            .filter_map(|widget| widget.downcast().ok())
+            .collect()
+    }
+
+    /// The shell: seventeen rows, doors to sub-pages and the way back, results that say where they are.
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn the_shell_leads_to_sub_pages_and_back() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        crate::load_css();
+        let app = gtk::Application::builder()
+            .application_id("org.autark.SettingsTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).expect("register");
+        let shell = Shell::new(&app);
+        shell.show("network");
+        shell.window.present();
+        spin(600);
+        assert_eq!(buttons(&shell.window, "nav").len(), 17);
+        // All seventeen show at once, at the window's own size.
+        let list = shell.side.vadjustment();
+        assert!(
+            list.upper() <= list.page_size(),
+            "{} px of rows in {}",
+            list.upper(),
+            list.page_size()
+        );
+        // Opened, not yet searched: the field is not focused.
+        let focused = gtk::prelude::RootExt::focus(&shell.window).expect("a focus");
+        assert!(
+            !focused.is_ancestor(&shell.search)
+                && focused != *shell.search.upcast_ref::<gtk::Widget>(),
+            "the search field is focused"
+        );
+        let current = || -> Vec<String> {
+            buttons(&shell.window, "nav")
+                .iter()
+                .filter(|button| button.has_css_class("current"))
+                .flat_map(|button| said(button.upcast_ref()))
+                .collect()
+        };
+        let open = || {
+            shell
+                .pages
+                .visible_child_name()
+                .expect("a page")
+                .to_string()
+        };
+        let page = || shell.pages.visible_child().expect("a page");
+
+        // Network has a door to VPN, and none to the pages not yet built.
+        let doors = || -> Vec<String> {
+            buttons(&page(), "door")
+                .iter()
+                .filter_map(|door| said(door.upcast_ref()).first().cloned())
+                .collect()
+        };
+        assert_eq!(doors(), ["VPN"]);
+        assert!(buttons(&shell.window, "back").is_empty());
+        buttons(&page(), "door")[0].emit_clicked();
+        spin(600);
+        assert_eq!(open(), "vpn");
+        assert_eq!(current(), ["Network"]);
+        // A sub-page's name stands over the sheet in Linen too, once, after the way back.
+        let names = said(shell.window.upcast_ref());
+        assert_eq!(
+            names.iter().filter(|name| *name == "VPN").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(shell.heading.is_mapped());
+        let back = buttons(&shell.window, "back");
+        assert_eq!(back.len(), 1);
+        back[0].emit_clicked();
+        spin(600);
+        assert_eq!(open(), "network");
+        assert!(buttons(&shell.window, "back").is_empty());
+        assert!(
+            !shell.heading.is_mapped(),
+            "Linen's own title, not a second"
+        );
+
+        // A result says which pages lead to it.
+        shell.search.set_text("saved logins");
+        spin(600);
+        let first = &buttons(&shell.window, "result")[0];
+        assert_eq!(
+            said(first.upcast_ref()),
+            ["Saved logins", "Network \u{203a} VPN"]
+        );
+        shell.search.set_text("appearance");
+        spin(600);
+        let first = &buttons(&shell.window, "result")[0];
+        assert_eq!(said(first.upcast_ref()), ["Appearance"]);
+
+        // A page about one of several things is called after it, and leads back to where it came from.
+        gtk::prelude::WidgetExt::activate_action(
+            &shell.window,
+            "win.open-with",
+            Some(&("person", "alice").to_variant()),
+        )
+        .expect("the action");
+        spin(600);
+        assert_eq!(shell.heading.text(), "alice");
+        assert_eq!(current(), ["Accounts"]);
+        buttons(&shell.window, "back")[0].emit_clicked();
+        spin(600);
+        assert_eq!(open(), "accounts");
+
+        // A long result takes a second line, and the sidebar keeps its width.
+        shell.search.set_text("keyboard light");
+        spin(600);
+        assert!(!self::buttons(&shell.window, "result").is_empty());
+        assert!(shell.side.width() <= 252, "{} wide", shell.side.width());
+        shell.search.set_text("");
+
+        // As from the command line: a page, at a row.
+        shell.show_at("keyboard", Some("caps lock"));
+        assert_eq!(open(), "keyboard");
+        assert!(until(3000, || all(&page())
+            .iter()
+            .any(|widget| widget.has_css_class("search-flash"))));
+        shell.window.close();
+    }
+
     /// V5 and S22 in the real window: the open pane is in view in the sidebar, and a pane opened from another is
     /// built again. Run like `every_pane_fits_the_window_at_both_text_sizes` (a throwaway HOME, a private session bus,
     /// no system bus, a display of its own).
@@ -1097,11 +1422,12 @@ mod tests {
             "the list is at its top: {}",
             adjustment.value()
         );
+        // About is a page under System, whose row stands for it.
         let button = &shell
             .nav
             .iter()
-            .find(|(id, _)| *id == "about")
-            .expect("about")
+            .find(|(id, _)| *id == "system")
+            .expect("system")
             .1;
         let content = content_of(&shell.side).expect("content");
         let top = f64::from(
@@ -1113,7 +1439,7 @@ mod tests {
         assert!(
             top >= adjustment.value()
                 && top + f64::from(button.height()) <= adjustment.value() + adjustment.page_size(),
-            "About is whole in the sidebar"
+            "System is whole in the sidebar"
         );
         assert!(button.has_css_class("current"));
 
@@ -1139,8 +1465,8 @@ mod tests {
         shell.show("users");
         shell.show("sound");
         assert_eq!(shell.pages.child_by_name("sound"), Some(sound));
-        for (id, _) in panes::KEPT {
-            let id: &str = id;
+        for pane in PANES.iter().filter(|pane| pane.names.kept.is_some()) {
+            let id = pane.id;
             shell.show("users");
             shell.show(id);
             let kept = shell.pages.child_by_name(id);
@@ -1157,69 +1483,5 @@ mod tests {
         });
         assert_eq!(shell.pages.visible_child_name().as_deref(), Some("users"));
         shell.window.close();
-    }
-    /// Every label in the search index finds a row (or a heading) in its pane, so a result never just opens the top.
-    /// Same harness as `every_pane_fits_the_window_at_both_text_sizes` (a throwaway HOME, a private session bus, no
-    /// system bus, a display of its own). Services are not there, so a row that only a service fills in shows up as not
-    /// found: those go in `NEEDS_A_SERVICE`, anything else is a label to fix in `INDEX` or a row to name. Rows that
-    /// follow Wayfire's plugins are asked for in the throwaway HOME's `wayfire.ini`.
-    #[test]
-    #[ignore = "needs a display, a throwaway HOME and a private bus"]
-    fn every_index_label_finds_a_row_in_its_pane() {
-        const NEEDS_A_SERVICE: &[&str] = &[
-            // iwd lists the networks, and the device the hidden one is joined with.
-            "Known networks",
-            "Join a hidden network",
-            // networkctl (systemd-networkd) lists the links; without it the pane stops before DNS.
-            "Wired",
-            "IP address",
-            "Encrypted DNS",
-            // BlueZ: the adapter and what's near it.
-            "Nearby",
-            // autark-displays: the displays and what each can do.
-            "Resolution",
-            "Refresh rate",
-            "Scale",
-            "Brightness",
-            "Rotation",
-            // UPower: the battery.
-            "Battery health",
-        ];
-        let home = std::env::var("HOME").unwrap_or_default();
-        assert!(
-            home.starts_with("/tmp"),
-            "run in a throwaway HOME, not {home}"
-        );
-        // The grid plugin's rows are there only when Wayfire has it on.
-        let ini = crate::wayfire::ini_path();
-        assert!(ini.starts_with("/tmp"), "not the real {}", ini.display());
-        std::fs::create_dir_all(ini.parent().expect("a folder")).expect("the config folder");
-        std::fs::write(&ini, "[core]\nplugins = grid\n").expect("wayfire.ini");
-        gtk::init().expect("a display");
-        crate::load_css();
-        let mut missing = Vec::new();
-        for pane in PANES {
-            let page = panes::build(pane.id);
-            let holder = gtk::Window::new();
-            holder.set_default_size(960 - 252, 700);
-            holder.set_child(Some(&page));
-            holder.present();
-            until(1000, || page.is_mapped() && page.height() > 0);
-            spin(200);
-            for (label, id) in panes::INDEX.iter().filter(|(_, id)| *id == pane.id) {
-                if find_row(&page, label).is_none() && !NEEDS_A_SERVICE.contains(label) {
-                    missing.push(format!("{id}: {label}"));
-                }
-            }
-            holder.close();
-        }
-        for label in NEEDS_A_SERVICE {
-            assert!(
-                panes::INDEX.iter().any(|(indexed, _)| indexed == label),
-                "{label} isn't in INDEX any more"
-            );
-        }
-        println!("no row found for: {missing:#?}");
-        assert!(missing.is_empty(), "no row found for: {missing:?}");
     }
 }

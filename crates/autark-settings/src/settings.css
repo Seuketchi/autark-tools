@@ -684,7 +684,6 @@ window.settings.frost .pane-head {
   font-weight: 700;
 }
 
-window.settings.frost.app-pane .sidebar .nav-heading,
 window.settings.frost.app-pane .sidebar .search-note,
 window.settings.frost.app-pane .sidebar button.result .pane-name {
   color: @text;

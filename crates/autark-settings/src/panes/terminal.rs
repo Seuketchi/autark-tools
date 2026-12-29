@@ -245,7 +245,10 @@ pub fn build() -> gtk::Widget {
     let set = {
         let report = report.clone();
         move |key: &'static str, value: toml_edit::Value| {
-            ui::kept(save(|document| config::set_in(document, key, value)), &report)
+            ui::kept(
+                save(|document| config::set_in(document, key, value)),
+                &report,
+            )
         }
     };
 
@@ -507,12 +510,7 @@ fn preview(preset: &'static Preset, scheme: &Rc<RefCell<String>>) -> gtk::Drawin
             let at = |step: usize| f64::from(PAD + step as i32 * (SWATCH + GAP));
             let [r, g, b] = theme::rgb(hex);
             cr.set_source_rgb(r, g, b);
-            cr.rectangle(
-                at(index % 8),
-                at(index / 8),
-                SWATCH.into(),
-                SWATCH.into(),
-            );
+            cr.rectangle(at(index % 8), at(index / 8), SWATCH.into(), SWATCH.into());
             let _ = cr.fill();
         }
     });
@@ -655,7 +653,10 @@ mod tests {
             .filter(|button| button.has_css_class("card"))
             .collect();
         let picked = || -> Vec<bool> {
-            cards.iter().map(|card| card.has_css_class("picked")).collect()
+            cards
+                .iter()
+                .map(|card| card.has_css_class("picked"))
+                .collect()
         };
         assert_eq!(picked(), [false, false, true, false], "cool of four");
         let reset = all::<gtk::Button>(page.upcast_ref())
@@ -720,7 +721,10 @@ mod tests {
             "status_bar = true",
             "opacity = 0.8",
         ] {
-            assert!(written.lines().any(|found| found == line), "{line}: {written}");
+            assert!(
+                written.lines().any(|found| found == line),
+                "{line}: {written}"
+            );
         }
 
         // A file that can't be saved: nothing shows as chosen or removed that is not.
@@ -728,8 +732,16 @@ mod tests {
         entries()[0].set_text("#202020");
         cards[0].emit_clicked();
         reset.emit_clicked();
-        assert_eq!(picked(), [false, false, false, true], "iTerm2 is still the one");
-        assert_eq!(entries()[0].text(), "#202020", "the field is left as it was");
+        assert_eq!(
+            picked(),
+            [false, false, false, true],
+            "iTerm2 is still the one"
+        );
+        assert_eq!(
+            entries()[0].text(),
+            "#202020",
+            "the field is left as it was"
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "background = = 1\n"
@@ -751,10 +763,7 @@ mod tests {
             .map(|widget| (widget.type_().name().to_owned(), widget.downgrade()))
             .collect();
         // A field cleared by hand takes its colour and leaves the lines above it.
-        let field = all::<gtk::Entry>(&spare)
-            .into_iter()
-            .next()
-            .expect("Text");
+        let field = all::<gtk::Entry>(&spare).into_iter().next().expect("Text");
         field.set_text("");
         field.emit_activate();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# head\n");
@@ -782,7 +791,9 @@ mod tests {
     #[test]
     fn custom_colours_are_seen_and_only_they_are_removed() {
         let document = |text: &str| text.parse::<DocumentMut>().unwrap();
-        assert!(!custom_colours(&document("preset = \"cool\"\nmystery = 1\n")));
+        assert!(!custom_colours(&document(
+            "preset = \"cool\"\nmystery = 1\n"
+        )));
         for line in [
             "foreground = \"#111111\"",
             "background = \"#111111\"",
@@ -855,7 +866,8 @@ mod tests {
             save(move |file| config::set_in(file, "preset", name))
         };
         preset("cool").unwrap();
-        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o644, "a new file");
 
         let before = "# mine\nmystery = 1\npreset = \"warm\" # note\n";
@@ -896,8 +908,9 @@ mod tests {
                 let own: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
                 assert_eq!(own, sixteen, "{id} {mode}");
             }
-            for (dark, [text, background, cursor]) in
-                body.into_iter().flat_map(|body| [false, true].into_iter().zip(body))
+            for (dark, [text, background, cursor]) in body
+                .into_iter()
+                .flat_map(|body| [false, true].into_iter().zip(body))
             {
                 let arm = format!(
                     "(Self::Iterm2, {dark}) => Some([\"{text}\", \"{background}\", \"{cursor}\"])"

@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use autark_accounts::secrets;
-use autark_vpn_helper::client::{self, Ask, Failure, Prompt, State, Update, VpnProxy, WireguardImport};
+use autark_vpn_helper::client::{
+    self, Ask, Failure, Prompt, State, Update, VpnProxy, WireguardImport,
+};
 use autark_vpn_helper::wg_keys;
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -216,7 +218,10 @@ impl Vpn {
     }
 
     fn render(self: &Rc<Self>) {
-        let profiles = entries(client::profiles(&self.home), client::wireguard_profiles(&self.home));
+        let profiles = entries(
+            client::profiles(&self.home),
+            client::wireguard_profiles(&self.home),
+        );
         let openvpn = profiles.iter().any(|profile| !profile.wireguard);
         ui::rebuild_keeping_focus(&[&self.profiles, &self.logins], || {
             ui::clear(&self.profiles);
@@ -335,7 +340,9 @@ impl Vpn {
             if !openvpn {
                 let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
                 ui::mark_row(&line);
-                line.append(&ui::note("A login can be saved once there's an OpenVPN profile."));
+                line.append(&ui::note(
+                    "A login can be saved once there's an OpenVPN profile.",
+                ));
                 self.logins.append(&line);
             }
             let add = ui::button("Add profile…", {
@@ -349,7 +356,10 @@ impl Vpn {
             add.set_widget_name("vpn:add");
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
             ui::mark_row(&line);
-            line.append(&ui::row_label("Import a .ovpn or WireGuard .conf file", None));
+            line.append(&ui::row_label(
+                "Import a .ovpn or WireGuard .conf file",
+                None,
+            ));
             line.append(&add);
             self.profiles.append(&line);
         });
@@ -448,7 +458,9 @@ impl Vpn {
             }
             glib::Propagation::Proceed
         });
-        self.prompts.borrow_mut().insert(name, (asked, window.clone()));
+        self.prompts
+            .borrow_mut()
+            .insert(name, (asked, window.clone()));
         window.present();
     }
 
@@ -468,7 +480,9 @@ impl Vpn {
         let vpn = self.clone();
         glib::spawn_future_local(async move {
             let answered = match zbus::Connection::session().await {
-                Ok(session) => client::answer_unlocked(&proxy, &session, &vpn.home, &prompt, unlocked).await,
+                Ok(session) => {
+                    client::answer_unlocked(&proxy, &session, &vpn.home, &prompt, unlocked).await
+                }
                 Err(error) => {
                     let _ = proxy.disconnect(&prompt.name).await;
                     Err(format!("The keyring can't be reached: {error}."))
@@ -552,11 +566,17 @@ impl Vpn {
     fn offer_delete(self: &Rc<Self>, imported: WireguardImport) {
         let weak = Rc::downgrade(self);
         let body = delete_question(&imported.name, &imported.original);
-        privileged::confirm(&self.page, "Delete the original file?", &body, "Delete", move || {
-            if let Some(vpn) = weak.upgrade() {
-                vpn.say(imported.delete_original().err());
-            }
-        });
+        privileged::confirm(
+            &self.page,
+            "Delete the original file?",
+            &body,
+            "Delete",
+            move || {
+                if let Some(vpn) = weak.upgrade() {
+                    vpn.say(imported.delete_original().err());
+                }
+            },
+        );
     }
 
     fn remove_wireguard(self: &Rc<Self>, name: &str) {
@@ -844,7 +864,11 @@ mod tests {
         // A name both have is the OpenVPN one's, as the helper takes it.
         assert_eq!(
             listed,
-            [entry("home", false, false), entry("lab", true, false), entry("work", false, true)]
+            [
+                entry("home", false, false),
+                entry("lab", true, false),
+                entry("work", false, true)
+            ]
         );
     }
 
@@ -881,7 +905,10 @@ mod tests {
     #[test]
     fn deleting_the_original_says_it_cant_be_undone() {
         let body = delete_question("lab", Path::new("/home/a/lab.conf"));
-        assert!(body.contains("This can't be undone.") && body.contains("/home/a/lab.conf"), "{body}");
+        assert!(
+            body.contains("This can't be undone.") && body.contains("/home/a/lab.conf"),
+            "{body}"
+        );
         // Nor is the key promised to be gone for good.
         assert!(body.contains("may remain"), "{body}");
     }

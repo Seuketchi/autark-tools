@@ -1,0 +1,207 @@
+//! What search finds, in the words people type, and that every row has a name search knows. Run the whole set
+//! with `tests/look/settings.sh test search_`.
+
+use std::time::Duration;
+
+use gtk::glib;
+use gtk::prelude::*;
+
+use crate::panes::{self, PANES};
+
+/// The page the first result of a search is on.
+fn first(query: &str) -> Option<&'static str> {
+    panes::search(query).first().map(|hit| hit.pane)
+}
+
+/// The plain words research.md found Settings had no answer for.
+#[test]
+fn search_finds_the_page_for_the_words_people_type() {
+    let missed: Vec<String> = [
+        ("join wifi", "wifi"),
+        ("pair headphones", "bluetooth"),
+        ("battery limit", "power"),
+        ("charge limit", "power"),
+        ("keyboard light", "keyboard"),
+        ("backlight", "keyboard"),
+        ("fan", "fans"),
+        ("cooler boost", "power"),
+        ("night mode", "display"),
+        ("dim screen", "display"),
+        ("bigger text", "appearance"),
+        ("font size", "appearance"),
+        ("animations", "appearance"),
+        ("mouse speed", "mouse"),
+        ("scroll direction", "mouse"),
+        ("battery percentage", "power"),
+        ("app permissions", "network"),
+        ("automation", "fans"),
+    ]
+    .into_iter()
+    .filter(|(query, pane)| first(query) != Some(pane))
+    .map(|(query, pane)| format!("{query:?} gives {:?}, not {pane}", first(query)))
+    .collect();
+    assert_eq!(missed, Vec::<String>::new());
+}
+
+/// The pages as they are built, each shown in a window of the pane's size. A throwaway HOME, a private session bus,
+/// no system bus and a display of its own, as `settings.sh test` gives. Services are not there.
+fn on_each_page(mut look: impl FnMut(&'static panes::Pane, &gtk::Widget)) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    assert!(
+        home.starts_with("/tmp"),
+        "run in a throwaway HOME, not {home}"
+    );
+    // The grid plugin's rows are there only when Wayfire has it on.
+    let ini = crate::wayfire::ini_path();
+    assert!(ini.starts_with("/tmp"), "not the real {}", ini.display());
+    std::fs::create_dir_all(ini.parent().expect("a folder")).expect("the config folder");
+    std::fs::write(&ini, "[core]\nplugins = grid\n").expect("wayfire.ini");
+    gtk::init().expect("a display");
+    crate::load_css();
+    for pane in PANES {
+        let page = panes::build(pane.id);
+        let holder = gtk::Window::new();
+        holder.set_default_size(960 - 252, 700);
+        holder.set_child(Some(&page));
+        holder.present();
+        // A page that fills in from a file or a failed call has done so by now.
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < end {
+            context.iteration(false);
+        }
+        look(pane, &page);
+        holder.close();
+    }
+}
+
+/// Every name in a page's file finds a row (or a heading) on it, so a result never just opens the top. A row that
+/// only a service fills in goes in `NEEDS_A_SERVICE`; anything else is a name to fix or a row to name.
+#[test]
+#[ignore = "needs a display, a throwaway HOME and a private bus"]
+fn search_finds_a_row_for_every_name() {
+    const NEEDS_A_SERVICE: &[&str] = &[
+        // iwd lists the networks, and the device the hidden one is joined with.
+        "Known networks",
+        "Join a hidden network",
+        // networkctl (systemd-networkd) lists the links; without it the page stops before DNS.
+        "Wired",
+        "IP address",
+        "Encrypted DNS",
+        // BlueZ: the adapter and what's near it.
+        "Nearby",
+        // autark-displays: the displays and what each can do.
+        "Resolution",
+        "Refresh rate",
+        "Scale",
+        "Brightness",
+        "Rotation",
+        // UPower: the battery.
+        "Battery health",
+    ];
+    for label in NEEDS_A_SERVICE {
+        assert!(
+            panes::INDEX.iter().any(|(indexed, _)| indexed == label),
+            "{label} isn't a row's name any more"
+        );
+    }
+    let mut missing = Vec::new();
+    on_each_page(|pane, page| {
+        for (label, _) in pane.names.rows {
+            if crate::window::find_row(page, label).is_none() && !NEEDS_A_SERVICE.contains(label) {
+                missing.push(format!("{}: {label}", pane.id));
+            }
+        }
+    });
+    assert_eq!(missing, Vec::<String>::new(), "no row found for");
+}
+
+/// Every row's name on `widget`, with the row it names. Headings written as notes are not rows.
+fn row_names(widget: &gtk::Widget, found: &mut Vec<(String, gtk::Widget)>) {
+    if widget.has_css_class("row-label")
+        && !widget.has_css_class("note")
+        && let Some(label) = widget.downcast_ref::<gtk::Label>()
+    {
+        let row = std::iter::successors(Some(widget.clone()), |widget| widget.parent())
+            .find(|widget| widget.has_css_class("row") || widget.has_css_class("app-row"))
+            .unwrap_or_else(|| widget.clone());
+        found.push((label.text().to_string(), row));
+    }
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        row_names(&next, found);
+        child = next.next_sibling();
+    }
+}
+
+/// Whether a row is not a setting of its own: something the page lists (the keys' actions, apps, layouts, disks,
+/// tools), a fact about the laptop, a warning, or a setting whose home is another page (S41).
+fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
+    let listed = gtk::gio::AppInfo::all()
+        .iter()
+        .any(|app| app.display_name() == name)
+        || holds(row, "code")
+        // A shortcut: its card stands under a group heading of the keys' list.
+        || row
+            .parent()
+            .and_then(|card| card.prev_sibling())
+            .is_some_and(|heading| heading.has_css_class("note") && heading.has_css_class("row-label"));
+    listed
+        || matches!(page, "about" | "features")
+        || (page == "storage" && (name.starts_with('/') || ["Trash", "Pictures"].contains(&name)))
+        || [
+            ("updates", "Autark"),
+            ("updates", "Packages"),
+            ("datetime", "Now"),
+            ("graphics", "The graphics card isn't ready"),
+            ("accounts", "The keyring is locked"),
+            ("privacy", "Encrypted DNS"),
+            ("privacy", "Lock screen and fingerprints"),
+            ("accessibility", "Reduce motion"),
+            ("accessibility", "Increase contrast"),
+        ]
+        .contains(&(page, name))
+}
+
+/// Whether `widget` or anything in it has the class.
+fn holds(widget: &gtk::Widget, class: &str) -> bool {
+    let mut child = widget.first_child();
+    while let Some(next) = child {
+        if holds(&next, class) {
+            return true;
+        }
+        child = next.next_sibling();
+    }
+    widget.has_css_class(class)
+}
+
+/// Every row a page shows has a name search knows: in its page's file under `panes/names/`.
+#[test]
+#[ignore = "needs a display, a throwaway HOME and a private bus"]
+fn search_has_a_name_for_every_row() {
+    let mut unnamed = Vec::new();
+    on_each_page(|pane, page| {
+        let mut shown = Vec::new();
+        row_names(page, &mut shown);
+        for (name, row) in shown {
+            if not_a_setting(pane.id, &name, &row) {
+                continue;
+            }
+            let words = panes::plain_words(&name);
+            let names = pane
+                .names
+                .rows
+                .iter()
+                .flat_map(|(row, others)| std::iter::once(row).chain(others.iter()));
+            let known = words.is_empty()
+                || names
+                    .chain(pane.names.also)
+                    .any(|known| panes::plain_words(known) == words)
+                || panes::plain_words(pane.label) == words;
+            if !known {
+                unnamed.push(format!("{}: {name}", pane.id));
+            }
+        }
+    });
+    assert_eq!(unnamed, Vec::<String>::new(), "rows search does not know");
+}

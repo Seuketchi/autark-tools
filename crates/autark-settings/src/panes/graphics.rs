@@ -81,7 +81,12 @@ fn show(label: &gtk::Label, text: Option<&str>) {
 }
 
 /// A row with `icon`, the words and the switch.
-fn row(icon: Option<&gtk::Image>, label: &str, note: &gtk::Label, switch: &gtk::Switch) -> gtk::Box {
+fn row(
+    icon: Option<&gtk::Image>,
+    label: &str,
+    note: &gtk::Label,
+    switch: &gtk::Switch,
+) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     ui::mark_row(&row);
     if let Some(icon) = icon {
@@ -159,14 +164,8 @@ pub fn build() -> gtk::Widget {
                 let Some(said) = line.note.upgrade() else {
                     continue;
                 };
-                let (on, note) = app_state(
-                    &choices,
-                    ready,
-                    &line.id,
-                    &line.exec,
-                    line.terminal,
-                    &open,
-                );
+                let (on, note) =
+                    app_state(&choices, ready, &line.id, &line.exec, line.terminal, &open);
                 show(&said, note);
                 line.switch.put_back(|switch| {
                     switch.set_active(on);
@@ -251,7 +250,10 @@ mod tests {
         // (the app's switch, locked, it asks for the card, it is a terminal, what it was started with while open)
         assert_eq!(app_note(true, false, false, false, None), None);
         assert_eq!(app_note(true, false, false, false, Some(true)), None);
-        assert_eq!(app_note(false, false, false, false, Some(true)), Some(LATER));
+        assert_eq!(
+            app_note(false, false, false, false, Some(true)),
+            Some(LATER)
+        );
         assert_eq!(app_note(true, false, true, false, Some(false)), Some(LATER));
         assert_eq!(app_note(true, false, true, false, Some(true)), Some(ASKS));
         assert_eq!(app_note(false, false, true, false, None), Some(ASKS));

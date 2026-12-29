@@ -742,12 +742,17 @@ fn airplane_row(status: &airplane::Status, on_anyway: &[String]) -> AirplaneRow 
     };
     let note = match (status.on, status.trial_left) {
         (false, _) if !status.pending.is_empty() => {
-            format!("Off. Waiting to switch back on: {}.", status.pending.join(", "))
+            format!(
+                "Off. Waiting to switch back on: {}.",
+                status.pending.join(", ")
+            )
         }
         (false, _) => "Switches off every radio: Wi-Fi, Bluetooth and mobile broadband.".to_owned(),
         // The time is up: the timer is switching them back, and there is nothing left to keep.
         (true, Some(0)) => "The radios are coming back.".to_owned(),
-        (true, Some(left)) => format!("{lead} The radios come back in {left} s unless you keep it."),
+        (true, Some(left)) => {
+            format!("{lead} The radios come back in {left} s unless you keep it.")
+        }
         (true, None) => format!("{lead} Turning it off brings back the radios that were on."),
     };
     AirplaneRow {
@@ -778,8 +783,11 @@ impl AirplaneView {
         if self.busy.get() {
             return;
         }
-        let (Some(note), Some(keep), Some(stop)) = (self.note.upgrade(), self.keep.upgrade(), self.stop.upgrade())
-        else {
+        let (Some(note), Some(keep), Some(stop)) = (
+            self.note.upgrade(),
+            self.keep.upgrade(),
+            self.stop.upgrade(),
+        ) else {
             return;
         };
         match self.air.status() {
@@ -792,7 +800,11 @@ impl AirplaneView {
                     .filter(|radio| !radio.soft_blocked && !radio.hard_blocked)
                     .map(|radio| format!("{} ({})", radio.label(), radio.name))
                     .collect();
-                status.pending = status.pending.iter().map(|name| self.air.waiting_label(name)).collect();
+                status.pending = status
+                    .pending
+                    .iter()
+                    .map(|name| self.air.waiting_label(name))
+                    .collect();
                 let row = airplane_row(&status, &on_anyway);
                 note.set_label(&row.note);
                 keep.set_visible(row.keep);
@@ -817,7 +829,9 @@ impl AirplaneView {
             view.set_busy(false);
             match result {
                 Ok(result) => then(&view, result),
-                Err(_) => view.done(Some("Airplane mode stopped half way. Run: autark-airplane status".to_owned())),
+                Err(_) => view.done(Some(
+                    "Airplane mode stopped half way. Run: autark-airplane status".to_owned(),
+                )),
             }
         });
     }
@@ -849,16 +863,22 @@ impl AirplaneView {
         let question = airplane::question(&self.air.drops(), &why);
         let confirmed = !why.is_empty();
         let view = self.clone();
-        privileged::confirm(&anchor, "Turn on airplane mode?", &question, "Turn on", move || {
-            view.run(
-                move |air| air.on(confirmed),
-                |view, result| match result {
-                    // Someone connected while the question was up: ask again, with that in it.
-                    Err(airplane::Error::Remote(_)) => view.ask(),
-                    result => view.done(result.err().map(|error| error.sentence())),
-                },
-            );
-        });
+        privileged::confirm(
+            &anchor,
+            "Turn on airplane mode?",
+            &question,
+            "Turn on",
+            move || {
+                view.run(
+                    move |air| air.on(confirmed),
+                    |view, result| match result {
+                        // Someone connected while the question was up: ask again, with that in it.
+                        Err(airplane::Error::Remote(_)) => view.ask(),
+                        result => view.done(result.err().map(|error| error.sentence())),
+                    },
+                );
+            },
+        );
     }
 
     fn turn_off(&self) {
@@ -872,12 +892,16 @@ impl AirplaneView {
     }
 
     fn keep_on(&self) {
-        self.run(airplane::Airplane::keep, |view, result| view.done(result.err().map(|error| error.sentence())));
+        self.run(airplane::Airplane::keep, |view, result| {
+            view.done(result.err().map(|error| error.sentence()))
+        });
     }
 
     /// Gives up on every radio that is waited for.
     fn stop_waiting(&self) {
-        self.run(airplane::Airplane::stop_waiting, |view, result| view.done(result.err().map(|error| error.sentence())));
+        self.run(airplane::Airplane::stop_waiting, |view, result| {
+            view.done(result.err().map(|error| error.sentence()))
+        });
     }
 
     /// Ends a trial whose timer can't fire any more, and retries what is waited for.
@@ -1998,29 +2022,68 @@ mod tests {
 
     #[test]
     fn the_airplane_row_says_what_state_it_is_in() {
-        let row = |on, trial_left| airplane_row(&airplane::Status { on, trial_left, pending: Vec::new() }, &[]);
+        let row = |on, trial_left| {
+            airplane_row(
+                &airplane::Status {
+                    on,
+                    trial_left,
+                    pending: Vec::new(),
+                },
+                &[],
+            )
+        };
         let off = row(false, None);
-        assert!(!off.on && !off.keep && off.note.contains("Bluetooth"), "{off:?}");
+        assert!(
+            !off.on && !off.keep && off.note.contains("Bluetooth"),
+            "{off:?}"
+        );
         let trial = row(true, Some(95));
-        assert!(trial.on && trial.keep && trial.note.contains("in 95 s"), "{trial:?}");
+        assert!(
+            trial.on && trial.keep && trial.note.contains("in 95 s"),
+            "{trial:?}"
+        );
         let kept = row(true, None);
         assert!(kept.on && !kept.keep, "{kept:?}");
         let pending = vec!["Wi-Fi (phy0)".into()];
-        let waiting = airplane_row(&airplane::Status { on: false, trial_left: None, pending }, &[]);
-        assert!(!waiting.on && !waiting.keep && waiting.note.contains("switch back on: Wi-Fi (phy0)"), "{waiting:?}");
+        let waiting = airplane_row(
+            &airplane::Status {
+                on: false,
+                trial_left: None,
+                pending,
+            },
+            &[],
+        );
+        assert!(
+            !waiting.on && !waiting.keep && waiting.note.contains("switch back on: Wi-Fi (phy0)"),
+            "{waiting:?}"
+        );
         // The time is up and the revert is on its way: there is nothing left to keep.
         let due = row(true, Some(0));
-        assert!(due.on && !due.keep && due.note == "The radios are coming back.", "{due:?}");
+        assert!(
+            due.on && !due.keep && due.note == "The radios are coming back.",
+            "{due:?}"
+        );
     }
 
     #[test]
     fn the_airplane_row_owns_up_to_a_radio_that_is_on() {
-        let status = |trial_left| airplane::Status { on: true, trial_left, pending: Vec::new() };
+        let status = |trial_left| airplane::Status {
+            on: true,
+            trial_left,
+            pending: Vec::new(),
+        };
         let on = vec!["Wi-Fi (phy9)".to_owned()];
         let kept = airplane_row(&status(None), &on);
-        assert!(kept.note.starts_with("On, but still switched on: Wi-Fi (phy9)."), "{kept:?}");
+        assert!(
+            kept.note
+                .starts_with("On, but still switched on: Wi-Fi (phy9)."),
+            "{kept:?}"
+        );
         let trial = airplane_row(&status(Some(95)), &on);
-        assert!(trial.note.contains("Wi-Fi (phy9)") && trial.note.contains("in 95 s"), "{trial:?}");
+        assert!(
+            trial.note.contains("Wi-Fi (phy9)") && trial.note.contains("in 95 s"),
+            "{trial:?}"
+        );
     }
 
     /// A fake laptop with Wi-Fi on and Bluetooth off: nothing here reaches a radio or systemd.
@@ -2031,7 +2094,12 @@ mod tests {
             std::fs::write(full, content).unwrap();
         };
         for (index, kind, name, soft) in [(0, "bluetooth", "hci9", "1"), (1, "wlan", "phy9", "0")] {
-            for (file, content) in [("type", kind), ("name", name), ("soft", soft), ("hard", "0")] {
+            for (file, content) in [
+                ("type", kind),
+                ("name", name),
+                ("soft", soft),
+                ("hard", "0"),
+            ] {
                 put(&format!("sys/class/rfkill/rfkill{index}/{file}"), content);
             }
         }
@@ -2041,7 +2109,10 @@ mod tests {
         Arc::new(airplane::Airplane {
             sys: root.join("sys"),
             proc: root.join("proc"),
-            device: Box::new(airplane::FakeRfkill { device: root.join("dev/rfkill"), sys: root.join("sys") }),
+            device: Box::new(airplane::FakeRfkill {
+                device: root.join("dev/rfkill"),
+                sys: root.join("sys"),
+            }),
             state: root.join("state"),
             ssh,
             timer: Box::new(airplane::FileTimer(root.join("timer"))),
@@ -2091,7 +2162,11 @@ mod tests {
 
     impl airplane::Timer for SlowTimer {
         fn arm(&self, _: &str, _: u64) -> std::io::Result<()> {
-            let _ = self.0.lock().unwrap().recv_timeout(std::time::Duration::from_secs(3));
+            let _ = self
+                .0
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(3));
             Ok(())
         }
 
@@ -2103,7 +2178,9 @@ mod tests {
 
     impl airplane::Timer for NotSetUp {
         fn arm(&self, _: &str, _: u64) -> std::io::Result<()> {
-            Err(std::io::Error::other("Run: systemctl --user enable autark-airplane.service"))
+            Err(std::io::Error::other(
+                "Run: systemctl --user enable autark-airplane.service",
+            ))
         }
 
         fn disarm(&self, _: &str) {}
@@ -2126,12 +2203,23 @@ mod tests {
         let (_, ok, _) = privileged::take_question().expect("a question");
         ok.emit_clicked();
         wait_for(|| status.is_visible() && switch.is_sensitive());
-        assert!(status.label().contains("systemctl --user enable"), "{}", status.label());
+        assert!(
+            status.label().contains("systemctl --user enable"),
+            "{}",
+            status.label()
+        );
         // It ends with the command to copy, with nothing after it.
         assert!(status.label().starts_with("Couldn't"), "{}", status.label());
-        assert!(status.label().ends_with("enable autark-airplane.service"), "{}", status.label());
+        assert!(
+            status.label().ends_with("enable autark-airplane.service"),
+            "{}",
+            status.label()
+        );
         assert!(!switch.is_active());
-        assert_eq!(std::fs::read(dir.path().join("dev/rfkill")).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::read(dir.path().join("dev/rfkill")).unwrap().len(),
+            0
+        );
     }
 
     #[test]
@@ -2167,7 +2255,10 @@ mod tests {
         assert!(!status.is_visible(), "{}", status.label());
         assert_eq!(written(), 16, "both radios blocked");
         assert!(switch.is_active() && keep.get_visible());
-        assert_eq!(air.status().unwrap().trial_left, Some(airplane::TRIAL_SECONDS));
+        assert_eq!(
+            air.status().unwrap().trial_left,
+            Some(airplane::TRIAL_SECONDS)
+        );
         assert!(privileged::take_question().is_none());
 
         keep.emit_clicked();
@@ -2179,7 +2270,10 @@ mod tests {
         wait_for(|| switch.is_sensitive() && !air.status().unwrap().on);
         assert!(!switch.is_active());
         assert!(!air.status().unwrap().on);
-        assert!(privileged::take_question().is_none(), "turning it off asks nothing");
+        assert!(
+            privileged::take_question().is_none(),
+            "turning it off asks nothing"
+        );
     }
 
     #[test]
@@ -2201,7 +2295,10 @@ mod tests {
         let (_, ok, _) = privileged::take_question().expect("a question");
         ok.emit_clicked();
         settle();
-        assert!(!switch.is_sensitive() && !keep.is_sensitive(), "no second go while this one runs");
+        assert!(
+            !switch.is_sensitive() && !keep.is_sensitive(),
+            "no second go while this one runs"
+        );
         release.send(()).unwrap();
         wait_for(|| switch.is_sensitive() && keep.is_sensitive());
         assert!(switch.is_active() && keep.get_visible());

@@ -1,0 +1,39 @@
+/* The shell (window.rs): the search results, and the way back beside a sub-page's name. */
+
+/* Linen's rows are a little under the sheet's, so all seventeen show at the window's own height. */
+window.settings:not(.frost) button.nav {
+  min-height: 32px;
+}
+
+window.settings button.result {
+  min-height: 50px;
+  padding: 0 8px;
+}
+
+/* The design's way back stands before the page's name, which keeps its place. */
+.head-row.sub button.back {
+  margin-left: 4px;
+}
+
+window.settings .head-row.sub .pane-head {
+  padding-left: 0;
+}
+
+/* The row takes the name's margin, so the way back and the name share a middle. */
+window.settings.frost .head-row.sub .pane-head {
+  margin-bottom: 0;
+}
+
+window.settings.frost .head-row.sub {
+  margin-bottom: var(--space-3);
+}
+
+/* Linen has no name over the sheet but for a sub-page: it stands where the page's own title would, under the window
+   buttons' row. */
+window.settings:not(.frost) .head-row.sub {
+  margin: 10px 0 0 36px;
+}
+
+window.settings:not(.frost) .app-sheet.under-head .page {
+  padding-top: 12px;
+}
