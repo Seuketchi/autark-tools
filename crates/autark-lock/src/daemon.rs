@@ -322,8 +322,9 @@ async fn ask_behind_lock(
     screen: &mut Screen,
     said: &mut (impl futures_util::stream::FusedStream<Item = (u64, Said)> + Unpin),
     warn: &impl AsyncFn(&str),
+    wait: Duration,
 ) -> zbus::Result<(Logind, bool)> {
-    let mut locked = screen.lock(START_WAIT).await == Locking::Locked;
+    let mut locked = screen.lock(wait).await == Locking::Locked;
     if !locked {
         warn("The screen could not be locked").await;
     }
@@ -344,8 +345,12 @@ async fn ask_behind_lock(
             heard = said.next() => {
                 let Some((run, word)) = heard else { continue };
                 locked |= word == Said::Locked;
-                if screen.heard(run, word) && screen.lock(SLEEP_WAIT).await != Locking::Locked {
-                    warn("The lock screen could not start again").await;
+                if screen.heard(run, word) {
+                    if screen.lock(SLEEP_WAIT).await == Locking::Locked {
+                        locked = true;
+                    } else {
+                        warn("The lock screen could not start again").await;
+                    }
                 }
             }
         }
@@ -370,7 +375,7 @@ async fn run_on(
         Err(error) if closed(&error) => return Err(error),
         Err(error) => {
             eprintln!("lock: logind doesn't say how this session began ({error}); locking it");
-            ask_behind_lock(&connection, &mut screen, &mut said, &warn).await?
+            ask_behind_lock(&connection, &mut screen, &mut said, &warn, START_WAIT).await?
         }
     };
     let Logind {
@@ -781,8 +786,8 @@ pub mod tests {
     /// logind as the whole daemon sees it: the manager, and at `SESSION` the session.
     #[derive(Clone)]
     struct FakeLogind {
-        /// The bus it's on, which ends with the last copy of this.
-        bus: Arc<Mutex<Daemon>>,
+        /// The bus it's on. `with_daemon` owns it: copies of this outlive the test in zbus's connections.
+        bus: std::sync::Weak<Mutex<Daemon>>,
         address: String,
         silent: Arc<Mutex<Silent>>,
         /// logind's end of every sleep delay it was asked for.
@@ -803,6 +808,11 @@ pub mod tests {
                 .build()
                 .await
                 .unwrap()
+        }
+
+        fn stop_bus(&self) {
+            let bus = self.bus.upgrade().unwrap();
+            bus.lock().unwrap().0.kill().unwrap();
         }
 
         /// The warnings since the last time; a test that expects any has to ask for them.
@@ -897,15 +907,17 @@ pub mod tests {
         test: impl AsyncFnOnce(&FakeLogind, &zbus::object_server::SignalEmitter<'_>),
     ) -> Option<zbus::Result<()>> {
         let (daemon, address) = private_bus();
+        let process = std::path::PathBuf::from(format!("/proc/{}", daemon.0.id()));
+        let daemon = Arc::new(Mutex::new(daemon));
         let logind = FakeLogind {
-            bus: Arc::new(Mutex::new(daemon)),
+            bus: Arc::downgrade(&daemon),
             address: address.clone(),
             silent: Arc::new(Mutex::new(silent)),
             delays: Arc::default(),
             told: Arc::default(),
             warnings: Arc::default(),
         };
-        gtk::glib::MainContext::new().block_on(async {
+        let ended = gtk::glib::MainContext::new().block_on(async {
             let connection = logind.serve().await;
             let emitter = zbus::object_server::SignalEmitter::new(&connection, MANAGER).unwrap();
             let bus = zbus::connection::Builder::address(address.as_str());
@@ -934,7 +946,11 @@ pub mod tests {
             };
             assert_eq!(logind.warned(), [] as [&str; 0]);
             ended
-        })
+        });
+        // Left behind, the bus would keep running, and the test run's output open.
+        drop(daemon);
+        assert!(!process.exists(), "the bus outlived the test");
+        ended
     }
 
     /// A lock screen that is `first` on its first `times` runs and `then` afterwards, and the file that counts the runs.
@@ -1017,11 +1033,46 @@ pub mod tests {
     }
 
     #[test]
+    fn a_lock_screen_that_replaces_a_slow_one_counts_as_having_locked() {
+        let (script, runs) = first_then(
+            "replaces",
+            1,
+            "sleep 0.4; exit 1",
+            "echo locked; echo unlocked",
+        );
+        // Next to a daemon that has nothing to do here: only its logind is of use.
+        let idle = "echo locked; exec sleep 9";
+        let ended = with_daemon(idle, Silent::Nothing, async |logind, _| {
+            let connection = zbus::connection::Builder::address(logind.address.as_str())
+                .build()
+                .await
+                .unwrap();
+            let mut screen =
+                Screen::new(vec!["/bin/sh".into(), "-c".into(), script.clone().into()]);
+            let mut said = screen.said().boxed_local().fuse();
+            let (_, locked) = ask_behind_lock(
+                &connection,
+                &mut screen,
+                &mut said,
+                &async |_: &str| {},
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap();
+            // The person has unlocked it by now, and so isn't asked again.
+            assert!(locked && !screen.locked());
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        assert_eq!(count(&runs), 2);
+        std::fs::remove_file(&runs).unwrap();
+    }
+
+    #[test]
     fn a_bus_that_closes_while_logind_is_silent_ends_the_daemon_with_an_error() {
         let (script, runs) = first_then("closes", 9, "echo locked; exec sleep 12", "exit 1");
         let ended = with_daemon(&script, Silent::GetSession, async |logind, _| {
             until("a lock screen", || count(&runs) == 1).await;
-            let _ = logind.bus.lock().unwrap().0.kill();
+            logind.stop_bus();
             std::future::pending().await
         });
         assert!(matches!(ended, Some(Err(_))), "{ended:?}");
@@ -1050,7 +1101,7 @@ pub mod tests {
             Silent::Nothing,
             async |logind, _| {
                 logind.until((1, true)).await;
-                let _ = logind.bus.lock().unwrap().0.kill();
+                logind.stop_bus();
                 std::future::pending().await
             },
         );
