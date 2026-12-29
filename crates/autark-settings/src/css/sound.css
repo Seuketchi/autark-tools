@@ -1,1 +1,29 @@
 /* The Sound page's own style. */
+
+.sound-name { color: @on_picture; font-size: 20px; font-weight: 700; }
+.sound-said { color: @on_picture; font-size: 13px; }
+.sound-side { color: @on_picture; font-size: 12px; font-weight: 600; }
+.sound-pill {
+    background-color: @bubble;
+    border: 1px solid @bubble_line;
+    border-radius: 20px;
+    padding: 0 16px;
+    min-height: 38px;
+    box-shadow: 0 4px 14px alpha(@shadow, 0.12);
+}
+
+button.sound-card {
+    padding: 8px 12px;
+    min-height: 42px;
+    border: 1px solid @border;
+    border-radius: 10px;
+    background: @surface;
+}
+button.sound-card.chosen {
+    padding: 7px 9px 7px 11px;
+    border: 2px solid @accent;
+    background: alpha(@accent, 0.14);
+}
+.sound-card .mark { min-width: 0; font-weight: 700; }
+.sound-card-name { font-size: 13px; }
+.chosen .sound-card-name { font-weight: 600; }

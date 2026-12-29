@@ -10,6 +10,7 @@ pub const NAMES: Names = Names {
         ("Sound effects", &[]),
         ("Output volume", &[]),
         ("Mute", &[]),
+        ("Balance", &["Left", "Right"]),
         ("Test sound", &[]),
         ("Play sound effects", &[]),
         ("Input level", &[]),
