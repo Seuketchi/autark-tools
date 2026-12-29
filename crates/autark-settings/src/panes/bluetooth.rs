@@ -2,6 +2,8 @@
 //! their battery when they report it), and the ones nearby to pair, with the passkey to confirm shown in
 //! the row. While the pane is on screen the laptop searches and can be found under its name.
 
+mod picture;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -11,19 +13,41 @@ use gtk::glib;
 use gtk::prelude::*;
 use zbus::OwnedObjectPath;
 
-use crate::bluez::{self, Ask, Snapshot};
+use crate::bluez::{self, Ask, Gadget, Radio, Snapshot};
 use crate::{bus, icon, privileged, ui};
+
+/// How long a search shows the radar with nothing on it.
+const SEARCH: Duration = Duration::from_secs(30);
 
 /// A pairing under way, started here.
 struct Pairing {
     path: String,
+    /// The passkey or code to show large.
+    code: Option<String>,
     /// What to tell the person: the passkey to compare, the code to type, or that it's waiting.
     note: String,
     /// Waiting for "Confirm".
     answer: Option<async_channel::Sender<bool>>,
 }
 
+/// A pairing that didn't take, until it is tried again or put away.
+struct Failed {
+    path: String,
+    name: String,
+    reason: String,
+}
+
 struct Bluetooth {
+    failed: RefCell<Option<Failed>>,
+    /// The first stretch of a search, when the radar shows even with nothing found yet.
+    looking: Cell<bool>,
+    /// "Search again" was pressed, so the radar shows over the connected devices too.
+    asked: Cell<bool>,
+    /// Which search this is, so an earlier one's end does not end it.
+    round: Cell<u32>,
+    /// A "⋯" menu is up, and a reading came meanwhile: drawn once it shuts.
+    menu_open: Cell<bool>,
+    stale: Cell<bool>,
     connection: RefCell<Option<zbus::Connection>>,
     snapshot: RefCell<Snapshot>,
     agent: Cell<bool>,
@@ -46,19 +70,7 @@ pub fn build() -> gtk::Widget {
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
-    let bluetooth = Rc::new(Bluetooth {
-        connection: RefCell::default(),
-        snapshot: RefCell::default(),
-        agent: Cell::new(false),
-        top: ui::group(),
-        lists: gtk::Box::new(gtk::Orientation::Vertical, 18),
-        status: status.clone(),
-        pairing: RefCell::default(),
-        busy: RefCell::default(),
-        later: ui::Debounce::default(),
-        shown: Cell::new(false),
-        drawn: Cell::new(false),
-    });
+    let bluetooth = Bluetooth::new(status.clone());
     column.append(&bluetooth.top);
     column.append(&bluetooth.lists);
     ui::status_at_top(&column, &status);
@@ -84,6 +96,28 @@ pub fn build() -> gtk::Widget {
 }
 
 impl Bluetooth {
+    fn new(status: gtk::Label) -> Rc<Self> {
+        Rc::new(Self {
+            connection: RefCell::default(),
+            snapshot: RefCell::default(),
+            agent: Cell::new(false),
+            top: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            lists: gtk::Box::new(gtk::Orientation::Vertical, 20),
+            status,
+            pairing: RefCell::default(),
+            failed: RefCell::default(),
+            looking: Cell::default(),
+            asked: Cell::default(),
+            round: Cell::default(),
+            menu_open: Cell::default(),
+            stale: Cell::default(),
+            busy: RefCell::default(),
+            later: ui::Debounce::default(),
+            shown: Cell::new(false),
+            drawn: Cell::new(false),
+        })
+    }
+
     async fn start(self: &Rc<Self>) {
         let connection = match bus::system().await {
             Ok(connection) => connection,
@@ -177,10 +211,10 @@ impl Bluetooth {
                 answer,
             } => match pairing.as_mut().filter(|pairing| pairing.path == device) {
                 Some(pairing) => {
-                    pairing.note = format!(
-                        "Pairing… confirm {} on the device",
-                        bluez::spaced(&format!("{passkey:06}"))
-                    );
+                    let code = format!("{passkey:06}");
+                    pairing.note =
+                        format!("Pairing… confirm {} on the device", bluez::spaced(&code));
+                    pairing.code = Some(code);
                     pairing.answer = Some(answer);
                 }
                 // Not started here: refused.
@@ -194,6 +228,7 @@ impl Bluetooth {
                         "Type {} on the device, then press Enter",
                         bluez::spaced(&code)
                     );
+                    pairing.code = Some(code);
                 }
             }
             Ask::Done => {
@@ -220,6 +255,9 @@ impl Bluetooth {
         else {
             return;
         };
+        if on {
+            self.look(false);
+        }
         glib::spawn_future_local(async move {
             let Ok(proxy) = bluez::AdapterProxy::builder(&connection)
                 .path(adapter.path)
@@ -235,6 +273,68 @@ impl Bluetooth {
                 let _ = proxy.stop_discovery().await;
             }
             let _ = proxy.set_discoverable(on).await;
+        });
+    }
+
+    /// Shows the radar for a while, over the connected devices too when it was `asked` for.
+    fn look(self: &Rc<Self>, asked: bool) {
+        let round = self.round.get().wrapping_add(1);
+        self.round.set(round);
+        self.looking.set(true);
+        self.asked.set(asked);
+        self.render();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(SEARCH, move || {
+            if let Some(bluetooth) = weak.upgrade()
+                && bluetooth.round.get() == round
+            {
+                bluetooth.looking.set(false);
+                bluetooth.render();
+            }
+        });
+    }
+
+    /// Starts BlueZ's search over, which drops what it found that has since gone.
+    fn search_again(self: &Rc<Self>) {
+        let (Some(connection), Some(adapter)) =
+            (self.connection(), self.snapshot.borrow().adapter.clone())
+        else {
+            return self.look(true);
+        };
+        self.look(true);
+        glib::spawn_future_local(async move {
+            let Ok(proxy) = bluez::AdapterProxy::builder(&connection)
+                .path(adapter.path)
+                .build()
+                .await
+            else {
+                return;
+            };
+            let _ = proxy.stop_discovery().await;
+            let _ = proxy.start_discovery().await;
+        });
+    }
+
+    fn power(self: &Rc<Self>, path: OwnedObjectPath, on: bool) {
+        let bluetooth = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(connection) = bluetooth.connection() else {
+                return;
+            };
+            let result = async {
+                bluez::AdapterProxy::builder(&connection)
+                    .path(path)
+                    .build()
+                    .await?
+                    .set_powered(on)
+                    .await
+            };
+            bluetooth.report(
+                result
+                    .await
+                    .err()
+                    .map(|error| bus::message(error, bluez::DAEMON)),
+            );
         });
     }
 
@@ -277,6 +377,12 @@ impl Bluetooth {
     }
 
     fn render(self: &Rc<Self>) {
+        // Not from under an open menu.
+        if self.menu_open.get() {
+            self.stale.set(true);
+            return;
+        }
+        self.stale.set(false);
         ui::rebuild_keeping_focus(&[&self.top, &self.lists], || self.build_page());
     }
 
@@ -290,154 +396,302 @@ impl Bluetooth {
             self.top.append(&label);
             return;
         };
-        let bluetooth = self.clone();
-        let path = adapter.path.clone();
-        let power = ui::switch(adapter.powered, move |on| {
-            let (bluetooth, path) = (bluetooth.clone(), path.clone());
-            glib::spawn_future_local(async move {
-                let Some(connection) = bluetooth.connection() else {
-                    return;
-                };
-                let result = async {
-                    bluez::AdapterProxy::builder(&connection)
-                        .path(path)
-                        .build()
-                        .await?
-                        .set_powered(on)
-                        .await
-                };
-                bluetooth.report(
-                    result
-                        .await
-                        .err()
-                        .map(|error| bus::message(error, bluez::DAEMON)),
-                );
+        if !adapter.powered {
+            let turn_on = ui::button("Turn on Bluetooth", {
+                let bluetooth = self.clone();
+                let path = adapter.path.clone();
+                move |_| bluetooth.power(path.clone(), true)
             });
+            turn_on.add_css_class("suggested");
+            turn_on.set_widget_name("bt:on");
+            self.top.append(&picture::off(&turn_on));
+            self.mine(&adapter, snapshot.mine.iter());
+            return;
+        }
+        let power = ui::switch(true, {
+            let bluetooth = self.clone();
+            let path = adapter.path.clone();
+            move |on| bluetooth.power(path.clone(), on)
         });
         ui::name(&power, "Bluetooth");
         power.set_widget_name("bt:power");
-        let name = if adapter.alias.is_empty() {
-            "this laptop".to_owned()
+        let ours = if adapter.alias.is_empty() {
+            "This laptop"
         } else {
-            format!("“{}”", adapter.alias)
+            &adapter.alias
         };
-        let note = adapter
-            .powered
-            .then(|| format!("This laptop shows up as {name} while this pane is open"));
-        self.top
-            .append(&ui::row("Bluetooth", note.as_deref(), &power));
-        if !adapter.powered {
+
+        if let Some(pairing) = self.pairing.borrow().as_ref() {
+            self.top
+                .append(&self.pairing_picture(ours, pairing, &snapshot));
+            self.mine(&adapter, snapshot.mine.iter());
             return;
         }
-
-        let group = ui::group();
-        for device in &snapshot.mine {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            line.append(&tile(&device.icon));
-            let status = match (device.connected, device.battery) {
-                (true, Some(battery)) => format!("Connected · battery {battery}%"),
-                (true, None) => "Connected".to_owned(),
-                (false, _) => "Not connected".to_owned(),
-            };
-            let texts = texts(&device.name, &status);
-            if device.connected {
-                texts
-                    .last_child()
-                    .inspect(|note| note.add_css_class("good"));
-            }
-            line.append(&texts);
-            let busy = self.busy.borrow().contains(&device.path.to_string());
-            let bluetooth = self.clone();
-            let (path, connected) = (device.path.to_string(), device.connected);
-            let action = ui::button(
-                match (busy, connected) {
-                    (true, true) => "Disconnecting…",
-                    (true, false) => "Connecting…",
-                    (false, true) => "Disconnect",
-                    (false, false) => "Connect",
-                },
-                move |_| bluetooth.connect(path.clone(), !connected),
-            );
-            action.set_sensitive(!busy);
-            action.set_widget_name(&format!("bt:connect:{}", device.path));
-            ui::name(
-                &action,
-                &format!(
-                    "{} {}",
-                    if connected { "Disconnect" } else { "Connect" },
-                    device.name
-                ),
-            );
-            line.append(&action);
-            line.append(&self.forget_button(
-                adapter.path.clone(),
-                device.path.clone(),
-                &device.name,
-            ));
-            group.append(&line);
+        if let Some(failed) = self.failed.borrow().as_ref() {
+            self.top
+                .append(&self.failed_picture(ours, failed, &snapshot));
+            self.mine(&adapter, snapshot.mine.iter());
+            return;
         }
-        if snapshot.mine.is_empty() {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            line.append(&ui::note("No devices paired yet"));
-            group.append(&line);
-        }
-        self.lists.append(&ui::section("My devices", None, &group));
-
-        let group = ui::group();
-        let pairing = self.pairing.borrow();
-        for device in &snapshot.nearby {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-            ui::mark_row(&line);
-            line.append(&tile(&device.icon));
-            let this = pairing
-                .as_ref()
-                .filter(|pairing| pairing.path == device.path.as_str());
-            line.append(&texts(
-                &device.name,
-                this.map_or("Ready to pair", |pairing| pairing.note.as_str()),
-            ));
-            let bluetooth = self.clone();
-            let path = device.path.to_string();
-            let (label, waiting) = match this {
-                Some(pairing) if pairing.answer.is_some() => ("Confirm", false),
-                Some(_) => ("Pair", true),
-                None => ("Pair", pairing.is_some()),
-            };
-            let name = device.name.clone();
-            let action = ui::button(label, move |_| {
-                bluetooth.pair_or_confirm(path.clone(), name.clone())
-            });
-            action.set_sensitive(!waiting);
-            action.set_widget_name(&format!("bt:pair:{}", device.path));
-            ui::name(&action, &format!("{label} {}", device.name));
-            if this.is_some() {
+        let connected: Vec<&Gadget> = snapshot.mine.iter().filter(|one| one.connected).collect();
+        let radar = if connected.is_empty() {
+            self.looking.get() || !snapshot.nearby.is_empty()
+        } else {
+            self.looking.get() && self.asked.get()
+        };
+        if radar {
+            let found: Vec<picture::Found> = snapshot
+                .nearby
+                .iter()
+                .map(|device| picture::Found {
+                    glyph: bluez::glyph(&device.icon),
+                    name: device.name.clone(),
+                    ring: device.ring,
+                })
+                .collect();
+            let (frame, buttons) = picture::searching(&power, &found);
+            for (button, device) in buttons.iter().zip(&snapshot.nearby) {
                 let bluetooth = self.clone();
-                let path = device.path.to_string();
-                let cancel = ui::button("Cancel", move |_| bluetooth.cancel_pairing(path.clone()));
-                cancel.set_widget_name(&format!("bt:cancel:{}", device.path));
-                ui::name(&cancel, &format!("Cancel pairing {}", device.name));
-                line.append(&cancel);
+                let (path, name) = (device.path.to_string(), device.name.clone());
+                button.connect_clicked(move |_| {
+                    bluetooth.pair_or_confirm(path.clone(), name.clone())
+                });
+                button.set_widget_name(&format!("bt:pair:{}", device.path));
             }
-            line.append(&action);
+            self.top.append(&frame);
+            self.mine(&adapter, snapshot.mine.iter());
+            if let Some(rest) = snapshot.nearby.get(picture::HELD..)
+                && !rest.is_empty()
+            {
+                self.nearby(rest, None);
+            }
+        } else if connected.is_empty() {
+            let again = self.again_button();
+            again.add_css_class("glass");
+            self.top.append(&picture::nothing(&power, &again));
+            self.mine(&adapter, snapshot.mine.iter());
+        } else {
+            let cards: Vec<gtk::Box> = connected
+                .iter()
+                .map(|device| {
+                    picture::card(
+                        bluez::glyph(&device.icon),
+                        &device.name,
+                        &status(device),
+                        device.battery,
+                        &[
+                            self.connect_button(device).upcast(),
+                            self.more(&adapter, device).upcast(),
+                        ],
+                    )
+                })
+                .collect();
+            let name = if adapter.alias.is_empty() {
+                "this laptop".to_owned()
+            } else {
+                format!("“{}”", adapter.alias)
+            };
+            let text = format!("This laptop shows up as {name} while this page is open");
+            self.top.append(&picture::connected(&power, &text, &cards));
+            self.mine(&adapter, snapshot.mine.iter().filter(|one| !one.connected));
+            self.nearby(&snapshot.nearby, Some(&self.again_button()));
+        }
+    }
+
+    fn pairing_picture(
+        self: &Rc<Self>,
+        ours: &str,
+        pairing: &Pairing,
+        snapshot: &Snapshot,
+    ) -> gtk::Overlay {
+        let device = find(snapshot, &pairing.path);
+        let name = device.map_or("Device", |device| device.name.as_str());
+        let mut buttons = vec![self.cancel_button(&pairing.path, name)];
+        if pairing.answer.is_some() {
+            buttons.push(self.pair_button("Confirm", &pairing.path, name));
+        }
+        picture::pairing(
+            &picture::Ends {
+                ours,
+                theirs: name,
+                glyph: bluez::glyph(device.map_or("", |device| &device.icon)),
+            },
+            pairing.code.as_deref(),
+            &pairing.note,
+            &buttons,
+        )
+    }
+
+    fn failed_picture(
+        self: &Rc<Self>,
+        ours: &str,
+        failed: &Failed,
+        snapshot: &Snapshot,
+    ) -> gtk::Overlay {
+        let device = find(snapshot, &failed.path);
+        picture::failed(
+            &picture::Ends {
+                ours,
+                theirs: &failed.name,
+                glyph: bluez::glyph(device.map_or("", |device| &device.icon)),
+            },
+            &format!("Couldn’t pair with {}", failed.name),
+            &failed.reason,
+            &[
+                self.cancel_button(&failed.path, &failed.name),
+                self.pair_button("Try again", &failed.path, &failed.name),
+            ],
+        )
+    }
+
+    fn pair_button(self: &Rc<Self>, label: &str, path: &str, name: &str) -> gtk::Button {
+        let bluetooth = self.clone();
+        let device = (path.to_owned(), name.to_owned());
+        let button = ui::button(label, move |_| {
+            bluetooth.pair_or_confirm(device.0.clone(), device.1.clone())
+        });
+        button.add_css_class("suggested");
+        button.set_widget_name(&format!("bt:pair:{path}"));
+        ui::name(&button, &format!("{label} {name}"));
+        button
+    }
+
+    fn cancel_button(self: &Rc<Self>, path: &str, name: &str) -> gtk::Button {
+        let bluetooth = self.clone();
+        let device = path.to_owned();
+        let button = ui::button("Cancel", move |_| bluetooth.cancel_pairing(device.clone()));
+        button.add_css_class("glass");
+        button.set_widget_name(&format!("bt:cancel:{path}"));
+        ui::name(&button, &format!("Cancel pairing {name}"));
+        button
+    }
+
+    fn again_button(self: &Rc<Self>) -> gtk::Button {
+        let bluetooth = self.clone();
+        let button = ui::button("Search again", move |_| bluetooth.search_again());
+        button.set_widget_name("bt:search");
+        button
+    }
+
+    fn connect_button(self: &Rc<Self>, device: &Gadget) -> gtk::Button {
+        let busy = self.busy.borrow().contains(&device.path.to_string());
+        let bluetooth = self.clone();
+        let (path, connected) = (device.path.to_string(), device.connected);
+        let button = ui::button(
+            match (busy, connected) {
+                (true, true) => "Disconnecting…",
+                (true, false) => "Connecting…",
+                (false, true) => "Disconnect",
+                (false, false) => "Connect",
+            },
+            move |_| bluetooth.connect(path.clone(), !connected),
+        );
+        button.set_sensitive(!busy);
+        button.set_widget_name(&format!("bt:connect:{}", device.path));
+        ui::name(
+            &button,
+            &format!(
+                "{} {}",
+                if connected { "Disconnect" } else { "Connect" },
+                device.name
+            ),
+        );
+        button
+    }
+
+    /// "⋯": forgetting the device.
+    fn more(self: &Rc<Self>, adapter: &Radio, device: &Gadget) -> gtk::MenuButton {
+        let menu = gtk::MenuButton::new();
+        menu.add_css_class("more");
+        menu.set_valign(gtk::Align::Center);
+        menu.set_child(Some(&super::vpn::dots()));
+        menu.set_widget_name(&format!("bt:more:{}", device.path));
+        ui::name(&menu, &format!("More for {}", device.name));
+        let popover = gtk::Popover::new();
+        popover.add_css_class("menu");
+        popover.set_has_arrow(false);
+        // Its right edge under the button's.
+        popover.set_halign(gtk::Align::End);
+        let forget = self.forget_button(adapter.path.clone(), device.path.clone(), &device.name);
+        let shut = popover.downgrade();
+        forget.connect_clicked(move |_| {
+            if let Some(popover) = shut.upgrade() {
+                popover.popdown();
+            }
+        });
+        popover.set_child(Some(&forget));
+        popover.connect_map({
+            let bluetooth = Rc::downgrade(self);
+            move |_| {
+                if let Some(bluetooth) = bluetooth.upgrade() {
+                    bluetooth.menu_open.set(true);
+                }
+            }
+        });
+        popover.connect_unmap({
+            let bluetooth = Rc::downgrade(self);
+            move |_| {
+                let Some(bluetooth) = bluetooth.upgrade() else {
+                    return;
+                };
+                bluetooth.menu_open.set(false);
+                // Not from inside the menu's own closing.
+                glib::idle_add_local_once(move || {
+                    if bluetooth.stale.get() {
+                        bluetooth.render();
+                    }
+                });
+            }
+        });
+        menu.set_popover(Some(&popover));
+        menu
+    }
+
+    /// The paired devices as rows: with their switch button while Bluetooth is on.
+    fn mine<'a>(self: &Rc<Self>, adapter: &Radio, devices: impl Iterator<Item = &'a Gadget>) {
+        let group = ui::group();
+        for device in devices {
+            let line = row(&device.icon, &device.name, Some(&status(device)));
+            if adapter.powered {
+                line.append(&self.connect_button(device));
+            }
+            line.append(&self.more(adapter, device));
             group.append(&line);
         }
-        if snapshot.nearby.is_empty() {
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
+        if self.snapshot.borrow().mine.is_empty() {
+            group.append(&row("audio-headphones", "No devices paired yet", None));
+        }
+        // All of them are in the picture.
+        if group.first_child().is_some() {
+            self.lists.append(&ui::section("My devices", None, &group));
+        }
+    }
+
+    /// The unpaired ones in range, each with its "Pair".
+    fn nearby(self: &Rc<Self>, devices: &[Gadget], again: Option<&gtk::Button>) {
+        let group = ui::group();
+        for device in devices {
+            let line = row(&device.icon, &device.name, Some("Ready to pair"));
+            let button = self.pair_button("Pair", device.path.as_str(), &device.name);
+            button.remove_css_class("suggested");
+            line.append(&button);
+            group.append(&line);
+        }
+        if devices.is_empty() {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             ui::mark_row(&line);
+            line.add_css_class("bt-row");
             line.append(&ui::note(
                 "Nothing else nearby. Put a device in pairing mode to see it here.",
             ));
             group.append(&line);
         }
-        let aside = ui::note(if adapter.discovering {
-            "Searching…"
-        } else {
-            ""
-        });
-        self.lists
-            .append(&ui::section("Nearby", Some(&aside), &group));
+        let section = ui::section("Nearby", None, &group);
+        if let (Some(again), Some(top)) = (again, section.first_child().and_downcast::<gtk::Box>())
+        {
+            top.append(again);
+        }
+        self.lists.append(&section);
     }
 
     /// Forget, for a paired device.
@@ -450,7 +704,7 @@ impl Bluetooth {
         let bluetooth = self.clone();
         let widget_name = format!("bt:forget:{device}");
         let called = name.to_owned();
-        let forget = ui::button("Forget", move |button| {
+        let forget = ui::button("Forget…", move |button| {
             let (bluetooth, adapter, device) = (bluetooth.clone(), adapter.clone(), device.clone());
             privileged::confirm(
                 button,
@@ -460,6 +714,7 @@ impl Bluetooth {
                 move || bluetooth.forget(adapter, device),
             );
         });
+        forget.add_css_class("flat");
         forget.add_css_class("danger");
         forget.set_widget_name(&widget_name);
         ui::name(&forget, &format!("Forget {name}"));
@@ -543,8 +798,10 @@ impl Bluetooth {
         let Some(connection) = self.connection() else {
             return;
         };
+        self.failed.take();
         *self.pairing.borrow_mut() = Some(Pairing {
             path: path.clone(),
+            code: None,
             note: "Pairing…".into(),
             answer: None,
         });
@@ -564,24 +821,36 @@ impl Bluetooth {
                 Ok::<(), zbus::Error>(())
             };
             let result = result.await;
-            bluetooth.pairing.borrow_mut().take();
-            bluetooth.report(
-                result
-                    .err()
-                    .map(|error| failed(&format!("Couldn’t pair with {name}"), error)),
-            );
+            // Cancelled here meanwhile: nothing to say.
+            if bluetooth
+                .pairing
+                .borrow_mut()
+                .take_if(|pairing| pairing.path == path)
+                .is_none()
+            {
+                return;
+            }
+            *bluetooth.failed.borrow_mut() = result.err().map(|error| Failed {
+                path,
+                name,
+                reason: reason(error),
+            });
             bluetooth.render();
         });
     }
 
+    /// Stops a pairing under way, or puts away one that failed.
     fn cancel_pairing(self: &Rc<Self>, path: String) {
-        let answer = self
+        let pairing = self
             .pairing
             .borrow_mut()
-            .as_mut()
-            .filter(|pairing| pairing.path == path)
-            .and_then(|pairing| pairing.answer.take());
-        if let Some(answer) = answer {
+            .take_if(|pairing| pairing.path == path);
+        self.failed.take();
+        self.render();
+        let Some(pairing) = pairing else {
+            return;
+        };
+        if let Some(answer) = pairing.answer {
             let _ = answer.try_send(false);
         }
         let Some(connection) = self.connection() else {
@@ -600,127 +869,305 @@ impl Bluetooth {
 }
 
 /// BlueZ's error names, in words.
-fn failed(what: &str, error: zbus::Error) -> String {
-    let reason = match &error {
-        zbus::Error::MethodError(name, ..) => match name.as_str() {
-            "org.bluez.Error.AuthenticationCanceled" | "org.bluez.Error.AuthenticationRejected" => {
-                Some("it was cancelled")
-            }
-            "org.bluez.Error.AuthenticationFailed" | "org.bluez.Error.AuthenticationTimeout" => {
-                Some("the device didn’t confirm. Put it in pairing mode and try again")
-            }
-            "org.bluez.Error.ConnectionAttemptFailed" | "org.bluez.Error.Failed" => {
-                Some("the device didn’t answer. Is it on and close by?")
-            }
-            "org.bluez.Error.InProgress" => Some("it’s already under way"),
-            "org.bluez.Error.Blocked" | "org.bluez.Error.NotReady" => {
-                Some("Bluetooth is off or blocked")
-            }
-            _ => None,
-        },
-        _ => None,
+fn why(error: &zbus::Error) -> Option<&'static str> {
+    let zbus::Error::MethodError(name, ..) = error else {
+        return None;
     };
-    match reason {
-        Some(reason) => format!("{what}: {reason}."),
+    Some(match name.as_str() {
+        "org.bluez.Error.AuthenticationCanceled" | "org.bluez.Error.AuthenticationRejected" => {
+            "it was cancelled."
+        }
+        "org.bluez.Error.AuthenticationFailed" | "org.bluez.Error.AuthenticationTimeout" => {
+            "the device didn’t confirm. Put it in pairing mode and try again."
+        }
+        "org.bluez.Error.ConnectionAttemptFailed" | "org.bluez.Error.Failed" => {
+            "the device didn’t answer. Is it on and close by?"
+        }
+        "org.bluez.Error.InProgress" => "it’s already under way.",
+        "org.bluez.Error.Blocked" | "org.bluez.Error.NotReady" => "Bluetooth is off or blocked.",
+        _ => return None,
+    })
+}
+
+fn failed(what: &str, error: zbus::Error) -> String {
+    match why(&error) {
+        Some(why) => format!("{what}: {why}"),
         None => format!("{what}: {}", bus::message(error, bluez::DAEMON)),
     }
 }
 
-/// A device's glyph on a quiet tile.
-fn tile(icon_name: &str) -> gtk::DrawingArea {
-    let glyph = bluez::glyph(icon_name);
-    let area = gtk::DrawingArea::builder()
-        .content_width(32)
-        .content_height(32)
-        .valign(gtk::Align::Center)
-        .build();
-    area.set_draw_func(move |_, cr, width, height| {
-        let look = theme::look();
-        theme::set_source(cr, &look.palette.text, 0.07);
-        let (width, height, radius) = (f64::from(width), f64::from(height), 8.0);
-        cr.new_sub_path();
-        cr.arc(
-            width - radius,
-            radius,
-            radius,
-            -std::f64::consts::FRAC_PI_2,
-            0.0,
-        );
-        cr.arc(
-            width - radius,
-            height - radius,
-            radius,
-            0.0,
-            std::f64::consts::FRAC_PI_2,
-        );
-        cr.arc(
-            radius,
-            height - radius,
-            radius,
-            std::f64::consts::FRAC_PI_2,
-            std::f64::consts::PI,
-        );
-        cr.arc(
-            radius,
-            radius,
-            radius,
-            std::f64::consts::PI,
-            1.5 * std::f64::consts::PI,
-        );
-        cr.close_path();
-        cr.fill().ok();
-        theme::set_source(cr, &look.palette.text, 1.0);
-        cr.translate(7.0, 7.0);
-        icon::stroke(cr, glyph, 18.0);
-    });
-    theme::redraw_on_change(&area);
-    area
+/// Why a pairing didn't take, as its own sentence.
+fn reason(error: zbus::Error) -> String {
+    let Some(why) = why(&error) else {
+        return bus::message(error, bluez::DAEMON);
+    };
+    let mut letters = why.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
 }
 
-fn texts(title: &str, note: &str) -> gtk::Box {
+fn find<'a>(snapshot: &'a Snapshot, path: &str) -> Option<&'a Gadget> {
+    snapshot
+        .mine
+        .iter()
+        .chain(&snapshot.nearby)
+        .find(|device| device.path.as_str() == path)
+}
+
+fn status(device: &Gadget) -> String {
+    match (device.connected, device.battery) {
+        (true, Some(battery)) => format!("Connected · battery {battery}%"),
+        (true, None) => "Connected".to_owned(),
+        (false, _) => "Not connected".to_owned(),
+    }
+}
+
+/// A row of a list: the device's sign, its name and what it is doing.
+fn row(icon_name: &str, name: &str, note: Option<&str>) -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    ui::mark_row(&line);
+    line.add_css_class("bt-row");
+    let glyph = bluez::glyph(icon_name);
+    let area = gtk::DrawingArea::builder()
+        .content_width(20)
+        .content_height(20)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    area.set_draw_func(move |_, cr, _, _| {
+        theme::set_source(cr, &theme::look().palette.text, 1.0);
+        icon::stroke(cr, glyph, 20.0);
+    });
+    theme::redraw_on_change(&area);
+    line.append(&area);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    column.add_css_class("bt-words");
     column.set_hexpand(true);
     column.set_valign(gtk::Align::Center);
-    let label = gtk::Label::new(Some(title));
+    let label = gtk::Label::new(Some(name));
     label.add_css_class("row-label");
     label.set_xalign(0.0);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     column.append(&label);
-    let note = ui::note(note);
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    column.append(&note);
-    column
+    if let Some(note) = note {
+        let note = ui::note(note);
+        note.set_xalign(0.0);
+        column.append(&note);
+    }
+    line.append(&column);
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bluez::{Gadget, Radio};
+
+    fn path(name: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!("/org/bluez/{name}")).unwrap()
+    }
+
+    fn gadget(id: &str, name: &str, connected: bool) -> Gadget {
+        Gadget {
+            path: path(id),
+            name: name.into(),
+            icon: "audio-headphones".into(),
+            connected,
+            battery: connected.then_some(80),
+            ring: 1,
+        }
+    }
+
+    /// Headphones connected, a mouse paired and a speaker nearby.
+    fn around() -> Snapshot {
+        Snapshot {
+            adapter: Some(Radio {
+                path: path("hci0"),
+                alias: "fake-laptop".into(),
+                powered: true,
+                discovering: true,
+            }),
+            mine: vec![
+                gadget("phones", "Fernway Headphones", true),
+                gadget("mouse", "Larkspur Mouse", false),
+            ],
+            nearby: vec![gadget("speaker", "Tideline Speaker", false)],
+        }
+    }
+
+    fn page(snapshot: Snapshot) -> Rc<Bluetooth> {
+        gtk::init().expect("a display");
+        let bluetooth = Bluetooth::new(ui::note(""));
+        *bluetooth.snapshot.borrow_mut() = snapshot;
+        bluetooth.render();
+        bluetooth
+    }
+
+    fn all(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+        found.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            all(&next, found);
+            child = next.next_sibling();
+        }
+    }
+
+    fn widgets(bluetooth: &Bluetooth) -> Vec<gtk::Widget> {
+        let mut found = Vec::new();
+        all(bluetooth.top.upcast_ref(), &mut found);
+        all(bluetooth.lists.upcast_ref(), &mut found);
+        found
+    }
+
+    fn words(bluetooth: &Bluetooth) -> Vec<String> {
+        widgets(bluetooth)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .map(|label| label.text().to_string())
+            .collect()
+    }
+
+    fn says(bluetooth: &Bluetooth, text: &str) -> bool {
+        words(bluetooth).iter().any(|word| word == text)
+    }
+
+    fn button(bluetooth: &Bluetooth, what: &str, device: &str) -> Option<gtk::Button> {
+        let name = format!("bt:{what}:{}", path(device));
+        widgets(bluetooth)
+            .into_iter()
+            .filter(|widget| widget.widget_name() == name.as_str())
+            .find_map(|widget| widget.downcast().ok())
+    }
+
+    fn named(bluetooth: &Bluetooth, name: &str) -> bool {
+        widgets(bluetooth)
+            .iter()
+            .any(|widget| widget.widget_name() == name)
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn connected_devices_head_the_page_as_cards() {
+        let bluetooth = page(around());
+        let words = words(&bluetooth);
+        let count = |text: &str| words.iter().filter(|word| *word == text).count();
+        assert_eq!(count("Fernway Headphones"), 1, "only its card: {words:?}");
+        for text in [
+            "This laptop shows up as “fake-laptop” while this page is open",
+            "Connected · battery 80%",
+            "My devices",
+            "Larkspur Mouse",
+            "Nearby",
+            "Ready to pair",
+        ] {
+            assert!(count(text) > 0, "{text}: {words:?}");
+        }
+        assert!(
+            widgets(&bluetooth)
+                .iter()
+                .any(|widget| widget.has_css_class("bt-card"))
+        );
+        assert!(button(&bluetooth, "connect", "phones").is_some());
+        assert!(button(&bluetooth, "forget", "phones").is_some());
+        assert!(named(&bluetooth, "bt:search"));
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn off_says_so_and_keeps_the_paired_devices() {
+        let mut snapshot = around();
+        snapshot.adapter.as_mut().unwrap().powered = false;
+        let bluetooth = page(snapshot);
+        assert!(says(&bluetooth, "Bluetooth is off"));
+        assert!(named(&bluetooth, "bt:on"));
+        assert!(button(&bluetooth, "forget", "mouse").is_some());
+        assert!(button(&bluetooth, "connect", "mouse").is_none());
+        assert!(!says(&bluetooth, "Nearby"));
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn with_nothing_connected_the_nearby_devices_lie_on_the_radar() {
+        let mut snapshot = around();
+        snapshot.mine.remove(0);
+        let bluetooth = page(snapshot);
+        assert!(says(&bluetooth, "Searching…"));
+        let found = button(&bluetooth, "pair", "speaker").expect("its bubble");
+        assert!(found.has_css_class("bt-found"));
+        assert!(!says(&bluetooth, "Nearby"), "it is not listed twice");
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_search_that_finds_nothing_says_so() {
+        let mut snapshot = around();
+        snapshot.mine.clear();
+        snapshot.nearby.clear();
+        let bluetooth = page(snapshot);
+        assert!(says(&bluetooth, "Nothing else nearby"));
+        assert!(says(&bluetooth, "No devices paired yet"));
+        assert!(named(&bluetooth, "bt:search"));
+        bluetooth.looking.set(true);
+        bluetooth.render();
+        assert!(says(&bluetooth, "Searching…"));
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn pairing_shows_the_passkey_and_a_failure_offers_another_go() {
+        let bluetooth = page(around());
+        let speaker = path("speaker").to_string();
+        let (answer, _answered) = async_channel::bounded(1);
+        *bluetooth.pairing.borrow_mut() = Some(Pairing {
+            path: speaker.clone(),
+            code: Some("482913".into()),
+            note: "Pairing… confirm 482 913 on the device".into(),
+            answer: Some(answer),
+        });
+        bluetooth.render();
+        for digit in [
+            "4",
+            "8",
+            "2",
+            "9",
+            "1",
+            "3",
+            "Tideline Speaker",
+            "fake-laptop",
+        ] {
+            assert!(says(&bluetooth, digit), "{digit}");
+        }
+        let confirm = button(&bluetooth, "pair", "speaker").expect("Confirm");
+        assert_eq!(confirm.label().as_deref(), Some("Confirm"));
+        assert!(button(&bluetooth, "cancel", "speaker").is_some());
+
+        *bluetooth.pairing.borrow_mut() = None;
+        *bluetooth.failed.borrow_mut() = Some(Failed {
+            path: speaker,
+            name: "Tideline Speaker".into(),
+            reason: "The device didn’t confirm.".into(),
+        });
+        bluetooth.render();
+        assert!(says(&bluetooth, "Couldn’t pair with Tideline Speaker"));
+        assert!(says(&bluetooth, "The device didn’t confirm."));
+        let again = button(&bluetooth, "pair", "speaker").expect("Try again");
+        assert_eq!(again.label().as_deref(), Some("Try again"));
+        button(&bluetooth, "cancel", "speaker")
+            .expect("Cancel")
+            .emit_clicked();
+        assert!(!says(&bluetooth, "Couldn’t pair with Tideline Speaker"));
+    }
 
     #[test]
     #[ignore = "needs a Wayland display"]
     fn forgetting_a_device_asks_first() {
-        gtk::init().expect("a display");
-        let bluetooth = Rc::new(Bluetooth {
-            connection: RefCell::default(),
-            snapshot: RefCell::default(),
-            agent: Cell::new(false),
-            top: ui::group(),
-            lists: gtk::Box::new(gtk::Orientation::Vertical, 0),
-            status: ui::note(""),
-            pairing: RefCell::default(),
-            busy: RefCell::default(),
-            later: ui::Debounce::default(),
-            shown: Cell::new(false),
-            drawn: Cell::new(false),
-        });
-        let path = |path: &str| OwnedObjectPath::try_from(path).unwrap();
-        bluetooth
-            .forget_button(
-                path("/org/bluez/hci0"),
-                path("/org/bluez/hci0/dev_1"),
-                "Buds",
-            )
+        let mut snapshot = around();
+        snapshot.mine[1].name = "Buds".into();
+        let bluetooth = page(snapshot);
+        button(&bluetooth, "forget", "mouse")
+            .expect("in its menu")
             .emit_clicked();
         let (title, ..) = crate::privileged::take_question().expect("a question");
         assert_eq!(title, "Forget Buds?");

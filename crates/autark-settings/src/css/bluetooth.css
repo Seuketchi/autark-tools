@@ -1,1 +1,43 @@
 /* The Bluetooth page's own style. */
+
+/* A connected device's card on the picture. */
+.bt-card {
+  padding: 15px;
+  border: 1px solid @bubble_line;
+  border-radius: 10px;
+  background-color: @bubble;
+  box-shadow: 0 4px 14px alpha(black, 0.08);
+}
+.bt-card-name { color: @text; font-weight: 600; }
+
+/* A device on the radar: a button that is only its bubble and name. */
+window.settings button.bt-found {
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+}
+.bt-pill {
+  padding: 1px 9px;
+  border-radius: 10px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+window.settings button.bt-found:hover .bt-pill { background-color: @surface; }
+
+.bt-end { color: @on_picture; font-size: 12px; font-weight: 600; }
+.bt-digit {
+  border: 1px solid @bubble_line;
+  border-radius: 8px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 28px;
+  font-weight: 700;
+  box-shadow: 0 4px 10px alpha(black, 0.06);
+}
+
+/* A device's row: its sign, then words where the design has them. */
+window.settings .group > .row.bt-row { padding: 6px 15px; }
+.bt-row .bt-words { margin-left: 8px; }

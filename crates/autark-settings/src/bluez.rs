@@ -67,6 +67,8 @@ pub struct Gadget {
     pub icon: String,
     pub connected: bool,
     pub battery: Option<u8>,
+    /// How far off it sounds: the ring of the radar it lies on, nought the nearest.
+    pub ring: u8,
 }
 
 type Properties = std::collections::HashMap<String, OwnedVariant>;
@@ -124,6 +126,16 @@ pub async fn read(connection: &zbus::Connection) -> zbus::Result<Snapshot> {
             name: if named { alias } else { address },
             icon: text(&device, "Icon"),
             connected: flag(&device, "Connected"),
+            // A paired one is listed, not placed, so its signal does not redraw the page.
+            ring: if flag(&device, "Paired") {
+                ring(None)
+            } else {
+                ring(
+                    device
+                        .get("RSSI")
+                        .and_then(|value| i16::try_from(value).ok()),
+                )
+            },
             battery: interface(interfaces, "org.bluez.Battery1").and_then(|battery| {
                 battery
                     .get("Percentage")
@@ -144,6 +156,15 @@ pub async fn read(connection: &zbus::Connection) -> zbus::Result<Snapshot> {
         .nearby
         .sort_by_key(|gadget| gadget.name.to_lowercase());
     Ok(snapshot)
+}
+
+/// The radar's ring for a signal strength in dBm; a device that tells none lies on the outer one.
+pub fn ring(rssi: Option<i16>) -> u8 {
+    match rssi {
+        Some(-55..) => 0,
+        Some(-70..) => 1,
+        _ => 2,
+    }
 }
 
 /// Calls `changed` whenever anything of BlueZ's changes, BlueZ starting or stopping included.
@@ -338,6 +359,20 @@ pub fn glyph(icon: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stronger_signal_is_a_nearer_ring() {
+        for (rssi, expected) in [
+            (Some(-40), 0),
+            (Some(-55), 0),
+            (Some(-56), 1),
+            (Some(-70), 1),
+            (Some(-71), 2),
+            (None, 2),
+        ] {
+            assert_eq!(ring(rssi), expected, "{rssi:?}");
+        }
+    }
 
     #[test]
     fn passkeys_read_in_threes() {
