@@ -357,6 +357,8 @@ run_tests() {
   inside
   filter=$1
   shift
+  # Mesa writes its shader cache into HOME from threads of its own, at any moment: rm then finds the folder not empty.
+  export MESA_SHADER_CACHE_DISABLE=true
   start_session light
   start_fakes "${FAKES:-}"
   export GDK_BACKEND=wayland
