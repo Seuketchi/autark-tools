@@ -6,5 +6,7 @@ Comment=What's in this machine, which drivers run it, and its laptop controls
 Exec=autark-hw
 Icon=autark-hw
 Terminal=false
+# What it opened is System's Hardware page in Settings now; the entry stays for the name and icon of its notices.
+NoDisplay=true
 Categories=System;Settings;HardwareSettings;
 Keywords=hardware;drivers;devices;battery;fans;keyboard;backlight;

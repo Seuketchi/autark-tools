@@ -24,7 +24,7 @@ The Rust tools behind [Autark](https://github.com/Seuketchi/autark): the desktop
 | `autark-archive` | Archives: look inside a zip or tar, take things out, pack files up through `bsdtar`; extraction never overwrites anything |
 | `autark-keys` | Keyboard shortcuts: every key combination Wayfire answers, read from its own config so it is never out of date |
 | `autark-clock` | Clock: alarms, a timer and a stopwatch; alarms and timers ring through systemd user timers, with the window closed |
-| `autark-hw` | Hardware: every device and its driver, what's missing and why, and the laptop's controls; `autark-hw devices`, `doctor` and `controls` work without the window |
+| `autark-hw` | Hardware: `autark-hw devices`, `doctor` and `controls` list every device and its driver, what's missing and why, and the laptop's controls; `watch` and `rules` run at login. Its window is now in Settings |
 | `autark-hw-helper` | Root helper for `autark-hw`, started by D-Bus on demand: loads a driver for hardware that's here and sets a power profile or charge limit, from a short allowlist, after polkit agrees (see `hardware/README.md`) |
 | `autark-notes` | Notes: Apple Notes surface over plain Markdown vaults, with links, backlinks and graph view |
 | `autark-files` | Files app, sharing file code with Notes |

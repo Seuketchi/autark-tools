@@ -1,6 +1,7 @@
-# Hardware: what the app does
+# Hardware: what it does
 
-The Hardware window (`autark-hw`) shows what needs attention, the laptop's own controls and every device. This file
+System's **Hardware** page in Settings shows what needs attention and every device; the laptop's own controls are on the
+pages for them, and `autark-hw` on its own opens Settings. This file
 covers what it does beyond what the kernel's standard interfaces offer; `hardware/README.md` has the rest.
 
 ## iPhone fast charging
@@ -22,8 +23,8 @@ its end ("3 parts need no driver"), which opens on a click.
 
 ## Keyboard light
 
-A card shown when the laptop has MSI's four-zone "MysticLight MS-1565" controller (USB `1462:1601`), which no kernel
-driver runs. It is separate from "Keyboard backlight" above it, which is the embedded controller's four levels.
+A card on the Keyboard page, shown when the laptop has MSI's four-zone "MysticLight MS-1565" controller (USB `1462:1601`), which no kernel
+driver runs. It is separate from "Keyboard backlight", which is the embedded controller's four levels.
 
 | Control | What it does | Used by |
 | --- | --- | --- |
@@ -36,8 +37,8 @@ driver runs. It is separate from "Keyboard backlight" above it, which is the emb
 
 Colour cycle and Wave run through a fixed rainbow. A pick is sent at once, a slider when it is let go.
 
-**The choice.** The keyboard can't be asked what it shows, so the window shows what was last picked there, kept in
-`~/.config/autark/keyboard-light.toml`. Opening the window sends nothing. `autark-hw watch` sends the saved choice
+**The choice.** The keyboard can't be asked what it shows, so the page shows what was last picked there, kept in
+`~/.config/autark/keyboard-light.toml`. Opening the page sends nothing. `autark-hw watch` sends the saved choice
 once at login. OpenRGB marks the controller as saving its settings itself, so this may never be needed; that has not
 been checked on the keyboard.
 

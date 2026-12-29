@@ -9,9 +9,6 @@
 #[path = "rules/daemon.rs"]
 mod daemon;
 mod gui;
-#[cfg(test)]
-#[path = "../../autark-common/testing/pane_check.rs"]
-mod pane_check;
 mod watch;
 
 use autark_hw::aliases;
@@ -21,7 +18,7 @@ use autark_hw::doctor::{self, Finding, Machine, Status};
 use autark_hw::kernel_log;
 
 const USAGE: &str =
-    "usage: autark-hw [devices|doctor|controls|watch|rules]   (no command opens the window)";
+    "usage: autark-hw [devices|doctor|controls|watch|rules]   (no command opens Settings)";
 
 fn kernel() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
