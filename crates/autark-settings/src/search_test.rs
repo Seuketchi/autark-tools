@@ -33,7 +33,7 @@ fn search_finds_the_page_for_the_words_people_type() {
         ("mouse speed", "mouse"),
         ("scroll direction", "mouse"),
         ("battery percentage", "power"),
-        ("app permissions", "network"),
+        ("app permissions", "app-access"),
         ("automation", "fans"),
     ]
     .into_iter()

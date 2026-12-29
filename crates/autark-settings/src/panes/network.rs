@@ -13,6 +13,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use serde_json::Value;
 
+use crate::ui::chain;
 use crate::{bus, iwd, privileged, ui};
 use autark_airplane as airplane;
 
@@ -54,7 +55,7 @@ const TLS: [(&str, &str); 3] = [
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Network", Some("What the network is doing, which DNS servers it asks, and which apps may use it. Join Wi-Fi networks on the Wi-Fi pane.")));
+    column.append(&ui::title("Network", Some("What the network is doing, and which DNS servers it asks. Join Wi-Fi networks on the Wi-Fi pane.")));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
@@ -67,13 +68,16 @@ pub fn build() -> gtk::Widget {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&body, &status);
     column.append(&body);
-    let apps = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    app_access_section(&apps, Rc::new(PolicyDir(NET_D.into())), &status);
-    column.append(&ui::section(
+    let apps = ui::group();
+    apps.append(&ui::door(
+        &ui::tile(32, |palette| &palette.sys_green, chain::GLOBE),
         "App access",
-        Some(&ui::note("Who may use the network")),
-        &apps,
+        Some(&format!("{} decided", super::app_access::decided())),
+        |door| {
+            let _ = door.activate_action("win.show-pane", Some(&"app-access".to_variant()));
+        },
     ));
+    column.append(&apps);
     let private = gtk::Box::new(gtk::Orientation::Vertical, 0);
     private_address_section(&private, Rc::new(IwdAddress::new(&private)), &status);
     column.append(&ui::section("Private Wi-Fi address", None, &private));
@@ -992,183 +996,7 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
 
 // ---- App access and the private Wi-Fi address: the lists and the mapping, with no D-Bus in them ----
 
-/// What the owner can say an app may do on the network, in the words the pane shows. `Ask` is an app with no answer yet:
-/// the firewall asks about it the first time it connects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Ask,
-    Allow,
-    LocalOnly,
-    TailnetOnly,
-    Block,
-}
-
-impl Access {
-    /// The four answers an owner can give, in the order the drop-down shows them.
-    pub const CHOICES: [Access; 4] = [
-        Access::Allow,
-        Access::LocalOnly,
-        Access::TailnetOnly,
-        Access::Block,
-    ];
-
-    /// The word the policy files use (`allow`, `lan`, `tailnet`, `block`). `Ask` has none: it is no line at all.
-    pub fn policy(self) -> Option<&'static str> {
-        match self {
-            Access::Ask => None,
-            Access::Allow => Some("allow"),
-            Access::LocalOnly => Some("lan"),
-            Access::TailnetOnly => Some("tailnet"),
-            Access::Block => Some("block"),
-        }
-    }
-
-    pub fn from_policy(word: &str) -> Option<Self> {
-        Self::CHOICES
-            .into_iter()
-            .find(|access| access.policy() == Some(word))
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Access::Ask => "Asks first",
-            Access::Allow => "Allow",
-            Access::LocalOnly => "Local network only",
-            Access::TailnetOnly => "Tailnet only",
-            Access::Block => "Block",
-        }
-    }
-}
-
-/// An installed app: its desktop id without `.desktop` (what the firewall keys on) and the name to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct App {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppRow {
-    pub id: String,
-    pub name: String,
-    pub access: Access,
-    /// A policy line for an app that isn't installed (any more).
-    pub installed: bool,
-}
-
-/// What the policy files in `/etc/autark/net.d` say, as `autark-netpolicy` reads them: `(file name, text)` in name
-/// order, a later file winning over an earlier one, a file that doesn't parse ignored whole and a line that isn't one of
-/// the four words ignored alone.
-pub fn merge_policies(files: &[(String, String)]) -> BTreeMap<String, Access> {
-    let mut merged = BTreeMap::new();
-    for (name, text) in files {
-        if !name.ends_with(".toml") {
-            continue;
-        }
-        let Ok(table) = text.parse::<toml::Table>() else {
-            continue;
-        };
-        let Some(apps) = table.get("apps").and_then(toml::Value::as_table) else {
-            continue;
-        };
-        for (app, value) in apps {
-            if let Some(access) = value.as_str().and_then(Access::from_policy) {
-                merged.insert(app.clone(), access);
-            }
-        }
-    }
-    merged
-}
-
-/// Installed apps by name, then policy lines for apps that aren't installed, by id.
-pub fn app_rows(apps: &[App], policies: &BTreeMap<String, Access>) -> Vec<AppRow> {
-    let mut rows: Vec<AppRow> = apps
-        .iter()
-        .map(|app| AppRow {
-            id: app.id.clone(),
-            name: app.name.clone(),
-            access: policies.get(&app.id).copied().unwrap_or(Access::Ask),
-            installed: true,
-        })
-        .collect();
-    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.id.clone()));
-    let gone = policies
-        .iter()
-        .filter(|(id, _)| !apps.iter().any(|app| &app.id == *id))
-        .map(|(id, access)| AppRow {
-            id: id.clone(),
-            name: id.clone(),
-            access: *access,
-            installed: false,
-        });
-    rows.extend(gone);
-    rows
-}
-
-/// Where the owner's answers go. They are read from the files in `/etc/autark/net.d`, which anyone may read, and changed
-/// by `autark-netpolicy` (the root daemon), which asks polkit for an administrator's password: Settings never writes them.
-pub trait AppAccess {
-    /// Every `*.toml` of the policy directory as `(name, text)`, sorted by name.
-    fn files(&self) -> Vec<(String, String)>;
-    /// Saves `access` for `app`, or says why it could not be.
-    fn set(&self, app: &str, access: Access, done: Done);
-}
-
-/// What `NetPolicy1.SetPolicy(s app, s policy)` is called with for an answer, or why there is no such call.
-pub fn set_call(app: &str, access: Access) -> Result<(String, &'static str), String> {
-    match access.policy() {
-        Some(word) => Ok((app.to_owned(), word)),
-        None => Err("An app can't be put back to asking from here.".to_owned()),
-    }
-}
-
-#[zbus::proxy(
-    interface = "org.autark.NetPolicy1",
-    default_service = "org.autark.NetPolicy1",
-    default_path = "/org/autark/NetPolicy1"
-)]
-trait NetPolicy {
-    fn set_policy(&self, app: &str, policy: &str) -> zbus::Result<()>;
-}
-
-/// The policy directory, read as the user (it's world-readable, root-owned); answers go to the daemon.
-pub struct PolicyDir(pub std::path::PathBuf);
-
-pub const NET_D: &str = "/etc/autark/net.d";
-impl AppAccess for PolicyDir {
-    fn files(&self) -> Vec<(String, String)> {
-        let mut files: Vec<(String, String)> = std::fs::read_dir(&self.0)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                name.ends_with(".toml").then_some(())?;
-                Some((name, std::fs::read_to_string(entry.path()).ok()?))
-            })
-            .collect();
-        files.sort();
-        files
-    }
-
-    fn set(&self, app: &str, access: Access, done: Done) {
-        let (app, word) = match set_call(app, access) {
-            Ok(call) => call,
-            Err(why) => return done(Err(why)),
-        };
-        glib::spawn_future_local(async move {
-            let result = async {
-                let connection = bus::system().await?;
-                NetPolicyProxy::new(&connection)
-                    .await?
-                    .set_policy(&app, word)
-                    .await
-            }
-            .await;
-            done(result.map_err(|error| bus::message(error, "autark-netpolicy")));
-        });
-    }
-}
+// ---- The private Wi-Fi address: the mapping, with no D-Bus in it ----
 
 /// What the Wi-Fi stack lets a network's address be made private.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1379,94 +1207,6 @@ impl PrivateAddress for IwdAddress {
             },
         );
     }
-}
-
-/// The apps that have a launcher entry.
-fn installed_apps() -> Vec<App> {
-    gtk::gio::AppInfo::all()
-        .iter()
-        .filter(|app| app.should_show())
-        .filter_map(|app| {
-            let id = app.id()?;
-            Some(App {
-                id: id.strip_suffix(".desktop").unwrap_or(&id).to_owned(),
-                name: app.name().to_string(),
-            })
-        })
-        .collect()
-}
-
-/// Fills `body` with a drop-down for each app. A change that the daemon refuses (a password not given, an owner's own
-/// file that wins) shows why and draws the list again with what is really saved.
-fn app_access_section(body: &gtk::Box, store: Rc<dyn AppAccess>, status: &gtk::Label) {
-    app_access_list(body, Rc::new(installed_apps()), store, status);
-}
-
-fn app_access_list(
-    body: &gtk::Box,
-    apps: Rc<Vec<App>>,
-    store: Rc<dyn AppAccess>,
-    status: &gtk::Label,
-) {
-    ui::clear(body);
-    let group = ui::group();
-    let policies = merge_policies(&store.files());
-    let rows = app_rows(&apps, &policies);
-    if rows.is_empty() {
-        group.append(&ui::note("No apps found."));
-    }
-    for row in rows {
-        let mut options: Vec<(&str, &str)> = Vec::new();
-        if row.access == Access::Ask {
-            options.push(("ask", Access::Ask.label()));
-        }
-        options.extend(
-            Access::CHOICES
-                .iter()
-                .map(|access| (access.policy().unwrap_or(""), access.label())),
-        );
-        let current = row.access.policy().unwrap_or("ask");
-        let dropdown = ui::choice(&options, current, {
-            let (body, apps, store, status, id) = (
-                body.clone(),
-                apps.clone(),
-                store.clone(),
-                status.clone(),
-                row.id.clone(),
-            );
-            move |choice| {
-                let Some(access) = Access::from_policy(choice) else {
-                    return;
-                };
-                let (body, status) = (body.clone(), status.clone());
-                let (apps, again) = (apps.clone(), store.clone());
-                // Once answered, "Asks first" can't be chosen again, so it stops being offered.
-                let first_answer = row.access == Access::Ask;
-                store.set(
-                    &id,
-                    access,
-                    Box::new(move |result| {
-                        status.set_visible(result.is_err());
-                        if let Err(why) = &result {
-                            status.set_label(why);
-                        }
-                        if result.is_err() || first_answer {
-                            glib::idle_add_local_once(move || {
-                                ui::rebuild_keeping_focus(&[&body], || {
-                                    app_access_list(&body, apps, again, &status)
-                                });
-                            });
-                        }
-                    }),
-                );
-            }
-        });
-        dropdown.set_widget_name(&format!("net:app:{}", row.id));
-        ui::name(&dropdown, &format!("Network access for {}", row.name));
-        let note = (!row.installed).then_some("Not installed");
-        group.append(&ui::row(&row.name, note, &dropdown));
-    }
-    body.append(&group);
 }
 
 /// Fills `body` with a switch for each known Wi-Fi network once iwd has been asked who they are.
@@ -1696,139 +1436,6 @@ mod tests {
         assert!(!status.is_visible(), "nothing was applied");
     }
 
-    fn file(name: &str, text: &str) -> (String, String) {
-        (name.to_owned(), text.to_owned())
-    }
-
-    #[test]
-    fn the_four_answers_map_to_the_policy_words_and_back() {
-        let words = ["allow", "lan", "tailnet", "block"];
-        for (access, word) in Access::CHOICES.iter().zip(words) {
-            assert_eq!(access.policy(), Some(word));
-            assert_eq!(Access::from_policy(word), Some(*access));
-        }
-        assert_eq!(Access::Ask.policy(), None);
-        assert_eq!(Access::from_policy("ask"), None);
-        assert_eq!(Access::from_policy("Allow"), None);
-    }
-
-    #[test]
-    fn the_drop_down_says_local_network_only_and_tailnet_only() {
-        let labels: Vec<&str> = Access::CHOICES.iter().map(|a| a.label()).collect();
-        assert_eq!(
-            labels,
-            ["Allow", "Local network only", "Tailnet only", "Block"]
-        );
-    }
-
-    #[test]
-    fn a_later_file_wins_and_the_asked_file_is_read_first() {
-        let policies = merge_policies(&[
-            file(
-                "00-asked.toml",
-                "[apps]\nfirefox = \"block\"\nkate = \"lan\"\n",
-            ),
-            file("10-owner.toml", "[apps]\nfirefox = \"allow\"\n"),
-        ]);
-        assert_eq!(policies["firefox"], Access::Allow);
-        assert_eq!(policies["kate"], Access::LocalOnly);
-    }
-
-    #[test]
-    fn a_broken_file_or_line_is_ignored_like_the_firewall_does() {
-        let policies = merge_policies(&[
-            file("00-asked.toml", "[apps]\nfirefox = \"block\"\n"),
-            file("10-broken.toml", "[apps\nfirefox = \"allow\"\n"),
-            file(
-                "20-lines.toml",
-                "[apps]\nkate = \"sometimes\"\n\"org.gnome.Calculator\" = \"tailnet\"\nbad = 3\n",
-            ),
-            file("30-notes.txt", "[apps]\nfirefox = \"lan\"\n"),
-        ]);
-        assert_eq!(policies["firefox"], Access::Block);
-        assert!(!policies.contains_key("kate"));
-        assert!(!policies.contains_key("bad"));
-        assert_eq!(policies["org.gnome.Calculator"], Access::TailnetOnly);
-    }
-
-    #[test]
-    fn an_app_with_no_line_is_asked_and_rows_sort_by_name() {
-        let apps = [
-            App {
-                id: "org.gnome.Calculator".into(),
-                name: "calculator".into(),
-            },
-            App {
-                id: "firefox".into(),
-                name: "Firefox".into(),
-            },
-            App {
-                id: "kate".into(),
-                name: "Kate".into(),
-            },
-        ];
-        let policies = merge_policies(&[file(
-            "10.toml",
-            "[apps]\nfirefox = \"lan\"\ngone = \"block\"\n",
-        )]);
-        let rows = app_rows(&apps, &policies);
-        let seen: Vec<(&str, Access, bool)> = rows
-            .iter()
-            .map(|r| (r.id.as_str(), r.access, r.installed))
-            .collect();
-        assert_eq!(
-            seen,
-            [
-                ("org.gnome.Calculator", Access::Ask, true),
-                ("firefox", Access::LocalOnly, true),
-                ("kate", Access::Ask, true),
-                ("gone", Access::Block, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_answer_is_sent_to_the_daemon_as_the_app_and_the_policy_word() {
-        assert_eq!(
-            set_call("org.gnome.Calculator", Access::LocalOnly),
-            Ok(("org.gnome.Calculator".to_owned(), "lan"))
-        );
-        assert_eq!(set_call("firefox", Access::Block).unwrap().1, "block");
-        assert_eq!(
-            set_call("firefox", Access::TailnetOnly).unwrap().1,
-            "tailnet"
-        );
-        assert_eq!(set_call("firefox", Access::Allow).unwrap().1, "allow");
-    }
-
-    #[test]
-    fn an_app_cannot_be_put_back_to_asking() {
-        assert!(set_call("firefox", Access::Ask).is_err());
-        let seen = Rc::new(RefCell::new(None));
-        let store = PolicyDir("/nonexistent".into());
-        let sink = seen.clone();
-        store.set(
-            "firefox",
-            Access::Ask,
-            Box::new(move |result| *sink.borrow_mut() = Some(result)),
-        );
-        assert!(seen.borrow().as_ref().unwrap().is_err());
-        assert!(store.files().is_empty());
-    }
-
-    #[test]
-    fn the_policy_directory_is_read_in_name_order() {
-        let dir = std::env::temp_dir().join(format!("autark-net-d-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("10-owner.toml"), "[apps]\nb = \"allow\"\n").unwrap();
-        std::fs::write(dir.join("00-asked.toml"), "[apps]\na = \"block\"\n").unwrap();
-        std::fs::write(dir.join("README"), "x").unwrap();
-        let files = PolicyDir(dir.clone()).files();
-        std::fs::remove_dir_all(&dir).unwrap();
-        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["00-asked.toml", "10-owner.toml"]);
-    }
-
     #[test]
     fn iwd_main_conf_decides_whether_the_per_network_setting_counts() {
         assert_eq!(
@@ -1965,59 +1572,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(router(&detail), None);
-    }
-
-    /// Answers that stay in memory.
-    struct Answers(RefCell<Vec<(String, Access)>>);
-
-    impl AppAccess for Answers {
-        fn files(&self) -> Vec<(String, String)> {
-            let lines: String = self
-                .0
-                .borrow()
-                .iter()
-                .map(|(app, access)| format!("\"{app}\" = \"{}\"\n", access.policy().unwrap()))
-                .collect();
-            vec![("00.toml".to_owned(), format!("[apps]\n{lines}"))]
-        }
-
-        fn set(&self, app: &str, access: Access, done: Done) {
-            self.0.borrow_mut().push((app.to_owned(), access));
-            done(Ok(()));
-        }
-    }
-
-    fn dropdown(root: &gtk::Widget) -> Option<gtk::DropDown> {
-        root.clone().downcast().ok().or_else(|| {
-            std::iter::successors(root.first_child(), |child| child.next_sibling())
-                .find_map(|child| dropdown(&child))
-        })
-    }
-
-    #[test]
-    #[ignore = "needs a Wayland display"]
-    fn an_answered_app_is_no_longer_offered_asks_first() {
-        gtk::init().expect("a display");
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let apps = Rc::new(vec![App {
-            id: "kate".into(),
-            name: "Kate".into(),
-        }]);
-        let store = Rc::new(Answers(RefCell::default()));
-        app_access_list(&body, apps, store.clone(), &gtk::Label::new(None));
-        let choices = |body: &gtk::Box| {
-            dropdown(body.upcast_ref())
-                .expect("a drop-down")
-                .model()
-                .unwrap()
-                .n_items()
-        };
-        assert_eq!(choices(&body), 5);
-        dropdown(body.upcast_ref()).unwrap().set_selected(1);
-        while gtk::glib::MainContext::default().iteration(false) {}
-        assert_eq!(*store.0.borrow(), [("kate".to_owned(), Access::Allow)]);
-        assert_eq!(choices(&body), 4, "what would be ignored is not offered");
-        assert_eq!(dropdown(body.upcast_ref()).unwrap().selected(), 0);
     }
 
     #[test]

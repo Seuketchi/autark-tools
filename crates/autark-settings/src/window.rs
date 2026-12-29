@@ -1330,16 +1330,16 @@ mod tests {
         };
         let page = || shell.pages.visible_child().expect("a page");
 
-        // Network has a door to VPN, and none to the pages not yet built.
+        // Network has doors to App access and VPN, and none to the pages not yet built.
         let doors = || -> Vec<String> {
             buttons(&page(), "door")
                 .iter()
                 .filter_map(|door| said(door.upcast_ref()).first().cloned())
                 .collect()
         };
-        assert_eq!(doors(), ["VPN"]);
+        assert_eq!(doors(), ["App access", "VPN"]);
         assert!(buttons(&shell.window, "back").is_empty());
-        buttons(&page(), "door")[0].emit_clicked();
+        buttons(&page(), "door")[1].emit_clicked();
         spin(600);
         assert_eq!(open(), "vpn");
         assert_eq!(current(), ["Network"]);

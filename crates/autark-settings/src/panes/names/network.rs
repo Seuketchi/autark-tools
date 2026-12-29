@@ -9,7 +9,7 @@ pub const NAMES: Names = Names {
         ("IP address", &[]),
         ("DNS", &[]),
         ("Encrypted DNS", &[]),
-        ("App access", &["App permissions", "Network access"]),
+        ("App access", &[]),
     ],
     also: &[
         "Internet",
