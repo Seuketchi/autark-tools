@@ -241,34 +241,7 @@ fn load(module: &str, done: impl FnOnce(Result<(), String>) + 'static) {
     if let Some(load) = LOAD.with_borrow(Clone::clone) {
         return done(load(module));
     }
-    let bus = match gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
-        Ok(bus) => bus,
-        Err(error) => return done(Err(error.message().to_owned())),
-    };
-    bus.call(
-        Some("org.autark.Hardware1"),
-        "/org/autark/Hardware1",
-        "org.autark.Hardware1",
-        "LoadModule",
-        Some(&(module,).to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        120_000,
-        gio::Cancellable::NONE,
-        move |result| done(result.map(drop).map_err(|error| refused(error.message()))),
-    );
-}
-
-/// What a failed helper call says to the person.
-fn refused(message: &str) -> String {
-    if message.contains("ServiceUnknown") || message.contains("not provided by any .service") {
-        "The hardware helper isn't installed. It needs root once: see hardware/README.md."
-            .to_owned()
-    } else {
-        message
-            .rsplit_once(": ")
-            .map_or(message.to_owned(), |(_, rest)| rest.to_owned())
-    }
+    autark_hw::apply::helper("LoadModule", (module,).to_variant(), done);
 }
 
 #[cfg(test)]
@@ -454,11 +427,7 @@ fn show(view: &Rc<View>) {
                 finding.device.drivers.join(", ")
             )
         };
-        let fast = if found.fast.contains(&finding.device.path) {
-            " · Fast charging"
-        } else {
-            ""
-        };
+        let fast = fast_said(&found.fast, finding);
         group.append(&device_row(
             finding,
             &format!("{runs}{fast}"),
@@ -472,7 +441,7 @@ fn show(view: &Rc<View>) {
 
     let group = ui::group();
     for parts in behind.chunk_by(|a, b| a.device.class == b.device.class) {
-        folded(&group, parts);
+        folded(&group, parts, &found.fast);
     }
     if group.first_child().is_some() {
         view.listed
@@ -547,8 +516,17 @@ fn device_row(finding: &Finding, said: &str, end: &gtk::Widget) -> gtk::Box {
     row
 }
 
+/// What a device's row adds when it is among the `fast` ones.
+fn fast_said(fast: &[String], finding: &Finding) -> &'static str {
+    if fast.contains(&finding.device.path) {
+        " · Fast charging"
+    } else {
+        ""
+    }
+}
+
 /// One kind of the parts behind the scenes: a row that opens to theirs.
-fn folded(group: &gtk::Box, parts: &[&Finding]) {
+fn folded(group: &gtk::Box, parts: &[&Finding], fast: &[String]) {
     let class = parts[0].device.class;
     let (colour, glyph) = kind(class);
     let quiet = parts
@@ -567,6 +545,7 @@ fn folded(group: &gtk::Box, parts: &[&Finding]) {
         } else {
             format!("Runs with {}", finding.device.drivers.join(", "))
         };
+        let runs = format!("{runs}{}", fast_said(fast, finding));
         rows.append(&device_row(finding, &runs, &status(finding)));
     }
     rows.set_visible(false);
@@ -691,6 +670,40 @@ mod tests {
         assert_eq!(ids(&attention), ["2"]);
         assert_eq!(ids(&inside), ["1"]);
         assert_eq!(ids(&behind), ["3", "4"]);
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_device_that_charges_fast_says_so() {
+        gtk::init().expect("a display");
+        let phone = finding("05ac:12a8", Class::Other, "iPhone", Status::Working);
+        FAKE.with_borrow_mut(|fake| {
+            *fake = Some(Scan {
+                fast: vec![phone.device.path.clone()],
+                findings: vec![phone],
+                ..Scan::default()
+            });
+        });
+        let page = build();
+        let window = gtk::Window::new();
+        window.set_child(Some(&page));
+        window.present();
+        settle(300);
+        fn words(widget: &gtk::Widget) -> String {
+            let mut said = widget
+                .downcast_ref::<gtk::Label>()
+                .map(|label| label.label().to_string())
+                .unwrap_or_default();
+            let mut next = widget.first_child();
+            while let Some(child) = next {
+                said.push_str(&words(&child));
+                next = child.next_sibling();
+            }
+            said
+        }
+        let row = find(&page, "hardware:device:05ac:12a8").expect("its row");
+        assert!(words(&row).contains("· Fast charging"), "{}", words(&row));
+        window.close();
     }
 
     #[test]
