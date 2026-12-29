@@ -25,6 +25,8 @@ pub const NAMES: Names = Names {
         "Night light fade",
         "Fade length",
     ],
+    // The page draws the Graphics card row itself, with what it is set to.
+    own_doors: true,
     kept: Some(
         "follows the displays daemon's Changed signal from a task that holds the page for good",
     ),
