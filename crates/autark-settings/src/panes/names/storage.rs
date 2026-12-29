@@ -10,11 +10,10 @@ pub const NAMES: Names = Names {
         ("Cache", &[]),
         ("Free up space", &[]),
         ("Cleaner", &[]),
-        ("Reclaim", &[]),
         ("Clean up", &[]),
         ("Thumbnails", &[]),
         ("Free up", &[]),
     ],
-    also: &["Disk", "Drive", "Disk space", "Clear the cache"],
+    also: &["Disk", "Drive", "Disk space", "Clear the cache", "Reclaim"],
     ..Names::NONE
 };

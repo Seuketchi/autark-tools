@@ -5,20 +5,19 @@ use autark_common::{theme, wallpaper};
 use gtk::glib;
 use gtk::prelude::*;
 
-use super::{about, datetime, language, storage};
+use super::storage::FULL;
+use super::{about, datetime, language, storage, updates};
 use crate::ui::{self, live};
 use crate::{icon, panes};
 
 /// How high the picture is.
 const HEIGHT: i32 = 200;
-/// The disk is called full past this share of it.
-const FULL: f64 = 0.9;
 
 /// Storage's sign in the strokes a tile can draw.
 const DISKS: &str =
     "M4 6a8 3 0 1 0 16 0a8 3 0 1 0-16 0zM4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0";
-const TICK: &str = "M20 6L9 17l-5-5";
-const ALERT: &str = "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z";
+pub(super) const TICK: &str = "M20 6L9 17l-5-5";
+pub(super) const ALERT: &str = "M12 9v4M12 17h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z";
 
 /// What could be read of how the computer stands.
 #[derive(Clone, Copy, Default)]
@@ -34,7 +33,7 @@ struct Standing {
 impl Standing {
     fn read() -> Self {
         Standing {
-            updates: None,
+            updates: updates::waiting(),
             disk: storage::space("/"),
             drivers: None,
         }
@@ -137,7 +136,7 @@ pub fn build() -> gtk::Widget {
     page.upcast()
 }
 
-fn find(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+pub(super) fn find(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     if widget.widget_name() == name {
         return Some(widget.clone());
     }

@@ -22,60 +22,170 @@ use gtk::{gio, glib};
 
 use crate::ui;
 
-/// Where a disk bar changes colour. GTK gives a bar the class of the first offset at or above its value: `low` up to
-/// 80 % (the accent), `high` up to 90 % (amber) and `full` beyond (red), which the shared app sheet's `levelbar`
-/// rules draw.
-const OFFSETS: [(&str, f64); 3] = [("low", 0.8), ("high", 0.9), ("full", 1.0)];
+mod picture;
 
-/// A disk's use bar, with its colour offsets.
-fn disk_bar() -> gtk::LevelBar {
-    let bar = gtk::LevelBar::builder()
-        .min_value(0.0)
-        .max_value(1.0)
-        .width_request(220)
-        .valign(gtk::Align::Center)
-        .build();
-    for (name, up_to) in OFFSETS {
-        bar.add_offset_value(name, up_to);
-    }
-    bar
-}
+pub(super) use picture::FULL;
+use picture::{Picture, parts};
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Storage", None));
-
-    // Each disk is asked how full it is on a thread of its own: a network mount that doesn't answer leaves only its
-    // own row waiting, not the page.
-    let disks = ui::group();
-    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    for (target, kind) in mounted(&table) {
-        let bar = disk_bar();
-        let row = ui::row(&target, Some("Working it out…"), &bar);
-        disks.append(&row);
-        let note = row_note(&row);
-        glib::spawn_future_local(async move {
-            let asked = target.clone();
-            let Ok(Some((total, used))) = gio::spawn_blocking(move || usage(&asked)).await else {
-                return;
-            };
-            // As df does: a file system with no size is not a disk.
-            if total == 0 {
-                row.set_visible(false);
-                return;
-            }
-            bar.set_value(used as f64 / total as f64);
-            if let Some(note) = note {
-                note.set_label(&format!("{} used of {} · {kind}", size(used), size(total)));
-            }
-        });
-    }
-    column.append(&ui::section("Disks", None, &disks));
-
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let picture = Picture::new(space(&home.to_string_lossy()).unwrap_or_default());
+    column.append(&picture.frame);
+
+    // What a clean up did.
+    let result = ui::note("");
+    result.set_wrap(true);
+    result.set_hexpand(true);
+    let done = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    done.add_css_class("storage-freed");
+    done.append(&gtk::Label::new(Some("✓")));
+    done.append(&result);
+    done.set_visible(false);
+    column.append(&done);
+    let problem = ui::note("");
+    problem.add_css_class("error");
+    problem.set_wrap(true);
+    problem.set_visible(false);
+
     let tidy = ui::group();
     let trash_size = ui::value("Working it out…");
     let empty = gtk::Button::with_label("Empty Trash…");
+    let cache_size = ui::value("Working it out…");
+    // A size stays on its line: the note beside it gives way.
+    trash_size.set_wrap(false);
+    cache_size.set_wrap(false);
+    // On while emptying runs: a size worked out meanwhile must not turn the button back on.
+    let emptying = Rc::new(Cell::new(false));
+
+    let free_up = gtk::Button::with_label("Free up…");
+    free_up.add_css_class("small");
+    let cleaner = ui::row(
+        "Free up space",
+        Some(
+            "Old downloads, build caches and other leftovers the cleaner knows are safe. You see what goes before it does",
+        ),
+        &free_up,
+    );
+    tidy.append(&cleaner);
+
+    let biggest = ui::group();
+    let folders = ui::section("Largest folders in your home", None, &biggest);
+    folders.set_visible(false);
+
+    // Looks at the home folder, the Trash and the cache, off the main thread. Asked again while it looks, it looks
+    // once more when it is done, so what changed meanwhile shows.
+    let looking = Rc::new(Cell::new(false));
+    let stale = Rc::new(Cell::new(false));
+    let measure: Rc<dyn Fn()> = Rc::new({
+        let (home, trash_size, empty, emptying, cache_size, biggest, folders, cleaner, free_up) = (
+            home.clone(),
+            trash_size.clone(),
+            empty.clone(),
+            emptying.clone(),
+            cache_size.clone(),
+            biggest.clone(),
+            folders.clone(),
+            cleaner.clone(),
+            free_up.clone(),
+        );
+        move || {
+            if looking.replace(true) {
+                stale.set(true);
+                return;
+            }
+            let (home, trash_size, empty, emptying, cache_size, biggest, folders) = (
+                home.clone(),
+                trash_size.clone(),
+                empty.clone(),
+                emptying.clone(),
+                cache_size.clone(),
+                biggest.clone(),
+                folders.clone(),
+            );
+            let (cleaner, free_up, picture, looking, stale) = (
+                cleaner.clone(),
+                free_up.clone(),
+                picture.clone(),
+                looking.clone(),
+                stale.clone(),
+            );
+            glib::spawn_future_local(async move {
+                loop {
+                    stale.set(false);
+                    let asked = home.clone();
+                    let sizes = gio::spawn_blocking(move || {
+                        let trash_bytes = trash_size_of(&files::trashed(&[]));
+                        let cache_bytes = folder_size(&asked.join(".cache"));
+                        let space = space(&asked.to_string_lossy()).unwrap_or_default();
+                        (trash_bytes, cache_bytes, children(&asked), space)
+                    })
+                    .await;
+                    let Ok((trash_bytes, cache_bytes, top, space)) = sizes else {
+                        break;
+                    };
+                    if !emptying.get() {
+                        show_trash_size(&trash_size, &empty, trash_bytes);
+                    }
+                    cache_size.set_label(&if cache_bytes > 0 {
+                        size(cache_bytes)
+                    } else {
+                        "Empty".to_owned()
+                    });
+                    picture.show(space, parts(space.0, &top, cache_bytes));
+                    ui::clear(&biggest);
+                    for (name, bytes) in top.into_iter().take(8) {
+                        biggest.append(&ui::row(&name, None, &ui::value(&size(bytes))));
+                    }
+                    folders.set_visible(biggest.first_child().is_some());
+                    // A nearly full disk puts the cleaner forward.
+                    let full = space.1 > 0 && space.0 as f64 / space.1 as f64 > FULL;
+                    for (widget, class) in [
+                        (cleaner.upcast_ref::<gtk::Widget>(), "storage-suggest"),
+                        (free_up.upcast_ref(), "suggested"),
+                    ] {
+                        if full {
+                            widget.add_css_class(class);
+                        } else {
+                            widget.remove_css_class(class);
+                        }
+                    }
+                    if !stale.get() {
+                        break;
+                    }
+                }
+                looking.set(false);
+            });
+        }
+    });
+    let report: Report = {
+        let (done, result, problem, measure) = (
+            done.clone(),
+            result.clone(),
+            problem.clone(),
+            measure.clone(),
+        );
+        Rc::new(move |outcome: Result<String, String>| {
+            done.set_visible(outcome.is_ok());
+            problem.set_visible(outcome.is_err());
+            match outcome {
+                Ok(text) => result.set_label(&text),
+                Err(text) => problem.set_label(&text),
+            }
+            // Something may be gone either way.
+            measure();
+        })
+    };
+    free_up.connect_clicked({
+        let report = report.clone();
+        move |button| free_up_flow(button, RECLAIM, &report)
+    });
+    empty.add_css_class("small");
+    empty.connect_clicked({
+        let (trash_size, report, emptying) = (trash_size.clone(), report.clone(), emptying.clone());
+        move |button| empty_trash_flow(button, &trash_size, &report, &emptying)
+    });
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     line.append(&trash_size);
     line.append(&empty);
@@ -84,31 +194,6 @@ pub fn build() -> gtk::Widget {
         Some("Shared with Files and every app that moves things to the Trash, on this disk and on drives"),
         &line,
     ));
-    let cache_size = ui::value("Working it out…");
-    let result = ui::note("");
-    result.set_wrap(true);
-    result.set_visible(false);
-    let problem = ui::note("");
-    problem.add_css_class("error");
-    problem.set_wrap(true);
-    problem.set_visible(false);
-    let report: Report = {
-        let (result, problem) = (result.clone(), problem.clone());
-        Rc::new(move |outcome: Result<String, String>| {
-            result.set_visible(outcome.is_ok());
-            problem.set_visible(outcome.is_err());
-            match outcome {
-                Ok(text) => result.set_label(&text),
-                Err(text) => problem.set_label(&text),
-            }
-        })
-    };
-    // On while emptying runs: a size worked out meanwhile must not turn the button back on.
-    let emptying = Rc::new(Cell::new(false));
-    empty.connect_clicked({
-        let (trash_size, report, emptying) = (trash_size.clone(), report.clone(), emptying.clone());
-        move |button| empty_trash_flow(button, &trash_size, &report, &emptying)
-    });
     let clear = ui::button("Clear…", {
         let (home, cache_size, report) = (home.clone(), cache_size.clone(), report.clone());
         move |button| {
@@ -120,64 +205,45 @@ pub fn build() -> gtk::Widget {
     line.append(&clear);
     tidy.append(&ui::row(
         "Caches",
-        Some("~/.cache: thumbnails and downloads apps can fetch again. You see what goes before it does"),
+        Some("Thumbnails and downloads apps can fetch again. You see what goes before it does"),
         &line,
     ));
-    let free_up = ui::button("Free up…", {
-        let report = report.clone();
-        move |button| free_up_flow(button, RECLAIM, &report)
-    });
-    tidy.append(&ui::row(
-        "Free up space",
-        Some("Old downloads, build caches and other leftovers the cleaner (autark-reclaim) knows are safe. You see what goes before it does"),
-        &free_up,
-    ));
     column.append(&ui::section("Clean up", None, &tidy));
-    column.append(&result);
-    column.append(&problem);
-
-    let biggest = ui::group();
-    let waiting = ui::note("Looking at your home folder…");
-    biggest.append(&waiting);
-    column.append(&ui::section("Largest folders in your home", None, &biggest));
+    column.append(&folders);
+    column.append(&ui::section("Disks", None, &disks()));
+    ui::status_at_top(&column, &problem);
 
     // Worked out again each time the pane is shown, so what was trashed (or emptied) elsewhere meanwhile shows.
-    let measuring = Rc::new(Cell::new(false));
-    page.connect_map(move |_| {
-        if measuring.replace(true) {
-            return;
-        }
-        let (home, trash_size, empty, emptying, cache_size, biggest, measuring) = (
-            home.clone(),
-            trash_size.clone(),
-            empty.clone(),
-            emptying.clone(),
-            cache_size.clone(),
-            biggest.clone(),
-            measuring.clone(),
-        );
+    page.connect_map(move |_| measure());
+    page.upcast()
+}
+
+/// A row to each mounted disk. Each is asked how full it is on a thread of its own: a network mount that doesn't
+/// answer leaves only its own row waiting, not the page.
+fn disks() -> gtk::Box {
+    let disks = ui::group();
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    for (target, kind) in mounted(&table) {
+        let value = ui::value("Working it out…");
+        let row = ui::row(&target, Some(&kind), &value);
+        disks.append(&row);
         glib::spawn_future_local(async move {
-            let sizes = gio::spawn_blocking(move || {
-                let trash_bytes = trash_size_of(&files::trashed(&[]));
-                let cache_bytes = folder_size(&home.join(".cache"));
-                (trash_bytes, cache_bytes, children(&home))
-            })
-            .await;
-            measuring.set(false);
-            let Ok((trash_bytes, cache_bytes, top)) = sizes else {
+            let Ok(Some((used, total, _))) = gio::spawn_blocking(move || space(&target)).await
+            else {
                 return;
             };
-            if !emptying.get() {
-                show_trash_size(&trash_size, &empty, trash_bytes);
+            // As df does: a file system with no size is not a disk.
+            if total == 0 {
+                row.set_visible(false);
+                return;
             }
-            cache_size.set_label(&size(cache_bytes));
-            ui::clear(&biggest);
-            for (name, bytes) in top.into_iter().take(8) {
-                biggest.append(&ui::row(&name, None, &ui::value(&size(bytes))));
+            value.set_label(&format!("{} used of {}", size(used), size(total)));
+            if used as f64 / total as f64 > FULL {
+                value.add_css_class("warning");
             }
         });
-    });
-    page.upcast()
+    }
+    disks
 }
 
 /// File system kinds that hold no files of their own on a disk.
@@ -251,11 +317,6 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// How big the file system at `target` is and how much of it is used, in bytes.
-fn usage(target: &str) -> Option<(u64, u64)> {
-    space(target).map(|(used, total, _)| (total, used))
-}
-
 /// The bytes used, in all, and free to write to on the disk at `target`. The free ones are what `df` calls available:
 /// some are kept back for root.
 pub(super) fn space(target: &str) -> Option<(u64, u64, u64)> {
@@ -272,13 +333,6 @@ pub(super) fn space(target: &str) -> Option<(u64, u64, u64)> {
         blocks.saturating_mul(unit),
         stat.f_bavail.saturating_mul(unit),
     ))
-}
-
-/// The note under a row's name, as `ui::row` builds it, to fill in later.
-fn row_note(row: &gtk::Box) -> Option<gtk::Label> {
-    row.first_child()
-        .and_then(|text| text.last_child())
-        .and_downcast::<gtk::Label>()
 }
 
 fn folder_size(path: &std::path::Path) -> u64 {
@@ -316,8 +370,11 @@ fn children(home: &std::path::Path) -> Vec<(String, u64)> {
     found
 }
 
+/// A size as GLib says it, without an empty tenth: "96 GB", "1.4 GB".
 fn size(bytes: u64) -> String {
-    glib::format_size(bytes).to_string()
+    glib::format_size(bytes)
+        .to_string()
+        .replace(".0\u{a0}", "\u{a0}")
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -330,6 +387,7 @@ fn confirm(
     title: &str,
     body: &str,
     ok: &str,
+    class: &str,
     go: impl FnOnce() + 'static,
     cancelled: impl FnOnce() + 'static,
 ) {
@@ -393,7 +451,7 @@ fn confirm(
             }
         }
     });
-    confirm.add_css_class("suggested");
+    confirm.add_css_class(class);
     buttons.append(&confirm);
     column.append(&buttons);
     window.set_child(Some(&column));
@@ -452,6 +510,7 @@ fn empty_trash_flow(
         "Empty the Trash?",
         "Everything in the Trash, here and on connected drives, is deleted for good. It can't be put back.",
         "Empty Trash",
+        "danger",
         move || {
             glib::spawn_future_local(async move {
                 let done = gio::spawn_blocking(|| {
@@ -557,6 +616,7 @@ fn clear_cache_flow(button: &gtk::Button, home: &Path, size_label: &gtk::Label, 
             "Clear the cache?",
             &body,
             "Clear",
+            "suggested",
             {
                 let button = button.clone();
                 move || {
@@ -626,6 +686,7 @@ fn free_up_flow(button: &gtk::Button, program: &'static str, report: &Report) {
             "Free up space?",
             &body,
             "Free up",
+            "suggested",
             {
                 let button = button.clone();
                 move || {
@@ -953,41 +1014,42 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Amber from 80 % and red from 90 %: the classes GTK puts on the filled block of the real bar are the ones
-    /// app.css colours (`high` amber, `full` red). Needs a display (GDK_BACKEND=broadway works).
     #[test]
-    #[ignore = "needs a display"]
-    fn a_disk_bar_turns_amber_at_80_and_red_at_90() {
+    fn a_whole_size_is_said_without_its_empty_tenth() {
+        assert_eq!(size(96_000_000_000), "96\u{a0}GB");
+        assert_eq!(size(1_400_000_000), "1.4\u{a0}GB");
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_picture_names_the_parts_of_the_disk_once_the_home_folder_is_looked_at() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {}",
+            home.display()
+        );
+        write(&home.join("Videos/a"), 4096);
+        write(&home.join(".cache/thumbnails/b"), 4096);
         gtk::init().expect("a display");
-        let filled_class = |value: f64| {
-            let bar = disk_bar();
-            bar.set_value(value);
-            let window = gtk::Window::new();
-            window.set_child(Some(&bar));
-            let mut block = bar.first_child();
-            while let Some(widget) = block {
-                if widget.has_css_class("filled") {
-                    return widget
-                        .css_classes()
-                        .iter()
-                        .map(|class| class.to_string())
-                        .find(|class| class != "filled")
-                        .unwrap_or_default();
-                }
-                block = widget.first_child().or_else(|| widget.next_sibling());
-            }
-            String::new()
-        };
-        for (value, class) in [
-            (0.10, "low"),
-            (0.80, "low"),
-            (0.81, "high"),
-            (0.90, "high"),
-            (0.91, "full"),
-            (1.00, "full"),
-        ] {
-            assert_eq!(filled_class(value), class, "at {value}");
+        let page = build();
+        let window = gtk::Window::new();
+        window.set_default_size(700, 900);
+        window.set_child(Some(&page));
+        window.present();
+        crate::ui::tests::settle(1500);
+        let title = super::super::system::find(&page, "storage:free")
+            .and_downcast::<gtk::Label>()
+            .expect("what is free");
+        assert!(title.label().ends_with(" free"), "{}", title.label());
+        for part in ["Videos", "Caches"] {
+            let name = format!("storage:part:{part}");
+            assert!(
+                super::super::system::find(&page, &name).is_some(),
+                "no {part} part"
+            );
         }
+        window.close();
     }
 
     #[test]

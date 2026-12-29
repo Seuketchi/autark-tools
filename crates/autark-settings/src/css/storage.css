@@ -1,1 +1,21 @@
 /* The Storage page's own style. */
+.storage-words {
+  padding: 14px 16px;
+  border: 1px solid @bubble_line;
+  border-radius: 12px;
+  background-color: @bubble;
+}
+
+.storage-free { font-size: 24px; font-weight: 700; color: @text; }
+.storage-free.full { color: @heat; }
+.storage-used, .storage-bytes { font-size: 13px; color: @text; }
+.storage-part { font-size: 12px; font-weight: 600; color: @text; }
+
+.storage-freed {
+  padding: 18px 20px;
+  border-radius: 12px;
+  background-color: @accent_soft;
+  color: @text;
+}
+
+window.settings .group > .row.storage-suggest { background-color: @accent_soft; }
