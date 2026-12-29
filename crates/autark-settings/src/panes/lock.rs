@@ -287,10 +287,15 @@ pub fn build() -> gtk::Widget {
     // The page is kept, so what is set elsewhere is read again each time it is shown.
     let mapped = Cell::new(false);
     page.connect_map({
-        let picture = picture.clone();
+        let (picture, fingerprints) = (picture.clone(), fingerprints.clone());
         move |_| {
             picture.tick();
             if mapped.replace(true) {
+                // The service may not have answered the last time.
+                if !fingerprints.enrolling.get() {
+                    let fingerprints = fingerprints.clone();
+                    glib::spawn_future_local(async move { fingerprints.connect().await });
+                }
                 ui::clear(&protection);
                 privacy::sections(&protection, &status);
                 if let Some(said) = &said {
@@ -373,9 +378,9 @@ impl Fingerprints {
             Err(zbus::Error::MethodError(name, ..))
                 if name.as_str() == "net.reactivated.Fprint.Error.NoSuchDevice" =>
             {
-                self.unavailable("There’s no fingerprint sensor.")
+                self.unavailable("There’s no fingerprint sensor.", true)
             }
-            Err(error) => self.unavailable(&bus::message(error, FPRINTD)),
+            Err(error) => self.unavailable(&bus::message(error, FPRINTD), false),
         }
     }
 
@@ -407,9 +412,9 @@ impl Fingerprints {
             .set_face(shows_finger(fingers, self.unlocks.get()));
     }
 
-    /// No sensor, or nothing answers for it: says so, and takes away what needs one. The sudo switch stays while it
-    /// is on, so that it can be turned off.
-    fn unavailable(&self, text: &str) {
+    /// No list of fingers: says why. With no sensor, what needs one goes, though the sudo switch stays while it is on,
+    /// so that it can be turned off. When the service only didn't answer, what is set in files stays.
+    fn unavailable(&self, text: &str, no_sensor: bool) {
         self.clear_rows();
         self.enrolled.take();
         let label = ui::note(text);
@@ -417,9 +422,10 @@ impl Fingerprints {
         label.set_wrap(true);
         label.set_xalign(0.5);
         self.put(&label);
-        self.add.set_visible(false);
-        self.unlock.set_visible(false);
-        self.sudo.set_visible(sudo_on());
+        self.add.set_sensitive(false);
+        self.add.set_visible(!no_sensor);
+        self.unlock.set_visible(!no_sensor);
+        self.sudo.set_visible(!no_sensor || sudo_on());
         self.face();
     }
 
@@ -436,7 +442,7 @@ impl Fingerprints {
                 Vec::new()
             }
             Err(error) => {
-                self.unavailable(&bus::message(error, FPRINTD));
+                self.unavailable(&bus::message(error, FPRINTD), false);
                 return;
             }
         };
@@ -445,6 +451,9 @@ impl Fingerprints {
             self.put(&self.finger_row(finger));
         }
         self.enrolled.replace(enrolled);
+        self.add.set_visible(true);
+        self.unlock.set_visible(true);
+        self.sudo.set_visible(true);
         self.add
             .set_sensitive(self.next_finger().is_some() && !self.enrolling.get());
         self.face();
@@ -566,7 +575,7 @@ impl Fingerprints {
         let _ = device.enroll_stop().await;
         let _ = device.release().await;
         if added {
-            self.picture.enrolled(&label(finger));
+            self.picture.enrolled(&label(finger), self.unlocks.get());
         } else {
             self.picture.rest();
         }
@@ -746,9 +755,12 @@ mod tests {
         let missed = "Didn’t catch that. Touch the sensor again";
         picture.touched(1, 8, Some(missed));
         assert_eq!(both(), [missed, "1 of 8"]);
-        picture.enrolled("Left index finger");
+        picture.enrolled("Left index finger", true);
         assert_eq!(said("lock:title"), "Left index finger");
         assert_eq!(said("lock:line"), "Unlocks the screen from now on.");
+        // With unlocking by finger off, it opens nothing yet.
+        picture.enrolled("Left thumb", false);
+        assert_eq!(said("lock:line"), "Added.");
     }
 
     fn throwaway_home() -> String {
@@ -783,6 +795,78 @@ mod tests {
         assert!(switch.is_active(), "back as it was");
     }
 
+    struct FakeManager;
+
+    #[zbus::interface(name = "net.reactivated.Fprint.Manager")]
+    impl FakeManager {
+        fn get_default_device(&self) -> zbus::ObjectPath<'static> {
+            zbus::ObjectPath::from_static_str_unchecked("/net/reactivated/Fprint/Device/0")
+        }
+    }
+
+    struct FakeDevice;
+
+    #[zbus::interface(name = "net.reactivated.Fprint.Device")]
+    impl FakeDevice {
+        fn list_enrolled_fingers(&self, _username: &str) -> Vec<&str> {
+            vec!["right-index-finger"]
+        }
+    }
+
+    /// A fingerprint service on the test's private system bus, until it is dropped.
+    fn fingerprint_service() -> zbus::Connection {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_default();
+        assert!(address.starts_with("unix:path=/tmp/"), "not a private bus");
+        zbus::block_on(async {
+            let connection = zbus::connection::Builder::system().build().await?;
+            let server = connection.object_server();
+            server
+                .at("/net/reactivated/Fprint/Manager", FakeManager)
+                .await?;
+            server
+                .at("/net/reactivated/Fprint/Device/0", FakeDevice)
+                .await?;
+            connection.request_name("net.reactivated.Fprint").await?;
+            zbus::Result::Ok(connection)
+        })
+        .expect("served")
+    }
+
+    fn add_button(widget: &gtk::Widget) -> Option<gtk::Button> {
+        widget
+            .clone()
+            .downcast::<gtk::Button>()
+            .ok()
+            .filter(|button| button.label().as_deref() == Some("Add a fingerprint…"))
+            .or_else(|| {
+                std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .find_map(|child| add_button(&child))
+            })
+    }
+
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn a_service_that_did_not_answer_is_asked_again_when_the_page_shows() {
+        throwaway_home();
+        gtk::init().expect("a display");
+        let window = gtk::Window::new();
+        let page = build();
+        window.set_child(Some(&page));
+        window.present();
+        settle(600);
+        // Nothing answers: what can still be set stays.
+        assert!(unlock_switch(&page).0.is_visible());
+        let add = add_button(&page).expect("the button");
+        assert!(add.is_visible() && !add.is_sensitive());
+        let _service = fingerprint_service();
+        window.set_visible(false);
+        settle(100);
+        window.present();
+        settle(800);
+        assert!(add.is_sensitive(), "a finger can be added");
+        assert!(crate::window::find_row(&page, "Right index finger").is_some());
+    }
+
     #[test]
     #[ignore = "needs a display, a throwaway HOME and a private bus"]
     fn one_page_holds_the_lock_and_what_protects_the_laptop() {
@@ -807,9 +891,9 @@ mod tests {
             "no Open… row"
         );
         assert!(find(&page, "lock:app-access").is_some());
-        // Nothing answers for fprintd here: the fingerprint rows go.
+        // Nothing answers for fprintd here: what is set in a file stays.
         let unlock = row("Unlock the screen with a fingerprint").expect("the row");
-        assert!(!unlock.is_visible());
+        assert!(unlock.is_visible());
         // The card in the picture shows the text once it is let to.
         let text = find(&page, "lock:card-text").expect("the card's text");
         assert!(!text.is_visible());

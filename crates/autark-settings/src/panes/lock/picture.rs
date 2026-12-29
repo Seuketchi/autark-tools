@@ -230,10 +230,14 @@ impl Picture {
     }
 
     /// The finger is added: says which, then goes back to the lock screen.
-    pub fn enrolled(&self, finger: &str) {
+    pub fn enrolled(&self, finger: &str, unlocks: bool) {
         self.pad.set(1.0, RIDGES.len(), false);
         self.title.set_label(finger);
-        self.line.set_label("Unlocks the screen from now on.");
+        self.line.set_label(if unlocks {
+            "Unlocks the screen from now on."
+        } else {
+            "Added."
+        });
         self.count.set_visible(false);
         self.cancel.set_visible(false);
         self.done.set_visible(true);
