@@ -3,6 +3,7 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    hidden: true,
+    rows: &[("IP address", &[])],
+    also: &["Ethernet", "Hardware address", "MAC address"],
     ..Names::NONE
 };

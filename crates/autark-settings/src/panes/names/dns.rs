@@ -3,6 +3,7 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    hidden: true,
+    rows: &[("DNS servers", &["DNS"]), ("Encrypted DNS", &[])],
+    also: &["Your own servers"],
     ..Names::NONE
 };

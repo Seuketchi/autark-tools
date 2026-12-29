@@ -3,20 +3,14 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    rows: &[
-        ("Airplane mode", &[]),
-        ("Wired", &[]),
-        ("IP address", &[]),
-        ("DNS", &[]),
-        ("Encrypted DNS", &[]),
-        ("App access", &[]),
-    ],
+    rows: &[("Airplane mode", &[]), ("Wired", &[]), ("App access", &[])],
     also: &[
         "Internet",
         "Aeroplane mode",
         "Flight mode",
         "Ethernet cable",
-        "Private address",
     ],
+    // The page draws its own doors, with what each part is set to.
+    own_doors: true,
     ..Names::NONE
 };

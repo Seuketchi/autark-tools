@@ -1330,16 +1330,26 @@ mod tests {
         };
         let page = || shell.pages.visible_child().expect("a page");
 
-        // Network has doors to App access and VPN, and none to the pages not yet built.
+        // Network draws its own doors.
         let doors = || -> Vec<String> {
             buttons(&page(), "door")
                 .iter()
                 .filter_map(|door| said(door.upcast_ref()).first().cloned())
                 .collect()
         };
-        assert_eq!(doors(), ["App access", "VPN"]);
+        assert_eq!(
+            doors(),
+            [
+                "Wi-Fi",
+                "Wired",
+                "VPN",
+                "DNS servers",
+                "App access",
+                "Private Wi-Fi address"
+            ]
+        );
         assert!(buttons(&shell.window, "back").is_empty());
-        buttons(&page(), "door")[1].emit_clicked();
+        buttons(&page(), "door")[2].emit_clicked();
         spin(600);
         assert_eq!(open(), "vpn");
         assert_eq!(current(), ["Network"]);

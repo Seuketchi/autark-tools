@@ -84,10 +84,8 @@ fn search_finds_a_row_for_every_name() {
         // iwd lists the networks, and the device the hidden one is joined with.
         "Known networks",
         "Join a hidden network",
-        // networkctl (systemd-networkd) lists the links; without it the page stops before DNS.
-        "Wired",
+        // networkctl (systemd-networkd) lists the ports; without it the Wired page has no rows.
         "IP address",
-        "Encrypted DNS",
         // BlueZ: the adapter and what's near it.
         "Nearby",
         // autark-displays: the displays and what each can do.
@@ -158,6 +156,10 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
             ("graphics", "The graphics card isn't ready"),
             ("accounts", "The keyring is locked"),
             ("privacy", "Encrypted DNS"),
+            ("network", "Wi-Fi"),
+            ("network", "VPN"),
+            ("network", "DNS servers"),
+            ("network", "Private Wi-Fi address"),
             ("privacy", "Lock screen and fingerprints"),
             ("accessibility", "Reduce motion"),
             ("accessibility", "Increase contrast"),

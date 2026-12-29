@@ -1,7 +1,6 @@
-//! Network: what systemd-networkd and systemd-resolved say about each link and the DNS in use, read with
-//! `networkctl` and `resolvectl`. Wi-Fi is joined on its own pane. Changing addresses or DNS means writing root's files in
-//! `/etc/systemd`, so this pane shows them and doesn't pretend to edit them. Airplane mode is here too, through
-//! `autark-airplane`.
+//! Network: the way out of this laptop drawn on a picture, airplane mode (through `autark-airplane`), and a door to each
+//! part of the network. What is drawn is read from systemd-networkd with `networkctl`. This file also reads what
+//! systemd-resolved is set to, for the DNS servers page and Privacy.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -9,15 +8,18 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use autark_common::theme;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use serde_json::Value;
 
-use crate::ui::chain;
-use crate::{bus, iwd, privileged, ui};
+use super::{app_access, dns, vpn};
+use crate::ui::chain::{self, Chain, Leg, Node};
+use crate::ui::live;
+use crate::{icon, privileged, ui};
 use autark_airplane as airplane;
 
-const PRESETS: [(&str, &str, &[&str]); 4] = [
+pub(super) const PRESETS: [(&str, &str, &[&str]); 4] = [
     (
         "quad9",
         "Quad9",
@@ -47,91 +49,369 @@ const PRESETS: [(&str, &str, &[&str]); 4] = [
         ],
     ),
 ];
-const TLS: [(&str, &str); 3] = [
-    ("yes", "Required"),
-    ("opportunistic", "When the server can"),
-    ("no", "Off"),
-];
+/// The design's signs for the doors and the airplane picture, on 24 units.
+const WIFI: &str =
+    "M2.5 9a14 14 0 0 1 19 0M5.5 12.5a10 10 0 0 1 13 0M8.8 16a5.5 5.5 0 0 1 6.4 0M12 19.5h.01";
+const PORT: &str = "M4 4h16v13H4zM8 8v3M12 8v3M16 8v3M12 17v4M8 21h8";
+const LOCK: &str = "M6 11L18 11L18 21L6 21ZM8.5 11L8.5 8A3.5 3.5 0 0 1 15.5 8L15.5 11";
+const PLANE: &str = "M10.5 4.5a1.5 1.5 0 0 1 3 0V10l7.5 4.5v2l-7.5-2V19l2 1.5V22l-3.5-1l-3.5 1v-1.5l2-1.5v-4.5l-7.5 2v-2L10.5 10z";
+
+/// What the airplane row says it does.
+const RADIOS: &str = "Switches off every radio: Wi-Fi, Bluetooth and mobile broadband.";
+
+/// What the page shows of the network, read in one go so that it redraws only when something changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Seen {
+    /// Whether networkctl answered.
+    answered: bool,
+    way: vpn::Way,
+    /// The way out answers only partly.
+    limited: bool,
+    /// What the Wi-Fi and the wired door say; none without the device.
+    wifi: Option<String>,
+    wired: Option<String>,
+    vpn: bool,
+    dns: String,
+    decided: usize,
+}
+
+/// What `networkctl list` and what `networkctl status` says of each link tell the page.
+fn seen(name: String, list: Option<&Value>, status: &dyn Fn(&str) -> Option<Value>) -> Seen {
+    let Some(list) = list else {
+        return Seen {
+            way: vpn::Way {
+                name,
+                ..vpn::Way::default()
+            },
+            ..Seen::default()
+        };
+    };
+    let links: Vec<&Value> = list["Interfaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|link| link["Name"] != "lo")
+        .collect();
+    let named = |link: &Value| link["Name"].as_str().unwrap_or("").to_owned();
+    let details: HashMap<String, Value> = links
+        .iter()
+        .filter_map(|link| Some((named(link), status(&named(link))?)))
+        .collect();
+    let state = |link: &Value| link["OperationalState"].as_str().unwrap_or("").to_owned();
+    let detail = |link: &Value| details.get(&named(link));
+
+    let mut way = vpn::way_out(name, Some(list), |link| details.get(link).cloned());
+    // The link the way goes by; without a way out, one that answers only partly.
+    let main = links
+        .iter()
+        .find(|link| detail(link).is_some_and(|detail| router(detail).is_some()))
+        .or_else(|| links.iter().find(|link| state(link) == "degraded"));
+    let limited = main.is_some_and(|link| state(link) == "degraded");
+    if let Some(link) = main {
+        if detail(link)
+            .and_then(|detail| detail["SSID"].as_str())
+            .is_none()
+        {
+            way.router = Some(if is_port(link) { "Wired" } else { "Router" }.to_owned());
+        } else if way.router.is_none() {
+            way.router = detail(link).and_then(|detail| detail["SSID"].as_str().map(str::to_owned));
+        }
+        if way.address.is_none() {
+            way.address = detail(link)
+                .and_then(first_ipv4)
+                .and_then(|address| address.split('/').next().map(str::to_owned));
+        }
+    }
+
+    let wifi = links
+        .iter()
+        .find(|link| link["Type"] == "wlan")
+        .map(|link| {
+            if state(link) == "off" {
+                return "Off".to_owned();
+            }
+            let word = status_word(Some("wlan"), &state(link)).to_owned();
+            match detail(link).and_then(|detail| detail["SSID"].as_str()) {
+                Some(ssid) if word.starts_with("Connected") => {
+                    word.replacen("Connected", &format!("Connected to {ssid}"), 1)
+                }
+                _ => word,
+            }
+        });
+    let wired = links
+        .iter()
+        .find(|link| is_port(link))
+        .map(|link| status_word(Some("ether"), &state(link)).to_owned());
+    let tunnel = links.iter().any(|link| {
+        (link["Type"] == "wireguard" || named(link).starts_with("tun")) && state(link) != "off"
+    });
+    Seen {
+        answered: true,
+        way,
+        limited,
+        wifi,
+        wired,
+        vpn: tunnel,
+        ..Seen::default()
+    }
+}
+
+fn read_seen() -> Seen {
+    let list = json(&["networkctl", "--json=short", "list"]);
+    let mut seen = seen(glib::host_name().into(), list.as_ref(), &|link| {
+        json(&["networkctl", "--json=short", "status", link])
+    });
+    seen.dns = dns::chosen().to_owned();
+    seen.decided = app_access::decided();
+    seen
+}
+
+/// This laptop, its router and the internet, as far as the way goes.
+fn path_of(seen: &Seen) -> Chain {
+    let node = |name: &str, said: Option<String>, glyph, filled| Node {
+        name: name.to_owned(),
+        said,
+        glyph,
+        filled,
+    };
+    let way = &seen.way;
+    let internet = node("Internet", None, chain::GLOBE, false);
+    let Some(router) = &way.router else {
+        let laptop = node(
+            &way.name,
+            Some("Not connected".to_owned()),
+            chain::LAPTOP,
+            true,
+        );
+        return Chain {
+            nodes: vec![laptop, internet],
+            legs: vec![Leg::Unreached],
+        };
+    };
+    let (said, leg) = if seen.limited {
+        (Some("Connected, limited".to_owned()), Leg::Unreached)
+    } else {
+        (way.gateway.clone(), Leg::Plain)
+    };
+    Chain {
+        nodes: vec![
+            node(&way.name, way.address.clone(), chain::LAPTOP, true),
+            node(router, said, chain::ROUTER, false),
+            internet,
+        ],
+        legs: vec![Leg::Plain, leg],
+    }
+}
+
+/// The path picture, and under it what is wrong with it, with a way to look again.
+fn draw_way(body: &gtk::Box, seen: &Seen, again: impl Fn() + 'static) {
+    ui::clear(body);
+    if seen.answered {
+        let picture = chain::Picture::new();
+        picture.show(path_of(seen));
+        if seen.limited {
+            picture.frame.add_overlay(&unreached_mark());
+        }
+        body.append(&picture.frame);
+    }
+    let (title, what) = if !seen.answered {
+        (
+            "networkctl isn’t answering",
+            "There is nothing to show of the network until it does.",
+        )
+    } else if seen.limited {
+        (
+            "Connected, limited",
+            "Check the router’s own cable or lights, then look again.",
+        )
+    } else {
+        return;
+    };
+    let refresh = ui::button("Refresh", move |_| again());
+    refresh.add_css_class("suggested");
+    body.append(&ui::notice(title, Some(what), Some(&refresh)));
+}
+
+/// The red cross on the leg that isn't reached, between the router and the internet.
+fn unreached_mark() -> gtk::DrawingArea {
+    let mark = gtk::DrawingArea::builder()
+        .content_width(26)
+        .content_height(26)
+        .halign(gtk::Align::Start)
+        .valign(gtk::Align::Start)
+        .margin_start(422)
+        .margin_top(59)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    theme::redraw_on_change(&mark);
+    mark.set_draw_func(|_, cr, _, _| {
+        let look = theme::look();
+        live::disc(cr, 13.0, 13.0, 13.0, &look.palette.danger);
+        live::source(cr, &look.palette.knob);
+        cr.set_line_width(2.0);
+        for (from, to) in [((9.0, 9.0), (17.0, 17.0)), ((17.0, 9.0), (9.0, 17.0))] {
+            cr.move_to(from.0, from.1);
+            cr.line_to(to.0, to.1);
+        }
+        let _ = cr.stroke();
+    });
+    mark
+}
+
+/// A door to each part of the network, with what it is set to.
+fn doors(seen: &Seen) -> gtk::Box {
+    let group = ui::group();
+    let door = |tile: gtk::DrawingArea, label: &str, said: Option<&str>, to: &'static str| {
+        let door = ui::door(&tile, label, said, move |door| {
+            let _ = door.activate_action("win.show-pane", Some(&to.to_variant()));
+        });
+        group.append(&door);
+        door
+    };
+    let answered = |said: &'static str| seen.answered.then_some(said);
+    door(
+        ui::tile(32, |palette| &palette.sys_blue, WIFI),
+        "Wi-Fi",
+        seen.wifi.as_deref(),
+        "wifi",
+    );
+    door(
+        ui::tile(32, |palette| &palette.sys_blue, PORT),
+        "Wired",
+        seen.wired.as_deref().or(answered("No wired port")),
+        "wired",
+    );
+    door(
+        ui::tile(32, |palette| &palette.sys_blue, chain::SHIELD),
+        "VPN",
+        answered(if seen.vpn { "On" } else { "Off" }),
+        "vpn",
+    );
+    door(
+        ui::tile(32, |palette| &palette.sys_indigo, dns::SERVER),
+        "DNS servers",
+        Some(&seen.dns),
+        "dns",
+    );
+    let apps = door(
+        ui::tile(32, |palette| &palette.sys_green, chain::GLOBE),
+        "App access",
+        Some(&format!("{} decided", seen.decided)),
+        "app-access",
+    );
+    // The door says whose page it opens.
+    if let Some(words) = apps
+        .child()
+        .and_then(|line| line.first_child())
+        .and_then(|tile| tile.next_sibling())
+        .and_downcast::<gtk::Box>()
+    {
+        words.append(&ui::note("In Lock & Privacy"));
+    }
+    door(
+        ui::tile(32, |palette| &palette.sys_gray, LOCK),
+        "Private Wi-Fi address",
+        None,
+        "private-address",
+    );
+    group
+}
+
+/// The parts of the page that follow the network.
+struct View {
+    way: gtk::Box,
+    doors: gtk::Box,
+    seen: RefCell<Option<Seen>>,
+}
+
+impl View {
+    /// Draws what was read, if it isn't what is drawn already.
+    fn show(self: &Rc<Self>, seen: Seen) {
+        if self.seen.borrow().as_ref() == Some(&seen) {
+            return;
+        }
+        ui::rebuild_keeping_focus(&[&self.way, &self.doors], || {
+            let view = Rc::downgrade(self);
+            draw_way(&self.way, &seen, move || {
+                if let Some(view) = view.upgrade() {
+                    view.seen.take();
+                    view.show(read_seen());
+                }
+            });
+            ui::clear(&self.doors);
+            self.doors.append(&doors(&seen));
+        });
+        self.seen.replace(Some(seen));
+    }
+}
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Network", Some("What the network is doing, and which DNS servers it asks. Join Wi-Fi networks on the Wi-Fi pane.")));
+    column.append(&ui::title("Network", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
-    if let Ok(air) = airplane::Airplane::system()
-        && let Some(row) = airplane_section(Arc::new(air), &status)
-    {
-        column.append(&row);
-    }
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    fill(&body, &status);
-    column.append(&body);
-    let apps = ui::group();
-    apps.append(&ui::door(
-        &ui::tile(32, |palette| &palette.sys_green, chain::GLOBE),
-        "App access",
-        Some(&format!("{} decided", super::app_access::decided())),
-        |door| {
-            let _ = door.activate_action("win.show-pane", Some(&"app-access".to_variant()));
-        },
-    ));
-    column.append(&apps);
-    let private = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    private_address_section(&private, Rc::new(IwdAddress::new(&private)), &status);
-    column.append(&ui::section("Private Wi-Fi address", None, &private));
-    column.append(&ui::note(
-        "On gives a network a new random address every time you join. Off gives it the same private address each time; the real one is never used.",
-    ));
-    ui::status_at_top(&column, &status);
-    let refresh = ui::button("Refresh", {
-        let (body, status) = (body.clone(), status.clone());
-        move |_| fill(&body, &status)
+    let view = Rc::new(View {
+        way: gtk::Box::new(gtk::Orientation::Vertical, 20),
+        doors: gtk::Box::new(gtk::Orientation::Vertical, 0),
+        seen: RefCell::default(),
     });
-    column.append(&refresh);
+    let airplane = airplane::Airplane::system()
+        .ok()
+        .and_then(|air| airplane_section(Arc::new(air), &status));
+    match airplane {
+        // The airplane picture takes the path's place while it shows.
+        Some(section) => {
+            if let Some(picture) = section.first_child() {
+                view.way.set_visible(!picture.get_visible());
+                let way = view.way.clone();
+                picture.connect_visible_notify(move |picture| {
+                    way.set_visible(!picture.get_visible());
+                });
+                section.insert_child_after(&view.way, Some(&picture));
+            }
+            column.append(&section);
+        }
+        None => column.append(&view.way),
+    }
+    column.append(&view.doors);
+    view.show(read_seen());
+    ui::status_at_top(&column, &status);
+
+    // A cable or a network coming or going changes it: the page follows while it is up.
+    follow(&page, read_seen, move |seen| view.show(seen));
     page.upcast()
 }
 
-fn fill(body: &gtk::Box, status: &gtk::Label) {
-    ui::clear(body);
-    let Some(list) = json(&["networkctl", "--json=short", "list"]) else {
-        body.append(&ui::note(
-            "networkctl isn't answering, so there's nothing to show.",
-        ));
-        return;
-    };
-    let links: Vec<&Value> = list["Interfaces"]
-        .as_array()
-        .map(|all| all.iter().filter(|link| link["Name"] != "lo").collect())
-        .unwrap_or_default();
-    if links.is_empty() {
-        body.append(&ui::note("No network devices found."));
-    }
-    for link in links {
-        let name = link["Name"].as_str().unwrap_or("");
-        let detail = json(&["networkctl", "--json=short", "status", name]).unwrap_or(Value::Null);
-        body.append(&ui::section(
-            &heading(link),
-            None,
-            &link_rows(link, &detail),
-        ));
-    }
-    body.append(&ui::section("DNS", None, &dns_rows(body, status)));
-}
-
-fn heading(link: &Value) -> String {
-    let kind = match link["Type"].as_str() {
-        Some("ether") => "Wired",
-        Some("wlan") => "Wi-Fi",
-        Some(other) => other,
-        None => "Link",
-    };
-    format!("{kind} · {}", link["Name"].as_str().unwrap_or(""))
+/// Reads the network again every few seconds while `page` is up, off the main loop, and hands it to `show`.
+pub(super) fn follow<T: Send + 'static>(
+    page: &impl IsA<gtk::Widget>,
+    read: fn() -> T,
+    show: impl Fn(T) + 'static,
+) {
+    let shown = page.as_ref().downgrade();
+    let reading = Rc::new(Cell::new(false));
+    let show = Rc::new(show);
+    glib::timeout_add_seconds_local(3, move || {
+        let Some(page) = shown.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if page.is_mapped() && !reading.replace(true) {
+            let (show, reading) = (show.clone(), reading.clone());
+            glib::spawn_future_local(async move {
+                if let Ok(read) = gio::spawn_blocking(read).await {
+                    show(read);
+                }
+                reading.set(false);
+            });
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 /// A link's state in words.
-fn status_word<'a>(kind: Option<&str>, operational: &'a str) -> &'a str {
+pub(super) fn status_word<'a>(kind: Option<&str>, operational: &'a str) -> &'a str {
     match operational {
         "routable" | "enslaved" => "Connected",
         "degraded" => "Connected, limited",
@@ -142,6 +422,14 @@ fn status_word<'a>(kind: Option<&str>, operational: &'a str) -> &'a str {
         other if !other.is_empty() => other,
         _ => "Unknown",
     }
+}
+
+/// Whether a link is a port a cable goes in; the pairs that containers make say they are ether too.
+pub(super) fn is_port(link: &Value) -> bool {
+    link["Type"] == "ether"
+        && !link["Name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("veth"))
 }
 
 /// The gateway of the link's IPv4 default route, which needn't be whoever handed out the address (the DHCP server).
@@ -165,73 +453,6 @@ pub(super) fn router(detail: &Value) -> Option<String> {
         })
 }
 
-fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
-    let group = ui::group();
-    let state = status_word(
-        link["Type"].as_str(),
-        link["OperationalState"].as_str().unwrap_or(""),
-    );
-    let state = match detail["SSID"].as_str() {
-        Some(ssid) if state.starts_with("Connected") => format!("{state} to {ssid}"),
-        _ => state.to_owned(),
-    };
-    let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    end.append(&value(&state));
-    if link["Type"] == "wlan" {
-        let open = ui::button("Wi-Fi settings…", |button| {
-            let _ = button.activate_action("win.show-pane", Some(&"wifi".to_variant()));
-        });
-        end.append(&open);
-    }
-    group.append(&ui::row("Status", None, &end));
-    if let Some(address) = first_ipv4(detail) {
-        group.append(&ui::row("IP address", None, &value(&address)));
-    }
-    if let Some(router) = router(detail) {
-        group.append(&ui::row("Router", None, &value(&router)));
-    }
-    let dns: Vec<&str> = detail["DNS"]
-        .as_array()
-        .map(|servers| {
-            servers
-                .iter()
-                .filter_map(|server| server["AddressString"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
-    if !dns.is_empty() {
-        group.append(&ui::row(
-            "DNS from this link",
-            None,
-            &value(&dns.join(", ")),
-        ));
-    }
-    if let Some(mac) = detail["HardwareAddress"].as_array() {
-        let mac: Vec<String> = mac
-            .iter()
-            .filter_map(Value::as_u64)
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if !mac.is_empty() {
-            group.append(&ui::row("Hardware address", None, &value(&mac.join(":"))));
-        }
-    }
-    let model = [detail["Vendor"].as_str(), detail["Model"].as_str()]
-        .iter()
-        .flatten()
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if !model.is_empty() {
-        group.append(&ui::row(
-            "Device",
-            Some(detail["Driver"].as_str().unwrap_or("")),
-            &value(&model),
-        ));
-    }
-    group
-}
-
 /// The first IPv4 address with its prefix.
 pub(super) fn first_ipv4(detail: &Value) -> Option<String> {
     let addresses = detail["Addresses"].as_array()?;
@@ -243,12 +464,12 @@ pub(super) fn first_ipv4(detail: &Value) -> Option<String> {
     ))
 }
 
-const RESOLVED_DIR: &str = "/etc/systemd/resolved.conf.d";
+pub(super) const RESOLVED_DIR: &str = "/etc/systemd/resolved.conf.d";
 /// Settings' own drop-in: today's name, which sorts after the blocker's, then the name it had before.
 const OURS: [&str; 2] = ["zzz-autark-settings.conf", "zz-autark-settings.conf"];
 /// The system's drop-in that sends every lookup to the local unbound, which blocks ads and trackers.
-const BLOCKER: &str = "zz-autark-unbound.conf";
-const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf";
+pub(super) const BLOCKER: &str = "zz-autark-unbound.conf";
+pub(super) const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf";
 /// Keys whose value is a list: a non-empty line adds to it, an empty one clears it.
 const LIST_KEYS: [&str; 3] = ["DNS", "FallbackDNS", "Domains"];
 
@@ -385,7 +606,7 @@ pub(super) fn local_encryption(
 }
 
 /// The global servers resolved asks now, and those the links have, from `resolvectl --json=short status`.
-fn servers_in_use(status: &Value) -> (Vec<std::net::IpAddr>, Vec<std::net::IpAddr>) {
+pub(super) fn servers_in_use(status: &Value) -> (Vec<std::net::IpAddr>, Vec<std::net::IpAddr>) {
     let addresses = |scope: &Value| -> Vec<std::net::IpAddr> {
         scope["servers"]
             .as_array()
@@ -409,7 +630,7 @@ fn servers_in_use(status: &Value) -> (Vec<std::net::IpAddr>, Vec<std::net::IpAdd
 }
 
 /// After a change: what's wrong with what resolved really uses, if anything.
-fn mismatch(
+pub(super) fn mismatch(
     config: &BTreeMap<String, String>,
     mode: &str,
     global: &[std::net::IpAddr],
@@ -449,268 +670,13 @@ fn mismatch(
     })
 }
 
-/// What the DNS rows show, read once per fill.
-struct DnsState {
-    mode: String,
-    servers: String,
-    config: BTreeMap<String, String>,
-    /// The blocker's drop-in is installed, so Autark's choice is the blocker.
-    blocker: bool,
-    unbound: String,
-    status: Option<Value>,
-}
-
-fn read_dns() -> DnsState {
-    let (mode, servers) = dns_mode();
-    DnsState {
-        mode,
-        servers,
-        config: resolved_config(),
-        blocker: std::path::Path::new(RESOLVED_DIR).join(BLOCKER).exists(),
-        unbound: std::fs::read_to_string(UNBOUND_CONF).unwrap_or_default(),
-        status: json(&["resolvectl", "--json=short", "status"]),
-    }
-}
-
-/// Shows the pane again, and says so if resolved isn't using what was just chosen.
-fn refill(body: &gtk::Box, status: &gtk::Label) {
-    fill(body, status);
-    let state = read_dns();
-    let (global, links) = state
-        .status
-        .as_ref()
-        .map(servers_in_use)
-        .unwrap_or_default();
-    if let Some(problem) = mismatch(&state.config, &state.mode, &global, &links) {
-        status.set_label(&problem);
-        status.set_visible(true);
-    }
-}
-
-fn dns_rows(body: &gtk::Box, status: &gtk::Label) -> gtk::Box {
-    dns_rows_for(body, status, &read_dns())
-}
-
-fn dns_rows_for(body: &gtk::Box, status: &gtk::Label, state: &DnsState) -> gtk::Box {
-    let group = ui::group();
-    let (mode, servers) = (state.mode.clone(), state.servers.clone());
-    let config = &state.config;
-    let tls = config
-        .get("DNSOverTLS")
-        .map(String::as_str)
-        .unwrap_or("no")
-        .to_owned();
-
-    let own_slot = ui::Slot::default();
-    let own = ui::field(&servers, 38, {
-        let (body, status, tls, slot, servers) = (
-            body.clone(),
-            status.clone(),
-            tls.clone(),
-            own_slot.clone(),
-            servers.clone(),
-        );
-        move |text| {
-            let words: Vec<String> = text
-                .split([' ', ','])
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let fine = !words.is_empty()
-                && words.len() <= 6
-                && words.iter().all(|word| {
-                    word.split('#')
-                        .next()
-                        .is_some_and(|address| address.parse::<std::net::IpAddr>().is_ok())
-                });
-            if !fine {
-                return false;
-            }
-            if tls == "yes" && words.iter().any(|word| !word.contains('#')) {
-                status.set_label("Required encryption needs each server written as address#name, like 9.9.9.9#dns.quad9.net.");
-                status.set_visible(true);
-                return false;
-            }
-            let mut args: Vec<&str> = vec!["resolved-dns", "custom"];
-            args.extend(words.iter().map(String::as_str));
-            let (body, status_for_after, slot, servers) =
-                (body.clone(), status.clone(), slot.clone(), servers.clone());
-            privileged::apply_or(
-                &body.clone(),
-                "change the DNS servers",
-                &args,
-                None,
-                &status,
-                move |_| refill(&body, &status_for_after),
-                move || slot.put_back(|own: &gtk::Entry| own.set_text(&servers)),
-            );
-            true
-        }
-    });
-    own_slot.set(&own);
-    own.set_widget_name("dns-own");
-    own.set_placeholder_text(Some("9.9.9.9 149.112.112.112"));
-    own.set_sensitive(mode == "custom" || mode == "default");
-
-    let mut options: Vec<(&str, &str)> = vec![
-        (
-            "default",
-            if state.blocker {
-                "Autark (blocks ads and trackers)"
-            } else {
-                "Autark's choice (Quad9)"
-            },
-        ),
-        ("network", "From the network"),
-    ];
-    options.extend(PRESETS.iter().map(|(id, name, _)| (*id, *name)));
-    options.push(("custom", "My own servers"));
-    let servers_slot = ui::Slot::default();
-    let servers_dropdown = ui::choice(&options, &mode, {
-        let (body, status, tls, own, slot) = (
-            body.clone(),
-            status.clone(),
-            tls.clone(),
-            own.clone(),
-            servers_slot.clone(),
-        );
-        let owned: Vec<(String, String)> = options
-            .iter()
-            .map(|(value, label)| (value.to_string(), label.to_string()))
-            .collect();
-        let mode = mode.clone();
-        move |choice| {
-            let (slot_back, owned_back, mode_back) = (slot.clone(), owned.clone(), mode.clone());
-            let put_back = move || {
-                let options: Vec<(&str, &str)> = owned_back
-                    .iter()
-                    .map(|(value, label)| (value.as_str(), label.as_str()))
-                    .collect();
-                slot_back.put_back_choice(&options, &mode_back, &mode_back);
-            };
-            let preset = PRESETS.iter().find(|(id, _, _)| *id == choice);
-            let mut args: Vec<&str> = vec!["resolved-dns"];
-            match (choice, preset) {
-                ("default", _) => args.push("default"),
-                ("network", _) => args.push("network"),
-                (_, Some((_, _, list))) => {
-                    args.push("custom");
-                    args.extend(list.iter());
-                }
-                _ => {
-                    // "My own servers" waits for addresses typed in the box below, so the box opens.
-                    own.set_sensitive(true);
-                    own.grab_focus();
-                    return;
-                }
-            }
-            if choice == "network" && tls == "yes" {
-                status.set_label("Required encryption needs servers with a name, which the network's don't have. Choose “When the server can” first.");
-                status.set_visible(true);
-                put_back();
-                return;
-            }
-            let (body, status_for_after) = (body.clone(), status.clone());
-            privileged::apply_or(
-                &body.clone(),
-                "change the DNS servers",
-                &args,
-                None,
-                &status,
-                move |_| refill(&body, &status_for_after),
-                put_back,
-            );
-        }
-    });
-    servers_slot.set(&servers_dropdown);
-    servers_dropdown.set_widget_name("dns-servers");
-    group.append(&ui::row(
-        "DNS servers",
-        Some("Who answers when this laptop looks up a name"),
-        &servers_dropdown,
-    ));
-    group.append(&ui::row(
-        "Your own servers",
-        Some("Addresses with spaces between; add #name for encryption. Press Enter to apply."),
-        &own,
-    ));
-
-    if let Some(text) = local_encryption(config, &state.unbound) {
-        group.append(&ui::row(
-            "Encrypted DNS",
-            Some("Lookups can't be read or changed on the way"),
-            &value(text),
-        ));
-    } else {
-        let tls_slot = ui::Slot::default();
-        let tls_dropdown = ui::choice(&TLS, &tls, {
-            let (body, status, mode, slot, tls) = (
-                body.clone(),
-                status.clone(),
-                mode.clone(),
-                tls_slot.clone(),
-                tls.clone(),
-            );
-            move |choice| {
-                let (slot, tls) = (slot.clone(), tls.clone());
-                let put_back = move || slot.put_back_choice(&TLS, &tls, &tls);
-                if choice == "yes" && mode == "network" {
-                    status.set_label("Required encryption needs servers with a name; the network's DNS doesn't have one. Pick Quad9, Cloudflare or your own first.");
-                    status.set_visible(true);
-                    put_back();
-                    return;
-                }
-                let (body, status_for_after) = (body.clone(), status.clone());
-                privileged::apply_or(
-                    &body.clone(),
-                    "change whether DNS is encrypted",
-                    &["resolved-tls", choice],
-                    None,
-                    &status,
-                    move |_| refill(&body, &status_for_after),
-                    put_back,
-                );
-            }
-        });
-        tls_slot.set(&tls_dropdown);
-        group.append(&ui::row(
-            "Encrypted DNS",
-            Some("DNS over TLS: lookups can't be read or changed on the way"),
-            &tls_dropdown,
-        ));
-    }
-
-    let in_use: Vec<String> = state
-        .status
-        .as_ref()
-        .and_then(|all| all.as_array())
-        .and_then(|all| all.first())
-        .and_then(|global| global["servers"].as_array())
-        .map(|all| {
-            all.iter()
-                .filter_map(|server| {
-                    let address = server["addressString"].as_str()?;
-                    Some(match server["port"].as_u64() {
-                        Some(port) if port != 53 && port != 853 => {
-                            format!("{address} (port {port})")
-                        }
-                        _ => address.to_owned(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if !in_use.is_empty() {
-        group.append(&ui::row("In use now", None, &value(&in_use.join("\n"))));
-    }
-    group
-}
-
-fn value(text: &str) -> gtk::Label {
+pub(super) fn value(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("value");
     label.set_xalign(1.0);
     label.set_selectable(true);
+    // Or the first value takes the focus, all selected, when its page is opened.
+    label.set_focusable(false);
     label.set_wrap(true);
     label.set_justify(gtk::Justification::Right);
     label
@@ -751,7 +717,7 @@ fn airplane_row(status: &airplane::Status, on_anyway: &[String]) -> AirplaneRow 
                 status.pending.join(", ")
             )
         }
-        (false, _) => "Switches off every radio: Wi-Fi, Bluetooth and mobile broadband.".to_owned(),
+        (false, _) => RADIOS.to_owned(),
         // The time is up: the timer is switching them back, and there is nothing left to keep.
         (true, Some(0)) => "The radios are coming back.".to_owned(),
         (true, Some(left)) => {
@@ -774,6 +740,11 @@ struct AirplaneView {
     /// While a thread of its own is switching radios.
     busy: Rc<Cell<bool>>,
     note: glib::WeakRef<gtk::Label>,
+    /// The picture, what it says, and how much of the trial its ring shows.
+    picture: glib::WeakRef<gtk::Overlay>,
+    said: glib::WeakRef<gtk::Label>,
+    ring: glib::WeakRef<gtk::DrawingArea>,
+    left: Rc<Cell<f64>>,
     keep: glib::WeakRef<gtk::Button>,
     stop: glib::WeakRef<gtk::Button>,
     switch: ui::Slot<gtk::Switch>,
@@ -810,7 +781,22 @@ impl AirplaneView {
                     .map(|name| self.air.waiting_label(name))
                     .collect();
                 let row = airplane_row(&status, &on_anyway);
-                note.set_label(&row.note);
+                // While it is on, the picture says how things stand and the row what the switch does.
+                note.set_label(if row.on { RADIOS } else { &row.note });
+                if let Some(said) = self.said.upgrade() {
+                    said.set_label(if row.on { &row.note } else { "" });
+                }
+                self.left.set(
+                    status
+                        .trial_left
+                        .map_or(1.0, |left| left as f64 / airplane::TRIAL_SECONDS as f64),
+                );
+                if let Some(ring) = self.ring.upgrade() {
+                    ring.queue_draw();
+                }
+                if let Some(picture) = self.picture.upgrade() {
+                    picture.set_visible(row.on);
+                }
                 keep.set_visible(row.keep);
                 stop.set_visible(row.stop);
                 self.switch.put_back(|switch| switch.set_active(row.on));
@@ -918,7 +904,57 @@ impl AirplaneView {
     }
 }
 
-/// The airplane mode row. None when there is no radio to switch.
+/// The airplane picture: the count to keep the radios off, in a ring around a plane. It starts hidden.
+fn airplane_picture(
+    keep: &gtk::Button,
+    left: Rc<Cell<f64>>,
+) -> (gtk::Overlay, gtk::Label, gtk::DrawingArea) {
+    let frame = live::picture(184);
+    let fixed = gtk::Fixed::new();
+    let ring = gtk::DrawingArea::builder()
+        .content_width(140)
+        .content_height(140)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    theme::redraw_on_change(&ring);
+    ring.set_draw_func(move |_, cr, _, _| {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let look = theme::look();
+        cr.new_path();
+        cr.arc(70.0, 70.0, 62.0, 0.0, TAU);
+        theme::set_source(cr, &look.palette.accent, 0.12);
+        let _ = cr.fill();
+        cr.set_line_width(4.0);
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.arc(70.0, 70.0, 44.0, 0.0, TAU);
+        theme::set_source(cr, &look.palette.text, 0.12);
+        let _ = cr.stroke();
+        cr.arc(70.0, 70.0, 44.0, -FRAC_PI_2, TAU * left.get() - FRAC_PI_2);
+        theme::set_source(cr, &look.palette.accent, 1.0);
+        let _ = cr.stroke();
+        live::disc(cr, 70.0, 70.0, 32.0, &look.palette.accent);
+        cr.translate(54.0, 54.0);
+        live::source(cr, &look.palette.on_accent);
+        icon::stroke(cr, PLANE, 32.0);
+    });
+    fixed.put(&ring, 28.0, 22.0);
+    let title = gtk::Label::new(Some("Airplane mode"));
+    title.add_css_class("airplane-title");
+    fixed.put(&title, 180.0, 42.0);
+    let said = gtk::Label::new(None);
+    said.add_css_class("airplane-said");
+    said.set_xalign(0.0);
+    said.set_size_request(400, -1);
+    said.set_wrap(true);
+    fixed.put(&said, 180.0, 74.0);
+    fixed.put(keep, 180.0, 114.0);
+    frame.add_overlay(&fixed);
+    frame.set_visible(false);
+    (frame, said, ring)
+}
+
+/// The airplane mode picture and row. None when there is no radio to switch. The picture is the first child and shows
+/// only while airplane mode is on.
 fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option<gtk::Box> {
     let quiet = |now: airplane::Status| !now.on && now.pending.is_empty();
     if air.radios().is_ok_and(|radios| radios.is_empty()) && air.status().is_ok_and(quiet) {
@@ -934,17 +970,24 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
     // As `ui::button` makes them; they are wired up below, once what they show through exists.
     let button = |label: &str| {
         let button = gtk::Button::with_label(label);
-        button.add_css_class("small");
         button.set_valign(gtk::Align::Center);
         ui::describe(&button, "Airplane mode");
-        row.append(&button);
         button
     };
     let (keep, stop) = (button("Keep on"), button("Stop waiting"));
+    keep.add_css_class("suggested");
+    stop.add_css_class("small");
+    row.append(&stop);
+    let left = Rc::new(Cell::new(1.0));
+    let (picture, said, ring) = airplane_picture(&keep, left.clone());
     let view = AirplaneView {
         air,
         busy: Rc::default(),
         note: note.downgrade(),
+        picture: picture.downgrade(),
+        said: said.downgrade(),
+        ring: ring.downgrade(),
+        left,
         keep: keep.downgrade(),
         stop: stop.downgrade(),
         switch: ui::Slot::default(),
@@ -991,320 +1034,10 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
 
     let group = ui::group();
     group.append(&row);
-    Some(group)
-}
-
-// ---- App access and the private Wi-Fi address: the lists and the mapping, with no D-Bus in them ----
-
-// ---- The private Wi-Fi address: the mapping, with no D-Bus in it ----
-
-/// What the Wi-Fi stack lets a network's address be made private.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Switch {
-    On,
-    Off,
-    /// Not read yet: iwd's network files are root's, and reading them asks for the password.
-    Unread,
-    /// The switch is there but can't be used, and this is why.
-    Disabled(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetworkRow {
-    pub ssid: String,
-    pub kind: String,
-    pub switch: Switch,
-}
-
-/// What was read of each saved network, by `(ssid, kind)`.
-type Known = Rc<RefCell<HashMap<(String, String), Result<bool, String>>>>;
-
-/// How a change or a read ends.
-pub type Done = Box<dyn FnOnce(Result<(), String>)>;
-
-/// Per-network private address. iwd's way is `[Settings] AlwaysRandomizeAddress` in the network's file under
-/// `/var/lib/iwd` (root's), which iwd honours only when `/etc/iwd/main.conf` says `AddressRandomization=network`.
-pub trait PrivateAddress {
-    /// `Err(why)` when no switch can work at all (iwd absent, or set to a mode that ignores the setting).
-    fn available(&self) -> Result<(), String>;
-    /// Whether `ssid` of `kind` (`psk`, `open`, `8021x`) has the setting on, as far as `read` has found out: `None`
-    /// before that, `Err(why)` when that network couldn't be read.
-    fn get(&self, ssid: &str, kind: &str) -> Option<Result<bool, String>>;
-    /// Finds out `get` for these `(ssid, kind)` networks, which may ask for the password once.
-    fn read(&self, known: &[(String, String)], done: Done);
-    fn set(&self, ssid: &str, kind: &str, on: bool, done: Done);
-}
-
-/// The helper's arguments to read one network's setting.
-pub fn read_args(ssid: &str, kind: &str) -> Vec<String> {
-    ["wifi-private-address", "get", ssid, kind]
-        .map(str::to_owned)
-        .to_vec()
-}
-
-/// The helper's arguments to change one network's setting.
-pub fn set_args(ssid: &str, kind: &str, on: bool) -> Vec<String> {
-    [
-        "wifi-private-address",
-        "set",
-        ssid,
-        kind,
-        if on { "on" } else { "off" },
-    ]
-    .map(str::to_owned)
-    .to_vec()
-}
-
-/// What the helper printed: `on` or `off`.
-pub fn parse_state(output: &str) -> Result<bool, String> {
-    match output.trim() {
-        "on" => Ok(true),
-        "off" => Ok(false),
-        other => Err(format!("the helper said {other:?}, not on or off")),
-    }
-}
-
-/// `[General] AddressRandomization` of iwd's `main.conf`: `disabled` (also when it says nothing), `once` or `network`.
-pub fn address_randomization(main_conf: &str) -> String {
-    ini_value(main_conf, "General", "AddressRandomization").unwrap_or_else(|| "disabled".to_owned())
-}
-
-/// The value of `key` in `[section]` of an iwd-style ini file.
-fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
-    let mut inside = false;
-    for line in text.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            inside = name == section;
-        } else if inside
-            && !line.starts_with(['#', ';'])
-            && let Some((name, value)) = line.split_once('=')
-            && name.trim() == key
-        {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
-}
-
-/// Whether iwd's `main.conf` makes the per-network setting count; otherwise the reason it doesn't.
-pub fn iwd_allows_per_network(main_conf: &str) -> Result<(), String> {
-    match address_randomization(main_conf).as_str() {
-        "network" => Ok(()),
-        mode => Err(format!(
-            "iwd ignores a network's own setting unless /etc/iwd/main.conf says AddressRandomization=network (it says {mode})."
-        )),
-    }
-}
-
-/// One row for each known network.
-pub fn network_rows(known: &[(String, String)], backend: &dyn PrivateAddress) -> Vec<NetworkRow> {
-    let available = backend.available();
-    known
-        .iter()
-        .map(|(ssid, kind)| NetworkRow {
-            ssid: ssid.clone(),
-            kind: kind.clone(),
-            switch: match &available {
-                Err(why) => Switch::Disabled(why.clone()),
-                Ok(()) => match backend.get(ssid, kind) {
-                    None => Switch::Unread,
-                    Some(Ok(true)) => Switch::On,
-                    Some(Ok(false)) => Switch::Off,
-                    Some(Err(why)) => Switch::Disabled(why),
-                },
-            },
-        })
-        .collect()
-}
-
-// ---- The sections on the pane ----
-
-/// iwd's `main.conf` as the user reads it, and the helper (as root) for the network files.
-pub struct IwdAddress {
-    main_conf: String,
-    /// Where the password prompt goes.
-    anchor: gtk::Widget,
-    state: Known,
-}
-
-impl IwdAddress {
-    pub fn new(anchor: &impl IsA<gtk::Widget>) -> Self {
-        Self {
-            main_conf: std::fs::read_to_string("/etc/iwd/main.conf").unwrap_or_default(),
-            anchor: anchor.clone().upcast(),
-            state: Rc::default(),
-        }
-    }
-
-    fn window(&self) -> Option<gtk::Window> {
-        self.anchor.root().and_downcast::<gtk::Window>()
-    }
-}
-
-/// Asks the helper about each network in turn; the first failure (no helper, a wrong password, Cancel) ends it, a later
-/// one is that network's alone.
-fn read_next(
-    window: Option<gtk::Window>,
-    state: Known,
-    mut queue: Vec<(String, String)>,
-    first: bool,
-    done: Done,
-) {
-    if queue.is_empty() {
-        return done(Ok(()));
-    }
-    let (ssid, kind) = queue.remove(0);
-    let parent = window.clone();
-    privileged::run(
-        parent.as_ref(),
-        "read the private-address settings of your Wi-Fi networks",
-        read_args(&ssid, &kind),
-        None,
-        move |result| {
-            let result = result.and_then(|text| parse_state(&text));
-            if first && let Err(why) = &result {
-                return done(Err(why.clone()));
-            }
-            state.borrow_mut().insert((ssid, kind), result);
-            read_next(window, state, queue, false, done);
-        },
-    );
-}
-
-impl PrivateAddress for IwdAddress {
-    fn available(&self) -> Result<(), String> {
-        iwd_allows_per_network(&self.main_conf)
-    }
-
-    fn get(&self, ssid: &str, kind: &str) -> Option<Result<bool, String>> {
-        self.state
-            .borrow()
-            .get(&(ssid.to_owned(), kind.to_owned()))
-            .cloned()
-    }
-
-    fn read(&self, known: &[(String, String)], done: Done) {
-        read_next(
-            self.window(),
-            self.state.clone(),
-            known.to_vec(),
-            true,
-            done,
-        );
-    }
-
-    fn set(&self, ssid: &str, kind: &str, on: bool, done: Done) {
-        let (state, key) = (self.state.clone(), (ssid.to_owned(), kind.to_owned()));
-        privileged::run(
-            self.window().as_ref(),
-            "change the private address of a Wi-Fi network",
-            set_args(ssid, kind, on),
-            None,
-            move |result| {
-                done(result.and_then(|text| parse_state(&text)).map(|on| {
-                    state.borrow_mut().insert(key, Ok(on));
-                }))
-            },
-        );
-    }
-}
-
-/// Fills `body` with a switch for each known Wi-Fi network once iwd has been asked who they are.
-fn private_address_section(body: &gtk::Box, backend: Rc<dyn PrivateAddress>, status: &gtk::Label) {
-    let (body, status) = (body.clone(), status.clone());
-    glib::spawn_future_local(async move {
-        let known = match bus::system().await {
-            Ok(connection) => iwd::read(&connection).await.map(|snapshot| {
-                snapshot
-                    .known
-                    .into_iter()
-                    .map(|known| (known.name, known.kind))
-                    .collect::<Vec<_>>()
-            }),
-            Err(error) => Err(error),
-        };
-        ui::clear(&body);
-        let known = match known {
-            Ok(known) => known,
-            Err(error) => {
-                body.append(&ui::note(&bus::message(error, iwd::DAEMON)));
-                return;
-            }
-        };
-        if known.is_empty() {
-            body.append(&ui::note("No saved Wi-Fi networks."));
-            return;
-        }
-        let again = {
-            let (body, backend, status) = (body.clone(), backend.clone(), status.clone());
-            move || private_address_section(&body, backend.clone(), &status)
-        };
-        let rows = network_rows(&known, backend.as_ref());
-        if rows.iter().any(|row| row.switch == Switch::Unread) {
-            let read = ui::button("Show these settings…", {
-                let (backend, status, known, again) = (
-                    backend.clone(),
-                    status.clone(),
-                    known.clone(),
-                    again.clone(),
-                );
-                move |_| {
-                    let (status, again) = (status.clone(), again.clone());
-                    backend.read(
-                        &known,
-                        Box::new(move |result| match result {
-                            Ok(()) => {
-                                status.set_visible(false);
-                                again();
-                            }
-                            Err(why) => {
-                                status.set_label(&why);
-                                status.set_visible(true);
-                            }
-                        }),
-                    );
-                }
-            });
-            read.set_halign(gtk::Align::Start);
-            read.set_margin_bottom(10);
-            body.append(&read);
-        }
-        let group = ui::group();
-        for row in rows {
-            let (on, note) = match &row.switch {
-                Switch::On => (true, None),
-                Switch::Off => (false, None),
-                Switch::Unread => (false, Some("Not read yet: iwd's files are root's.")),
-                Switch::Disabled(why) => (false, Some(why.as_str())),
-            };
-            let usable = matches!(row.switch, Switch::On | Switch::Off);
-            let switch = ui::switch(on, {
-                let (backend, status, again) = (backend.clone(), status.clone(), again.clone());
-                let (ssid, kind) = (row.ssid.clone(), row.kind.clone());
-                move |now| {
-                    let (status, again) = (status.clone(), again.clone());
-                    backend.set(
-                        &ssid,
-                        &kind,
-                        now,
-                        Box::new(move |result| match result {
-                            Ok(()) => status.set_visible(false),
-                            Err(why) => {
-                                status.set_label(&why);
-                                status.set_visible(true);
-                                // Show what the network really has.
-                                again();
-                            }
-                        }),
-                    );
-                }
-            });
-            switch.set_sensitive(usable);
-            ui::name(&switch, &format!("New random address for {}", row.ssid));
-            group.append(&ui::row(&row.ssid, note, &switch));
-        }
-        body.append(&group);
-    });
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 20);
+    section.append(&picture);
+    section.append(&group);
+    Some(section)
 }
 
 #[cfg(test)]
@@ -1398,155 +1131,166 @@ mod tests {
         assert_eq!(mismatch(&merge(&[]), "network", &[], &links), None);
     }
 
-    fn named(root: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
-        if root.widget_name() == name {
-            return Some(root.clone());
+    /// `networkctl`'s word of a Wi-Fi link that is the way out, in `state`, and of a port with no cable.
+    fn told(state: &str) -> Seen {
+        let list = serde_json::json!({"Interfaces": [
+            {"Name": "lo"},
+            {"Name": "wlan0", "Type": "wlan", "OperationalState": state},
+            {"Name": "veth1a2b", "Type": "ether", "OperationalState": "enslaved"},
+            {"Name": "enp3s0", "Type": "ether", "OperationalState": "no-carrier"},
+        ]});
+        let mut seen = seen("autark".to_owned(), Some(&list), &|link| {
+            Some(if link == "wlan0" {
+                serde_json::json!({
+                    "SSID": "Home 5G",
+                    "Addresses": [{"Family": 2, "AddressString": "192.168.1.24", "PrefixLength": 24}],
+                    "Routes": [{"Family": 2, "DestinationPrefixLength": 0, "Gateway": [192, 168, 1, 1]}],
+                })
+            } else {
+                serde_json::json!({})
+            })
+        });
+        seen.dns = "Autark's choice (Quad9)".to_owned();
+        seen
+    }
+
+    fn said(chain: &Chain) -> Vec<(&str, Option<&str>)> {
+        chain
+            .nodes
+            .iter()
+            .map(|node| (node.name.as_str(), node.said.as_deref()))
+            .collect()
+    }
+
+    #[test]
+    fn the_path_runs_from_the_laptop_by_the_router_to_the_internet() {
+        let seen = told("routable");
+        assert_eq!(seen.wifi.as_deref(), Some("Connected to Home 5G"));
+        assert_eq!(seen.wired.as_deref(), Some("Cable unplugged"));
+        assert!(seen.answered && !seen.limited && !seen.vpn);
+        let chain = path_of(&seen);
+        assert_eq!(chain.legs, [Leg::Plain, Leg::Plain]);
+        assert_eq!(
+            said(&chain),
+            [
+                ("autark", Some("192.168.1.24")),
+                ("Home 5G", Some("192.168.1.1")),
+                ("Internet", None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_limited_connection_does_not_reach_the_internet_and_no_network_reaches_nothing() {
+        let limited = told("degraded");
+        assert!(limited.limited);
+        let chain = path_of(&limited);
+        assert_eq!(chain.legs, [Leg::Plain, Leg::Unreached]);
+        assert_eq!(said(&chain)[1], ("Home 5G", Some("Connected, limited")));
+        assert_eq!(
+            limited.wifi.as_deref(),
+            Some("Connected to Home 5G, limited")
+        );
+
+        let none = seen(
+            "autark".to_owned(),
+            Some(&serde_json::json!({"Interfaces": []})),
+            &|_| None,
+        );
+        let chain = path_of(&none);
+        assert_eq!(chain.legs, [Leg::Unreached]);
+        assert_eq!(
+            said(&chain),
+            [("autark", Some("Not connected")), ("Internet", None)]
+        );
+    }
+
+    #[test]
+    fn a_radio_that_is_off_says_off_and_a_tunnel_link_says_on() {
+        let list = serde_json::json!({"Interfaces": [
+            {"Name": "wlan0", "Type": "wlan", "OperationalState": "off"},
+            {"Name": "wg0", "Type": "wireguard", "OperationalState": "routable"},
+        ]});
+        let seen = seen("autark".to_owned(), Some(&list), &|_| None);
+        assert_eq!(seen.wifi.as_deref(), Some("Off"));
+        assert_eq!(seen.wired, None);
+        assert!(seen.vpn);
+    }
+
+    /// Every label's text under `widget`.
+    fn texts(widget: &gtk::Widget) -> Vec<String> {
+        let mut all = Vec::new();
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            all.push(label.label().to_string());
         }
-        std::iter::successors(root.first_child(), |child| child.next_sibling())
-            .find_map(|child| named(&child, name))
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            all.extend(texts(&next));
+            child = next.next_sibling();
+        }
+        all
     }
 
     #[test]
     #[ignore = "needs a Wayland display"]
-    fn my_own_servers_opens_the_box_from_a_preset() {
-        // S12: on Quad9, picking "My own servers" left the box greyed out.
+    fn refresh_shows_only_when_something_is_wrong() {
         gtk::init().expect("a display");
-        let state = DnsState {
-            mode: "quad9".to_owned(),
-            servers: PRESETS[0].2.join(" "),
-            config: merge(&[]),
-            blocker: true,
-            unbound: UNBOUND.to_owned(),
-            status: None,
-        };
-        let (body, status) = (
-            gtk::Box::new(gtk::Orientation::Vertical, 0),
-            gtk::Label::new(None),
-        );
-        // A widget starts visible; the pane's error line starts hidden.
-        status.set_visible(false);
-        let rows = dns_rows_for(&body, &status, &state);
-        let own = named(rows.upcast_ref(), "dns-own").expect("the box");
-        let choice = named(rows.upcast_ref(), "dns-servers")
-            .and_downcast::<gtk::DropDown>()
-            .expect("the choice");
-        assert!(!own.is_sensitive());
-        choice.set_selected(choice.model().unwrap().n_items() - 1);
-        assert!(own.is_sensitive());
-        assert!(!status.is_visible(), "nothing was applied");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        draw_way(&body, &told("routable"), || {});
+        assert!(!texts(body.upcast_ref()).contains(&"Refresh".to_owned()));
+        draw_way(&body, &told("degraded"), || {});
+        assert!(texts(body.upcast_ref()).contains(&"Refresh".to_owned()));
+        draw_way(&body, &Seen::default(), || {});
+        assert!(texts(body.upcast_ref()).contains(&"Refresh".to_owned()));
     }
 
     #[test]
-    fn iwd_main_conf_decides_whether_the_per_network_setting_counts() {
-        assert_eq!(
-            address_randomization("[General]\nAddressRandomization=network\n"),
-            "network"
-        );
-        assert_eq!(
-            address_randomization("[General]\nAddressRandomization = once\n"),
-            "once"
-        );
-        assert_eq!(address_randomization(""), "disabled");
-        assert_eq!(
-            address_randomization("[Network]\nAddressRandomization=network\n"),
-            "disabled"
-        );
-        assert!(iwd_allows_per_network("[General]\nAddressRandomization=network\n").is_ok());
-        let why = iwd_allows_per_network("[General]\nAddressRandomization=once\n").unwrap_err();
-        assert!(why.contains("main.conf") && why.contains("once"), "{why}");
-    }
-
-    struct Fake {
-        available: Result<(), String>,
-        networks: Vec<(&'static str, Result<bool, String>)>,
-    }
-
-    impl PrivateAddress for Fake {
-        fn available(&self) -> Result<(), String> {
-            self.available.clone()
-        }
-        fn get(&self, ssid: &str, _kind: &str) -> Option<Result<bool, String>> {
-            self.networks
-                .iter()
-                .find(|(name, _)| *name == ssid)
-                .map(|(_, state)| state.clone())
-        }
-        fn read(&self, _: &[(String, String)], done: Done) {
-            done(Ok(()));
-        }
-        fn set(&self, _: &str, _: &str, _: bool, done: Done) {
-            done(Ok(()));
+    #[ignore = "needs a Wayland display"]
+    fn each_part_of_the_network_has_its_door() {
+        gtk::init().expect("a display");
+        let mut seen = told("routable");
+        seen.decided = 3;
+        let said = texts(doors(&seen).upcast_ref());
+        for text in [
+            "Wi-Fi",
+            "Connected to Home 5G",
+            "Wired",
+            "Cable unplugged",
+            "VPN",
+            "Off",
+            "DNS servers",
+            "Autark's choice (Quad9)",
+            "App access",
+            "In Lock & Privacy",
+            "3 decided",
+            "Private Wi-Fi address",
+        ] {
+            assert!(said.iter().any(|label| label == text), "{text}: {said:?}");
         }
     }
 
-    fn known() -> Vec<(String, String)> {
-        vec![
-            ("Home".into(), "psk".into()),
-            ("Cafe".into(), "open".into()),
-        ]
-    }
-
     #[test]
-    fn each_known_network_gets_its_switch() {
-        let fake = Fake {
-            available: Ok(()),
-            networks: vec![("Home", Ok(true)), ("Cafe", Ok(false))],
-        };
-        let rows = network_rows(&known(), &fake);
-        assert_eq!(rows[0].switch, Switch::On);
-        assert_eq!(rows[1].switch, Switch::Off);
-        assert_eq!(rows[1].kind, "open");
-    }
+    #[ignore = "needs a Wayland display"]
+    fn airplane_mode_has_its_picture_only_while_it_is_on() {
+        gtk::init().expect("a display");
+        let dir = tempfile::tempdir().unwrap();
+        let air = fake_laptop(dir.path(), false);
+        let status = gtk::Label::new(None);
+        let section = airplane_section(air.clone(), &status).expect("there are radios");
+        let picture = section.first_child().expect("the picture");
+        let switch: gtk::Switch = found(section.upcast_ref()).expect("a switch");
+        wait_for(|| switch.is_sensitive());
+        assert!(!picture.get_visible());
 
-    #[test]
-    fn a_network_not_read_yet_is_unread_and_not_off() {
-        let fake = Fake {
-            available: Ok(()),
-            networks: vec![("Home", Ok(true))],
-        };
-        let rows = network_rows(&known(), &fake);
-        assert_eq!(rows[0].switch, Switch::On);
-        assert_eq!(rows[1].switch, Switch::Unread);
-    }
-
-    #[test]
-    fn the_helper_is_asked_with_the_ssid_kind_and_state() {
-        assert_eq!(
-            read_args("Home Wi-Fi", "psk"),
-            ["wifi-private-address", "get", "Home Wi-Fi", "psk"]
-        );
-        assert_eq!(
-            set_args("Home", "open", true),
-            ["wifi-private-address", "set", "Home", "open", "on"]
-        );
-        assert_eq!(set_args("Home", "open", false)[4], "off");
-        assert_eq!(parse_state("on\n"), Ok(true));
-        assert_eq!(parse_state("off"), Ok(false));
-        assert!(parse_state("").is_err());
-    }
-
-    #[test]
-    fn no_working_stack_disables_every_switch_with_the_reason() {
-        let fake = Fake {
-            available: Err("iwd isn't running.".into()),
-            networks: vec![],
-        };
-        let rows = network_rows(&known(), &fake);
+        air.on(false).unwrap();
+        let section = airplane_section(air, &status).expect("there are radios");
+        let picture = section.first_child().expect("the picture");
+        assert!(picture.get_visible());
         assert!(
-            rows.iter()
-                .all(|r| r.switch == Switch::Disabled("iwd isn't running.".into()))
+            texts(&picture)
+                .iter()
+                .any(|text| text.contains("unless you keep it"))
         );
-    }
-
-    #[test]
-    fn a_network_that_cant_be_read_is_disabled_alone() {
-        let fake = Fake {
-            available: Ok(()),
-            networks: vec![("Home", Ok(true)), ("Cafe", Err("root only".into()))],
-        };
-        let rows = network_rows(&known(), &fake);
-        assert_eq!(rows[0].switch, Switch::On);
-        assert_eq!(rows[1].switch, Switch::Disabled("root only".into()));
     }
 
     #[test]

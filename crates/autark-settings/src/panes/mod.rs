@@ -202,7 +202,7 @@ pub const PANES: &[Pane] = &[
     },
     Pane {
         id: "private-address",
-        label: "Private address",
+        label: "Private Wi-Fi address",
         glyph: "M3 12c3-5 6-7 9-7s6 2 9 7c-3 5-6 7-9 7s-6-2-9-7zM4 20L20 4",
         tile: BLUE,
         names: &names::private_address::NAMES,
@@ -783,8 +783,8 @@ mod tests {
                 "{query}: {hits:?}"
             );
         }
-        assert_eq!(first("encrypted dns"), Some("network"));
-        assert_eq!(first("dns encrypted"), Some("network"));
+        assert_eq!(first("encrypted dns"), Some("dns"));
+        assert_eq!(first("dns encrypted"), Some("dns"));
         assert_eq!(first("e-cores"), Some("power"));
         assert_eq!(first("dock & desktop"), Some("dock"), "the `&` is no word");
         assert_eq!(first("Desktop & Dock"), Some("dock"));
@@ -814,7 +814,13 @@ mod tests {
                 .count(),
             1
         );
-        assert!(hits.iter().all(|hit| hit.pane == "wifi"), "{hits:?}");
+        // The page of the private Wi-Fi address has the word in its own name, and comes after.
+        assert!(
+            hits.iter()
+                .all(|hit| ["wifi", "private-address"].contains(&hit.pane)),
+            "{hits:?}"
+        );
+        assert_eq!(hits[0].pane, "wifi");
         let hits = search("known");
         assert_eq!(
             hits,

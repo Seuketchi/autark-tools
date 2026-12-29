@@ -124,17 +124,21 @@ fn shown(state: Option<&(State, String)>, asking: bool) -> (bool, String) {
 
 /// How the laptop is on the network: its name, its address, and the router it sends by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Way {
-    name: String,
-    address: Option<String>,
+pub(super) struct Way {
+    pub(super) name: String,
+    pub(super) address: Option<String>,
     /// The router's name: the Wi-Fi network's, else "Router". None without a way out.
-    router: Option<String>,
-    gateway: Option<String>,
+    pub(super) router: Option<String>,
+    pub(super) gateway: Option<String>,
 }
 
 /// The way out of this laptop: the first link networkctl tells of that has a default route. `list` is
 /// `networkctl list`, `status` what `networkctl status` says of one link.
-fn way_out(name: String, list: Option<&Value>, status: impl Fn(&str) -> Option<Value>) -> Way {
+pub(super) fn way_out(
+    name: String,
+    list: Option<&Value>,
+    status: impl Fn(&str) -> Option<Value>,
+) -> Way {
     let out = list
         .and_then(|list| list["Interfaces"].as_array())
         .into_iter()
