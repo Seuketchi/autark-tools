@@ -246,7 +246,7 @@ fn sign(glyph: &'static str, size: i32, wide: i32) -> gtk::DrawingArea {
 }
 
 /// Three dots, for the button that holds a row's menu.
-fn dots() -> gtk::DrawingArea {
+pub(super) fn dots() -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
         .content_width(16)
         .content_height(16)

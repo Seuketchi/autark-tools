@@ -1,1 +1,33 @@
 /* The Wi-Fi page's own style. */
+
+/* A network found while searching. */
+.wifi-found {
+  padding: 6px 14px;
+  border: 1px solid @bubble_line;
+  border-radius: 16px;
+  background-color: @bubble;
+  font-weight: 600;
+}
+
+.wifi-found.faint { opacity: 0.5; }
+
+/* The "⋯" on the picture. */
+window.settings menubutton.more.glass > button {
+  border: 1px solid @bubble_line;
+  background-color: @bubble;
+}
+
+/* The row's words start where the next column does, whatever its sign. */
+.wifi-row .wifi-words { margin-left: 8px; }
+window.settings .group > .row.wifi-row { padding: 6px 15px; }
+
+/* The network being joined, grown to take its password. */
+window.settings .group > .row.wifi-asking { padding: 12px 15px 14px; background-color: @accent_soft; }
+.wifi-asking .wifi-row .wifi-words { margin-left: 8px; }
+.wifi-answer { margin-left: 34px; }
+window.settings .wifi-answer entry.error { outline: 2px solid @danger; outline-offset: -2px; }
+.wifi-failed { margin-left: 34px; color: @danger; }
+
+/* A network still being found. */
+window.settings .group > .row.wifi-skeleton { min-height: 44px; padding: 0 15px; }
+.wifi-skeleton .bone { border-radius: 10px; background-color: @control; }
