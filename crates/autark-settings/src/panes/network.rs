@@ -1617,7 +1617,8 @@ mod tests {
         window.present();
         for (soft, on) in [("1", false), ("0", true)] {
             std::fs::write(wwan.join("soft"), soft).unwrap();
-            crate::ui::tests::settle(1500);
+            // A timer of whole seconds can come most of a second late.
+            crate::ui::tests::settle(2500);
             assert_eq!(switch.is_active(), on, "soft {soft}");
             assert_eq!(blocked(), !on, "and nothing was written back");
         }
