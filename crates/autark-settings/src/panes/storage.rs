@@ -253,6 +253,12 @@ fn unescape(field: &str) -> String {
 
 /// How big the file system at `target` is and how much of it is used, in bytes.
 fn usage(target: &str) -> Option<(u64, u64)> {
+    space(target).map(|(used, total, _)| (total, used))
+}
+
+/// The bytes used, in all, and free to write to on the disk at `target`. The free ones are what `df` calls available:
+/// some are kept back for root.
+pub(super) fn space(target: &str) -> Option<(u64, u64, u64)> {
     let path = std::ffi::CString::new(target).ok()?;
     // SAFETY: statvfs fills in the struct it is given, and the path is a valid C string.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -262,8 +268,9 @@ fn usage(target: &str) -> Option<(u64, u64)> {
     let unit = stat.f_frsize.max(1);
     let blocks = stat.f_blocks;
     Some((
-        blocks.saturating_mul(unit),
         blocks.saturating_sub(stat.f_bfree).saturating_mul(unit),
+        blocks.saturating_mul(unit),
+        stat.f_bavail.saturating_mul(unit),
     ))
 }
 

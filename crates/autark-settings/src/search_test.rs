@@ -159,7 +159,9 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
         // A shortcut, one of the keys' list.
         || row.has_css_class("shortcut")
         // A person of this laptop.
-        || row.has_css_class("person");
+        || row.has_css_class("person")
+        // A door on System: each page's own names find it.
+        || row.widget_name().starts_with("system:door:");
     listed
         || matches!(page, "about" | "features")
         || (page == "storage" && (name.starts_with('/') || ["Trash", "Pictures"].contains(&name)))

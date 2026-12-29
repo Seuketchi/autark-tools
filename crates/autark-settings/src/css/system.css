@@ -1,1 +1,17 @@
-/* The System page's own style. */
+/* The System page's own style: the words beside the computer, on a bubble so they read over any wallpaper. */
+.system-words {
+  padding: 10px 12px;
+  border: 1px solid @bubble_line;
+  border-radius: 12px;
+  background-color: @bubble;
+}
+
+.system-name { font-size: 24px; font-weight: 700; color: @text; }
+.system-version, .system-used { font-size: 13px; color: @text; }
+.system-updates { font-size: 14px; font-weight: 600; color: @text; }
+
+levelbar.system-disk trough { padding: 0; min-height: 8px; border: none; border-radius: 999px; }
+levelbar.system-disk block { min-height: 8px; border: none; border-radius: 999px; }
+levelbar.system-disk block.low { background-color: @accent; }
+levelbar.system-disk block.high { background-color: @warning; }
+levelbar.system-disk block.empty { background-color: @track; }
