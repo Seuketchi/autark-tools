@@ -1,8 +1,7 @@
 # For the autark repo: config/systemd/user/autark-lock.service
 # The lock daemon: locks at the start of the session unless the login asked for a password, on logind's lock request and
 # before sleep, and starts the lock screen again if it crashes while locked. A restart brings the daemon back after a
-# crash of its own, or when logind gave it no answer at its start; a second daemon (this unit and an old autostart line
-# both) steps aside with a clean exit.
+# crash of its own; a second daemon (this unit and an old autostart line both) steps aside with a clean exit.
 # systemd never gives up on it: a session without its lock daemon can't be locked. The waits between restarts grow from
 # 1 to 5 seconds and stay there.
 # If the lock screen cannot come up at the start of a session that needs it, the daemon ends the session.
