@@ -37,7 +37,9 @@ const UNIT: &str = "autark-notifyd.service";
 
 pub fn build() -> gtk::Widget {
     let (page, shown) = make();
-    glib::spawn_future_local(follow(page.downgrade(), shown));
+    let listening = glib::spawn_future_local(follow(page.downgrade(), shown));
+    // It waits on the daemon's name for good, holding the page's widgets, so it ends with the page.
+    page.add_weak_ref_notify_local(move || listening.abort());
     page
 }
 
@@ -420,6 +422,22 @@ mod tests {
         window.set_child(Some(&page));
         window.present();
         (window, page, shown)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a private bus"]
+    fn a_page_thrown_away_is_not_held_by_the_task_that_listens() {
+        gtk::init().expect("a display");
+        let page = build();
+        settle(500);
+        let switch = under(&page)
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::Switch>().ok())
+            .expect("the Focus switch")
+            .downgrade();
+        drop(page);
+        settle(500);
+        assert!(switch.upgrade().is_none());
     }
 
     #[test]

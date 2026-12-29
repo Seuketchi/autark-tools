@@ -1,6 +1,7 @@
 //! The wallpaper picker: the scenes, and a picture of the person's own. It writes `theme.toml` and follows it, so it
 //! works on whichever page holds it: Desktop & Dock does.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use autark_common::theme::{self, Look};
@@ -77,8 +78,13 @@ pub fn picker(report: impl Fn(Result<(), String>) + 'static) -> gtk::Widget {
         }
     }
 
+    // The listener runs on every frame of a fade, so only another choice is shown anew.
+    let last = RefCell::new(None::<String>);
     let show = move |look: &Look| {
         let chosen = &look.theme.wallpaper;
+        if last.replace(Some(chosen.clone())).as_ref() == Some(chosen) {
+            return;
+        }
         if wallpaper::is_picture(chosen) {
             mark(&walls, PICTURE);
             picture.set_filename(Some(wallpaper::picture_path(chosen)));
@@ -88,8 +94,8 @@ pub fn picker(report: impl Fn(Result<(), String>) + 'static) -> gtk::Widget {
         }
     };
     show(&theme::look());
-    // Kept by the listener, as a page once built stays for as long as Settings is open.
-    theme::on_change(move |look| show(look));
+    // The listener goes with the line: Desktop & Dock is built anew on each visit.
+    theme::on_fade(&line, move || show(&theme::look()));
     line.upcast()
 }
 
@@ -130,4 +136,27 @@ fn choose(picture: &gtk::Picture, report: Report) {
             Err(error) => report(Err(format!("Couldn’t open the file chooser: {error}"))),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn a_picker_thrown_away_lets_its_cards_go() {
+        gtk::init().expect("a display");
+        let line = picker(|_| ());
+        let card = line
+            .first_child()
+            .and_then(|child| child.first_child())
+            .expect("a card")
+            .downgrade();
+        drop(line);
+        crate::ui::tests::settle(100);
+        assert!(
+            card.upgrade().is_none(),
+            "held by a listener that never goes"
+        );
+    }
 }
