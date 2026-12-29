@@ -733,7 +733,7 @@ mod tests {
             ("update", "updates"),
             ("updates", "updates"),
             ("notifications", "notifications"),
-            ("users", "users"),
+            ("users", "accounts"),
             ("privacy", "privacy"),
             ("storage", "storage"),
             ("bluetooth", "bluetooth"),

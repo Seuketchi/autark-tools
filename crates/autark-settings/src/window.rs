@@ -1498,13 +1498,16 @@ mod tests {
             assert_eq!(shell.pages.child_by_name(id), kept, "{id} is kept");
         }
 
-        // A result opens Users at its row.
+        // A result opens Accounts at its row.
         shell.show_hit(&Hit {
-            label: "Administrator",
-            pane: "users",
-            row: Some("Administrator"),
+            label: "People on this laptop",
+            pane: "accounts",
+            row: Some("People on this laptop"),
         });
-        assert_eq!(shell.pages.visible_child_name().as_deref(), Some("users"));
+        assert_eq!(
+            shell.pages.visible_child_name().as_deref(),
+            Some("accounts")
+        );
         shell.window.close();
     }
 }

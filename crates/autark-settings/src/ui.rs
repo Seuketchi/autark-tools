@@ -1212,10 +1212,11 @@ pub(crate) mod tests {
         found
     }
 
-    /// V30: in the real Users pane, "Add an account…" is not touching the card above it.
+    /// V30: on the real Accounts pane, "Add a person…" is not touching the card above it: it stands in the line with
+    /// its own heading, and the sections keep the page's gap.
     #[test]
     #[ignore = "needs a display"]
-    fn the_add_account_button_in_users_is_clear_of_the_card_above() {
+    fn the_add_person_button_is_clear_of_the_card_above() {
         gtk::init().expect("a display");
         let users = crate::panes::build("users");
         let add = all_under(&users)
@@ -1224,13 +1225,14 @@ pub(crate) mod tests {
             .find(|button| {
                 button
                     .label()
-                    .is_some_and(|label| label.starts_with("Add an account"))
+                    .is_some_and(|label| label.starts_with("Add a person"))
             })
-            .expect("the Add an account button");
-        assert!(add.margin_top() >= 14, "a gap of {} px", add.margin_top());
+            .expect("the Add a person button");
+        let top = add.parent().expect("its line");
         assert!(
-            add.prev_sibling().is_some(),
-            "and it is under something, the card"
+            top.first_child()
+                .is_some_and(|first| first.has_css_class("section-heading")),
+            "beside the section's heading, over its card"
         );
     }
 

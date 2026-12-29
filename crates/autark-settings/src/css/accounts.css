@@ -1,1 +1,28 @@
-/* The Accounts page's own style. */
+/* The words on the Accounts picture lie on bubbles, so they read over any wallpaper. */
+.picture-word {
+  padding: 1px 9px;
+  border: 1px solid @bubble_line;
+  border-radius: 999px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+}
+
+.picture-word.you { font-size: 14px; font-weight: 500; }
+.picture-word.faint { color: @text2; }
+
+/* A sign-in that ran out, or an account that wasn't added: the notice is red. */
+window.settings .notice.danger .notice-title { color: @danger; }
+
+window.settings .accounts-empty {
+  padding: 24px;
+}
+
+.accounts-empty .empty-title { font-size: 14px; font-weight: 500; }
+
+.reachable { color: @good; }
+
+/* The Accounts dialogs sit closer to their edges than a page does. */
+window.accounts-dialog .page { padding: 24px; }
+window.accounts-dialog .page > label.title { font-size: 15px; font-weight: 600; }
+window.settings.accounts-dialog .row.item { padding-left: 0; padding-right: 0; }

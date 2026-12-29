@@ -1,1 +1,14 @@
-/* The Person page's own style. */
+/* The Person page: their round glows, and their words lie on a bubble over the picture. */
+.avatar.huge { box-shadow: 0 0 56px alpha(@accent, 0.35); }
+.avatar.huge.violet { box-shadow: 0 0 56px alpha(#6155f5, 0.45); }
+.avatar.huge.blue { box-shadow: 0 0 56px alpha(#0a7cea, 0.45); }
+
+.person-card {
+  padding: 8px 16px;
+  border: 1px solid @bubble_line;
+  border-radius: 16px;
+  background-color: @bubble;
+}
+
+.person-name { font-size: 24px; font-weight: 600; color: @text; }
+.person-login { font-size: 13px; color: @text; }

@@ -1,15 +1,20 @@
-//! What search and the shell are told about the Users page.
+//! What search and the shell are told about the people, whose rows are on Accounts.
 
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    rows: &[
-        ("Administrator", &[]),
-        ("Full name", &[]),
-        ("Shell", &[]),
-        ("Home folder", &[]),
-        ("Password and account", &[]),
+    rows: &[(
+        "People on this laptop",
+        &["People", "Add a person", "Add an account"],
+    )],
+    also: &[
+        "Account type",
+        "Administrator",
+        "Full name",
+        "Login name",
+        "Shell",
+        "Home folder",
     ],
-    also: &["People", "Account type"],
+    merged: true,
     ..Names::NONE
 };

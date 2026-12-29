@@ -1,1 +1,19 @@
-/* The Users page's own style. */
+/* The people's rows: their initials on a round of their colour. */
+.avatar {
+  border-radius: 999px;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.avatar.small { min-width: 32px; min-height: 32px; font-size: 12px; }
+.avatar.large { min-width: 80px; min-height: 80px; font-size: 24px; }
+.avatar.huge { min-width: 96px; min-height: 96px; font-size: 24px; }
+
+.avatar.me { background-color: @accent; color: @on_accent; }
+.avatar.violet { background-color: #6155f5; }
+.avatar.blue { background-color: #0a7cea; }
+.avatar.orange { background-color: #c2620a; }
+.avatar.pink { background-color: #d92b55; }
+.avatar.green { background-color: #1e8a3c; }
+
+.form-label { font-size: 13px; color: @text; }

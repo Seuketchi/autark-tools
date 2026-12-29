@@ -157,7 +157,9 @@ fn not_a_setting(page: &str, name: &str, row: &gtk::Widget) -> bool {
         .any(|app| app.display_name() == name)
         || holds(row, "code")
         // A shortcut, one of the keys' list.
-        || row.has_css_class("shortcut");
+        || row.has_css_class("shortcut")
+        // A person of this laptop.
+        || row.has_css_class("person");
     listed
         || matches!(page, "about" | "features")
         || (page == "storage" && (name.starts_with('/') || ["Trash", "Pictures"].contains(&name)))
