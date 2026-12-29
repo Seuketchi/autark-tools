@@ -1,7 +1,7 @@
 //! "Performance and fans": the kernel's power profile and the controller's own modes, where either is offered, with
 //! the processor's temperature and the fans beside the heading.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -17,6 +17,9 @@ use crate::ui;
 const MODES: [&str; 3] = ["Performance mode", "Fan mode", "Cooler boost"];
 
 type Report = Rc<dyn Fn(Result<(), String>)>;
+
+/// Puts a control at what the machine says now, unless a change made here is still being written.
+type Show = Box<dyn Fn(&str)>;
 
 /// The section, or none on a laptop with neither a power profile nor controller modes.
 pub(super) fn section(
@@ -41,28 +44,47 @@ pub(super) fn section(
     let modes = MODES
         .iter()
         .filter_map(|label| found.modes.iter().find(|mode| mode.label == *label));
+    let mut shown = Vec::new();
     for mode in profile.iter().chain(modes) {
-        let control = if mode.choices == ["off", "on"] {
-            boost(mode, report.clone()).upcast::<gtk::Widget>()
+        let (control, show) = if mode.choices == ["off", "on"] {
+            let (switch, show) = boost(mode, report.clone());
+            (switch.upcast::<gtk::Widget>(), show)
         } else {
-            choices(mode, report.clone()).upcast()
+            let (pill, show) = choices(mode, report.clone());
+            (pill.upcast(), show)
         };
         group.append(&ui::row(mode.label, Some(mode.note), &control));
+        shown.push((mode.label, show));
     }
     let aside = gtk::Label::new(Some(&readings(&found)));
     let section = ui::section("Performance and fans", Some(&aside), &group);
-    follow(sys.to_owned(), aside.downgrade());
+    follow(sys.to_owned(), aside.downgrade(), shown);
     Some(section)
 }
 
-/// Reads the temperature and the fans again while the page is on screen.
-fn follow(sys: PathBuf, aside: glib::WeakRef<gtk::Label>) {
+/// Reads the machine again while the page is on screen: the temperature and the fans, and what each control is at,
+/// which an automation or a key on the laptop changes too.
+fn follow(sys: PathBuf, aside: glib::WeakRef<gtk::Label>, shown: Vec<(&'static str, Show)>) {
     glib::timeout_add_local(Duration::from_secs(2), move || {
         let Some(aside) = aside.upgrade() else {
             return glib::ControlFlow::Break;
         };
         if aside.is_mapped() {
-            aside.set_label(&readings(&controls::detect(&sys)));
+            let found = controls::detect(&sys);
+            aside.set_label(&readings(&found));
+            for (label, show) in &shown {
+                let current = match *label {
+                    "Power profile" => found.profile.as_ref().map(|profile| &profile.current),
+                    label => found
+                        .modes
+                        .iter()
+                        .find(|mode| mode.label == label)
+                        .map(|mode| &mode.current),
+                };
+                if let Some(current) = current {
+                    show(current);
+                }
+            }
         }
         glib::ControlFlow::Continue
     });
@@ -97,14 +119,17 @@ fn said(label: &str, error: &str) -> String {
 }
 
 /// A switch for a mode that is only on or off; a refused write puts it back.
-fn boost(mode: &Mode, report: Report) -> gtk::Switch {
+fn boost(mode: &Mode, report: Report) -> (gtk::Switch, Show) {
     let slot = ui::Slot::<gtk::Switch>::default();
+    let writing = Rc::new(Cell::new(0));
     let (path, label) = (mode.path.clone(), mode.label);
     let switch = ui::switch(mode.current == "on", {
-        let slot = slot.clone();
+        let (slot, writing) = (slot.clone(), writing.clone());
         move |on| {
-            let (slot, report) = (slot.clone(), report.clone());
+            let (slot, report, writing) = (slot.clone(), report.clone(), writing.clone());
+            writing.set(writing.get() + 1);
             apply::apply_setting(&path, if on { "on" } else { "off" }, move |result| {
+                writing.set(writing.get() - 1);
                 match result {
                     Ok(()) => report(Ok(())),
                     Err(error) => {
@@ -119,11 +144,16 @@ fn boost(mode: &Mode, report: Report) -> gtk::Switch {
         }
     });
     slot.set(&switch);
-    switch
+    let show = Box::new(move |current: &str| {
+        if writing.get() == 0 {
+            slot.put_back(|switch| switch.set_active(current == "on"));
+        }
+    });
+    (switch, show)
 }
 
 /// One button for each of a mode's choices; a refused write presses the old one again.
-fn choices(mode: &Mode, report: Report) -> gtk::Box {
+fn choices(mode: &Mode, report: Report) -> (gtk::Box, Show) {
     let words: Vec<(String, String)> = mode
         .choices
         .iter()
@@ -135,30 +165,46 @@ fn choices(mode: &Mode, report: Report) -> gtk::Box {
         .collect();
     let slot = ui::Slot::<gtk::Box>::default();
     let held = Rc::new(RefCell::new(mode.current.clone()));
+    let writing = Rc::new(Cell::new(0));
     let (path, label, known) = (mode.path.clone(), mode.label, mode.choices.clone());
     let pill = ui::segmented(&options, &mode.current, {
-        let slot = slot.clone();
+        let (slot, held, writing, known) =
+            (slot.clone(), held.clone(), writing.clone(), known.clone());
         move |word| {
             if ui::putting_back() {
                 return;
             }
-            let (slot, report, held) = (slot.clone(), report.clone(), held.clone());
+            let (slot, report, held, writing) =
+                (slot.clone(), report.clone(), held.clone(), writing.clone());
             let (word, known) = (word.to_owned(), known.clone());
-            apply::apply_setting(&path, &word.clone(), move |result| match result {
-                Ok(()) => {
-                    held.replace(word);
-                    report(Ok(()));
-                }
-                Err(error) => {
-                    report(Err(said(label, &error)));
-                    let back = known.iter().position(|known| *known == *held.borrow());
-                    glib::idle_add_local_once(move || slot.put_back(|pill| press(pill, back)));
+            writing.set(writing.get() + 1);
+            apply::apply_setting(&path, &word.clone(), move |result| {
+                writing.set(writing.get() - 1);
+                match result {
+                    Ok(()) => {
+                        held.replace(word);
+                        report(Ok(()));
+                    }
+                    Err(error) => {
+                        report(Err(said(label, &error)));
+                        let back = known.iter().position(|known| *known == *held.borrow());
+                        glib::idle_add_local_once(move || {
+                            slot.put_back(|pill| press(pill, back))
+                        });
+                    }
                 }
             });
         }
     });
     slot.set(&pill);
-    pill
+    let show = Box::new(move |current: &str| {
+        if writing.get() == 0 && *held.borrow() != current {
+            held.replace(current.to_owned());
+            let index = known.iter().position(|known| known == current);
+            slot.put_back(|pill| press(pill, index));
+        }
+    });
+    (pill, show)
 }
 
 /// Presses the button at `index`, or lets all of them up.
@@ -221,6 +267,103 @@ mod tests {
             std::fs::read_to_string(&profile).expect("read"),
             "performance"
         );
+    }
+
+    /// A made-up controller with Cooler Boost off and the performance mode at comfort.
+    fn controller(sys: &Path) -> PathBuf {
+        let ec = sys.join("devices/platform/msi-ec");
+        std::fs::create_dir_all(&ec).expect("made");
+        for (file, text) in [
+            ("cooler_boost", "off\n"),
+            ("shift_mode", "comfort\n"),
+            ("available_shift_modes", "eco comfort turbo\n"),
+        ] {
+            std::fs::write(ec.join(file), text).expect("written");
+        }
+        ec
+    }
+
+    /// The section in a window of its own, so that it is on screen.
+    fn shown(section: gtk::Box) -> (gtk::Window, gtk::Widget) {
+        let window = gtk::Window::new();
+        window.set_child(Some(&section));
+        window.present();
+        crate::ui::tests::settle(100);
+        (window, section.upcast())
+    }
+
+    fn boost_switch(section: &gtk::Widget) -> gtk::Switch {
+        crate::window::find_row(section, "Cooler boost")
+            .and_then(|row| row.last_child())
+            .and_downcast()
+            .expect("its switch")
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn what_the_machine_changes_by_itself_is_shown_and_not_written_back() {
+        gtk::init().expect("a display");
+        let sys = tempfile::tempdir().expect("a folder");
+        let ec = controller(sys.path());
+        let written = Rc::new(RefCell::new(0));
+        let count = written.clone();
+        let (_window, section) = shown(
+            section(sys.path(), move |_| *count.borrow_mut() += 1).expect("a section"),
+        );
+        let boost = boost_switch(&section);
+        assert!(!boost.is_active());
+        // The automation turns the fans on, and something else picks a mode.
+        std::fs::write(ec.join("cooler_boost"), "on\n").expect("written");
+        std::fs::write(ec.join("shift_mode"), "turbo\n").expect("written");
+        crate::ui::tests::settle(2500);
+        assert!(boost.is_active() && boost.state());
+        let mode = crate::window::find_row(&section, "Performance mode").expect("its row");
+        assert!(button(&mode, "Turbo").expect("a choice").is_active());
+        assert_eq!(*written.borrow(), 0);
+    }
+
+    /// The hardware helper, slow to answer, as it is while a password is asked for.
+    struct SlowHelper;
+
+    #[zbus::interface(name = "org.autark.Hardware1")]
+    impl SlowHelper {
+        fn write_setting(&self, _path: &str, _value: &str) {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    }
+
+    fn slow_helper() -> zbus::Connection {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_default();
+        assert!(address.starts_with("unix:path=/tmp/"), "not a private bus");
+        zbus::block_on(async {
+            let connection = zbus::connection::Builder::system().build().await?;
+            connection
+                .object_server()
+                .at("/org/autark/Hardware1", SlowHelper)
+                .await?;
+            connection.request_name("org.autark.Hardware1").await?;
+            zbus::Result::Ok(connection)
+        })
+        .expect("served")
+    }
+
+    #[test]
+    #[ignore = "needs a display and a private bus"]
+    fn a_switch_still_being_written_is_left_as_it_was_flipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        gtk::init().expect("a display");
+        let _helper = slow_helper();
+        let sys = tempfile::tempdir().expect("a folder");
+        let ec = controller(sys.path());
+        // Not this user's to write, so it goes through the helper.
+        std::fs::set_permissions(ec.join("cooler_boost"), std::fs::Permissions::from_mode(0o400))
+            .expect("locked");
+        let (_window, section) = shown(section(sys.path(), |_| ()).expect("a section"));
+        let boost = boost_switch(&section);
+        boost.set_active(true);
+        crate::ui::tests::settle(2500);
+        assert!(boost.is_active(), "not put back under the person's hand");
     }
 
     #[test]
