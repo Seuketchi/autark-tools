@@ -86,6 +86,8 @@ fn search_finds_a_row_for_every_name() {
         "Join a hidden network",
         // networkctl (systemd-networkd) lists the ports; without it the Wired page has no rows.
         "IP address",
+        // Likewise the Details page of the Wi-Fi link.
+        "DNS from this link",
         // BlueZ: the adapter and what's near it.
         "Nearby",
         // autark-displays: the displays and what each can do.

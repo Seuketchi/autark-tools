@@ -40,6 +40,7 @@ mod updates;
 mod users;
 mod vpn;
 mod wifi;
+mod wifi_details;
 mod wired;
 
 mod names {
@@ -80,6 +81,7 @@ mod names {
     pub mod users;
     pub mod vpn;
     pub mod wifi;
+    pub mod wifi_details;
     pub mod wired;
 }
 
@@ -206,6 +208,15 @@ pub const PANES: &[Pane] = &[
         glyph: "M3 12c3-5 6-7 9-7s6 2 9 7c-3 5-6 7-9 7s-6-2-9-7zM4 20L20 4",
         tile: BLUE,
         names: &names::private_address::NAMES,
+        parent: Some("network"),
+        ..PAGE
+    },
+    Pane {
+        id: "wifi-details",
+        label: "Details",
+        glyph: "M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01",
+        tile: BLUE,
+        names: &names::wifi_details::NAMES,
         parent: Some("network"),
         ..PAGE
     },
@@ -663,6 +674,7 @@ pub fn build_with(id: &str, argument: Option<&str>) -> gtk::Widget {
         "vpn" => vpn::build(),
         "dns" => dns::build(),
         "private-address" => private_address::build(),
+        "wifi-details" => wifi_details::build(),
         "display" => display::build(),
         "graphics" => graphics::build(),
         "sound" => sound::build(),

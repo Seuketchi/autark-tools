@@ -33,12 +33,17 @@ pub fn build() -> gtk::Widget {
 
 /// Each port with what networkctl says of it; none when networkctl doesn't answer.
 fn read() -> Option<Vec<(Value, Value)>> {
+    links_where(is_port)
+}
+
+/// The links `wanted` picks, each with what networkctl says of it.
+pub(super) fn links_where(wanted: fn(&Value) -> bool) -> Option<Vec<(Value, Value)>> {
     let list = json(&["networkctl", "--json=short", "list"])?;
     let links = list["Interfaces"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|link| is_port(link))
+        .filter(|link| wanted(link))
         .map(|link| {
             let name = link["Name"].as_str().unwrap_or("");
             let detail =
@@ -109,13 +114,28 @@ fn chain_of(host: &str, link: &Value, detail: &Value) -> Chain {
     }
 }
 
-fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
+/// What networkctl says of one link, a row each; a Wi-Fi link also names its network and leads to where networks are
+/// joined.
+pub(super) fn link_rows(link: &Value, detail: &Value) -> gtk::Box {
     let group = ui::group();
-    let state = status_word(
+    let mut state = status_word(
         link["Type"].as_str(),
         link["OperationalState"].as_str().unwrap_or(""),
-    );
-    group.append(&ui::row("Status", None, &value(state)));
+    )
+    .to_owned();
+    if let Some(ssid) = detail["SSID"].as_str()
+        && state.starts_with("Connected")
+    {
+        state = state.replacen("Connected", &format!("Connected to {ssid}"), 1);
+    }
+    let end = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    end.append(&value(&state));
+    if link["Type"] == "wlan" {
+        end.append(&ui::button("Wi-Fi settings…", |button| {
+            let _ = button.activate_action("win.show-pane", Some(&"wifi".to_variant()));
+        }));
+    }
+    group.append(&ui::row("Status", None, &end));
     if let Some(address) = first_ipv4(detail) {
         group.append(&ui::row("IP address", None, &value(&address)));
     }

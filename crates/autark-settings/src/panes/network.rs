@@ -258,6 +258,15 @@ fn unreached_mark() -> gtk::DrawingArea {
     mark
 }
 
+/// What the Wi-Fi row opens: the link's details, which lead on to the Wi-Fi page; that page itself without a link.
+fn wifi_page(seen: &Seen) -> &'static str {
+    if seen.wifi.is_some() {
+        "wifi-details"
+    } else {
+        "wifi"
+    }
+}
+
 /// A door to each part of the network, with what it is set to.
 fn doors(seen: &Seen) -> gtk::Box {
     let group = ui::group();
@@ -273,7 +282,7 @@ fn doors(seen: &Seen) -> gtk::Box {
         ui::tile(32, |palette| &palette.sys_blue, WIFI),
         "Wi-Fi",
         seen.wifi.as_deref(),
-        "wifi",
+        wifi_page(seen),
     );
     door(
         ui::tile(32, |palette| &palette.sys_blue, PORT),
@@ -1073,6 +1082,16 @@ mod tests {
         assert_eq!(config["DNS"], "1.1.1.1#cloudflare-dns.com");
         assert_eq!(config["DNSOverTLS"], "yes");
         assert_eq!(local_encryption(&config, UNBOUND), None);
+    }
+
+    #[test]
+    fn the_wifi_row_opens_the_details_of_a_link_that_is_there() {
+        let there = Seen {
+            wifi: Some("Connected to Home 5G".to_owned()),
+            ..Seen::default()
+        };
+        assert_eq!(wifi_page(&there), "wifi-details");
+        assert_eq!(wifi_page(&Seen::default()), "wifi");
     }
 
     #[test]
