@@ -7,8 +7,8 @@
 
 mod picture;
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::{Rc, Weak};
 
 use futures_util::StreamExt;
 use gtk::glib;
@@ -133,7 +133,23 @@ pub fn build() -> gtk::Widget {
     };
     let lock = config::read("lock");
     let unlocks = config::get_bool(&lock, "fingerprint").unwrap_or(true);
-    let unlock = ui::switch(unlocks, |_| true);
+    // The fingerprints, once made: unlocking changes what the picture shows.
+    let made: Rc<OnceCell<Weak<Fingerprints>>> = Rc::default();
+    let unlock = ui::switch(unlocks, {
+        let (made, report) = (made.clone(), report.clone());
+        move |on| {
+            let kept = config::edit("lock", |document| {
+                config::set_in(document, "fingerprint", on)
+            });
+            if kept.is_ok()
+                && let Some(fingerprints) = made.get().and_then(Weak::upgrade)
+            {
+                fingerprints.unlocks.set(on);
+                fingerprints.face();
+            }
+            ui::kept(kept, &report)
+        }
+    });
     ui::name(&unlock, "Unlock the screen with a fingerprint");
     let sudo = sudo_switch(report.clone());
     let fingerprints = Fingerprints::new(
@@ -148,22 +164,7 @@ pub fn build() -> gtk::Widget {
         ),
     );
     fingerprints.unlocks.set(unlocks);
-    unlock.connect_state_set({
-        let (fingerprints, report) = (fingerprints.clone(), report.clone());
-        move |switch, on| {
-            let kept = config::edit("lock", |document| {
-                config::set_in(document, "fingerprint", on)
-            });
-            if kept.is_ok() {
-                fingerprints.unlocks.set(on);
-                fingerprints.face();
-            } else {
-                switch.set_active(!on);
-            }
-            report(kept);
-            glib::Propagation::Proceed
-        }
-    });
+    let _ = made.set(Rc::downgrade(&fingerprints));
     let section = ui::section("Fingerprints", None, &fingerprints.group);
     if let Some(top) = section.first_child().and_downcast::<gtk::Box>() {
         top.append(&fingerprints.add);
@@ -748,6 +749,38 @@ mod tests {
         picture.enrolled("Left index finger");
         assert_eq!(said("lock:title"), "Left index finger");
         assert_eq!(said("lock:line"), "Unlocks the screen from now on.");
+    }
+
+    fn throwaway_home() -> String {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        home
+    }
+
+    fn unlock_switch(page: &gtk::Widget) -> (gtk::Widget, gtk::Switch) {
+        let row = crate::window::find_row(page, "Unlock the screen with a fingerprint")
+            .expect("the row");
+        let switch = row.last_child().and_downcast().expect("its switch");
+        (row, switch)
+    }
+
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn a_choice_that_cannot_be_saved_puts_the_unlock_switch_back() {
+        let folder = format!("{}/.config/autark", throwaway_home());
+        std::fs::create_dir_all(&folder).expect("made");
+        std::fs::write(format!("{folder}/lock.toml"), "fingerprint = = true\n").expect("written");
+        gtk::init().expect("a display");
+        let page = build();
+        settle(600);
+        let (_, switch) = unlock_switch(&page);
+        assert!(switch.is_active());
+        switch.set_active(false);
+        settle(200);
+        assert!(switch.is_active(), "back as it was");
     }
 
     #[test]
