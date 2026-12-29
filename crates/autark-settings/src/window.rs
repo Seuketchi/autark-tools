@@ -1126,11 +1126,11 @@ mod tests {
                 .expect("a title")
         };
         assert!(!title_column("dock").is_visible());
-        shell.show("terminal");
-        spin(600);
-        assert!(title_column("terminal").is_visible());
-        shell.show("dock");
-        spin(600);
+        let noted = crate::ui::title("A page", Some("What it is for."));
+        show_titles(noted.upcast_ref(), false);
+        let note = noted.last_child().expect("the note");
+        assert!(noted.is_visible() && note.is_visible());
+        assert!(!noted.first_child().expect("the title").is_visible());
 
         // What is on the glass is in the main ink, or on the accent where picked: never a grey. With the groups'
         // headings, then with a search's results, then with none.

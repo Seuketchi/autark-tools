@@ -11,7 +11,6 @@ pub const NAMES: Names = Names {
         ("Status bar", &[]),
         ("Cursor and history", &[]),
         ("Scrollback", &[]),
-        ("Custom colours", &[]),
         ("Font", &[]),
         ("Text size", &[]),
         ("Line spacing", &[]),
@@ -26,6 +25,7 @@ pub const NAMES: Names = Names {
         "iTerm2 colours",
         "Terminal colours",
         "Terminal cursor",
+        "Custom colours",
     ],
     ..Names::NONE
 };
