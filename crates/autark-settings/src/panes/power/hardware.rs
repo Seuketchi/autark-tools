@@ -1,5 +1,5 @@
-//! "Performance and fans": the controller's own modes, where its driver offers them, with the processor's
-//! temperature and the fans beside the heading.
+//! "Performance and fans": the kernel's power profile and the controller's own modes, where either is offered, with
+//! the processor's temperature and the fans beside the heading.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -18,26 +18,36 @@ const MODES: [&str; 3] = ["Performance mode", "Fan mode", "Cooler boost"];
 
 type Report = Rc<dyn Fn(Result<(), String>)>;
 
-/// The section, or none on a laptop whose controller offers no modes.
+/// The section, or none on a laptop with neither a power profile nor controller modes.
 pub(super) fn section(
     sys: &Path,
     report: impl Fn(Result<(), String>) + 'static,
 ) -> Option<gtk::Box> {
     let found = controls::detect(sys);
-    if found.modes.is_empty() {
+    // The kernel's own power profile, where it has one, is picked like the controller's modes.
+    let profile = found.profile.as_ref().map(|profile| Mode {
+        label: "Power profile",
+        note: "How hard the machine works against how hot and loud it gets.",
+        current: profile.current.clone(),
+        choices: profile.choices.clone(),
+        path: profile.path.clone(),
+        writable: profile.writable,
+    });
+    if found.modes.is_empty() && profile.is_none() {
         return None;
     }
     let report: Report = Rc::new(report);
     let group = ui::group();
-    for label in MODES {
-        if let Some(mode) = found.modes.iter().find(|mode| mode.label == label) {
-            let control = if mode.choices == ["off", "on"] {
-                boost(mode, report.clone()).upcast::<gtk::Widget>()
-            } else {
-                choices(mode, report.clone()).upcast()
-            };
-            group.append(&ui::row(mode.label, Some(mode.note), &control));
-        }
+    let modes = MODES
+        .iter()
+        .filter_map(|label| found.modes.iter().find(|mode| mode.label == *label));
+    for mode in profile.iter().chain(modes) {
+        let control = if mode.choices == ["off", "on"] {
+            boost(mode, report.clone()).upcast::<gtk::Widget>()
+        } else {
+            choices(mode, report.clone()).upcast()
+        };
+        group.append(&ui::row(mode.label, Some(mode.note), &control));
     }
     let aside = gtk::Label::new(Some(&readings(&found)));
     let section = ui::section("Performance and fans", Some(&aside), &group);
@@ -173,6 +183,45 @@ mod tests {
     use autark_hw::controls::Reading;
 
     use super::*;
+
+    fn button(root: &gtk::Widget, label: &str) -> Option<gtk::ToggleButton> {
+        root.clone()
+            .downcast::<gtk::ToggleButton>()
+            .ok()
+            .filter(|button| button.label().is_some_and(|said| said == label))
+            .or_else(|| {
+                std::iter::successors(root.first_child(), |child| child.next_sibling())
+                    .find_map(|child| button(&child, label))
+            })
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_kernels_power_profile_is_offered_and_written() {
+        gtk::init().expect("a display");
+        let sys = tempfile::tempdir().expect("a folder");
+        let acpi = sys.path().join("firmware/acpi");
+        std::fs::create_dir_all(&acpi).expect("made");
+        let profile = acpi.join("platform_profile");
+        std::fs::write(&profile, "balanced\n").expect("written");
+        std::fs::write(
+            acpi.join("platform_profile_choices"),
+            "low-power balanced performance\n",
+        )
+        .expect("written");
+        // A laptop whose controller has no modes still has this one.
+        let section = section(sys.path(), |result| result.expect("written"))
+            .expect("a section")
+            .upcast::<gtk::Widget>();
+        let row = crate::window::find_row(&section, "Power profile").expect("its row");
+        button(&row, "Performance")
+            .expect("a choice")
+            .set_active(true);
+        assert_eq!(
+            std::fs::read_to_string(&profile).expect("read"),
+            "performance"
+        );
+    }
 
     #[test]
     fn the_readings_stand_beside_the_heading_processor_first() {

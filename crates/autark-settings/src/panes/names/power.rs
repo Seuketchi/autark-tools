@@ -6,6 +6,7 @@ pub const NAMES: Names = Names {
     rows: &[
         ("Battery", &[]),
         ("Charge limit", &["Battery limit"]),
+        ("Power profile", &[]),
         ("Performance mode", &[]),
         ("Fan mode", &[]),
         ("Cooler boost", &[]),
@@ -39,7 +40,6 @@ pub const NAMES: Names = Names {
         "Low battery warning",
         "E-cores",
         "Focus boost",
-        "Power profile",
         "CPU",
         "Laptop lid",
         "Lid close",

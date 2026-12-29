@@ -3,7 +3,15 @@
 use super::super::Names;
 
 pub const NAMES: Names = Names {
-    rows: &[("Airplane mode", &[]), ("Wired", &[]), ("App access", &[])],
+    rows: &[
+        ("Airplane mode", &[]),
+        ("Mobile data", &[]),
+        ("GPS", &[]),
+        ("NFC", &[]),
+        ("Ultra-wideband", &[]),
+        ("Wired", &[]),
+        ("App access", &[]),
+    ],
     also: &[
         "Internet",
         "Aeroplane mode",

@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -962,6 +963,52 @@ fn airplane_picture(
     (frame, said, ring)
 }
 
+/// What a radio with no page of its own is called, and what it does. Wi-Fi and Bluetooth have their pages.
+fn other_radio(kind: &str) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        "wlan" | "bluetooth" => return None,
+        "wwan" => ("Mobile data", "Connects through the mobile network."),
+        "gps" => ("GPS", "Finds where the laptop is."),
+        "nfc" => ("NFC", "Talks to cards and phones held close."),
+        "uwb" => ("Ultra-wideband", "Finds nearby devices precisely."),
+        _ => ("Wireless", "A radio that can be switched off."),
+    })
+}
+
+/// A switch for one radio, which writes the event `rfkill` writes.
+fn radio_row(
+    air: Arc<airplane::Airplane>,
+    radio: &airplane::Radio,
+    (name, what): (&'static str, &'static str),
+    status: gtk::Label,
+) -> gtk::Box {
+    let index = radio.index;
+    let switch = ui::switch(!radio.soft_blocked && !radio.hard_blocked, move |on| {
+        // struct rfkill_event: the radio's index, then type, op (2 is change), soft and hard, a byte each.
+        let mut event = [0u8; 8];
+        event[..4].copy_from_slice(&index.to_ne_bytes());
+        event[5] = 2;
+        event[6] = u8::from(!on);
+        let written = air
+            .device
+            .open()
+            .and_then(|mut device| device.write_all(&event));
+        status.set_visible(written.is_err());
+        if let Err(error) = &written {
+            status.set_label(&format!("Couldn’t switch {name}: {error}"));
+        }
+        written.is_ok()
+    });
+    switch.set_sensitive(!radio.hard_blocked);
+    ui::name(&switch, name);
+    let note = if radio.hard_blocked {
+        "Turned off by a switch on the laptop."
+    } else {
+        what
+    };
+    ui::row(name, Some(note), &switch)
+}
+
 /// The airplane mode picture and row. None when there is no radio to switch. The picture is the first child and shows
 /// only while airplane mode is on.
 fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option<gtk::Box> {
@@ -969,6 +1016,7 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
     if air.radios().is_ok_and(|radios| radios.is_empty()) && air.status().is_ok_and(quiet) {
         return None;
     }
+    let radios = air.radios().unwrap_or_default();
 
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 20);
     ui::mark_row(&row);
@@ -990,7 +1038,7 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
     let left = Rc::new(Cell::new(1.0));
     let (picture, said, ring) = airplane_picture(&keep, left.clone());
     let view = AirplaneView {
-        air,
+        air: air.clone(),
         busy: Rc::default(),
         note: note.downgrade(),
         picture: picture.downgrade(),
@@ -1043,6 +1091,11 @@ fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option
 
     let group = ui::group();
     group.append(&row);
+    for radio in &radios {
+        if let Some((name, what)) = other_radio(&radio.kind) {
+            group.append(&radio_row(air.clone(), radio, (name, what), status.clone()));
+        }
+    }
     let section = gtk::Box::new(gtk::Orientation::Vertical, 20);
     section.append(&picture);
     section.append(&group);
@@ -1501,6 +1554,46 @@ mod tests {
         }
 
         fn disarm(&self, _: &str) {}
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn a_radio_with_no_page_of_its_own_has_a_switch_here() {
+        gtk::init().expect("a display");
+        let dir = tempfile::tempdir().unwrap();
+        let air = fake_laptop(dir.path(), false);
+        let wwan = dir.path().join("sys/class/rfkill/rfkill2");
+        std::fs::create_dir_all(&wwan).unwrap();
+        for (file, content) in [
+            ("type", "wwan"),
+            ("name", "wwan9"),
+            ("soft", "0"),
+            ("hard", "0"),
+        ] {
+            std::fs::write(wwan.join(file), content).unwrap();
+        }
+        let status = gtk::Label::new(None);
+        let section = airplane_section(air, &status)
+            .expect("there are radios")
+            .upcast::<gtk::Widget>();
+        fn switches(widget: &gtk::Widget) -> usize {
+            usize::from(widget.is::<gtk::Switch>())
+                + std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .map(|child| switches(&child))
+                    .sum::<usize>()
+        }
+        // Airplane mode's and mobile data's: Wi-Fi and Bluetooth have pages of their own.
+        assert_eq!(switches(&section), 2);
+        let row = crate::window::find_row(&section, "Mobile data").expect("its row");
+        let switch: gtk::Switch = found(&row).expect("a switch");
+        assert!(switch.is_active());
+        let blocked = || std::fs::read_to_string(wwan.join("soft")).unwrap().trim() == "1";
+        switch.set_active(false);
+        settle();
+        assert!(blocked(), "switched off");
+        switch.set_active(true);
+        settle();
+        assert!(!blocked(), "switched on");
     }
 
     #[test]

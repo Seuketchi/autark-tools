@@ -98,7 +98,13 @@ fn search_finds_a_row_for_every_name() {
         "Rotation",
         // UPower: the battery.
         "Battery health",
-        // The laptop controller's driver (msi-ec): its modes.
+        // A radio other than Wi-Fi and Bluetooth, on a laptop that has one.
+        "Mobile data",
+        "GPS",
+        "NFC",
+        "Ultra-wideband",
+        // The kernel's power profile, and the laptop controller's driver (msi-ec): its modes.
+        "Power profile",
         "Performance mode",
         "Fan mode",
         "Cooler boost",
