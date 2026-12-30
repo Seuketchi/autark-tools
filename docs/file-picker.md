@@ -21,6 +21,10 @@ app ──▶ xdg-desktop-portal ──org.freedesktop.impl.portal.FileChooser�
 With Wayfire's own `default=wlr;*` the portal uses Autark's chooser as soon as `autark.portal` is in `/usr/share`,
 with or without the file in `~/.config`.
 
+That file names no `default=`. xdg-desktop-portal 1.21.1 and later reads every `portals.conf` there is, and takes what
+ours does not name from the next one: Wayfire's, with `default=wlr;*` and `Inhibit=none`. An older one reads ours
+alone.
+
 Nothing has to be enabled. The session bus starts the program, the frontend does so as it starts itself, and it leaves a
 minute after the last dialog. It takes its name before it touches GTK, so the frontend never waits for a program that is
 waiting for the frontend. It reads Files' settings and writes none of them: where a dialog was answered from and how its
@@ -48,8 +52,10 @@ GTK asks for one all the same, the compositor answers with a protocol error, and
 dialogs (add to the shelf, the Downloads folder, export a pad) pass no parent, and whatever else Autark draws on a layer
 must do the same.
 
-The Island's card folds away while its dialog is open, so that all of the dialog shows, and comes back when the dialog
-closes. Asked for in between, with a click on the notch or its shortcut, it shows.
+The Island's card folds away while its dialog is open, so that all of the dialog shows, and comes back as it was when
+the dialog closes: the selected files, an open pile and a pad's preview are still there. Asked for in between, with a
+click on the notch or its shortcut, it shows; its pages have one dialog up at a time, so asking for another does
+nothing.
 
 ## Checking it
 

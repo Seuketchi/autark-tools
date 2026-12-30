@@ -14,7 +14,8 @@
 #   4. Escape is a no.
 #   5. The Island's own dialogs (add to the shelf, watch another folder, export a pad) come up and are answered, and the
 #      bar is still there: its window is a layer surface, which GTK can't name to the portal without ending the program.
-#      The card folds away while the dialog is up, so that all of it shows, and comes back after.
+#      The card folds away while the dialog is up, so that all of it shows, and comes back after as it was: the same
+#      tiles selected, the pad's preview still up, the keyboard where it was. Only one of its dialogs is up at a time.
 #
 # Needs xdg-desktop-portal (XDG_DESKTOP_PORTAL if it isn't in /usr/lib or /usr/libexec), and what session.sh needs.
 set -u
@@ -47,6 +48,8 @@ if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
 fi
 
 fails=0
+# Set by the last line: an end before it is not a pass, whatever was counted.
+finished=
 fail() {
   echo "FAIL: $*"
   fails=$((fails + 1))
@@ -67,6 +70,7 @@ finish() {
   # The frontend's document portal mounts a folder in the session's runtime dir.
   [ -z "$tmp" ] || ! grep -q " $tmp/" /proc/mounts || fail "still mounted under $tmp"
   [ "$fails" = 0 ] || { echo "test_picker.sh: $fails failed"; exit 1; }
+  [ -n "$finished" ] || { echo "test_picker.sh: stopped before the end"; exit 1; }
   echo "test_picker.sh: all passed"
 }
 trap finish EXIT
@@ -214,11 +218,13 @@ print(int(g["y"] + (g["height"] if sys.argv[1] == "bottom" else 0)))' "$2" 2>/de
 }
 # Closed, the Island is the notch in the bar's row; open, its card hangs well below.
 card_open() { [ "$(edge autark-island bottom)" -gt 100 ]; }
-# island_dialog PAGE X Y: opens the page and clicks the button there that asks for a file or folder.
-island_dialog() {
+island_open() {
   gdbus call --session --dest $island --object-path /org/autark/Island --method $island.Open "$1" >/dev/null ||
     stop "the Island did not open $1"
   sleep 1
+}
+# island_ask PAGE X Y: clicks the button of the open page that asks for a file or folder.
+island_ask() {
   wf click "$2" "$3"
   until_ok 20 dialog_or_no_bar || stop "no dialog from the Island's $1 page"
   owned $island || stop "asking from the Island's $1 page ended the bar"
@@ -242,17 +248,57 @@ island_answer() {
   sleep 1
   owned $island && ok "and the bar is still there" || stop "the bar ended with the dialog"
   card_open && ok "with its card open again" || fail "the card did not come back after the dialog"
+  # On the card, so that it stays for what is looked at next.
+  wf move 640 100
+  sleep 0.5
 }
+on_shelf() { grep -qF "$folder/only.txt" "$XDG_STATE_HOME/autark/shelf.json" 2>/dev/null; }
+pad_has() { grep -qF "$1" "$XDG_STATE_HOME/autark/scratchpad.json" 2>/dev/null; }
+dialogs() { wf views | grep -c "^$chooser"; }
 
 # Add files: the dialog starts where the last one was answered, and Enter takes the first file there.
-island_dialog files 850 24
+island_open files
+island_ask files 850 24
 island_answer KEY_ENTER
-grep -qF "$folder/only.txt" "$XDG_STATE_HOME/autark/shelf.json" 2>/dev/null && ok "the file is on the shelf" ||
-  fail "only.txt is not on the shelf"
-island_dialog downloads 852 24
+on_shelf && ok "the file is on the shelf" || fail "only.txt is not on the shelf"
+# The tile is selected, another dialog comes and goes, and Delete still has it to delete.
+wf key "<ctrl> KEY_A"
+sleep 0.5
+island_ask files 850 24
 island_answer KEY_ESC
-island_dialog scratchpad 846 75
+wf key KEY_DELETE
+sleep 0.5
+! on_shelf && ok "what was selected was still selected" || fail "the selection was gone after the dialog"
+# The card asked back while its dialog is up does not give a second one.
+island_ask files 850 24
+wf click 640 16
+until_ok 5 card_open || fail "the notch did not bring the card back"
+wf click 850 24
+sleep 3
+[ "$(dialogs)" = 1 ] && ok "a second ask while one is up is let be" || fail "there are $(dialogs) dialogs up"
+island_answer KEY_ESC
+
+island_open downloads
+island_ask downloads 852 24
+island_answer KEY_ESC
+
+# The pad: exported while editing, the keyboard is back in the text; dismissed from the preview, the preview is still up.
+island_open scratchpad
+wf type one
+island_ask scratchpad 846 75
 island_answer KEY_ENTER
 ls "$folder"/*.md >/dev/null 2>&1 && ok "the pad was exported" || fail "no exported pad in $folder"
+wf type two
+sleep 1.5
+pad_has onetwo && ok "the pad has the keyboard again" || fail "what was typed after the export is not in the pad"
+wf key "<ctrl> KEY_ENTER"
+sleep 0.5
+# "Saved Pad 1.md" is still on the card, for the pointer is on it: the pad's tools are a line further down.
+island_ask scratchpad 846 101
+island_answer KEY_ESC
+wf type three
+sleep 1.5
+! pad_has three && ok "the preview is still up" || fail "the preview was gone after the dialog: the keys went into the pad"
 
 ! grep -qE 'panicked|CRITICAL' "$LK_TMP/picker.log" || fail "the chooser logged: $(grep -E 'panicked|CRITICAL' "$LK_TMP/picker.log" | head -3)"
+finished=1

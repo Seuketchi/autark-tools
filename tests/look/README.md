@@ -53,7 +53,8 @@ identical except for the bar's clock text.
 - `test_picker.sh` puts Autark's file chooser behind the real xdg-desktop-portal: the frontend of the session, told by
   `XDG_DESKTOP_PORTAL_DIR` to read a test folder, so the system's portal and your settings stay out of it. A plain
   GTK4 app opens, saves and cancels through it, the frontend's start is timed, and the Island's three file dialogs are
-  asked for and answered, with the card folded out of each one's way and the bar still there after it. It needs
+  asked for and answered, with the card folded out of each one's way, the bar still there after it, and the card back
+  as it was. It needs
   `cargo build -p autark-files --bins --example portal_app`, `cargo build -p autark-bar` and `xdg-desktop-portal`.
 - `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
   second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs

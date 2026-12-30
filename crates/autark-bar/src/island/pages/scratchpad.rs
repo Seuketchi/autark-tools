@@ -19,7 +19,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{ModulePage, PageEvent};
+use super::{DialogTurn, ModulePage, PageEvent};
 
 /// The page, or `None` while it is not built.
 pub fn page() -> Option<Rc<dyn ModulePage>> {
@@ -1379,6 +1379,9 @@ impl Page {
 
     /// Asks where to put the pad as a Markdown file, and writes it there.
     fn export(&self) {
+        let Some(turn) = DialogTurn::take() else {
+            return;
+        };
         self.sync();
         let (name, text) = {
             let store = self.store.borrow();
@@ -1396,6 +1399,7 @@ impl Page {
         glib::spawn_future_local(async move {
             // No parent: a layer surface as one ends the bar (see `choose_files` in files.rs).
             let chosen = dialog.save_future(gtk::Window::NONE).await;
+            drop(turn);
             if let Some(page) = weak.upgrade() {
                 page.tell(PageEvent::Dialog(false));
             }

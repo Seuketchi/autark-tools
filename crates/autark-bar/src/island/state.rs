@@ -120,8 +120,10 @@ pub struct Island {
     peek_until: Option<Instant>,
     linger_until: Option<Instant>,
     collapse_at: Option<Instant>,
-    /// A page has a menu or a dialog of its own open (see [`Input::Hold`]).
+    /// A page has a menu of its own open (see [`Input::Hold`]).
     held: bool,
+    /// A page has a file dialog open (see [`Input::Dialog`]): kept apart from `held`, which a menu closing clears.
+    dialog: bool,
     /// The open card is out of a dialog's way (see [`Input::Dialog`]).
     folded: bool,
 }
@@ -130,6 +132,11 @@ impl Island {
     /// The open card is waiting to close itself (the pointer left it).
     pub fn closing(&self) -> bool {
         self.collapse_at.is_some()
+    }
+
+    /// The card is open, but out of a dialog's way for now: its pages stay as they are, to come back to.
+    pub fn folded(&self) -> bool {
+        self.expanded && self.folded
     }
 
     pub fn view(&self) -> View {
@@ -163,7 +170,7 @@ impl Island {
                 self.hover = false;
                 if self.expanded {
                     // A held card waits for its menu or dialog to close.
-                    if !self.held {
+                    if !self.held && !self.dialog {
                         self.collapse_at = Some(now + COLLAPSE);
                     }
                 } else {
@@ -214,25 +221,29 @@ impl Island {
                     self.collapse_at = Some(now + COLLAPSE);
                 }
             }
-            Input::Hold(on) => self.hold(on, now),
+            Input::Hold(on) => {
+                self.held = on;
+                self.wait_to_close(now);
+            }
             Input::Dialog(on) => {
+                self.dialog = on;
                 self.folded = on;
                 if on {
                     // The card goes from under the pointer, whatever the last Enter said.
                     self.hover = false;
                     self.linger_until = None;
                 }
-                self.hold(on, now);
+                self.wait_to_close(now);
             }
         }
         self.view() != before
     }
 
-    fn hold(&mut self, on: bool, now: Instant) {
-        self.held = on;
+    /// Something that holds the card has come or gone. Let go of with the pointer away, the card closes after the usual
+    /// wait.
+    fn wait_to_close(&mut self, now: Instant) {
         self.collapse_at = None;
-        // Let go with the pointer away: the card closes after the usual wait.
-        if !on && self.expanded && !self.hover {
+        if !self.held && !self.dialog && self.expanded && !self.hover {
             self.collapse_at = Some(now + COLLAPSE);
         }
     }
@@ -349,6 +360,37 @@ mod tests {
         island.update(Input::Escape, t);
         island.update(Input::Dialog(false), t);
         assert_eq!(island.view().mode, Mode::Rest);
+    }
+
+    #[test]
+    fn a_menu_closing_does_not_let_go_of_the_card_while_a_dialog_is_up() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        island.update(Input::Dialog(true), t);
+        island.update(Input::Click, t);
+        island.update(Input::Hold(true), t);
+        island.update(Input::Hold(false), t);
+        island.update(Input::Tick, t + secs(60));
+        assert_eq!(island.view().mode, Mode::Expanded, "the dialog holds it");
+        // Nor does a dialog that closes under a menu that is still open.
+        island.update(Input::Hold(true), t + secs(60));
+        island.update(Input::Dialog(false), t + secs(60));
+        island.update(Input::Tick, t + secs(120));
+        assert_eq!(island.view().mode, Mode::Expanded, "the menu holds it");
+    }
+
+    #[test]
+    fn a_card_is_folded_only_while_it_is_open_behind_a_dialog() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        assert!(!island.folded());
+        island.update(Input::Dialog(true), t);
+        assert!(island.folded(), "its pages stay as they are");
+        island.update(Input::Escape, t);
+        assert!(
+            !island.folded(),
+            "a card that was closed puts its pages away"
+        );
     }
 
     #[test]

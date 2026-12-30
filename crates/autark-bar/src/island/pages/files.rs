@@ -22,7 +22,7 @@ use gtk::{gdk, gio, glib};
 use serde::{Deserialize, Serialize};
 
 use super::clipboard::load_thumb;
-use super::{ModulePage, PageEvent};
+use super::{DialogTurn, ModulePage, PageEvent};
 
 /// The page, or `None` while it is not built.
 pub fn page() -> Option<Rc<dyn ModulePage>> {
@@ -1316,6 +1316,9 @@ impl Page {
     }
 
     fn choose_files(&self) {
+        let Some(turn) = DialogTurn::take() else {
+            return;
+        };
         let dialog = gtk::FileDialog::new();
         dialog.set_title("Add to the shelf");
         let weak = self.me.clone();
@@ -1324,6 +1327,7 @@ impl Page {
             // No parent: the Island is a layer surface, which GTK can't name to the file chooser's portal. It tries all the
             // same, and the compositor ends the whole bar for it.
             let chosen = dialog.open_multiple_future(gtk::Window::NONE).await;
+            drop(turn);
             let Some(page) = weak.upgrade() else { return };
             page.tell(PageEvent::Dialog(false));
             let Ok(files) = chosen else { return };
