@@ -15,12 +15,14 @@
 //! inside (its working folder, say), which could run a setuid file before the bit is taken off and so become
 //! `autark-arch`. So pacman changes a copy, in `arch-next` beside the root, which only root and `autark-arch` can enter;
 //! the setuid bits are taken off there, and then the copy and the root in use are swapped in one step. A change needs
-//! room for a second root while it is made.
+//! room for a second root while it is made. A tool that was running keeps the old root: `autark-arch-run` holds a lock
+//! on it, and it is put aside, as `arch-held-<n>`, for a later change to remove.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
-use std::fs::Permissions;
+use std::fs::{File, Permissions, TryLockError};
 use std::io::{IsTerminal, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -39,6 +41,8 @@ use crate::fetch;
 const ARCHDIR: &str = "/var/lib/autark/arch";
 /// Where a change is made, beside [`ARCHDIR`]: the copy is in `arch` inside it.
 const NEXT: &str = "arch-next";
+/// An old root that a tool still ran from, beside [`ARCHDIR`] under this name and a number.
+const HELD: &str = "arch-held-";
 /// Autark's own pacman, off the system's PATH.
 const PACMAN: &str = "/usr/lib/autark/pacman";
 const WRAPPERS: &str = "/usr/bin";
@@ -162,9 +166,15 @@ pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
 /// root goes too.
 pub fn remove(config: &Config, db: &Db, names: &[String]) -> Result<()> {
     let root = Root::open(config, db)?;
+    // With the last one the whole root goes, so there is nothing to take out of it first.
+    let last = db
+        .all()?
+        .values()
+        .filter(|info| info.is_arch())
+        .all(|info| names.contains(&info.name));
     let mut there = Vec::new();
     for name in names {
-        if root.has(name)? {
+        if !last && root.has(name)? {
             there.push(name.as_str());
         }
     }
@@ -175,11 +185,11 @@ pub fn remove(config: &Config, db: &Db, names: &[String]) -> Result<()> {
         forget(config, db, name)?;
         println!("   removed {name}");
     }
-    if db.all()?.values().any(Installed::is_arch) {
-        root.tidy()
-    } else {
+    if last {
         db.drop_note(KEYRING_NOTE)?;
         root.delete()
+    } else {
+        root.tidy()
     }
 }
 
@@ -653,7 +663,11 @@ impl<'a> Root<'a> {
         command.args(["--tmpfs", "/tmp", "--tmpfs", "/root"]);
         command.args(["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]);
         command.arg("--bind").arg(&self.dir).arg(ARCHDIR);
-        command.arg("--bind").arg(self.live.join("cache")).arg(format!("{ARCHDIR}/cache"));
+        // In a copy, where a package's scripts run, what was downloaded and checked cannot be changed.
+        command
+            .arg(if self.dir == self.live { "--bind" } else { "--ro-bind" })
+            .arg(self.live.join("cache"))
+            .arg(format!("{ARCHDIR}/cache"));
         command
             .arg(if keyring_writable { "--bind" } else { "--ro-bind" })
             .arg(self.live.join("gnupg"))
@@ -739,13 +753,10 @@ impl<'a> Root<'a> {
         let _uninterrupted = Uninterrupted::new();
         let done = self.change_a_copy(changes);
         // What is there now: the copy that failed, or the root as it was before.
-        match (done, self.clear_next()) {
-            (Ok(()), Err(left)) => {
-                eprintln!("autark-pkg: {left}");
-                Ok(())
-            }
-            (done, _) => done,
+        if let Err(left) = self.clear_next() {
+            eprintln!("autark-pkg: {left}");
         }
+        done
     }
 
     fn change_a_copy(&self, changes: &[&[&str]]) -> Result<()> {
@@ -759,9 +770,11 @@ impl<'a> Root<'a> {
         std::fs::create_dir(&next).ctx(&next)?;
         // Root's, so its owner can pass through to the copy but not put another folder in its place.
         std::fs::set_permissions(&next, Permissions::from_mode(0o710)).ctx(&next)?;
+        if let Some((_, gid)) = self.owner {
+            std::os::unix::fs::lchown(&next, None, Some(gid)).ctx(&next)?;
+        }
         std::fs::create_dir(&copy.dir).ctx(&copy.dir)?;
         if let Some((uid, gid)) = self.owner {
-            std::os::unix::fs::lchown(&next, None, Some(gid)).ctx(&next)?;
             std::os::unix::fs::lchown(&copy.dir, Some(uid), Some(gid)).ctx(&copy.dir)?;
         }
         // Inside the sandbox, whose uid 0 reads what is closed even to its owner.
@@ -774,28 +787,74 @@ impl<'a> Root<'a> {
         }
         copy.seal()?;
         // What was copied is on disk before the only other one goes.
-        // SAFETY: a plain system call.
-        unsafe { libc::sync() };
+        let filesystem = File::open(&next).ctx(&next)?;
+        // SAFETY: a plain system call on a file that is open.
+        if unsafe { libc::syncfs(filesystem.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error()).ctx(&next);
+        }
         exchange(&copy.dir, &self.dir)?;
-        // The downloads and the keyring move on to the root now in use; lost, they are made again.
+        // The downloads and the keyring move on to the root now in use. The change is in: lost, they are made again.
         for name in ["cache", "gnupg"] {
             let to = self.dir.join(name);
-            std::fs::rename(copy.dir.join(name), &to).ctx(&to)?;
+            if let Err(error) = std::fs::rename(copy.dir.join(name), &to) {
+                eprintln!("autark-pkg: {}: {error}; it will be made again", to.display());
+            }
         }
         Ok(())
     }
 
-    /// Removes what a change left beside the root.
+    /// Removes what changes left beside the root: a copy that failed or whose run was killed, and old roots. One that
+    /// a tool still runs from is kept, and moved out of the next change's way.
     fn clear_next(&self) -> Result<()> {
         let next = self.next();
-        if !next.exists() {
+        let Some(beside) = next.parent().filter(|beside| beside.exists()) else {
             return Ok(());
+        };
+        for entry in std::fs::read_dir(beside).ctx(beside)? {
+            let entry = entry.ctx(beside)?;
+            if entry.file_name().to_string_lossy().starts_with(HELD) {
+                self.clear(&entry.path())?;
+            }
         }
-        let tree = next.join("arch");
-        if tree.exists() {
+        if next.symlink_metadata().is_ok() && !self.clear(&next)? {
+            let mut number = 1;
+            while beside.join(format!("{HELD}{number}")).symlink_metadata().is_ok() {
+                number += 1;
+            }
+            let aside = beside.join(format!("{HELD}{number}"));
+            std::fs::rename(&next, &aside).ctx(&aside)?;
+        }
+        Ok(())
+    }
+
+    /// Removes a folder a change left; false, leaving it, when a tool still holds the root in it.
+    fn clear(&self, left: &Path) -> Result<bool> {
+        let tree = left.join("arch");
+        // A run killed while it made these leaves them root's, or closed to the owner of what is in them.
+        std::fs::set_permissions(left, Permissions::from_mode(0o710)).ctx(left)?;
+        let made = tree.symlink_metadata().is_ok();
+        if let Some((uid, gid)) = self.owner {
+            std::os::unix::fs::lchown(left, None, Some(gid)).ctx(left)?;
+            if made {
+                std::os::unix::fs::lchown(&tree, Some(uid), Some(gid)).ctx(&tree)?;
+            }
+        }
+        if made {
+            let root = tree.join("root");
+            // Locked until it is gone, so a tool that starts now waits, and then finds the root in use.
+            let _unheld = match File::open(&root) {
+                Ok(open) => match open.try_lock() {
+                    Ok(()) => Some(open),
+                    Err(TryLockError::WouldBlock) => return Ok(false),
+                    Err(TryLockError::Error(error)) => return Err(error).ctx(&root),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).ctx(&root),
+            };
             self.remove_tree(&tree)?;
         }
-        std::fs::remove_dir(&next).ctx(&next)
+        std::fs::remove_dir(left).ctx(left)?;
+        Ok(true)
     }
 
     /// Takes off setuid bits and others' write bits, then opens the root to everyone.
@@ -825,8 +884,8 @@ fn exchange(one: &Path, other: &Path) -> Result<()> {
     }
 }
 
-/// Ctrl-C, a closing terminal and `kill` wait while pacman changes the root: stopped half way, it leaves it half
-/// changed. bubblewrap, started meanwhile, ignores them too.
+/// Ctrl-C, a closing terminal and `kill` wait while the root is being changed, so a change that was started is
+/// finished and cleared up. bubblewrap, started meanwhile, ignores them too.
 struct Uninterrupted([libc::sighandler_t; 4]);
 
 const INTERRUPTS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
@@ -844,5 +903,59 @@ impl Drop for Uninterrupted {
             // SAFETY: puts back what was there.
             unsafe { libc::signal(signal, before) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const INSIDE: &str = "AUTARK_TEST_IN_USERNS";
+
+    /// A run killed before it handed the folders of its copy to the private root's owner leaves them root's, which that
+    /// owner cannot remove. It takes two users to see: the test runs itself again as uid 0 of a user namespace with
+    /// this user's subordinate ids, where id 1 plays the owner; skipped where there are none.
+    #[test]
+    fn folders_a_killed_run_left_to_root_are_handed_over_and_cleared() {
+        if std::env::var_os(INSIDE).is_none() {
+            let unshare = || {
+                let mut command = Command::new("unshare");
+                command.args(["--user", "--map-root-user", "--map-auto"]);
+                command
+            };
+            if build::is_root() || !unshare().arg("true").status().is_ok_and(|status| status.success()) {
+                eprintln!("skipped: no user namespace with subordinate ids here");
+                return;
+            }
+            let again = unshare()
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "archbin::tests::folders_a_killed_run_left_to_root_are_handed_over_and_cleared"])
+                .env(INSIDE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&again.stdout);
+            assert!(again.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        // Not in the build folder, which the id that plays the owner may not be able to reach.
+        let dir = std::env::temp_dir().join(format!("autark-pkg-owner-{}", std::process::id()));
+        let next = dir.join(NEXT);
+        std::fs::create_dir_all(next.join("arch")).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&next, Permissions::from_mode(0o700)).unwrap();
+        let config = Config::load(&dir, None, Some(&dir)).unwrap();
+        let root = Root {
+            config: &config,
+            dir: dir.join("arch"),
+            live: dir.join("arch"),
+            owner: Some((1, 1)),
+        };
+        let cleared = root.clear_next();
+        let left = next.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        cleared.unwrap();
+        assert!(!left);
     }
 }

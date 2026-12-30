@@ -208,7 +208,19 @@ refused jq 'corrupted|signature|checksum|invalid'
 ok "a tampered package is refused"
 
 # --- upgrade and remove ------------------------------------------------------------------------------------------
+# A change while a tool runs: the tool keeps the root it was started from.
+HOME=$FILES setsid bash -c 'cd "$HOME" && exec "$0" -nostdin -loglevel error -re -f lavfi -i sine=duration=600 during.wav' \
+  "$ROOT/usr/bin/ffmpeg" &
+group=$!
+sleep 4
 pkg -y install htop >"$WORK/htop.log" 2>&1 || { tail -20 "$WORK/htop.log"; fail "install htop (its desktop file says Terminal=true)"; }
+[ -d "$ARCH-held-1" ] || fail "the old root was not kept for the running tool"
+kill -0 "$group" || fail "ffmpeg ended during the install"
+kill -INT -- "-$group"
+wait "$group" || true
+seconds=$(duration during.wav)
+between 1 "$seconds" 600 || fail "the tool that ran through the install did not finish its file (${seconds:-no} seconds)"
+ok "a tool running through an install keeps its root (${seconds}s written)"
 as_me "$ROOT/usr/bin/htop" --version >/dev/null || fail "htop does not run"
 before=$(stat -c %i "$ARCH")
 pkg upgrade >"$WORK/upgrade.log" 2>&1 || { tail -30 "$WORK/upgrade.log"; fail "upgrade"; }
@@ -219,7 +231,7 @@ if grep -q 'there is nothing to do' "$WORK/upgrade.log"; then
   [ "$(stat -c %i "$ARCH")" = "$before" ] || fail "an upgrade with nothing to do copied the private root"
   ok "and copies nothing when nothing is outdated"
 fi
-[ ! -e "$ARCH-next" ] || fail "a copy of the private root was left behind"
+[ ! -e "$ARCH-next" ] && [ ! -e "$ARCH-held-1" ] || fail "a copy or an old private root was left behind"
 pkg remove htop >"$WORK/remove.log" 2>&1 || { tail -20 "$WORK/remove.log"; fail "remove htop"; }
 [ ! -e "$ROOT/usr/bin/htop" ] && [ ! -e "$ARCH/root/usr/bin/htop" ] || fail "htop is still there"
 [ -z "$(compgen -G "$ARCH/cache/htop-*")" ] || fail "htop's download stayed"

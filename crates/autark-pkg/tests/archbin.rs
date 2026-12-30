@@ -205,7 +205,7 @@ struct System {
 const FAKE_BWRAP: &str = r#"#!/bin/bash
 set -eu
 ARCHDIR=/var/lib/autark/arch
-arch= cache= net=on keyring=ro caps=() flags=
+arch= cache= cached=ro net=on keyring=ro caps=() flags=
 all=("$@")
 for ((i = 0; i < ${#all[@]}; i++)); do
   case ${all[i]} in
@@ -214,9 +214,10 @@ for ((i = 0; i < ${#all[@]}; i++)); do
     --new-session | --unshare-user | --unshare-pid | --unshare-ipc | --die-with-parent) flags+=" ${all[i]}" ;;
     --uid | --gid) flags+=" ${all[i]}=${all[i+1]}" ;;
     --proc) [ "${all[i+1]}" != $ARCHDIR/root/proc ] || flags+=" private-proc" ;;
+    --ro-bind) [ "${all[i+2]}" != $ARCHDIR/cache ] || { cache=${all[i+1]}; cached=ro; } ;;
     --bind)
       [ "${all[i+2]}" != $ARCHDIR ] || arch=${all[i+1]}
-      [ "${all[i+2]}" != $ARCHDIR/cache ] || cache=${all[i+1]}
+      [ "${all[i+2]}" != $ARCHDIR/cache ] || { cache=${all[i+1]}; cached=rw; }
       [ "${all[i+2]}" != $ARCHDIR/gnupg ] || keyring=rw ;;
     LANG=C.UTF-8) cmd=("${all[@]:i+1}"); break ;;
   esac
@@ -228,6 +229,10 @@ for want in --die-with-parent --new-session --unshare-user --unshare-pid --unsha
 done
 [ "${caps[*]}" = "CAP_SYS_CHROOT CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_SETFCAP" ] ||
   { echo "bwrap with capabilities ${caps[*]}" >&2; exit 99; }
+# A package's scripts run in the copy: they must not be able to change what was downloaded and checked. Downloading and
+# dropping downloads are done in the root in use, and need to write there.
+[[ $arch != */arch-next/arch || $cached == ro ]] || { echo "a read-write cache in the copy" >&2; exit 99; }
+[[ ${cmd[*]} != "pacman -S"[yc]* || $cached == rw ]] || { echo "a read-only cache for ${cmd[*]}" >&2; exit 99; }
 case ${cmd[0]} in
   pacman-key) [ ! -e "$FAKE/nokeys" ] || exit 1; [ "${cmd[1]}" != --init ] || : >"$arch/gnupg/pubring.gpg"; exit 0 ;;
   cp | find | bsdtar)
@@ -281,6 +286,8 @@ case $op in
     # What a program that was already inside the root, and anyone on the system, see while pacman is at work.
     [ ! -e "$FAKE/inside" ] || find "$FAKE/inside/" -mindepth 1 -printf '%M %f\n' >>"$FAKE/seen"
     stat -c '%a' "$FAKE"/root/var/lib/autark/arch* | tr '\n' ' ' >>"$FAKE/modes"
+    [ ! -e "$FAKE/occupy" ] || mkdir -p "$arch/cache/in-the-way"
+    [ ! -e "$FAKE/litter" ] || : >"$arch/../litter"
     [ ! -e "$FAKE/breaks" ] || { echo "error: failed to commit transaction" >&2; exit 1; } ;;
   -Q) [ -e "$db/${names[0]}" ] || exit 1; echo "${names[0]} $(cat "$db/${names[0]}")" ;;
   -Qlq) sed "s|^|$ARCHDIR/root/|" "$db/${names[0]}.files" ;;
@@ -607,6 +614,162 @@ fn what_a_killed_run_left_of_its_copy_is_cleared() {
     system.ok(&["upgrade"]);
     assert!(!system.next().exists());
     assert!(!system.arch().join("root/usr/bin/left").exists());
+}
+
+impl System {
+    /// What is beside the private root: a copy, or an old root kept for a tool.
+    fn beside(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.root.join("var/lib/autark"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("arch-"))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// A tool running from the root keeps its files through a change; autark-arch-run holds the lock on the root for it.
+#[test]
+fn a_change_leaves_the_old_root_to_a_tool_still_running_from_it() {
+    use std::os::fd::AsRawFd;
+    let system = System::new("running");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let tool = std::fs::File::open(system.arch().join("root")).unwrap();
+    tool.lock_shared().unwrap();
+    let its_jq = PathBuf::from(format!("/proc/{}/fd/{}/usr/bin/jq", std::process::id(), tool.as_raw_fd()));
+
+    for version in ["1.8-1", "1.9-1"] {
+        system.package("jq", version, &[("usr/bin/jq", 0o755)]);
+        system.ok(&["upgrade"]);
+        assert_eq!(std::fs::read_to_string(&its_jq).unwrap(), "jq 1.7-1\n", "{version}");
+        assert_eq!(system.ok(&["list"]), format!("jq {version}\n"));
+        assert_eq!(system.beside(), ["arch-held-1"], "{version}");
+    }
+
+    drop(tool);
+    system.ok(&["upgrade"]);
+    assert_eq!(system.beside(), [""; 0], "the next run clears it");
+}
+
+#[test]
+fn removing_the_last_tools_copies_nothing() {
+    let system = System::new("last");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.package("rg", "14-1", &[("usr/bin/rg", 0o755)]);
+    system.ok(&["-y", "install", "jq", "rg"]);
+    std::fs::remove_file(system.dir.join("log")).unwrap();
+    system.ok(&["remove", "rg", "jq"]);
+    assert!(!system.log().contains(" cp ") && !system.log().contains("-Rns"), "{}", system.log());
+    assert!(!system.arch().exists() && system.beside().is_empty());
+    assert!(!system.wrapper("jq").exists() && !system.wrapper("rg").exists());
+    assert_eq!(system.ok(&["list"]), "");
+}
+
+/// The change is in by then, and the downloads and the keyring can be made again.
+#[test]
+fn downloads_that_cannot_be_moved_across_are_a_warning() {
+    let system = System::new("occupied");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    system.package("jq", "1.8-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.dir.join("occupy"), "", 0o644);
+    let said = system.ok(&["upgrade"]);
+    assert!(said.contains("arch/cache"), "{said}");
+    assert_eq!(system.ok(&["list"]), "jq 1.8-1\n");
+}
+
+#[test]
+fn a_copy_that_cannot_be_cleared_after_a_failed_change_is_said_too() {
+    let system = System::new("litter");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    system.package("jq", "1.8-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.dir.join("litter"), "", 0o644);
+    put(&system.dir.join("breaks"), "", 0o644);
+    let said = system.refused(&["upgrade"]);
+    assert!(said.contains("pacman -Su --noconfirm failed"), "{said}");
+    assert!(said.contains("arch-next: Directory not empty"), "{said}");
+}
+
+/// Killed between making the folders for the copy and finishing them, a run can leave them closed.
+#[test]
+fn what_a_run_killed_while_making_its_copy_left_is_cleared() {
+    let system = System::new("killed-early");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    std::fs::create_dir_all(system.next().join("arch")).unwrap();
+    std::fs::set_permissions(system.next(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    system.ok(&["upgrade"]);
+    assert_eq!(system.beside(), [""; 0]);
+}
+
+impl Runner {
+    fn private_root(&self) -> PathBuf {
+        self.dir.join("root/var/lib/autark/arch/root")
+    }
+
+    /// Starts a tool that runs for a second.
+    fn start(&self) -> std::process::Child {
+        put(&self.dir.join("tool"), SIGNALLED_TOOL, 0o755);
+        Command::new(env!("CARGO_BIN_EXE_autark-arch-run"))
+            .arg("--root")
+            .arg(self.dir.join("root"))
+            .arg("ffmpeg")
+            .current_dir(&self.home)
+            .env("HOME", &self.home)
+            .env("PATH", path_with(&self.dir.join("bin")))
+            .env("ASKED", self.dir.join("asked"))
+            .env("TOOL", self.dir.join("tool"))
+            .env("MARK", self.dir.join("mark"))
+            .env("LOOPS", "10")
+            .spawn()
+            .unwrap()
+    }
+}
+
+/// Whether nobody holds a folder: what autark-pkg asks before it removes an old root.
+fn free(dir: &Path) -> bool {
+    std::fs::File::open(dir).unwrap().try_lock().is_ok()
+}
+
+#[test]
+fn the_root_is_held_for_as_long_as_the_tool_runs() {
+    let runner = Runner::new("run-held");
+    let mut child = runner.start();
+    wait_for(&runner.dir.join("mark.ready"));
+    assert!(!free(&runner.private_root()));
+    assert!(child.wait().unwrap().success());
+    assert!(free(&runner.private_root()));
+}
+
+/// autark-pkg may have swapped the root and be removing the old one just as a tool starts.
+#[test]
+fn a_tool_that_starts_as_the_root_is_swapped_holds_the_new_one() {
+    let runner = Runner::new("run-swap");
+    let root = runner.private_root();
+    let removing = std::fs::File::open(&root).unwrap();
+    removing.lock().unwrap();
+    let mut child = runner.start();
+    let opened = || {
+        std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .is_ok_and(|fds| fds.flatten().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == root)))
+    };
+    for _ in 0..200 {
+        if opened() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(opened(), "autark-arch-run never asked for the root");
+    std::fs::rename(&root, root.with_file_name("old")).unwrap();
+    put(&root.join("usr/bin/ffmpeg"), "", 0o755);
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    drop(removing);
+    wait_for(&runner.dir.join("mark.ready"));
+    assert!(!free(&root), "the new root is held");
+    assert!(child.wait().unwrap().success());
 }
 
 /// Arch as a script, for the real bubblewrap: its own `pacman` and `pacman-key`, in the folder that stands in for a
