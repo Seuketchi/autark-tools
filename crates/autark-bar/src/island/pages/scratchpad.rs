@@ -1391,11 +1391,11 @@ impl Page {
         if let Some(folder) = glib::user_special_dir(glib::UserDirectory::Documents) {
             dialog.set_initial_folder(Some(&gtk::gio::File::for_path(folder)));
         }
-        let parent = self.widget.root().and_downcast::<gtk::Window>();
         let weak = self.me.clone();
         self.tell(PageEvent::Dialog(true));
         glib::spawn_future_local(async move {
-            let chosen = dialog.save_future(parent.as_ref()).await;
+            // No parent: a layer surface as one ends the bar (see `choose_files` in files.rs).
+            let chosen = dialog.save_future(gtk::Window::NONE).await;
             if let Some(page) = weak.upgrade() {
                 page.tell(PageEvent::Dialog(false));
             }

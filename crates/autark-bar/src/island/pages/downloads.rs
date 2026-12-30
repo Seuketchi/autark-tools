@@ -792,11 +792,11 @@ impl Page {
         let dialog = gtk::FileDialog::new();
         dialog.set_title("Watch this folder");
         dialog.set_initial_folder(Some(&gio::File::for_path(&*self.folder.borrow())));
-        let parent = self.widget.root().and_downcast::<gtk::Window>();
         let weak = self.me.clone();
         self.tell(PageEvent::Dialog(true));
         glib::spawn_future_local(async move {
-            let chosen = dialog.select_folder_future(parent.as_ref()).await;
+            // No parent: a layer surface as one ends the bar (see `choose_files` in files.rs).
+            let chosen = dialog.select_folder_future(gtk::Window::NONE).await;
             let Some(page) = weak.upgrade() else { return };
             page.tell(PageEvent::Dialog(false));
             let Ok(chosen) = chosen else { return };

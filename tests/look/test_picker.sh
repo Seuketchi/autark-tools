@@ -4,7 +4,7 @@
 # own, told by XDG_DESKTOP_PORTAL_DIR to read a test folder that holds only data/autark.portal and
 # data/xdg-desktop-portal/wayfire-portals.conf, and the chooser it starts is the one just built.
 #
-#   cargo build -p autark-files --bins --example portal_app
+#   cargo build -p autark-files --bins --example portal_app && cargo build -p autark-bar
 #   sh tests/look/test_picker.sh
 #
 #   1. The frontend starts the chooser as it starts itself, and is not held up by it.
@@ -12,12 +12,16 @@
 #      own window, and reads the file picked.
 #   3. After the chooser has left for want of work, the next dialog starts it again: the app saves through it.
 #   4. Escape is a no.
+#   5. The Island's own dialogs (add to the shelf, watch another folder, export a pad) come up and are answered, and the
+#      bar is still there: its window is a layer surface, which GTK can't name to the portal without ending the program.
 #
 # Needs xdg-desktop-portal (XDG_DESKTOP_PORTAL if it isn't in /usr/lib or /usr/libexec), and what session.sh needs.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 LK_SOURCE=$HERE/session.sh
-export LK_SOURCE
+# The Island's card opens without moving, so its buttons are where they are clicked.
+THEME_EXTRA='reduce_motion = true'
+export LK_SOURCE THEME_EXTRA
 # shellcheck source=session.sh
 . "$HERE/session.sh"
 
@@ -30,8 +34,8 @@ IDLE_MS=3000
 frontend=${XDG_DESKTOP_PORTAL:-/usr/lib/xdg-desktop-portal}
 [ -x "$frontend" ] || frontend=/usr/libexec/xdg-desktop-portal
 [ -x "$frontend" ] || { echo "needs xdg-desktop-portal (set XDG_DESKTOP_PORTAL)" >&2; exit 2; }
-for bin in "$AUTARK_BIN/autark-files-picker" "$AUTARK_BIN/examples/portal_app"; do
-  [ -x "$bin" ] || { echo "needs $bin (cargo build -p autark-files --bins --example portal_app)" >&2; exit 2; }
+for bin in "$AUTARK_BIN/autark-files-picker" "$AUTARK_BIN/examples/portal_app" "$AUTARK_BIN/autark-bar"; do
+  [ -x "$bin" ] || { echo "needs $bin (see the top of this file for what to build)" >&2; exit 2; }
 done
 # Wayfire's GPU: not NVIDIA's, on which its headless GLES does not start.
 if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
@@ -50,7 +54,7 @@ ok() { echo "ok: $*"; }
 # A failure that leaves nothing for the later steps to go on.
 stop() {
   fail "$*"
-  for log in frontend picker app; do
+  for log in frontend picker app autark-bar; do
     [ ! -s "$LK_TMP/$log.log" ] || { echo "--- $log.log"; tail -n 15 "$LK_TMP/$log.log"; }
   done
   exit 1
@@ -194,5 +198,47 @@ said "saved $folder/renamed.txt"
 app open
 answer KEY_ESC
 said dismissed
+
+# 5. The Island. Each button's dialog is asked for from the bar's layer surface.
+session_run autark-bar
+island=org.autark.Island1
+until_ok 20 owned $island || stop "the bar never took $island"
+sleep 1
+dialog_or_no_bar() { dialog_up || ! owned $island; }
+# island_dialog PAGE X Y: opens the page and clicks the button there that asks for a file or folder.
+island_dialog() {
+  gdbus call --session --dest $island --object-path /org/autark/Island --method $island.Open "$1" >/dev/null ||
+    stop "the Island did not open $1"
+  sleep 1
+  wf click "$2" "$3"
+  until_ok 20 dialog_or_no_bar || stop "no dialog from the Island's $1 page"
+  owned $island || stop "asking from the Island's $1 page ended the bar"
+  ok "the Island's $1 page got its dialog"
+  sleep 1
+}
+# island_answer KEY: as answer does for the app: presses KEY until the dialog is gone.
+dialog_gone() { [ -z "$(view $chooser id)" ]; }
+island_answer() {
+  tries=0
+  until dialog_gone; do
+    [ $tries -lt 8 ] || stop "$1 did not end the dialog"
+    wf key "$1"
+    tries=$((tries + 1))
+    until_ok 2 dialog_gone || true
+  done
+  sleep 1
+  owned $island && ok "and the bar is still there" || stop "the bar ended with the dialog"
+}
+
+# Add files: the dialog starts where the last one was answered, and Enter takes the first file there.
+island_dialog files 850 24
+island_answer KEY_ENTER
+grep -qF "$folder/only.txt" "$XDG_STATE_HOME/autark/shelf.json" 2>/dev/null && ok "the file is on the shelf" ||
+  fail "only.txt is not on the shelf"
+island_dialog downloads 852 24
+island_answer KEY_ESC
+island_dialog scratchpad 846 75
+island_answer KEY_ENTER
+ls "$folder"/*.md >/dev/null 2>&1 && ok "the pad was exported" || fail "no exported pad in $folder"
 
 ! grep -qE 'panicked|CRITICAL' "$LK_TMP/picker.log" || fail "the chooser logged: $(grep -E 'panicked|CRITICAL' "$LK_TMP/picker.log" | head -3)"

@@ -1318,11 +1318,12 @@ impl Page {
     fn choose_files(&self) {
         let dialog = gtk::FileDialog::new();
         dialog.set_title("Add to the shelf");
-        let parent = self.widget.root().and_downcast::<gtk::Window>();
         let weak = self.me.clone();
         self.tell(PageEvent::Dialog(true));
         glib::spawn_future_local(async move {
-            let chosen = dialog.open_multiple_future(parent.as_ref()).await;
+            // No parent: the Island is a layer surface, which GTK can't name to the file chooser's portal. It tries all the
+            // same, and the compositor ends the whole bar for it.
+            let chosen = dialog.open_multiple_future(gtk::Window::NONE).await;
             let Some(page) = weak.upgrade() else { return };
             page.tell(PageEvent::Dialog(false));
             let Ok(files) = chosen else { return };
