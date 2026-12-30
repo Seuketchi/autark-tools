@@ -1,0 +1,11 @@
+/* The Software Updates page's own style. */
+.updates-words {
+  padding: 10px 14px;
+  border: 1px solid @bubble_line;
+  border-radius: 12px;
+  background-color: @bubble;
+}
+
+.updates-title { font-size: 24px; font-weight: 700; color: @text; }
+.updates-subtitle { font-size: 13px; color: @text; }
+.updates-number { font-size: 24px; font-weight: 700; color: @text; }

@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+pub mod chain;
 mod clamp;
 mod kit;
 pub mod live;
@@ -367,6 +368,23 @@ pub fn segmented<T>(
     bar
 }
 
+/// Presses the button at `index` of a [`segmented`] choice, or lets all of them up.
+pub fn press(pill: &gtk::Box, index: Option<usize>) {
+    let mut next = pill.first_child();
+    let mut at = 0;
+    while let Some(button) = next {
+        next = button.next_sibling();
+        if let Ok(button) = button.downcast::<gtk::ToggleButton>() {
+            if index == Some(at) {
+                button.set_active(true);
+            } else if index.is_none() {
+                button.set_active(false);
+            }
+        }
+        at += 1;
+    }
+}
+
 /// A slider with words at either end; `changed` fires as it moves.
 pub fn slider(
     min: f64,
@@ -552,7 +570,17 @@ pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) ->
 }
 
 /// A call waiting to run, and its timer.
-type Waiting = Option<(gtk::glib::SourceId, Box<dyn FnOnce()>)>;
+type Waiting = Option<(gtk::glib::JoinHandle<()>, Box<dyn FnOnce()>)>;
+
+/// A timer on this thread's own main context, which is the default one except under a test.
+fn after(delay: std::time::Duration, run: impl FnOnce() + 'static) -> gtk::glib::JoinHandle<()> {
+    // Counted from now: the future is first polled on the loop's next turn.
+    let due = std::time::Instant::now() + delay;
+    gtk::glib::spawn_future_local(async move {
+        gtk::glib::timeout_future(due.saturating_duration_since(std::time::Instant::now())).await;
+        run();
+    })
+}
 
 /// Runs only the last of a burst of calls, `delay` after it: a slider's moves become one write.
 #[derive(Clone, Default)]
@@ -574,10 +602,10 @@ impl Debounce {
 
     pub fn run<T>(&self, delay: std::time::Duration, run: impl FnOnce() -> T + 'static) {
         if let Some((pending, _)) = self.0.borrow_mut().take() {
-            pending.remove();
+            pending.abort();
         }
         let slot = self.0.clone();
-        let id = gtk::glib::timeout_add_local_once(delay, move || {
+        let id = after(delay, move || {
             // It has fired, so its timer is not there to remove.
             let waiting = slot.borrow_mut().take();
             if let Some((_, run)) = waiting {
@@ -604,7 +632,7 @@ impl Debounce {
             return;
         }
         let slot = self.0.clone();
-        let id = gtk::glib::timeout_add_local_once(delay, move || {
+        let id = after(delay, move || {
             let waiting = slot.borrow_mut().take();
             if let Some((_, run)) = waiting {
                 run();
@@ -617,7 +645,7 @@ impl Debounce {
     pub fn flush(&self) {
         let waiting = self.0.borrow_mut().take();
         if let Some((id, run)) = waiting {
-            id.remove();
+            id.abort();
             run();
         }
     }
@@ -698,17 +726,20 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    /// The tests that run the default main context, one at a time: it has one owner.
-    static MAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Runs `test` with a main context of its own: the default one holds other tests' sources, which only their own
+    /// threads may run.
+    fn in_own_context(test: impl FnOnce(&gtk::glib::MainContext)) {
+        let context = gtk::glib::MainContext::new();
+        context
+            .with_thread_default(|| test(&context))
+            .expect("a context of this thread's own");
+    }
 
     /// Calls every 50 ms for 1.2 s: the debounce never runs, the throttle runs at least twice.
     #[test]
     fn a_throttle_keeps_running_while_calls_keep_coming_where_a_debounce_would_wait_forever() {
         use std::time::{Duration, Instant};
-        let _one = MAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let context = gtk::glib::MainContext::default();
-        let _owned = context.acquire().expect("the default main context");
-        {
+        in_own_context(|context| {
             let count = |throttle: bool| {
                 let runs = Rc::new(Cell::new(0));
                 let later = super::Debounce::default();
@@ -731,37 +762,36 @@ pub(crate) mod tests {
             };
             assert_eq!(count(false), 0);
             assert!(count(true) >= 2);
-        }
+        });
     }
 
     #[test]
     fn closing_puts_a_waiting_save_through_once() {
-        let _one = MAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let context = gtk::glib::MainContext::default();
-        let _owner = context.acquire().expect("the main context");
-        let saves = Rc::new(Cell::new(0));
-        let debounce = Debounce::saving();
-        debounce.run(std::time::Duration::from_secs(60), {
-            let saves = saves.clone();
-            move || saves.set(saves.get() + 1)
+        in_own_context(|context| {
+            let saves = Rc::new(Cell::new(0));
+            let debounce = Debounce::saving();
+            debounce.run(std::time::Duration::from_secs(60), {
+                let saves = saves.clone();
+                move || saves.set(saves.get() + 1)
+            });
+            flush_pending();
+            assert_eq!(saves.get(), 1);
+            // The timer is gone with it, and a second close has nothing left to do.
+            flush_pending();
+            while context.iteration(false) {}
+            assert_eq!(saves.get(), 1);
+            // A plain one (a refresh, say) waits for its timer.
+            let plain = Debounce::default();
+            plain.run(std::time::Duration::from_millis(1), {
+                let saves = saves.clone();
+                move || saves.set(saves.get() + 10)
+            });
+            flush_pending();
+            assert_eq!(saves.get(), 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            while context.iteration(false) {}
+            assert_eq!(saves.get(), 11);
         });
-        flush_pending();
-        assert_eq!(saves.get(), 1);
-        // The timer is gone with it, and a second close has nothing left to do.
-        flush_pending();
-        while context.iteration(false) {}
-        assert_eq!(saves.get(), 1);
-        // A plain one (a refresh, say) waits for its timer.
-        let plain = Debounce::default();
-        plain.run(std::time::Duration::from_millis(1), {
-            let saves = saves.clone();
-            move || saves.set(saves.get() + 10)
-        });
-        flush_pending();
-        assert_eq!(saves.get(), 1);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        while context.iteration(false) {}
-        assert_eq!(saves.get(), 11);
     }
 
     #[test]
@@ -1211,10 +1241,11 @@ pub(crate) mod tests {
         found
     }
 
-    /// V30: in the real Users pane, "Add an account…" is not touching the card above it.
+    /// V30: on the real Accounts pane, "Add a person…" is not touching the card above it: it stands in the line with
+    /// its own heading, and the sections keep the page's gap.
     #[test]
     #[ignore = "needs a display"]
-    fn the_add_account_button_in_users_is_clear_of_the_card_above() {
+    fn the_add_person_button_is_clear_of_the_card_above() {
         gtk::init().expect("a display");
         let users = crate::panes::build("users");
         let add = all_under(&users)
@@ -1223,13 +1254,14 @@ pub(crate) mod tests {
             .find(|button| {
                 button
                     .label()
-                    .is_some_and(|label| label.starts_with("Add an account"))
+                    .is_some_and(|label| label.starts_with("Add a person"))
             })
-            .expect("the Add an account button");
-        assert!(add.margin_top() >= 14, "a gap of {} px", add.margin_top());
+            .expect("the Add a person button");
+        let top = add.parent().expect("its line");
         assert!(
-            add.prev_sibling().is_some(),
-            "and it is under something, the card"
+            top.first_child()
+                .is_some_and(|first| first.has_css_class("section-heading")),
+            "beside the section's heading, over its card"
         );
     }
 

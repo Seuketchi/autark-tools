@@ -1,0 +1,21 @@
+/* The Hardware page's own style. */
+/* The laptop's screen is dark in every look. */
+.hardware-part { font-size: 11px; color: #e8ecf2; }
+
+.hardware-words {
+  padding: 10px 12px;
+  border: 1px solid @bubble_line;
+  border-radius: 12px;
+  background-color: @bubble;
+}
+
+.hardware-model { font-size: 15px; font-weight: 700; color: @text; }
+.hardware-count { font-size: 13px; font-weight: 700; color: @text; }
+.hardware-summary { font-size: 13px; color: @text; }
+
+window.settings button.hardware-open {
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+}

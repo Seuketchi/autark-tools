@@ -1,0 +1,12 @@
+/* The Appearance page's own style. */
+window.settings flowbox.appearance-pair > flowboxchild { padding: 0; }
+
+window.settings button.card.appearance-card { min-width: 0; min-height: 0; }
+.appearance-card .card-face { border-radius: 8px; box-shadow: 0 0 0 2px alpha(@text, 0.08); }
+button.appearance-card.picked .card-face { box-shadow: 0 0 0 2px @accent; }
+
+window.settings button.dot.appearance-dot { min-width: 22px; min-height: 22px; margin: 0; }
+/* GTK paints a later shadow over an earlier one: the ring first, then the gap inside it. */
+window.settings button.dot.appearance-dot.picked { box-shadow: 0 0 0 4px @accent, 0 0 0 2px @surface; }
+
+.appearance-accent-name { color: @text2; }

@@ -1,0 +1,15 @@
+/* The Notifications page's own style. */
+
+.mini-banner {
+    padding: 0 14px 0 12px;
+    border: 1px solid @bubble_line;
+    border-radius: 14px;
+    background-color: @bubble;
+    box-shadow: 0 6px 16px alpha(@shadow, 0.14);
+}
+.mini-banner .mini-banner-app { color: @text; font-size: 12px; font-weight: 700; }
+.mini-banner .mini-banner-words { color: @text; font-size: 12px; }
+.mini-banner .mini-banner-ago { color: @text2; font-size: 11px; }
+
+.focus-name { color: @on_picture; font-size: 20px; font-weight: 700; }
+.focus-said { color: @on_picture; font-size: 13px; }

@@ -1,0 +1,30 @@
+/* The Terminal page's own style. */
+
+/* The window in the page's picture. */
+.term-window {
+  border-radius: 12px;
+  box-shadow: 0 8px 24px alpha(@shadow, 0.22);
+}
+
+window.settings flowbox.themes > flowboxchild {
+  padding: 0;
+}
+
+/* A colour: its square and its value in one field. */
+window.settings .colour-field {
+  padding-left: 10px;
+  border-radius: 6px;
+  background-color: @control;
+}
+
+window.settings .colour-field entry.field {
+  min-height: 30px;
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  font-family: "Geist Mono", monospace;
+}
+
+window.settings .colour-field entry.field.invalid {
+  border-color: @danger;
+}

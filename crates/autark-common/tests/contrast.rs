@@ -17,16 +17,18 @@ const TEXT: f64 = 4.5;
 const MARK: f64 = 3.0;
 
 /// Rules for something that is not text: a selector ending in one of these needs [`MARK`].
-const MARKS: [(&str, &str); 4] = [
+const MARKS: [(&str, &str); 5] = [
     ("autark-bar/src/bar.css", ".logo"),
     ("autark-bar/src/island/pages/tiles.css", ".island-glyph"),
     ("autark-player/src/player.css", ".glyph"),
     ("autark-settings/src/settings.css", ".mark"),
+    // An app's icon in the picture of the launcher's results.
+    ("autark-settings/src/css/launcher.css", ".mini-tile"),
 ];
 
 /// Rules left out: pictures in the accent as the design draws them, each with its name in text beside it, and text
 /// whose ground is no colour of the look.
-const LEFT_OUT: [(&str, &str); 14] = [
+const LEFT_OUT: [(&str, &str); 15] = [
     ("autark-files/src/files.css", " .folder-icon"),
     ("autark-files/src/files.css", " .page-icon"),
     ("autark-files/src/files.css", " .glyph"),
@@ -43,6 +45,8 @@ const LEFT_OUT: [(&str, &str); 14] = [
     // White straight on the lock screen's blurred, dimmed wallpaper.
     ("autark-lock/src/lock.css", "window.lock-window.frost"),
     ("autark-lock/src/lock.css", ".frost .hint"),
+    // The part names on the drawn laptop's screen, which is dark in every look.
+    ("autark-settings/src/css/hardware.css", ".hardware-part"),
 ];
 
 fn listed(list: &[(&str, &str)], file: &str, selector: &str) -> bool {

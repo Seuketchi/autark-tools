@@ -348,7 +348,7 @@ fn background(app: &gtk::Application, monitor: &gdk::Monitor, name: &str) -> Rc<
 
 /// What the desktop's right-click menu offers: a label and the command it runs.
 const MENU: [(&str, &[&str]); 5] = [
-    ("Change Wallpaper", &["autark-settings", "appearance"]),
+    ("Change Wallpaper", &["autark-settings", "dock"]),
     ("Display Settings", &["autark-settings", "display"]),
     ("Open Files", &["autark-files"]),
     ("Activity", &["autark-monitor"]),
@@ -395,6 +395,15 @@ fn menu(window: &gtk::ApplicationWindow, x: f64, y: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_wallpaper_opens_the_page_with_the_picker() {
+        let (_, command) = MENU
+            .into_iter()
+            .find(|(label, _)| *label == "Change Wallpaper")
+            .expect("in the desktop's menu");
+        assert_eq!(command, ["autark-settings", "dock"]);
+    }
 
     #[test]
     fn a_flip_changes_only_what_has_a_dark_side() {

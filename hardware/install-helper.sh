@@ -1,7 +1,7 @@
 #!/bin/sh
-# Installs the hardware helper and the Hardware app: the helper and its D-Bus, systemd and polkit files, and the
-# autark-hw tool that talks to it. Run it as root once. Until it has been, the Hardware window works but can't load a
-# driver or change a power profile or charge limit that this user can't change on their own.
+# Installs the hardware helper: it and its D-Bus, systemd and polkit files, and the autark-hw tool that talks to it.
+# Run it as root once. Until it has been, Settings works but can't load a driver or change a power profile or charge
+# limit that this user can't change on their own.
 #
 #   su -c 'sh hardware/install-helper.sh'   (from the repository's root)
 #

@@ -81,7 +81,7 @@ pub fn airplane_note(status: &Status, on_anyway: &[String]) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-/// Do Not Disturb is the notification daemon's Focus.
+/// The notification daemon's Focus.
 pub fn focus_tile(on: bool) -> Tile {
     tile(on, if on { "On" } else { "Off" })
 }

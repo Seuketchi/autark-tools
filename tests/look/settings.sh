@@ -247,6 +247,8 @@ start_fakes() {
     base=${fake%%-*}
     extra=
     [ "$base" = "$fake" ] || extra=${fake#*-}
+    # Its helper is on the session bus, where Settings looks only when told to.
+    [ "$base" != vpn ] || export AUTARK_VPN_BUS=session
     bin=$AUTARK_BIN/examples/fake_settings_$base
     [ -x "$bin" ] || bin=$AUTARK_BIN/examples/fake_$base
     [ -x "$bin" ] || die "no fake '$base' (cargo build -p autark-settings --examples)"
@@ -357,6 +359,8 @@ run_tests() {
   inside
   filter=$1
   shift
+  # Mesa writes its shader cache into HOME from threads of its own, at any moment: rm then finds the folder not empty.
+  export MESA_SHADER_CACHE_DISABLE=true
   start_session light
   start_fakes "${FAKES:-}"
   export GDK_BACKEND=wayland

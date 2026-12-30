@@ -1,19 +1,24 @@
-//! Fingerprint & Lock: fingerprints through fprintd (listed, added with the sensor's stages shown, removed);
+//! Lock & Privacy: a picture of the lock screen; fingerprints through fprintd (listed, added with the sensor's stages shown, removed);
 //! unlocking with one and showing notification text, which are `lock.toml`'s and read at each lock; locking before sleep, also
 //! `lock.toml`'s, which `autark-lock --daemon` watches; using
 //! one for sudo, written by `autark-fingerprint-sudo` through sudo; how soon it locks once the screens are
-//! off, which is `power.toml`'s; and changing the password.
+//! off, which is `power.toml`'s; changing the password; the door to App access; and what protects the laptop
+//! (`privacy.rs`).
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+mod picture;
 
-use autark_common::theme;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::{Rc, Weak};
+
 use futures_util::StreamExt;
 use gtk::glib;
 use gtk::prelude::*;
 use zeroize::Zeroizing;
 
-use crate::{bus, config, icon, privileged, ui};
+use super::{app_access, privacy, users};
+use crate::ui::{self, chain};
+use crate::{bus, config, privileged};
+use picture::Picture;
 
 #[zbus::proxy(
     interface = "net.reactivated.Fprint.Manager",
@@ -39,6 +44,11 @@ trait Device {
     fn enroll_status(&self, result: &str, done: bool) -> zbus::Result<()>;
     #[zbus(property, name = "num-enroll-stages")]
     fn num_enroll_stages(&self) -> zbus::Result<i32>;
+}
+
+/// Whether the lock screen shows a finger to touch: there's one to unlock with, and unlocking with one is on.
+fn shows_finger(fingers: usize, unlock: bool) -> bool {
+    fingers > 0 && unlock
 }
 
 const FPRINTD: &str = "The fingerprint service (fprintd)";
@@ -79,33 +89,38 @@ const LOCK_IDLE: [(&str, &str); 6] = [
 struct Fingerprints {
     group: gtk::Box,
     status: gtk::Label,
+    picture: Rc<Picture>,
+    /// Heads the section: adds the next finger.
+    add: gtk::Button,
+    /// The rows that stay under the fingers: unlocking with one, and using one for sudo.
+    unlock: gtk::Box,
+    sudo: gtk::Box,
+    /// The rows of the fingers (or why there are none), above those.
+    rows: RefCell<Vec<gtk::Widget>>,
+    enrolled: RefCell<Vec<String>>,
+    /// Whether unlocking with a finger is on.
+    unlocks: Cell<bool>,
     device: RefCell<Option<DeviceProxy<'static>>>,
     user: String,
-    /// The enrolment in progress: its row, the stages done of how many, and its ring.
-    enrolling: RefCell<Option<(gtk::Box, gtk::Label, gtk::DrawingArea)>>,
-    stage: Rc<Cell<(i32, i32)>>,
+    enrolling: Cell<bool>,
+    /// The stages done of how many.
+    stage: Cell<(i32, i32)>,
 }
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Fingerprint & Lock", None));
+    column.append(&ui::title("Lock & Privacy", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
-    let fingerprints = Rc::new(Fingerprints {
-        group: ui::group(),
-        status: status.clone(),
-        device: RefCell::default(),
-        user: glib::user_name().to_string_lossy().into_owned(),
-        enrolling: RefCell::default(),
-        stage: Rc::default(),
-    });
-    column.append(&ui::section("Fingerprints", None, &fingerprints.group));
-    glib::spawn_future_local({
-        let fingerprints = fingerprints.clone();
-        async move { fingerprints.connect().await }
-    });
+    let laptop = users::Laptop::read();
+    let (initials, name) = laptop.find(&laptop.me).map_or_else(
+        || (String::new(), "You".to_owned()),
+        |you| (you.initials(), you.called().to_owned()),
+    );
+    let picture = Rc::new(Picture::new(&initials, &name));
+    column.append(&picture.frame);
 
     let report = {
         let status = status.clone();
@@ -117,31 +132,74 @@ pub fn build() -> gtk::Widget {
         }
     };
     let lock = config::read("lock");
-    let unlocking = ui::group();
-    let unlock = ui::switch(config::get_bool(&lock, "fingerprint").unwrap_or(true), {
-        let report = report.clone();
+    let unlocks = config::get_bool(&lock, "fingerprint").unwrap_or(true);
+    // The fingerprints, once made: unlocking changes what the picture shows.
+    let made: Rc<OnceCell<Weak<Fingerprints>>> = Rc::default();
+    let unlock = ui::switch(unlocks, {
+        let (made, report) = (made.clone(), report.clone());
         move |on| {
-            ui::kept(
-                config::edit("lock", |document| {
-                    config::set_in(document, "fingerprint", on)
-                }),
-                &report,
-            )
+            let kept = config::edit("lock", |document| {
+                config::set_in(document, "fingerprint", on)
+            });
+            if kept.is_ok()
+                && let Some(fingerprints) = made.get().and_then(Weak::upgrade)
+            {
+                fingerprints.unlocks.set(on);
+                fingerprints.face();
+            }
+            ui::kept(kept, &report)
         }
     });
     ui::name(&unlock, "Unlock the screen with a fingerprint");
-    unlocking.append(&ui::row(
-        "Unlock the screen with a fingerprint",
-        None,
-        &unlock,
-    ));
     let sudo = sudo_switch(report.clone());
-    unlocking.append(&ui::row(
-        "Use a fingerprint for sudo",
-        Some("Your password still works too"),
-        &sudo,
-    ));
-    column.append(&unlocking);
+    let fingerprints = Fingerprints::new(
+        status.clone(),
+        picture.clone(),
+        glib::user_name().to_string_lossy().into_owned(),
+        ui::row("Unlock the screen with a fingerprint", None, &unlock),
+        ui::row(
+            "Use a fingerprint for sudo",
+            Some("Your password still works too"),
+            &sudo,
+        ),
+    );
+    fingerprints.unlocks.set(unlocks);
+    let _ = made.set(Rc::downgrade(&fingerprints));
+    let section = ui::section("Fingerprints", None, &fingerprints.group);
+    if let Some(top) = section.first_child().and_downcast::<gtk::Box>() {
+        top.append(&fingerprints.add);
+    }
+    column.append(&section);
+    glib::spawn_future_local({
+        let fingerprints = fingerprints.clone();
+        async move { fingerprints.connect().await }
+    });
+
+    let access = ui::group();
+    let apps = ui::door(
+        &ui::tile(32, |palette| &palette.sys_blue, chain::GLOBE),
+        "App access",
+        Some(&decided()),
+        |button| {
+            let _ = button.activate_action("win.show-pane", Some(&"app-access".to_variant()));
+        },
+    );
+    apps.set_widget_name("lock:app-access");
+    let said = apps
+        .child()
+        .and_then(|line| line.last_child())
+        .and_then(|arrow| arrow.prev_sibling())
+        .and_downcast::<gtk::Label>();
+    if let Some(words) = apps
+        .child()
+        .and_then(|line| line.first_child())
+        .and_then(|tile| tile.next_sibling())
+        .and_downcast::<gtk::Box>()
+    {
+        words.append(&ui::note("Who may use the network"));
+    }
+    access.append(&apps);
+    column.append(&access);
 
     let locking = ui::group();
     let idle = config::get_int(&config::read("power"), "lock_idle").unwrap_or(10);
@@ -195,20 +253,20 @@ pub fn build() -> gtk::Widget {
         Some("Sleeping from the lid, the power button or the timer"),
         &sleep,
     ));
-    let texts = ui::switch(
-        config::get_bool(&lock, "notification_text").unwrap_or(false),
-        {
-            let report = report.clone();
-            move |on| {
-                ui::kept(
-                    config::edit("lock", |document| {
-                        config::set_in(document, "notification_text", on)
-                    }),
-                    &report,
-                )
+    let shown = config::get_bool(&lock, "notification_text").unwrap_or(false);
+    picture.set_text(shown);
+    let texts = ui::switch(shown, {
+        let (report, picture) = (report.clone(), picture.clone());
+        move |on| {
+            let kept = config::edit("lock", |document| {
+                config::set_in(document, "notification_text", on)
+            });
+            if kept.is_ok() {
+                picture.set_text(on);
             }
-        },
-    );
+            ui::kept(kept, &report)
+        }
+    });
     ui::name(&texts, "Show notification text on the lock screen");
     locking.append(&ui::row(
         "Show notification text on the lock screen",
@@ -219,12 +277,90 @@ pub fn build() -> gtk::Widget {
         super::password::open(button.root().and_downcast::<gtk::Window>().as_ref())
     });
     locking.append(&ui::row("Password", None, &password));
-    column.append(&locking);
+    column.append(&ui::section("Lock screen", None, &locking));
+
+    let protection = gtk::Box::new(gtk::Orientation::Vertical, column.spacing());
+    privacy::sections(&protection, &status);
+    column.append(&protection);
     ui::status_at_top(&column, &status);
+
+    // The page is kept, so what is set elsewhere is read again each time it is shown.
+    let mapped = Cell::new(false);
+    page.connect_map({
+        let (picture, fingerprints) = (picture.clone(), fingerprints.clone());
+        move |_| {
+            picture.tick();
+            if mapped.replace(true) {
+                // The service may not have answered the last time.
+                if !fingerprints.enrolling.get() {
+                    let fingerprints = fingerprints.clone();
+                    glib::spawn_future_local(async move { fingerprints.connect().await });
+                }
+                ui::clear(&protection);
+                privacy::sections(&protection, &status);
+                if let Some(said) = &said {
+                    said.set_label(&decided());
+                }
+            }
+        }
+    });
+    let weak = page.downgrade();
+    glib::timeout_add_seconds_local(10, move || {
+        let Some(page) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if page.is_mapped() {
+            picture.tick();
+        }
+        glib::ControlFlow::Continue
+    });
     page.upcast()
 }
 
+fn decided() -> String {
+    format!("{} decided", app_access::decided())
+}
+
 impl Fingerprints {
+    fn new(
+        status: gtk::Label,
+        picture: Rc<Picture>,
+        user: String,
+        unlock: gtk::Box,
+        sudo: gtk::Box,
+    ) -> Rc<Self> {
+        let group = ui::group();
+        group.append(&unlock);
+        group.append(&sudo);
+        let add = ui::button("Add a fingerprint…", |_| {});
+        add.set_sensitive(false);
+        let fingerprints = Rc::new(Self {
+            group,
+            status,
+            picture,
+            add,
+            unlock,
+            sudo,
+            rows: RefCell::default(),
+            enrolled: RefCell::default(),
+            unlocks: Cell::new(true),
+            device: RefCell::default(),
+            user,
+            enrolling: Cell::default(),
+            stage: Cell::default(),
+        });
+        fingerprints.add.connect_clicked({
+            let fingerprints = fingerprints.clone();
+            move |_| {
+                if let Some(finger) = fingerprints.next_finger() {
+                    let fingerprints = fingerprints.clone();
+                    glib::spawn_future_local(async move { fingerprints.enroll(finger).await });
+                }
+            }
+        });
+        fingerprints
+    }
+
     async fn connect(self: &Rc<Self>) {
         let connected = async {
             let connection = bus::system().await?;
@@ -242,21 +378,58 @@ impl Fingerprints {
             Err(zbus::Error::MethodError(name, ..))
                 if name.as_str() == "net.reactivated.Fprint.Error.NoSuchDevice" =>
             {
-                self.unavailable("There’s no fingerprint sensor.")
+                self.unavailable("There’s no fingerprint sensor.", true)
             }
-            Err(error) => self.unavailable(&bus::message(error, FPRINTD)),
+            Err(error) => self.unavailable(&bus::message(error, FPRINTD), false),
         }
     }
 
-    fn unavailable(&self, text: &str) {
-        ui::clear(&self.group);
+    /// The first finger that isn't enrolled.
+    fn next_finger(&self) -> Option<&'static str> {
+        let enrolled = self.enrolled.borrow();
+        FINGERS
+            .iter()
+            .find(|(id, _)| !enrolled.iter().any(|finger| finger == id))
+            .map(|(id, _)| *id)
+    }
+
+    /// Adds `row` under the fingers' rows, above the switches.
+    fn put(&self, row: &impl IsA<gtk::Widget>) {
+        let mut rows = self.rows.borrow_mut();
+        self.group.insert_child_after(row, rows.last());
+        rows.push(row.clone().upcast());
+    }
+
+    fn clear_rows(&self) {
+        for row in self.rows.take() {
+            self.group.remove(&row);
+        }
+    }
+
+    fn face(&self) {
+        let fingers = self.enrolled.borrow().len();
+        self.picture
+            .set_face(shows_finger(fingers, self.unlocks.get()));
+    }
+
+    /// No list of fingers: says why. With no sensor, what needs one goes, though the sudo switch stays while it is on,
+    /// so that it can be turned off. When the service only didn't answer, what is set in files stays.
+    fn unavailable(&self, text: &str, no_sensor: bool) {
+        self.clear_rows();
+        self.enrolled.take();
         let label = ui::note(text);
         label.add_css_class("unavailable");
         label.set_wrap(true);
-        self.group.append(&label);
+        label.set_xalign(0.5);
+        self.put(&label);
+        self.add.set_sensitive(false);
+        self.add.set_visible(!no_sensor);
+        self.unlock.set_visible(!no_sensor);
+        self.sudo.set_visible(!no_sensor || sudo_on());
+        self.face();
     }
 
-    /// Lists the enrolled fingers, then the add row.
+    /// Lists the enrolled fingers.
     async fn refresh(self: &Rc<Self>) {
         let Some(device) = self.device.borrow().clone() else {
             return;
@@ -269,44 +442,26 @@ impl Fingerprints {
                 Vec::new()
             }
             Err(error) => {
-                self.unavailable(&bus::message(error, FPRINTD));
+                self.unavailable(&bus::message(error, FPRINTD), false);
                 return;
             }
         };
-        ui::clear(&self.group);
+        self.clear_rows();
         for finger in &enrolled {
-            self.group.append(&self.finger_row(finger));
+            self.put(&self.finger_row(finger));
         }
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-        ui::mark_row(&line);
-        let next = FINGERS
-            .iter()
-            .find(|(id, _)| !enrolled.iter().any(|finger| finger == id))
-            .map(|(id, _)| *id);
-        let fingerprints = self.clone();
-        let add = ui::button("Add a fingerprint…", move |_| {
-            if let Some(finger) = next {
-                let fingerprints = fingerprints.clone();
-                glib::spawn_future_local(async move { fingerprints.enroll(finger).await });
-            }
-        });
-        add.set_sensitive(next.is_some() && self.enrolling.borrow().is_none());
-        line.append(&add);
-        line.append(&ui::note("Up to 10, read by fprintd"));
-        self.group.append(&line);
+        self.enrolled.replace(enrolled);
+        self.add.set_visible(true);
+        self.unlock.set_visible(true);
+        self.sudo.set_visible(true);
+        self.add
+            .set_sensitive(self.next_finger().is_some() && !self.enrolling.get());
+        self.face();
     }
 
     /// An enrolled finger, with its Delete button.
     fn finger_row(self: &Rc<Self>, finger: &str) -> gtk::Box {
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-        ui::mark_row(&line);
-        line.append(&glyph(20));
         let name = label(finger);
-        let text = gtk::Label::new(Some(&name));
-        text.add_css_class("row-label");
-        text.set_xalign(0.0);
-        text.set_hexpand(true);
-        line.append(&text);
         let fingerprints = self.clone();
         let finger = finger.to_owned();
         let called = name.clone();
@@ -322,10 +477,8 @@ impl Fingerprints {
                 },
             );
         });
-        delete.add_css_class("danger");
         ui::name(&delete, &format!("Delete {name}"));
-        line.append(&delete);
-        line
+        ui::item(&tile(), &name, None, Some(delete.upcast_ref()))
     }
 
     fn report(&self, error: Option<String>) {
@@ -359,9 +512,21 @@ impl Fingerprints {
         let Some(device) = self.device.borrow().clone() else {
             return;
         };
-        if let Err(error) = device.claim(&self.user).await {
-            self.report(Some(bus::message(error, FPRINTD)));
+        if self.enrolling.replace(true) {
             return;
+        }
+        self.add.set_sensitive(false);
+        let problem = self.enrol_on(&device, finger).await;
+        self.enrolling.set(false);
+        self.report(problem);
+        self.refresh().await;
+    }
+
+    /// What went wrong, if anything did.
+    async fn enrol_on(&self, device: &DeviceProxy<'static>, finger: &str) -> Option<String> {
+        let said = |error| Some(bus::message(error, FPRINTD));
+        if let Err(error) = device.claim(&self.user).await {
+            return said(error);
         }
         let stages = device.num_enroll_stages().await.unwrap_or(-1);
         self.stage.set((0, stages));
@@ -369,19 +534,18 @@ impl Fingerprints {
             Ok(statuses) => statuses,
             Err(error) => {
                 let _ = device.release().await;
-                self.report(Some(bus::message(error, FPRINTD)));
-                return;
+                return said(error);
             }
         };
         if let Err(error) = device.enroll_start(finger).await {
             let _ = device.release().await;
-            self.report(Some(bus::message(error, FPRINTD)));
-            return;
+            return said(error);
         }
         self.report(None);
         let (cancel, cancelled) = async_channel::bounded(1);
-        self.show_enrolling(cancel);
+        self.show_enrolling(finger, cancel);
         let mut problem = None;
+        let mut added = false;
         loop {
             let status = match futures_util::future::select(
                 statuses.next(),
@@ -394,141 +558,73 @@ impl Fingerprints {
             };
             let Ok(args) = status.args() else { continue };
             let (result, done) = (args.result.to_owned(), args.done);
-            let (step, total) = self.stage.get();
-            let hint = match result.as_str() {
-                "enroll-stage-passed" => {
-                    self.stage.set((step + 1, total));
-                    None
-                }
-                "enroll-completed" => None,
-                "enroll-retry-scan" => Some("Didn’t catch that. Touch the sensor again"),
-                "enroll-swipe-too-short" => Some("Too short. Touch the sensor again"),
-                "enroll-finger-not-centered" => Some("Put your finger in the middle of the sensor"),
-                "enroll-remove-and-retry" => Some("Lift your finger and touch again"),
-                "enroll-duplicate" => Some("That finger is already enrolled"),
-                "enroll-data-full" => Some("The sensor has no room for another fingerprint"),
-                "enroll-disconnected" => Some("The sensor was disconnected"),
-                _ => Some("The sensor couldn’t enrol that finger"),
-            };
-            self.update_enrolling(hint);
+            let (mut step, total) = self.stage.get();
+            if result == "enroll-stage-passed" {
+                step += 1;
+                self.stage.set((step, total));
+            }
             if done {
-                if result != "enroll-completed" {
-                    problem = hint.map(str::to_owned);
+                added = result == "enroll-completed";
+                if !added {
+                    problem = hint(&result).map(str::to_owned);
                 }
                 break;
             }
+            self.picture.touched(step, total, hint(&result));
         }
         let _ = device.enroll_stop().await;
         let _ = device.release().await;
-        self.enrolling.borrow_mut().take();
-        self.report(problem);
-        self.refresh().await;
+        if added {
+            self.picture.enrolled(&label(finger), self.unlocks.get());
+        } else {
+            self.picture.rest();
+        }
+        problem
     }
 
-    /// The row the design shows while enrolling: a ring filling by stage, what to do next, and Cancel.
-    fn show_enrolling(self: &Rc<Self>, cancel: async_channel::Sender<()>) {
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-        ui::mark_row(&line);
-        line.add_css_class("enrolling");
-        let ring = gtk::DrawingArea::builder()
-            .content_width(52)
-            .content_height(52)
-            .valign(gtk::Align::Center)
-            .build();
-        let stage = self.stage.clone();
-        ring.set_draw_func(move |_, cr, width, height| {
-            let look = theme::look();
-            let (done, total) = stage.get();
-            let (x, y, radius) = (
-                f64::from(width) / 2.0,
-                f64::from(height) / 2.0,
-                f64::from(width.min(height)) / 2.0 - 2.0,
-            );
-            theme::set_source(cr, &look.palette.text, 0.10);
-            cr.set_line_width(4.0);
-            cr.arc(x, y, radius, 0.0, std::f64::consts::TAU);
-            cr.stroke().ok();
-            if total > 0 {
-                theme::set_source(cr, &look.palette.accent, 1.0);
-                let start = -std::f64::consts::FRAC_PI_2;
-                cr.arc(
-                    x,
-                    y,
-                    radius,
-                    start,
-                    start + std::f64::consts::TAU * f64::from(done.min(total)) / f64::from(total),
-                );
-                cr.stroke().ok();
+    /// The finger being added: a row of its own with Cancel, and the pad in the picture's place.
+    fn show_enrolling(&self, finger: &str, cancel: async_channel::Sender<()>) {
+        let name = label(finger);
+        let stop = {
+            let cancel = cancel.clone();
+            move || {
+                let _ = cancel.try_send(());
             }
-            cr.translate(x - 10.0, y - 10.0);
-            theme::set_source(cr, &look.palette.accent, 1.0);
-            icon::stroke(cr, GLYPH, 20.0);
-        });
-        line.append(&ring);
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text.set_hexpand(true);
-        text.set_valign(gtk::Align::Center);
-        let title = gtk::Label::new(Some("Touch the sensor"));
-        title.add_css_class("row-label");
-        title.set_xalign(0.0);
-        let note = ui::note("");
-        text.append(&title);
-        text.append(&note);
-        line.append(&text);
-        let cancel = ui::button("Cancel", move |_| {
+        };
+        let button = ui::button("Cancel", move |_| {
             let _ = cancel.try_send(());
         });
-        line.append(&cancel);
-        // Above the add row.
-        let add = self.group.last_child();
-        self.group.insert_child_after(
-            &line,
-            add.as_ref().and_then(|add| add.prev_sibling()).as_ref(),
+        ui::name(&button, &format!("Cancel adding {name}"));
+        let row = ui::item(
+            &tile(),
+            &name,
+            Some("Touch the sensor"),
+            Some(button.upcast_ref()),
         );
-        if let Some(add) = add.and_then(|add| add.first_child()) {
-            add.set_sensitive(false);
-        }
-        *self.enrolling.borrow_mut() = Some((text, note, ring));
-        self.update_enrolling(None);
-    }
-
-    fn update_enrolling(&self, hint: Option<&str>) {
-        let enrolling = self.enrolling.borrow();
-        let Some((text, note, ring)) = enrolling.as_ref() else {
-            return;
-        };
-        let (done, total) = self.stage.get();
-        if let Some(title) = text.first_child().and_downcast::<gtk::Label>() {
-            title.set_label(hint.unwrap_or(if done == 0 {
-                "Touch the sensor"
-            } else {
-                "Touch the sensor again"
-            }));
-        }
-        let count = if total > 0 {
-            format!(" · {done} of {total}")
-        } else {
-            String::new()
-        };
-        note.set_label(&format!(
-            "Lift and rest your finger, a little differently each time{count}"
-        ));
-        ring.queue_draw();
+        row.add_css_class("enrolling");
+        self.put(&row);
+        self.picture.enrol(self.stage.get().1, stop);
     }
 }
 
-fn glyph(size: i32) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::builder()
-        .content_width(size)
-        .content_height(size)
-        .valign(gtk::Align::Center)
-        .build();
-    area.set_draw_func(move |_, cr, _, _| {
-        theme::set_source(cr, &theme::look().palette.accent, 1.0);
-        icon::stroke(cr, GLYPH, f64::from(size));
-    });
-    theme::redraw_on_change(&area);
-    area
+/// A finger's tile.
+fn tile() -> gtk::DrawingArea {
+    ui::tile(32, |palette| &palette.sys_pink, GLYPH)
+}
+
+/// What to do about a touch that didn't count, or why the finger couldn't be added.
+fn hint(result: &str) -> Option<&'static str> {
+    match result {
+        "enroll-stage-passed" | "enroll-completed" => None,
+        "enroll-retry-scan" => Some("Didn’t catch that. Touch the sensor again"),
+        "enroll-swipe-too-short" => Some("Too short. Touch the sensor again"),
+        "enroll-finger-not-centered" => Some("Put your finger in the middle of the sensor"),
+        "enroll-remove-and-retry" => Some("Lift your finger and touch again"),
+        "enroll-duplicate" => Some("That finger is already enrolled"),
+        "enroll-data-full" => Some("The sensor has no room for another fingerprint"),
+        "enroll-disconnected" => Some("The sensor was disconnected"),
+        _ => Some("The sensor couldn’t enrol that finger"),
+    }
 }
 
 /// "right-index-finger" as "Right index finger".
@@ -615,13 +711,199 @@ async fn run_helper(on: bool, password: Zeroizing<String>) -> Result<(), String>
 
 #[cfg(test)]
 mod tests {
+    use super::super::system::find;
+    use super::picture::ridges;
     use super::*;
+    use crate::ui::tests::settle;
 
     #[test]
     fn a_lock_delay_that_is_not_listed_is_said_in_words() {
         assert_eq!(after_words(120), "After 2 minutes");
         assert_eq!(after_words(90), "After 90 seconds");
         assert_eq!(after_words(60), "After 1 minute");
+    }
+
+    #[test]
+    fn the_ridges_fill_with_the_touches() {
+        let filled = [(0, 8), (3, 8), (6, 8), (8, 8), (2, -1)].map(|(done, of)| ridges(done, of));
+        assert_eq!(filled, [0, 2, 4, 6, 0]);
+    }
+
+    #[test]
+    fn a_finger_is_shown_only_when_one_would_open_the_lock() {
+        assert!(shows_finger(1, true));
+        assert!(!shows_finger(0, true));
+        assert!(!shows_finger(1, false));
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_picture_follows_the_fingerprint_being_added() {
+        gtk::init().expect("a display");
+        let picture = Picture::new("AF", "Ada Fernway");
+        let said = |name: &str| {
+            find(picture.frame.upcast_ref(), name)
+                .and_downcast::<gtk::Label>()
+                .map(|label| label.label().to_string())
+                .unwrap_or_default()
+        };
+        let both = || [said("lock:title"), said("lock:count")];
+        picture.enrol(8, || ());
+        assert_eq!(both(), ["Touch the sensor", "0 of 8"]);
+        picture.touched(1, 8, None);
+        assert_eq!(both(), ["Touch the sensor again", "1 of 8"]);
+        let missed = "Didn’t catch that. Touch the sensor again";
+        picture.touched(1, 8, Some(missed));
+        assert_eq!(both(), [missed, "1 of 8"]);
+        picture.enrolled("Left index finger", true);
+        assert_eq!(said("lock:title"), "Left index finger");
+        assert_eq!(said("lock:line"), "Unlocks the screen from now on.");
+        // With unlocking by finger off, it opens nothing yet.
+        picture.enrolled("Left thumb", false);
+        assert_eq!(said("lock:line"), "Added.");
+    }
+
+    fn throwaway_home() -> String {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        home
+    }
+
+    fn unlock_switch(page: &gtk::Widget) -> (gtk::Widget, gtk::Switch) {
+        let row =
+            crate::window::find_row(page, "Unlock the screen with a fingerprint").expect("the row");
+        let switch = row.last_child().and_downcast().expect("its switch");
+        (row, switch)
+    }
+
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn a_choice_that_cannot_be_saved_puts_the_unlock_switch_back() {
+        let folder = format!("{}/.config/autark", throwaway_home());
+        std::fs::create_dir_all(&folder).expect("made");
+        std::fs::write(format!("{folder}/lock.toml"), "fingerprint = = true\n").expect("written");
+        gtk::init().expect("a display");
+        let page = build();
+        settle(600);
+        let (_, switch) = unlock_switch(&page);
+        assert!(switch.is_active());
+        switch.set_active(false);
+        settle(200);
+        assert!(switch.is_active(), "back as it was");
+    }
+
+    struct FakeManager;
+
+    #[zbus::interface(name = "net.reactivated.Fprint.Manager")]
+    impl FakeManager {
+        fn get_default_device(&self) -> zbus::ObjectPath<'static> {
+            zbus::ObjectPath::from_static_str_unchecked("/net/reactivated/Fprint/Device/0")
+        }
+    }
+
+    struct FakeDevice;
+
+    #[zbus::interface(name = "net.reactivated.Fprint.Device")]
+    impl FakeDevice {
+        fn list_enrolled_fingers(&self, _username: &str) -> Vec<&str> {
+            vec!["right-index-finger"]
+        }
+    }
+
+    /// A fingerprint service on the test's private system bus, until it is dropped.
+    fn fingerprint_service() -> zbus::Connection {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_default();
+        assert!(address.starts_with("unix:path=/tmp/"), "not a private bus");
+        zbus::block_on(async {
+            let connection = zbus::connection::Builder::system().build().await?;
+            let server = connection.object_server();
+            server
+                .at("/net/reactivated/Fprint/Manager", FakeManager)
+                .await?;
+            server
+                .at("/net/reactivated/Fprint/Device/0", FakeDevice)
+                .await?;
+            connection.request_name("net.reactivated.Fprint").await?;
+            zbus::Result::Ok(connection)
+        })
+        .expect("served")
+    }
+
+    fn add_button(widget: &gtk::Widget) -> Option<gtk::Button> {
+        widget
+            .clone()
+            .downcast::<gtk::Button>()
+            .ok()
+            .filter(|button| button.label().as_deref() == Some("Add a fingerprint…"))
+            .or_else(|| {
+                std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .find_map(|child| add_button(&child))
+            })
+    }
+
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn a_service_that_did_not_answer_is_asked_again_when_the_page_shows() {
+        throwaway_home();
+        gtk::init().expect("a display");
+        let window = gtk::Window::new();
+        let page = build();
+        window.set_child(Some(&page));
+        window.present();
+        settle(600);
+        // Nothing answers: what can still be set stays.
+        assert!(unlock_switch(&page).0.is_visible());
+        let add = add_button(&page).expect("the button");
+        assert!(add.is_visible() && !add.is_sensitive());
+        let _service = fingerprint_service();
+        window.set_visible(false);
+        settle(100);
+        window.present();
+        settle(800);
+        assert!(add.is_sensitive(), "a finger can be added");
+        assert!(crate::window::find_row(&page, "Right index finger").is_some());
+    }
+
+    #[test]
+    #[ignore = "needs a display, a throwaway HOME and a private bus"]
+    fn one_page_holds_the_lock_and_what_protects_the_laptop() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        gtk::init().expect("a display");
+        let page = build();
+        settle(600);
+        let row = |name: &str| crate::window::find_row(&page, name);
+        for name in [
+            "Firewall",
+            "Announce this laptop's name",
+            "Mute the microphone",
+        ] {
+            assert!(row(name).is_some(), "no {name}");
+        }
+        assert!(
+            row("Lock screen and fingerprints").is_none(),
+            "no Open… row"
+        );
+        assert!(find(&page, "lock:app-access").is_some());
+        // Nothing answers for fprintd here: what is set in a file stays.
+        let unlock = row("Unlock the screen with a fingerprint").expect("the row");
+        assert!(unlock.is_visible());
+        // The card in the picture shows the text once it is let to.
+        let text = find(&page, "lock:card-text").expect("the card's text");
+        assert!(!text.is_visible());
+        row("Show notification text on the lock screen")
+            .and_then(|row| row.last_child())
+            .and_downcast::<gtk::Switch>()
+            .expect("its switch")
+            .set_active(true);
+        settle(100);
+        assert!(text.is_visible());
     }
 
     #[test]
@@ -634,14 +916,13 @@ mod tests {
     #[ignore = "needs a Wayland display"]
     fn deleting_a_fingerprint_asks_first() {
         gtk::init().expect("a display");
-        let fingerprints = Rc::new(Fingerprints {
-            group: ui::group(),
-            status: ui::note(""),
-            device: RefCell::default(),
-            user: "someone".to_owned(),
-            enrolling: RefCell::default(),
-            stage: Rc::default(),
-        });
+        let fingerprints = Fingerprints::new(
+            ui::note(""),
+            Rc::new(Picture::new("", "")),
+            "someone".to_owned(),
+            gtk::Box::new(gtk::Orientation::Horizontal, 0),
+            gtk::Box::new(gtk::Orientation::Horizontal, 0),
+        );
         let row = fingerprints.finger_row("left-thumb");
         row.last_child()
             .and_downcast::<gtk::Button>()

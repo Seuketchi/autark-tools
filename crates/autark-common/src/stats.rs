@@ -156,7 +156,7 @@ pub struct Process {
 
 /// The parts of the desktop that may run in a scope named like an app's: what Wayfire's `[autostart]` puts through
 /// `autark-launch`, those it starts bare, and the services, in case one is put through it too. By the id the launch was
-/// given. `autark-hw` is both the hardware watch and the Hardware window, which the name cannot tell apart.
+/// given. `autark-hw` is the hardware watch.
 const DESKTOP_PARTS: [&str; 19] = [
     "autark-accounts",
     "autark-agentd",

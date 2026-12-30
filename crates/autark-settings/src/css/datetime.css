@@ -1,0 +1,10 @@
+/* The Date & Time page's own style: the time in words beside the clock, on a bubble so it reads over any wallpaper. */
+.datetime-words {
+  padding: 8px 12px 10px;
+  border: 1px solid @bubble_line;
+  border-radius: 12px;
+  background-color: @bubble;
+}
+
+.datetime-time { font-size: 56px; font-weight: 600; color: @text; }
+.datetime-date { font-size: 14px; font-weight: 600; color: @text; }

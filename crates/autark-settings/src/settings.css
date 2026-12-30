@@ -248,12 +248,6 @@ window.settings .notice {
   font-feature-settings: "tnum";
 }
 
-.arrangement {
-  border-radius: 12px;
-  background-color: alpha(@text, 0.05);
-  border: 1px solid alpha(@text, 0.07);
-}
-
 /* Controls: the design's, the same in both looks. */
 
 window.settings switch {
@@ -447,38 +441,6 @@ window.settings button.back:hover {
   background-color: @control_hover;
 }
 
-/* Display */
-
-.monitor {
-  border: 2px solid alpha(@surface, 0.9);
-  border-radius: 6px;
-  background-image: linear-gradient(160deg, @accent_soft, @raised);
-  box-shadow: 0 4px 14px alpha(@shadow, 0.16);
-}
-
-.monitor.selected {
-  border-color: @accent;
-}
-
-.monitor.off {
-  opacity: 0.55;
-}
-
-.monitor .strip {
-  min-height: 5px;
-  background-color: alpha(@text, 0.18);
-}
-
-.monitor-name {
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.monitor-size {
-  font-size: 11px;
-  color: @text;
-}
-
 /* Appearance */
 
 window.settings button.card {
@@ -608,7 +570,6 @@ list.choices row {
    content's ground, the search capsule, the groups and their rows, the buttons, the segmented control, the sliders
    and the switches are the sheet's; Settings' own widgets are here. */
 
-.frost .arrangement,
 .frost .unavailable {
   border-radius: var(--radius-card);
   background-color: @surface;
@@ -684,7 +645,6 @@ window.settings.frost .pane-head {
   font-weight: 700;
 }
 
-window.settings.frost.app-pane .sidebar .nav-heading,
 window.settings.frost.app-pane .sidebar .search-note,
 window.settings.frost.app-pane .sidebar button.result .pane-name {
   color: @text;
@@ -700,3 +660,7 @@ window.settings.frost.app-pane .config-problems {
 .picture-veil { background-color: @veil; }
 .picture.off { background-color: @control; }
 .picture.off .wall, .picture.off .picture-veil { opacity: 0; }
+
+/* The words under a disc of the way traffic goes (ui/chain.rs). */
+.chain-name { color: @on_picture; font-size: 13px; font-weight: 600; }
+.chain-said { color: @on_picture; font-size: 11px; }

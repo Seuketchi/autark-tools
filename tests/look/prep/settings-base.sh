@@ -24,7 +24,7 @@ alone() {
 
 # What this laptop is, and how it is set up: hidden, but for what is made up below.
 for dir in /sys/class/power_supply /sys/class/leds /sys/class/backlight /sys/class/hwmon /sys/class/thermal \
-  /sys/class/net /sys/class/rfkill /sys/class/bluetooth /sys/class/video4linux /etc/autark /etc/iwd /etc/unbound \
+  /sys/class/net /sys/class/rfkill /sys/class/bluetooth /sys/class/video4linux /sys/class/input /etc/autark /etc/iwd /etc/unbound \
   /etc/wireguard /etc/NetworkManager /etc/systemd/network /etc/systemd/resolved.conf.d /etc/systemd/logind.conf.d; do
   # Only what this laptop has needs hiding.
   [ ! -e "$dir" ] || alone "$dir"
