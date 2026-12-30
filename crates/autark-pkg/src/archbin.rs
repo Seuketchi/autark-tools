@@ -163,7 +163,8 @@ pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
 }
 
 /// Before any run that changes something: removes what earlier runs left beside the private root, as an old root is
-/// only kept while a tool runs from it. It never stops the run: what goes wrong is only said.
+/// only kept while a tool runs from it. With something to remove, it first waits for the database lock, as another run
+/// may be in the middle of a change. It never stops the run: what goes wrong is only said.
 pub fn sweep(config: &Config) {
     if let Err(error) = clear_left(config) {
         eprintln!("autark-pkg: {error}");
@@ -758,6 +759,7 @@ impl<'a> Root<'a> {
     /// Removes the whole root. It goes out of the way in one step first, so that a stop half way leaves no half a
     /// root, with pacman's database listing files that are gone, and a tool still running from it keeps it.
     fn delete(self) -> Result<()> {
+        self.clear_next()?;
         let aside = self.make_next()?.join("arch");
         std::fs::rename(&self.dir, &aside).ctx(&self.dir)?;
         self.clear_next()
@@ -848,11 +850,13 @@ impl<'a> Root<'a> {
         Ok(())
     }
 
-    /// Removes the old roots no tool runs from any longer.
+    /// Removes the old roots no tool runs from any longer. One that cannot be removed does not keep the others.
     fn clear_held(&self) -> Result<()> {
         for old in held(&self.live)? {
-            if !self.clear(&old)? {
-                println!("   kept the old private Arch root {}: a tool still runs from it", old.display());
+            match self.clear(&old) {
+                Ok(true) => {}
+                Ok(false) => println!("   kept the old private Arch root {}: a tool still runs from it", old.display()),
+                Err(error) => eprintln!("autark-pkg: {error}"),
             }
         }
         Ok(())

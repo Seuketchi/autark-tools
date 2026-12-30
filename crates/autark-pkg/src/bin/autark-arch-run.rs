@@ -6,7 +6,8 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::io::{Read, Seek};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -56,7 +57,9 @@ fn run() -> Result<i32, String> {
     }
     // Until this process ends, with the tool.
     let held = hold(&arch).map_err(|error| format!("{command}: {}: {error}", arch.display()))?;
-    // Bound by handle, out of the tree that is held: its path may name another root by the time bubblewrap looks.
+    // Handles out of the tree that is held. They do not pin it: bubblewrap looks up the path each one has, then checks
+    // that what it mounted there is what the handle is of. A change that moves the tree as the tool starts can make the
+    // start fail, never hand the tool another root.
     let within = |name: &str| match File::open(format!("/proc/self/fd/{}/{name}", held.as_raw_fd())) {
         Ok(folder) => Ok(Some(folder)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && name == "opt" => Ok(None),
@@ -92,7 +95,9 @@ fn run() -> Result<i32, String> {
     // The tool goes when this process does, however it goes.
     sandbox.args(["--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
     sandbox.args(["--cap-drop", "ALL", "--tmpfs", "/"]);
-    let mut handles = Vec::new();
+    let status = status_file().map_err(|error| format!("{command}: {error}"))?;
+    sandbox.args(["--json-status-fd", &status.as_raw_fd().to_string()]);
+    let mut handles = vec![status.as_raw_fd()];
     for (folder, at) in [(&usr, "/usr"), (&var, "/var"), (&opt, "/opt")] {
         if let Some(folder) = folder {
             handles.push(folder.as_raw_fd());
@@ -100,7 +105,8 @@ fn run() -> Result<i32, String> {
         }
     }
     // Writable only until the system's few files below are in place. bubblewrap takes an overlay's source by path only,
-    // and leaves that handle open: the bind after it, which the tmpfs on /run then covers, has it closed.
+    // neither checking what it mounted there nor closing the handle. The bind after it, which the tmpfs on /run then
+    // covers, does both for /etc and must stay.
     if let Some(etc) = &etc {
         let etc = etc.as_raw_fd();
         handles.push(etc);
@@ -137,7 +143,7 @@ fn run() -> Result<i32, String> {
     if !defaults.is_empty() {
         sandbox.arg(format!("--default-signal={}", defaults.join(",")));
     }
-    sandbox.arg(Path::new("/usr/bin").join(command));
+    sandbox.arg(Path::new("/usr/bin").join(&command));
     sandbox.args(args.collect::<Vec<OsString>>());
     // SAFETY: fcntl is async-signal-safe, as is required between fork and exec.
     unsafe {
@@ -151,7 +157,28 @@ fn run() -> Result<i32, String> {
             Ok(())
         });
     }
-    supervise(sandbox, ignored)
+    let code = supervise(sandbox, ignored)?;
+    if code != 0 && !ran(status) && !names(&arch, &held).unwrap_or(false) {
+        eprintln!("autark-arch-run: {command}: the private Arch root changed while it was starting; run it again");
+    }
+    Ok(code)
+}
+
+/// A file in memory, which bubblewrap writes what becomes of the sandbox into.
+fn status_file() -> std::io::Result<File> {
+    // SAFETY: a NUL-terminated name.
+    let file = unsafe { libc::memfd_create(c"bwrap-status".as_ptr(), libc::MFD_CLOEXEC) };
+    if file < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the handle just made, which nothing else owns.
+    Ok(unsafe { File::from_raw_fd(file) })
+}
+
+/// Whether the tool was ever started: bubblewrap writes an exit code only then, and not for a sandbox it failed to make.
+fn ran(mut status: File) -> bool {
+    let mut said = String::new();
+    status.rewind().and_then(|()| status.read_to_string(&mut said)).is_ok() && said.contains("\"exit-code\"")
 }
 
 /// Locks the root the tool runs from: `autark-pkg`, changing the private root, keeps an old one that is locked. A
@@ -160,11 +187,16 @@ fn hold(arch: &Path) -> std::io::Result<File> {
     loop {
         let held = File::open(arch)?;
         held.lock_shared()?;
-        let (locked, named) = (held.metadata()?, std::fs::metadata(arch)?);
-        if (locked.dev(), locked.ino()) == (named.dev(), named.ino()) {
+        if names(arch, &held)? {
             return Ok(held);
         }
     }
+}
+
+/// Whether `arch` still names the folder `held` is a handle of.
+fn names(arch: &Path, held: &File) -> std::io::Result<bool> {
+    let (locked, named) = (held.metadata()?, std::fs::metadata(arch)?);
+    Ok((locked.dev(), locked.ino()) == (named.dev(), named.ino()))
 }
 
 /// Runs bubblewrap and waits for it, passing on to the tool a TERM or HUP sent to this process alone (`kill`, a service
