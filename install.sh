@@ -1009,8 +1009,14 @@ do_list() {
   fi
 }
 
+# Programs the tools run that a system may lack: each missing one is named, with its package. The install goes on.
+check_deps() {
+  command -v pactl > /dev/null 2>&1 ||
+    warn "pactl is not installed (package libpulse, on Debian and Ubuntu pulseaudio-utils): without it the sound balance cannot be set or kept"
+}
+
 case $MODE in
-  install) if [ "$DRY" = 1 ]; then do_dry_run; else do_install; fi ;;
+  install) if [ "$DRY" = 1 ]; then do_dry_run; else do_install; fi; check_deps ;;
   root) do_root ;;
   root-apply) do_root_apply ;;
   rollback) do_rollback "$ROLLBACK_TS" ;;

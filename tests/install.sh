@@ -244,6 +244,21 @@ lacks "dry-run: configs are not planned" "$out" "00-example.toml"
 has "dry-run: says nothing is enabled" "$out" "enable   nothing (--enable would enable: autark-alpha.service autark-alpha.timer"
 has "dry-run: points at --root" "$out" "./install.sh --root"
 
+# ---- pactl, which the sound balance needs -----------------------------------------------------------------------------------
+newhome pactl
+# Everything this machine has but pactl, and a folder holding a stand-in for it.
+mkdir -p "$TMP/no.pactl" "$TMP/has.pactl"
+ln -s /usr/bin/* "$TMP/no.pactl/" 2> /dev/null; rm -f "$TMP/no.pactl/pactl"
+printf '#!/bin/sh\n' > "$TMP/has.pactl/pactl"; chmod +x "$TMP/has.pactl/pactl"
+for mode in --dry-run ''; do
+  name=${mode:-install}
+  out=$(PATH=$S:$TMP/no.pactl inst $mode); rc=$?
+  check "$name without pactl: still exits 0" 0 "$rc"
+  has "$name without pactl: names it and its packages" "$out" "pactl is not installed (package libpulse, on Debian and Ubuntu pulseaudio-utils)"
+  out=$(PATH=$TMP/has.pactl:$PATH inst $mode)
+  lacks "$name with pactl: says nothing of it" "$out" "pactl is not installed"
+done
+
 # ---- the first install -----------------------------------------------------------------------------------------------------------
 newhome one
 mkdir -p "$HOME/.config/autark" "$HOME/.config/wayfire" "$HOME/.config/systemd/user" "$HOME/.local/bin" "$HOME/.local/share/dbus-1/services"
