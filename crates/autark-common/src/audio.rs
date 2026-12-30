@@ -130,7 +130,11 @@ fn leans() -> MutexGuard<'static, BTreeMap<u32, (String, f32)>> {
 
 fn volume_command(id: u32, volume: f32, lean: Option<(&str, f32)>) -> (&'static str, Vec<String>) {
     match lean {
-        Some((name, lean)) if !even(lean) => ("pactl", pactl_args(name, balanced(volume, lean))),
+        Some((name, lean)) if !even(lean) => {
+            // Two silent channels would have no balance left in them.
+            let volume = volume.max(RAW_FLOOR / PULSE_FULL);
+            ("pactl", pactl_args(name, balanced(volume, lean)))
+        }
         _ => {
             let args = ["set-volume", &id.to_string(), &format!("{volume:.2}")];
             ("wpctl", args.map(str::to_owned).to_vec())
@@ -145,6 +149,9 @@ fn even(balance: f32) -> bool {
 
 /// `pactl`'s raw full volume, what it shows as 100%.
 const PULSE_FULL: f32 = 65536.0;
+/// The quietest a leaning output's louder side is set, in `pactl`'s raw volume: under -130 dB and shown as 0%, with
+/// both sides still apart for the way up.
+const RAW_FLOOR: f32 = 300.0;
 
 /// Steps the default output's volume by `step` with its balance kept, for a program that doesn't watch PipeWire,
 /// and waits for it; the new volume of its louder side. `None`, with nothing changed, when it's even or `pactl`
@@ -179,13 +186,12 @@ fn step_args(said: &str, step: f32) -> Option<(Vec<String>, f32)> {
     if even(lean) {
         return None;
     }
-    let loudest = (left.max(right) + step).clamp(0.0, 1.0);
-    let raw = balanced(loudest, lean).map(|side| format!("{:.0}", side * PULSE_FULL));
-    let args = ["set-sink-volume", "@DEFAULT_SINK@"]
-        .map(str::to_owned)
-        .into_iter()
-        .chain(raw)
-        .collect();
+    let level = left.max(right);
+    // Two silent channels have no balance left in them, so a step down stops short of that.
+    let loudest = (level + step)
+        .min(1.0)
+        .max(level.min(RAW_FLOOR / PULSE_FULL));
+    let args = pactl_args("@DEFAULT_SINK@", balanced(loudest, lean));
     Some((args, loudest))
 }
 
@@ -215,11 +221,12 @@ pub fn balance_of([left, right]: [f32; 2]) -> f32 {
 
 /// `pactl`'s arguments for giving an output a volume of its own on each side. `wpctl` sets every channel alike.
 fn pactl_args(name: &str, channels: [f32; 2]) -> Vec<String> {
-    let percent = |volume: f32| format!("{:.0}%", volume.max(0.0) * 100.0);
+    // Raw volumes: whole percents would round the quiet end of a balance away.
+    let raw = |volume: f32| format!("{:.0}", volume.max(0.0) * PULSE_FULL);
     ["set-sink-volume", name]
         .map(str::to_owned)
         .into_iter()
-        .chain(channels.map(percent))
+        .chain(channels.map(raw))
         .collect()
 }
 
@@ -354,6 +361,11 @@ fn watch(
     balances: Option<Sender<Balance>>,
     reached: &mut bool,
 ) -> Result<(), pw::Error> {
+    // After a lost connection node ids are handed out anew, so what was known by id would move the wrong node. Not on a
+    // watcher's first connection: another one in the process may have filled it since.
+    if *reached {
+        leans().clear();
+    }
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -595,8 +607,10 @@ fn kind(bus: Option<&str>, name: &str) -> &'static str {
 /// The volume and mute from a node's `Props`; channels can differ, so the loudest one counts.
 fn parse_props(param: &Pod) -> Option<Level> {
     let (volumes, muted) = volumes(param)?;
+    let volume = volumes.into_iter().fold(0.0, f32::max).cbrt();
     Some(Level {
-        volume: volumes.into_iter().fold(0.0, f32::max).cbrt(),
+        // What shows as 0% is nothing, the floor of a leaning output included: icons and sliders go by it.
+        volume: if volume < 0.005 { 0.0 } else { volume },
         muted,
     })
 }
@@ -630,7 +644,8 @@ fn parse_balance(param: &Pod, known: f32) -> Option<f32> {
     };
     let shown = [left.cbrt(), right.cbrt()];
     let made = balanced(shown[0].max(shown[1]), known);
-    let kept = (0..2).all(|side| (made[side] - shown[side]).abs() <= 0.0101);
+    // An even `known` has nothing to hold on to: the floor of a leaning output is within a percent of even.
+    let kept = !even(known) && (0..2).all(|side| (made[side] - shown[side]).abs() <= 0.0101);
     Some(if kept { known } else { balance_of(shown) })
 }
 
@@ -1546,7 +1561,7 @@ mod tests {
     fn each_side_is_set_through_pactl_by_the_nodes_name() {
         assert_eq!(
             pactl_args("alsa_output.x", [0.3, 0.6]),
-            ["set-sink-volume", "alsa_output.x", "30%", "60%"]
+            ["set-sink-volume", "alsa_output.x", "19661", "39322"]
         );
     }
 
@@ -1599,12 +1614,103 @@ mod tests {
     fn a_volume_set_without_a_balance_keeps_the_one_the_output_has() {
         let (program, args) = volume_command(4242, 0.5, Some(("alsa_output.x", -0.5)));
         assert_eq!(program, "pactl");
-        assert_eq!(args, ["set-sink-volume", "alsa_output.x", "50%", "25%"]);
+        assert_eq!(args, ["set-sink-volume", "alsa_output.x", "32768", "16384"]);
         for even in [None, Some(("alsa_output.x", 0.001))] {
             let (program, args) = volume_command(4242, 0.5, even);
             assert_eq!(program, "wpctl");
             assert_eq!(args, ["set-volume", "4242", "0.50"]);
         }
+    }
+
+    #[test]
+    fn stepping_a_leaning_output_all_the_way_down_and_up_keeps_its_balance() {
+        // What `pactl get-sink-volume` would say of the raw volumes the step before set.
+        let said = |args: &[String]| {
+            format!(
+                "Volume: front-left: {} /  0% / -inf dB,   front-right: {} /  0% / -inf dB",
+                args[2], args[3]
+            )
+        };
+        let mut now =
+            "Volume: front-left: 6554 /  10% / -60.00 dB,   front-right: 3277 /   5% / -78.06 dB"
+                .to_owned();
+        for _ in 0..4 {
+            let (args, loudest) = step_args(&now, -0.05).expect("still leaning");
+            assert_eq!(
+                (loudest * 100.0).round(),
+                (loudest * 100.0).floor(),
+                "{loudest}"
+            );
+            now = said(&args);
+        }
+        let (args, loudest) = step_args(&now, -0.05).expect("still leaning");
+        assert_eq!(args[2..], ["300", "150"], "both sides still apart");
+        assert_eq!((loudest * 100.0).round(), 0.0, "and shown as silent");
+        let (args, _) = step_args(&said(&args), 0.05).expect("still leaning");
+        let [left, right] = [2, 3].map(|side| args[side].parse::<f32>().unwrap());
+        assert!((right / left - 0.5).abs() < 0.01, "{args:?}");
+        // Already quieter than the floor: going down does not make it louder.
+        let low = "Volume: front-left: 200 /  0% / -inf dB,   front-right: 100 /  0% / -inf dB";
+        assert_eq!(step_args(low, -0.05).unwrap().0[2..], ["200", "100"]);
+    }
+
+    /// Node ids are handed out anew by a restarted PipeWire. In a process of its own, pointed at no PipeWire, so that
+    /// the real one is never reached and the store holds only this test's.
+    #[test]
+    fn a_restarted_pipewire_starts_with_no_balance_from_before() {
+        const CHILD: &str = "AUTARK_TEST_NO_PIPEWIRE";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "audio::tests::a_restarted_pipewire_starts_with_no_balance_from_before",
+                ])
+                .env(CHILD, "1")
+                .env("PIPEWIRE_REMOTE", "/nonexistent/pipewire")
+                .env("XDG_RUNTIME_DIR", "/nonexistent")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
+        let remembered = || leans().contains_key(&4243);
+        leans().insert(4243, ("alsa_output.gone".to_owned(), -0.5));
+        let watch_once = |reached: &mut bool| {
+            let (updates, _received) = async_channel::unbounded();
+            assert!(
+                watch(updates, None, reached).is_err(),
+                "no PipeWire to reach"
+            );
+        };
+        // A watch that never connected leaves what another one knows.
+        watch_once(&mut false);
+        assert!(remembered());
+        watch_once(&mut true);
+        assert!(!remembered(), "the connection from before is gone");
+    }
+
+    #[test]
+    fn a_leaning_output_dragged_to_nothing_keeps_both_sides_and_reads_as_zero() {
+        for volume in [0.0, 0.002] {
+            let (program, args) = volume_command(4242, volume, Some(("alsa_output.x", -0.5)));
+            assert_eq!(program, "pactl");
+            assert_eq!(args, ["set-sink-volume", "alsa_output.x", "300", "150"]);
+        }
+        // What PipeWire then says of it: nothing to see, and still leaning, also to a watcher that knew no balance.
+        let floor = [300.0_f32, 150.0].map(|raw| (raw / 65536.0).powi(3));
+        let node = props(floor.to_vec());
+        let node = Pod::from_bytes(&node).unwrap();
+        assert_eq!(parse_props(node).unwrap().volume, 0.0);
+        for known in [0.0, -0.5] {
+            let balance = parse_balance(node, known).unwrap();
+            assert!((balance + 0.5).abs() < 0.001, "{balance}");
+        }
+        // Even ones go to true zero.
+        assert_eq!(volume_command(4242, 0.0, None).1[2], "0.00");
     }
 
     #[test]

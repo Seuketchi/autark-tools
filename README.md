@@ -51,7 +51,7 @@ The Rust tools behind [Autark](https://github.com/Seuketchi/autark): the desktop
 The workspace builds with a current stable Rust and crates.io (`cargo build --release`; `cargo check` while developing). On Autark the system libraries are already there; on Debian or Ubuntu the shell crates can be built and tested too:
 
 ```
-sudo apt install libgtk-4-dev libgtk4-layer-shell-dev libgtk4-session-lock-dev libpam0g-dev libpipewire-0.3-dev libclang-dev wayfire grim
+sudo apt install libgtk-4-dev libgtk4-layer-shell-dev libgtk4-session-lock-dev libpam0g-dev libpipewire-0.3-dev libclang-dev wayfire grim pulseaudio-utils
 cargo check
 ```
 
@@ -60,6 +60,8 @@ Run Wayfire in a nested window, then start a crate inside it with `cargo run -p 
 To build without the network, run `cargo vendor` once on a connected machine and point cargo at the folder it prints (`[source.crates-io] replace-with = "vendored"` in your own `~/.cargo/config.toml`). The repository doesn't carry a cargo config of its own.
 
 ## Install
+
+The sound balance (on Settings' Sound page, and kept by the other volume controls) is set with `pactl`: Arch's `libpulse`, Debian and Ubuntu's `pulseaudio-utils`. `install.sh` says when it is missing.
 
 Every program lives in one place, `/usr/bin`, owned by root. That is where a fresh Autark install has them, and where the session's systemd (whose `PATH` has no `~/.local/bin`) finds them. Installing from a checkout is two steps, both run as yourself:
 
