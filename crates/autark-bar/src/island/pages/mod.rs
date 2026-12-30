@@ -5,6 +5,7 @@
 //! the Island when something changed. A page lives in its own file here and never edits the Island's own files; the two
 //! that exist already (`music`, `agents`) are adapted below without being touched.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::gdk;
@@ -58,10 +59,30 @@ pub enum PageEvent {
     /// A menu of the page's is open (`true`) or closed again (`false`). A menu is a pop-up surface of its own, so the pointer is
     /// off the Island while it is on the menu: the Island does not count that as leaving, and does not close the card.
     Hold(bool),
-    /// A file dialog of the page's is open (`true`) or closed again (`false`). It is a window of its own: while it is open
-    /// the card is held, has no surface over the screen that would take the dialog's clicks, and lets the dialog have
-    /// the keyboard.
+    /// A file dialog of the page's is open (`true`) or closed again (`false`). It is a window of its own, under the card:
+    /// while it is open the card is folded away (see `state::Input::Dialog`) and the dialog has the keyboard.
     Dialog(bool),
+}
+
+thread_local! {
+    static DIALOG_UP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The one file dialog the pages may have up between them: the card can be asked back while it is, and a page asked for
+/// another then lets it be. Held until the dialog has closed.
+pub struct DialogTurn(());
+
+impl DialogTurn {
+    /// `None` while a dialog is up.
+    pub fn take() -> Option<Self> {
+        (!DIALOG_UP.replace(true)).then(|| DialogTurn(()))
+    }
+}
+
+impl Drop for DialogTurn {
+    fn drop(&mut self) {
+        DIALOG_UP.set(false);
+    }
 }
 
 /// A page of the card. Every method but the first three has a default that says "nothing here".
@@ -229,6 +250,15 @@ impl ModulePage for Agents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_dialog_is_up_at_a_time() {
+        let first = DialogTurn::take().expect("none is up");
+        assert!(DialogTurn::take().is_none());
+        assert!(DialogTurn::take().is_none(), "a refusal gives no turn up");
+        drop(first);
+        assert!(DialogTurn::take().is_some());
+    }
 
     #[test]
     fn space_alone_is_play_pause() {
