@@ -242,6 +242,10 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
                 fingerprint::Event::NotRecognised => {
                     lock.hint("Fingerprint not recognised. Try again")
                 }
+                fingerprint::Event::Gone => {
+                    *lock.idle_hint.borrow_mut() = PASSWORD_HINT;
+                    lock.hint(PASSWORD_HINT);
+                }
                 fingerprint::Event::GaveUp => {
                     *lock.idle_hint.borrow_mut() = PASSWORD_HINT;
                     lock.hint("Fingerprint unavailable. Type your password");

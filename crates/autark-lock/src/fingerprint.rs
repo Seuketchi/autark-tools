@@ -46,6 +46,8 @@ pub enum Event {
     NotRecognised,
     /// Too many failed scans; only the password works now.
     GaveUp,
+    /// The bus went away, and the sensor with it: only the password works until the bus is back.
+    Gone,
 }
 
 /// fprintd itself limits retries poorly, so the lock screen stops after this many misses.
@@ -58,10 +60,10 @@ const AGAIN: Duration = Duration::from_secs(1);
 const LOGIND_WAIT: Duration = Duration::from_secs(2);
 
 /// Watches the sensor until a finger matches or it gives up. Returns quietly when there's no
-/// sensor or no enrolled finger.
+/// sensor or no enrolled finger. A bus that goes away, or isn't there yet, is waited for.
 pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
     watch_on(
-        zbus::Connection::system().await?,
+        zbus::connection::Builder::system,
         nap::slept(),
         user,
         on_event,
@@ -127,11 +129,68 @@ fn going(signal: &PrepareForSleep) -> zbus::Result<bool> {
     Ok(signal.args()?.start)
 }
 
-async fn watch_on(
-    connection: zbus::Connection,
+/// `watch` on one connection to the bus after another: while there is none, this waits for it.
+async fn watch_on<'a>(
+    bus: impl Fn() -> zbus::connection::Builder<'a>,
     slept: Slept,
     user: &str,
     on_event: impl Fn(Event),
+) -> zbus::Result<()> {
+    let mut misses = 0;
+    // As after a sleep: fprintd may take a moment to be back once the bus is.
+    let mut forgiven = 0;
+    let mut said = false;
+    loop {
+        match bus().build().await {
+            Ok(connection) => {
+                let ended = on_bus(
+                    connection.clone(),
+                    slept.clone(),
+                    user,
+                    &on_event,
+                    &mut misses,
+                    forgiven,
+                )
+                .await;
+                // Done for good, unless it ended because the bus went away.
+                if connected(&connection).await {
+                    return ended;
+                }
+                on_event(Event::Gone);
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("lock: fingerprint: waiting for the bus: {error}");
+                }
+            }
+        }
+        forgiven = AFTER_SLEEP;
+        gtk::glib::timeout_future(AGAIN).await;
+    }
+}
+
+/// Whether the bus still answers on `connection`.
+async fn connected(connection: &zbus::Connection) -> bool {
+    connection
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Peer"),
+            "Ping",
+            &(),
+        )
+        .await
+        .is_ok()
+}
+
+/// The watch for as long as one connection to the bus lasts.
+async fn on_bus(
+    connection: zbus::Connection,
+    slept: Slept,
+    user: &str,
+    on_event: &impl Fn(Event),
+    misses: &mut u32,
+    mut forgiven: u32,
 ) -> zbus::Result<()> {
     let logind = LogindProxy::builder(&connection)
         .cache_properties(zbus::proxy::CacheProperties::No)
@@ -145,9 +204,7 @@ async fn watch_on(
     );
     // The sensor, claimed and kept through a sleep.
     let mut held = None;
-    let mut forgiven = 0;
     let mut was_ready = false;
-    let mut misses = 0;
     loop {
         while sleeping {
             let Some(signal) = sleeps.next().await else {
@@ -213,9 +270,9 @@ async fn watch_on(
                     break false;
                 }
                 ("verify-no-match", true) => {
-                    misses += 1;
+                    *misses += 1;
                     device.verify_stop().await?;
-                    if misses >= ATTEMPTS {
+                    if *misses >= ATTEMPTS {
                         on_event(Event::GaveUp);
                         break false;
                     }
@@ -248,7 +305,9 @@ async fn watch_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::tests::{Daemon, private_bus};
     use crate::nap::tests::Laptop;
+    use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -385,10 +444,29 @@ mod tests {
             .unwrap();
     }
 
+    /// Where no bus is.
+    const NO_BUS: &str = "unix:path=/nonexistent/autark-lock-no-bus";
+
+    /// fprintd and logind with `sensor`, on the bus at `address`.
+    async fn serve(sensor: &SleepySensor, address: &str) -> zbus::Connection {
+        zbus::connection::Builder::address(address)
+            .serve_at("/net/reactivated/Fprint/Manager", FakeManager)
+            .serve_at(DEVICE, sensor.clone())
+            .serve_at(LOGIND, FakeLogind(sensor.asleep.clone()))
+            .name("net.reactivated.Fprint")
+            .name("org.freedesktop.login1")
+            .build()
+            .await
+            .unwrap()
+    }
+
     /// The watch on a sensor, from the person's side.
     struct Person {
         sensor: SleepySensor,
-        fprintd: zbus::Connection,
+        /// Where the watch looks for the bus.
+        address: RefCell<String>,
+        /// The bus, and fprintd and logind on it.
+        bus: RefCell<Option<(Daemon, zbus::Connection)>>,
         heard: async_channel::Receiver<Event>,
     }
 
@@ -397,19 +475,36 @@ mod tests {
             assert_eq!(self.heard.recv().await, Ok(event));
         }
 
+        fn fprintd(&self) -> zbus::Connection {
+            self.bus.borrow().as_ref().unwrap().1.clone()
+        }
+
+        fn bus_goes(&self) {
+            self.bus.take();
+        }
+
+        /// Another bus, with an fprintd that nothing has claimed.
+        async fn bus_comes(&self) {
+            let (daemon, address) = private_bus();
+            *self.sensor.claimed.lock().unwrap() = false;
+            let connection = serve(&self.sensor, &address).await;
+            *self.address.borrow_mut() = address;
+            *self.bus.borrow_mut() = Some((daemon, connection));
+        }
+
         async fn sleeps(&self) {
             *self.sensor.asleep.lock().unwrap() = true;
-            prepare_for_sleep(&self.fprintd, true).await;
+            prepare_for_sleep(&self.fprintd(), true).await;
         }
 
         async fn wakes(&self) {
             *self.sensor.asleep.lock().unwrap() = false;
-            prepare_for_sleep(&self.fprintd, false).await;
+            prepare_for_sleep(&self.fprintd(), false).await;
         }
 
         async fn scan(&self, result: &str) {
             let device = "net.reactivated.Fprint.Device";
-            self.fprintd
+            self.fprintd()
                 .emit_signal(None::<()>, DEVICE, device, "VerifyStatus", &(result, true))
                 .await
                 .unwrap();
@@ -425,36 +520,65 @@ mod tests {
     /// Runs the watch on `sensor` next to `test`, on a bus of its own; the laptop is going to sleep already if
     /// `sensor` is `asleep`. The test ends once the watch has.
     fn with_sensor(sensor: SleepySensor, test: impl AsyncFnOnce(&Person)) {
-        let (_daemon, address) = crate::daemon::tests::private_bus();
+        with_sensor_and(true, sensor, test)
+    }
+
+    /// `with_sensor`, with no bus to begin with unless there is to be one.
+    fn with_sensor_and(there: bool, sensor: SleepySensor, test: impl AsyncFnOnce(&Person)) {
         gtk::glib::MainContext::new().block_on(async {
-            let fprintd = zbus::connection::Builder::address(address.as_str())
-                .serve_at("/net/reactivated/Fprint/Manager", FakeManager)
-                .serve_at(DEVICE, sensor.clone())
-                .serve_at(LOGIND, FakeLogind(sensor.asleep.clone()))
-                .name("net.reactivated.Fprint")
-                .name("org.freedesktop.login1")
-                .build()
-                .await
-                .unwrap();
-            let connection = zbus::connection::Builder::address(address.as_str())
-                .build()
-                .await
-                .unwrap();
             let (events, heard) = async_channel::unbounded();
-            let watch = watch_on(connection, Laptop::default().slept(), "someone", |event| {
-                events.try_send(event).unwrap();
-            });
             let person = Person {
                 sensor,
-                fprintd,
+                address: RefCell::new(NO_BUS.to_owned()),
+                bus: RefCell::new(None),
                 heard,
             };
+            if there {
+                person.bus_comes().await;
+            }
+            let bus = || {
+                let address = person.address.borrow().clone();
+                zbus::connection::Builder::address(address.as_str())
+            };
+            let watch = watch_on(bus, Laptop::default().slept(), "someone", |event| {
+                events.try_send(event).unwrap();
+            });
             let both = futures_util::future::join(watch, test(&person));
             gtk::glib::future_with_timeout(Duration::from_secs(10), both)
                 .await
                 .expect("the sensor's watch is stuck")
                 .0
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn the_fingerprint_goes_with_the_bus_and_comes_back_with_it() {
+        with_sensor(SleepySensor::default(), async |person| {
+            person.hears(Event::Ready).await;
+            for _ in 1..ATTEMPTS {
+                person.scan("verify-no-match").await;
+                person.hears(Event::NotRecognised).await;
+            }
+            person.bus_goes();
+            person.hears(Event::Gone).await;
+            person.waits().await;
+            person.bus_comes().await;
+            person.hears(Event::Ready).await;
+            // The misses before it still count.
+            person.scan("verify-no-match").await;
+            person.hears(Event::GaveUp).await;
+        });
+    }
+
+    #[test]
+    fn a_lock_screen_that_comes_up_with_no_bus_gets_the_sensor_once_there_is_one() {
+        with_sensor_and(false, SleepySensor::default(), async |person| {
+            person.waits().await;
+            person.bus_comes().await;
+            person.hears(Event::Ready).await;
+            person.scan("verify-match").await;
+            person.hears(Event::Matched).await;
         });
     }
 
@@ -556,13 +680,10 @@ mod tests {
                 .await
                 .unwrap();
             let sensor = zbus::object_server::SignalEmitter::new(&fprintd, DEVICE).unwrap();
-            let connection = zbus::connection::Builder::address(address.as_str())
-                .build()
-                .await
-                .unwrap();
+            let bus = || zbus::connection::Builder::address(address.as_str());
             let laptop = device.1.clone();
             let (events, heard) = async_channel::unbounded();
-            let watch = watch_on(connection, laptop.slept(), "someone", |event| {
+            let watch = watch_on(bus, laptop.slept(), "someone", |event| {
                 events.try_send(event).unwrap();
             });
             let person = async {
