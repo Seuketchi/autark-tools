@@ -24,19 +24,27 @@ const LOGIND_WAIT: Duration = Duration::from_secs(2);
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// How long the notification service may take over a warning. Nothing waits for it; this only keeps them from piling up.
 const WARN_WAIT: Duration = Duration::from_secs(60);
-/// How long after a lock screen that did not come up at the start the next one is tried.
+/// How long after a lock screen that did not come up at the start, or that crashed and could not be started again, the
+/// next one is tried.
 const RETRY: Duration = Duration::from_secs(30);
+/// How many tries are `RETRY` apart. One that keeps crashing fills the log and the disk with dumps, so after those the
+/// wait doubles with each, up to `SLOWEST` times as long.
+const QUICK_TRIES: u32 = 10;
+const SLOWEST: u32 = 10;
 
 #[zbus::proxy(
     interface = "org.freedesktop.login1.Manager",
     default_service = "org.freedesktop.login1",
     default_path = "/org/freedesktop/login1"
 )]
-trait Manager {
+pub(crate) trait Manager {
     fn get_session(&self, session_id: &str) -> zbus::Result<zbus::OwnedObjectPath>;
     fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
     #[zbus(signal)]
     fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
+    /// True from the signal above until the laptop has woken up.
+    #[zbus(property)]
+    fn preparing_for_sleep(&self) -> zbus::Result<bool>;
 }
 
 #[zbus::proxy(
@@ -278,6 +286,7 @@ pub async fn run(lock_on_sleep: bool) -> zbus::Result<()> {
         changes,
         warn,
         lock_on_sleep,
+        RETRY,
     )
     .await
 }
@@ -358,14 +367,15 @@ async fn ask_behind_lock(
     }
 }
 
-/// `run` with what a test stands in for: the bus logind is on, the lock screen, changes of `lock.toml` and the
-/// notification.
+/// `run` with what a test stands in for: the bus logind is on, the lock screen, changes of `lock.toml`, the
+/// notification and how long `RETRY` is.
 async fn run_on(
     bus: zbus::connection::Builder<'_>,
     mut screen: Screen,
     changes: impl futures_util::Stream<Item = ()> + Unpin,
     warn: impl AsyncFn(&str),
     mut lock_on_sleep: bool,
+    every: Duration,
 ) -> zbus::Result<()> {
     let mut changes = changes.fuse();
     let mut asleep = false;
@@ -394,7 +404,7 @@ async fn run_on(
         None
     };
     let mut hint = Hint::new(&session);
-    let mut retry = Retry::new(RETRY);
+    let mut retry = Retry::new(every);
     if locked {
         // Whoever unlocked it, or will, has given the password: how the login went no longer matters.
         hint.tell(screen.locked()).await;
@@ -447,6 +457,7 @@ async fn run_on(
                 if signal.is_none() {
                     break;
                 }
+                retry.afresh();
                 if wants_lock(Reason::LockRequest, &facts, lock_on_sleep)
                     && hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked
                 {
@@ -458,6 +469,9 @@ async fn run_on(
                     break;
                 };
                 asleep = signal.args()?.start;
+                if !asleep {
+                    retry.afresh();
+                }
                 if !wants_lock(Reason::Sleep, &facts, lock_on_sleep) {
                     if !asleep {
                         screen.sleeping(false);
@@ -484,6 +498,8 @@ async fn run_on(
 /// started again: the compositor may have the screen locked with nowhere to type.
 struct Retry {
     every: Duration,
+    /// How many tries were set since the last lock request or wake-up.
+    tries: u32,
     /// Never ready while there is nothing to try.
     due: Timer,
 }
@@ -492,12 +508,24 @@ impl Retry {
     fn new(every: Duration) -> Self {
         Self {
             every,
+            tries: 0,
             due: Timer::terminated(),
         }
     }
 
     fn later(&mut self) {
-        self.due = timer(self.every);
+        let doublings = self.tries.saturating_sub(QUICK_TRIES - 1).min(16);
+        self.due = timer(self.every * (1 << doublings).min(SLOWEST));
+        self.tries = self.tries.saturating_add(1);
+    }
+
+    /// Back to the short wait, for a try that is set and for those to come: someone asked for a lock, or has woken the
+    /// laptop and is there to see the screen.
+    fn afresh(&mut self) {
+        self.tries = 0;
+        if !self.due.is_terminated() {
+            self.later();
+        }
     }
 
     /// Tries now, and again later if that fails.
@@ -907,11 +935,24 @@ pub mod tests {
         fn set_locked_hint(&self, locked: bool) {
             self.0.told.lock().unwrap().push(locked);
         }
+
+        #[zbus(signal)]
+        async fn lock(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
     }
 
     /// Runs the whole daemon with a lock screen that is `script` and a logind that is `silent`, next to `test`, until
     /// either ends. What the daemon ended with, if it was the first.
     fn with_daemon(
+        script: &str,
+        silent: Silent,
+        test: impl AsyncFnOnce(&FakeLogind, &zbus::object_server::SignalEmitter<'_>),
+    ) -> Option<zbus::Result<()>> {
+        with_daemon_retrying(RETRY, script, silent, test)
+    }
+
+    /// `with_daemon` with another `RETRY`.
+    fn with_daemon_retrying(
+        every: Duration,
         script: &str,
         silent: Silent,
         test: impl AsyncFnOnce(&FakeLogind, &zbus::object_server::SignalEmitter<'_>),
@@ -943,7 +984,8 @@ pub mod tests {
                 screen,
                 futures_util::stream::pending(),
                 warn,
-                true
+                true,
+                every
             ));
             let test = std::pin::pin!(test(&logind, &emitter));
             let both = futures_util::future::select(run, test);
@@ -990,6 +1032,51 @@ pub mod tests {
             assert!(std::time::Instant::now() < end, "never: {what}");
             gtk::glib::timeout_future(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Waits until no lock screen has been started for a while.
+    async fn slows_down(runs: &std::path::Path) {
+        let end = std::time::Instant::now() + WAIT;
+        let (mut seen, mut since) = (count(runs), std::time::Instant::now());
+        while since.elapsed() < Duration::from_millis(700) {
+            assert!(std::time::Instant::now() < end, "the tries never slow down");
+            gtk::glib::timeout_future(Duration::from_millis(20)).await;
+            if count(runs) != seen {
+                (seen, since) = (count(runs), std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Whether four tries, of two starts each, come soon.
+    async fn tries_often_again(runs: &std::path::Path) {
+        let (seen, since) = (count(runs), std::time::Instant::now());
+        until("four more tries", || count(runs) >= seen + 8).await;
+        assert!(since.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn a_lock_screen_that_never_comes_back_is_tried_less_often_until_a_lock_request_or_a_wake_up() {
+        let (script, runs) = first_then("backs-off", 1, "echo locked", "exit 1");
+        let every = Duration::from_millis(100);
+        let ended =
+            with_daemon_retrying(every, &script, Silent::Nothing, async |logind, emitter| {
+                logind.until((1, true)).await;
+                slows_down(&runs).await;
+                let session =
+                    zbus::object_server::SignalEmitter::new(emitter.connection(), SESSION).unwrap();
+                FakeProperties::lock(&session).await.unwrap();
+                tries_often_again(&runs).await;
+
+                slows_down(&runs).await;
+                FakeLogind::prepare_for_sleep(emitter, true).await.unwrap();
+                logind.until((1, false)).await;
+                FakeLogind::prepare_for_sleep(emitter, false).await.unwrap();
+                logind.until((2, true)).await;
+                tries_often_again(&runs).await;
+                logind.warned();
+            });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
     }
 
     #[test]
