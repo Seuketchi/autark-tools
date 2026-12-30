@@ -145,6 +145,9 @@ fn even(balance: f32) -> bool {
 
 /// `pactl`'s raw full volume, what it shows as 100%.
 const PULSE_FULL: f32 = 65536.0;
+/// The quietest the volume keys leave a leaning output's louder side, in `pactl`'s raw volume: under -130 dB and shown
+/// as 0%, with both sides still apart for the way up.
+const RAW_FLOOR: f32 = 300.0;
 
 /// Steps the default output's volume by `step` with its balance kept, for a program that doesn't watch PipeWire,
 /// and waits for it; the new volume of its louder side. `None`, with nothing changed, when it's even or `pactl`
@@ -179,7 +182,11 @@ fn step_args(said: &str, step: f32) -> Option<(Vec<String>, f32)> {
     if even(lean) {
         return None;
     }
-    let loudest = (left.max(right) + step).clamp(0.0, 1.0);
+    let level = left.max(right);
+    // Two silent channels have no balance left in them, so a step down stops short of that.
+    let loudest = (level + step)
+        .min(1.0)
+        .max(level.min(RAW_FLOOR / PULSE_FULL));
     let raw = balanced(loudest, lean).map(|side| format!("{:.0}", side * PULSE_FULL));
     let args = ["set-sink-volume", "@DEFAULT_SINK@"]
         .map(str::to_owned)
@@ -1605,6 +1612,38 @@ mod tests {
             assert_eq!(program, "wpctl");
             assert_eq!(args, ["set-volume", "4242", "0.50"]);
         }
+    }
+
+    #[test]
+    fn stepping_a_leaning_output_all_the_way_down_and_up_keeps_its_balance() {
+        // What `pactl get-sink-volume` would say of the raw volumes the step before set.
+        let said = |args: &[String]| {
+            format!(
+                "Volume: front-left: {} /  0% / -inf dB,   front-right: {} /  0% / -inf dB",
+                args[2], args[3]
+            )
+        };
+        let mut now =
+            "Volume: front-left: 6554 /  10% / -60.00 dB,   front-right: 3277 /   5% / -78.06 dB"
+                .to_owned();
+        for _ in 0..4 {
+            let (args, loudest) = step_args(&now, -0.05).expect("still leaning");
+            assert_eq!(
+                (loudest * 100.0).round(),
+                (loudest * 100.0).floor(),
+                "{loudest}"
+            );
+            now = said(&args);
+        }
+        let (args, loudest) = step_args(&now, -0.05).expect("still leaning");
+        assert_eq!(args[2..], ["300", "150"], "both sides still apart");
+        assert_eq!((loudest * 100.0).round(), 0.0, "and shown as silent");
+        let (args, _) = step_args(&said(&args), 0.05).expect("still leaning");
+        let [left, right] = [2, 3].map(|side| args[side].parse::<f32>().unwrap());
+        assert!((right / left - 0.5).abs() < 0.01, "{args:?}");
+        // Already quieter than the floor: going down does not make it louder.
+        let low = "Volume: front-left: 200 /  0% / -inf dB,   front-right: 100 /  0% / -inf dB";
+        assert_eq!(step_args(low, -0.05).unwrap().0[2..], ["200", "100"]);
     }
 
     #[test]
