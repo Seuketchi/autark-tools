@@ -361,6 +361,11 @@ fn watch(
     balances: Option<Sender<Balance>>,
     reached: &mut bool,
 ) -> Result<(), pw::Error> {
+    // After a lost connection node ids are handed out anew, so what was known by id would move the wrong node. Not on a
+    // watcher's first connection: another one in the process may have filled it since.
+    if *reached {
+        leans().clear();
+    }
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -1644,6 +1649,45 @@ mod tests {
         // Already quieter than the floor: going down does not make it louder.
         let low = "Volume: front-left: 200 /  0% / -inf dB,   front-right: 100 /  0% / -inf dB";
         assert_eq!(step_args(low, -0.05).unwrap().0[2..], ["200", "100"]);
+    }
+
+    /// Node ids are handed out anew by a restarted PipeWire. In a process of its own, pointed at no PipeWire, so that
+    /// the real one is never reached and the store holds only this test's.
+    #[test]
+    fn a_restarted_pipewire_starts_with_no_balance_from_before() {
+        const CHILD: &str = "AUTARK_TEST_NO_PIPEWIRE";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "audio::tests::a_restarted_pipewire_starts_with_no_balance_from_before",
+                ])
+                .env(CHILD, "1")
+                .env("PIPEWIRE_REMOTE", "/nonexistent/pipewire")
+                .env("XDG_RUNTIME_DIR", "/nonexistent")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
+        let remembered = || leans().contains_key(&4243);
+        leans().insert(4243, ("alsa_output.gone".to_owned(), -0.5));
+        let watch_once = |reached: &mut bool| {
+            let (updates, _received) = async_channel::unbounded();
+            assert!(
+                watch(updates, None, reached).is_err(),
+                "no PipeWire to reach"
+            );
+        };
+        // A watch that never connected leaves what another one knows.
+        watch_once(&mut false);
+        assert!(remembered());
+        watch_once(&mut true);
+        assert!(!remembered(), "the connection from before is gone");
     }
 
     #[test]
