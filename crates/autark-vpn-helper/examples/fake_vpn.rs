@@ -1,8 +1,13 @@
 //! The VPN helper as the GUIs see it, for their tests and shots: `org.autark.Vpn1` on a private session bus, with the
-//! real manager behind it driving examples/fake_openvpn, and the caller's profiles read from `$HOME`. Settings and the
-//! bar look for it there when `AUTARK_VPN_BUS=session`.
+//! real manager behind it driving examples/fake_openvpn, and the caller's profiles read from `$HOME`. WireGuard ones
+//! are built by tests/fake_networkctl.sh in a folder of its own: no interface is made and nothing is sent. Settings
+//! and the bar look for it there when `AUTARK_VPN_BUS=session`.
 //!
-//!   fake_vpn --private-bus [connected]
+//!   fake_vpn --private-bus [connected] [locked] [refuses] [keyless] [remote]
+//!
+//! It also stands in for the keyring (tests/common/secrets.rs), with keys filed for each WireGuard profile: `locked`
+//! has it locked until it's asked to unlock, `refuses` has that prompt dismissed, `keyless` files nothing. `remote`
+//! has someone connected over SSH, so a tunnel that takes all traffic is on trial.
 //!
 //! `connected` connects the first profile at the start, answering its code itself, so a shot can begin with a tunnel
 //! up (the look harness passes it for `FAKES=vpn-connected`).
@@ -12,10 +17,18 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use autark_vpn_helper::client::{Error, NAME, PATH, polkit_verdict};
+use autark_vpn_helper::client::{self, Error, NAME, PATH, polkit_verdict};
 use autark_vpn_helper::manager::{Config, Event, Manager};
+use autark_vpn_helper::wg_net::Host;
+use autark_vpn_helper::wg_profile::{self, Key, Preshared};
+use autark_vpn_helper::wg_keys;
 use zbus::message::Header;
+
+#[allow(dead_code)] // the crate's tests use more of it
+#[path = "../tests/common/secrets.rs"]
+mod secrets;
 
 /// Whether the session bus is the live one: no address, or the user's own `$XDG_RUNTIME_DIR/bus`.
 fn is_live_bus(address: Option<&str>, runtime_dir: Option<&str>) -> bool {
@@ -49,6 +62,51 @@ fn polkit(action: &str) -> Result<(), Error> {
 
 /// The answer `--connected` gives its own tunnel's prompt.
 const PRECONNECT: &str = "fake-vpn:preconnect";
+
+/// What `--connected` answers a WireGuard tunnel with: a key's shape, and nothing's key.
+const FAKE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// Files a key's shape for every key of each WireGuard profile in `home`, with the keyring on `bus`.
+async fn file_keys(bus: &zbus::Connection, home: &Path) -> Result<(), String> {
+    for name in client::wireguard_profiles(home) {
+        let file = wg_profile::profiles_dir(home).join(&name).join(format!("{name}.conf"));
+        let text = std::fs::read_to_string(file).map_err(|error| error.to_string())?;
+        let mut conf = wg_profile::parse_stored(&text)?;
+        conf.private_key = Key::parse(FAKE_KEY);
+        for peer in &mut conf.peers {
+            if peer.preshared_key == Preshared::InKeyring {
+                peer.preshared_key = Preshared::Given(Key::parse(FAKE_KEY).ok_or("a key")?);
+            }
+        }
+        wg_keys::store(bus, &name, &conf).await?;
+    }
+    Ok(())
+}
+
+/// The system a WireGuard tunnel is built on, all of it in `folder`: a peer that answers at once.
+fn fake_network(folder: &Path, remote: bool) -> std::io::Result<Host> {
+    for part in ["units", "net", "proc"] {
+        std::fs::create_dir(folder.join(part))?;
+    }
+    std::fs::write(folder.join("answers"), "")?;
+    // Nobody is connected from elsewhere, unless asked: no table at all would read as someone.
+    let ssh = if remote { "   0: 0B01A8C0:0016 0C01A8C0:C350 01\n" } else { "" };
+    std::fs::write(folder.join("proc/tcp"), format!("  sl  local_address rem_address   st\n{ssh}"))?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_networkctl.sh");
+    std::os::unix::fs::symlink(script, folder.join("networkctl"))?;
+    Ok(Host {
+        networkctl: folder.join("networkctl"),
+        trust: any_openvpn,
+        units: folder.join("units"),
+        group: Some(rustix::process::getgid().as_raw()),
+        sys_net: folder.join("net"),
+        proc_net: folder.join("proc"),
+        resolve: |_| Ok(([192, 0, 2, 1], 51820).into()),
+        probe: Arc::new(|_, _| {}),
+        trial: Duration::from_secs(120),
+        appear: Duration::from_secs(10),
+    })
+}
 
 struct Fake {
     manager: Arc<Manager>,
@@ -128,7 +186,8 @@ fn signals(
                     name,
                     request,
                 } if listener == PRECONNECT => {
-                    let values = vec!["000000".to_owned(); request.fields.len()];
+                    let value = if request.kind == "private-key" { FAKE_KEY } else { "000000" };
+                    let values = vec![value.to_owned(); request.fields.len()];
                     if let Err(error) = manager.answer(uid, &name, &values) {
                         eprintln!("fake_vpn: {name} wasn't answered: {error}");
                     }
@@ -203,16 +262,13 @@ fn main() {
         std::process::exit(2);
     }
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
-    let preconnect = args
-        .iter()
-        .any(|arg| arg == "connected")
+    let asked = |word: &str| args.iter().any(|arg| arg == word);
+    let preconnect = asked("connected")
         .then(|| {
-            autark_vpn_helper::client::profiles(&home)
-                .into_iter()
-                .next()
+            let openvpn = client::profiles(&home).into_iter().next().map(|profile| profile.name);
+            openvpn.or_else(|| client::wireguard_profiles(&home).into_iter().next())
         })
-        .flatten()
-        .map(|profile| profile.name);
+        .flatten();
     let openvpn = std::env::current_exe()
         .expect("own path")
         .with_file_name("fake_openvpn");
@@ -221,6 +277,7 @@ fn main() {
         .prefix("fv")
         .tempdir()
         .expect("a run folder");
+    let network = fake_network(run.path(), asked("remote")).expect("a fake network");
 
     let result = async_io::block_on(async {
         let (send, receive) = std::sync::mpsc::channel();
@@ -231,6 +288,7 @@ fn main() {
                 run_dir: run.path().to_owned(),
                 dns_updown: PathBuf::from("/bin/sh"),
                 trust_openvpn: any_openvpn,
+                wireguard: network,
             },
             move |event| {
                 let _ = send.lock().unwrap().send(event);
@@ -243,11 +301,23 @@ fn main() {
             home: home.clone(),
             listeners: listeners.clone(),
         };
-        let connection = zbus::connection::Builder::session()
-            .name(NAME)
+        let ring = secrets::Shared::default();
+        let connection = secrets::serve(zbus::connection::Builder::session(), &ring)
             .serve_at(PATH, fake)
             .build()
             .await?;
+        // The keys are there before the helper is: a GUI may connect as soon as it sees it.
+        if !asked("keyless")
+            && let Err(error) = file_keys(&zbus::Connection::session().await?, &home).await
+        {
+            eprintln!("fake_vpn: the keys weren't filed: {error}");
+        }
+        {
+            let mut ring = ring.lock().unwrap();
+            ring.locked = asked("locked");
+            ring.refuses = asked("refuses");
+        }
+        connection.request_name(NAME).await?;
         let signalling = connection.clone();
         let signalled = manager.clone();
         std::thread::spawn(move || signals(signalling, signalled, uid, listeners, receive));

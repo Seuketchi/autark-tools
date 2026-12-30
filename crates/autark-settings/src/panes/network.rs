@@ -1,17 +1,20 @@
 //! Network: what systemd-networkd and systemd-resolved say about each link and the DNS in use, read with
 //! `networkctl` and `resolvectl`. Wi-Fi is joined on its own pane. Changing addresses or DNS means writing root's files in
-//! `/etc/systemd`, so this pane shows them and doesn't pretend to edit them.
+//! `/etc/systemd`, so this pane shows them and doesn't pretend to edit them. Airplane mode is here too, through
+//! `autark-airplane`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gtk::glib;
 use gtk::prelude::*;
+use gtk::{gio, glib};
 use serde_json::Value;
 
 use crate::{bus, iwd, privileged, ui};
+use autark_airplane as airplane;
 
 const PRESETS: [(&str, &str, &[&str]); 4] = [
     (
@@ -56,6 +59,11 @@ pub fn build() -> gtk::Widget {
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
+    if let Ok(air) = airplane::Airplane::system()
+        && let Some(row) = airplane_section(Arc::new(air), &status)
+    {
+        column.append(&row);
+    }
     let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&body, &status);
     column.append(&body);
@@ -714,6 +722,248 @@ fn text(command: &[&str]) -> String {
 
 fn json(command: &[&str]) -> Option<Value> {
     serde_json::from_str(&text(command)).ok()
+}
+
+// ---- Airplane mode: the radios, through autark-airplane, which guards against cutting off a session from afar ----
+
+#[derive(Debug)]
+struct AirplaneRow {
+    on: bool,
+    keep: bool,
+    stop: bool,
+    note: String,
+}
+
+/// The row for this state. `on_anyway` names the radios that are on although airplane mode is.
+fn airplane_row(status: &airplane::Status, on_anyway: &[String]) -> AirplaneRow {
+    let lead = match on_anyway {
+        [] => "On.".to_owned(),
+        radios => format!("On, but still switched on: {}.", radios.join(", ")),
+    };
+    let note = match (status.on, status.trial_left) {
+        (false, _) if !status.pending.is_empty() => {
+            format!("Off. Waiting to switch back on: {}.", status.pending.join(", "))
+        }
+        (false, _) => "Switches off every radio: Wi-Fi, Bluetooth and mobile broadband.".to_owned(),
+        // The time is up: the timer is switching them back, and there is nothing left to keep.
+        (true, Some(0)) => "The radios are coming back.".to_owned(),
+        (true, Some(left)) => format!("{lead} The radios come back in {left} s unless you keep it."),
+        (true, None) => format!("{lead} Turning it off brings back the radios that were on."),
+    };
+    AirplaneRow {
+        on: status.on,
+        keep: status.trial_left.is_some_and(|left| left > 0),
+        stop: !status.pending.is_empty(),
+        note,
+    }
+}
+
+/// The airplane row's parts. The widgets are held weakly, as their own handlers hold this.
+#[derive(Clone)]
+struct AirplaneView {
+    air: Arc<airplane::Airplane>,
+    /// While a thread of its own is switching radios.
+    busy: Rc<Cell<bool>>,
+    note: glib::WeakRef<gtk::Label>,
+    keep: glib::WeakRef<gtk::Button>,
+    stop: glib::WeakRef<gtk::Button>,
+    switch: ui::Slot<gtk::Switch>,
+    status: gtk::Label,
+}
+
+impl AirplaneView {
+    /// Shows the state as it is now: the bar, the command line and the timer change it too.
+    fn show(&self) {
+        // Half way through a change there is nothing settled to show; `run` shows when it is over.
+        if self.busy.get() {
+            return;
+        }
+        let (Some(note), Some(keep), Some(stop)) = (self.note.upgrade(), self.keep.upgrade(), self.stop.upgrade())
+        else {
+            return;
+        };
+        match self.air.status() {
+            Ok(mut status) => {
+                let on_anyway: Vec<String> = self
+                    .air
+                    .radios()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|radio| !radio.soft_blocked && !radio.hard_blocked)
+                    .map(|radio| format!("{} ({})", radio.label(), radio.name))
+                    .collect();
+                status.pending = status.pending.iter().map(|name| self.air.waiting_label(name)).collect();
+                let row = airplane_row(&status, &on_anyway);
+                note.set_label(&row.note);
+                keep.set_visible(row.keep);
+                stop.set_visible(row.stop);
+                self.switch.put_back(|switch| switch.set_active(row.on));
+            }
+            Err(error) => note.set_label(&error.sentence()),
+        }
+    }
+
+    /// Runs `work` on a thread of its own: it starts systemd's programs, and can wait for the lock that the timer's
+    /// revert holds. Nothing here can be clicked until `then` has its result.
+    fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&airplane::Airplane) -> T + Send + 'static,
+        then: impl FnOnce(&Self, T) + 'static,
+    ) {
+        self.set_busy(true);
+        let (view, air) = (self.clone(), self.air.clone());
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || work(&air)).await;
+            view.set_busy(false);
+            match result {
+                Ok(result) => then(&view, result),
+                Err(_) => view.done(Some("Airplane mode stopped half way. Run: autark-airplane status".to_owned())),
+            }
+        });
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.busy.set(busy);
+        self.switch.put_back(|switch| switch.set_sensitive(!busy));
+        for button in [&self.keep, &self.stop] {
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(!busy);
+            }
+        }
+    }
+
+    /// After a change: the pane's error line says what went wrong, or goes.
+    fn done(&self, problem: Option<String>) {
+        if let Some(problem) = &problem {
+            self.status.set_label(problem);
+        }
+        self.status.set_visible(problem.is_some());
+        self.show();
+    }
+
+    fn ask(&self) {
+        let Some(anchor) = self.note.upgrade() else {
+            return;
+        };
+        let why = self.air.remote();
+        let question = airplane::question(&self.air.drops(), &why);
+        let confirmed = !why.is_empty();
+        let view = self.clone();
+        privileged::confirm(&anchor, "Turn on airplane mode?", &question, "Turn on", move || {
+            view.run(
+                move |air| air.on(confirmed),
+                |view, result| match result {
+                    // Someone connected while the question was up: ask again, with that in it.
+                    Err(airplane::Error::Remote(_)) => view.ask(),
+                    result => view.done(result.err().map(|error| error.sentence())),
+                },
+            );
+        });
+    }
+
+    fn turn_off(&self) {
+        self.run(airplane::Airplane::off, |view, result| {
+            view.done(match result {
+                // Radios that are not there are said by the row, as waited for.
+                Ok(_) | Err(airplane::Error::NotOn) => None,
+                Err(error) => Some(error.sentence()),
+            });
+        });
+    }
+
+    fn keep_on(&self) {
+        self.run(airplane::Airplane::keep, |view, result| view.done(result.err().map(|error| error.sentence())));
+    }
+
+    /// Gives up on every radio that is waited for.
+    fn stop_waiting(&self) {
+        self.run(airplane::Airplane::stop_waiting, |view, result| view.done(result.err().map(|error| error.sentence())));
+    }
+
+    /// Ends a trial whose timer can't fire any more, and retries what is waited for.
+    fn recover(&self) {
+        self.run(airplane::Airplane::recover, |view, result| match result {
+            // The row says which radios are waited for. And the error line may be saying something else of the pane's.
+            Ok(_) | Err(airplane::Error::Missing(_)) => view.show(),
+            Err(error) => view.done(Some(error.sentence())),
+        });
+    }
+}
+
+/// The airplane mode row. None when there is no radio to switch.
+fn airplane_section(air: Arc<airplane::Airplane>, status: &gtk::Label) -> Option<gtk::Box> {
+    let quiet = |now: airplane::Status| !now.on && now.pending.is_empty();
+    if air.radios().is_ok_and(|radios| radios.is_empty()) && air.status().is_ok_and(quiet) {
+        return None;
+    }
+
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 20);
+    ui::mark_row(&row);
+    let text = ui::row_label("Airplane mode", None);
+    let note = ui::note("");
+    text.append(&note);
+    row.append(&text);
+    // As `ui::button` makes them; they are wired up below, once what they show through exists.
+    let button = |label: &str| {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("small");
+        button.set_valign(gtk::Align::Center);
+        ui::describe(&button, "Airplane mode");
+        row.append(&button);
+        button
+    };
+    let (keep, stop) = (button("Keep on"), button("Stop waiting"));
+    let view = AirplaneView {
+        air,
+        busy: Rc::default(),
+        note: note.downgrade(),
+        keep: keep.downgrade(),
+        stop: stop.downgrade(),
+        switch: ui::Slot::default(),
+        status: status.clone(),
+    };
+    keep.connect_clicked({
+        let view = view.clone();
+        move |_| view.keep_on()
+    });
+    stop.connect_clicked({
+        let view = view.clone();
+        move |_| view.stop_waiting()
+    });
+    // It flips only once confirmed, when `show` moves it.
+    let switch = ui::switch(false, {
+        let view = view.clone();
+        move |on| {
+            if on {
+                view.ask();
+                return false;
+            }
+            view.turn_off();
+            true
+        }
+    });
+    ui::name(&switch, "Airplane mode");
+    view.switch.set(&switch);
+    row.append(&switch);
+    // The row is up at once, with the state as saved; what `recover` changes follows.
+    view.show();
+    view.recover();
+
+    // Counts the trial down, and follows changes made elsewhere while the pane is up.
+    let shown = row.downgrade();
+    glib::timeout_add_seconds_local(1, move || {
+        let Some(row) = shown.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if row.is_mapped() {
+            view.show();
+        }
+        glib::ControlFlow::Continue
+    });
+
+    let group = ui::group();
+    group.append(&row);
+    Some(group)
 }
 
 // ---- App access and the private Wi-Fi address: the lists and the mapping, with no D-Bus in them ----
@@ -1744,5 +1994,267 @@ mod tests {
         assert_eq!(*store.0.borrow(), [("kate".to_owned(), Access::Allow)]);
         assert_eq!(choices(&body), 4, "what would be ignored is not offered");
         assert_eq!(dropdown(body.upcast_ref()).unwrap().selected(), 0);
+    }
+
+    #[test]
+    fn the_airplane_row_says_what_state_it_is_in() {
+        let row = |on, trial_left| airplane_row(&airplane::Status { on, trial_left, pending: Vec::new() }, &[]);
+        let off = row(false, None);
+        assert!(!off.on && !off.keep && off.note.contains("Bluetooth"), "{off:?}");
+        let trial = row(true, Some(95));
+        assert!(trial.on && trial.keep && trial.note.contains("in 95 s"), "{trial:?}");
+        let kept = row(true, None);
+        assert!(kept.on && !kept.keep, "{kept:?}");
+        let pending = vec!["Wi-Fi (phy0)".into()];
+        let waiting = airplane_row(&airplane::Status { on: false, trial_left: None, pending }, &[]);
+        assert!(!waiting.on && !waiting.keep && waiting.note.contains("switch back on: Wi-Fi (phy0)"), "{waiting:?}");
+        // The time is up and the revert is on its way: there is nothing left to keep.
+        let due = row(true, Some(0));
+        assert!(due.on && !due.keep && due.note == "The radios are coming back.", "{due:?}");
+    }
+
+    #[test]
+    fn the_airplane_row_owns_up_to_a_radio_that_is_on() {
+        let status = |trial_left| airplane::Status { on: true, trial_left, pending: Vec::new() };
+        let on = vec!["Wi-Fi (phy9)".to_owned()];
+        let kept = airplane_row(&status(None), &on);
+        assert!(kept.note.starts_with("On, but still switched on: Wi-Fi (phy9)."), "{kept:?}");
+        let trial = airplane_row(&status(Some(95)), &on);
+        assert!(trial.note.contains("Wi-Fi (phy9)") && trial.note.contains("in 95 s"), "{trial:?}");
+    }
+
+    /// A fake laptop with Wi-Fi on and Bluetooth off: nothing here reaches a radio or systemd.
+    fn fake_laptop(root: &std::path::Path, ssh: bool) -> Arc<airplane::Airplane> {
+        let put = |path: &str, content: &str| {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        };
+        for (index, kind, name, soft) in [(0, "bluetooth", "hci9", "1"), (1, "wlan", "phy9", "0")] {
+            for (file, content) in [("type", kind), ("name", name), ("soft", soft), ("hard", "0")] {
+                put(&format!("sys/class/rfkill/rfkill{index}/{file}"), content);
+            }
+        }
+        put("proc/net/tcp", "header\n");
+        put("proc/uptime", "1000.00 1.00\n");
+        put("dev/rfkill", "");
+        Arc::new(airplane::Airplane {
+            sys: root.join("sys"),
+            proc: root.join("proc"),
+            device: Box::new(airplane::FakeRfkill { device: root.join("dev/rfkill"), sys: root.join("sys") }),
+            state: root.join("state"),
+            ssh,
+            timer: Box::new(airplane::FileTimer(root.join("timer"))),
+        })
+    }
+
+    fn found<W: IsA<gtk::Widget>>(root: &gtk::Widget) -> Option<W> {
+        root.clone().downcast::<W>().ok().or_else(|| {
+            std::iter::successors(root.first_child(), |child| child.next_sibling())
+                .find_map(|child| found(&child))
+        })
+    }
+
+    fn settle() {
+        while gtk::glib::MainContext::default().iteration(false) {}
+    }
+
+    /// Runs the main loop until `done`: what switches radios works on a thread of its own.
+    fn wait_for(done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "it never happened");
+            settle();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        settle();
+    }
+
+    /// The button under `root` that shows `label`.
+    fn button(root: &gtk::Widget, label: &str) -> gtk::Button {
+        fn find(widget: gtk::Widget, label: &str) -> Option<gtk::Button> {
+            widget
+                .clone()
+                .downcast::<gtk::Button>()
+                .ok()
+                .filter(|button| button.label().as_deref() == Some(label))
+                .or_else(|| {
+                    std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                        .find_map(|child| find(child, label))
+                })
+        }
+        find(root.clone(), label).unwrap_or_else(|| panic!("no button says {label}"))
+    }
+
+    /// A laptop whose revert takes until the test lets it go, as systemd may.
+    struct SlowTimer(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl airplane::Timer for SlowTimer {
+        fn arm(&self, _: &str, _: u64) -> std::io::Result<()> {
+            let _ = self.0.lock().unwrap().recv_timeout(std::time::Duration::from_secs(3));
+            Ok(())
+        }
+
+        fn disarm(&self, _: &str) {}
+    }
+
+    /// A laptop the revert isn't set up on.
+    struct NotSetUp;
+
+    impl airplane::Timer for NotSetUp {
+        fn arm(&self, _: &str, _: u64) -> std::io::Result<()> {
+            Err(std::io::Error::other("Run: systemctl --user enable autark-airplane.service"))
+        }
+
+        fn disarm(&self, _: &str) {}
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn airplane_mode_that_cannot_be_reverted_says_what_to_run() {
+        gtk::init().expect("a display");
+        let dir = tempfile::tempdir().unwrap();
+        let mut air = fake_laptop(dir.path(), false);
+        Arc::get_mut(&mut air).unwrap().timer = Box::new(NotSetUp);
+        let status = gtk::Label::new(None);
+        status.set_visible(false);
+        let section = airplane_section(air, &status).expect("there are radios");
+        let switch: gtk::Switch = found(section.upcast_ref()).expect("a switch");
+        wait_for(|| switch.is_sensitive());
+        switch.set_active(true);
+        settle();
+        let (_, ok, _) = privileged::take_question().expect("a question");
+        ok.emit_clicked();
+        wait_for(|| status.is_visible() && switch.is_sensitive());
+        assert!(status.label().contains("systemctl --user enable"), "{}", status.label());
+        // It ends with the command to copy, with nothing after it.
+        assert!(status.label().starts_with("Couldn't"), "{}", status.label());
+        assert!(status.label().ends_with("enable autark-airplane.service"), "{}", status.label());
+        assert!(!switch.is_active());
+        assert_eq!(std::fs::read(dir.path().join("dev/rfkill")).unwrap().len(), 0);
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn airplane_mode_asks_first_and_can_be_kept() {
+        gtk::init().expect("a display");
+        let dir = tempfile::tempdir().unwrap();
+        let air = fake_laptop(dir.path(), true);
+        let status = gtk::Label::new(None);
+        status.set_visible(false);
+        let section = airplane_section(air.clone(), &status).expect("there are radios");
+        let switch: gtk::Switch = found(section.upcast_ref()).expect("a switch");
+        let keep: gtk::Button = found(section.upcast_ref()).expect("the keep button");
+        let written = || std::fs::read(dir.path().join("dev/rfkill")).unwrap().len();
+        wait_for(|| switch.is_sensitive());
+        assert!(!switch.is_active() && !keep.get_visible());
+
+        // Asked first, with what drops and why it matters; Cancel changes nothing.
+        switch.set_active(true);
+        settle();
+        let (title, _, cancel) = privileged::take_question().expect("a question");
+        assert!(title.contains("airplane mode"), "{title}");
+        assert!(!switch.is_active(), "not on until confirmed");
+        cancel.emit_clicked();
+        assert_eq!(written(), 0);
+        assert!(!dir.path().join("timer").exists());
+
+        switch.set_active(true);
+        settle();
+        let (_, ok, _) = privileged::take_question().expect("a question");
+        ok.emit_clicked();
+        wait_for(|| switch.is_sensitive() && keep.get_visible());
+        assert!(!status.is_visible(), "{}", status.label());
+        assert_eq!(written(), 16, "both radios blocked");
+        assert!(switch.is_active() && keep.get_visible());
+        assert_eq!(air.status().unwrap().trial_left, Some(airplane::TRIAL_SECONDS));
+        assert!(privileged::take_question().is_none());
+
+        keep.emit_clicked();
+        wait_for(|| keep.is_sensitive() && !keep.get_visible());
+        assert!(switch.is_active());
+        assert_eq!(air.status().unwrap().trial_left, None);
+
+        switch.set_active(false);
+        wait_for(|| switch.is_sensitive() && !air.status().unwrap().on);
+        assert!(!switch.is_active());
+        assert!(!air.status().unwrap().on);
+        assert!(privileged::take_question().is_none(), "turning it off asks nothing");
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn airplane_mode_does_not_hold_the_main_loop() {
+        gtk::init().expect("a display");
+        let dir = tempfile::tempdir().unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut air = fake_laptop(dir.path(), false);
+        Arc::get_mut(&mut air).unwrap().timer = Box::new(SlowTimer(std::sync::Mutex::new(held)));
+        let status = gtk::Label::new(None);
+        status.set_visible(false);
+        let section = airplane_section(air, &status).expect("there are radios");
+        let switch: gtk::Switch = found(section.upcast_ref()).expect("a switch");
+        let keep = button(section.upcast_ref(), "Keep on");
+        wait_for(|| switch.is_sensitive());
+        switch.set_active(true);
+        settle();
+        let (_, ok, _) = privileged::take_question().expect("a question");
+        ok.emit_clicked();
+        settle();
+        assert!(!switch.is_sensitive() && !keep.is_sensitive(), "no second go while this one runs");
+        release.send(()).unwrap();
+        wait_for(|| switch.is_sensitive() && keep.is_sensitive());
+        assert!(switch.is_active() && keep.get_visible());
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn airplane_mode_names_what_it_waits_for_and_what_is_on() {
+        gtk::init().expect("a display");
+        let dir = tempfile::tempdir().unwrap();
+        let air = fake_laptop(dir.path(), false);
+        let status = gtk::Label::new(None);
+        status.set_visible(false);
+        let shows = |root: &gtk::Box, text: &str| {
+            fn labels(widget: gtk::Widget, out: &mut String) {
+                if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+                    *out += &label.label();
+                }
+                let mut child = widget.first_child();
+                while let Some(it) = child {
+                    child = it.next_sibling();
+                    labels(it, out);
+                }
+            }
+            let mut out = String::new();
+            labels(root.clone().upcast(), &mut out);
+            out.contains(text)
+        };
+
+        air.on(false).unwrap();
+        air.keep().unwrap();
+        std::fs::write(dir.path().join("sys/class/rfkill/rfkill1/soft"), "0").unwrap();
+        let section = airplane_section(air.clone(), &status).expect("there are radios");
+        assert!(shows(&section, "still switched on: Wi-Fi (phy9)"));
+        assert!(!button(section.upcast_ref(), "Stop waiting").get_visible());
+
+        // Wi-Fi is gone when airplane mode ends: the row says it is waited for, and says it once.
+        let switch: gtk::Switch = found(section.upcast_ref()).expect("a switch");
+        wait_for(|| switch.is_sensitive() && switch.is_active());
+        std::fs::remove_dir_all(dir.path().join("sys/class/rfkill/rfkill1")).unwrap();
+        switch.set_active(false);
+        wait_for(|| switch.is_sensitive() && !air.status().unwrap().on);
+        assert!(shows(&section, "switch back on: Wi-Fi (phy9)"));
+        assert!(!status.is_visible(), "{}", status.label());
+        let section = airplane_section(air.clone(), &status).expect("one is waited for");
+        let stop = button(section.upcast_ref(), "Stop waiting");
+        wait_for(|| stop.is_sensitive());
+        assert!(shows(&section, "switch back on: Wi-Fi (phy9)"));
+        // The row says it already: the pane's error line does not repeat it.
+        assert!(!status.is_visible(), "{}", status.label());
+        assert!(stop.get_visible());
+        stop.emit_clicked();
+        wait_for(|| stop.is_sensitive() && !stop.get_visible());
+        assert!(air.status().unwrap().pending.is_empty());
     }
 }

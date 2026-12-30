@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/autark-accounts",
     "crates/autark-agentd",
+    "crates/autark-airplane",
     "crates/autark-archive",
     "crates/autark-bar",
     "crates/autark-bench",

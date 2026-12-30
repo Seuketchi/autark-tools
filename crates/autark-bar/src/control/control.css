@@ -115,17 +115,21 @@ popover.panel.control-center separator {
   opacity: 1;
 }
 
-/* The VPN tile's line for what went wrong, and the page that asks for its code or login. */
-popover.panel.control-center .control-vpn-note {
+/* The VPN tile's line for what went wrong, and the page that asks for its code or login. Airplane mode's line under
+   the tiles, and the page that asks before the radios go off, look the same. */
+popover.panel.control-center .control-vpn-note,
+popover.panel.control-center .control-airplane-line {
   padding: 0 4px;
   font-size: 12px;
 }
 
-popover.panel.control-center .control-vpn-prompt {
+popover.panel.control-center .control-vpn-prompt,
+popover.panel.control-center .control-airplane-page {
   padding: 0 4px 4px;
 }
 
-popover.panel.control-center button.control-vpn-cancel {
+popover.panel.control-center button.control-vpn-cancel,
+popover.panel.control-center button.control-airplane-button {
   border: none;
   background-image: none;
   box-shadow: none;
@@ -256,16 +260,19 @@ popover.panel.control-center:not(.frost) .join {
   color: #000000;
 }
 
-popover.panel.control-center:not(.frost) .control-vpn-note {
+popover.panel.control-center:not(.frost) .control-vpn-note,
+popover.panel.control-center:not(.frost) .control-airplane-line {
   color: rgba(255, 255, 255, 0.75);
 }
 
-popover.panel.control-center:not(.frost) button.control-vpn-cancel {
+popover.panel.control-center:not(.frost) button.control-vpn-cancel,
+popover.panel.control-center:not(.frost) button.control-airplane-button {
   background-color: rgba(255, 255, 255, 0.1);
   color: #ffffff;
 }
 
-popover.panel.control-center:not(.frost) button.control-vpn-cancel:hover {
+popover.panel.control-center:not(.frost) button.control-vpn-cancel:hover,
+popover.panel.control-center:not(.frost) button.control-airplane-button:hover {
   background-color: rgba(255, 255, 255, 0.16);
 }
 
@@ -273,14 +280,16 @@ popover.panel.control-center:not(.frost) button.control-vpn-cancel:hover {
    so words on it still read, and a hover is opaque. */
 popover.panel.control-center.frost button.control-tile,
 popover.panel.control-center.frost button.control-link,
-popover.panel.control-center.frost button.control-vpn-cancel {
+popover.panel.control-center.frost button.control-vpn-cancel,
+popover.panel.control-center.frost button.control-airplane-button {
   background-color: @card_on_glass;
   color: @text;
 }
 
 popover.panel.control-center.frost button.control-tile:hover,
 popover.panel.control-center.frost button.control-link:hover,
-popover.panel.control-center.frost button.control-vpn-cancel:hover {
+popover.panel.control-center.frost button.control-vpn-cancel:hover,
+popover.panel.control-center.frost button.control-airplane-button:hover {
   background-color: @control_hover;
 }
 
@@ -293,7 +302,8 @@ popover.panel.control-center.frost .control-caption,
 popover.panel.control-center.frost .control-name,
 popover.panel.control-center.frost .control-sub,
 popover.panel.control-center.frost .control-level-icon,
-popover.panel.control-center.frost .control-vpn-note {
+popover.panel.control-center.frost .control-vpn-note,
+popover.panel.control-center.frost .control-airplane-line {
   color: @text;
 }
 

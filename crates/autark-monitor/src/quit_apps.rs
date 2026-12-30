@@ -5,14 +5,15 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use autark_common::stats::App;
+use autark_common::stats::{App, is_launched_app};
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 
-use crate::force_quit::{kill, quittable};
+use crate::force_quit::{cgroup_of, kill, quittable};
 use crate::wayfire::{self, Window};
 use crate::window::{app_icon, patch};
 
@@ -106,9 +107,20 @@ pub fn run(plan: &Plan) -> Vec<String> {
     problems
 }
 
+/// What a process that is left alone gets back.
+const NOT_ENDED: &str = "not a process to end";
+
 fn terminate(pid: u32) -> Result<(), String> {
-    if pid <= 1 || pid == std::process::id() {
-        return Err("not a process to end".to_owned());
+    terminate_in(Path::new("/proc"), pid)
+}
+
+/// SIGTERM, to a process that is in a launched app now: a pid may have moved or been taken since the plan was made.
+fn terminate_in(root: &Path, pid: u32) -> Result<(), String> {
+    if pid <= 1
+        || pid == std::process::id()
+        || !cgroup_of(root, pid).is_some_and(|cgroup| is_launched_app(&cgroup))
+    {
+        return Err(NOT_ENDED.to_owned());
     }
     let status = std::process::Command::new("kill")
         .arg("-TERM")
@@ -478,6 +490,26 @@ mod tests {
         assert_eq!(state(None), State::Idle);
         assert_eq!(state(Some(Duration::from_secs(1))), State::Closing);
         assert_eq!(state(Some(Duration::from_secs(8))), State::Stuck);
+    }
+
+    #[test]
+    fn only_a_process_that_is_in_a_launched_app_at_the_time_is_ended() {
+        const USER: &str = "/user.slice/user-1000.slice/user@1000.service";
+        let cgroups = [
+            format!("{USER}/app.slice/autark-bar.service"),
+            format!("{USER}/app.slice/app-autark-autark\\x2dwallpaper-0a1b2c3d.scope"),
+            "/user.slice/user-1000.slice/session-1.scope".to_owned(),
+            format!("{USER}/app.slice/app-autark-firefox-e220ffcf.scope"),
+        ];
+        let cgroups: Vec<&str> = cgroups.iter().map(String::as_str).collect();
+        let (root, pids) = crate::force_quit::processes_in("ended", &cgroups);
+        // One with no cgroup to read is left too.
+        for pid in [pids[0], pids[1], pids[2], 9_100_000] {
+            assert_eq!(terminate_in(&root, pid), Err(NOT_ENDED.to_owned()), "{pid}");
+        }
+        // The launched app's is sent on to `kill`, which finds no such process.
+        assert_ne!(terminate_in(&root, pids[3]), Err(NOT_ENDED.to_owned()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

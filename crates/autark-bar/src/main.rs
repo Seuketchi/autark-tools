@@ -1,6 +1,7 @@
 //! Top bar: app menu, clock, battery, the Control Center (which holds Wi-Fi and sound), notification centre button,
-//! and a Recording item while the screen is being recorded. The island (a small overlay under the bar) is in `island/`;
-//! `autark-bar --island-only` runs it alone, which is how it is tried out without a second bar.
+//! a plane while airplane mode is on, and a Recording item while the screen is being recorded. The island (a small
+//! overlay under the bar) is in `island/`; `autark-bar --island-only` runs it alone, which is how it is tried out
+//! without a second bar.
 
 mod app_name;
 mod battery;
@@ -151,6 +152,7 @@ fn bar(
     let end = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     end.append(&recording::view(&sources.recording));
     end.append(&mpris::view(&mpris::hub()));
+    end.append(&control::airplane_glyph());
     end.append(&control::vpn_lock());
     end.append(&battery::view(&sources.battery, &sources.battery_percent));
     end.append(&control::view(&sources.wifi, &sources.volume));
