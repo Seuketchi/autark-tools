@@ -75,14 +75,32 @@ impl Accounts {
         model::save_to(&self.file, file)
     }
 
-    /// Adds `account` to the file as it is now, which may have been edited while the keyring asked for its password.
-    /// The caller holds `writing`.
-    fn add(&self, account: Account) -> Result<(), String> {
+    /// Files the secret of a new account, if it has one (its kind, the item's label and the secret), then adds the
+    /// account to the file as it is now, which may have been edited while the keyring asked for its password. If its id
+    /// was taken meanwhile the secret is removed again, unless one of that kind was filed there before. The caller
+    /// holds `writing`.
+    async fn add(
+        &self,
+        connection: &zbus::Connection,
+        account: Account,
+        secret: Option<(&str, &str, &str)>,
+    ) -> Result<(), String> {
+        let id = account.id.clone();
+        let mut new = None;
+        if let Some((kind, label, secret)) = secret {
+            let before = secrets::filed(connection, &id, kind).await?;
+            secrets::store(connection, &id, kind, label, secret).await?;
+            new = (!before).then_some(kind);
+        }
         let mut file = self.read()?;
-        if file.account.iter().any(|held| held.id == account.id) {
+        if file.account.iter().any(|held| held.id == id) {
+            if let Some(kind) = new
+                && let Err(err) = secrets::remove_kind(connection, &id, kind).await
+            {
+                eprintln!("accounts: {id}: {err}");
+            }
             return Err(format!(
-                "“{}” was added to accounts.toml meanwhile: try again",
-                account.id
+                "“{id}” was added to accounts.toml meanwhile: try again"
             ));
         }
         file.account.push(account);
@@ -224,16 +242,10 @@ impl Accounts {
         }
         let mut account = model::preset(provider, email)?;
         account.id = model::make_id(&file, provider, email);
-        secrets::store(
-            connection,
-            &account.id,
-            "refresh_token",
-            &format!("{email} (Autark)"),
-            refresh,
-        )
-        .await?;
         let id = account.id.clone();
-        self.add(account)?;
+        let label = format!("{email} (Autark)");
+        self.add(connection, account, Some(("refresh_token", &label, refresh)))
+            .await?;
         self.keep(&id, access);
         say_changed(emitter).await;
         Ok(id)
@@ -383,17 +395,11 @@ impl Accounts {
         }
         let _writing = self.writing.lock().await;
         account.id = model::make_id(&self.read().map_err(failed)?, &provider, &email);
-        secrets::store(
-            connection,
-            &account.id,
-            "password",
-            &format!("{email} (Autark)"),
-            &password,
-        )
-        .await
-        .map_err(failed)?;
         let id = account.id.clone();
-        self.add(account).map_err(failed)?;
+        let label = format!("{email} (Autark)");
+        self.add(connection, account, Some(("password", &label, &password)))
+            .await
+            .map_err(failed)?;
         say_changed(&emitter).await;
         Ok(id)
     }
@@ -410,14 +416,10 @@ impl Accounts {
         let mut account = model::manor(&address, token.is_some()).map_err(failed)?;
         let _writing = self.writing.lock().await;
         account.id = model::make_id(&self.read().map_err(failed)?, model::MANOR, &account.name);
-        if let Some(token) = token {
-            let label = format!("{} (Autark)", account.name);
-            secrets::store(connection, &account.id, "token", &label, token)
-                .await
-                .map_err(failed)?;
-        }
         let id = account.id.clone();
-        self.add(account).map_err(failed)?;
+        let label = format!("{} (Autark)", account.name);
+        let secret = token.map(|token| ("token", label.as_str(), token));
+        self.add(connection, account, secret).await.map_err(failed)?;
         say_changed(&emitter).await;
         Ok(id)
     }
@@ -584,6 +586,7 @@ mod tests {
     /// temporary folder, a private bus with no service folders (so no real keyring can be started on it) and a token
     /// page on this computer.
     mod sign_in {
+        use std::collections::BTreeMap;
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
         use std::process::{Child, Command, Stdio};
@@ -592,13 +595,12 @@ mod tests {
 
         use futures_util::StreamExt;
         use futures_util::future::{Either, select};
-        use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+        use zbus::{ObjectServer, OwnedObjectPath, OwnedVariant, Variant};
 
         use super::*;
         use crate::client::{AccountsChangedStream, AccountsProxy};
 
         const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
-        const ITEM: &str = "/org/freedesktop/secrets/collection/login/1";
         const EXPIRED: (u16, &str) = (
             400,
             r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#,
@@ -612,15 +614,30 @@ mod tests {
             OwnedObjectPath::try_from(path.to_owned()).unwrap()
         }
 
-        struct Service;
+        /// What the stand-in keyring has filed: each item's attributes, by its path.
+        type Filed = Arc<Mutex<BTreeMap<String, HashMap<String, String>>>>;
+
+        /// Where the item with these attributes is: one for an account and a kind.
+        fn item_of(attributes: &HashMap<String, String>) -> String {
+            let account = attributes["account"].replace('-', "_");
+            format!("{COLLECTION}/{account}_{}", attributes["kind"])
+        }
+
+        struct Service(Filed);
 
         #[zbus::interface(name = "org.freedesktop.Secret.Service")]
         impl Service {
             fn search_items(
                 &self,
-                _attributes: HashMap<String, String>,
+                wanted: HashMap<String, String>,
             ) -> (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) {
-                (vec![at(ITEM)], vec![])
+                let filed = self.0.lock().unwrap();
+                let found = filed
+                    .iter()
+                    .filter(|(_, has)| wanted.iter().all(|(k, v)| has.get(k) == Some(v)))
+                    .map(|(item, _)| at(item))
+                    .collect();
+                (found, vec![])
             }
 
             fn open_session(
@@ -646,7 +663,7 @@ mod tests {
             }
         }
 
-        struct Item(Kept);
+        struct Item(Kept, Filed, String);
 
         #[zbus::interface(name = "org.freedesktop.Secret.Item")]
         impl Item {
@@ -657,18 +674,24 @@ mod tests {
                 let token = self.0.lock().unwrap().clone().into_bytes();
                 (session, vec![], token, "text/plain".to_owned())
             }
+
+            fn delete(&self) -> OwnedObjectPath {
+                self.1.lock().unwrap().remove(&self.2);
+                at("/")
+            }
         }
 
         /// What is typed into the accounts file while the keyring asks for its password.
         type Typing = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
-        struct Collection(Kept, Typing);
+        struct Collection(Kept, Typing, Filed);
 
         #[zbus::interface(name = "org.freedesktop.Secret.Collection")]
         impl Collection {
-            fn create_item(
+            async fn create_item(
                 &self,
-                _properties: HashMap<String, OwnedVariant>,
+                #[zbus(object_server)] server: &ObjectServer,
+                mut properties: HashMap<String, OwnedVariant>,
                 secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
                 _replace: bool,
             ) -> (OwnedObjectPath, OwnedObjectPath) {
@@ -676,7 +699,15 @@ mod tests {
                     typed();
                 }
                 *self.0.lock().unwrap() = String::from_utf8(secret.2).unwrap();
-                (at(ITEM), at("/"))
+                let attributes = properties
+                    .remove("org.freedesktop.Secret.Item.Attributes")
+                    .unwrap();
+                let attributes = HashMap::<String, String>::try_from(attributes).unwrap();
+                let item = item_of(&attributes);
+                self.2.lock().unwrap().insert(item.clone(), attributes);
+                let served = Item(self.0.clone(), self.2.clone(), item.clone());
+                server.at(item.as_str(), served).await.unwrap();
+                (at(&item), at("/"))
             }
         }
 
@@ -738,6 +769,7 @@ mod tests {
             changes: AccountsChangedStream,
             kept: Kept,
             typing: Typing,
+            filed: Filed,
             page: Page,
             provider: &'static oauth::Provider,
             folder: PathBuf,
@@ -792,11 +824,25 @@ mod tests {
 
                 let kept: Kept = Arc::new(Mutex::new("r0".to_owned()));
                 let typing = Typing::default();
+                let filed = Filed::default();
+                let token = HashMap::from(
+                    [
+                        ("application", "autark-accounts"),
+                        ("account", "ada"),
+                        ("kind", "refresh_token"),
+                    ]
+                    .map(|(k, v)| (k.to_owned(), v.to_owned())),
+                );
+                let item = item_of(&token);
+                filed.lock().unwrap().insert(item.clone(), token);
                 let keyring = builder()
                     .name("org.freedesktop.secrets")
-                    .serve_at("/org/freedesktop/secrets", Service)
-                    .serve_at(COLLECTION, Collection(kept.clone(), typing.clone()))
-                    .serve_at(ITEM, Item(kept.clone()))
+                    .serve_at("/org/freedesktop/secrets", Service(filed.clone()))
+                    .serve_at(
+                        COLLECTION,
+                        Collection(kept.clone(), typing.clone(), filed.clone()),
+                    )
+                    .serve_at(item.as_str(), Item(kept.clone(), filed.clone(), item.clone()))
                     .build()
                     .await
                     .unwrap();
@@ -836,6 +882,7 @@ mod tests {
                     changes,
                     kept,
                     typing,
+                    filed,
                     page,
                     provider,
                     folder,
@@ -899,6 +946,16 @@ mod tests {
                         "refresh",
                     )
                     .await
+            }
+
+            /// The kinds of secret the keyring holds for `id`.
+            fn filed(&self, id: &str) -> Vec<String> {
+                let filed = self.filed.lock().unwrap();
+                filed
+                    .values()
+                    .filter(|has| has["account"] == id)
+                    .map(|has| has["kind"].clone())
+                    .collect()
             }
 
             fn ids(&self) -> Vec<String> {
@@ -1005,7 +1062,9 @@ mod tests {
 
                 world.type_meanwhile(|file| file.account.retain(|account| account.id != "ada"));
                 let bob = world.sign_in_as_bob().await.unwrap();
-                assert_eq!(world.ids(), [fastmail.clone(), bob]);
+                assert_eq!(world.ids(), [fastmail.clone(), bob.clone()]);
+                assert_eq!(world.filed(&fastmail), ["password"]);
+                assert_eq!(world.filed(&bob), ["refresh_token"]);
             });
         }
 
@@ -1036,7 +1095,42 @@ mod tests {
                     assert_eq!(held.len(), 1);
                     assert_eq!(held[0].email, "typed@fastmail.com");
                     assert_eq!(world.accounts.cached(&id), None);
+                    assert!(world.filed(&id).is_empty(), "{:?}", world.filed(&id));
                     assert!(!world.told().await);
+                }
+                assert_eq!(world.filed("ada"), ["refresh_token"]);
+            });
+        }
+
+        #[test]
+        fn a_secret_that_was_under_the_id_before_is_not_removed() {
+            async_io::block_on(async {
+                let Some(world) = World::start().await else {
+                    return;
+                };
+                for (provider, email, kind) in [
+                    ("fastmail", "ada@fastmail.com", "password"),
+                    ("google", "bob@gmail.com", "refresh_token"),
+                    (model::MANOR, "wall.example.org", "token"),
+                ] {
+                    // One of the kind that is stored (which storing replaces) and one of another kind.
+                    let other = if kind == "token" { "password" } else { "token" };
+                    for (before, left) in [(kind, vec![kind]), (other, vec![other])] {
+                        let id = model::make_id(&world.accounts.load(), provider, email);
+                        secrets::store(&world.connection, &id, before, "old", "old")
+                            .await
+                            .unwrap();
+                        let mut typed = model::preset("fastmail", "typed@fastmail.com").unwrap();
+                        typed.id = id.clone();
+                        world.type_meanwhile(|file| file.account.push(typed));
+                        match provider {
+                            "fastmail" => world.add_fastmail().await,
+                            model::MANOR => world.add_wall().await,
+                            _ => world.sign_in_as_bob().await,
+                        }
+                        .unwrap_err();
+                        assert_eq!(world.filed(&id), left, "{provider}, {before} before");
+                    }
                 }
             });
         }
