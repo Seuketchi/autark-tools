@@ -212,22 +212,58 @@ async fn unlock_default(
     Ok(collection)
 }
 
+/// Whether anything is filed for `account` as `kind`. A locked item counts, and is left locked.
+pub async fn filed(
+    connection: &zbus::Connection,
+    account: &str,
+    kind: &str,
+) -> Result<bool, String> {
+    async {
+        let service = proxy(
+            connection,
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service",
+        )
+        .await?;
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = service
+            .call("SearchItems", &(attributes(account, kind),))
+            .await?;
+        Ok(!unlocked.is_empty() || !locked.is_empty())
+    }
+    .await
+    .map_err(|err: zbus::Error| format!("the keyring: {err}"))
+}
+
 /// Forgets what is filed for `account` (every kind), if anything is. A locked keyring is asked to unlock first.
 /// An error (no keyring service, or a prompt dismissed) means the secret may still be there.
 pub async fn remove(connection: &zbus::Connection, account: &str) -> Result<(), String> {
-    remove_inner(connection, account)
+    let every = HashMap::from([("application", "autark-accounts"), ("account", account)]);
+    remove_inner(connection, every)
         .await
         .map_err(|err| format!("the keyring: {err}"))
 }
 
-async fn remove_inner(connection: &zbus::Connection, account: &str) -> zbus::Result<()> {
+/// Like [`remove`], but only what is filed as `kind`.
+pub async fn remove_kind(
+    connection: &zbus::Connection,
+    account: &str,
+    kind: &str,
+) -> Result<(), String> {
+    remove_inner(connection, attributes(account, kind))
+        .await
+        .map_err(|err| format!("the keyring: {err}"))
+}
+
+async fn remove_inner(
+    connection: &zbus::Connection,
+    attributes: HashMap<&str, &str>,
+) -> zbus::Result<()> {
     let service = proxy(
         connection,
         "/org/freedesktop/secrets",
         "org.freedesktop.Secret.Service",
     )
     .await?;
-    let attributes = HashMap::from([("application", "autark-accounts"), ("account", account)]);
     let search = async || -> zbus::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
         service.call("SearchItems", &(&attributes,)).await
     };
@@ -443,6 +479,21 @@ mod tests {
             let secret = read_or_unlock(&client, "ada", "password").await;
             assert_eq!(secret.as_deref(), Ok("hunter2"));
             assert_eq!(unlocks.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn a_locked_secret_counts_as_filed_and_is_not_unlocked_to_say_so() {
+        let Some(bus) = PrivateBus::start() else {
+            eprintln!("skipped: no dbus-daemon to run a private bus");
+            return;
+        };
+        async_io::block_on(async {
+            let unlocked = Arc::new(AtomicBool::new(false));
+            let unlocks = Arc::new(AtomicUsize::new(0));
+            let (client, _server) = fake_keyring(&bus, unlocked.clone(), unlocks.clone()).await;
+            assert_eq!(filed(&client, "ada", "password").await, Ok(true));
+            assert_eq!(unlocks.load(Ordering::SeqCst), 0);
         });
     }
 
