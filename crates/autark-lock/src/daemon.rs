@@ -22,6 +22,8 @@ const HINT_WAIT: Duration = Duration::from_secs(1);
 const LOGIND_WAIT: Duration = Duration::from_secs(2);
 /// How long after logind gave no answer it is asked again.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
+/// How often it is said that logind still gives no answer.
+const SAY_AGAIN: Duration = Duration::from_secs(60);
 /// How long the notification service may take over a warning. Nothing waits for it; this only keeps them from piling up.
 const WARN_WAIT: Duration = Duration::from_secs(60);
 /// How long after a lock screen that did not come up at the start, or that crashed and could not be started again, the
@@ -332,6 +334,23 @@ impl Logind {
     }
 }
 
+/// When something that stays so was last said.
+#[derive(Default)]
+struct Seldom(Option<std::time::Instant>);
+
+impl Seldom {
+    /// Whether to say it now: the first time, and then once in `SAY_AGAIN` at most. Notes that it was said.
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        let due = self
+            .0
+            .is_none_or(|last| now.duration_since(last) >= SAY_AGAIN);
+        if due {
+            self.0 = Some(now);
+        }
+        due
+    }
+}
+
 /// Whether `error` says that the connection to the bus is gone, and not only that logind didn't answer.
 fn closed(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::InputOutput(_)) && !timed_out(error)
@@ -382,6 +401,7 @@ async fn ask_behind_lock<'a>(
     }
     let mut retry = Retry::new(pace.ask).up_to(pace.retry * SLOWEST);
     let mut ask = timer(pace.ask);
+    let mut said_nothing = Seldom::default();
     loop {
         retry.settle(screen);
         if !locked && retry.due.is_terminated() {
@@ -391,7 +411,11 @@ async fn ask_behind_lock<'a>(
             () = &mut ask => {
                 match reach(bus, &mut connection).await {
                     Ok(logind) => return (logind, locked),
-                    Err(error) => eprintln!("lock: still nothing from logind: {error}"),
+                    Err(error) => {
+                        if said_nothing.due(std::time::Instant::now()) {
+                            eprintln!("lock: still nothing from logind: {error}");
+                        }
+                    }
                 }
                 ask = timer(pace.ask);
             }
@@ -2008,6 +2032,17 @@ pub mod tests {
                 assert_eq!(logind.told(), [true, false, true, false, false]);
             },
         );
+    }
+
+    #[test]
+    fn nothing_from_logind_is_said_once_and_then_at_most_once_a_minute() {
+        let start = std::time::Instant::now();
+        let mut said = Seldom::default();
+        let told: Vec<u64> = (0..200)
+            .step_by(5)
+            .filter(|at| said.due(start + Duration::from_secs(*at)))
+            .collect();
+        assert_eq!(told, [0, 60, 120, 180]);
     }
 
     #[test]
