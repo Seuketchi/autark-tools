@@ -594,8 +594,10 @@ struct Retry {
     every: Duration,
     /// What the waits grow to.
     longest: Duration,
-    /// How many tries were set since the last lock request or wake-up.
+    /// How many tries were set since the last lock request, wake-up or lock screen that held.
     tries: u32,
+    /// The run of the lock screen that holds the screen, and since when.
+    holding: Option<(u64, std::time::Instant)>,
     /// Never ready while there is nothing to try.
     due: Timer,
 }
@@ -606,6 +608,7 @@ impl Retry {
             every,
             longest: every * SLOWEST,
             tries: 0,
+            holding: None,
             due: Timer::terminated(),
         }
     }
@@ -639,9 +642,19 @@ impl Retry {
 
     /// Goes by how the screen is now; called after everything that may have changed it. Drops the try once a lock screen
     /// is up and has locked, whoever asked for it: after that the person may unlock. Sets one if the screen is locked
-    /// with nowhere to type.
+    /// with nowhere to type. One that held for twice the short wait had come up: the tries before it no longer count.
     fn settle(&mut self, screen: &Screen) {
-        if screen.holds() {
+        let up = screen.holds().then(|| screen.run());
+        if let Some((run, since)) = self.holding
+            && up != Some(run)
+        {
+            if since.elapsed() >= self.longest * 2 / SLOWEST {
+                self.tries = 0;
+            }
+            self.holding = None;
+        }
+        if let Some(run) = up {
+            self.holding.get_or_insert((run, std::time::Instant::now()));
             self.due = Timer::terminated();
         } else if screen.stranded() && self.due.is_terminated() {
             self.later();
@@ -2043,6 +2056,45 @@ pub mod tests {
             .filter(|at| said.due(start + Duration::from_secs(*at)))
             .collect();
         assert_eq!(told, [0, 60, 120, 180]);
+    }
+
+    #[test]
+    fn a_lock_screen_that_held_for_a_while_is_tried_soon_again_and_one_that_did_not_is_not() {
+        let every = Duration::from_millis(100);
+        // How long it holds, whether the next one is up before anyone looks, and whether it counts as having come up.
+        for (held, at_once, counts) in [
+            ("sleep 0.5", false, true),
+            ("sleep 0.5", true, true),
+            ("true", false, false),
+        ] {
+            let name = format!("held-{at_once}-{counts}");
+            let (script, runs) = first_then(
+                &name,
+                1,
+                &format!("echo locked; {held}"),
+                "echo locked; sleep 0.05",
+            );
+            with_logind(&script, async |_, screen, hint| {
+                let mut retry = Retry::new(every);
+                // A crash loop behind it: the wait is as long as it gets.
+                for _ in 0..20 {
+                    retry.later();
+                }
+                assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                retry.settle(screen);
+                assert!(hear_out(screen, hint).await);
+                if at_once {
+                    assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
+                    retry.settle(screen);
+                    assert!(hear_out(screen, hint).await);
+                }
+                retry.settle(screen);
+                let set = std::time::Instant::now();
+                (&mut retry.due).await;
+                assert_eq!(set.elapsed() < every * 5, counts, "{held} {at_once}");
+            });
+            std::fs::remove_file(&runs).unwrap();
+        }
     }
 
     #[test]

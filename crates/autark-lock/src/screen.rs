@@ -112,6 +112,11 @@ impl Screen {
         self.locked
     }
 
+    /// The number of the run that is up, or was last.
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
     /// Whether a run is up that has locked the screen and not unlocked it, so there is a place to type.
     pub fn holds(&self) -> bool {
         self.up && self.said_locked && !self.unlocked
