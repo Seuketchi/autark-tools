@@ -208,9 +208,16 @@ ok "a tampered package is refused"
 # --- upgrade and remove ------------------------------------------------------------------------------------------
 pkg -y install htop >"$WORK/htop.log" 2>&1 || { tail -20 "$WORK/htop.log"; fail "install htop (its desktop file says Terminal=true)"; }
 as_me "$ROOT/usr/bin/htop" --version >/dev/null || fail "htop does not run"
+before=$(stat -c %i "$ARCH")
 pkg upgrade >"$WORK/upgrade.log" 2>&1 || { tail -30 "$WORK/upgrade.log"; fail "upgrade"; }
 grep -q 'full system upgrade' "$WORK/upgrade.log" || { cat "$WORK/upgrade.log"; fail "upgrade is not of the whole root"; }
 ok "upgrade brings the whole private root up to date"
+# Right after an install there is nothing outdated, unless Arch released something meanwhile.
+if grep -q 'there is nothing to do' "$WORK/upgrade.log"; then
+  [ "$(stat -c %i "$ARCH")" = "$before" ] || fail "an upgrade with nothing to do copied the private root"
+  ok "and copies nothing when nothing is outdated"
+fi
+[ ! -e "$ARCH-next" ] || fail "a copy of the private root was left behind"
 pkg remove htop >"$WORK/remove.log" 2>&1 || { tail -20 "$WORK/remove.log"; fail "remove htop"; }
 [ ! -e "$ROOT/usr/bin/htop" ] && [ ! -e "$ARCH/root/usr/bin/htop" ] || fail "htop is still there"
 [ -z "$(compgen -G "$ARCH/cache/htop-*")" ] || fail "htop's download stayed"

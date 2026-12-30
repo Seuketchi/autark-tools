@@ -148,7 +148,12 @@ fn reconcile(config: &Config, db: &Db, root: &Root, added: &[&str]) -> Result<()
 pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
     let root = Root::open(config, db)?;
     root.run(Net::On, &["pacman", "-Syuw", "--noconfirm"])?;
-    root.apply(&[&["pacman", "-Su", "--noconfirm"]])?;
+    // No copy for nothing. What it would do, not `-Qu`, which leaves out a package that replaces another. When pacman
+    // can't say, the upgrade goes ahead and shows why.
+    let todo = root.query(&["pacman", "-Su", "--noconfirm", "--print", "--print-format", "%n"])?;
+    if !todo.is_some_and(|names| names.trim().is_empty()) {
+        root.apply(&[&["pacman", "-Su", "--noconfirm"]])?;
+    }
     root.tidy()?;
     reconcile(config, db, &root, &[])
 }

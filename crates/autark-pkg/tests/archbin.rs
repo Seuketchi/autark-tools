@@ -238,7 +238,7 @@ esac
 [ "${cmd[0]}" = pacman ] || { echo "unknown command ${cmd[*]}" >&2; exit 1; }
 [ ! -e "$arch/db/db.lck" ] || { echo "error: unable to lock database" >&2; exit 1; }
 op=${cmd[1]} names=()
-for a in "${cmd[@]:2}"; do [[ $a == -* || $a == %f ]] || names+=("$a"); done
+for a in "${cmd[@]:2}"; do [[ $a == -* || $a == %[fn] ]] || names+=("$a"); done
 db=$arch/db/fake
 mkdir -p "$db"
 repo() { [ -d "$FAKE/repo/$1" ] || { echo "error: target not found: $1" >&2; exit 1; }; echo "$FAKE/repo/$1"; }
@@ -267,7 +267,15 @@ case $op in
   -Si) v=$(version "${names[0]}"); printf 'Repository      : extra\nName            : %s\nVersion         : %s\n' "${names[0]}" "$v" ;;
   -Syuw) for n in "${names[@]}" $(outdated); do download "$n"; done ;;
   -Sddp) file "${names[0]}" ;;
-  -Su) [ ! -e "$FAKE/slow" ] || { : >"$FAKE/applying"; sleep 2; }
+  -Su)
+    # Asked what it would do: a package that replaces a dropped one counts, though nothing is outdated.
+    if [[ " ${cmd[*]} " == *" --print "* ]]; then
+      [ ! -e "$FAKE/noprint" ] || { echo "error: failed to prepare transaction" >&2; exit 1; }
+      for n in $(installed); do [ ! -e "$FAKE/dropped/$n" ] || echo "$n-next"; done
+      outdated
+      exit 0
+    fi
+    [ ! -e "$FAKE/slow" ] || { : >"$FAKE/applying"; sleep 2; }
     for n in $(installed); do [ ! -e "$FAKE/dropped/$n" ] || take "$n"; done
     for n in $(outdated) "${names[@]}"; do unpack "$n"; done
     # What a program that was already inside the root, and anyone on the system, see while pacman is at work.
@@ -614,7 +622,8 @@ case $op in
   -Syuw) mkdir -p /tmp/p/usr/bin && echo jq >/tmp/p/usr/bin/jq && chmod 755 /tmp/p/usr/bin/jq
     bsdtar -cf $arch/cache/jq-1-1.pkg.tar -C /tmp/p usr ;;
   -Sddp) echo jq-1-1.pkg.tar ;;
-  -Su) bsdtar -xpf $arch/cache/jq-1-1.pkg.tar -C $arch/root
+  -Su) [[ " $* " != *" --print "* ]] || { echo jq; exit 0; }
+    bsdtar -xpf $arch/cache/jq-1-1.pkg.tar -C $arch/root
     echo 1-1 >"$arch/db/$name"
     cd $arch/root/usr/bin
     [ -e shut ] || { echo shut >shut && chmod 0 shut; }
@@ -743,6 +752,24 @@ fn upgrade_brings_the_whole_private_root_up_to_date_and_the_wrappers_with_it() {
     std::fs::remove_file(system.dir.join("log")).unwrap();
     system.ok(&["upgrade"]);
     assert!(system.log().contains("-Su"), "{}", system.log());
+}
+
+/// The copy takes the root's size again in disk space: none is made when there is nothing to change.
+#[test]
+fn an_upgrade_with_nothing_to_change_copies_nothing() {
+    let system = System::new("current");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    std::fs::remove_file(system.dir.join("log")).unwrap();
+    system.ok(&["upgrade"]);
+    let log = system.log();
+    assert!(log.contains("on ro pacman -Syuw --noconfirm\n"), "it looked: {log}");
+    assert!(!log.contains(" cp ") && !log.contains("pacman -Su --noconfirm\n"), "{log}");
+
+    // When pacman can't say, the upgrade goes ahead, and shows what is wrong.
+    put(&system.dir.join("noprint"), "", 0o644);
+    system.ok(&["upgrade"]);
+    assert!(system.log().contains("pacman -Su --noconfirm\n"), "{}", system.log());
 }
 
 /// A new keyring (Autark's archlinux-keyring) is taken into pacman's keys at the next change.
