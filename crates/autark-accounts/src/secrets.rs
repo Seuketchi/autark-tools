@@ -1,6 +1,7 @@
 //! The Secret Service keyring (oo7-daemon on Autark, GNOME Keyring elsewhere), spoken to directly over D-Bus
 //! in the "plain" algorithm, which only this user's processes can reach. Each secret is filed under
-//! `application = autark-accounts`, `account = <id>`, `kind = password` or `refresh_token`.
+//! `application = autark-accounts`, `account = <id>`, `kind = password`, `refresh_token`
+//! or `token` (a manor's).
 
 use std::collections::HashMap;
 
@@ -211,7 +212,8 @@ async fn unlock_default(
     Ok(collection)
 }
 
-/// Forgets what is filed for `account` (every kind), if anything is.
+/// Forgets what is filed for `account` (every kind), if anything is. A locked keyring is asked to unlock first.
+/// An error (no keyring service, or a prompt dismissed) means the secret may still be there.
 pub async fn remove(connection: &zbus::Connection, account: &str) -> Result<(), String> {
     remove_inner(connection, account)
         .await
@@ -226,12 +228,31 @@ async fn remove_inner(connection: &zbus::Connection, account: &str) -> zbus::Res
     )
     .await?;
     let attributes = HashMap::from([("application", "autark-accounts"), ("account", account)]);
-    let (unlocked, _): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
-        service.call("SearchItems", &(attributes,)).await?;
+    let search = async || -> zbus::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
+        service.call("SearchItems", &(&attributes,)).await
+    };
+    let kept = || zbus::Error::Failure(format!("{LOCKED}, so the secret was not removed"));
+    let (mut unlocked, locked) = search().await?;
+    if !locked.is_empty() {
+        let (_, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
+            service.call("Unlock", &(&locked,)).await?;
+        if prompted(connection, &prompt).await?.is_none() {
+            return Err(kept());
+        }
+        let still_locked;
+        (unlocked, still_locked) = search().await?;
+        if !still_locked.is_empty() {
+            return Err(kept());
+        }
+    }
     for item in unlocked {
         let item = proxy(connection, item.as_str(), "org.freedesktop.Secret.Item").await?;
         let prompt: OwnedObjectPath = item.call("Delete", &()).await?;
-        prompted(connection, &prompt).await?;
+        if prompted(connection, &prompt).await?.is_none() {
+            return Err(zbus::Error::Failure(
+                "the secret was not removed".to_owned(),
+            ));
+        }
     }
     Ok(())
 }

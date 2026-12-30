@@ -235,6 +235,7 @@ mod tests {
             ("controls", pages::controls::sample()),
             ("downloads", pages::downloads::sample(&dir)),
             ("files", pages::files::sample(&dir)),
+            ("manor", pages::manor::sample()),
             ("mixer", pages::mixer::sample()),
             ("music", pages::music::sample()),
             ("notifications", pages::notifications::sample()),

@@ -2,6 +2,7 @@
 
 mod about;
 mod accessibility;
+mod accounts;
 mod appearance;
 mod bluetooth;
 mod datetime;
@@ -77,6 +78,13 @@ pub const PANES: &[Pane] = &[
         id: "vpn",
         label: "VPN",
         glyph: "M12 3l8 3v6c0 5-3.5 8-8 9c-4.5-1-8-4-8-9V6zM9 12h6v5H9zM10.5 12v-1.5a1.5 1.5 0 0 1 3 0V12",
+        tile: BLUE,
+        group: None,
+    },
+    Pane {
+        id: "accounts",
+        label: "Accounts",
+        glyph: "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM16 8v5a2.5 2.5 0 0 0 5 0v-1a9 9 0 1 0-4 7.5",
         tile: BLUE,
         group: None,
     },
@@ -252,6 +260,8 @@ pub const INDEX: &[(&str, &str)] = &[
     ("OpenVPN", "vpn"),
     ("Add profile", "vpn"),
     ("Saved logins", "vpn"),
+    ("Your accounts", "accounts"),
+    ("Add account", "accounts"),
     ("Look", "appearance"),
     ("Blur", "appearance"),
     ("Window buttons", "appearance"),
@@ -398,7 +408,15 @@ const ALIASES: &[(&str, &str)] = &[
     ("Disk", "storage"),
     ("Drive", "storage"),
     ("People", "users"),
-    ("Accounts", "users"),
+    ("Email", "accounts"),
+    ("Mail account", "accounts"),
+    ("Google account", "accounts"),
+    ("Outlook", "accounts"),
+    ("iCloud", "accounts"),
+    ("Fastmail", "accounts"),
+    ("Yahoo", "accounts"),
+    ("Manor", "accounts"),
+    ("Contacts", "accounts"),
     ("Upgrade", "updates"),
     ("Packages", "features"),
     ("Version", "about"),
@@ -589,6 +607,10 @@ pub const KEPT: &[(&str, &str)] = &[
         "lock",
         "a fingerprint being enrolled is a task on this copy that holds the sensor until it is done",
     ),
+    (
+        "accounts",
+        "a sign-in in the browser is a task on this copy until it is done; the list is read again when shown",
+    ),
 ];
 
 /// Whether a pane is built afresh each time it is opened from another (see `KEPT`).
@@ -603,6 +625,7 @@ pub fn find(id: &str) -> Option<&'static Pane> {
 /// A pane's page, built when it's first opened.
 pub fn build(id: &str) -> gtk::Widget {
     match id {
+        "accounts" => accounts::build(),
         "appearance" => appearance::build(),
         "display" => display::build(),
         "dock" => dock::build(),

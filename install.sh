@@ -31,6 +31,7 @@
 #                                                     you have a portals.conf there: it would override yours. The run says so.
 #   ~/.local/share/dbus-1/services                    session D-Bus activation files (same)
 #   ~/.local/share/applications, ~/.local/share/icons/hicolor/scalable/apps   .desktop files and icons
+#   ~/.local/share/fonts/autark                       the fonts in data/fonts (Figtree, and its OFL.txt); then fc-cache -f on that folder
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
 # The one exception is a unit or D-Bus file whose first line says this script installed it: its Exec lines that name ~/.local/bin are
 # pointed at /usr/bin, once every program they name is root's there. Never touched: ~/.config/autark*, ai.toml, wayfire.ini, or
@@ -183,6 +184,11 @@ data_plan() {
   for f in "$HERE"/data/xdg-desktop-portal/*.conf; do
     [ -f "$f" ] || continue
     printf 'portals\t%s\t%s\n' "$f" "$PORTALS_DIR/$(basename "$f")"
+  done
+  # the fonts: data/fonts/*.ttf and the licence next to them (README.md stays in the repository)
+  for f in "$HERE"/data/fonts/*.ttf "$HERE"/data/fonts/OFL.txt; do
+    [ -f "$f" ] || continue
+    printf 'font\t%s\t%s\n' "$f" "$FONT_DIR/$(basename "$f")"
   done
 }
 
@@ -485,6 +491,7 @@ DBUS_DIR=${HOME:-/nonexistent}/.local/share/dbus-1/services
 APP_DIR=${HOME:-/nonexistent}/.local/share/applications
 ICON_DIR=${HOME:-/nonexistent}/.local/share/icons/hicolor/scalable/apps
 THUMBNAILER_DIR=${HOME:-/nonexistent}/.local/share/thumbnailers
+FONT_DIR=${HOME:-/nonexistent}/.local/share/fonts/autark
 
 enable_units() { # user units shipped here that have an [Install] section
   local kind src dest
@@ -543,6 +550,7 @@ do_dry_run() {
   done < <(data_plan)
   say
   say "then    systemctl --user daemon-reload"
+  say "then    fc-cache -f $(tilde "$FONT_DIR") (if fc-cache is here)"
   units=$(enable_units | tr '\n' ' ')
   if [ "$ENABLE" = 1 ]; then say "enable   systemctl --user enable ${units:-nothing} (those not already enabled)"
   else say "enable   nothing (--enable would enable: ${units:-nothing})"; fi
@@ -700,6 +708,11 @@ do_install() {
     if systemctl --user daemon-reload; then say "systemctl --user daemon-reload: done"
     else warn "systemctl --user daemon-reload failed (no user session bus here?). Run it yourself."; fi
 
+    if [ -d "$FONT_DIR" ]; then
+      if command -v fc-cache > /dev/null 2>&1 && fc-cache -f "$FONT_DIR" > /dev/null 2>&1; then say "fc-cache -f $(tilde "$FONT_DIR"): done"
+      else warn "fc-cache did not refresh $(tilde "$FONT_DIR") (is fontconfig installed?). Run: fc-cache -f $(tilde "$FONT_DIR")"; fi
+    fi
+
     if [ "$ENABLE" = 1 ]; then
       for u in $(enable_units); do
         if systemctl --user is-enabled -q "$u" 2> /dev/null; then say "enabled   $u (already)"; continue; fi
@@ -783,6 +796,10 @@ do_rollback() {
     fi
     : > "$dir/rolled-back"
     systemctl --user daemon-reload 2> /dev/null || warn "systemctl --user daemon-reload failed; run it yourself"
+    if [ -d "$FONT_DIR" ]; then
+      rmdir "$FONT_DIR" 2> /dev/null || true   # empty now, unless the owner put fonts there: then it stays
+      if [ -d "$FONT_DIR" ] && command -v fc-cache > /dev/null 2>&1; then fc-cache -f "$FONT_DIR" > /dev/null 2>&1 || warn "fc-cache did not refresh $(tilde "$FONT_DIR")"; fi
+    fi
     say "rolled back $ts. Running programs keep their binary until restarted."
     if [ -r "$STATE_ROOT/installed-root.toml" ]; then say "The root pieces are separate: su - -c 'sh /var/lib/autark-tools/rollback.sh'"; fi
   fi
