@@ -5,6 +5,7 @@
 //! has no capabilities and can raise none, so it cannot change the Arch root it runs from.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -46,13 +47,14 @@ fn run() -> Result<i32, String> {
     }
 
     let arch = root.join(ARCH_ROOT);
-    // Also what a person sees while autark-pkg holds the root closed for an install or an upgrade.
     if let Err(error) = std::fs::metadata(arch.join("usr/bin")) {
         return Err(format!(
-            "{command}: can't open the private Arch root {} ({error}); is autark-pkg installing or upgrading?",
+            "{command}: can't open the private Arch root {} ({error})",
             arch.display()
         ));
     }
+    // Until this process ends, with the tool.
+    let _held = hold(&arch).map_err(|error| format!("{command}: {}: {error}", arch.display()))?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
@@ -121,6 +123,19 @@ fn run() -> Result<i32, String> {
     sandbox.arg(Path::new("/usr/bin").join(command));
     sandbox.args(args.collect::<Vec<OsString>>());
     supervise(sandbox, ignored)
+}
+
+/// Locks the root the tool runs from: `autark-pkg`, changing the private root, keeps an old one that is locked. A
+/// change may swap the root or be removing the old one just now, so it is the one named once the lock is had.
+fn hold(arch: &Path) -> std::io::Result<File> {
+    loop {
+        let held = File::open(arch)?;
+        held.lock_shared()?;
+        let (locked, named) = (held.metadata()?, std::fs::metadata(arch)?);
+        if (locked.dev(), locked.ino()) == (named.dev(), named.ino()) {
+            return Ok(held);
+        }
+    }
 }
 
 /// Runs bubblewrap and waits for it, passing on to the tool a TERM or HUP sent to this process alone (`kill`, a service
