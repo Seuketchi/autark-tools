@@ -24,7 +24,7 @@ use std::fs::{File, Permissions, TryLockError};
 use std::io::{IsTerminal, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -841,14 +841,20 @@ impl<'a> Root<'a> {
         }
         if made {
             let root = tree.join("root");
-            // Locked until it is gone, so a tool that starts now waits, and then finds the root in use.
-            let _unheld = match File::open(&root) {
+            // Locked until it is gone, so a tool that starts now waits, and then finds the root in use. Only a folder is
+            // one a tool holds: a link is not followed, and nothing else is waited on.
+            let folder = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            let _unheld = match File::options().read(true).custom_flags(folder).open(&root) {
                 Ok(open) => match open.try_lock() {
                     Ok(()) => Some(open),
                     Err(TryLockError::WouldBlock) => return Ok(false),
                     Err(TryLockError::Error(error)) => return Err(error).ctx(&root),
                 },
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) =>
+                {
+                    None
+                }
                 Err(error) => return Err(error).ctx(&root),
             };
             self.remove_tree(&tree)?;

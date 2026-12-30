@@ -705,6 +705,40 @@ fn what_a_run_killed_while_making_its_copy_left_is_cleared() {
     assert_eq!(system.beside(), [""; 0]);
 }
 
+/// What is left beside the root was its owner's to write: a `root` there that is no folder is nothing a tool holds. A
+/// link must not lead to another folder's lock, and a FIFO must not be waited on.
+#[test]
+fn a_left_root_that_is_no_folder_is_removed_without_following_or_waiting() {
+    let system = System::new("odd-root");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let beside = system.root.join("var/lib/autark");
+    let elsewhere = system.dir.join("elsewhere");
+    std::fs::create_dir_all(beside.join("arch-held-1/arch")).unwrap();
+    std::fs::create_dir_all(beside.join("arch-held-2/arch")).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, beside.join("arch-held-1/arch/root")).unwrap();
+    let fifo = beside.join("arch-held-2/arch/root");
+    assert!(Command::new("mkfifo").arg(fifo).status().unwrap().success());
+    let held = std::fs::File::open(&elsewhere).unwrap();
+    held.lock_shared().unwrap();
+
+    // Under `timeout`: opening the FIFO the plain way never returns.
+    let out = Command::new("timeout")
+        .args(["30", env!("CARGO_BIN_EXE_autark-pkg"), "--root"])
+        .arg(&system.root)
+        .arg("--recipes")
+        .arg(system.dir.join("recipes"))
+        .arg("upgrade")
+        .env("PATH", path_with(&system.dir.join("bin")))
+        .env("FAKE", &system.dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}: {}", out.status, text(&out));
+    assert_eq!(system.beside(), [""; 0]);
+    assert!(elsewhere.is_dir(), "what the link named stays");
+}
+
 impl Runner {
     fn private_root(&self) -> PathBuf {
         self.dir.join("root/var/lib/autark/arch/root")
