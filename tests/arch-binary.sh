@@ -32,7 +32,9 @@ if [ -n "${AUTARK_TEST_WORK:-}" ]; then
   mkdir -p "$AUTARK_TEST_WORK"
   WORK=$(cd "$AUTARK_TEST_WORK" && pwd -P)
 else
-  WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/arch-binary.XXXXXX")
+  # Not under /var: autark-arch-run takes that for a system folder, so the tools could not run from the work folder.
+  mkdir -p "${TMPDIR:-$HOME/.cache}"
+  WORK=$(mktemp -d "${TMPDIR:-$HOME/.cache}/arch-binary.XXXXXX")
   WORK=$(cd "$WORK" && pwd -P)
   remove=yes
 fi
