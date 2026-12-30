@@ -58,6 +58,9 @@ const AFTER_SLEEP: u32 = 5;
 const AGAIN: Duration = Duration::from_secs(1);
 /// How long logind may take to say whether the laptop is going to sleep.
 const LOGIND_WAIT: Duration = Duration::from_secs(2);
+/// How long a wake-up is waited for before logind is asked whether one is still to come: it may have been restarted, and
+/// then never says.
+const NO_WAKE: Duration = Duration::from_secs(30);
 
 /// Watches the sensor until a finger matches or it gives up. Returns quietly when there's no
 /// sensor or no enrolled finger. A bus that goes away, or isn't there yet, is waited for.
@@ -67,6 +70,7 @@ pub async fn watch(user: &str, on_event: impl Fn(Event)) -> zbus::Result<()> {
         nap::slept(),
         user,
         on_event,
+        NO_WAKE,
     )
     .await
 }
@@ -76,6 +80,29 @@ async fn start(device: &DeviceProxy<'_>, slept: &Slept) -> zbus::Result<Nap> {
     let nap = Nap::since_now(slept.clone());
     device.verify_start("any").await?;
     Ok(nap)
+}
+
+/// Sets a scan that is over to wait for a finger again.
+async fn restart(device: &DeviceProxy<'_>, slept: &Slept) -> zbus::Result<Nap> {
+    device.verify_stop().await?;
+    start(device, slept).await
+}
+
+/// Lets go of the sensor, which there is no more use for.
+async fn finish(device: &DeviceProxy<'_>) -> zbus::Result<()> {
+    let _ = device.verify_stop().await;
+    let _ = device.release().await;
+    Ok(())
+}
+
+/// How waiting for a finger ended.
+enum End {
+    /// The laptop is going to sleep.
+    Sleep,
+    /// It matched, it has missed too often, or the sensor has gone quiet for good.
+    Done,
+    /// The scan could not go on, and why.
+    Failed(String),
 }
 
 /// A claimed sensor that waits for a finger, what it says, and since when it has waited.
@@ -124,6 +151,12 @@ async fn arm(
     }
 }
 
+/// Whether logind says that a sleep is under way. `None` if it gives no answer.
+async fn preparing(logind: &LogindProxy<'_>) -> Option<bool> {
+    let asked = gtk::glib::future_with_timeout(LOGIND_WAIT, logind.preparing_for_sleep()).await;
+    asked.ok()?.ok()
+}
+
 /// Whether logind's signal is for going to sleep, rather than for having woken up.
 fn going(signal: &PrepareForSleep) -> zbus::Result<bool> {
     Ok(signal.args()?.start)
@@ -135,6 +168,7 @@ async fn watch_on<'a>(
     slept: Slept,
     user: &str,
     on_event: impl Fn(Event),
+    no_wake: Duration,
 ) -> zbus::Result<()> {
     let mut misses = 0;
     // As after a sleep: fprintd may take a moment to be back once the bus is.
@@ -150,11 +184,16 @@ async fn watch_on<'a>(
                     &on_event,
                     &mut misses,
                     forgiven,
+                    no_wake,
                 )
                 .await;
                 // Done for good, unless it ended because the bus went away.
                 if connected(&connection).await {
                     return ended;
+                }
+                // It has given up, and another bus would not change that.
+                if misses >= ATTEMPTS {
+                    return Ok(());
                 }
                 on_event(Event::Gone);
             }
@@ -191,6 +230,7 @@ async fn on_bus(
     on_event: &impl Fn(Event),
     misses: &mut u32,
     mut forgiven: u32,
+    no_wake: Duration,
 ) -> zbus::Result<()> {
     let logind = LogindProxy::builder(&connection)
         .cache_properties(zbus::proxy::CacheProperties::No)
@@ -198,19 +238,23 @@ async fn on_bus(
         .await?;
     let mut sleeps = logind.receive_prepare_for_sleep().await?.fuse();
     // The lock screen that is started for a sleep comes up after logind has said so.
-    let mut sleeping = matches!(
-        gtk::glib::future_with_timeout(LOGIND_WAIT, logind.preparing_for_sleep()).await,
-        Ok(Ok(true))
-    );
+    let mut sleeping = preparing(&logind).await == Some(true);
     // The sensor, claimed and kept through a sleep.
     let mut held = None;
     let mut was_ready = false;
     loop {
         while sleeping {
-            let Some(signal) = sleeps.next().await else {
-                return Ok(());
-            };
-            sleeping = going(&signal)?;
+            futures_util::select_biased! {
+                signal = sleeps.next() => {
+                    let Some(signal) = signal else {
+                        return Ok(());
+                    };
+                    sleeping = going(&signal)?;
+                }
+                () = gtk::glib::timeout_future(no_wake).fuse() => {
+                    sleeping = preparing(&logind).await != Some(false);
+                }
+            }
             forgiven = AFTER_SLEEP;
         }
         let (device, mut statuses, mut nap) =
@@ -240,8 +284,7 @@ async fn on_bus(
         on_event(Event::Ready);
         was_ready = true;
 
-        // Whether to wait and set the sensor again, rather than be done with it.
-        let again = loop {
+        let end = loop {
             // logind first: what the sensor says after it was said counts for nothing.
             let status = futures_util::select_biased! {
                 signal = sleeps.next() => {
@@ -249,54 +292,71 @@ async fn on_bus(
                         sleeping = going(&signal)?;
                     }
                     if sleeping {
-                        break true;
+                        break End::Sleep;
                     }
                     continue;
                 }
                 status = statuses.next() => status,
             };
             let Some(status) = status else {
-                break false;
+                break End::Done;
             };
             let args = status.args()?;
             match (args.result, args.done) {
-                ("verify-match", _) if nap.taken() => {
-                    device.verify_stop().await?;
-                    nap = start(&device, &slept).await?;
-                    on_event(Event::Slept);
-                }
+                ("verify-match", _) if nap.taken() => match restart(&device, &slept).await {
+                    Ok(again) => {
+                        nap = again;
+                        on_event(Event::Slept);
+                    }
+                    Err(error) => break End::Failed(error.to_string()),
+                },
                 ("verify-match", _) => {
                     on_event(Event::Matched);
-                    break false;
+                    break End::Done;
                 }
                 ("verify-no-match", true) => {
                     *misses += 1;
-                    device.verify_stop().await?;
                     if *misses >= ATTEMPTS {
                         on_event(Event::GaveUp);
-                        break false;
+                        break End::Done;
                     }
                     on_event(Event::NotRecognised);
-                    nap = start(&device, &slept).await?;
+                    match restart(&device, &slept).await {
+                        Ok(again) => nap = again,
+                        Err(error) => break End::Failed(error.to_string()),
+                    }
                 }
                 // Short swipes and the like: the scan simply continues.
                 (_, false) => {}
-                (other, true) => {
-                    eprintln!("lock: fingerprint: {other}");
-                    if forgiven == 0 {
-                        on_event(Event::GaveUp);
-                        break false;
-                    }
-                    forgiven -= 1;
-                    gtk::glib::timeout_future(AGAIN).await;
-                    break true;
-                }
+                (other, true) => break End::Failed(other.to_owned()),
             }
         };
-        if !again {
-            let _ = device.verify_stop().await;
-            let _ = device.release().await;
-            return Ok(());
+        match end {
+            End::Sleep => {}
+            End::Done => return finish(&device).await,
+            End::Failed(why) => {
+                eprintln!("lock: fingerprint: {why}");
+                // A sleep may be why, and logind's word of it still on the way.
+                futures_util::select_biased! {
+                    signal = sleeps.next() => {
+                        if let Some(signal) = signal {
+                            sleeping = going(&signal)?;
+                        }
+                    }
+                    () = gtk::glib::timeout_future(AGAIN).fuse() => {}
+                }
+                if !sleeping {
+                    // The bus may be why as well, and that is for `watch_on` to say.
+                    if !connected(&connection).await {
+                        return Ok(());
+                    }
+                    if forgiven == 0 {
+                        on_event(Event::GaveUp);
+                        return finish(&device).await;
+                    }
+                    forgiven -= 1;
+                }
+            }
         }
         held = Some(device);
     }
@@ -374,6 +434,8 @@ mod tests {
         sleeps_on_claim: Arc<Mutex<bool>>,
         /// This many claims fail: it isn't back yet.
         away: Arc<Mutex<u32>>,
+        /// This many starts of a scan fail.
+        refuses: Arc<Mutex<u32>>,
     }
 
     impl SleepySensor {
@@ -424,6 +486,12 @@ mod tests {
         fn verify_start(&self, _finger_name: String) -> zbus::fdo::Result<()> {
             if !*self.claimed.lock().unwrap() {
                 return Err(zbus::fdo::Error::Failed("not claimed".to_owned()));
+            }
+            let mut refuses = self.refuses.lock().unwrap();
+            if *refuses > 0 {
+                *refuses -= 1;
+                self.told.lock().unwrap().push("start refused");
+                return Err(zbus::fdo::Error::Failed("suspended".to_owned()));
             }
             self.told.lock().unwrap().push("start");
             Ok(())
@@ -520,11 +588,16 @@ mod tests {
     /// Runs the watch on `sensor` next to `test`, on a bus of its own; the laptop is going to sleep already if
     /// `sensor` is `asleep`. The test ends once the watch has.
     fn with_sensor(sensor: SleepySensor, test: impl AsyncFnOnce(&Person)) {
-        with_sensor_and(true, sensor, test)
+        with_sensor_and(true, NO_WAKE, sensor, test)
     }
 
     /// `with_sensor`, with no bus to begin with unless there is to be one.
-    fn with_sensor_and(there: bool, sensor: SleepySensor, test: impl AsyncFnOnce(&Person)) {
+    fn with_sensor_and(
+        there: bool,
+        no_wake: Duration,
+        sensor: SleepySensor,
+        test: impl AsyncFnOnce(&Person),
+    ) {
         gtk::glib::MainContext::new().block_on(async {
             let (events, heard) = async_channel::unbounded();
             let person = Person {
@@ -540,9 +613,8 @@ mod tests {
                 let address = person.address.borrow().clone();
                 zbus::connection::Builder::address(address.as_str())
             };
-            let watch = watch_on(bus, Laptop::default().slept(), "someone", |event| {
-                events.try_send(event).unwrap();
-            });
+            let told = |event| events.try_send(event).unwrap();
+            let watch = watch_on(bus, Laptop::default().slept(), "someone", told, no_wake);
             let both = futures_util::future::join(watch, test(&person));
             gtk::glib::future_with_timeout(Duration::from_secs(10), both)
                 .await
@@ -565,15 +637,108 @@ mod tests {
             person.waits().await;
             person.bus_comes().await;
             person.hears(Event::Ready).await;
-            // The misses before it still count.
+            person.scan("verify-match").await;
+            person.hears(Event::Matched).await;
+        });
+    }
+
+    #[test]
+    fn misses_survive_a_bus_loss() {
+        with_sensor(SleepySensor::default(), async |person| {
+            person.hears(Event::Ready).await;
+            for _ in 1..ATTEMPTS {
+                person.scan("verify-no-match").await;
+                person.hears(Event::NotRecognised).await;
+            }
+            person.bus_goes();
+            person.hears(Event::Gone).await;
+            person.bus_comes().await;
+            person.hears(Event::Ready).await;
             person.scan("verify-no-match").await;
             person.hears(Event::GaveUp).await;
         });
     }
 
     #[test]
+    fn a_bus_that_goes_as_the_last_miss_is_counted_is_not_waited_for() {
+        with_sensor(SleepySensor::default(), async |person| {
+            person.hears(Event::Ready).await;
+            for _ in 1..ATTEMPTS {
+                person.scan("verify-no-match").await;
+                person.hears(Event::NotRecognised).await;
+            }
+            person.scan("verify-no-match").await;
+            person.hears(Event::GaveUp).await;
+            person.bus_goes();
+            person.waits().await;
+            person.sensor.told();
+            person.bus_comes().await;
+            gtk::glib::timeout_future(AGAIN * 2).await;
+            assert_eq!(person.sensor.told(), [] as [&str; 0]);
+            assert!(person.heard.is_empty());
+        });
+    }
+
+    /// Waits for the sensor to have refused to start.
+    async fn refused(sensor: &SleepySensor) {
+        while !sensor.told.lock().unwrap().contains(&"start refused") {
+            gtk::glib::timeout_future(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn a_scan_that_will_not_start_after_a_miss_as_the_laptop_goes_to_sleep_starts_on_waking() {
+        with_sensor(SleepySensor::default(), async |person| {
+            person.hears(Event::Ready).await;
+            *person.sensor.refuses.lock().unwrap() = 1;
+            person.scan("verify-no-match").await;
+            person.hears(Event::NotRecognised).await;
+            refused(&person.sensor).await;
+            // logind's word comes after the sensor's error.
+            person.sleeps().await;
+            person.waits().await;
+            person.sensor.told();
+            person.wakes().await;
+            person.hears(Event::Ready).await;
+            assert_eq!(person.sensor.told(), ["stop", "start"]);
+            person.scan("verify-match").await;
+            person.hears(Event::Matched).await;
+        });
+    }
+
+    #[test]
+    fn a_scan_that_will_not_start_after_a_miss_is_said_to_be_unavailable() {
+        with_sensor(SleepySensor::default(), async |person| {
+            person.hears(Event::Ready).await;
+            *person.sensor.refuses.lock().unwrap() = u32::MAX;
+            person.scan("verify-no-match").await;
+            person.hears(Event::NotRecognised).await;
+            person.hears(Event::GaveUp).await;
+        });
+    }
+
+    #[test]
+    fn a_wake_up_that_logind_never_says_is_found_out_by_asking() {
+        let often = Duration::from_millis(200);
+        with_sensor_and(true, often, SleepySensor::default(), async |person| {
+            person.hears(Event::Ready).await;
+            person.sensor.told();
+            person.sleeps().await;
+            // Asked meanwhile, logind says the sleep is still to come.
+            gtk::glib::timeout_future(often * 3).await;
+            assert_eq!(person.sensor.told(), [] as [&str; 0]);
+            // It was restarted: it knows of no sleep, and will not say that one is over.
+            *person.sensor.asleep.lock().unwrap() = false;
+            person.hears(Event::Ready).await;
+            assert_eq!(person.sensor.told(), ["stop", "start"]);
+            person.scan("verify-match").await;
+            person.hears(Event::Matched).await;
+        });
+    }
+
+    #[test]
     fn a_lock_screen_that_comes_up_with_no_bus_gets_the_sensor_once_there_is_one() {
-        with_sensor_and(false, SleepySensor::default(), async |person| {
+        with_sensor_and(false, NO_WAKE, SleepySensor::default(), async |person| {
             person.waits().await;
             person.bus_comes().await;
             person.hears(Event::Ready).await;
@@ -683,9 +848,8 @@ mod tests {
             let bus = || zbus::connection::Builder::address(address.as_str());
             let laptop = device.1.clone();
             let (events, heard) = async_channel::unbounded();
-            let watch = watch_on(bus, laptop.slept(), "someone", |event| {
-                events.try_send(event).unwrap();
-            });
+            let told = |event| events.try_send(event).unwrap();
+            let watch = watch_on(bus, laptop.slept(), "someone", told, NO_WAKE);
             let person = async {
                 assert_eq!(heard.recv().await, Ok(Event::Ready));
                 FakeDevice::verify_status(&sensor, "verify-match", true)
