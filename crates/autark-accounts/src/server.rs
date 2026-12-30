@@ -75,10 +75,21 @@ impl Accounts {
         model::save_to(&self.file, file)
     }
 
+    /// The file as it is, to add an account called `id` to: an error if one is there.
+    fn read_without(&self, id: &str) -> Result<model::File, String> {
+        let file = self.read()?;
+        if file.account.iter().any(|held| held.id == id) {
+            return Err(format!(
+                "“{id}” was added to accounts.toml meanwhile: try again"
+            ));
+        }
+        Ok(file)
+    }
+
     /// Files the secret of a new account, if it has one (its kind, the item's label and the secret), then adds the
-    /// account to the file as it is now, which may have been edited while the keyring asked for its password. If its id
-    /// was taken meanwhile the secret is removed again, unless one of that kind was filed there before. The caller
-    /// holds `writing`.
+    /// account. Nothing is stored under an id that is taken, since that would replace that account's secret. If the
+    /// account can't be added after all, the secret is removed again, unless one of that kind was filed there before.
+    /// The caller holds `writing`.
     async fn add(
         &self,
         connection: &zbus::Connection,
@@ -88,23 +99,25 @@ impl Accounts {
         let id = account.id.clone();
         let mut new = None;
         if let Some((kind, label, secret)) = secret {
+            // The keyring asks for its password here, so what was typed into the file meanwhile is seen in time.
+            secrets::unlock(connection).await?;
+            self.read_without(&id)?;
             let before = secrets::filed(connection, &id, kind).await?;
             secrets::store(connection, &id, kind, label, secret).await?;
             new = (!before).then_some(kind);
         }
-        let mut file = self.read()?;
-        if file.account.iter().any(|held| held.id == id) {
-            if let Some(kind) = new
-                && let Err(err) = secrets::remove_kind(connection, &id, kind).await
-            {
-                eprintln!("accounts: {id}: {err}");
-            }
-            return Err(format!(
-                "“{id}” was added to accounts.toml meanwhile: try again"
-            ));
+        // Read again: saving the item may have asked too, and the file may have been edited.
+        let added = self.read_without(&id).and_then(|mut file| {
+            file.account.push(account);
+            self.save(&file)
+        });
+        if added.is_err()
+            && let Some(kind) = new
+            && let Err(err) = secrets::remove_kind(connection, &id, kind).await
+        {
+            eprintln!("accounts: {id}: {err}");
         }
-        file.account.push(account);
-        self.save(&file)
+        added
     }
 
     fn cached(&self, id: &str) -> Option<String> {
@@ -623,7 +636,7 @@ mod tests {
             format!("{COLLECTION}/{account}_{}", attributes["kind"])
         }
 
-        struct Service(Filed);
+        struct Service(Filed, Typing);
 
         #[zbus::interface(name = "org.freedesktop.Secret.Service")]
         impl Service {
@@ -659,6 +672,9 @@ mod tests {
                 &self,
                 objects: Vec<OwnedObjectPath>,
             ) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
+                if let Some(typed) = self.1.lock().unwrap().take() {
+                    typed();
+                }
                 (objects, at("/"))
             }
         }
@@ -681,7 +697,7 @@ mod tests {
             }
         }
 
-        /// What is typed into the accounts file while the keyring asks for its password.
+        /// What happens to the accounts file while the keyring is busy.
         type Typing = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
         struct Collection(Kept, Typing, Filed);
@@ -768,7 +784,10 @@ mod tests {
             _keyring: zbus::Connection,
             changes: AccountsChangedStream,
             kept: Kept,
-            typing: Typing,
+            /// While the keyring asks for its password.
+            asked: Typing,
+            /// While it saves the item, which it may ask about too.
+            storing: Typing,
             filed: Filed,
             page: Page,
             provider: &'static oauth::Provider,
@@ -823,7 +842,7 @@ mod tests {
                 let builder = || zbus::connection::Builder::address(address);
 
                 let kept: Kept = Arc::new(Mutex::new("r0".to_owned()));
-                let typing = Typing::default();
+                let (asked, storing) = (Typing::default(), Typing::default());
                 let filed = Filed::default();
                 let token = HashMap::from(
                     [
@@ -837,10 +856,10 @@ mod tests {
                 filed.lock().unwrap().insert(item.clone(), token);
                 let keyring = builder()
                     .name("org.freedesktop.secrets")
-                    .serve_at("/org/freedesktop/secrets", Service(filed.clone()))
+                    .serve_at("/org/freedesktop/secrets", Service(filed.clone(), asked.clone()))
                     .serve_at(
                         COLLECTION,
-                        Collection(kept.clone(), typing.clone(), filed.clone()),
+                        Collection(kept.clone(), storing.clone(), filed.clone()),
                     )
                     .serve_at(item.as_str(), Item(kept.clone(), filed.clone(), item.clone()))
                     .build()
@@ -881,7 +900,8 @@ mod tests {
                     _keyring: keyring,
                     changes,
                     kept,
-                    typing,
+                    asked,
+                    storing,
                     filed,
                     page,
                     provider,
@@ -896,12 +916,24 @@ mod tests {
 
             /// Has `edit` made to the accounts file by hand while the keyring next asks for its password.
             fn type_meanwhile(&self, edit: impl FnOnce(&mut model::File) + Send + 'static) {
+                *self.asked.lock().unwrap() = Some(self.typed(edit));
+            }
+
+            fn typed(
+                &self,
+                edit: impl FnOnce(&mut model::File) + Send + 'static,
+            ) -> Box<dyn FnOnce() + Send> {
                 let path = self.accounts.file.clone();
-                *self.typing.lock().unwrap() = Some(Box::new(move || {
+                Box::new(move || {
                     let mut file = model::try_load(&path).unwrap();
                     edit(&mut file);
                     model::save_to(&path, &file).unwrap();
-                }));
+                })
+            }
+
+            /// The value the keyring gives for what is filed: the last one stored.
+            fn kept(&self) -> String {
+                self.kept.lock().unwrap().clone()
             }
 
             async fn add_fastmail(&self) -> Result<String, String> {
@@ -1103,6 +1135,73 @@ mod tests {
         }
 
         #[test]
+        fn a_taken_id_is_refused_before_the_keyring_is_written() {
+            async_io::block_on(async {
+                let Some(world) = World::start().await else {
+                    return;
+                };
+                let before = std::fs::read_to_string(&world.accounts.file).unwrap();
+                let mut account = model::preset("google", "ada@gmail.com").unwrap();
+                account.id = "ada".to_owned();
+                let secret = Some(("refresh_token", "label", "new"));
+                let why = world.accounts.add(&world.connection, account, secret).await;
+                assert!(why.unwrap_err().contains("ada"));
+                assert_eq!(world.kept(), "r0");
+                assert_eq!(world.filed("ada"), ["refresh_token"]);
+                assert_eq!(
+                    std::fs::read_to_string(&world.accounts.file).unwrap(),
+                    before
+                );
+            });
+        }
+
+        #[test]
+        fn a_secret_is_taken_back_when_the_account_cannot_be_saved_after_it() {
+            async_io::block_on(async {
+                let Some(world) = World::start().await else {
+                    return;
+                };
+                let file = world.accounts.file.clone();
+                let good = std::fs::read_to_string(&file).unwrap();
+                let id = "ada-fastmail";
+                let typed = {
+                    let mut typed = model::preset("fastmail", "typed@fastmail.com").unwrap();
+                    typed.id = id.to_owned();
+                    typed
+                };
+                // The id is typed in, the file is broken, or nothing can be written beside it.
+                let taken = world.typed(|file| file.account.push(typed));
+                let broken = {
+                    let file = file.clone();
+                    Box::new(move || std::fs::write(file, "half").unwrap())
+                };
+                let unwritable = {
+                    let in_the_way = file.with_extension("toml.new");
+                    Box::new(move || std::fs::create_dir(in_the_way).unwrap())
+                };
+                for after_store in [taken, broken, unwritable] {
+                    std::fs::write(&file, &good).unwrap();
+                    *world.storing.lock().unwrap() = Some(after_store);
+                    world.add_fastmail().await.unwrap_err();
+                    assert_eq!(world.kept(), "password", "it was stored");
+                    assert!(world.filed(id).is_empty(), "{:?}", world.filed(id));
+                }
+
+                // One that was there before this call stays, though storing replaced it.
+                std::fs::remove_dir(file.with_extension("toml.new")).unwrap();
+                std::fs::write(&file, &good).unwrap();
+                secrets::store(&world.connection, id, "password", "old", "old")
+                    .await
+                    .unwrap();
+                let broken = file.clone();
+                *world.storing.lock().unwrap() =
+                    Some(Box::new(move || std::fs::write(broken, "half").unwrap()));
+                world.add_fastmail().await.unwrap_err();
+                assert_eq!(world.filed(id), ["password"]);
+            });
+        }
+
+        #[test]
         fn a_secret_that_was_under_the_id_before_is_not_removed() {
             async_io::block_on(async {
                 let Some(world) = World::start().await else {
@@ -1113,7 +1212,7 @@ mod tests {
                     ("google", "bob@gmail.com", "refresh_token"),
                     (model::MANOR, "wall.example.org", "token"),
                 ] {
-                    // One of the kind that is stored (which storing replaces) and one of another kind.
+                    // One of the kind that would be stored and one of another kind.
                     let other = if kind == "token" { "password" } else { "token" };
                     for (before, left) in [(kind, vec![kind]), (other, vec![other])] {
                         let id = model::make_id(&world.accounts.load(), provider, email);
@@ -1130,6 +1229,7 @@ mod tests {
                         }
                         .unwrap_err();
                         assert_eq!(world.filed(&id), left, "{provider}, {before} before");
+                        assert_eq!(world.kept(), "old", "{provider}, {before} before");
                     }
                 }
             });
