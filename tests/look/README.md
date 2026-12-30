@@ -50,6 +50,10 @@ identical except for the bar's clock text.
   shortcut and by a click and Escape) leaves the bar and its shortcuts working, Downloads and Files cost no CPU while
   open, and a full-screen window stops the wave. It needs a release build of `autark-bar` and the `fake_mpris` and
   `fake_fullscreen` examples.
+- `test_picker.sh` puts Autark's file chooser behind the real xdg-desktop-portal: the frontend of the session, told by
+  `XDG_DESKTOP_PORTAL_DIR` to read a test folder, so the system's portal and your settings stay out of it. A plain
+  GTK4 app opens, saves and cancels through it, and the frontend's start is timed. It needs
+  `cargo build -p autark-files --bins --example portal_app` and `xdg-desktop-portal`.
 - `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
   second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs
   `cargo build -p autark-dock --bins --examples`; `SHOT=file.png` also saves the icon's menu.
