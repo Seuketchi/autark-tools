@@ -20,6 +20,12 @@ name = "autark-pkg"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# It needs libc, so the build of the recipe reader alone leaves it out.
+[[bin]]
+name = "autark-arch-run"
+path = "src/bin/autark-arch-run.rs"
+required-features = ["cli"]
+
 [[test]]
 name = "refusals"
 path = "tests/refusals.rs"
