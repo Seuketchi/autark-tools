@@ -9,16 +9,19 @@
 //! so that nothing they run can change the tools. pacman runs as that user, as uid 0 of a user namespace in bubblewrap,
 //! with the system's `/usr` and `/etc` read-only and the private root: an install script is chrooted into the root but
 //! a chroot does not hold uid 0, so packages are downloaded first and installed with no network, and pacman's keyring is
-//! read-only except to pacman-key. Setuid bits are taken off afterwards, and the root is closed to everyone else until
-//! they are.
+//! read-only except to pacman-key.
 //!
-//! The limit of that: closing the root stops new ways into it, not a program that is already there. One of the person's
-//! processes with a folder or file of the root open while it changes (its working folder is inside, say) can still run
-//! a setuid file before the bit is taken off, and so become `autark-arch`.
+//! The root in use is never changed in place. Closing it would not put out one of the person's programs that is already
+//! inside (its working folder, say), which could run a setuid file before the bit is taken off and so become
+//! `autark-arch`. So pacman changes a copy, in `arch-next` beside the root, which only root and `autark-arch` can enter;
+//! the setuid bits are taken off there, and then the copy and the root in use are swapped in one step. A change needs
+//! room for a second root while it is made.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::CString;
 use std::fs::Permissions;
 use std::io::{IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -34,6 +37,8 @@ use crate::fetch;
 
 /// Where the private root is on every system: Autark's pacman and its `pacman.conf` name no other folder.
 const ARCHDIR: &str = "/var/lib/autark/arch";
+/// Where a change is made, beside [`ARCHDIR`]: the copy is in `arch` inside it.
+const NEXT: &str = "arch-next";
 /// Autark's own pacman, off the system's PATH.
 const PACMAN: &str = "/usr/lib/autark/pacman";
 const WRAPPERS: &str = "/usr/bin";
@@ -116,12 +121,13 @@ fn take_binaries(
     if takes.is_empty() {
         return Ok(rest);
     }
-    if first {
-        root.apply(&["pacman", "-Su", "--noconfirm", "--", "pacman"])?;
-    }
-    root.apply(&with(&["pacman", "-Su", "--noconfirm", "--"], &takes))?;
+    let pacman: &[&str] = &["pacman", "-Su", "--noconfirm", "--", "pacman"];
+    let install = with(&["pacman", "-Su", "--noconfirm", "--"], &takes);
     // One that was there as another's dependency must not go when that other one does.
-    root.apply(&with(&["pacman", "-D", "--asexplicit", "--"], &takes))?;
+    let explicit = with(&["pacman", "-D", "--asexplicit", "--"], &takes);
+    let mut changes = if first { vec![pacman] } else { Vec::new() };
+    changes.extend([&install[..], &explicit[..]]);
+    root.apply(&changes)?;
     reconcile(config, db, root, &takes)?;
     Ok(rest)
 }
@@ -142,7 +148,7 @@ fn reconcile(config: &Config, db: &Db, root: &Root, added: &[&str]) -> Result<()
 pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
     let root = Root::open(config, db)?;
     root.run(Net::On, &["pacman", "-Syuw", "--noconfirm"])?;
-    root.apply(&["pacman", "-Su", "--noconfirm"])?;
+    root.apply(&[&["pacman", "-Su", "--noconfirm"]])?;
     root.tidy()?;
     reconcile(config, db, &root, &[])
 }
@@ -158,7 +164,7 @@ pub fn remove(config: &Config, db: &Db, names: &[String]) -> Result<()> {
         }
     }
     if !there.is_empty() {
-        root.apply(&with(&["pacman", "-Rns", "--noconfirm", "--"], &there))?;
+        root.apply(&[&with(&["pacman", "-Rns", "--noconfirm", "--"], &there)])?;
     }
     for name in names {
         forget(config, db, name)?;
@@ -495,10 +501,12 @@ enum Net {
     Off,
 }
 
-/// The private root on this system.
+/// The private root on this system, or the copy of it that is being changed.
 struct Root<'a> {
     config: &'a Config,
     dir: PathBuf,
+    /// The private root in use, whose downloads and keyring a copy shares.
+    live: PathBuf,
     /// Who pacman runs as, when autark-pkg is real root.
     owner: Option<(u32, u32)>,
 }
@@ -526,13 +534,15 @@ impl<'a> Root<'a> {
             None
         };
         let dir = config.path(ARCHDIR);
-        Ok(Self { config, dir, owner })
+        let live = dir.clone();
+        Ok(Self { config, dir, live, owner })
     }
 
     /// Makes the root and pacman's keyring on first use, and fills the keyring again after Autark's
     /// archlinux-keyring changed.
     fn prepare(&self, db: &Db) -> Result<()> {
         let dir = &self.dir;
+        self.clear_next()?;
         // The folder above is root's, so this one cannot be swapped for a link; everything inside is made and changed
         // as its owner.
         std::fs::create_dir_all(dir).ctx(dir)?;
@@ -548,7 +558,7 @@ impl<'a> Root<'a> {
         if !made.success() {
             return fail(format!("can't make the folders of {}", dir.display()));
         }
-        // A run cut short leaves the root closed, maybe with a setuid file in it: clean it before opening it.
+        // A new root is opened to everyone; one that is closed or has a setuid file in it is cleaned first.
         self.seal()?;
         // pacman's lock left by a run that was killed: only one autark-pkg at a time runs pacman here.
         let unlocked = self.as_owner("rm").args(["-f", "--"]).arg(dir.join("db/db.lck")).status().ctx("rm")?;
@@ -605,6 +615,11 @@ impl<'a> Root<'a> {
     /// With `mounts`, the private root has its own `/dev` and `/proc`, which pacman's install scripts need and which
     /// hide what is on disk under them.
     fn sandbox_with(&self, net: Net, keyring_writable: bool, mounts: bool, args: &[&str]) -> Command {
+        self.sandbox_beside(net, keyring_writable, mounts, false, args)
+    }
+
+    /// With `next`, the folder a change is made in is there too, for the copy into it.
+    fn sandbox_beside(&self, net: Net, keyring_writable: bool, mounts: bool, next: bool, args: &[&str]) -> Command {
         let live = self.config.is_live();
         let mut command = self.as_owner(if live { "/usr/bin/bwrap" } else { "bwrap" });
         command.args(["--die-with-parent", "--new-session", "--unshare-user", "--uid", "0", "--gid", "0"]);
@@ -633,10 +648,14 @@ impl<'a> Root<'a> {
         command.args(["--tmpfs", "/tmp", "--tmpfs", "/root"]);
         command.args(["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]);
         command.arg("--bind").arg(&self.dir).arg(ARCHDIR);
+        command.arg("--bind").arg(self.live.join("cache")).arg(format!("{ARCHDIR}/cache"));
         command
             .arg(if keyring_writable { "--bind" } else { "--ro-bind" })
-            .arg(self.dir.join("gnupg"))
+            .arg(self.live.join("gnupg"))
             .arg(format!("{ARCHDIR}/gnupg"));
+        if next {
+            command.arg("--bind").arg(self.next()).arg(Path::new(ARCHDIR).with_file_name(NEXT));
+        }
         if mounts {
             command.args(["--dev", &format!("{ARCHDIR}/root/dev"), "--proc", &format!("{ARCHDIR}/root/proc")]);
         }
@@ -681,18 +700,23 @@ impl<'a> Root<'a> {
         self.run(Net::Off, &["pacman", "-Sc", "--noconfirm"])
     }
 
-    /// Removes the whole root, as its owner: what is inside is theirs, and may be closed even to them.
+    /// Removes the whole root.
     fn delete(self) -> Result<()> {
+        self.remove_tree(&self.dir)
+    }
+
+    /// Removes a root, as its owner: what is inside is theirs, and may be closed even to them.
+    fn remove_tree(&self, dir: &Path) -> Result<()> {
         for (program, before, after) in [
             ("chmod", &["-R", "u+rwX", "--"][..], &[][..]),
             ("find", &[], &["-mindepth", "1", "-delete"]),
         ] {
-            let status = self.as_owner(program).args(before).arg(&self.dir).args(after).status().ctx(program)?;
+            let status = self.as_owner(program).args(before).arg(dir).args(after).status().ctx(program)?;
             if !status.success() {
-                return fail(format!("{program}: can't remove {}", self.dir.display()));
+                return fail(format!("{program}: can't remove {}", dir.display()));
             }
         }
-        std::fs::remove_dir(&self.dir).ctx(&self.dir)
+        std::fs::remove_dir(dir).ctx(dir)
     }
 
     fn required(&self, args: &[&str]) -> Result<String> {
@@ -700,20 +724,73 @@ impl<'a> Root<'a> {
             .map_or_else(|| fail(format!("{} failed", args.join(" "))), Ok)
     }
 
-    fn open_to_all(&self, open: bool) -> Result<()> {
-        let mode = if open { 0o755 } else { 0o700 };
-        std::fs::set_permissions(&self.dir, Permissions::from_mode(mode)).ctx(&self.dir)
+    fn next(&self) -> PathBuf {
+        self.live.with_file_name(NEXT)
     }
 
-    /// Changes the root, with no network and no interrupt. Until the setuid bits a package or a script left are gone,
-    /// and whatever others could write, only the owner can get into the root; if that fails it stays closed. That does
-    /// not put out a process already inside (see the top of this file).
-    fn apply(&self, args: &[&str]) -> Result<()> {
+    /// Makes `changes` to the root, all or none, with no network and no interrupt: in a copy that nobody else can get
+    /// into, which is then swapped with the root in use (see the top of this file).
+    fn apply(&self, changes: &[&[&str]]) -> Result<()> {
         let _uninterrupted = Uninterrupted::new();
-        self.open_to_all(false)?;
-        let done = self.run(Net::Off, args);
-        self.seal()?;
-        done
+        let done = self.change_a_copy(changes);
+        // What is there now: the copy that failed, or the root as it was before.
+        match (done, self.clear_next()) {
+            (Ok(()), Err(left)) => {
+                eprintln!("autark-pkg: {left}");
+                Ok(())
+            }
+            (done, _) => done,
+        }
+    }
+
+    fn change_a_copy(&self, changes: &[&[&str]]) -> Result<()> {
+        let next = self.next();
+        let copy = Root {
+            config: self.config,
+            dir: next.join("arch"),
+            live: self.live.clone(),
+            owner: self.owner,
+        };
+        std::fs::create_dir(&next).ctx(&next)?;
+        // Root's, so its owner can pass through to the copy but not put another folder in its place.
+        std::fs::set_permissions(&next, Permissions::from_mode(0o710)).ctx(&next)?;
+        std::fs::create_dir(&copy.dir).ctx(&copy.dir)?;
+        if let Some((uid, gid)) = self.owner {
+            std::os::unix::fs::lchown(&next, None, Some(gid)).ctx(&next)?;
+            std::os::unix::fs::lchown(&copy.dir, Some(uid), Some(gid)).ctx(&copy.dir)?;
+        }
+        // Inside the sandbox, whose uid 0 reads what is closed even to its owner.
+        let [root, db, hooks] = ["root", "db", "hooks"].map(|name| format!("{ARCHDIR}/{name}"));
+        let into = format!("{}/arch/", Path::new(ARCHDIR).with_file_name(NEXT).display());
+        let cp = ["cp", "-a", "--reflink=auto", "--", &root, &db, &hooks, &into];
+        Self::check(self.sandbox_beside(Net::Off, false, false, true, &cp), &cp)?;
+        for change in changes {
+            copy.run(Net::Off, change)?;
+        }
+        copy.seal()?;
+        // What was copied is on disk before the only other one goes.
+        // SAFETY: a plain system call.
+        unsafe { libc::sync() };
+        exchange(&copy.dir, &self.dir)?;
+        // The downloads and the keyring move on to the root now in use; lost, they are made again.
+        for name in ["cache", "gnupg"] {
+            let to = self.dir.join(name);
+            std::fs::rename(copy.dir.join(name), &to).ctx(&to)?;
+        }
+        Ok(())
+    }
+
+    /// Removes what a change left beside the root.
+    fn clear_next(&self) -> Result<()> {
+        let next = self.next();
+        if !next.exists() {
+            return Ok(());
+        }
+        let tree = next.join("arch");
+        if tree.exists() {
+            self.remove_tree(&tree)?;
+        }
+        std::fs::remove_dir(&next).ctx(&next)
     }
 
     /// Takes off setuid bits and others' write bits, then opens the root to everyone.
@@ -724,7 +801,22 @@ impl<'a> Root<'a> {
             "-exec", "chmod", "ug-s,go-w", "{}", "+",
         ];
         Self::check(self.sandbox_with(Net::Off, false, false, &find), &find)?;
-        self.open_to_all(true)
+        std::fs::set_permissions(&self.dir, Permissions::from_mode(0o755)).ctx(&self.dir)
+    }
+}
+
+/// Swaps two folders in one step, so there is always a whole private root.
+fn exchange(one: &Path, other: &Path) -> Result<()> {
+    let name = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::from).ctx(path);
+    let (from, to) = (name(one)?, name(other)?);
+    // SAFETY: two NUL-terminated paths that outlive the call.
+    let swapped = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_EXCHANGE)
+    };
+    if swapped == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()).ctx(other)
     }
 }
 

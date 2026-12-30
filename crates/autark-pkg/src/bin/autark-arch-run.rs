@@ -46,10 +46,9 @@ fn run() -> Result<i32, String> {
     }
 
     let arch = root.join(ARCH_ROOT);
-    // Also what a person sees while autark-pkg holds the root closed for an install or an upgrade.
     if let Err(error) = std::fs::metadata(arch.join("usr/bin")) {
         return Err(format!(
-            "{command}: can't open the private Arch root {} ({error}); is autark-pkg installing or upgrading?",
+            "{command}: can't open the private Arch root {} ({error})",
             arch.display()
         ));
     }

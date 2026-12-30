@@ -205,7 +205,7 @@ struct System {
 const FAKE_BWRAP: &str = r#"#!/bin/bash
 set -eu
 ARCHDIR=/var/lib/autark/arch
-arch= net=on keyring=ro caps=() flags=
+arch= cache= net=on keyring=ro caps=() flags=
 all=("$@")
 for ((i = 0; i < ${#all[@]}; i++)); do
   case ${all[i]} in
@@ -216,6 +216,7 @@ for ((i = 0; i < ${#all[@]}; i++)); do
     --proc) [ "${all[i+1]}" != $ARCHDIR/root/proc ] || flags+=" private-proc" ;;
     --bind)
       [ "${all[i+2]}" != $ARCHDIR ] || arch=${all[i+1]}
+      [ "${all[i+2]}" != $ARCHDIR/cache ] || cache=${all[i+1]}
       [ "${all[i+2]}" != $ARCHDIR/gnupg ] || keyring=rw ;;
     LANG=C.UTF-8) cmd=("${all[@]:i+1}"); break ;;
   esac
@@ -229,7 +230,7 @@ done
   { echo "bwrap with capabilities ${caps[*]}" >&2; exit 99; }
 case ${cmd[0]} in
   pacman-key) [ ! -e "$FAKE/nokeys" ] || exit 1; [ "${cmd[1]}" != --init ] || : >"$arch/gnupg/pubring.gpg"; exit 0 ;;
-  find | bsdtar)
+  cp | find | bsdtar)
     # The cleaning must see what is under the folders the root's /dev and /proc are mounted on.
     [[ ${cmd[0]} != find || $flags != *private-proc* ]] || { echo "find behind the root's mounts" >&2; exit 99; }
     args=(); for a in "${cmd[@]:1}"; do args+=("${a/#$ARCHDIR/$arch}"); done; exec "${cmd[0]}" "${args[@]}" ;;
@@ -248,14 +249,14 @@ installed() { ls "$db" | grep -v '\.files$' || true; }
 download() {
   local dir; dir=$(repo "$1")
   [ ! -e "$dir/untrusted" ] || { echo "error: $1: signature is unknown trust; invalid or corrupted package" >&2; exit 1; }
-  (cd "$dir/files" && bsdtar --zstd -cf "$arch/cache/$(file "$1")" *)
+  (cd "$dir/files" && bsdtar --zstd -cf "$cache/$(file "$1")" *)
   local d; for d in $(deps "$1"); do download "$d"; done
 }
 take() { [ ! -e "$db/$1.files" ] || while read -r f; do rm -f "$arch/root/$f"; done <"$db/$1.files"; rm -f "$db/$1" "$db/$1.files"; }
 unpack() {
   local dir; dir=$(repo "$1")
   take "$1"
-  bsdtar -xpf "$arch/cache/$(file "$1")" -C "$arch/root"
+  bsdtar -xpf "$cache/$(file "$1")" -C "$arch/root"
   version "$1" >"$db/$1"
   (cd "$dir/files" && find . ! -type d | sed 's|^\./||') >"$db/$1.files"
   local d; for d in $(deps "$1"); do [ -e "$db/$d" ] || unpack "$d"; done
@@ -268,7 +269,11 @@ case $op in
   -Sddp) file "${names[0]}" ;;
   -Su) [ ! -e "$FAKE/slow" ] || { : >"$FAKE/applying"; sleep 2; }
     for n in $(installed); do [ ! -e "$FAKE/dropped/$n" ] || take "$n"; done
-    for n in $(outdated) "${names[@]}"; do unpack "$n"; done ;;
+    for n in $(outdated) "${names[@]}"; do unpack "$n"; done
+    # What a program that was already inside the root, and anyone on the system, see while pacman is at work.
+    [ ! -e "$FAKE/inside" ] || find "$FAKE/inside/" -mindepth 1 -printf '%M %f\n' >>"$FAKE/seen"
+    stat -c '%a' "$FAKE"/root/var/lib/autark/arch* | tr '\n' ' ' >>"$FAKE/modes"
+    [ ! -e "$FAKE/breaks" ] || { echo "error: failed to commit transaction" >&2; exit 1; } ;;
   -Q) [ -e "$db/${names[0]}" ] || exit 1; echo "${names[0]} $(cat "$db/${names[0]}")" ;;
   -Qlq) sed "s|^|$ARCHDIR/root/|" "$db/${names[0]}.files" ;;
   -D|-Sc) ;;
@@ -375,6 +380,8 @@ fn install_takes_arch_s_binary_and_puts_a_wrapper_for_each_of_its_commands() {
             "on ro pacman -Syuw --noconfirm -- pacman ffmpeg",
             "off ro pacman -Sddp --print-format %f -- ffmpeg",
             "off ro bsdtar -tvf /var/lib/autark/arch/cache/ffmpeg-7.1-1-x86_64.pkg.tar.zst",
+            "off ro cp -a --reflink=auto -- /var/lib/autark/arch/root /var/lib/autark/arch/db /var/lib/autark/arch/hooks \
+             /var/lib/autark/arch-next/arch/",
             "off ro pacman -Su --noconfirm -- pacman",
             "off ro pacman -Su --noconfirm -- ffmpeg",
             "off ro pacman -D --asexplicit -- ffmpeg",
@@ -512,6 +519,142 @@ fn setuid_and_writable_bits_are_taken_off_after_an_install() {
         assert_eq!(meta.permissions().mode() & 0o7777, mode, "{file}");
     }
     assert_eq!(std::fs::metadata(system.arch()).unwrap().permissions().mode() & 0o777, 0o755);
+}
+
+impl System {
+    /// Where a change to the private root is made.
+    fn next(&self) -> PathBuf {
+        self.root.join("var/lib/autark/arch-next")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+}
+
+/// A program of the person's with its working folder or a folder of the root open stays inside while the root is
+/// closed: it must never see a setuid file there, or it could run it and become the root's owner.
+#[test]
+fn a_program_already_inside_the_private_root_never_sees_a_setuid_file() {
+    use std::os::fd::AsRawFd;
+    let system = System::new("inside");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let held = std::fs::File::open(system.arch().join("root/usr/bin")).unwrap();
+    let there = format!("/proc/{}/fd/{}", std::process::id(), held.as_raw_fd());
+    std::os::unix::fs::symlink(there, system.dir.join("inside")).unwrap();
+
+    system.package("util-linux", "2-1", &[("usr/bin/su", 0o4755)]);
+    system.package("ffmpeg", "7.1-1", &[("usr/bin/ffmpeg", 0o755)]);
+    put(&system.dir.join("repo/ffmpeg/depends"), "util-linux\n", 0o644);
+    system.ok(&["-y", "install", "ffmpeg"]);
+
+    let seen = std::fs::read_to_string(system.dir.join("seen")).unwrap();
+    assert!(seen.contains(" jq\n"), "it looked: {seen}");
+    assert!(!seen.contains(['s', 'S']), "{seen}");
+    assert_eq!(System::mode(&system.arch().join("root/usr/bin/su")), 0o755);
+}
+
+/// The change is made in a copy that nobody else can get into, while the tools there keep working.
+#[test]
+fn the_private_root_stays_open_while_a_copy_of_it_is_changed() {
+    let system = System::new("copy");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    std::fs::remove_file(system.dir.join("modes")).unwrap();
+    system.package("jq", "1.8-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["upgrade"]);
+    // The private root, then the folder the copy is in.
+    assert_eq!(std::fs::read_to_string(system.dir.join("modes")).unwrap(), "755 710 ");
+    assert!(!system.next().exists(), "the old root does not stay");
+    assert_eq!(System::mode(&system.arch()), 0o755);
+    assert!(system.arch().join("gnupg/pubring.gpg").exists(), "the keyring stays");
+    assert!(system.arch().join("cache/jq-1.8-1-x86_64.pkg.tar.zst").exists(), "the downloads stay");
+}
+
+#[test]
+fn a_change_that_fails_half_way_leaves_the_private_root_as_it_was() {
+    let system = System::new("half");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    system.package("jq", "1.8-1", &[("usr/bin/jq", 0o755)]);
+    put(&system.dir.join("breaks"), "", 0o644);
+    system.refused(&["upgrade"]);
+    assert_eq!(std::fs::read_to_string(system.arch().join("root/usr/bin/jq")).unwrap(), "jq 1.7-1\n");
+    assert_eq!(system.ok(&["list"]), "jq 1.7-1\n");
+    assert!(!system.next().exists());
+    assert_eq!(System::mode(&system.arch()), 0o755);
+}
+
+/// A run that was killed leaves its copy behind, maybe with a setuid file and folders closed even to their owner.
+#[test]
+fn what_a_killed_run_left_of_its_copy_is_cleared() {
+    let system = System::new("killed");
+    system.package("jq", "1.7-1", &[("usr/bin/jq", 0o755)]);
+    system.ok(&["-y", "install", "jq"]);
+    let left = system.next().join("arch/root");
+    put(&left.join("usr/bin/left"), "", 0o4755);
+    std::fs::create_dir(left.join("shut")).unwrap();
+    std::fs::set_permissions(left.join("shut"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    system.ok(&["upgrade"]);
+    assert!(!system.next().exists());
+    assert!(!system.arch().join("root/usr/bin/left").exists());
+}
+
+/// Arch as a script, for the real bubblewrap: its own `pacman` and `pacman-key`, in the folder that stands in for a
+/// system. It ships `jq`, a setuid file and a file closed even to its owner, as Arch's `shadow` files nearly are.
+const SANDBOXED_PACMAN: &str = r#"#!/bin/bash
+set -eu
+arch=/var/lib/autark/arch
+if [ "${0##*/}" = pacman-key ]; then [ "$1" != --init ] || : >$arch/gnupg/pubring.gpg; exit 0; fi
+op=$1
+name=${!#}
+case $op in
+  -Si) echo "Version         : 1-1" ;;
+  -Syuw) mkdir -p /tmp/p/usr/bin && echo jq >/tmp/p/usr/bin/jq && chmod 755 /tmp/p/usr/bin/jq
+    bsdtar -cf $arch/cache/jq-1-1.pkg.tar -C /tmp/p usr ;;
+  -Sddp) echo jq-1-1.pkg.tar ;;
+  -Su) bsdtar -xpf $arch/cache/jq-1-1.pkg.tar -C $arch/root
+    echo 1-1 >"$arch/db/$name"
+    cd $arch/root/usr/bin
+    [ -e shut ] || { echo shut >shut && chmod 0 shut; }
+    echo >su && chmod 4755 su ;;
+  -Q) [ -e "$arch/db/$name" ] && echo "$name $(cat "$arch/db/$name")" ;;
+  -Qlq) echo $arch/root/usr/bin/jq ;;
+esac
+"#;
+
+/// The copy, the change and the cleaning in the real bubblewrap; skipped where there is none to be had.
+#[test]
+fn the_copy_is_changed_and_swapped_in_by_the_real_bubblewrap() {
+    let over = scratch("overlay-probe");
+    let possible = Command::new("bwrap")
+        .args(["--unshare-user", "--ro-bind", "/", "/", "--overlay-src", "/usr", "--overlay-src"])
+        .arg(&over)
+        .args(["--ro-overlay", "/usr", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let root = std::fs::metadata("/proc/self").is_ok_and(|me| std::os::unix::fs::MetadataExt::uid(&me) == 0);
+    if !possible || root {
+        eprintln!("skipped: no bubblewrap with user namespaces and overlays here, or running as root");
+        return;
+    }
+    let system = System::new("real-bwrap");
+    std::fs::remove_file(system.dir.join("bin/bwrap")).unwrap();
+    for program in ["pacman", "pacman-key"] {
+        put(&system.root.join("usr/lib/autark/pacman").join(program), SANDBOXED_PACMAN, 0o755);
+    }
+    system.ok(&["-y", "install", "jq"]);
+    // The second change copies a root that has the closed file in it.
+    system.ok(&["upgrade"]);
+    let bin = system.arch().join("root/usr/bin");
+    assert_eq!(System::mode(&bin.join("su")), 0o755);
+    assert_eq!(System::mode(&bin.join("shut")), 0);
+    assert!(system.wrapper("jq").exists());
+    assert!(system.arch().join("gnupg/pubring.gpg").exists());
+    assert!(!system.next().exists());
+    system.ok(&["remove", "jq"]);
+    assert!(!system.arch().exists() && !system.next().exists());
 }
 
 /// Every path under `dir`, leaving out autark-pkg's own database.
