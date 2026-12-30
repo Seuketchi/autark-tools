@@ -48,7 +48,8 @@ GTK asks for one all the same, the compositor answers with a protocol error, and
 dialogs (add to the shelf, the Downloads folder, export a pad) pass no parent, and whatever else Autark draws on a layer
 must do the same.
 
-The Island's card stays up while its dialog is open and covers the top of it, the path bar included.
+The Island's card folds away while its dialog is open, so that all of the dialog shows, and comes back when the dialog
+closes. Asked for in between, with a click on the notch or its shortcut, it shows.
 
 ## Checking it
 

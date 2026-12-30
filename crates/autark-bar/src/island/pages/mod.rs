@@ -58,9 +58,8 @@ pub enum PageEvent {
     /// A menu of the page's is open (`true`) or closed again (`false`). A menu is a pop-up surface of its own, so the pointer is
     /// off the Island while it is on the menu: the Island does not count that as leaving, and does not close the card.
     Hold(bool),
-    /// A file dialog of the page's is open (`true`) or closed again (`false`). It is a window of its own: while it is open
-    /// the card is held, has no surface over the screen that would take the dialog's clicks, and lets the dialog have
-    /// the keyboard.
+    /// A file dialog of the page's is open (`true`) or closed again (`false`). It is a window of its own, under the card:
+    /// while it is open the card is folded away (see `state::Input::Dialog`) and the dialog has the keyboard.
     Dialog(bool),
 }
 

@@ -267,7 +267,8 @@ struct Ui {
     window: gtk::ApplicationWindow,
     /// The module grid shows in the card, in place of a page.
     grid_open: Cell<bool>,
-    /// A page has a file dialog open (see [`PageEvent::Dialog`]): it has the keyboard, and no surface covers it.
+    /// A page has a file dialog open (see [`PageEvent::Dialog`]): the card is folded away, and if it is asked for all the
+    /// same, the dialog keeps the keyboard and no surface over the screen covers it.
     dialog: Cell<bool>,
     /// How the keep-awake hold stood when the pages were last told (none: not yet).
     hold_told: Cell<Option<bool>>,
@@ -1036,7 +1037,7 @@ fn wire_hooks(ui: &Rc<Ui>) {
                     PageEvent::Hold(on) => dispatch(&ui, Input::Hold(on)),
                     PageEvent::Dialog(on) => {
                         ui.dialog.set(on);
-                        dispatch(&ui, Input::Hold(on));
+                        dispatch(&ui, Input::Dialog(on));
                     }
                 }
             });

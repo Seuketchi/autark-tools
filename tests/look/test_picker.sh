@@ -14,6 +14,7 @@
 #   4. Escape is a no.
 #   5. The Island's own dialogs (add to the shelf, watch another folder, export a pad) come up and are answered, and the
 #      bar is still there: its window is a layer surface, which GTK can't name to the portal without ending the program.
+#      The card folds away while the dialog is up, so that all of it shows, and comes back after.
 #
 # Needs xdg-desktop-portal (XDG_DESKTOP_PORTAL if it isn't in /usr/lib or /usr/libexec), and what session.sh needs.
 set -u
@@ -205,6 +206,14 @@ island=org.autark.Island1
 until_ok 20 owned $island || stop "the bar never took $island"
 sleep 1
 dialog_or_no_bar() { dialog_up || ! owned $island; }
+# edge NAME top|bottom: where the view begins or ends, in pixels down the screen.
+edge() {
+  wf view "$1" 2>/dev/null | python3 -I -c 'import json, sys
+g = json.load(sys.stdin)["geometry"]
+print(int(g["y"] + (g["height"] if sys.argv[1] == "bottom" else 0)))' "$2" 2>/dev/null
+}
+# Closed, the Island is the notch in the bar's row; open, its card hangs well below.
+card_open() { [ "$(edge autark-island bottom)" -gt 100 ]; }
 # island_dialog PAGE X Y: opens the page and clicks the button there that asks for a file or folder.
 island_dialog() {
   gdbus call --session --dest $island --object-path /org/autark/Island --method $island.Open "$1" >/dev/null ||
@@ -215,6 +224,10 @@ island_dialog() {
   owned $island || stop "asking from the Island's $1 page ended the bar"
   ok "the Island's $1 page got its dialog"
   sleep 1
+  island_ends=$(edge autark-island bottom)
+  dialog_begins=$(edge $chooser top)
+  [ "$island_ends" -le "$dialog_begins" ] && ok "and the card folded out of its way" ||
+    fail "the Island comes down to $island_ends, over the dialog that begins at $dialog_begins"
 }
 # island_answer KEY: as answer does for the app: presses KEY until the dialog is gone.
 dialog_gone() { [ -z "$(view $chooser id)" ]; }
@@ -228,6 +241,7 @@ island_answer() {
   done
   sleep 1
   owned $island && ok "and the bar is still there" || stop "the bar ended with the dialog"
+  card_open && ok "with its card open again" || fail "the card did not come back after the dialog"
 }
 
 # Add files: the dialog starts where the last one was answered, and Enter takes the first file there.

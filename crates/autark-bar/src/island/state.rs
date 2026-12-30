@@ -68,6 +68,9 @@ pub enum Input {
     /// A page has something of its own open over the card (a menu, a file dialog), or has closed it: while it is open the
     /// card does not close by itself, wherever the pointer is.
     Hold(bool),
+    /// A page's file dialog is open (`true`), or closed again. It is a window under the card: while it is open the card is
+    /// folded away, so that all of the dialog shows, and it comes back when the dialog has closed.
+    Dialog(bool),
 }
 
 /// What Escape does while the card is open.
@@ -119,6 +122,8 @@ pub struct Island {
     collapse_at: Option<Instant>,
     /// A page has a menu or a dialog of its own open (see [`Input::Hold`]).
     held: bool,
+    /// The open card is out of a dialog's way (see [`Input::Dialog`]).
+    folded: bool,
 }
 
 impl Island {
@@ -133,7 +138,7 @@ impl Island {
             || self.peek_until.is_some()
             || self.linger_until.is_some();
         View {
-            mode: if self.expanded {
+            mode: if self.expanded && !self.folded {
                 Mode::Expanded
             } else if strip {
                 Mode::Strip
@@ -170,18 +175,21 @@ impl Island {
                 }
             }
             Input::Click => {
-                self.expanded = !self.expanded;
+                // A card folded away for a dialog is asked for, not closed.
+                self.expanded = std::mem::take(&mut self.folded) || !self.expanded;
                 self.collapse_at = None;
                 self.linger_until = None;
                 // A card closed by a click with the pointer still on it stays a strip.
             }
             Input::Expand => {
                 self.expanded = true;
+                self.folded = false;
                 self.collapse_at = None;
                 self.linger_until = None;
             }
             Input::Escape => {
                 self.expanded = false;
+                self.folded = false;
                 self.collapse_at = None;
             }
             Input::Outside => {
@@ -206,16 +214,27 @@ impl Island {
                     self.collapse_at = Some(now + COLLAPSE);
                 }
             }
-            Input::Hold(on) => {
-                self.held = on;
-                self.collapse_at = None;
-                // Let go with the pointer away: the card closes after the usual wait.
-                if !on && self.expanded && !self.hover {
-                    self.collapse_at = Some(now + COLLAPSE);
+            Input::Hold(on) => self.hold(on, now),
+            Input::Dialog(on) => {
+                self.folded = on;
+                if on {
+                    // The card goes from under the pointer, whatever the last Enter said.
+                    self.hover = false;
+                    self.linger_until = None;
                 }
+                self.hold(on, now);
             }
         }
         self.view() != before
+    }
+
+    fn hold(&mut self, on: bool, now: Instant) {
+        self.held = on;
+        self.collapse_at = None;
+        // Let go with the pointer away: the card closes after the usual wait.
+        if !on && self.expanded && !self.hover {
+            self.collapse_at = Some(now + COLLAPSE);
+        }
     }
 
     fn notice(&mut self, notice: Notice, now: Instant) {
@@ -292,6 +311,44 @@ mod tests {
 
     fn notice(key: &str, text: &str) -> Notice {
         Notice::new(key, text, secs(4))
+    }
+
+    #[test]
+    fn a_dialog_folds_the_card_away_and_closing_it_brings_the_card_back() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        island.update(Input::Enter, t);
+        island.update(Input::Dialog(true), t);
+        assert_eq!(island.view().mode, Mode::Rest, "nothing over the dialog");
+        // The card went from under the pointer, and it does not close behind the dialog however long that stays.
+        island.update(Input::Leave, t);
+        island.update(Input::Tick, t + secs(60));
+        island.update(Input::Dialog(false), t + secs(60));
+        assert_eq!(island.view().mode, Mode::Expanded, "back");
+        // With the pointer away it then closes after the usual wait.
+        island.update(Input::Tick, t + secs(60) + COLLAPSE);
+        assert_eq!(island.view().mode, Mode::Rest);
+    }
+
+    #[test]
+    fn a_card_asked_for_while_its_dialog_is_up_shows() {
+        for ask in [Input::Click, Input::Expand] {
+            let (mut island, t) = (Island::default(), Instant::now());
+            island.update(Input::Expand, t);
+            island.update(Input::Dialog(true), t);
+            island.update(ask.clone(), t);
+            assert_eq!(island.view().mode, Mode::Expanded, "{ask:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_closed_while_its_dialog_is_up_stays_closed() {
+        let (mut island, t) = (Island::default(), Instant::now());
+        island.update(Input::Expand, t);
+        island.update(Input::Dialog(true), t);
+        island.update(Input::Escape, t);
+        island.update(Input::Dialog(false), t);
+        assert_eq!(island.view().mode, Mode::Rest);
     }
 
     #[test]
