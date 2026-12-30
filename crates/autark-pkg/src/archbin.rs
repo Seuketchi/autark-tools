@@ -162,6 +162,43 @@ pub fn upgrade(config: &Config, db: &Db) -> Result<()> {
     reconcile(config, db, &root, &[])
 }
 
+/// Before any run that changes something: removes what earlier runs left beside the private root, as an old root is
+/// only kept while a tool runs from it. With something to remove, it first waits for the database lock, as another run
+/// may be in the middle of a change. It never stops the run: what goes wrong is only said.
+pub fn sweep(config: &Config) {
+    if let Err(error) = clear_left(config) {
+        eprintln!("autark-pkg: {error}");
+    }
+}
+
+fn clear_left(config: &Config) -> Result<()> {
+    // Only when there is something: opening the database makes its folder.
+    let dir = config.path(ARCHDIR);
+    if dir.with_file_name(NEXT).symlink_metadata().is_err() && held(&dir)?.is_empty() {
+        return Ok(());
+    }
+    // A copy that is being made is another autark-pkg's: wait for that one.
+    let _db = Db::open(config)?;
+    let root = Root::new(config)?;
+    root.clear_held()?;
+    root.clear_next()
+}
+
+/// The old roots kept beside `dir`, the private root.
+fn held(dir: &Path) -> Result<Vec<PathBuf>> {
+    let Some(beside) = dir.parent().filter(|beside| beside.exists()) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(beside).ctx(beside)? {
+        let entry = entry.ctx(beside)?;
+        if entry.file_name().to_string_lossy().starts_with(HELD) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
 /// Removes the packages with the dependencies only they needed, and their wrappers. With the last one the private
 /// root goes too.
 pub fn remove(config: &Config, db: &Db, names: &[String]) -> Result<()> {
@@ -719,9 +756,25 @@ impl<'a> Root<'a> {
         self.run(Net::Off, &["pacman", "-Sc", "--noconfirm"])
     }
 
-    /// Removes the whole root.
+    /// Removes the whole root. It goes out of the way in one step first, so that a stop half way leaves no half a
+    /// root, with pacman's database listing files that are gone, and a tool still running from it keeps it.
     fn delete(self) -> Result<()> {
-        self.remove_tree(&self.dir)
+        self.clear_next()?;
+        let aside = self.make_next()?.join("arch");
+        std::fs::rename(&self.dir, &aside).ctx(&self.dir)?;
+        self.clear_next()
+    }
+
+    /// Makes the folder beside the root that only root and the root's owner can get into.
+    fn make_next(&self) -> Result<PathBuf> {
+        let next = self.next();
+        std::fs::create_dir(&next).ctx(&next)?;
+        // Root's, so its owner can pass through to what is in it but not put another folder in its place.
+        std::fs::set_permissions(&next, Permissions::from_mode(0o710)).ctx(&next)?;
+        if let Some((_, gid)) = self.owner {
+            std::os::unix::fs::lchown(&next, None, Some(gid)).ctx(&next)?;
+        }
+        Ok(next)
     }
 
     /// Removes a root, as its owner: what is inside is theirs, and may be closed even to them.
@@ -760,19 +813,13 @@ impl<'a> Root<'a> {
     }
 
     fn change_a_copy(&self, changes: &[&[&str]]) -> Result<()> {
-        let next = self.next();
+        let next = self.make_next()?;
         let copy = Root {
             config: self.config,
             dir: next.join("arch"),
             live: self.live.clone(),
             owner: self.owner,
         };
-        std::fs::create_dir(&next).ctx(&next)?;
-        // Root's, so its owner can pass through to the copy but not put another folder in its place.
-        std::fs::set_permissions(&next, Permissions::from_mode(0o710)).ctx(&next)?;
-        if let Some((_, gid)) = self.owner {
-            std::os::unix::fs::lchown(&next, None, Some(gid)).ctx(&next)?;
-        }
         std::fs::create_dir(&copy.dir).ctx(&copy.dir)?;
         if let Some((uid, gid)) = self.owner {
             std::os::unix::fs::lchown(&copy.dir, Some(uid), Some(gid)).ctx(&copy.dir)?;
@@ -803,27 +850,32 @@ impl<'a> Root<'a> {
         Ok(())
     }
 
-    /// Removes what changes left beside the root: a copy that failed or whose run was killed, and old roots. One that
-    /// a tool still runs from is kept, and moved out of the next change's way.
+    /// Removes the old roots no tool runs from any longer. One that cannot be removed does not keep the others.
+    fn clear_held(&self) -> Result<()> {
+        for old in held(&self.live)? {
+            match self.clear(&old) {
+                Ok(true) => {}
+                Ok(false) => println!("   kept the old private Arch root {}: a tool still runs from it", old.display()),
+                Err(error) => eprintln!("autark-pkg: {error}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes what is in `arch-next`: a copy that failed or whose run was killed, or the root that was swapped out.
+    /// One that a tool still runs from is kept, and moved out of the next change's way.
     fn clear_next(&self) -> Result<()> {
         let next = self.next();
-        let Some(beside) = next.parent().filter(|beside| beside.exists()) else {
+        if next.symlink_metadata().is_err() || self.clear(&next)? {
             return Ok(());
-        };
-        for entry in std::fs::read_dir(beside).ctx(beside)? {
-            let entry = entry.ctx(beside)?;
-            if entry.file_name().to_string_lossy().starts_with(HELD) {
-                self.clear(&entry.path())?;
-            }
         }
-        if next.symlink_metadata().is_ok() && !self.clear(&next)? {
-            let mut number = 1;
-            while beside.join(format!("{HELD}{number}")).symlink_metadata().is_ok() {
-                number += 1;
-            }
-            let aside = beside.join(format!("{HELD}{number}"));
-            std::fs::rename(&next, &aside).ctx(&aside)?;
+        let mut number = 1;
+        while next.with_file_name(format!("{HELD}{number}")).symlink_metadata().is_ok() {
+            number += 1;
         }
+        let aside = next.with_file_name(format!("{HELD}{number}"));
+        std::fs::rename(&next, &aside).ctx(&aside)?;
+        println!("   kept the old private Arch root {}: a tool still runs from it", aside.display());
         Ok(())
     }
 

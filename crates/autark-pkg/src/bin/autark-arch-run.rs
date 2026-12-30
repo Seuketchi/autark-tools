@@ -6,6 +6,8 @@
 
 use std::ffi::OsString;
 use std::fs::File;
+use std::io::{Read, Seek};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -54,7 +56,16 @@ fn run() -> Result<i32, String> {
         ));
     }
     // Until this process ends, with the tool.
-    let _held = hold(&arch).map_err(|error| format!("{command}: {}: {error}", arch.display()))?;
+    let held = hold(&arch).map_err(|error| format!("{command}: {}: {error}", arch.display()))?;
+    // Handles out of the tree that is held. They do not pin it: bubblewrap looks up the path each one has, then checks
+    // that what it mounted there is what the handle is of. A change that moves the tree as the tool starts can make the
+    // start fail, never hand the tool another root.
+    let within = |name: &str| match File::open(format!("/proc/self/fd/{}/{name}", held.as_raw_fd())) {
+        Ok(folder) => Ok(Some(folder)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && name == "opt" => Ok(None),
+        Err(error) => Err(format!("{command}: {}: {error}", arch.join(name).display())),
+    };
+    let [usr, var, etc, opt] = [within("usr")?, within("var")?, within("etc")?, within("opt")?];
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
@@ -84,12 +95,24 @@ fn run() -> Result<i32, String> {
     // The tool goes when this process does, however it goes.
     sandbox.args(["--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]);
     sandbox.args(["--cap-drop", "ALL", "--tmpfs", "/"]);
-    for dir in ["usr", "var"] {
-        sandbox.arg("--ro-bind").arg(arch.join(dir)).arg(Path::new("/").join(dir));
+    let status = status_file().map_err(|error| format!("{command}: {error}"))?;
+    sandbox.args(["--json-status-fd", &status.as_raw_fd().to_string()]);
+    let mut handles = vec![status.as_raw_fd()];
+    for (folder, at) in [(&usr, "/usr"), (&var, "/var"), (&opt, "/opt")] {
+        if let Some(folder) = folder {
+            handles.push(folder.as_raw_fd());
+            sandbox.args(["--ro-bind-fd", &folder.as_raw_fd().to_string(), at]);
+        }
     }
-    sandbox.arg("--ro-bind-try").arg(arch.join("opt")).arg("/opt");
-    // Writable only until the system's few files below are in place.
-    sandbox.arg("--overlay-src").arg(arch.join("etc")).args(["--tmp-overlay", "/etc"]);
+    // Writable only until the system's few files below are in place. bubblewrap takes an overlay's source by path only,
+    // neither checking what it mounted there nor closing the handle. The bind after it, which the tmpfs on /run then
+    // covers, does both for /etc and must stay.
+    if let Some(etc) = &etc {
+        let etc = etc.as_raw_fd();
+        handles.push(etc);
+        sandbox.args(["--overlay-src", &format!("/proc/self/fd/{etc}"), "--tmp-overlay", "/etc"]);
+        sandbox.args(["--ro-bind-fd", &etc.to_string(), "/run/.arch-etc"]);
+    }
     for (link, target) in [("/bin", "usr/bin"), ("/sbin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib")] {
         sandbox.args(["--symlink", target, link]);
     }
@@ -120,9 +143,42 @@ fn run() -> Result<i32, String> {
     if !defaults.is_empty() {
         sandbox.arg(format!("--default-signal={}", defaults.join(",")));
     }
-    sandbox.arg(Path::new("/usr/bin").join(command));
+    sandbox.arg(Path::new("/usr/bin").join(&command));
     sandbox.args(args.collect::<Vec<OsString>>());
-    supervise(sandbox, ignored)
+    // SAFETY: fcntl is async-signal-safe, as is required between fork and exec.
+    unsafe {
+        sandbox.pre_exec(move || {
+            // bubblewrap is to have these.
+            for &handle in &handles {
+                if libc::fcntl(handle, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let code = supervise(sandbox, ignored)?;
+    if code != 0 && !ran(status) && !names(&arch, &held).unwrap_or(false) {
+        eprintln!("autark-arch-run: {command}: the private Arch root changed while it was starting; run it again");
+    }
+    Ok(code)
+}
+
+/// A file in memory, which bubblewrap writes what becomes of the sandbox into.
+fn status_file() -> std::io::Result<File> {
+    // SAFETY: a NUL-terminated name.
+    let file = unsafe { libc::memfd_create(c"bwrap-status".as_ptr(), libc::MFD_CLOEXEC) };
+    if file < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the handle just made, which nothing else owns.
+    Ok(unsafe { File::from_raw_fd(file) })
+}
+
+/// Whether the tool was ever started: bubblewrap writes an exit code only then, and not for a sandbox it failed to make.
+fn ran(mut status: File) -> bool {
+    let mut said = String::new();
+    status.rewind().and_then(|()| status.read_to_string(&mut said)).is_ok() && said.contains("\"exit-code\"")
 }
 
 /// Locks the root the tool runs from: `autark-pkg`, changing the private root, keeps an old one that is locked. A
@@ -131,16 +187,20 @@ fn hold(arch: &Path) -> std::io::Result<File> {
     loop {
         let held = File::open(arch)?;
         held.lock_shared()?;
-        let (locked, named) = (held.metadata()?, std::fs::metadata(arch)?);
-        if (locked.dev(), locked.ino()) == (named.dev(), named.ino()) {
+        if names(arch, &held)? {
             return Ok(held);
         }
     }
 }
 
+/// Whether `arch` still names the folder `held` is a handle of.
+fn names(arch: &Path, held: &File) -> std::io::Result<bool> {
+    let (locked, named) = (held.metadata()?, std::fs::metadata(arch)?);
+    Ok((locked.dev(), locked.ino()) == (named.dev(), named.ino()))
+}
+
 /// Runs bubblewrap and waits for it, passing on to the tool a TERM or HUP sent to this process alone (`kill`, a service
 /// manager). Nothing ties the tool to this process's parent, so under `nohup` it outlives the terminal.
-#[cfg(feature = "cli")]
 fn supervise(mut sandbox: Command, ignored: u64) -> Result<i32, String> {
     use std::os::unix::process::ExitStatusExt;
     let forwarded: Vec<libc::c_int> = [libc::SIGHUP, libc::SIGTERM]
@@ -183,14 +243,7 @@ fn supervise(mut sandbox: Command, ignored: u64) -> Result<i32, String> {
     Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
-/// Without libc (the build of the recipe reader alone) there is nothing to pass signals on with.
-#[cfg(not(feature = "cli"))]
-fn supervise(mut sandbox: Command, _ignored: u64) -> Result<i32, String> {
-    Err(format!("bwrap: {}", sandbox.exec()))
-}
-
 /// The processes under `ancestor`: the sandbox and the tool.
-#[cfg(feature = "cli")]
 fn descendants(ancestor: u32) -> Vec<libc::pid_t> {
     let parents: Vec<(libc::pid_t, libc::pid_t)> = std::fs::read_dir("/proc")
         .into_iter()
