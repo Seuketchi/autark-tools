@@ -416,11 +416,8 @@ impl Accounts {
                 .await
                 .map_err(failed)?;
         }
-        // Read after the keyring: the file may have been edited while it asked for its password.
-        let mut file = self.read().map_err(failed)?;
         let id = account.id.clone();
-        file.account.push(account);
-        self.save(&file).map_err(failed)?;
+        self.add(account).map_err(failed)?;
         say_changed(&emitter).await;
         Ok(id)
     }
@@ -874,6 +871,18 @@ mod tests {
                     .map_err(|err| err.to_string())
             }
 
+            async fn add_wall(&self) -> Result<String, String> {
+                self.accounts
+                    .add_manor(
+                        &self.connection,
+                        self.emitter(),
+                        "https://wall.example.org".to_owned(),
+                        "token".to_owned(),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())
+            }
+
             async fn sign_in_as_bob(&self) -> Result<String, String> {
                 let access = oauth::Access {
                     token: "at".to_owned(),
@@ -1006,15 +1015,18 @@ mod tests {
                 let Some(mut world) = World::start().await else {
                     return;
                 };
-                for (provider, email) in
-                    [("fastmail", "ada@fastmail.com"), ("google", "bob@gmail.com")]
-                {
+                for (provider, email) in [
+                    ("fastmail", "ada@fastmail.com"),
+                    ("google", "bob@gmail.com"),
+                    (model::MANOR, "wall.example.org"),
+                ] {
                     let id = model::make_id(&world.accounts.load(), provider, email);
                     let mut typed = model::preset("fastmail", "typed@fastmail.com").unwrap();
                     typed.id = id.clone();
                     world.type_meanwhile(|file| file.account.push(typed));
                     let why = match provider {
                         "fastmail" => world.add_fastmail().await,
+                        model::MANOR => world.add_wall().await,
                         _ => world.sign_in_as_bob().await,
                     }
                     .unwrap_err();
