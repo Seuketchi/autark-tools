@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use autark_common::audio;
 use autark_common::backlight::Backlight;
 use zbus::Variant;
 
@@ -13,7 +14,7 @@ mod hud;
 
 const SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const SOURCE: &str = "@DEFAULT_AUDIO_SOURCE@";
-const VOLUME_STEP: &str = "5%";
+const VOLUME_STEP: f32 = 0.05;
 const CELLS: usize = 20;
 const SHOWN_MS: i32 = 1500;
 
@@ -62,15 +63,24 @@ struct Pop {
 }
 
 fn volume(action: &str) -> Result<Pop, String> {
+    // `wpctl` steps every channel to one level, so an output that leans to one side is stepped with its balance; this
+    // gives its new louder side.
+    let mut leaning = None;
     match action {
-        "up" => drop(wpctl(&[
-            "set-volume",
-            "-l",
-            "1.0",
-            SINK,
-            &format!("{VOLUME_STEP}+"),
-        ])),
-        "down" => drop(wpctl(&["set-volume", SINK, &format!("{VOLUME_STEP}-")])),
+        "up" => {
+            leaning = audio::step_default_output(VOLUME_STEP);
+            if leaning.is_none() {
+                let step = format!("{:.0}%+", VOLUME_STEP * 100.0);
+                drop(wpctl(&["set-volume", "-l", "1.0", SINK, &step]));
+            }
+        }
+        "down" => {
+            leaning = audio::step_default_output(-VOLUME_STEP);
+            if leaning.is_none() {
+                let step = format!("{:.0}%-", VOLUME_STEP * 100.0);
+                drop(wpctl(&["set-volume", SINK, &step]));
+            }
+        }
         "mute" => drop(wpctl(&["set-mute", SINK, "toggle"])),
         _ => return Err("usage: autark-osd volume up|down|mute".to_owned()),
     }
@@ -82,6 +92,7 @@ fn volume(action: &str) -> Result<Pop, String> {
         .as_deref()
         .and_then(parse_volume)
         .ok_or("the sound system (PipeWire) didn't answer")?;
+    let percent = leaning.map_or(percent, |loudest| (loudest * 100.0).round() as u32);
     Ok(volume_pop(percent, muted))
 }
 

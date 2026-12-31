@@ -10,6 +10,7 @@ use autark_common::theme;
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::ui::live;
 use crate::{bus, icon, ui};
 
 #[zbus::proxy(
@@ -21,8 +22,15 @@ trait Hostname {
     fn set_static_hostname(&self, hostname: &str, interactive: bool) -> zbus::Result<()>;
 }
 
+/// How high the picture is.
+const HEIGHT: i32 = 205;
+
+/// Under "Computer name": what it is for, or what a name may hold.
+const HINT: &str = "How it appears on the network";
+const RULE: &str = "A computer name uses letters, numbers and hyphens, up to 63, and doesn’t start or end with a hyphen.";
+
 /// The Loop, as the design draws it here.
-const LOGO: &str = "M5.5 19.5L12 4.5l6.5 15C14.5 16 9.5 16 5.5 19.5z";
+pub(super) const LOGO: &str = "M5.5 19.5L12 4.5l6.5 15C14.5 16 9.5 16 5.5 19.5z";
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
@@ -36,13 +44,15 @@ pub fn build() -> gtk::Widget {
         field("PRETTY_NAME").filter(|pretty| *pretty != name)
     };
 
-    let top = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let top = gtk::Box::new(gtk::Orientation::Vertical, 8);
     top.add_css_class("about");
     top.set_halign(gtk::Align::Center);
+    top.set_valign(gtk::Align::Center);
     let logo = gtk::DrawingArea::builder()
         .content_width(88)
         .content_height(88)
         .halign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
     logo.set_draw_func(|_, cr, _, _| {
         theme::set_source(cr, &theme::look().palette.accent, 1.0);
@@ -54,11 +64,17 @@ pub fn build() -> gtk::Widget {
     title.add_css_class("about-name");
     top.append(&title);
     if let Some(edition) = edition {
-        let note = ui::note(&edition);
+        let note = gtk::Label::new(Some(&edition));
+        note.add_css_class("about-edition");
         note.set_halign(gtk::Align::Center);
+        note.set_wrap(true);
+        note.set_margin_top(-6);
         top.append(&note);
     }
-    column.append(&top);
+    let frame = live::picture(HEIGHT);
+    frame.add_overlay(&glow());
+    frame.add_overlay(&top);
+    column.append(&frame);
 
     let status = ui::note("");
     status.add_css_class("error");
@@ -66,22 +82,23 @@ pub fn build() -> gtk::Widget {
     let name_group = ui::group();
     let entry_slot = ui::Slot::<gtk::Entry>::default();
     let current = Rc::new(RefCell::new(hostname()));
+    // The row's own note says what is wrong with a name, beside the box that holds it.
+    let said = ui::note(HINT);
     let entry = ui::field(&current.borrow(), 22, {
         let (status, current, entry_slot) = (status.clone(), current.clone(), entry_slot.clone());
+        let said = said.clone();
         move |text| {
             let text = text.trim();
-            if *current.borrow() == text {
-                status.set_visible(false);
-                return true;
-            }
-            if !valid_hostname(text) {
-                status.set_label(
-                    "A computer name uses letters, numbers and hyphens, up to 63, and doesn’t start or end with a hyphen.",
-                );
-                status.set_visible(true);
+            let good = *current.borrow() == text || valid_hostname(text);
+            said.set_label(if good { HINT } else { RULE });
+            mark(&entry_slot, !good);
+            if !good {
                 return false;
             }
             status.set_visible(false);
+            if *current.borrow() == text {
+                return true;
+            }
             let (text, status, current, entry_slot) = (
                 text.to_owned(),
                 status.clone(),
@@ -104,11 +121,11 @@ pub fn build() -> gtk::Widget {
     });
     entry_slot.set(&entry);
     ui::name(&entry, "Computer name");
-    name_group.append(&ui::row(
-        "Computer name",
-        Some("How it appears on the network"),
-        &entry,
-    ));
+    let row = ui::row("Computer name", None, &entry);
+    if let Some(words) = row.first_child().and_downcast::<gtk::Box>() {
+        words.append(&said);
+    }
+    name_group.append(&row);
     column.append(&name_group);
     ui::status_at_top(&column, &status);
 
@@ -155,8 +172,55 @@ pub fn build() -> gtk::Widget {
     page.upcast()
 }
 
+/// Draws the box as wrong, or not.
+fn mark(entry: &ui::Slot<gtk::Entry>, wrong: bool) {
+    entry.put_back(|entry| {
+        if wrong {
+            entry.add_css_class("error");
+        } else {
+            entry.remove_css_class("error");
+        }
+    });
+}
+
+/// A soft light of the accent behind the logo.
+fn glow() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    area.set_draw_func(|_, cr, width, height| {
+        let (x, y) = (f64::from(width) / 2.0, f64::from(height) * 0.4);
+        let accent = theme::now(&theme::look().palette.accent);
+        let Ok(accent) = gtk::gdk::RGBA::parse(accent) else {
+            return;
+        };
+        let (red, green, blue) = (
+            accent.red().into(),
+            accent.green().into(),
+            accent.blue().into(),
+        );
+        let light = gtk::cairo::RadialGradient::new(x, y, 0.0, x, y, 130.0);
+        light.add_color_stop_rgba(0.0, red, green, blue, 0.22);
+        light.add_color_stop_rgba(1.0, red, green, blue, 0.0);
+        let _ = cr.set_source(&light);
+        let _ = cr.paint();
+    });
+    theme::redraw_on_change(&area);
+    area
+}
+
+/// What the About door says: the system and its version, as os-release has them.
+pub(super) fn version() -> Option<String> {
+    let release = std::fs::read_to_string("/etc/os-release").ok()?;
+    let name = os_field(&release, "NAME")?;
+    Some(match os_field(&release, "VERSION_ID") {
+        Some(version) => format!("{name} {version}"),
+        None => name,
+    })
+}
+
 /// The computer's name as the kernel has it now.
-fn hostname() -> String {
+pub(super) fn hostname() -> String {
     read_trimmed(Path::new("/proc/sys/kernel/hostname")).unwrap_or_default()
 }
 

@@ -1,0 +1,17 @@
+/* The Apps page's own style: the picture of what opens what, and the doors under it. */
+.apps-column { padding: 6px 0; border-radius: 12px; }
+.apps-column.lit { background-color: @bubble; }
+
+/* The words on the picture lie on bubbles, so they read over any wallpaper. */
+.apps-word {
+  padding: 0 4px;
+  border: 1px solid @bubble_line;
+  border-radius: 999px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 11px;
+}
+
+.apps-column.lit .apps-word { font-weight: 600; }
+
+.apps-arrow { color: @text2; }

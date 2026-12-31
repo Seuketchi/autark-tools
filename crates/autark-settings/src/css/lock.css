@@ -1,0 +1,23 @@
+/* The Lock & Privacy page's own style. */
+
+.lock-screen { padding: 0 28px; }
+.lock-time { font-size: 48px; font-weight: 600; color: @on_picture; font-feature-settings: "tnum"; }
+
+/* Small words over the wallpaper stand on a bubble. */
+.lock-word, .lock-card, .lock-words { background-color: @bubble; border: 1px solid @bubble_line; }
+.lock-word { border-radius: 999px; padding: 2px 10px; font-size: 13px; color: @text; }
+.lock-card { border-radius: 12px; padding: 10px 14px; min-width: 230px; }
+.lock-words { border-radius: 16px; padding: 14px 18px; }
+
+.lock-app { font-size: 12px; font-weight: 600; color: @text; }
+.lock-bar { min-width: 150px; min-height: 8px; border-radius: 4px; background-color: alpha(@text, 0.3); }
+.lock-title { font-size: 22px; font-weight: 600; color: @text; }
+.lock-line { font-size: 12px; color: @text; }
+.lock-count { font-size: 12px; font-weight: 600; color: @text; }
+
+.avatar.lockface { min-width: 48px; min-height: 48px; font-size: 14px; }
+
+/* Why there are no fingers: the group's only line. */
+window.settings .group > .unavailable { background: none; border: none; padding: 22px 16px; }
+
+window.settings .group > .row.enrolling { background-color: @accent_soft; }

@@ -148,6 +148,9 @@ fn run() -> Result<()> {
     }
     // Builds run in a transient scope so they cannot starve the desktop; this runs the same command again inside one.
     build::enter_scope(command, options.dry_run, config.is_live())?;
+    if changes && !options.dry_run {
+        archbin::sweep(&config);
+    }
     let need = |what: &str| {
         if names.is_empty() {
             fail(format!("{command} needs {what}"))

@@ -14,6 +14,8 @@ use toml_edit::DocumentMut;
 
 use crate::{config, ui};
 
+mod picture;
+
 const SCHEMES: [(&str, &str); 3] = [
     ("follow", "Match the desktop"),
     ("light", "Light"),
@@ -215,23 +217,22 @@ fn defaults(preset: &str, scheme: &str, theme: &Theme) -> [String; 3] {
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title(
-        "Terminal",
-        Some("Dark mode and the accent colour follow Appearance; the rest is here."),
-    ));
+    column.append(&ui::title("Terminal", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
 
     let document = config::read("terminal");
+    let (shot, repaint) = picture::picture();
+    column.append(&shot);
     // Shown while the file has colours of its own, which every change may bring or take.
-    let custom = ui::group();
-    custom.set_visible(custom_colours(&document));
+    let reset = ui::button("Use theme colours instead", |_| {});
+    reset.set_visible(custom_colours(&document));
     let report = {
         let status = status.clone();
         // Weak, here and below: a handler that held what it sits in would keep the whole pane after it is replaced.
-        let custom = custom.downgrade();
+        let custom = reset.downgrade();
         move |result: Result<(), String>| {
             status.set_visible(result.is_err());
             if let Err(error) = result {
@@ -240,12 +241,16 @@ pub fn build() -> gtk::Widget {
             if let Some(custom) = custom.upgrade() {
                 custom.set_visible(custom_colours(&config::read("terminal")));
             }
+            repaint();
         }
     };
     let set = {
         let report = report.clone();
         move |key: &'static str, value: toml_edit::Value| {
-            ui::kept(save(|document| config::set_in(document, key, value)), &report)
+            ui::kept(
+                save(|document| config::set_in(document, key, value)),
+                &report,
+            )
         }
     };
 
@@ -275,12 +280,16 @@ pub fn build() -> gtk::Widget {
         }
     };
 
-    let themes = gtk::Grid::builder()
-        .column_spacing(14)
+    let themes = gtk::FlowBox::builder()
+        .column_spacing(12)
         .row_spacing(12)
-        .halign(gtk::Align::Start)
+        .min_children_per_line(2)
+        .max_children_per_line(4)
+        .homogeneous(true)
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["themes"])
         .build();
-    for (index, offered) in PRESETS.iter().enumerate() {
+    for offered in &PRESETS {
         let area = preview(offered, &shade);
         previews.borrow_mut().push(area.downgrade());
         let button = card(&area, offered.label);
@@ -290,17 +299,21 @@ pub fn build() -> gtk::Widget {
             move |button| {
                 if set("preset", offered.id.into()) {
                     preset.replace(offered.id.to_owned());
-                    if let Some(cards) = button.parent() {
+                    if let Some(cards) = button.ancestor(gtk::FlowBox::static_type()) {
                         mark(&cards, offered.id);
                     }
                     suggest();
                 }
             }
         });
-        themes.attach(&button, index as i32 % 2, index as i32 / 2, 1, 1);
+        themes.append(&button);
+        // The card is the control, not the box's cell around it.
+        if let Some(cell) = button.parent() {
+            cell.set_focusable(false);
+        }
     }
     mark(themes.upcast_ref(), &preset.borrow());
-    let reset = ui::button("Use theme colours instead", {
+    reset.connect_clicked({
         let (report, entries) = (report.clone(), entries.clone());
         move |_| {
             let result = save(use_theme_colours);
@@ -316,15 +329,14 @@ pub fn build() -> gtk::Widget {
             report(result);
         }
     });
-    custom.append(&ui::row(
-        "Custom colours",
-        Some("terminal.toml has colours of its own, used in place of the colour theme's"),
-        &reset,
-    ));
-    let chooser = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    chooser.append(&themes);
-    chooser.append(&custom);
-    column.append(&ui::section("Colour theme", None, &chooser));
+    let chooser = ui::section("Colour theme", None, &themes);
+    // The design's button beside the heading.
+    chooser
+        .first_child()
+        .and_downcast::<gtk::Box>()
+        .expect("a section's heading line")
+        .append(&reset);
+    column.append(&chooser);
 
     let look = ui::group();
     look.append(&ui::row(
@@ -387,7 +399,8 @@ pub fn build() -> gtk::Widget {
             move |opacity| set("opacity", ((opacity * 20.0).round() / 20.0).into())
         },
     ));
-    column.append(&ui::section("Look", None, &look));
+    let follows = gtk::Label::new(Some("Dark mode and the accent colour follow Appearance"));
+    column.append(&ui::section("Look", Some(&follows), &look));
 
     let cursor = ui::group();
     let shape = config::get_str(&document, "cursor").unwrap_or_else(|| "block".into());
@@ -474,42 +487,53 @@ pub fn build() -> gtk::Widget {
                 }
             });
             entry.set_placeholder_text(Some(&fallback));
-            colours.append(&ui::row(label, None, &entry));
+            entry.set_has_frame(false);
+            let field = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            field.add_css_class("colour-field");
+            field.append(&swatch(&entry));
+            field.append(&entry);
+            colours.append(&ui::row(label, None, &field));
             (key, entry)
         })
         .collect();
     *entries.borrow_mut() = fields.iter().map(|(_, entry)| entry.downgrade()).collect();
     let section = gtk::Box::new(gtk::Orientation::Vertical, 8);
     section.append(&colours);
-    section.append(&ui::note("Leave a field empty to use the colour theme's colour. The sixteen colours can be set with the palette key in terminal.toml."));
-    column.append(&ui::section("Colours", None, &section));
+    section.append(&ui::note(
+        "The sixteen colours can be set with the palette key in terminal.toml.",
+    ));
+    let empty = gtk::Label::new(Some("Leave a field empty to use the colour theme's colour"));
+    column.append(&ui::section("Colours", Some(&empty), &section));
     ui::status_at_top(&column, &status);
     page.upcast()
 }
 
 /// A preset's sixteen colours in two rows of eight, on the body they are painted on.
 fn preview(preset: &'static Preset, scheme: &Rc<RefCell<String>>) -> gtk::DrawingArea {
-    const SWATCH: i32 = 12;
-    const GAP: i32 = 3;
+    const SWATCH: i32 = 13;
+    const GAP: i32 = 2;
     const PAD: i32 = 8;
+    const WIDE: i32 = 8 * SWATCH + 7 * GAP;
     let area = gtk::DrawingArea::builder()
-        .content_width(8 * SWATCH + 7 * GAP + 2 * PAD)
+        .content_width(WIDE + 2 * PAD)
         .content_height(2 * SWATCH + GAP + 2 * PAD)
         .build();
     let scheme = scheme.clone();
-    area.set_draw_func(move |_, cr, _, _| {
+    area.set_draw_func(move |_, cr, width, height| {
+        let left = (width - WIDE) / 2;
+        let top = (height - 2 * SWATCH - GAP) / 2;
         let look = theme::look();
         let scheme = scheme.borrow();
         theme::set_source(cr, &defaults(preset.id, &scheme, &look.theme)[1], 1.0);
         let _ = cr.paint();
         let sixteen = preset.sixteen[usize::from(dark(&scheme, &look.theme))];
         for (index, hex) in sixteen.iter().enumerate() {
-            let at = |step: usize| f64::from(PAD + step as i32 * (SWATCH + GAP));
+            let at = |from: i32, step: usize| f64::from(from + step as i32 * (SWATCH + GAP));
             let [r, g, b] = theme::rgb(hex);
             cr.set_source_rgb(r, g, b);
             cr.rectangle(
-                at(index % 8),
-                at(index / 8),
+                at(left, index % 8),
+                at(top, index / 8),
                 SWATCH.into(),
                 SWATCH.into(),
             );
@@ -541,7 +565,8 @@ fn card(face: &gtk::DrawingArea, label: &str) -> gtk::Button {
 
 /// Rings the card named `chosen`, of those in `cards`, and says to a screen reader that it is pressed.
 fn mark(cards: &gtk::Widget, chosen: &str) {
-    for button in std::iter::successors(cards.first_child(), |card| card.next_sibling()) {
+    let cells = std::iter::successors(cards.first_child(), |cell| cell.next_sibling());
+    for button in cells.filter_map(|cell| cell.first_child()) {
         let on = button.widget_name() == chosen;
         if on {
             button.add_css_class("picked");
@@ -554,6 +579,44 @@ fn mark(cards: &gtk::Widget, chosen: &str) {
             gtk::AccessibleTristate::False
         })]);
     }
+}
+
+/// The colour a field holds, or suggests, as a square before it.
+fn swatch(entry: &gtk::Entry) -> gtk::DrawingArea {
+    const SIDE: i32 = 16;
+    let area = gtk::DrawingArea::builder()
+        .content_width(SIDE)
+        .content_height(SIDE)
+        .valign(gtk::Align::Center)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    let field = entry.downgrade();
+    area.set_draw_func(move |_, cr, width, height| {
+        let Some(entry) = field.upgrade() else {
+            return;
+        };
+        let typed = entry.text();
+        let colour = if typed.is_empty() {
+            entry.placeholder_text().unwrap_or_default()
+        } else {
+            typed
+        };
+        let (wide, high) = (f64::from(width), f64::from(height));
+        cr.rectangle(0.5, 0.5, wide - 1.0, high - 1.0);
+        if let Ok(rgba) = gtk::gdk::RGBA::parse(colour.as_str()) {
+            cr.set_source_color(&rgba);
+            let _ = cr.fill_preserve();
+        }
+        theme::set_source(cr, &theme::look().palette.text, 0.35);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    });
+    theme::redraw_on_change(&area);
+    let again = area.clone();
+    entry.connect_changed(move |_| again.queue_draw());
+    let again = area.clone();
+    entry.connect_placeholder_text_notify(move |_| again.queue_draw());
+    area
 }
 
 /// A slider with its value beside it, writing 250 ms after it stops moving.
@@ -655,7 +718,10 @@ mod tests {
             .filter(|button| button.has_css_class("card"))
             .collect();
         let picked = || -> Vec<bool> {
-            cards.iter().map(|card| card.has_css_class("picked")).collect()
+            cards
+                .iter()
+                .map(|card| card.has_css_class("picked"))
+                .collect()
         };
         assert_eq!(picked(), [false, false, true, false], "cool of four");
         let reset = all::<gtk::Button>(page.upcast_ref())
@@ -720,7 +786,10 @@ mod tests {
             "status_bar = true",
             "opacity = 0.8",
         ] {
-            assert!(written.lines().any(|found| found == line), "{line}: {written}");
+            assert!(
+                written.lines().any(|found| found == line),
+                "{line}: {written}"
+            );
         }
 
         // A file that can't be saved: nothing shows as chosen or removed that is not.
@@ -728,15 +797,23 @@ mod tests {
         entries()[0].set_text("#202020");
         cards[0].emit_clicked();
         reset.emit_clicked();
-        assert_eq!(picked(), [false, false, false, true], "iTerm2 is still the one");
-        assert_eq!(entries()[0].text(), "#202020", "the field is left as it was");
+        assert_eq!(
+            picked(),
+            [false, false, false, true],
+            "iTerm2 is still the one"
+        );
+        assert_eq!(
+            entries()[0].text(),
+            "#202020",
+            "the field is left as it was"
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "background = = 1\n"
         );
 
         // The previews fit half a screen: two to a line, inside the narrowest pane's 300 px.
-        let least = all::<gtk::Grid>(page.upcast_ref())[0]
+        let least = all::<gtk::FlowBox>(page.upcast_ref())[0]
             .measure(gtk::Orientation::Horizontal, -1)
             .0;
         assert!(least <= 300, "{least}");
@@ -751,10 +828,7 @@ mod tests {
             .map(|widget| (widget.type_().name().to_owned(), widget.downgrade()))
             .collect();
         // A field cleared by hand takes its colour and leaves the lines above it.
-        let field = all::<gtk::Entry>(&spare)
-            .into_iter()
-            .next()
-            .expect("Text");
+        let field = all::<gtk::Entry>(&spare).into_iter().next().expect("Text");
         field.set_text("");
         field.emit_activate();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# head\n");
@@ -782,7 +856,9 @@ mod tests {
     #[test]
     fn custom_colours_are_seen_and_only_they_are_removed() {
         let document = |text: &str| text.parse::<DocumentMut>().unwrap();
-        assert!(!custom_colours(&document("preset = \"cool\"\nmystery = 1\n")));
+        assert!(!custom_colours(&document(
+            "preset = \"cool\"\nmystery = 1\n"
+        )));
         for line in [
             "foreground = \"#111111\"",
             "background = \"#111111\"",
@@ -855,7 +931,8 @@ mod tests {
             save(move |file| config::set_in(file, "preset", name))
         };
         preset("cool").unwrap();
-        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o644, "a new file");
 
         let before = "# mine\nmystery = 1\npreset = \"warm\" # note\n";
@@ -896,8 +973,9 @@ mod tests {
                 let own: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
                 assert_eq!(own, sixteen, "{id} {mode}");
             }
-            for (dark, [text, background, cursor]) in
-                body.into_iter().flat_map(|body| [false, true].into_iter().zip(body))
+            for (dark, [text, background, cursor]) in body
+                .into_iter()
+                .flat_map(|body| [false, true].into_iter().zip(body))
             {
                 let arm = format!(
                     "(Self::Iterm2, {dark}) => Some([\"{text}\", \"{background}\", \"{cursor}\"])"

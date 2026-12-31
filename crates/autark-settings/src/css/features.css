@@ -1,0 +1,10 @@
+/* The Optional tools page's own style: what a tool does in the background and may use, as quiet pills. */
+.chip {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.08);
+  opacity: 0.75;
+}
+
+.chip.notable { background: alpha(currentColor, 0.16); opacity: 1; }

@@ -1,0 +1,56 @@
+/* The Launcher page's own style. */
+
+.mini-search {
+  padding: 0 24px 0 22px;
+  border-radius: 26px;
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.mini-search .mini-glass { color: #FFFFFF; -gtk-icon-size: 16px; }
+.mini-search .mini-typed { color: #FFFFFF; font-size: 16px; }
+.mini-cursor { background-color: #93CDB1; }
+
+.mini-results {
+  padding: 12px 8px 8px 8px;
+  border-radius: 18px;
+  border: 1px solid @bubble_line;
+  background-color: @bubble;
+  box-shadow: 0 10px 24px alpha(@shadow, 0.18);
+}
+
+.mini-heading { margin-left: 12px; color: @text; font-size: 12px; font-weight: 600; }
+
+.mini-result {
+  padding: 12px;
+  border-radius: 8px;
+  background-color: @accent;
+}
+
+.mini-result .mini-tile {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  background-color: @sys_purple;
+  color: #FFFFFF;
+  -gtk-icon-size: 16px;
+}
+
+.mini-result .mini-name { color: @on_accent; font-weight: 500; }
+.mini-result .mini-text { color: @on_accent; font-size: 12px; }
+.mini-result .mini-keyword { color: @on_accent; font-family: "Geist Mono", monospace; font-size: 12px; }
+
+/* The snippet's text box, as the fields above it. */
+window.settings frame.snippet-text {
+  border-color: transparent;
+  border-radius: 6px;
+  background-color: @control;
+}
+
+window.settings frame.snippet-text textview,
+window.settings frame.snippet-text textview text { background-color: transparent; }
+
+window.settings entry.field.mono { font-family: "Geist Mono", monospace; }
+
+/* A group with nothing in it yet. */
+.empty-card { padding: 22px 16px; }

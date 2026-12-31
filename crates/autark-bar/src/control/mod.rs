@@ -1,5 +1,5 @@
 //! The Control Center: one status icon in the bar that opens a panel with the things one reaches for most. Wi-Fi,
-//! Bluetooth, Do Not Disturb, Dark mode, VPN and airplane mode as tiles; Display and Sound as sliders; and the music
+//! Bluetooth, Focus, Dark mode, VPN and airplane mode as tiles; Display and Sound as sliders; and the music
 //! that plays. The bar has no icons of its own for Wi-Fi and sound: the panel has pages for them, one a Wi-Fi network
 //! picker (from the row under the tiles) and one for the output to use (from the arrow at the Sound slider), each with
 //! a way back.
@@ -225,7 +225,7 @@ impl Panel {
     fn new(wifi_source: &wifi::Source, volume_source: &Shared<Snapshot>) -> Rc<Self> {
         let wifi = Rc::new(TileView::new("lucide-wifi-symbolic", "Wi-Fi"));
         let bluetooth = Rc::new(TileView::new("lucide-bluetooth-symbolic", "Bluetooth"));
-        let focus = Rc::new(TileView::new("lucide-moon-symbolic", "Do Not Disturb"));
+        let focus = Rc::new(TileView::new("lucide-moon-symbolic", "Focus"));
         let dark = Rc::new(TileView::new("lucide-sun-symbolic", "Dark mode"));
         let grid = gtk::Grid::builder()
             .column_spacing(8)
@@ -567,7 +567,7 @@ impl Panel {
         glib::spawn_future_local(async move {
             let set = async { focus::set(&session().await?, on).await };
             if let Err(err) = set.await {
-                eprintln!("control: do not disturb: {err}");
+                eprintln!("control: focus: {err}");
             }
         });
     }

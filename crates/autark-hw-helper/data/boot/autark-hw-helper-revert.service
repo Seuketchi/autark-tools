@@ -1,0 +1,46 @@
+# Puts back what the hardware helper was holding when the laptop went off without warning. It runs only if there is
+# something to put back, before anyone can log in and before the helper itself.
+#
+# In a folder of its own because install.sh takes a unit right under data/ that it doesn't know for one of the user's.
+[Unit]
+Description=Autark hardware helper: put back what was held before the restart
+ConditionPathExists=/var/lib/autark-hw-helper/holds
+# The laptop's own controller (msi-ec) has to be there to be told.
+After=systemd-modules-load.service
+Before=systemd-user-sessions.service autark-hw-helper.service
+
+[Service]
+Type=oneshot
+# Started by hand while the helper runs, it would undo what is held right now: then it's skipped.
+ExecCondition=/bin/sh -c '! systemctl is-active --quiet autark-hw-helper.service'
+ExecStart=/usr/libexec/autark-hw-helper --revert
+User=root
+StateDirectory=autark-hw-helper
+StateDirectoryMode=0700
+# As the helper's own unit, without what loading a module needs.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+# Not ProtectKernelTunables: writing sysfs files is the job.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

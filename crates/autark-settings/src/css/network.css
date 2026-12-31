@@ -1,0 +1,5 @@
+/* The Network page's own style. */
+
+/* The airplane picture's words. */
+.airplane-title { color: @text; font-size: 20px; font-weight: 700; }
+.airplane-said { color: @text; }

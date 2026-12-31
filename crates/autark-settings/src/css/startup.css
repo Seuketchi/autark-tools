@@ -1,0 +1,28 @@
+/* The Startup apps page's own style: you, the line, and the apps on it. */
+.avatar.start { min-width: 64px; min-height: 64px; font-size: 24px; }
+
+.startup-card {
+  min-width: 52px;
+  min-height: 52px;
+  border-radius: 12px;
+  background-color: @bubble;
+}
+
+/* The words on the picture lie on bubbles, so they read over any wallpaper. */
+.startup-word {
+  padding: 1px 8px;
+  border: 1px solid @bubble_line;
+  border-radius: 999px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+}
+
+.startup-word.off { color: @text2; }
+
+window.settings .startup-empty { padding: 30px 24px; }
+.startup-none { font-size: 14px; }
+
+/* The dialog sits closer to its edges than a page does. */
+window.startup-dialog .page { padding: 24px; }
+window.startup-dialog .page > label.title { font-size: 15px; font-weight: 600; }

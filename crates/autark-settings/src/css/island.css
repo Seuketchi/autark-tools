@@ -1,0 +1,30 @@
+/* The Island page's own style. */
+
+.mini-bar {
+  min-height: 30px;
+  padding: 0 20px 0 17px;
+  background-color: alpha(@surface, 0.5);
+}
+
+.mini-bar-words { color: @text; font-size: 12px; font-weight: 500; }
+
+stack.mini-island {
+  border-radius: 28px;
+  background-color: #000000;
+  color: #FFFFFF;
+}
+
+.mini-closed { padding: 0 9px 0 8px; }
+.mini-open { padding: 20px; }
+/* Named from the black island they lie on, so the contrast check reads them there. */
+stack.mini-island .mini-open image { color: #FFFFFF; margin-left: 12px; -gtk-icon-size: 14px; }
+stack.mini-island .mini-words { color: #FFFFFF; font-size: 12px; }
+stack.mini-island .mini-title { color: #FFFFFF; font-size: 14px; font-weight: 500; }
+stack.mini-island .mini-page { color: alpha(#FFFFFF, 0.62); font-size: 12px; }
+
+.mini-cover {
+  border-radius: 6px;
+  background-image:
+    radial-gradient(circle at 68% 42%, #FFF1D6 12%, transparent 13%),
+    linear-gradient(#E2B685 0%, #E2B685 58%, #426676 58%, #426676 100%);
+}

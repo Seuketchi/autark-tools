@@ -1,16 +1,24 @@
-//! Power: the battery from UPower (charge, time left, health), and the timers, warning and CPU policy in
-//! `power.toml`, which `autark-power` watches and applies as it changes. Showing the percentage in the top bar is `bar.toml`'s, which the bar watches.
+//! Battery & Power: the battery from UPower (charge, time left, health) with its charge limit, the laptop
+//! controller's modes, and the timers, warning and CPU policy in `power.toml`, which `autark-power` watches and
+//! applies as it changes. Showing the percentage in the top bar is `bar.toml`'s, which the bar watches.
+
+mod hardware;
+mod picture;
 
 use std::cell::{Cell, OnceCell};
+use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
-use autark_common::theme;
+use autark_hw::apply;
+use autark_hw::controls::{self, Limit};
 use futures_util::StreamExt;
 use gtk::glib;
 use gtk::prelude::*;
 use toml_edit::DocumentMut;
 
 use crate::{bus, config, privileged, ui};
+use picture::{CHARGING, Charge, DISCHARGING, Picture};
 
 #[zbus::proxy(
     interface = "org.freedesktop.UPower",
@@ -64,9 +72,7 @@ trait Login {
 type Inhibitor = (String, String, String, String, u32, u32);
 
 const UPOWER: &str = "UPower";
-/// UPower's device states and the battery type.
-const CHARGING: u32 = 1;
-const DISCHARGING: u32 = 2;
+/// UPower's device states (the picture has charging and discharging) and the battery type.
 const FULL: u32 = 4;
 const BATTERY: u32 = 2;
 
@@ -120,18 +126,18 @@ const CRITICAL: [(&str, &str); 4] = [
 const LOW: [(&str, &str); 3] = [("10", "At 10%"), ("15", "At 15%"), ("20", "At 20%")];
 
 struct Battery {
-    group: gtk::Box,
-    level: gtk::DrawingArea,
-    shown: Rc<Cell<f64>>,
-    percent: gtk::Label,
-    status: gtk::Label,
-    health: gtk::Label,
+    picture: Picture,
     on_battery: gtk::Box,
 }
 
 pub fn build() -> gtk::Widget {
+    make(Path::new("/sys"))
+}
+
+/// The page over the kernel's records under `sys`.
+fn make(sys: &Path) -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title("Power", None));
+    column.append(&ui::title("Battery & Power", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
@@ -146,42 +152,24 @@ pub fn build() -> gtk::Widget {
         }
     };
 
-    let shown = Rc::new(Cell::new(0.0));
-    let level = gtk::DrawingArea::builder()
-        .content_width(50)
-        .content_height(24)
-        .valign(gtk::Align::Center)
-        .build();
-    level.set_draw_func({
-        let shown = shown.clone();
-        move |_, cr, width, height| {
-            draw_battery(cr, f64::from(width), f64::from(height), shown.get())
-        }
-    });
-    theme::redraw_on_change(&level);
-    let percent = gtk::Label::new(Some("—"));
-    percent.add_css_class("battery-percent");
-    percent.set_xalign(0.0);
-    let charge = ui::note("");
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    text.set_hexpand(true);
-    text.set_valign(gtk::Align::Center);
-    text.append(&percent);
-    text.append(&charge);
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 20);
-    ui::mark_row(&top);
-    top.add_css_class("battery");
-    top.append(&level);
-    top.append(&text);
-    let group = ui::group();
-    group.append(&top);
-    let health = gtk::Label::new(Some("—"));
-    health.add_css_class("value");
-    group.append(&ui::row("Battery health", None, &health));
-    column.append(&group);
+    let low = config::get_int(&config::read("power"), "low_battery").unwrap_or(10);
+    let limit = controls::detect(sys)
+        .batteries
+        .into_iter()
+        .find_map(|battery| battery.limit);
+    let picture = Picture::new(low, limit.as_ref().map(|limit| limit.percent));
+    let card = ui::group();
+    card.add_css_class("battery-card");
+    card.append(&picture.frame);
+    if let Some(limit) = &limit {
+        card.append(&limit_row(limit, &picture, report.clone()));
+    }
+    column.append(&card);
+    if let Some(section) = hardware::section(sys, report.clone()) {
+        column.append(&section);
+    }
     // A lock that blocks sleep (a "keep awake" for remote work, say) makes the timers and the lid do nothing: say so.
-    let blocked = ui::note("");
-    blocked.set_wrap(true);
+    let blocked = gtk::Box::new(gtk::Orientation::Vertical, 0);
     blocked.set_visible(false);
     column.append(&blocked);
     glib::spawn_future_local({
@@ -195,7 +183,11 @@ pub fn build() -> gtk::Widget {
             };
             let found = login.list_inhibitors().await.unwrap_or_default();
             if let (Some(blocked), Some(text)) = (blocked.upgrade(), blocking(&found)) {
-                blocked.set_label(&text);
+                blocked.append(&ui::notice(
+                    &text,
+                    Some("The timers below may not take effect."),
+                    None,
+                ));
                 blocked.set_visible(true);
             }
         }
@@ -246,12 +238,6 @@ pub fn build() -> gtk::Widget {
         &timers("plugged_in", &PLUGGED_SCREEN, &PLUGGED_SLEEP, (5, 30)),
     ));
 
-    column.append(&ui::section(
-        "Processor",
-        None,
-        &processor(&document, &report),
-    ));
-
     let more = ui::group();
     let bar = config::get_bool(&config::read("bar"), "battery_percent").unwrap_or(true);
     let switch = ui::switch(bar, {
@@ -271,9 +257,9 @@ pub fn build() -> gtk::Widget {
         None,
         &switch,
     ));
-    let low = config::get_int(&document, "low_battery").unwrap_or(10);
     let warn = {
         let report = report.clone();
+        let picture = picture.clone();
         let mut options: Vec<(String, String)> = LOW
             .iter()
             .map(|(value, label)| (value.to_string(), label.to_string()))
@@ -294,6 +280,7 @@ pub fn build() -> gtk::Widget {
             .collect();
         ui::choice(&options, &low.to_string(), move |value| {
             let percent: i64 = value.parse().unwrap_or(10);
+            picture.warn_at(percent);
             report(config::edit("power", |document| {
                 config::set_in(document, "low_battery", percent)
             }));
@@ -322,20 +309,88 @@ pub fn build() -> gtk::Widget {
             report.clone(),
         ),
     ));
-    column.append(&more);
+    column.append(&ui::section("Battery and lid", None, &more));
+    column.append(&ui::section(
+        "Processor",
+        None,
+        &processor(&document, &report),
+    ));
     ui::status_at_top(&column, &status);
 
     let battery = Rc::new(Battery {
-        group,
-        level,
-        shown,
-        percent,
-        status: charge,
-        health,
+        picture,
         on_battery,
     });
     glib::spawn_future_local(watch(battery));
     page.upcast()
+}
+
+/// The charge limit's slider. It is written once the slider rests, not at every step of a drag: each write may ask
+/// for a password. A refused one puts the slider back.
+fn limit_row(
+    limit: &Limit,
+    picture: &Picture,
+    report: impl Fn(Result<(), String>) + Clone + 'static,
+) -> gtk::Box {
+    let now = u32::from(limit.percent).clamp(controls::LIMIT_MIN, 100) as u8;
+    let value = gtk::Label::new(Some(&format!("{now}%")));
+    value.add_css_class("value");
+    value.set_width_chars(6);
+    value.set_xalign(1.0);
+    let held = Rc::new(Cell::new(now));
+    let slot = ui::Slot::<gtk::Scale>::default();
+    let debounce = ui::Debounce::saving();
+    let line = ui::slider(
+        f64::from(controls::LIMIT_MIN),
+        100.0,
+        1.0,
+        now.into(),
+        "",
+        "",
+        {
+            let (value, picture, slot, path) = (
+                value.clone(),
+                picture.clone(),
+                slot.clone(),
+                limit.path.clone(),
+            );
+            move |at| {
+                if ui::putting_back() {
+                    return;
+                }
+                let percent = at.round() as u8;
+                value.set_label(&format!("{percent}%"));
+                picture.limit(percent);
+                let (value, picture, slot, path) =
+                    (value.clone(), picture.clone(), slot.clone(), path.clone());
+                let (held, report) = (held.clone(), report.clone());
+                debounce.run(Duration::from_millis(600), move || {
+                    apply::apply_setting(&path, &percent.to_string(), move |result| match result {
+                        Ok(()) => {
+                            held.set(percent);
+                            report(Ok(()));
+                        }
+                        Err(error) => {
+                            report(Err(format!("Couldn’t set the charge limit: {error}")));
+                            value.set_label(&format!("{}%", held.get()));
+                            picture.limit(held.get());
+                            slot.put_back(|scale| scale.set_value(held.get().into()));
+                        }
+                    });
+                });
+            }
+        },
+    );
+    if let Some(scale) = line.first_child().and_downcast::<gtk::Scale>() {
+        ui::name(&scale, "Charge limit");
+        slot.set(&scale);
+    }
+    line.append(&value);
+    ui::row(
+        "Charge limit",
+        Some("Stopping short of full makes a battery last longer."),
+        &line,
+    )
 }
 
 /// What the pane says when an inhibitor that blocks (not one that only delays) holds back sleep, idle or the lid:
@@ -373,10 +428,7 @@ fn blocking(inhibitors: &[Inhibitor]) -> Option<String> {
         (false, true) => "The lid is",
         (false, false) => return None,
     };
-    Some(format!(
-        "{held} blocked by {}, so the timers below may not take effect.",
-        who.join(", ")
-    ))
+    Some(format!("{held} blocked by {}", who.join(", ")))
 }
 
 /// Which of `LID` a drop-in is: the one that sets all three lid keys to one action, else logind's own.
@@ -569,33 +621,14 @@ fn processor(
     for row in &rows {
         group.append(row);
     }
-    // Without power-profiles-daemon these rows would save and change nothing, so they make way for a note.
-    let missing = ui::row(
-        "Power modes",
-        Some(
-            "Needs power-profiles-daemon, which isn't installed. This laptop's own modes are in Hardware.",
-        ),
-        &{
-            let value = ui::value("Not available");
-            value.set_wrap(false);
-            value
-        },
-    );
-    missing.set_visible(false);
-    group.append(&missing);
+    // Without power-profiles-daemon these rows would save and change nothing, so they are not shown.
     glib::spawn_future_local(async move {
         if !profiles_daemon().await {
             for row in &rows {
                 row.set_visible(false);
             }
-            missing.set_visible(true);
         }
     });
-    group.append(&ui::row(
-        "Charge limit, fans, performance mode and keyboard light",
-        Some("In the Hardware app"),
-        &ui::button("Open Hardware", |_| open_hardware()),
-    ));
     group
 }
 
@@ -617,20 +650,6 @@ async fn profiles_daemon() -> bool {
     dbus.list_activatable_names()
         .await
         .is_ok_and(|names| names.iter().any(|name| name.as_str() == NAME))
-}
-
-/// Opens the Hardware app (`autark-hw`) in its own scope, as the launcher would.
-fn open_hardware() {
-    match std::process::Command::new("autark-launch")
-        .arg("autark-hw.desktop")
-        .spawn()
-    {
-        // Waited for on a thread so it leaves no zombie; it returns once the app runs.
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-        }
-        Err(error) => eprintln!("settings: autark-launch: {error}"),
-    }
 }
 
 /// A drop-down of minutes, with the file's own value added when it isn't one of the choices.
@@ -719,10 +738,6 @@ impl Battery {
             self.unavailable("This computer has no battery.");
             return;
         }
-        let percentage = display.percentage().await.unwrap_or(0.0);
-        self.shown.set(percentage / 100.0);
-        self.level.queue_draw();
-        self.percent.set_label(&format!("{percentage:.0}%"));
         let state = display.state().await.unwrap_or(0);
         let status = match state {
             DISCHARGING => match display.time_to_empty().await.unwrap_or(0) {
@@ -736,37 +751,24 @@ impl Battery {
             FULL => "Fully charged".to_owned(),
             _ => "Plugged in, not charging".to_owned(),
         };
-        self.status.set_label(&status);
-        let health = match own {
-            Some(own) => {
-                let (full, design) = (
-                    own.energy_full().await.unwrap_or(0.0),
-                    own.energy_full_design().await.unwrap_or(0.0),
-                );
-                let cycles = own.charge_cycles().await.unwrap_or(-1);
-                match (design > 0.0, cycles > 0) {
-                    (true, true) => format!(
-                        "{:.0}% of its design capacity · {cycles} cycles",
-                        (full / design * 100.0).min(100.0)
-                    ),
-                    (true, false) => format!(
-                        "{:.0}% of its design capacity",
-                        (full / design * 100.0).min(100.0)
-                    ),
-                    _ => "Not reported".to_owned(),
-                }
-            }
-            None => "Not reported".to_owned(),
+        let mut charge = Charge {
+            percent: display.percentage().await.unwrap_or(0.0),
+            state,
+            status,
+            full: 0.0,
+            design: 0.0,
+            cycles: -1,
         };
-        self.health.set_label(&health);
+        if let Some(own) = own {
+            charge.full = own.energy_full().await.unwrap_or(0.0);
+            charge.design = own.energy_full_design().await.unwrap_or(0.0);
+            charge.cycles = own.charge_cycles().await.unwrap_or(-1);
+        }
+        self.picture.show(&charge);
     }
 
     fn unavailable(&self, text: &str) {
-        ui::clear(&self.group);
-        let label = ui::note(text);
-        label.add_css_class("unavailable");
-        label.set_wrap(true);
-        self.group.append(&label);
+        self.picture.none(text);
         self.on_battery.set_visible(false);
     }
 }
@@ -780,46 +782,6 @@ fn duration(seconds: i64) -> String {
         (hours, 0) => format!("{hours} hours"),
         (hours, minutes) => format!("{hours} h {minutes} min"),
     }
-}
-
-/// The design's battery: an outline with a nub, filled in the accent to the charge.
-fn draw_battery(cr: &gtk::cairo::Context, width: f64, height: f64, charge: f64) {
-    let look = theme::look();
-    let body = width - 4.0;
-    theme::set_source(cr, &look.palette.text, 1.0);
-    cr.set_line_width(2.0);
-    rounded(cr, 1.0, 1.0, body - 2.0, height - 2.0, 5.0);
-    cr.stroke().ok();
-    rounded(cr, body, height / 2.0 - 4.0, 3.0, 8.0, 1.0);
-    cr.fill().ok();
-    theme::set_source(cr, &look.palette.accent, 1.0);
-    let inner = body - 8.0;
-    rounded(
-        cr,
-        4.0,
-        4.0,
-        (inner * charge.clamp(0.0, 1.0)).max(1.0),
-        height - 8.0,
-        2.5,
-    );
-    cr.fill().ok();
-}
-
-fn rounded(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
-    use std::f64::consts::{FRAC_PI_2, PI};
-    let radius = radius.min(width / 2.0).min(height / 2.0);
-    cr.new_sub_path();
-    cr.arc(x + width - radius, y + radius, radius, -FRAC_PI_2, 0.0);
-    cr.arc(
-        x + width - radius,
-        y + height - radius,
-        radius,
-        0.0,
-        FRAC_PI_2,
-    );
-    cr.arc(x + radius, y + height - radius, radius, FRAC_PI_2, PI);
-    cr.arc(x + radius, y + radius, radius, PI, PI + FRAC_PI_2);
-    cr.close_path();
 }
 
 #[cfg(test)]
@@ -899,14 +861,12 @@ mod tests {
         ];
         assert_eq!(
             blocking(&found).as_deref(),
-            Some(
-                "Sleep and the lid are blocked by always-on (Remote work over SSH), so the timers below may not take effect."
-            )
+            Some("Sleep and the lid are blocked by always-on (Remote work over SSH)")
         );
         assert_eq!(blocking(&found[..1]), None);
         assert_eq!(
             blocking(&[inhibitor("handle-lid-switch", "x", "", "block")]).as_deref(),
-            Some("The lid is blocked by x, so the timers below may not take effect.")
+            Some("The lid is blocked by x")
         );
     }
 
@@ -961,6 +921,167 @@ mod tests {
                 .collect();
             assert!(source.contains(&format!("    {variant},")), "{variant}");
         }
+    }
+
+    fn all(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+        found.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            all(&next, found);
+            child = next.next_sibling();
+        }
+    }
+
+    fn says(page: &gtk::Widget, text: &str) -> bool {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        found.iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text() == text && widget.is_visible())
+        })
+    }
+
+    fn named<W: IsA<gtk::Widget>>(page: &gtk::Widget, label: &str) -> W {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        let row = found
+            .iter()
+            .find(|widget| {
+                widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|l| l.text() == label)
+            })
+            .and_then(|widget| {
+                std::iter::successors(Some(widget.clone()), gtk::Widget::parent)
+                    .find(|widget| widget.has_css_class("row"))
+            })
+            .unwrap_or_else(|| panic!("no row {label}"));
+        let mut within = Vec::new();
+        all(&row, &mut within);
+        within
+            .into_iter()
+            .find_map(|widget| widget.downcast::<W>().ok())
+            .unwrap_or_else(|| panic!("nothing at the end of {label}"))
+    }
+
+    /// A made-up laptop's `/sys`, with the controller's driver or without.
+    fn laptop(name: &str, controller: bool) -> std::path::PathBuf {
+        let sys = std::env::temp_dir().join(format!("power-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        let put = |path: &str, text: &str| {
+            let file = sys.join(path);
+            std::fs::create_dir_all(file.parent().expect("a folder")).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        put("class/power_supply/BAT0/type", "Battery\n");
+        put("class/power_supply/BAT0/capacity", "64\n");
+        put(
+            "class/power_supply/BAT0/charge_control_end_threshold",
+            "80\n",
+        );
+        put("class/hwmon/hwmon1/name", "coretemp\n");
+        put("class/hwmon/hwmon1/temp1_label", "Package id 0\n");
+        put("class/hwmon/hwmon1/temp1_input", "62000\n");
+        if controller {
+            put("devices/platform/msi-ec/fan_mode", "auto\n");
+            put(
+                "devices/platform/msi-ec/available_fan_modes",
+                "auto silent\n",
+            );
+            put("devices/platform/msi-ec/shift_mode", "comfort\n");
+            put(
+                "devices/platform/msi-ec/available_shift_modes",
+                "turbo eco comfort\n",
+            );
+            put("devices/platform/msi-ec/cooler_boost", "off\n");
+        }
+        sys
+    }
+
+    fn open(page: &gtk::Widget) -> gtk::Window {
+        let window = gtk::Window::new();
+        window.set_default_size(720, 900);
+        window.add_css_class("settings");
+        window.set_child(Some(page));
+        window.present();
+        crate::ui::tests::settle(600);
+        window
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_controllers_rows_are_there_with_its_driver_and_write_what_is_picked() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let sys = laptop("with", true);
+        let page = make(&sys);
+        let window = open(&page);
+        for text in [
+            "Performance and fans",
+            "Processor 62 °C",
+            "Performance mode",
+            "Fan mode",
+            "Cooler boost",
+            "Charge limit",
+            "80%",
+        ] {
+            assert!(says(&page, text), "{text}");
+        }
+        assert!(!says(&page, "Open Hardware"));
+        named::<gtk::Switch>(&page, "Cooler boost").set_active(true);
+        crate::ui::tests::settle(300);
+        // A plain file keeps the tail of its old value, which sysfs would not.
+        let written =
+            std::fs::read_to_string(sys.join("devices/platform/msi-ec/cooler_boost")).unwrap();
+        assert!(written.starts_with("on"), "{written}");
+        window.close();
+        std::fs::remove_dir_all(sys).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn without_the_driver_its_rows_are_absent() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let sys = laptop("without", false);
+        let page = make(&sys);
+        let window = open(&page);
+        assert!(says(&page, "Charge limit"));
+        for text in ["Performance and fans", "Fan mode", "Cooler boost"] {
+            assert!(!says(&page, text), "{text}");
+        }
+        window.close();
+        std::fs::remove_dir_all(sys).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn a_refused_write_puts_the_control_back() {
+        use std::os::unix::fs::PermissionsExt;
+        gtk::init().expect("a display");
+        crate::load_css();
+        let sys = laptop("refused", true);
+        // This user may not write it, and there is no helper on the test's bus.
+        let boost = sys.join("devices/platform/msi-ec/cooler_boost");
+        std::fs::set_permissions(&boost, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let page = make(&sys);
+        let window = open(&page);
+        let switch = named::<gtk::Switch>(&page, "Cooler boost");
+        switch.set_active(true);
+        crate::ui::tests::settle(1500);
+        assert!(!switch.is_active(), "back to off");
+        let mut found = Vec::new();
+        all(&page, &mut found);
+        assert!(found.iter().any(|widget| {
+            widget.has_css_class("error")
+                && widget.is_visible()
+                && widget
+                    .downcast_ref::<gtk::Label>()
+                    .is_some_and(|label| label.text().contains("cooler boost"))
+        }));
+        window.close();
+        std::fs::remove_dir_all(sys).unwrap();
     }
 
     #[test]

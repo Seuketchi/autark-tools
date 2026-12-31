@@ -1,0 +1,16 @@
+/* The Fans & Automations page's own style. */
+
+.fans-picture { padding: 0 18px; }
+/* Words over the wallpaper, heat ones above all, stand on a bubble. */
+.fans-bubble { background-color: @bubble; border: 1px solid @bubble_line; border-radius: 12px; padding: 8px 12px; }
+.fans-small { font-size: 12px; color: @text; }
+.fans-rpm { font-size: 13px; font-weight: 600; color: @text; }
+.fans-temp { font-size: 34px; font-weight: 600; color: @text; font-feature-settings: "tnum"; }
+.fans-temp.hot { color: @danger; }
+
+.fans-said { font-size: 12px; }
+
+/* A switch that needs what isn't installed: its whole row steps back. */
+.fans-rule:disabled {
+  opacity: 0.45;
+}

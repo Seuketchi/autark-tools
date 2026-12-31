@@ -12,6 +12,7 @@ mod daemon;
 mod fingerprint;
 mod frost;
 mod getty;
+mod nap;
 mod notifications;
 mod screen;
 
@@ -47,6 +48,7 @@ const FREE_MISSES: u32 = 5;
 /// What the hint says after a check that didn't unlock: a wrong password, or PAM failing to check it at all.
 fn miss_words(verdict: auth::Verdict) -> &'static str {
     match verdict {
+        auth::Verdict::Slept => "The laptop was asleep. Type it again",
         auth::Verdict::Broken => "Couldn't check the password. Try again",
         _ => "Wrong password. Try again",
     }
@@ -234,8 +236,15 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
                     lock.hint(FINGERPRINT_HINT);
                 }
                 fingerprint::Event::Matched => lock.instance.unlock(),
+                fingerprint::Event::Slept => {
+                    lock.hint("The laptop was asleep. Touch the sensor again")
+                }
                 fingerprint::Event::NotRecognised => {
                     lock.hint("Fingerprint not recognised. Try again")
+                }
+                fingerprint::Event::Gone => {
+                    *lock.idle_hint.borrow_mut() = PASSWORD_HINT;
+                    lock.hint(PASSWORD_HINT);
                 }
                 fingerprint::Event::GaveUp => {
                     *lock.idle_hint.borrow_mut() = PASSWORD_HINT;
@@ -423,9 +432,13 @@ fn window(_app: &gtk::Application, lock: &Rc<Lock>) -> gtk::Window {
                     lock.instance.unlock();
                     return;
                 }
-                lock.misses.set(lock.misses.get() + 1);
-                field.add_css_class("error");
-                if let Some(wait) = wait_after(lock.misses.get()) {
+                // A right password that came too late is no miss.
+                let miss = verdict != auth::Verdict::Slept;
+                if miss {
+                    lock.misses.set(lock.misses.get() + 1);
+                    field.add_css_class("error");
+                }
+                if let Some(wait) = wait_after(lock.misses.get()).filter(|_| miss) {
                     // Too many misses: the field stays closed for a while, longer each time.
                     hint.set_label(&format!(
                         "Too many tries. Try again in {}",
