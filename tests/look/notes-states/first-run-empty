@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# first-run-empty.png: a folder of notes with nothing in it.
+variant=empty
+size=1240x760
+steps='sleep:2'

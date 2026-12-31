@@ -1,0 +1,128 @@
+/* The foot of a note: what links here and what it links to, as a picture. Linen: every rule is for a window without
+   `frost`. */
+
+window:not(.frost) .backlinks {
+  padding: 0 16px 16px;
+}
+
+window:not(.frost) .backlinks .foot-head {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window:not(.frost) .backlinks .foot-none {
+  font-size: 12px;
+}
+
+window:not(.frost) .backlinks button.foot-pill,
+window:not(.frost) .backlinks menubutton.foot-more-pill > button {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid @bubble_line;
+  border-radius: 999px;
+  background: @bubble;
+  box-shadow: 0 1px 3px alpha(@shadow, 0.12);
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window:not(.frost) .backlinks button.foot-pill:hover,
+window:not(.frost) .backlinks button.foot-pill.lit {
+  background: @accent;
+  color: @on_accent;
+}
+
+window:not(.frost) .backlinks button.foot-pill.missing {
+  border-style: dashed;
+  border-color: @text3;
+}
+
+window:not(.frost) .backlinks button.foot-fold {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+}
+
+window:not(.frost) .folder-dot.hollow {
+  box-shadow: inset 0 0 0 1px @text2;
+}
+
+window:not(.frost) popover.foot-more button.foot-item {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .backlinks {
+  padding: 0 var(--space-4) var(--space-4);
+}
+
+window.notes.frost .backlinks .foot-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.notes.frost .backlinks .foot-none {
+  font-size: 12px;
+  color: @text;
+}
+
+window.notes.frost .backlinks button.foot-pill,
+window.notes.frost .backlinks menubutton.foot-more-pill > button {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid @bubble_line;
+  border-radius: var(--radius-capsule);
+  background: @bubble;
+  box-shadow: 0 1px 3px alpha(@shadow, 0.12);
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.notes.frost .backlinks button.foot-pill:hover,
+window.notes.frost .backlinks button.foot-pill.lit {
+  background: @accent;
+  color: @on_accent;
+}
+
+window.notes.frost .backlinks button.foot-pill:hover .folder-dot,
+window.notes.frost .backlinks button.foot-pill.lit .folder-dot {
+  box-shadow: 0 0 0 1px @on_accent;
+}
+
+window.notes.frost .backlinks button.foot-pill.missing {
+  border-style: dashed;
+  border-color: @text2;
+}
+
+window.notes.frost .backlinks button.foot-fold {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+}
+
+window.notes.frost .backlinks button.foot-fold:hover {
+  background-color: @control;
+}
+
+window.notes.frost .folder-dot.hollow {
+  box-shadow: inset 0 0 0 1px @text2;
+}
+
+window.notes.frost popover.foot-more button.foot-item {
+  min-height: var(--row-height);
+  padding: 0 var(--space-2);
+  background: none;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+window.notes.frost popover.foot-more button.foot-item:hover {
+  background-color: @control;
+}

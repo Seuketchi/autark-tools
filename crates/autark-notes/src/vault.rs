@@ -2,6 +2,7 @@
 //! file name, and links use Obsidian's `[[note name]]`, so an Obsidian vault opens unchanged.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 pub struct Note {
@@ -19,6 +20,9 @@ pub struct Note {
     pub preview: String,
 }
 
+/// A note's file as listed: its entry, path, title and folder.
+type Listed = (std::fs::DirEntry, String, String, String);
+
 pub struct Vault {
     pub root: PathBuf,
     pub notes: Vec<Note>,
@@ -27,22 +31,68 @@ pub struct Vault {
 }
 
 impl Vault {
-    pub fn scan(root: &Path) -> Self {
-        let mut vault = Self {
+    /// The folder as it is before it is read: no notes and no folders.
+    pub fn empty(root: &Path) -> Self {
+        Self {
             root: root.to_owned(),
             notes: Vec::new(),
             folders: Vec::new(),
-        };
-        vault.walk(root, "");
-        vault.folders.sort_by_key(|folder| folder.to_lowercase());
-        vault
+        }
     }
 
-    fn walk(&mut self, dir: &Path, rel: &str) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
+    /// Every note in `root`; none if it can't be listed. The window reads off its thread, with `read`.
+    #[cfg(test)]
+    pub fn scan(root: &Path) -> Self {
+        Self::read(root, &AtomicBool::new(false), |_, _, _| {})
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Self::empty(root))
+    }
+
+    /// Reads `root`, telling `found` of each note as it is read, with the folders there are and how many notes. `None`
+    /// once `stop` is set. An error means the folder itself can't be listed: what is inside it and can't be is left out.
+    pub fn read(
+        root: &Path,
+        stop: &AtomicBool,
+        mut found: impl FnMut(&[String], &Note, usize),
+    ) -> std::io::Result<Option<Self>> {
+        let top = std::fs::read_dir(root)?;
+        let mut vault = Self::empty(root);
+        // The whole list first, so that it can be said how far the reading is.
+        let mut listed = Vec::new();
+        vault.list(top, "", stop, &mut listed);
+        vault.folders.sort_by_key(|folder| folder.to_lowercase());
+        let of = listed.len();
+        for (entry, path, title, folder) in listed {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let Ok(text) = read_text(&entry.path()) else {
+                continue;
+            };
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let note = Note::new(path, title, folder, modified, text);
+            found(&vault.folders, &note, of);
+            vault.notes.push(note);
+        }
+        Ok((!stop.load(Ordering::Relaxed)).then_some(vault))
+    }
+
+    /// Notes the folders under `entries`, and adds each note's file to `listed`.
+    fn list(
+        &mut self,
+        entries: std::fs::ReadDir,
+        rel: &str,
+        stop: &AtomicBool,
+        listed: &mut Vec<Listed>,
+    ) {
         for entry in entries.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             // Hidden folders hold app state: ours, Obsidian's, git's.
             if name.starts_with('.') {
@@ -58,22 +108,11 @@ impl Vault {
             };
             if kind.is_dir() {
                 self.folders.push(child.clone());
-                self.walk(&entry.path(), &child);
+                if let Ok(inside) = std::fs::read_dir(entry.path()) {
+                    self.list(inside, &child, stop, listed);
+                }
             } else if let Some(title) = name.strip_suffix(".md") {
-                let Ok(text) = std::fs::read_to_string(entry.path()) else {
-                    continue;
-                };
-                let modified = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                self.notes.push(Note::new(
-                    child,
-                    title.to_owned(),
-                    rel.to_owned(),
-                    modified,
-                    text,
-                ));
+                listed.push((entry, child, title.to_owned(), rel.to_owned()));
             }
         }
     }
@@ -163,9 +202,15 @@ impl Vault {
             .expect("an unbounded range always finds a free name")
     }
 
-    /// Text with every link to `old` (a title) pointed at `new`, keeping any `#heading` or
-    /// `|alias`. Returns `None` when nothing changed.
-    pub fn relink(text: &str, old: &str, new: &str) -> Option<String> {
+    /// `text` with every link that goes to the note at `path` naming `title` instead, as it is to be renamed; `None`
+    /// when none does. Call it before the rename, while the links still go there. A folder written in a link stays,
+    /// as do its `#heading` and `|alias`; a title another note has too gets the folder, or the link would go there.
+    pub fn relink(&self, text: &str, path: &str, title: &str) -> Option<String> {
+        let folder = &self.get(path)?.folder;
+        let shared = self
+            .notes
+            .iter()
+            .any(|note| note.path != path && note.title.to_lowercase() == title.to_lowercase());
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         let mut changed = false;
@@ -177,8 +222,21 @@ impl Vault {
             };
             let inner = &rest[..end];
             let split = inner.find(['#', '|']).unwrap_or(inner.len());
-            if inner[..split].trim().eq_ignore_ascii_case(old) {
-                out.push_str(new);
+            let target = inner[..split].trim();
+            if self.resolve(target).is_some_and(|note| note.path == path) {
+                let written = match target.rsplit_once('/') {
+                    Some((written, _)) => written,
+                    None if shared => folder,
+                    None => "",
+                };
+                if !written.is_empty() {
+                    out.push_str(written);
+                    out.push('/');
+                }
+                out.push_str(title);
+                if target.ends_with(".md") {
+                    out.push_str(".md");
+                }
                 out.push_str(&inner[split..]);
                 changed = true;
             } else {
@@ -189,6 +247,19 @@ impl Vault {
         out.push_str(rest);
         changed.then_some(out)
     }
+}
+
+/// The text of the file at `path`, or through the link there. Only a regular file is read, never a FIFO or a
+/// device, which may have no end; and one holding a NUL is not text, which no widget would take.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("it isn't a file"));
+    }
+    let text = std::fs::read_to_string(path)?;
+    if text.contains('\0') {
+        return Err(std::io::Error::other("it isn't text"));
+    }
+    Ok(text)
 }
 
 impl Note {
@@ -393,6 +464,71 @@ mod tests {
     }
 
     #[test]
+    fn what_is_not_text_is_not_a_note() {
+        let root = std::env::temp_dir().join(format!("autark-notes-binary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Good.md"), "good").unwrap();
+        std::fs::write(root.join("Bin.md"), "a\0b").unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.join("Null.md")).unwrap();
+        std::os::unix::fs::symlink(root.join("Good.md"), root.join("Linked.md")).unwrap();
+        let mut read: Vec<_> = Vault::scan(&root)
+            .notes
+            .iter()
+            .map(|note| note.path.clone())
+            .collect();
+        read.sort();
+        assert_eq!(read, ["Good.md", "Linked.md"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_read_tells_of_each_note_and_how_many_there_are_and_can_be_stopped() {
+        let root = std::env::temp_dir().join(format!("autark-notes-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Garden")).unwrap();
+        std::fs::create_dir_all(root.join(".autark-notes")).unwrap();
+        for file in [
+            "Garden/Beds.md",
+            "Shopping.md",
+            "picture.png",
+            ".autark-notes/x.md",
+        ] {
+            std::fs::write(root.join(file), "text").unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let mut told = Vec::new();
+        let vault = Vault::read(&root, &stop, |folders, note, of| {
+            assert_eq!(folders, ["Garden"]);
+            told.push((note.path.clone(), of));
+        })
+        .unwrap()
+        .expect("not stopped");
+        told.sort();
+        assert_eq!(
+            told,
+            [
+                ("Garden/Beds.md".to_owned(), 2),
+                ("Shopping.md".to_owned(), 2)
+            ]
+        );
+        assert_eq!(vault.notes.len(), 2);
+
+        // Stopped at the first note, it gives nothing: half a folder is never taken for one.
+        let mut heard = 0;
+        let stopped = Vault::read(&root, &stop, |_, _, _| {
+            heard += 1;
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(stopped.unwrap().is_none());
+        assert_eq!(heard, 1);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(Vault::read(&root, &AtomicBool::new(false), |_, _, _| {}).is_err());
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn links_and_tags() {
         let n = note(
             "Kith.md",
@@ -428,11 +564,13 @@ mod tests {
     #[test]
     fn relink_keeps_headings_and_aliases() {
         let text = "[[Kith]] and [[kith#Memory]] and [[Kith|the assistant]] but not [[Kithara]]";
+        let mut vault = Vault::empty(Path::new("/notes"));
+        vault.notes = vec![note("Kith.md", ""), note("Other.md", "")];
         assert_eq!(
-            Vault::relink(text, "Kith", "Assistant").unwrap(),
+            vault.relink(text, "Kith.md", "Assistant").unwrap(),
             "[[Assistant]] and [[Assistant#Memory]] and [[Assistant|the assistant]] but not [[Kithara]]"
         );
-        assert_eq!(Vault::relink("[[Other]]", "Kith", "X"), None);
+        assert_eq!(vault.relink("[[Other]]", "Kith.md", "X"), None);
     }
 
     #[test]

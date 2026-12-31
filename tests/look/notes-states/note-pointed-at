@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# note-pointed-at.png: the pointer on the link to Rain barrel: the link and its name at the foot lit, and its card.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:5;move:737,260;sleep:2'
+[ "${LOOK:-}" != linen ] || steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:5;move:765,266;sleep:2'

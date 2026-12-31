@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# file-unsaved.png: a letter typed at the end of the last line and taken back, so the text is as drawn but not saved.
+variant=full
+size=820x640
+open=$HOME/Documents/copy-notes.sh
+steps='click:600,320;type:x;key:KEY_BACKSPACE;sleep:3'

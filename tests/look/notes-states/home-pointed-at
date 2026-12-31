@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# home-pointed-at.png: the pointer on the Camiguin card, whose note the banner and the map are then on.
+variant=full
+size=1240x760
+steps='move:723,640;sleep:2'

@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# quick-open-new-tab.png: Ctrl+T and “cam”: what Enter opens goes in a new tab.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;key:<ctrl> KEY_T;sleep:0.5;type:cam;sleep:5'

@@ -1,0 +1,95 @@
+/* Tabs. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) .tab-strip {
+  padding: 6px 18px;
+  border-bottom: 1px solid alpha(@text, 0.08);
+  background-color: @raised;
+}
+
+window:not(.frost) .tab {
+  padding: 0 4px 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: @text3;
+}
+
+window:not(.frost) .tab button {
+  min-height: 26px;
+}
+
+window:not(.frost) .tab.current {
+  background-color: @surface;
+  color: @text;
+  box-shadow: 0 1px 2px alpha(@text, 0.12);
+}
+
+window:not(.frost) .tab button.close {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 5px;
+  opacity: 0.8;
+}
+
+window:not(.frost) .tab button.close:hover {
+  background-color: alpha(@text, 0.08);
+  opacity: 1;
+}
+
+window:not(.frost) .tab-strip button.new-tab {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 7px;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .tab-strip {
+  min-height: 40px;
+  padding: 0 var(--space-4);
+  background-color: @raised;
+}
+
+window.notes.frost .tab {
+  min-height: 26px;
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+  color: @text2;
+}
+
+window.notes.frost .tab button {
+  min-height: 24px;
+  padding: 0;
+  background: none;
+  font-weight: 400;
+}
+
+window.notes.frost .tab.current {
+  border-color: @border;
+  background-color: @card;
+  color: @text;
+}
+
+window.notes.frost .tab.current button {
+  font-weight: 600;
+}
+
+window.notes.frost .tab button.close {
+  min-width: 24px;
+  color: @text2;
+  -gtk-icon-size: 12px;
+}
+
+window.notes.frost .tab-strip button.new-tab {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+}
+
+window.notes.frost .tab button.close:hover,
+window.notes.frost .tab-strip button.new-tab:hover {
+  background-color: @control;
+}

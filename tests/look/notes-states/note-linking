@@ -1,0 +1,8 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# note-linking.png: `[[s` typed at the end of the third task, and the notes offered for it. The line is put there before
+# Notes starts, the note's date kept. The link that line had goes to the end of the note, out of sight, so that the
+# foot still counts the design's four.
+variant=full
+size=1240x760
+before='f="$HOME/Notes/Garden/Kitchen garden.md"; touch -r "$f" /tmp/date; sed -i "s/Fix the tap on the .*/Lime the beds, see the /" "$f"; printf "\n\n\n\n\n\n\n\n\n\n[[Rain barrel]]\n" >>"$f"; touch -r /tmp/date "$f"'
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:900,260;sleep:0.5;key:KEY_LEFTBRACE;key:KEY_LEFTBRACE;type:s;sleep:3'

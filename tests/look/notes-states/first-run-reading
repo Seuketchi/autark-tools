@@ -1,0 +1,8 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# first-run-reading.png: the folder being read. A pipe that nothing writes to, named as a note, holds the
+# reading where it is. The folder lists the newest entry first: Garden and Home are moved in again after the pipe,
+# so that they are read before it. The count differs from the design with what they hold.
+variant=640
+size=1240x760
+before='cd "$HOME/Notes" && mkfifo zz.md && for d in Garden Home; do mv "$d" ../moved && mv ../moved "$d"; done; cd "$HOME"'
+steps='sleep:3'

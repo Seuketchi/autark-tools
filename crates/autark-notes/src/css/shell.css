@@ -1,0 +1,325 @@
+/* The frame, the header over the note, menus and empty lines. Linen: every rule is for a window without `frost`, so
+   Frost (in the second part of each sheet) starts from the shared app sheet and none of this reaches it, and Linen draws what it always did. */
+
+window.notes:not(.frost) {
+  background-color: @surface;
+  color: @text;
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+/* Below the rules for each kind of button, which are more specific. */
+window:not(.frost) button {
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: @text;
+  min-height: 0;
+  padding: 0;
+}
+
+window.notes:not(.frost) .titlebar {
+  min-height: 0;
+  padding: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+}
+
+window:not(.frost) .heading {
+  padding: 16px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: @text3;
+}
+
+/* The header's two parts, over the list and over the rest, are one row. */
+window:not(.frost) .list-header {
+  padding: 10px 14px;
+  border-right: 1px solid alpha(@text, 0.08);
+}
+
+window:not(.frost) .list-header entry {
+  min-height: 32px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.06);
+  box-shadow: none;
+  color: @text;
+  outline: none;
+}
+
+window:not(.frost) .list-header entry image {
+  color: @text3;
+}
+
+window:not(.frost) button.new {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window:not(.frost) .empty {
+  padding: 24px;
+  color: @text3;
+}
+
+window:not(.frost) popover.menu > contents {
+  padding: 4px;
+  border-radius: 10px;
+  background-color: @surface;
+  border: 1px solid alpha(@text, 0.10);
+}
+
+window:not(.frost) popover.menu button {
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+
+window:not(.frost) popover.menu button:hover {
+  background-color: @accent_soft;
+}
+
+/* The "…" menu over a note */
+window:not(.frost) popover.menu modelbutton {
+  min-height: 0;
+  padding: 6px 12px;
+  border-radius: 6px;
+}
+
+window:not(.frost) popover.menu modelbutton:hover,
+window:not(.frost) popover.menu modelbutton:focus-visible {
+  background-color: @accent_soft;
+}
+
+window:not(.frost) popover.menu accelerator {
+  color: @text3;
+}
+
+window:not(.frost) popover.menu separator {
+  margin: 4px 6px;
+  background-color: alpha(@text, 0.08);
+}
+
+/* Editor */
+window:not(.frost) .toolbar {
+  min-height: 52px;
+  padding: 0 18px;
+  /* With the header's own 8 px, what was always between its buttons. */
+  border-spacing: 8px;
+  border-bottom: 1px solid alpha(@text, 0.08);
+}
+
+window:not(.frost) .path {
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  color: @text3;
+}
+
+/* A page's title, where a note has its path */
+window:not(.frost) .page-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window:not(.frost) button.tool,
+window:not(.frost) menubutton.tool > button {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 7px;
+  color: @heading;
+}
+
+window:not(.frost) button.tool:hover,
+window:not(.frost) menubutton.tool > button:hover,
+window:not(.frost) menubutton.tool > button:checked {
+  background-color: alpha(@text, 0.06);
+}
+
+window:not(.frost) button.link-tool {
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Note and Graph */
+window:not(.frost) .views {
+  padding: 2px;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.06);
+}
+
+window:not(.frost) .views button {
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+window:not(.frost) .views button:checked {
+  background-color: @surface;
+  box-shadow: 0 1px 2px alpha(@text, 0.12);
+}
+
+/* Frost: the shared app sheet (autark-common's app.css) draws the window, the two header rows (`.app-header`), the
+   sidebar's glass, the section labels, Note and Graph (`.app-segmented`), the capsule search, the fields, the buttons,
+   menus, tooltips and alerts; these sheets lay Notes out on it. Tokens and var() only. */
+
+window.notes.frost {
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+window.notes.frost .main,
+window.notes.frost .list-pane {
+  background-color: @surface;
+}
+
+window.notes.frost .list-pane {
+  box-shadow: inset -1px 0 alpha(@text, 0.08);
+}
+
+/* The one header row: the search field and New over the list, then the page's title or the note's path, the tools and
+   the view switch. */
+window.notes.frost .app-header.list-header {
+  padding: 0 var(--space-3) 0 0;
+}
+
+window.notes.frost .list-header entry.app-search {
+  min-height: 30px;
+}
+
+window.notes.frost button.new {
+  min-width: 28px;
+  padding: 0;
+}
+
+window.notes.frost .empty {
+  padding: var(--space-6);
+  color: @text3;
+}
+
+/* The rest of the header */
+window.notes.frost .app-header.toolbar {
+  padding: 0 var(--space-3);
+  /* The theme gives a `.toolbar` a gap of its own, over the header's 8 px. */
+  border-spacing: 0;
+}
+
+/* The menu button is a pixel wider on each side than the button it shows. */
+window.notes.frost menubutton.tool {
+  margin: 0 -1px;
+}
+
+window.notes.frost .views button {
+  padding: 0 11px;
+}
+
+window.notes.frost .page-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.notes.frost .path {
+  font-size: 12px;
+  color: @text3;
+}
+
+window.notes.frost button.tool,
+window.notes.frost menubutton.tool > button {
+  min-width: 28px;
+  padding: 0;
+  background: none;
+  color: @text;
+}
+
+window.notes.frost button.tool:hover,
+window.notes.frost menubutton.tool > button:hover,
+window.notes.frost menubutton.tool > button:checked {
+  background-color: @control;
+}
+
+window.notes.frost button.link-tool {
+  min-width: 44px;
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* The "…" menu: 220 px, its picked item filled with the accent. */
+window.notes.frost popover.note-menu > contents {
+  min-width: 208px;
+  padding: 6px;
+  border-radius: 10px;
+}
+
+window.notes.frost popover.note-menu modelbutton {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+window.notes.frost popover.note-menu modelbutton:hover,
+window.notes.frost popover.note-menu modelbutton:selected,
+window.notes.frost popover.note-menu modelbutton:focus-visible {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.frost popover.note-menu modelbutton accelerator {
+  font-size: 11px;
+}
+
+window.notes.frost popover.note-menu modelbutton:hover accelerator,
+window.notes.frost popover.note-menu modelbutton:selected accelerator,
+window.notes.frost popover.note-menu modelbutton:focus-visible accelerator {
+  color: @on_accent;
+}
+
+window.notes.frost popover.note-menu separator {
+  margin: var(--space-1) 6px;
+}
+
+/* One pane: the folders and the header on the window's glass; the list and the note meet as one sheet under the
+   header. What stays on the glass is written and drawn in the main ink, or on the accent where picked. */
+window.notes.frost.app-pane .main,
+window.notes.frost.app-pane .list-pane {
+  background: none;
+  box-shadow: none;
+}
+
+window.notes.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2) 0;
+  border-radius: var(--radius-sheet);
+}
+
+window.notes.frost.app-pane .app-sheet .list-pane {
+  box-shadow: inset -1px 0 alpha(@text, 0.08);
+}
+
+/* A single file's window has the one sheet, under its one header. */
+window.notes.file.frost.app-pane .main .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+  border-radius: var(--radius-sheet);
+}
+
+window.notes.frost.app-pane .sidebar .heading,
+window.notes.frost.app-pane .sidebar > scrolledwindow .heading:first-child,
+window.notes.frost.app-pane button.folder:not(.current) .count,
+window.notes.frost.app-pane .toolbar .path {
+  color: @text;
+}
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.notes.frost button.folder.current:focus-visible,
+window.notes.frost button.note.current:focus-visible,
+window.notes.frost button.tag.current:focus-visible,
+window.notes.frost .switcher button.result.selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}

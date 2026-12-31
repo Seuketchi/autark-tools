@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# file-main.png: the script, as it opens.
+variant=full
+size=820x640
+open=$HOME/Documents/copy-notes.sh
+steps='sleep:3'

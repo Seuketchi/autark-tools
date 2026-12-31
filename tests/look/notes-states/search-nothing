@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# search-nothing.png: words no note has, and Create.
+variant=full
+size=1240x760
+steps='click:330,26;type:sundial;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='click:536,26;type:sundial;sleep:3'

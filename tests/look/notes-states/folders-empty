@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# folders-empty.png: Trips/Someday, a folder with nothing in it.
+variant=full
+size=1240x760
+steps='click:80,250;sleep:3'

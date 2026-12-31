@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# saving-close-question.png: the window closed on text that could not be saved.
+variant=disk-full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:900,125;type:x;sleep:3;click:26,26;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:900,125;type:x;sleep:3;click:1196,26;sleep:3'

@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# search-results.png: “soil” typed in the header's field.
+variant=full
+size=1240x760
+steps='click:330,26;type:soil;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='click:536,26;type:soil;sleep:3'

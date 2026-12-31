@@ -1,0 +1,186 @@
+/* The cards that say a note could not be saved, renamed or trashed, and the question before closing. Linen: every
+   rule is for a window without `frost`. */
+
+/* The window behind a question. */
+window.notes:not(.frost).asking {
+  filter: brightness(0.7);
+}
+
+window.notes:not(.frost) .alert-card {
+  padding: 10px 12px 10px 16px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @surface;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+}
+
+window.notes:not(.frost) .alert-title {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+window.notes:not(.frost) .alert-card.danger .alert-title {
+  color: @danger;
+}
+
+window.notes:not(.frost) .alert-card.warning .alert-title {
+  color: @warning;
+}
+
+window.notes:not(.frost) .alert-body {
+  color: @text2;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window.notes:not(.frost) .alert-card button.card-action,
+window.notes:not(.frost).notes-dialog button {
+  min-height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background-image: none;
+  background-color: @control;
+  box-shadow: none;
+  color: @text;
+  font-weight: 500;
+}
+
+window.notes:not(.frost) .alert-card button.card-action.suggested-action,
+window.notes:not(.frost).notes-dialog button.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.notes:not(.frost) .alert-card button.card-action:hover,
+window.notes:not(.frost).notes-dialog button:hover {
+  filter: brightness(0.96);
+}
+
+window.notes:not(.frost) .alert-card button.card-close {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background-image: none;
+  background-color: transparent;
+  box-shadow: none;
+  color: @text;
+  -gtk-icon-size: 14px;
+}
+
+window.notes:not(.frost) .alert-card button.card-close:hover {
+  background-color: alpha(@text, 0.06);
+}
+
+window.notes:not(.frost).notes-dialog {
+  background-color: @surface;
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.notes:not(.frost).notes-dialog .ask-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.notes:not(.frost).notes-dialog .ask-detail {
+  color: @text2;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+/* The window behind a question. */
+window.notes.frost.asking {
+  filter: brightness(0.7);
+}
+
+window.notes.frost .alert-card {
+  padding: 10px var(--space-3) 10px var(--space-4);
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @surface;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+}
+
+window.notes.frost .alert-title {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+window.notes.frost .alert-card.danger .alert-title {
+  color: @danger;
+}
+
+window.notes.frost .alert-card.warning .alert-title {
+  color: @warning;
+}
+
+window.notes.frost .alert-body {
+  color: @text2;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window.notes.frost .alert-card button.card-action,
+window.notes.frost.notes-dialog button {
+  min-height: 30px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-control);
+  background-image: none;
+  background-color: @control;
+  box-shadow: none;
+  color: @text;
+  font-weight: 500;
+}
+
+window.notes.frost .alert-card button.card-action.suggested-action,
+window.notes.frost.notes-dialog button.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.notes.frost .alert-card button.card-action:hover,
+window.notes.frost.notes-dialog button:hover {
+  filter: brightness(0.96);
+}
+
+window.notes.frost .alert-card button.card-close {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-control);
+  background-image: none;
+  background-color: transparent;
+  box-shadow: none;
+  color: @text;
+  -gtk-icon-size: 14px;
+}
+
+window.notes.frost .alert-card button.card-close:hover {
+  background-color: alpha(@text, 0.06);
+}
+
+window.notes.frost.notes-dialog {
+  background-color: @surface;
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.notes.frost.notes-dialog .ask-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.notes.frost.notes-dialog .ask-detail {
+  color: @text2;
+}

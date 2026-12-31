@@ -1,0 +1,100 @@
+/* The note list. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) .list-pane {
+  border-right: 1px solid alpha(@text, 0.08);
+}
+
+window:not(.frost) .note-list {
+  padding: 0 8px 8px;
+}
+
+window:not(.frost) .note-list .heading {
+  padding: 10px 8px 4px;
+  text-transform: uppercase;
+}
+
+window:not(.frost) button.note {
+  padding: 10px;
+  border-radius: 10px;
+}
+
+window:not(.frost) button.note:hover {
+  background-color: alpha(@text, 0.04);
+}
+
+window:not(.frost) button.note.current {
+  background-color: @accent_soft;
+}
+
+window:not(.frost) button.note image {
+  color: @accent;
+  -gtk-icon-size: 12px;
+}
+
+window:not(.frost) .note-title {
+  font-weight: 600;
+}
+
+window:not(.frost) .date,
+window:not(.frost) .preview {
+  font-size: 12px;
+  color: @text3;
+}
+
+window:not(.frost) button.note.current .date,
+window:not(.frost) button.note.current .preview {
+  color: @accent_text;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .note-list {
+  padding: var(--space-2);
+}
+
+window.notes.frost .note-list .heading {
+  min-height: 26px;
+  padding: 0 var(--space-3);
+  font-size: 12px;
+  font-weight: 600;
+  color: @text2;
+}
+
+window.notes.frost button.note {
+  min-height: 52px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-card);
+  background: none;
+  color: @text;
+}
+
+window.notes.frost button.note:hover {
+  background-color: @control;
+}
+
+window.notes.frost button.note.current {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.frost button.note image {
+  color: @accent_text;
+  -gtk-icon-size: 12px;
+}
+
+window.notes.frost .note-title {
+  font-weight: 600;
+}
+
+window.notes.frost .date,
+window.notes.frost .preview {
+  font-size: 12px;
+  font-weight: 400;
+  color: @text2;
+}
+
+window.notes.frost button.note.current image,
+window.notes.frost button.note.current .date,
+window.notes.frost button.note.current .preview {
+  color: @on_accent;
+}

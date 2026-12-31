@@ -23,7 +23,9 @@ identical except for the bar's clock text.
   Settings talking to the real system bus, radios and files. See "Settings on a fake laptop" below.
 - `files.sh` is how Files is shot, tested and timed: **never `shoot.sh files`** on a machine whose drives matter, for the
   same reason. See "Files on a fake laptop" below.
-- `sandbox.sh` is the bubblewrap part `settings.sh` and `files.sh` share; its head says what a script gives it.
+- `notes.sh` is how Notes is shot and tested: **never `shoot.sh notes`**, which leaves Notes on the real system bus. See
+  "Notes on a fake laptop" below.
+- `sandbox.sh` is the bubblewrap part `settings.sh`, `files.sh` and `notes.sh` share; its head says what a script gives it.
 - `session.sh` is the private desktop: its own session bus, `HOME` and short `XDG_RUNTIME_DIR`, and a headless Wayfire
   with `blur`, `session-lock` and `stipc`. Source it from any script that needs one. It unsets the real session's
   sockets, and `wf.py` refuses any runtime directory that isn't a harness one, so nothing here can send a key or a
@@ -144,3 +146,24 @@ Each can only say how much is free, not how much of a bigger disk is taken: a us
 The states and variables are in the head of the script. Files is shot in Frost with the green accent, as the design is
 drawn, though Linen is the default look. An Inbox file is old by its status change time too, which no script can set, so
 a shot preloads a few lines of C that report the modification time for it; tests and the bench run without.
+
+## Notes on a fake laptop
+
+```sh
+cargo build -p autark-notes -p autark-wallpaper -p autark-shot
+tests/look/notes.sh before note-main light                    # -> tests/look/out/before.png, 2480x1520
+tests/look/notes.sh home-dark home-main dark
+LOOK=linen SIZE=960x760 tests/look/notes.sh half note-main    # half a 1920 px screen
+VARIANT=disk-full STEPS='click:700,400;type:x;sleep:1.5' tests/look/notes.sh full home-main   # a save that fails
+STEPS='sleep:0.5;outside:Garden/Kitchen garden.md;sleep:1.5' tests/look/notes.sh outside home-main
+tests/look/notes.sh test ''                                   # all the crate's tests, ignored ones too
+tests/look/notes.sh selftest                                  # the sandbox and every variant hold what they say
+```
+
+The sandbox is the one of Settings above. Inside is ada's made-up home with the Notes design's sample notes in `~/Notes`
+(`prep/notes-design.sh`) and a Trash of its own; no folder of notes, Trash, mail or keyring of the real system's is
+there. A state is a file in `notes-states/`, read as shell, that sets the window's size, the variant of the folder of
+notes (no links, 412 notes, a missing folder, a full disk and so on) and the input; the head of `notes.sh` lists them.
+
+Notes is shot in Frost with the green accent and `window_blur`, as the design is drawn. Its dates are the design's from
+28 December to the year's end, and as many days back from today before that.

@@ -443,6 +443,105 @@ pub fn first_shown_line(text: &str, title: &str) -> usize {
         .map_or(0, |range| range.end)
 }
 
+/// The space a line stands in, where it is not a plain line's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Space {
+    /// The empty line between two blocks, drawn thin off the editing line.
+    Gap,
+    /// A task under a task.
+    NextTask,
+    /// A quote under a quote.
+    NextQuote,
+}
+
+/// The characters whose line takes a [`Space`]. Only the first empty line after a block is thin: more of them are
+/// meant.
+pub fn spacing(text: &str, editing: Option<usize>) -> Vec<(usize, usize, Space)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let fenced = fenced_lines(&lines);
+    let task = |line: &str| {
+        line.trim_start().strip_prefix("- [").is_some_and(|rest| {
+            matches!(rest.chars().next(), Some(' ' | 'x' | 'X')) && rest.chars().nth(1) == Some(']')
+        })
+    };
+    let quote = |line: &str| line.trim_start().starts_with('>');
+    let mut found = Vec::new();
+    let mut start = 0;
+    for (number, line) in lines.iter().enumerate() {
+        let end = start + line.chars().count();
+        let above = number.checked_sub(1).map(|above| lines[above]);
+        if !fenced[number] {
+            if line.trim().is_empty() {
+                // The last line has no line break to make thin.
+                if editing != Some(number)
+                    && number + 1 < lines.len()
+                    && above.is_some_and(|above| !above.trim().is_empty())
+                {
+                    found.push((start, end + 1, Space::Gap));
+                }
+            } else if task(line) && above.is_some_and(task) {
+                found.push((start, end, Space::NextTask));
+            } else if quote(line) && above.is_some_and(quote) {
+                found.push((start, end, Space::NextQuote));
+            }
+        }
+        start = end + 1;
+    }
+    found
+}
+
+/// The `[[` the cursor (a character offset) stands in: where it begins, and what has been typed of the name since.
+/// Nothing in code, nor past the name (at `|` or `#`), nor once a `]` closes it.
+pub fn open_link(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let fenced = fenced_lines(&lines);
+    let mut start = 0;
+    for (number, line) in lines.iter().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        if cursor > start + chars.len() {
+            start += chars.len() + 1;
+            continue;
+        }
+        if fenced[number] {
+            return None;
+        }
+        let at = cursor - start;
+        let open = (0..at.saturating_sub(1))
+            .rev()
+            .find(|&i| chars[i] == '[' && chars[i + 1] == '[')?;
+        let typed: String = chars[open + 2..at].iter().collect();
+        if typed.contains(['[', ']', '|', '#']) {
+            return None;
+        }
+        let mut code = false;
+        inline(&chars, 0, &Style::Marker, &mut |from, to, style| {
+            code |= style == Style::Code && (from..to).contains(&open);
+        });
+        return (!code).then(|| (start + open, typed));
+    }
+    None
+}
+
+/// What putting the note `name` into the open `[[` at `cursor` replaces: from, to, and with what. A `]]` that
+/// closes it already is taken in, its `|alias` or `#heading` kept.
+pub fn completion(text: &str, cursor: usize, name: &str) -> Option<(usize, usize, String)> {
+    let (start, _) = open_link(text, cursor)?;
+    let after: String = text
+        .chars()
+        .skip(cursor)
+        .take_while(|&c| c != '\n')
+        .collect();
+    let (through, kept) = match after.find("]]") {
+        Some(close) if !after[..close].contains('[') => {
+            let inside = &after[..close];
+            let kept = inside.find(['|', '#']).map_or("", |at| &inside[at..]);
+            (inside.chars().count() + 2, kept)
+        }
+        _ => (0, ""),
+    };
+    Some((start, cursor + through, format!("[[{name}{kept}]]")))
+}
+
 fn inline(chars: &[char], from: usize, marker: &Style, push: &mut impl FnMut(usize, usize, Style)) {
     let find = |start: usize, pattern: &[char]| {
         (start..chars.len()).find(|&i| chars[i..].starts_with(pattern))
@@ -543,6 +642,90 @@ mod tests {
             .into_iter()
             .map(|span| (chars[span.start..span.end].iter().collect(), span.style))
             .collect()
+    }
+
+    /// The cursor where `^` stands.
+    fn at(marked: &str) -> (String, usize) {
+        let (before, after) = marked.split_once('^').unwrap();
+        (format!("{before}{after}"), before.chars().count())
+    }
+
+    #[test]
+    fn an_open_link_is_what_has_been_typed_since_its_brackets() {
+        for (marked, typed) in [
+            ("See [[^", Some("")),
+            ("See [[Kitchen gar^", Some("Kitchen gar")),
+            ("é [[Comp^]] after", Some("Comp")),
+            ("`code` then [[x^", Some("x")),
+            ("an unclosed ` [[x^", Some("x")),
+            ("See [[Compost]] and^", None),
+            ("See [[a|ali^", None),
+            ("See [[a#hea^", None),
+            ("one [ bracket^", None),
+            ("in `[[x^` code", None),
+            ("```\n[[x^\n```", None),
+            ("```[[x^", None),
+            ("[[x\nnext^", None),
+        ] {
+            let (text, cursor) = at(marked);
+            let open = open_link(&text, cursor);
+            assert_eq!(
+                open.as_ref().map(|(_, typed)| typed.as_str()),
+                typed,
+                "{marked:?}"
+            );
+        }
+        let (text, cursor) = at("é\nSee [[Co^");
+        assert_eq!(open_link(&text, cursor), Some((6, "Co".to_owned())));
+    }
+
+    #[test]
+    fn completing_a_link_replaces_what_was_typed_and_takes_in_its_closing() {
+        let done = |marked: &str| {
+            let (text, cursor) = at(marked);
+            let (from, to, with) = completion(&text, cursor, "Compost")?;
+            let chars: Vec<char> = text.chars().collect();
+            let mut new: String = chars[..from].iter().collect();
+            new.push_str(&with);
+            new.extend(&chars[to..]);
+            Some(new)
+        };
+        assert_eq!(done("See [[Co^ now"), Some("See [[Compost]] now".into()));
+        assert_eq!(done("See [[^]] now"), Some("See [[Compost]] now".into()));
+        assert_eq!(
+            done("See [[Co^st|the heap]]"),
+            Some("See [[Compost|the heap]]".into())
+        );
+        assert_eq!(
+            done("[[Co^ and [[Beans]]"),
+            Some("[[Compost]] and [[Beans]]".into())
+        );
+        assert_eq!(done("no link^"), None);
+    }
+
+    #[test]
+    fn one_empty_line_between_blocks_is_thin_and_tasks_and_quotes_keep_together() {
+        let text = "a\n\n\n- [ ] one\n- [x] two\n> q\n> r\n\n```\n\nx\n```\n";
+        let kinds = |editing| {
+            spacing(text, editing)
+                .into_iter()
+                .map(|(from, _, space)| {
+                    let line = text.chars().take(from).filter(|&c| c == '\n').count();
+                    (line, space)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kinds(None),
+            [
+                (1, Space::Gap),
+                (4, Space::NextTask),
+                (6, Space::NextQuote),
+                (7, Space::Gap),
+            ]
+        );
+        // The line being typed on is as high as any other.
+        assert!(!kinds(Some(1)).contains(&(1, Space::Gap)));
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# folders-vault-menu.png: the menu under the folder's name, at the top of the sidebar.
+variant=full
+size=1240x760
+steps='click:60,68;sleep:2'
+[ "${LOOK:-}" != linen ] || steps='click:60,35;sleep:2'

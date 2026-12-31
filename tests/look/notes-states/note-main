@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# note-main.png: Kitchen garden, opened with Ctrl+O so that it works before and after Home is built. The long wait is
+# for GTK to put away the focus ring it draws after keys: the design has none.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:5'

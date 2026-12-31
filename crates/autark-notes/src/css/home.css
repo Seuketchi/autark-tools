@@ -1,0 +1,68 @@
+/* Home. Linen: every rule is for a window without `frost`. */
+
+/* The places the cards stand in add nothing round them. */
+window:not(.frost) .home-page flowboxchild {
+  padding: 0;
+  border-radius: 8px;
+  background: none;
+}
+
+window:not(.frost) .home-page .shelf-heading {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+window:not(.frost) .home-page .lit-title {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window:not(.frost) .home-page .lit-place,
+window:not(.frost) .home-page .map-count {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window:not(.frost) .home-page button.open-lit {
+  min-height: 30px;
+  padding: 0 12px;
+  background-color: @accent;
+  color: @on_accent;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .home-page flowboxchild {
+  padding: 0;
+  border-radius: var(--radius-sheet);
+  background: none;
+}
+
+window.notes.frost .home-page .shelf-heading {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+window.notes.frost .home-page .lit-title {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window.notes.frost .home-page .lit-place,
+window.notes.frost .home-page .map-count {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window.notes.frost .home-page button.open-lit {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+}

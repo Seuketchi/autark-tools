@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# search-motion.png: the first letters of “soil”: the map and the list before the word is whole.
+variant=full
+size=1240x760
+steps='click:330,26;type:so;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='click:536,26;type:so;sleep:3'
