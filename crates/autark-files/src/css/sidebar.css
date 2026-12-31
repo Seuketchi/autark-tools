@@ -1,0 +1,231 @@
+/* The sidebar (sidebar.rs). Linen rules first, each with :not(.frost). */
+
+/* Sidebar */
+window:not(.frost) .sidebar {
+  background-color: @sidebar;
+  border-right: 1px solid alpha(@text, 0.06);
+  padding: 14px 10px;
+}
+
+window:not(.frost) .sidebar .heading {
+  padding: 16px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: @text3;
+}
+
+window:not(.frost) button.place {
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+}
+
+window:not(.frost) button.place:hover {
+  background-color: alpha(@text, 0.05);
+}
+
+window:not(.frost) button.place.current {
+  background-color: alpha(@text, 0.08);
+  font-weight: 600;
+}
+
+window:not(.frost) button.place .note {
+  font-size: 11px;
+  color: @text2;
+}
+
+window:not(.frost) button.place .note.count {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* A file held over a row that will take it. */
+window:not(.frost) button.place:drop(active),
+window:not(.frost) .ejectable:drop(active) button.place {
+  background-color: @accent_soft;
+  box-shadow: inset 0 0 0 2px @accent;
+}
+
+/* The eject button on a removable drive's row. */
+window:not(.frost) button.eject {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: @text2;
+}
+
+window:not(.frost) button.eject:hover {
+  background-color: alpha(@text, 0.08);
+}
+
+window:not(.frost) button.eject:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+/* A section's heading is a button so the keyboard reaches it; it looks like the label it is, with a ring on focus. */
+window:not(.frost) button.section-head {
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+}
+
+window:not(.frost) button.section-head:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+/* The sidebar: rows as Settings has them, the current one filled with the accent. */
+window.files.frost .app-sidebar {
+  padding: 0 var(--space-3) var(--space-2);
+}
+
+/* The window buttons' row at the top of the sidebar: the header's height, the dots where the header puts them. */
+window.files.frost .sidebar-head {
+  min-height: 52px;
+  margin-left: -4px;
+}
+
+window.files.frost button.place {
+  min-height: var(--row-height);
+  padding: 0 8px 0 6px;
+  border-radius: 6px;
+  background: none;
+  color: @text;
+  font-weight: 400;
+}
+
+window.files.frost button.place:hover {
+  background-color: @control;
+}
+
+window.files.frost button.place.current {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 500;
+}
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.files.frost button.place.current:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+window.files.frost button.place.current .note,
+window.files.frost button.place.current .branch-mark {
+  color: @on_accent;
+}
+
+window.files.frost button.place .note {
+  font-size: 11px;
+  color: @text3;
+}
+
+window.files.frost button.place .note.count {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* A file held over a row that will take it: the soft accent and its edge, over the current row's fill too. */
+window.files.frost button.place:drop(active),
+window.files.frost .ejectable:drop(active) button.place {
+  background-color: @accent_soft;
+  box-shadow: inset 0 0 0 2px @accent;
+  color: @text;
+}
+
+window.files.frost button.place:drop(active) .note,
+window.files.frost button.place:drop(active) .branch-mark,
+window.files.frost .ejectable:drop(active) button.place .note {
+  color: @text;
+}
+
+/* The eject button on a removable drive's row, in the row's own ink. */
+window.files.frost button.eject {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: @text;
+}
+
+window.files.frost button.eject:hover {
+  background-color: alpha(@text, 0.1);
+}
+
+window.files.frost button.eject:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+/* It lies over its row, so it wears the row's fill itself. */
+window.files.frost button.eject.current {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.files.frost button.eject.current:hover {
+  box-shadow: inset 0 0 0 1px @on_accent;
+}
+
+window.files.frost button.eject.current:focus-visible {
+  outline-color: @on_accent;
+}
+
+window.files.frost .ejectable:drop(active) button.eject {
+  color: @text;
+}
+
+/* A section's name, in plain case and the text's ink, 10 px under the section before it. */
+window.files.frost .app-sidebar button.section-head .app-section {
+  min-height: 24px;
+  margin: 0;
+  padding: 0 8px;
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: @text;
+}
+
+window.files.frost .app-sidebar button.section-head:not(:first-child) {
+  margin-top: 10px;
+}
+
+/* A section's heading is a button so the keyboard reaches it; it looks like the label it is, with a ring on focus. */
+window.files.frost button.section-head {
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+}
+
+window.files.frost button.section-head:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+window.files.frost.app-pane .app-sidebar {
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+window.files.frost.app-pane .sidebar-head {
+  margin-left: 0;
+}
+
+window.files.frost.app-pane button.place:not(.current) .note,
+window.files.frost.app-pane button.place:not(.current) .branch-mark {
+  color: @text;
+}

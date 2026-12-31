@@ -9,12 +9,13 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use autark_common::{kit, theme};
 use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gio, glib, pango};
 
 use crate::menus::Ctx;
 use crate::window::Window;
-use crate::{entry, sidebar};
+use crate::{dialog, entry, sidebar};
 
 pub const ACTIONS: &[&str] = &[];
 pub const RESERVED: &[&str] = &[];
@@ -272,8 +273,8 @@ fn at_risk(paths: &[PathBuf], budget: usize) -> (Vec<(PathBuf, Risk)>, bool) {
 }
 
 /// Whether `path` is a repo or a worktree or holds one, looking through at most `budget` folders; `None` when it
-/// ran out before it could tell. It goes by names alone (a `.git` in a folder), so nothing is opened, and links
-/// aren't followed.
+/// ran out before it could tell, or met a folder it can't read. It goes by names alone (a `.git` in a folder, or a
+/// bare repo's `HEAD`, `objects` and `refs`), so nothing is opened, and links aren't followed.
 pub fn holds_repo(path: &Path, budget: usize) -> Option<bool> {
     let mut folders = vec![path.to_path_buf()];
     let mut looked = 0;
@@ -282,14 +283,15 @@ pub fn holds_repo(path: &Path, budget: usize) -> Option<bool> {
             return None;
         }
         looked += 1;
-        if folder.join(".git").symlink_metadata().is_ok() {
+        let bare = folder.join("HEAD").symlink_metadata().is_ok()
+            && folder.join("objects").is_dir()
+            && folder.join("refs").is_dir();
+        if bare || folder.join(".git").symlink_metadata().is_ok() {
             return Some(true);
         }
-        let Ok(items) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for item in items.flatten() {
-            if item.file_type().is_ok_and(|kind| kind.is_dir()) {
+        for item in std::fs::read_dir(&folder).ok()? {
+            let item = item.ok()?;
+            if item.file_type().ok()?.is_dir() {
                 folders.push(item.path());
             }
         }
@@ -327,6 +329,29 @@ fn risk_of(dir: &Path) -> Option<Risk> {
     })
 }
 
+/// The links among `found` as `(worktree, repo)`, each once whether it was found from the worktree's side or the repo's.
+fn links(found: &[(PathBuf, Risk)]) -> Vec<(&Path, &Path)> {
+    let mut all: Vec<(&Path, &Path)> = Vec::new();
+    for (repo, risk) in found {
+        match risk {
+            Risk::Worktree { main } => all.push((repo, main)),
+            Risk::Linked { worktrees } => all.extend(
+                worktrees
+                    .iter()
+                    .map(|worktree| (worktree.as_path(), repo.as_path())),
+            ),
+            Risk::Alone => {}
+        }
+    }
+    let mut once = Vec::new();
+    for link in all {
+        if !once.contains(&link) {
+            once.push(link);
+        }
+    }
+    once
+}
+
 /// The warning's heading and detail for moving `paths`, which are or hold the repos in `found`; `stopped` when
 /// not every folder in them was looked through.
 fn warning(paths: &[PathBuf], found: &[(PathBuf, Risk)], stopped: bool) -> (String, String) {
@@ -352,29 +377,14 @@ fn warning(paths: &[PathBuf], found: &[(PathBuf, Risk)], stopped: bool) -> (Stri
         (_, [_]) => "One of these is a git repo".to_owned(),
         _ => format!("These hold {} git repos", found.len()),
     };
-    // Each link once, whether it was found from the worktree's side or the repo's.
-    let mut links: Vec<(&Path, &Path)> = Vec::new();
-    for (repo, risk) in found {
-        match risk {
-            Risk::Worktree { main } => links.push((repo, main)),
-            Risk::Linked { worktrees } => links.extend(
-                worktrees
-                    .iter()
-                    .map(|worktree| (worktree.as_path(), repo.as_path())),
-            ),
-            Risk::Alone => {}
-        }
-    }
     let mut lines: Vec<String> = Vec::new();
-    for (worktree, main) in links {
+    for (worktree, main) in links(found) {
         let line = format!(
             "“{}” is a linked worktree of “{}”.",
             entry::tilde(worktree),
             entry::tilde(main)
         );
-        if !lines.contains(&line) {
-            lines.push(line);
-        }
+        lines.push(line);
     }
     let linked = !lines.is_empty();
     lines.truncate(4);
@@ -427,22 +437,57 @@ fn ask(
     go_on: impl FnOnce(&Window) + 'static,
 ) {
     let (heading, detail) = warning(paths, found, stopped);
-    let dialog = gtk::AlertDialog::builder()
-        .message(heading)
-        .detail(detail)
-        .buttons(["Cancel", "Continue"])
-        .cancel_button(0)
-        .default_button(0)
-        .modal(true)
+    let question = dialog::confirm(win, &heading, &detail, "Continue", false, go_on);
+    if let [(worktree, main)] = links(found)[..] {
+        question.width(460);
+        question.add(&tied(main, worktree));
+    }
+}
+
+/// A repo and its one linked worktree as two folders joined by a line.
+fn tied(main: &Path, worktree: &Path) -> gtk::Box {
+    let pair = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    pair.set_halign(gtk::Align::Center);
+    pair.set_margin_top(8);
+    pair.set_margin_bottom(8);
+    let folder = |path: &Path, pages: usize| {
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let name = gtk::Label::builder()
+            .label(path.file_name().unwrap_or_default().to_string_lossy())
+            .ellipsize(pango::EllipsizeMode::Middle)
+            .max_width_chars(16)
+            .build();
+        name.add_css_class("ask-label");
+        column.append(&dialog::folder_art(72, pages));
+        column.append(&name);
+        column
+    };
+    let tie = gtk::DrawingArea::builder()
+        .content_width(96)
+        .content_height(24)
+        // Level with the middle of the folders, not of the folders and their names.
+        .valign(gtk::Align::Start)
+        .margin_top(27)
+        .accessible_role(gtk::AccessibleRole::Presentation)
         .build();
-    let me = win.me.clone();
-    dialog.choose(Some(&win.window), gio::Cancellable::NONE, move |answer| {
-        if answer == Ok(1)
-            && let Some(this) = me.upgrade()
-        {
-            go_on(&this);
+    theme::redraw_on_change(&tie);
+    tie.set_draw_func(|_, cr, _, _| {
+        kit::source(cr, &theme::look().palette.accent);
+        cr.set_line_width(2.0);
+        for (from, to) in [
+            ((4.0, 12.0), (92.0, 12.0)),
+            ((4.0, 8.0), (4.0, 16.0)),
+            ((92.0, 8.0), (92.0, 16.0)),
+        ] {
+            cr.move_to(from.0, from.1);
+            cr.line_to(to.0, to.1);
         }
+        let _ = cr.stroke();
     });
+    pair.append(&folder(main, 3));
+    pair.append(&tie);
+    pair.append(&folder(worktree, 2));
+    pair
 }
 
 #[cfg(test)]
@@ -516,6 +561,59 @@ mod tests {
         let (found, stopped) = at_risk(paths, LOOKED);
         assert!(!stopped);
         found
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn moving_a_worktree_asks_and_goes_on_only_on_continue() {
+        use crate::dialog::testing::*;
+
+        let win = window();
+        let code = glib::home_dir().join("code");
+        repo(&code.join("asked-main"), "ref: refs/heads/main");
+        worktree(&code.join("asked-main"), &code.join("asked-tree"), "tree");
+        let tree = code.join("asked-tree");
+        let went = Rc::new(Cell::new(0));
+        let ask = || {
+            let went = went.clone();
+            guard(&win, std::slice::from_ref(&tree), move |_| {
+                went.set(went.get() + 1)
+            });
+            spin();
+            question()
+        };
+
+        let asked_now = ask();
+        let said = words(&asked_now);
+        assert_eq!(said[0], "“asked-tree” is a linked worktree");
+        assert!(
+            said[1].contains("“~/code/asked-tree” is a linked worktree of “~/code/asked-main”.")
+        );
+        // The two are drawn, the repo first.
+        assert_eq!(said[2..4], ["asked-main", "asked-tree"]);
+        enter(&asked_now);
+        spin();
+        assert!(asked().is_empty());
+        assert_eq!(went.get(), 0, "Enter cancels");
+
+        escape(&ask());
+        spin();
+        assert_eq!(went.get(), 0, "Escape cancels");
+
+        button(&ask(), "Continue").emit_clicked();
+        spin();
+        assert_eq!(went.get(), 1);
+
+        // Nothing to warn about: no question.
+        let plain = code.join("asked-plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let went_on = went.clone();
+        guard(&win, std::slice::from_ref(&plain), move |_| {
+            went_on.set(went_on.get() + 1)
+        });
+        spin();
+        assert!(asked().is_empty());
+        assert_eq!(went.get(), 2);
     }
 
     #[test]
@@ -610,6 +708,37 @@ mod tests {
         assert_eq!(holds_repo(&temp.0.join("plain"), 100), Some(false));
         // plain, a and b are three folders: two aren't enough to tell.
         assert_eq!(holds_repo(&temp.0.join("plain"), 2), None);
+    }
+
+    #[test]
+    fn a_bare_repo_is_a_repo_and_a_folder_that_cannot_be_read_is_not_said_to_hold_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Temp::new("bare");
+        for folder in [
+            "mirrors/app.git/objects",
+            "mirrors/app.git/refs",
+            "notes/objects",
+        ] {
+            std::fs::create_dir_all(temp.0.join(folder)).unwrap();
+        }
+        std::fs::write(
+            temp.0.join("mirrors/app.git/HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::write(temp.0.join("notes/HEAD"), "not a repo").unwrap();
+        assert_eq!(holds_repo(&temp.0.join("mirrors"), 100), Some(true));
+        assert_eq!(holds_repo(&temp.0.join("notes"), 100), Some(false));
+
+        let locked = temp.0.join("closed/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+        mode(0).unwrap();
+        // Root reads it all the same, and then there is nothing to check.
+        if std::fs::read_dir(&locked).is_err() {
+            assert_eq!(holds_repo(&temp.0.join("closed"), 100), None);
+        }
+        mode(0o700).unwrap();
     }
 
     #[test]

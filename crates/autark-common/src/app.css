@@ -31,6 +31,7 @@
      .destructive-action on the button that confirms a destructive act: danger fill
      .flat               on a button: no fill until hovered
      .app-segmented      a row of linked toggle buttons, the checked one raised
+     .picture            a page's picture, the wallpaper under .picture-veil (`kit::picture`)
      .app-card           a card on the window: surface, hairline, card radius
      .app-group          grouped rows: an .app-card whose .app-row children are split by hairlines
      .app-row            a row in a group
@@ -43,6 +44,8 @@
      tooltip             a glass capsule, as the dock's
      window.dialog.alert an alert, as a panel
      window.dialog.message the same, as GTK 4.22 names it
+     .question           on a window that asks a question over another (`kit::question`); .ask-title and .ask-detail
+     .asking             on the window behind a question: dimmed
      .app-empty          an empty state: icon, caption and a primary button
      .app-pane           on an adopted window that is one pane of glass: its header and sidebar have no fill of their own
      .app-sheet          the solid sheet laid in such a pane, for its content
@@ -418,6 +421,11 @@ window.autark-app.dark .app-segmented button:checked {
   box-shadow: none;
 }
 
+/* A page's picture (`kit::picture`): the wallpaper under the veil. */
+
+.picture { border-radius: 12px; border: 1px solid @border; }
+.picture-veil { background-color: @veil; }
+
 /* Cards, groups and rows */
 
 .app-card,
@@ -681,6 +689,32 @@ window.dialog.alert .dialog-action-area button.destructive-action:focus-visible,
 window.dialog.message .dialog-action-area button.destructive-action:focus-visible {
   outline: 2px solid @on_danger;
   outline-offset: -4px;
+}
+
+/* A question over a window (`kit::question`), and the window behind it */
+
+window.autark-app.question {
+  background-color: @surface;
+  border: 1px solid @border;
+  border-radius: 18px;
+}
+
+window.autark-app.question .ask-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.autark-app.question .ask-detail {
+  color: @text2;
+}
+
+window.autark-app.question button {
+  min-height: 30px;
+  padding: 0 14px;
+}
+
+window.autark-app.asking {
+  filter: brightness(0.7);
 }
 
 /* Empty state */

@@ -1,0 +1,97 @@
+/* The question when a name is taken (clash.rs): the two side by side. Linen rules first, each with :not(.frost). */
+
+window.files-dialog:not(.frost) .clash-side {
+  padding: 11px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @raised;
+}
+
+window.files-dialog:not(.frost) .clash-side.newer {
+  padding: 10px;
+  border: 2px solid @accent;
+}
+
+window.files-dialog:not(.frost) .clash-head {
+  min-height: 22px;
+}
+
+window.files-dialog:not(.frost) .clash-which {
+  font-weight: 600;
+}
+
+window.files-dialog:not(.frost) .clash-newer {
+  padding: 0 8px;
+  border-radius: 999px;
+  background-color: @accent;
+  color: @on_accent;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+window.files-dialog:not(.frost) .clash-facts {
+  font-size: 11px;
+  color: @text2;
+}
+
+window.files-dialog:not(.frost) checkbutton {
+  min-height: 18px;
+  padding: 0;
+  border-spacing: 8px;
+}
+
+window.files-dialog:not(.frost) checkbutton check {
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost.files-dialog .clash-side {
+  padding: 11px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @raised;
+}
+
+window.files.frost.files-dialog .clash-side.newer {
+  padding: 10px;
+  border: 2px solid @accent;
+}
+
+window.files.frost.files-dialog .clash-head {
+  min-height: 22px;
+}
+
+window.files.frost.files-dialog .clash-which {
+  font-weight: 600;
+}
+
+window.files.frost.files-dialog .clash-newer {
+  padding: 0 8px;
+  border-radius: 999px;
+  background-color: @accent;
+  color: @on_accent;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+window.files.frost.files-dialog .clash-facts {
+  font-size: 11px;
+  color: @text2;
+}
+
+window.files.frost.files-dialog checkbutton {
+  min-height: 18px;
+  padding: 0;
+  border-spacing: 8px;
+}
+
+window.files.frost.files-dialog checkbutton check {
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+}

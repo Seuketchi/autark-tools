@@ -9,14 +9,14 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::menus::{self, Ctx, Section};
-use crate::window::{Mode, Window};
+use crate::window::{self, Mode, Window};
 use crate::{drives, edit, entry, inbox, listing, sidebar, speak};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Location {
     Folder(PathBuf),
     Trash,
-    /// Recently used files (`recents::items`).
+    /// Recently used files (`recents::files`).
     Recents,
     /// `folder` as it was: inside a snapshot mounted at `root`, which shows as `label` ("Yesterday, 14:00").
     /// Nothing in it can be changed.
@@ -26,6 +26,12 @@ pub enum Location {
         folder: PathBuf,
         label: String,
     },
+    /// The page that tidies the home folder.
+    #[allow(dead_code, reason = "opened by the tidy report (F-19)")]
+    Tidy,
+    /// A drive's page, by its block device's object path (`drives::Volume::object`).
+    #[allow(dead_code, reason = "opened by the sidebar's drives (F-18)")]
+    Volume(String),
 }
 
 impl Location {
@@ -34,7 +40,11 @@ impl Location {
     pub fn read_only(&self) -> bool {
         match self {
             Location::Folder(path) => !writable(path),
-            Location::Trash | Location::Recents | Location::Past { .. } => true,
+            Location::Trash
+            | Location::Recents
+            | Location::Past { .. }
+            | Location::Tidy
+            | Location::Volume(_) => true,
         }
     }
 
@@ -88,7 +98,7 @@ const CHANGES: &[&str] = &[
 /// changes; Recents and the Trash have their own rules in their menus.
 pub fn allowed(action: &str, location: &Location) -> bool {
     let fixed = match location {
-        Location::Past { .. } => true,
+        Location::Past { .. } | Location::Tidy | Location::Volume(_) => true,
         Location::Folder(path) => !writable(path),
         Location::Trash | Location::Recents => false,
     };
@@ -295,8 +305,9 @@ fn arrive(win: &Window, location: Location) {
     win.focus_view();
     if let Mode::Pick(pick) = &win.mode {
         pick.moved(win);
-        listing::when_listed(win, Window::focus_empty_view);
     }
+    // With nothing in it the rows the keyboard is on go, and it must stay with the view: Ctrl+V pastes there.
+    listing::when_listed(win, Window::focus_empty_view);
 }
 
 /// Whether the window is on its way somewhere (the search box is being cleared for it).
@@ -371,8 +382,27 @@ struct Crumb {
     to: Option<Location>,
 }
 
-/// The path bar for `location`: from Home when it is in the home folder, else from the system disk, `system`.
-fn crumbs(location: &Location, home: &Path, system: &str) -> Vec<Crumb> {
+/// The user's own folders (Documents, Pictures and the rest), where a path bar may start.
+fn shelves() -> Vec<PathBuf> {
+    use glib::UserDirectory::*;
+    [
+        Desktop,
+        Documents,
+        Downloads,
+        Music,
+        Pictures,
+        Videos,
+        PublicShare,
+        Templates,
+    ]
+    .into_iter()
+    .filter_map(glib::user_special_dir)
+    .collect()
+}
+
+/// The path bar for `location`: from the user folder it is in (`shelves`), else from Home when it is in the home
+/// folder, else from the system disk, `system`.
+fn crumbs(location: &Location, home: &Path, shelves: &[PathBuf], system: &str) -> Vec<Crumb> {
     let named = |name: &str| Crumb {
         name: name.to_owned(),
         to: None,
@@ -381,15 +411,20 @@ fn crumbs(location: &Location, home: &Path, system: &str) -> Vec<Crumb> {
         Location::Trash => vec![named("Trash")],
         Location::Recents => vec![named("Recents")],
         Location::Folder(path) => {
-            let (start, name, rest) = match path.strip_prefix(home) {
-                Ok(rest) => (home.to_path_buf(), "Home", rest),
-                Err(_) => (
-                    PathBuf::from("/"),
-                    system,
-                    path.strip_prefix("/").unwrap_or(path),
+            // A folder named as home, or one above it, is no shelf.
+            let shelf = shelves
+                .iter()
+                .find(|shelf| path.starts_with(shelf) && !home.starts_with(shelf));
+            let (start, name) = match shelf {
+                Some(shelf) => (
+                    shelf.clone(),
+                    shelf.file_name().unwrap_or_default().to_string_lossy(),
                 ),
+                None if path.starts_with(home) => (home.to_path_buf(), "Home".into()),
+                None => (PathBuf::from("/"), system.into()),
             };
-            let mut shown = steps(start, name, rest, Location::Folder);
+            let rest = path.strip_prefix(&start).unwrap_or(path);
+            let mut shown = steps(start.clone(), &name, rest, Location::Folder);
             // Downloads is the Inbox here; on disk it keeps its name.
             if let Some(inbox) = inbox::folder() {
                 for crumb in &mut shown {
@@ -412,6 +447,12 @@ fn crumbs(location: &Location, home: &Path, system: &str) -> Vec<Crumb> {
                 label: label.clone(),
             })
         }
+        Location::Tidy => {
+            let mut shown = steps(home.to_path_buf(), "Home", Path::new(""), Location::Folder);
+            shown.push(named("Tidy Home"));
+            shown
+        }
+        Location::Volume(object) => vec![named(&crate::mount::volume_name(object))],
     }
 }
 
@@ -434,9 +475,14 @@ fn steps(start: PathBuf, name: &str, rest: &Path, at: impl Fn(PathBuf) -> Locati
 
 /// The name a location goes by: the last crumb of its path bar.
 fn title(location: &Location) -> String {
-    crumbs(location, &glib::home_dir(), &drives::system_name())
-        .pop()
-        .map_or_else(|| "Files".to_owned(), |crumb| crumb.name)
+    crumbs(
+        location,
+        &glib::home_dir(),
+        &shelves(),
+        &drives::system_name(),
+    )
+    .pop()
+    .map_or_else(|| "Files".to_owned(), |crumb| crumb.name)
 }
 
 /// The most crumbs the path bar shows before it folds the middle ones into "…".
@@ -449,7 +495,11 @@ enum Shown {
     Folded(std::ops::Range<usize>),
 }
 
-fn collapse(count: usize) -> Vec<Shown> {
+fn collapse(count: usize, narrow: bool) -> Vec<Shown> {
+    // A narrow window says only where it is; what is above folds away.
+    if narrow && count > 1 {
+        return vec![Shown::Folded(0..count - 1), Shown::Crumb(count - 1)];
+    }
     if count <= SHOWN {
         return (0..count).map(Shown::Crumb).collect();
     }
@@ -459,7 +509,7 @@ fn collapse(count: usize) -> Vec<Shown> {
     shown
 }
 
-fn refresh_toolbar(win: &Window) {
+pub(crate) fn refresh_toolbar(win: &Window) {
     {
         let part = win.part::<Part>();
         let history = part.history.borrow();
@@ -467,11 +517,17 @@ fn refresh_toolbar(win: &Window) {
         win.forward.set_sensitive(!history.forward.is_empty());
     }
     win.empty_trash.set_visible(win.in_trash());
+    win.show_view_tools();
     while let Some(child) = win.crumbs.first_child() {
         win.crumbs.remove(&child);
     }
     let location = win.location.borrow().clone();
-    let all = crumbs(&location, &glib::home_dir(), &drives::system_name());
+    let all = crumbs(
+        &location,
+        &glib::home_dir(),
+        &shelves(),
+        &drives::system_name(),
+    );
     // A dialog keeps the title it was asked for.
     let own = match &win.mode {
         Mode::Pick(pick) => pick.title(),
@@ -481,9 +537,10 @@ fn refresh_toolbar(win: &Window) {
         own.unwrap_or_else(|| all.last().map_or("Files", |crumb| crumb.name.as_str())),
     ));
     let last = all.len().saturating_sub(1);
-    for (n, shown) in collapse(all.len()).into_iter().enumerate() {
+    let narrow = !win.room.get().sidebar;
+    for (n, shown) in collapse(all.len(), narrow).into_iter().enumerate() {
         if n > 0 {
-            let separator = gtk::Label::new(Some("›"));
+            let separator = window::mark(window::NEXT, 14);
             separator.add_css_class("separator");
             win.crumbs.append(&separator);
         }
@@ -577,37 +634,15 @@ fn typed(text: &str, home: &Path, here: &Path) -> Option<PathBuf> {
 }
 
 /// Completes the last part of `text` to the folders that start with it: as far as they all agree, and with a "/"
-/// once there is only one. Folders starting with "." count only when the part does.
+/// once there is only one.
 fn complete(text: &str, home: &Path, here: &Path) -> Option<String> {
-    let (folder_text, start) = match text.rfind('/') {
-        Some(at) => (&text[..=at], &text[at + 1..]),
-        None if text == "~" => return Some("~/".to_owned()),
-        None => ("", text),
-    };
-    let folder = if folder_text.is_empty() {
-        here.to_path_buf()
-    } else {
-        typed(folder_text, home, here)?
-    };
-    let mut names: Vec<String> = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .filter(|item| item.path().is_dir())
-        .filter_map(|item| item.file_name().into_string().ok())
-        .filter(|name| start.starts_with('.') || !name.starts_with('.'))
-        .collect();
-    names.sort();
-    let mut matching: Vec<&String> = names
-        .iter()
-        .filter(|name| name.starts_with(start))
-        .collect();
-    if matching.is_empty() {
-        let lower = start.to_lowercase();
-        matching = names
-            .iter()
-            .filter(|name| name.to_lowercase().starts_with(&lower))
-            .collect();
+    if text == "~" {
+        return Some("~/".to_owned());
     }
+    let (folder_text, start) = split(text);
+    let folder = folder_of(folder_text, home, here)?;
+    let names = folders_in(&folder);
+    let matching = matching(start, &names);
     let first = matching.first()?;
     let mut shared = first.len();
     for name in &matching[1..] {
@@ -628,6 +663,236 @@ fn complete(text: &str, home: &Path, here: &Path) -> Option<String> {
         out.push('/');
     }
     Some(out)
+}
+
+/// What is typed: the folder, up to its last "/", and the beginning of a name in it.
+fn split(text: &str) -> (&str, &str) {
+    text.split_at(text.rfind('/').map_or(0, |at| at + 1))
+}
+
+/// The folder that the typed `folder_text` names; with none typed, the one the window is on.
+fn folder_of(folder_text: &str, home: &Path, here: &Path) -> Option<PathBuf> {
+    if folder_text.is_empty() {
+        Some(here.to_path_buf())
+    } else {
+        typed(folder_text, home, here)
+    }
+}
+
+/// The names of the folders in `folder`, in order. Only a link is looked into, to see whether it leads to one.
+fn folders_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|item| {
+            item.file_type()
+                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && item.path().is_dir()))
+        })
+        .filter_map(|item| item.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The `names` that start with `start`, or else that do whatever the case. Folders starting with "." count only
+/// when the part does.
+fn matching<'a>(start: &str, names: &'a [String]) -> Vec<&'a String> {
+    let shown = |name: &&String| start.starts_with('.') || !name.starts_with('.');
+    let exact: Vec<&String> = names
+        .iter()
+        .filter(shown)
+        .filter(|name| name.starts_with(start))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let lower = start.to_lowercase();
+    names
+        .iter()
+        .filter(shown)
+        .filter(|name| name.to_lowercase().starts_with(&lower))
+        .collect()
+}
+
+/// How many folders the list under Go to Folder shows at most.
+const SUGGESTED: usize = 8;
+
+/// The folders of `names` that the last part of `text` begins, each as the path to type.
+fn suggestions(text: &str, names: &[String]) -> Vec<String> {
+    let (folder_text, start) = split(text);
+    matching(start, names)
+        .into_iter()
+        .take(SUGGESTED)
+        .map(|name| format!("{folder_text}{name}"))
+        .collect()
+}
+
+/// What Enter goes to in Go to Folder: what is typed, or the folder the list has lit, when the arrows were used to
+/// light it or what is typed names nothing.
+fn goes_to<'a>(typed: &'a str, chosen: Option<&'a str>, moved: bool, real: bool) -> &'a str {
+    match chosen {
+        Some(chosen) if moved || !real => chosen,
+        _ => typed,
+    }
+}
+
+/// The list under Go to Folder's field: the folders that what is typed begins. The keyboard stays in the field, whose
+/// arrows walk the list.
+struct Completion {
+    list: gtk::Popover,
+    rows: gtk::Box,
+    /// The folder whose names are kept, as typed, and those names.
+    names: RefCell<Option<(String, Vec<String>)>>,
+    paths: RefCell<Vec<String>>,
+    at: Cell<usize>,
+    /// The arrows have been used since the last letter.
+    moved: Cell<bool>,
+}
+
+impl Completion {
+    fn new(field: &gtk::Entry) -> Rc<Self> {
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let list = gtk::Popover::builder()
+            .child(&rows)
+            .autohide(false)
+            .has_arrow(false)
+            .can_focus(false)
+            .halign(gtk::Align::Start)
+            .position(gtk::PositionType::Bottom)
+            .build();
+        list.add_css_class("go-to-list");
+        list.set_parent(field);
+        let held = list.clone();
+        // With the field, when the path bar takes its place back.
+        field.connect_parent_notify(move |field| {
+            if field.parent().is_none() && held.parent().is_some() {
+                held.unparent();
+            }
+        });
+        Rc::new(Self {
+            list,
+            rows,
+            names: RefCell::default(),
+            paths: RefCell::default(),
+            at: Cell::new(0),
+            moved: Cell::new(false),
+        })
+    }
+
+    /// Lists what goes with what is typed now, reading the folder off the main thread when it is another one.
+    fn follow(self: &Rc<Self>, win: &Window, field: &gtk::Entry) {
+        self.at.set(0);
+        self.moved.set(false);
+        let text = field.text().to_string();
+        let folder_text = split(&text).0.to_owned();
+        if self
+            .names
+            .borrow()
+            .as_ref()
+            .is_some_and(|(of, _)| *of == folder_text)
+        {
+            self.show(win, field);
+            return;
+        }
+        self.hide();
+        let here = win.folder().unwrap_or_else(glib::home_dir);
+        let Some(folder) = folder_of(&folder_text, &glib::home_dir(), &here) else {
+            return;
+        };
+        let (me, field, list) = (win.me.clone(), field.clone(), self.clone());
+        glib::spawn_future_local(async move {
+            let Ok(names) = gio::spawn_blocking(move || folders_in(&folder)).await else {
+                return;
+            };
+            if let Some(win) = me.upgrade()
+                && field.parent().is_some()
+                && split(&field.text()).0 == folder_text
+            {
+                list.names.replace(Some((folder_text, names)));
+                list.show(&win, &field);
+            }
+        });
+    }
+
+    fn show(&self, win: &Window, field: &gtk::Entry) {
+        let paths = self
+            .names
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |(_, names)| suggestions(&field.text(), names));
+        while let Some(row) = self.rows.first_child() {
+            self.rows.remove(&row);
+        }
+        for path in &paths {
+            let row = gtk::Button::with_label(path);
+            row.set_can_focus(false);
+            if let Some(label) = row.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
+                label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+            }
+            let (me, path) = (win.me.clone(), path.clone());
+            row.connect_clicked(move |_| {
+                if let Some(win) = me.upgrade()
+                    && let Some(folder) = typed(&path, &glib::home_dir(), Path::new("/"))
+                {
+                    go(&win, Location::Folder(folder), true);
+                }
+            });
+            self.rows.append(&row);
+        }
+        let none = paths.is_empty();
+        self.paths.replace(paths);
+        self.light();
+        if none {
+            self.hide();
+        } else if field.is_mapped() {
+            // As wide as the field.
+            self.rows
+                .set_size_request((field.width() - 12).max(200), -1);
+            self.list.popup();
+        }
+    }
+
+    fn hide(&self) {
+        self.list.popdown();
+    }
+
+    /// Fills the row the keys are on.
+    fn light(&self) {
+        let mut row = self.rows.first_child();
+        let mut n = 0;
+        while let Some(widget) = row {
+            if n == self.at.get() {
+                widget.add_css_class("current");
+            } else {
+                widget.remove_css_class("current");
+            }
+            row = widget.next_sibling();
+            n += 1;
+        }
+    }
+
+    /// Up or down the list, round at its ends.
+    fn walk(&self, down: bool) {
+        let count = self.paths.borrow().len();
+        if count == 0 {
+            return;
+        }
+        // The first press down stays on the lit row's next one, as in any list with a row lit.
+        let step = if down { 1 } else { count - 1 };
+        self.at.set((self.at.get() + step) % count);
+        self.moved.set(true);
+        self.light();
+    }
+
+    /// The path of the lit row, while the list is up.
+    fn chosen(&self) -> Option<String> {
+        self.list
+            .is_visible()
+            .then(|| self.paths.borrow().get(self.at.get()).cloned())
+            .flatten()
+    }
 }
 
 /// Go to Folder: a path entry over the path bar, starting from where the window is. Tab completes, Enter goes,
@@ -656,20 +921,37 @@ pub(crate) fn go_to(win: &Window) {
         .placeholder_text("Go to folder, such as ~/Documents")
         .build();
     field.add_css_class("go-to");
+    // The design's width where there is room; a narrow window gives it the path bar.
+    if win.room.get().sidebar {
+        field.set_size_request(440, -1);
+        field.set_hexpand(false);
+        field.set_halign(gtk::Align::Start);
+    }
     speak::name(&field, "Go to folder");
     win.crumbs.append(&field);
     // All of it chosen, so typing a new path replaces it and an arrow key keeps it.
     field.grab_focus();
     field.select_region(0, -1);
 
-    let me = win.me.clone();
+    let completion = Completion::new(&field);
+    let (me, list) = (win.me.clone(), completion.clone());
+    field.connect_changed(move |field| {
+        if let Some(this) = me.upgrade() {
+            list.follow(&this, field);
+        }
+    });
+
+    let (me, list) = (win.me.clone(), completion.clone());
     field.connect_activate(move |field| {
         let Some(this) = me.upgrade() else {
             return;
         };
         let here = this.folder().unwrap_or_else(glib::home_dir);
-        let text = field.text();
-        let Some(path) = typed(&text, &glib::home_dir(), &here) else {
+        let written = field.text();
+        let chosen = list.chosen();
+        let real = typed(&written, &glib::home_dir(), &here).is_some_and(|path| path.exists());
+        let text = goes_to(&written, chosen.as_deref(), list.moved.get(), real);
+        let Some(path) = typed(text, &glib::home_dir(), &here) else {
             return;
         };
         if path.is_dir() {
@@ -689,7 +971,7 @@ pub(crate) fn go_to(win: &Window) {
 
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (me, typing) = (win.me.clone(), field.clone());
+    let (me, typing, list) = (win.me.clone(), field.clone(), completion.clone());
     keys.connect_key_pressed(move |_, key, _, _| {
         let Some(this) = me.upgrade() else {
             return glib::Propagation::Proceed;
@@ -700,9 +982,17 @@ pub(crate) fn go_to(win: &Window) {
                 this.focus_view();
                 glib::Propagation::Stop
             }
+            gdk::Key::Up | gdk::Key::Down => {
+                list.walk(key == gdk::Key::Down);
+                glib::Propagation::Stop
+            }
             gdk::Key::Tab => {
                 let here = this.folder().unwrap_or_else(glib::home_dir);
-                if let Some(done) = complete(&typing.text(), &glib::home_dir(), &here) {
+                let done = match list.chosen().filter(|_| list.moved.get()) {
+                    Some(path) => Some(format!("{path}/")),
+                    None => complete(&typing.text(), &glib::home_dir(), &here),
+                };
+                if let Some(done) = done {
                     typing.set_text(&done);
                     typing.set_position(-1);
                 }
@@ -733,6 +1023,16 @@ pub(crate) fn go_to(win: &Window) {
         });
     });
     field.add_controller(focus);
+    // The list is up from the start, once the field has its place.
+    let (me, list) = (win.me.clone(), completion);
+    let field = field.clone();
+    glib::idle_add_local_once(move || {
+        if let Some(this) = me.upgrade()
+            && field.parent().is_some()
+        {
+            list.follow(&this, &field);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -830,29 +1130,69 @@ mod tests {
     #[test]
     fn the_path_bar_shows_the_whole_path_from_home_or_the_system_disk() {
         let home = Path::new("/home/me");
-        let deep = crumbs(&folder("/home/me/a/b/c/d/e"), home, "Autark");
+        let deep = crumbs(&folder("/home/me/a/b/c/d/e"), home, &[], "Autark");
         assert_eq!(names(&deep), ["Home", "a", "b", "c", "d", "e"]);
         assert_eq!(deep[2].to, Some(folder("/home/me/a/b")));
         assert_eq!(
-            names(&crumbs(&folder("/home/me"), home, "Autark")),
+            names(&crumbs(&folder("/home/me"), home, &[], "Autark")),
             ["Home"]
         );
-        let outside = crumbs(&folder("/usr/share/doc/x/y"), home, "Autark");
+        let outside = crumbs(&folder("/usr/share/doc/x/y"), home, &[], "Autark");
         assert_eq!(names(&outside), ["Autark", "usr", "share", "doc", "x", "y"]);
         assert_eq!(outside[0].to, Some(folder("/")));
-        assert_eq!(names(&crumbs(&folder("/"), home, "Autark")), ["Autark"]);
-        assert_eq!(names(&crumbs(&Location::Trash, home, "Autark")), ["Trash"]);
-        let then = crumbs(&past("/snap/1/Documents/notes"), home, "Autark");
+        assert_eq!(
+            names(&crumbs(&folder("/"), home, &[], "Autark")),
+            ["Autark"]
+        );
+        assert_eq!(
+            names(&crumbs(&Location::Trash, home, &[], "Autark")),
+            ["Trash"]
+        );
+        let then = crumbs(&past("/snap/1/Documents/notes"), home, &[], "Autark");
         assert_eq!(names(&then), ["Yesterday", "Documents", "notes"]);
         assert_eq!(then[0].to, Some(past("/snap/1")));
     }
 
     #[test]
+    fn tidy_home_and_a_drive_are_pages_with_nothing_to_change() {
+        let home = Path::new("/home/me");
+        let drive = Location::Volume("/org/freedesktop/UDisks2/block_devices/gone".to_owned());
+        for page in [&Location::Tidy, &drive] {
+            assert!(page.read_only());
+            assert_eq!(page.parent(), None);
+            assert!(!allowed("trash", page));
+        }
+        let tidy = crumbs(&Location::Tidy, home, &[], "Autark");
+        assert_eq!(names(&tidy), ["Home", "Tidy Home"]);
+        assert_eq!(tidy[0].to, Some(folder("/home/me")));
+        assert_eq!(names(&crumbs(&drive, home, &[], "Autark")), ["Drive"]);
+    }
+
+    #[test]
+    fn inside_a_user_folder_the_path_bar_starts_there() {
+        let home = Path::new("/home/me");
+        let shelves = [home.join("Documents"), home.join("Pictures")];
+        let at = |path: &str| crumbs(&folder(path), home, &shelves, "Autark");
+        let deep = at("/home/me/Documents/Projects/Low Tide");
+        assert_eq!(names(&deep), ["Documents", "Projects", "Low Tide"]);
+        assert_eq!(deep[0].to, Some(folder("/home/me/Documents")));
+        assert_eq!(names(&at("/home/me/Pictures")), ["Pictures"]);
+        assert_eq!(names(&at("/home/me/code")), ["Home", "code"]);
+        assert_eq!(names(&at("/home/me")), ["Home"]);
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_only_where_it_is() {
+        assert_eq!(collapse(3, true), [Shown::Folded(0..2), Shown::Crumb(2)]);
+        assert_eq!(collapse(1, true), [Shown::Crumb(0)]);
+    }
+
+    #[test]
     fn a_long_path_folds_its_middle() {
-        assert_eq!(collapse(1), [Shown::Crumb(0)]);
-        assert_eq!(collapse(5).len(), 5);
+        assert_eq!(collapse(1, false), [Shown::Crumb(0)]);
+        assert_eq!(collapse(5, false).len(), 5);
         assert_eq!(
-            collapse(8),
+            collapse(8, false),
             [
                 Shown::Crumb(0),
                 Shown::Folded(1..5),
@@ -968,5 +1308,118 @@ mod tests {
         assert_eq!(complete("ap", home, &here).as_deref(), Some("app"));
         assert_eq!(complete("~/Z", home, &here), None);
         assert_eq!(complete("~/nowhere/x", home, &here), None);
+    }
+
+    #[test]
+    fn the_go_to_list_says_each_folder_as_a_path_to_type() {
+        let names: Vec<String> = [".git", "Charts", "Reading", "Templates"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(
+            suggestions("~/Res/", &names),
+            ["~/Res/Charts", "~/Res/Reading", "~/Res/Templates"]
+        );
+        assert_eq!(suggestions("~/Res/re", &names), ["~/Res/Reading"]);
+        assert_eq!(suggestions("/a/.g", &names), ["/a/.git"]);
+        assert_eq!(suggestions("Ch", &names), ["Charts"]);
+        assert!(suggestions("~/Res/nothing", &names).is_empty());
+        let many: Vec<String> = (0..40).map(|n| format!("d{n:02}")).collect();
+        assert_eq!(suggestions("/a/", &many).len(), SUGGESTED);
+    }
+
+    #[test]
+    fn enter_goes_to_what_is_typed_unless_the_list_was_walked() {
+        let chosen = Some("~/Res/Charts");
+        // What is typed names something: that, whatever is listed under the field.
+        assert_eq!(goes_to("~/Res/", chosen, false, true), "~/Res/");
+        // Half a name: the folder the list has lit.
+        assert_eq!(goes_to("~/Res/Ch", chosen, false, false), "~/Res/Charts");
+        // The arrows were used: the one they are on.
+        assert_eq!(goes_to("~/Res/", chosen, true, true), "~/Res/Charts");
+        assert_eq!(goes_to("~/Res/x", None, false, false), "~/Res/x");
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME (tests/look/files.sh)"]
+    fn go_to_lists_the_folders_and_goes_to_the_chosen_one() {
+        use crate::dialog::testing::{all, spin, window};
+        use gtk::glib::translate::IntoGlib;
+
+        let win = window();
+        let at = glib::home_dir().join("go-test");
+        for dir in ["Charts", "Reading", "Templates"] {
+            std::fs::create_dir_all(at.join(dir)).unwrap();
+        }
+        std::fs::write(at.join("Chart.txt"), "x").unwrap();
+        go(&win, Location::Folder(at.clone()), true);
+        spin();
+        let field = || {
+            go_to(&win);
+            spin();
+            win.crumbs
+                .first_child()
+                .and_downcast::<gtk::Entry>()
+                .expect("the field")
+        };
+        let rows = |field: &gtk::Entry| -> Vec<gtk::Button> {
+            all::<gtk::Popover>(field)
+                .iter()
+                .filter(|list| list.is_visible())
+                .flat_map(all::<gtk::Button>)
+                .collect()
+        };
+        let said = |field: &gtk::Entry| -> Vec<String> {
+            rows(field)
+                .iter()
+                .flat_map(all::<gtk::Label>)
+                .map(|label| label.text().to_string())
+                .collect()
+        };
+        let press = |field: &gtk::Entry, key: gdk::Key| {
+            let controllers = field.observe_controllers();
+            let keys = (0..controllers.n_items())
+                .filter_map(|n| {
+                    controllers
+                        .item(n)
+                        .and_downcast::<gtk::EventControllerKey>()
+                })
+                .find(|keys| keys.propagation_phase() == gtk::PropagationPhase::Capture)
+                .expect("the field's keys");
+            keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&key.into_glib(), &0u32, &gdk::ModifierType::empty()],
+            );
+        };
+
+        let entry = field();
+        let all_three = [
+            "~/go-test/Charts",
+            "~/go-test/Reading",
+            "~/go-test/Templates",
+        ];
+        assert_eq!(said(&entry), all_three);
+        entry.set_text("~/go-test/re");
+        spin();
+        assert_eq!(said(&entry), ["~/go-test/Reading"]);
+        entry.set_text("~/go-test/");
+        spin();
+        press(&entry, gdk::Key::Down);
+        entry.emit_activate();
+        spin();
+        assert_eq!(win.folder(), Some(at.join("Reading")));
+
+        let entry = field();
+        entry.set_text("~/go-test/");
+        spin();
+        rows(&entry)[2].emit_clicked();
+        spin();
+        assert_eq!(win.folder(), Some(at.join("Templates")));
+
+        let entry = field();
+        entry.set_text("~/go-test/");
+        spin();
+        entry.emit_activate();
+        spin();
+        assert_eq!(win.folder(), Some(at.clone()), "what was typed");
     }
 }

@@ -62,6 +62,9 @@ pub struct DriveInfo {
 pub struct Snapshot {
     pub volumes: Vec<Volume>,
     pub drives: HashMap<String, DriveInfo>,
+    /// The removable drives left out of the two above for a mount outside the media folders: in use, though nothing
+    /// of them is listed.
+    pub left_out: Vec<String>,
 }
 
 thread_local! {
@@ -236,6 +239,9 @@ fn snapshot_in(objects: &Managed, roots: &[PathBuf]) -> Snapshot {
     for drive in &system {
         snapshot.drives.remove(drive);
     }
+    snapshot.left_out = system.clone();
+    snapshot.left_out.sort();
+    snapshot.left_out.dedup();
     for (object, interfaces) in objects {
         let (Some(block), Some(filesystem)) = (interfaces.get(BLOCK), interfaces.get(FILESYSTEM))
         else {
@@ -276,6 +282,8 @@ fn snapshot_in(objects: &Managed, roots: &[PathBuf]) -> Snapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub unmount: String,
+    /// The object path of the drive the volume sits on.
+    pub drive: String,
     pub name: String,
     pub then: Option<(String, Then)>,
     /// The encrypted device to lock once it is unmounted, before the drive is powered off.
@@ -302,22 +310,49 @@ pub fn release(snapshot: &Snapshot, path: &Path) -> Option<Release> {
         .unwrap_or_default();
     // Anything else on the drive that is mounted keeps it busy, listed or not.
     let others_mounted = info.mounted.iter().any(|object| *object != volume.object);
-    let then = if others_mounted {
-        None
-    } else if info.can_power_off {
-        Some((volume.drive.clone(), Then::PowerOff))
-    } else if info.ejectable {
-        Some((volume.drive.clone(), Then::Eject))
-    } else {
-        None
-    };
     Some(Release {
         unmount: volume.object.clone(),
+        drive: volume.drive.clone(),
         name: volume.name.clone(),
-        then,
+        then: if others_mounted {
+            None
+        } else {
+            then_of(&volume.drive, &info)
+        },
         lock: volume.backing.clone(),
         last: !others_mounted,
     })
+}
+
+/// What is done to a drive once nothing on it is mounted.
+fn then_of(drive: &str, info: &DriveInfo) -> Option<(String, Then)> {
+    let then = if info.can_power_off {
+        Then::PowerOff
+    } else if info.ejectable {
+        Then::Eject
+    } else {
+        return None;
+    };
+    Some((drive.to_owned(), then))
+}
+
+/// `release` worked out again from `now`, looked at once its volume is unmounted: `then` and `last` hold only
+/// if nothing on the drive is mounted, the volume itself at a second place included. A drive that `now` doesn't
+/// list (pulled out, or holding a mount outside the media folders) or no answer at all leaves it alone too.
+pub fn after_unmount(now: Option<&Snapshot>, mut release: Release) -> Release {
+    let idle = now
+        .and_then(|now| now.drives.get(&release.drive))
+        .filter(|info| info.mounted.is_empty());
+    release.then = idle.and_then(|info| then_of(&release.drive, info));
+    release.last = idle.is_some();
+    release
+}
+
+/// The removable drive mounted at `path`, if one is.
+pub fn removable_at(path: &Path) -> Option<Drive> {
+    mounted()
+        .into_iter()
+        .find(|drive| drive.removable && drive.path == path)
 }
 
 /// The system's name from os-release, "Autark" on Autark.
@@ -652,6 +687,17 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_with_one_partition_outside_the_media_folders_is_only_let_go_of_by_umount() {
+        let mut found = objects();
+        found.insert(object("sdb3"), volume(USB, "Data", false, Some("/data")));
+        found.insert(
+            object("sdb5"),
+            volume(USB, "photos", false, Some("/mnt/photos")),
+        );
+        assert_eq!(release(&snap(&found), Path::new("/mnt/photos")), None);
+    }
+
+    #[test]
     fn a_drive_holding_a_mount_outside_the_media_folders_is_a_system_disk_and_is_left_out() {
         let mut found = objects();
         // A system disk on USB: its root partition is hidden, and mounted at /.
@@ -659,6 +705,7 @@ mod tests {
         let snapshot = snap(&found);
         assert!(snapshot.volumes.is_empty());
         assert!(snapshot.drives.is_empty());
+        assert_eq!(snapshot.left_out, [USB]);
         // Mounted under /mnt is a media mount.
         found.insert(object("sdb5"), volume(USB, "root", true, Some("/mnt/data")));
         assert_eq!(snap(&found).volumes.len(), 2);

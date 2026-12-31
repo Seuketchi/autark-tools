@@ -230,7 +230,11 @@ pub fn prepare_named(request: &mut Request, name: &str) {
 }
 
 /// Runs `start` with `context` set as [`prepare_context`] sets it.
-pub fn with_context<T>(context: &gio::AppLaunchContext, card: bool, start: impl FnOnce() -> T) -> T {
+pub fn with_context<T>(
+    context: &gio::AppLaunchContext,
+    card: bool,
+    start: impl FnOnce() -> T,
+) -> T {
     use gio::prelude::AppLaunchContextExt;
     // The caller's context is put back after: it may be used again, for another app.
     let had = context.environment();
@@ -563,7 +567,12 @@ mod tests {
     /// A Flatpak drops the paths from its environment and has the card's files inside.
     #[test]
     fn a_flatpak_is_told_by_options_of_its_run() {
-        let flatpak = ["/usr/bin/flatpak", "run", "--branch=stable", "org.kicad.KiCad"];
+        let flatpak = [
+            "/usr/bin/flatpak",
+            "run",
+            "--branch=stable",
+            "org.kicad.KiCad",
+        ];
         let mut on = Request::program(flatpak);
         prepare(&mut on, true);
         assert_eq!(
@@ -612,17 +621,31 @@ mod tests {
         let process = |pid: u32, unit: &str, environ: &str| {
             let folder = proc.join(pid.to_string());
             std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("cgroup"), format!("0::/user.slice/app.slice/{unit}\n"))
-                .unwrap();
+            std::fs::write(
+                folder.join("cgroup"),
+                format!("0::/user.slice/app.slice/{unit}\n"),
+            )
+            .unwrap();
             std::fs::write(folder.join("environ"), environ).unwrap();
         };
-        process(90, "app-autark-kiln-0a0b0c0d.scope", "HOME=/h\0__NV_PRIME_RENDER_OFFLOAD=1\0");
+        process(
+            90,
+            "app-autark-kiln-0a0b0c0d.scope",
+            "HOME=/h\0__NV_PRIME_RENDER_OFFLOAD=1\0",
+        );
         process(120, "app-autark-kiln-0a0b0c0d.scope", "HOME=/h\0");
-        process(300, "app-autark-autark\\x2dterminal-0a0b0c0d.scope", "HOME=/h\0");
+        process(
+            300,
+            "app-autark-autark\\x2dterminal-0a0b0c0d.scope",
+            "HOME=/h\0",
+        );
         process(301, "session-1.scope", "__NV_PRIME_RENDER_OFFLOAD=1\0");
         let open = open_apps(&proc);
         assert_eq!(open.len(), 2, "{open:?}");
-        assert_eq!(started_on_card(&open, "kiln.desktop", "kiln %f"), Some(true));
+        assert_eq!(
+            started_on_card(&open, "kiln.desktop", "kiln %f"),
+            Some(true)
+        );
         // Started by its shortcut, which names the scope after the program and not the entry.
         assert_eq!(
             started_on_card(&open, "org.autark.Terminal.desktop", "autark-terminal"),
@@ -639,7 +662,10 @@ mod tests {
         ]
         .map(|(id, exec)| (id.to_owned(), exec.to_owned()));
         let found = |name| entry_for(name, &entries);
-        assert_eq!(found("autark-files").as_deref(), Some("autark-files.desktop"));
+        assert_eq!(
+            found("autark-files").as_deref(),
+            Some("autark-files.desktop")
+        );
         assert_eq!(
             found("autark-terminal").as_deref(),
             Some("org.autark.Terminal.desktop")
@@ -652,7 +678,11 @@ mod tests {
         let folder = folder("save");
         let user = folder.join("user/graphics.toml");
         let system = folder.join("system.toml");
-        std::fs::write(&system, "# from the system\n[apps]\n\"a.desktop\" = false\n").unwrap();
+        std::fs::write(
+            &system,
+            "# from the system\n[apps]\n\"a.desktop\" = false\n",
+        )
+        .unwrap();
         let paths = [user.clone(), system];
         let saved = || std::fs::read_to_string(&user).expect("the user's file");
 
@@ -661,7 +691,11 @@ mod tests {
         assert!(!choices(&saved()).app_on("a.desktop") && !choices(&saved()).app_on("b.desktop"));
 
         save_in(&paths, Change::App("a.desktop", true)).unwrap();
-        assert!(!saved().contains("a.desktop"), "on is the default: {}", saved());
+        assert!(
+            !saved().contains("a.desktop"),
+            "on is the default: {}",
+            saved()
+        );
 
         save_in(&paths, Change::Main(false)).unwrap();
         assert!(!choices(&saved()).main_on() && !choices(&saved()).app_on("b.desktop"));
@@ -672,8 +706,11 @@ mod tests {
     #[test]
     fn the_comment_after_a_switch_stays_when_it_is_thrown() {
         let user = folder("comment").join("graphics.toml");
-        std::fs::write(&user, "default = \"card\" # keep me\n[apps]\n\"a.desktop\" = true # and me\n")
-            .unwrap();
+        std::fs::write(
+            &user,
+            "default = \"card\" # keep me\n[apps]\n\"a.desktop\" = true # and me\n",
+        )
+        .unwrap();
         let paths = std::slice::from_ref(&user);
         save_in(paths, Change::Main(false)).unwrap();
         save_in(paths, Change::App("a.desktop", false)).unwrap();
@@ -704,7 +741,11 @@ mod tests {
     fn an_entry_hidden_from_menus_goes_by_the_listed_one_that_runs_its_program() {
         let entry = |id: &str, exec: &str, shown| (id.to_owned(), exec.to_owned(), shown);
         let entries = [
-            entry("a.viewer.desktop", "prime-run \"/opt/My Apps/solid\" --view", true),
+            entry(
+                "a.viewer.desktop",
+                "prime-run \"/opt/My Apps/solid\" --view",
+                true,
+            ),
             entry("solid.desktop", "prime-run \"/opt/My Apps/solid\" %F", true),
             entry(
                 "solid.links.desktop",
@@ -741,7 +782,10 @@ mod tests {
         };
         let before = sorted();
         let seen = with_context(&context, true, sorted);
-        assert!(seen.iter().any(|line| line == "__GLX_VENDOR_LIBRARY_NAME=nvidia"));
+        assert!(
+            seen.iter()
+                .any(|line| line == "__GLX_VENDOR_LIBRARY_NAME=nvidia")
+        );
         assert!(seen.iter().any(|line| line == "WGPU_POWER_PREF=high"));
         assert_eq!(sorted(), before);
     }

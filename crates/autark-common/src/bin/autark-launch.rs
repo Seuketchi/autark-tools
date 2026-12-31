@@ -137,7 +137,10 @@ mod tests {
                 std::fs::write(path, text).unwrap();
             }
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tests::a_shortcut_starts_its_app_as_the_apps_switch_says"])
+                .args([
+                    "--exact",
+                    "tests::a_shortcut_starts_its_app_as_the_apps_switch_says",
+                ])
                 .env(CHILD, "1")
                 .env("XDG_CONFIG_HOME", &dir)
                 .env("XDG_DATA_HOME", &dir)
@@ -150,8 +153,14 @@ mod tests {
         }
         let request = program_request(Some("off".into()), vec!["true".into()]);
         let env = request.env.expect("an environment of its own");
-        assert!(!env.iter().any(|(name, _)| name == "__NV_PRIME_RENDER_OFFLOAD"));
+        assert!(
+            !env.iter()
+                .any(|(name, _)| name == "__NV_PRIME_RENDER_OFFLOAD")
+        );
         assert_eq!(request.app, "off");
-        assert_eq!(program_request(Some("nothing".into()), vec!["true".into()]).env, None);
+        assert_eq!(
+            program_request(Some("nothing".into()), vec!["true".into()]).env,
+            None
+        );
     }
 }

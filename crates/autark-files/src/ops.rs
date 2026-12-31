@@ -2,8 +2,10 @@
 //! that already has the name gets "name 2", as Notes names new notes.
 
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use autark_common::files::{self, Progress, Tracker, TrashError, Trashed};
 
@@ -22,6 +24,47 @@ pub enum Op {
     Rename(PathBuf, OsString),
     /// Delete these for good, with no Trash (Delete Immediately, and a disk that has no Trash).
     Remove(Vec<PathBuf>),
+    /// Try again what did not go the last time (see [`Done::again`]).
+    Again(Again),
+}
+
+/// What a copy or move left undone, and how to try just that again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Again {
+    /// It was a move: a source goes only once it is whole where it was going.
+    pub moving: bool,
+    items: Vec<Item>,
+    /// Folders a merged move could not take away, because something in them stayed.
+    folders: Vec<PathBuf>,
+}
+
+/// One source that did not go.
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    source: PathBuf,
+    /// The folder it was going into.
+    into: PathBuf,
+    how: How,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum How {
+    /// Nothing of it is there: copy or move it, with the answer its name was given.
+    Place(Clash),
+    /// A copy of a folder that is there only in part: put in what is missing from `target`. `failed` are the
+    /// sources inside it that did not go.
+    Fill {
+        target: PathBuf,
+        failed: Vec<PathBuf>,
+    },
+}
+
+impl Again {
+    /// The sources that did not go.
+    #[cfg(test)]
+    pub fn sources(&self) -> impl Iterator<Item = &Path> {
+        self.items.iter().map(|item| item.source.as_path())
+    }
 }
 
 /// What to do when a copy or move finds the name already taken in the folder.
@@ -82,6 +125,22 @@ pub struct Done {
     pub no_trash: Vec<PathBuf>,
     /// Stopped by the cancel flag; `results` is what was finished before.
     pub cancelled: bool,
+    /// The sources of a copy or move that did not go, to try again; none once all went, and after a cancel.
+    pub again: Option<Again>,
+    /// What was done otherwise than asked, though nothing failed: a replaced file that had to be kept beside.
+    pub notes: Vec<String>,
+    /// The first thing that failed, as "name: why".
+    pub why: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes keeping a replaced file beside the new one fail, which no real disk does on cue. Runs first, with the
+    /// folder.
+    static KEEP_FAILS: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Makes a replace swap its two files by two renames, as on a disk that can't exchange two names, and runs
+    /// between them with the name that is free just then.
+    static BETWEEN: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which way the policy sends a drag: Ctrl copies, Shift moves, and otherwise it moves on the same
@@ -231,6 +290,11 @@ fn archive_tool(args: &[&OsStr], tracker: &mut Tracker) -> (Vec<PathBuf>, Vec<St
 }
 
 fn fail(done: &mut Done, verb: &str, path: &Path, err: &dyn std::fmt::Display) {
+    done.why.get_or_insert_with(|| {
+        let said = err.to_string();
+        let said = said.split(" (os error").next().unwrap_or_default();
+        format!("{}: {said}", name(path))
+    });
     done.errors
         .push(format!("Couldn't {verb} “{}”: {err}", name(path)));
 }
@@ -257,6 +321,8 @@ pub fn run_with(op: Op, options: Options) -> Done {
         choices,
         home: &home,
     };
+    // A second try gives back what stayed behind the first time, and may add to it.
+    let mut carried = Vec::new();
     let mut done = Done::default();
     let mut results = Vec::new();
     let (succeeded, message) = match op {
@@ -264,7 +330,10 @@ pub fn run_with(op: Op, options: Options) -> Done {
             let (bytes, items) = files::measure(&paths);
             tracker.set_totals(bytes, items);
             match room(&paths, &into, bytes) {
-                Err(why) => done.errors.push(why),
+                Err(why) => {
+                    done.errors.push(why);
+                    none_went(&mut done, &paths, &into, false, &plan);
+                }
                 Ok(()) => transfer(
                     &paths,
                     &into,
@@ -287,7 +356,10 @@ pub fn run_with(op: Op, options: Options) -> Done {
                 fits = room(&paths, &into, bytes);
             }
             match fits {
-                Err(why) => done.errors.push(why),
+                Err(why) => {
+                    done.errors.push(why);
+                    none_went(&mut done, &paths, &into, true, &plan);
+                }
                 Ok(()) => transfer(
                     &paths,
                     &into,
@@ -457,9 +529,31 @@ pub fn run_with(op: Op, options: Options) -> Done {
                 ),
             )
         }
+        Op::Again(again) => {
+            let moving = again.moving;
+            carried = again.folders.clone();
+            try_again(again, &home, &mut tracker, &mut done, &mut results);
+            let verb = if moving { "Moved" } else { "Copied" };
+            (results.len(), format!("{verb} {}", things(&results)))
+        }
     };
     tracker.finish();
     done.cancelled = tracker.cancelled;
+    // Folders a merged move left behind go once nothing is in them: `remove_dir` takes nothing else.
+    if !done.cancelled && !carried.is_empty() {
+        carried.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
+        carried.retain(|folder| {
+            std::fs::remove_dir(folder).is_err() && folder.symlink_metadata().is_ok()
+        });
+        if let Some(again) = &mut done.again {
+            again.folders.append(&mut carried);
+        }
+    }
+    // After a cancel there is nothing to try again, and a folder that stayed is nothing to try by itself.
+    if done.cancelled {
+        done.again = None;
+    }
+    done.again = done.again.filter(|again| !again.items.is_empty());
     done.skipped.append(&mut tracker.skipped);
     if succeeded > 0 {
         let mut message = message;
@@ -531,6 +625,231 @@ fn too_big_for_fat(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Notes that `source` did not go into `into`.
+fn missed(done: &mut Done, moving: bool, source: &Path, into: &Path, how: How) {
+    left(done, moving).items.push(Item {
+        source: source.to_path_buf(),
+        into: into.to_path_buf(),
+        how,
+    });
+}
+
+/// What is left undone so far.
+fn left(done: &mut Done, moving: bool) -> &mut Again {
+    done.again.get_or_insert_with(|| Again {
+        moving,
+        items: Vec::new(),
+        folders: Vec::new(),
+    })
+}
+
+/// The whole run was refused: none of `paths` went.
+fn none_went(done: &mut Done, paths: &[PathBuf], into: &Path, moving: bool, plan: &Plan) {
+    for path in paths {
+        missed(done, moving, path, into, How::Place(plan.answer(path)));
+    }
+}
+
+/// Copies or moves just what did not go the last time, each with the answer its name was given then.
+fn try_again(
+    again: Again,
+    home: &Path,
+    tracker: &mut Tracker,
+    done: &mut Done,
+    results: &mut Vec<PathBuf>,
+) {
+    let moving = again.moving;
+    let (gone, items): (Vec<_>, Vec<_>) = again.items.into_iter().partition(|item| {
+        item.source
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    });
+    for item in gone {
+        done.errors.push(format!(
+            "“{}” is gone, so it was left out",
+            name(&item.source)
+        ));
+    }
+    let sources: Vec<PathBuf> = items.iter().map(|item| item.source.clone()).collect();
+    let near = items
+        .iter()
+        .all(|item| files::same_disk(&item.source, &item.into));
+    let mut bytes = 0;
+    if moving && near {
+        tracker.set_totals(0, items.len());
+    } else {
+        let mut count = 0;
+        for item in &items {
+            let (more_bytes, more_items) = match &item.how {
+                How::Place(_) => files::measure(std::slice::from_ref(&item.source)),
+                How::Fill { target, .. } => missing(&item.source, target),
+            };
+            bytes += more_bytes;
+            count += more_items;
+        }
+        tracker.set_totals(bytes, count);
+    }
+    if let Some(first) = items.first()
+        && let Err(why) = room(&sources, &first.into, bytes)
+    {
+        done.errors.push(why);
+        left(done, moving).items.extend(items);
+        return;
+    }
+    for item in items {
+        if tracker.check().is_err() {
+            break;
+        }
+        match item.how {
+            How::Place(clash) => {
+                let plan = Plan {
+                    clash,
+                    choices: &[],
+                    home,
+                };
+                transfer(
+                    std::slice::from_ref(&item.source),
+                    &item.into,
+                    moving,
+                    &plan,
+                    tracker,
+                    done,
+                    results,
+                );
+            }
+            How::Fill { target, failed } => {
+                let (gone, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition(|path| {
+                    path.symlink_metadata()
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                });
+                for path in gone {
+                    done.errors
+                        .push(format!("“{}” is gone, so it was left out", name(&path)));
+                }
+                let mut filling = Filling {
+                    failed: &failed,
+                    still: Vec::new(),
+                    made: Vec::new(),
+                };
+                fill(&item.source, &target, tracker, done, &mut filling);
+                done.undo
+                    .extend(filling.made.into_iter().map(|path| Undo::Created { path }));
+                if !filling.still.is_empty() {
+                    let how = How::Fill {
+                        target: target.clone(),
+                        failed: filling.still,
+                    };
+                    missed(done, moving, &item.source, &item.into, how);
+                }
+                if target.symlink_metadata().is_ok() {
+                    results.push(target);
+                }
+            }
+        }
+    }
+}
+
+/// How much of `source` is not in `target` yet, as `files::measure` counts.
+fn missing(source: &Path, target: &Path) -> (u64, usize) {
+    if target.symlink_metadata().is_err() {
+        return files::measure(&[source.to_path_buf()]);
+    }
+    if !(is_folder(source) && is_folder(target)) {
+        return (0, 0);
+    }
+    std::fs::read_dir(source)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|child| missing(&child.path(), &target.join(child.file_name())))
+        .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+}
+
+/// What [`fill`] is told and finds.
+struct Filling<'a> {
+    /// The sources that did not go the last time.
+    failed: &'a [PathBuf],
+    /// Those that did not go this time either.
+    still: Vec<PathBuf>,
+    /// What was made.
+    made: Vec<PathBuf>,
+}
+
+/// Puts into `target` what a copy of `source` did not get there. What is there already went, and is left as it is,
+/// unless it is in the way of something that did not go: that is said. A link is never written through.
+fn fill(
+    source: &Path,
+    target: &Path,
+    tracker: &mut Tracker,
+    done: &mut Done,
+    filling: &mut Filling,
+) {
+    if target.symlink_metadata().is_err() {
+        let errors = tracker.errors.len();
+        let result = files::copy_item(source, target, tracker);
+        for (inner, err) in tracker.errors.drain(errors..) {
+            fail(done, "copy", &inner, &err);
+            filling.still.push(inner);
+        }
+        match result {
+            Ok(()) if target.symlink_metadata().is_ok() => filling.made.push(target.to_path_buf()),
+            Ok(()) => {}
+            Err(_) if tracker.cancelled => {}
+            Err(err) => {
+                fail(done, "copy", source, &err);
+                filling.still.push(source.to_path_buf());
+            }
+        }
+        return;
+    }
+    if !(is_folder(source) && is_folder(target)) {
+        // Someone else's by now: theirs stays, and ours is still to go.
+        if filling.failed.iter().any(|path| path.starts_with(source)) {
+            let why = "something else has its name there now, so it was not copied";
+            fail(done, "copy", source, &why);
+            filling.still.push(source.to_path_buf());
+        }
+        return;
+    }
+    let children = match std::fs::read_dir(source) {
+        Ok(children) => children,
+        Err(err) => {
+            filling.still.push(source.to_path_buf());
+            return fail(done, "copy", source, &err);
+        }
+    };
+    // A copy of a read-only folder is read-only too: writable while it is filled, then as it was.
+    let shut = std::fs::symlink_metadata(target)
+        .ok()
+        .map(|held| held.permissions())
+        .filter(|held| held.mode() & 0o200 == 0);
+    if let Some(shut) = &shut {
+        let open = std::fs::Permissions::from_mode(shut.mode() | 0o700);
+        let _ = std::fs::set_permissions(target, open);
+    }
+    for child in children {
+        if tracker.check().is_err() {
+            break;
+        }
+        match child {
+            Ok(child) => fill(
+                &child.path(),
+                &target.join(child.file_name()),
+                tracker,
+                done,
+                filling,
+            ),
+            Err(err) => {
+                filling.still.push(source.to_path_buf());
+                fail(done, "copy", source, &err);
+            }
+        }
+    }
+    if let Some(shut) = shut {
+        let _ = std::fs::set_permissions(target, shut);
+    }
+}
+
 /// How a copy or move deals with names that are taken, and where the old files go.
 struct Plan<'a> {
     clash: Clash,
@@ -538,6 +857,16 @@ struct Plan<'a> {
     choices: &'a [(PathBuf, Clash)],
     /// The home Trash: a replaced file goes there.
     home: &'a Path,
+}
+
+impl Plan<'_> {
+    /// What was said about the name of `source`.
+    fn answer(&self, source: &Path) -> Clash {
+        self.choices
+            .iter()
+            .find_map(|(asked, clash)| (asked == source).then_some(*clash))
+            .unwrap_or(self.clash)
+    }
 }
 
 /// Whether `path` is a folder itself, not a link to one.
@@ -570,6 +899,8 @@ fn merge(
             .collect::<Vec<_>>(),
         Err(err) => {
             fail(done, verb, from, &err);
+            let into = to.parent().unwrap_or(to);
+            missed(done, moving, from, into, How::Place(Clash::Merge));
             return;
         }
     };
@@ -594,6 +925,8 @@ fn merge(
     if moving && whole {
         // Only an empty folder goes (`remove_dir`); the permissions and times of the old one go with it.
         let _ = std::fs::remove_dir(from);
+    } else if moving {
+        left(done, moving).folders.push(from.to_path_buf());
     }
 }
 
@@ -635,18 +968,22 @@ fn transfer(
             continue;
         }
         let mut target = into.join(file_name);
+        // The same file under another path (a folder reached through a link): merging or replacing it would take
+        // away what is being read, so a move refuses, and a copy makes a second one.
+        let itself = same_file(path, &target);
+        if moving && itself {
+            fail(done, verb, path, &"it is already there");
+            continue;
+        }
         // When replacing: the name the new one gets once it is whole. Until then it is made under a hidden name
         // and the old one stays where it is, so a crash or a closed app half way leaves the old one untouched.
         let mut replacing = None;
         if target.symlink_metadata().is_ok() {
             // Copying a file onto itself can only mean a second copy.
-            let policy = if !moving && target == *path {
+            let policy = if itself {
                 Clash::KeepBoth
             } else {
-                plan.choices
-                    .iter()
-                    .find_map(|(source, clash)| (source == path).then_some(*clash))
-                    .unwrap_or(plan.clash)
+                plan.answer(path)
             };
             if policy == Clash::Merge && is_folder(path) && is_folder(&target) {
                 merge(path, &target, moving, plan, tracker, done);
@@ -665,17 +1002,15 @@ fn transfer(
                         fail(done, verb, path, &"it is inside what it would replace");
                         continue;
                     }
-                    let mut new_name = OsString::from(".");
-                    new_name.push(file_name);
-                    new_name.push(".autark-new");
                     replacing = Some(std::mem::replace(
                         &mut target,
-                        files::free_name_os(into, &new_name),
+                        hidden(into, file_name, "new"),
                     ));
                 }
             }
         }
         let (skipped, errors) = (tracker.skipped.len(), tracker.errors.len());
+        let records = done.undo.len();
         let mut result = if moving {
             files::move_item(path, &target, tracker)
         } else {
@@ -684,56 +1019,93 @@ fn transfer(
         let whole = tracker.skipped.len() == skipped && tracker.errors.len() == errors;
         // A move across disks whose original couldn't be removed afterwards: the copy is all there.
         let complete = result.is_ok() || std::mem::take(&mut tracker.leftover);
+        // Part of the original went and part did not: no one step takes that back without losing some of it.
+        let split = std::mem::take(&mut tracker.split);
+        let failed: Vec<PathBuf> = tracker.errors[errors..]
+            .iter()
+            .map(|(inner, _)| inner.clone())
+            .collect();
+        let replaced = replacing.is_some();
         for (inner, err) in tracker.errors.drain(errors..) {
             fail(done, verb, &inner, &err);
         }
-        let mut made = target.symlink_metadata().is_ok();
-        // Whether Undo may take the new one away: not when the old one could not be kept, for
-        // then Undo would leave nothing at all.
-        let mut undoable = true;
+        // Only a copy or move that got there made what is at `target`; anything else there is someone else's.
+        // A lone special file is skipped, and makes nothing.
+        let lone = tracker.skipped[skipped..].contains(path);
+        let mut made = complete && !lone && target.symlink_metadata().is_ok();
+        // How Undo takes the new one away, when not as usual.
+        let mut back = None;
+        // The hidden name the new one had, for what was said about it under that name.
+        let mut temporary = None;
         if let Some(real) = replacing {
             // The new one is whole under its hidden name. Only now the old one steps aside, the new one takes
             // its name, and the old one goes to the Trash. A new one that isn't all there (a lone FIFO makes
             // nothing, and a tree that lost files is no replacement) is taken away, and the old one never moved.
-            if complete && made && whole {
-                let mut held_name = OsString::from(".");
-                held_name.push(file_name);
-                held_name.push(".autark-replaced");
-                let held = files::free_name_os(into, &held_name);
-                let swapped = std::fs::rename(&real, &held).and_then(|()| {
-                    std::fs::rename(&target, &real).inspect_err(|_| {
-                        let _ = std::fs::rename(&held, &real);
-                    })
-                });
-                match swapped {
-                    Err(err) => {
-                        if !moving {
-                            let _ = files::remove_tree(&target);
-                        } else {
-                            // The moved one is only here: put it back where it came from.
-                            let _ = std::fs::rename(&target, path);
+            if made && whole {
+                match swap(&target, &real, || hidden(into, file_name, "replaced")) {
+                    Swap::Not(err) => {
+                        if split {
+                            half_moved(done, verb, path, &target);
+                            continue;
                         }
+                        take_back(&target, path, moving && result.is_ok(), done);
                         made = false;
                         result = Err(err);
                     }
-                    Ok(()) => {
-                        target = real;
+                    Swap::Stuck { old, new } => {
+                        stuck(done, verb, path, &old, &new);
+                        continue;
+                    }
+                    Swap::Done(held) => {
+                        temporary = Some(std::mem::replace(&mut target, real));
                         // It goes to the Trash under its own name, and ahead of the new one in the undo records,
                         // so that Undo takes the new one away first and then puts the old one back.
                         match files::trash_item_as(&held, &target, &stamp(), plan.home) {
                             Ok(item) => done.undo.push(Undo::Trashed(item)),
-                            // No Trash for it: it was to be replaced, so it is deleted, and nothing in the
-                            // history brings it back.
-                            Err(err) => {
-                                undoable = false;
-                                if let Err(err) = files::remove_tree(&held) {
-                                    fail(done, "remove the old", &target, &err);
+                            // No Trash for it. It is never deleted: it stays, beside the new one.
+                            Err(_) => match keep_beside(&held, into, file_name) {
+                                Ok(kept) => {
+                                    done.notes.push(format!(
+                                        "Replaced “{}”; the old one is kept as “{}”",
+                                        name(&target),
+                                        name(&kept)
+                                    ));
+                                    done.undo.push(Undo::Moved {
+                                        from: target.clone(),
+                                        to: kept,
+                                    });
+                                    // A new one that has no source to go back to has no Trash to go to either:
+                                    // Undo moves it aside.
+                                    if !moving || result.is_err() {
+                                        back = Some(Undo::Moved {
+                                            from: files::free_name_os(into, file_name),
+                                            to: target.clone(),
+                                        });
+                                    }
                                 }
-                                done.errors.push(format!(
-                                    "Replaced “{}”, but the old one couldn't be kept: {err}",
-                                    name(&target)
-                                ));
-                            }
+                                // Not even that: swap them back, and both are as they were.
+                                Err(err) => {
+                                    match swap(&held, &target, || hidden(into, file_name, "new")) {
+                                        Swap::Done(new) if split => {
+                                            half_moved(done, verb, path, &new);
+                                            continue;
+                                        }
+                                        Swap::Done(new) => {
+                                            take_back(&new, path, moving && result.is_ok(), done);
+                                        }
+                                        Swap::Not(_) => {
+                                            stuck(done, verb, path, &held, &target);
+                                            continue;
+                                        }
+                                        Swap::Stuck { old, new } => {
+                                            stuck(done, verb, path, &new, &old);
+                                            continue;
+                                        }
+                                    }
+                                    made = false;
+                                    result = Err(err);
+                                }
+                            },
                         }
                     }
                 }
@@ -751,34 +1123,192 @@ fn transfer(
                 }
             }
         }
+        let new = back.unwrap_or_else(|| {
+            if moving && result.is_ok() {
+                Undo::Moved {
+                    from: path.clone(),
+                    to: target.clone(),
+                }
+            } else {
+                Undo::Created {
+                    path: target.clone(),
+                }
+            }
+        });
         match result {
             // A lone special file is skipped: nothing was made, so there is nothing to report.
             Ok(()) if !made => {}
             Ok(()) => {
-                if undoable {
-                    done.undo.push(if moving {
-                        Undo::Moved {
-                            from: path.clone(),
-                            to: target.clone(),
-                        }
-                    } else {
-                        Undo::Created {
-                            path: target.clone(),
-                        }
-                    });
+                done.undo.push(new);
+                // A copy of a folder that lost some of what is in it: a second try puts that in.
+                if !failed.is_empty() && !moving && !replaced {
+                    let how = How::Fill {
+                        target: target.clone(),
+                        failed,
+                    };
+                    missed(done, moving, path, into, how);
                 }
                 results.push(target);
             }
             Err(_) if tracker.cancelled => break,
-            Err(err) => fail(done, verb, path, &err),
+            Err(ref err) => {
+                let mut said = err.to_string();
+                if let Some(temporary) = temporary {
+                    said = said.replace(
+                        &temporary.display().to_string(),
+                        &target.display().to_string(),
+                    );
+                }
+                fail(done, verb, path, &said);
+                // With the copy all there and only the original left, there is nothing to try again, and Undo
+                // takes the new one away.
+                if made {
+                    done.undo.push(new);
+                } else {
+                    missed(done, moving, path, into, How::Place(plan.answer(path)));
+                }
+            }
         }
+        // Not even the record of a replaced file: it is in the Trash, or beside the new one, and stays there.
+        if split {
+            done.undo.truncate(records);
+        }
+    }
+}
+
+/// Whether two paths are one file or folder (a link is itself, not what it points to).
+fn same_file(one: &Path, other: &Path) -> bool {
+    let number = |path: &Path| {
+        path.symlink_metadata()
+            .map(|held| (held.dev(), held.ino()))
+            .ok()
+    };
+    number(one).is_some_and(|held| number(other) == Some(held))
+}
+
+/// A hidden name beside `name` that no other job uses: this run's, by its process and a count.
+fn hidden(into: &Path, name: &OsStr, what: &str) -> PathBuf {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let end = format!(".{}-{count}.autark-{what}", std::process::id());
+    // Short enough for a file name, with room for the “.autark-part” of a copy under way.
+    let room = 255 - ".".len() - end.len() - ".autark-part".len();
+    let mut kept = name.as_bytes();
+    if kept.len() > room {
+        let mut cut = room;
+        while cut > 0 && kept[cut] & 0xC0 == 0x80 {
+            cut -= 1;
+        }
+        kept = &kept[..cut];
+    }
+    let mut hidden = OsString::from(".");
+    hidden.push(OsStr::from_bytes(kept));
+    hidden.push(end);
+    files::free_name_os(into, &hidden)
+}
+
+/// How putting the new one in the old one's place went.
+enum Swap {
+    /// It is there; the old one is now at this hidden name.
+    Done(PathBuf),
+    /// Nothing changed.
+    Not(std::io::Error),
+    /// Half way, and it would not go back: the old one is at `old`, the new one at `new`.
+    Stuck { old: PathBuf, new: PathBuf },
+}
+
+/// Puts what is at `new` where `real` is: in one step where the disk can exchange two names, else by way of a
+/// `spare` one. No name that is taken is ever written over.
+fn swap(new: &Path, real: &Path, spare: impl FnOnce() -> PathBuf) -> Swap {
+    #[cfg(not(test))]
+    let exchanged = files::exchange(new, real);
+    #[cfg(test)]
+    let exchanged = match BETWEEN.get() {
+        Some(_) => Err(std::io::ErrorKind::Unsupported.into()),
+        None => files::exchange(new, real),
+    };
+    match exchanged {
+        Ok(()) => return Swap::Done(new.to_path_buf()),
+        Err(err) if err.kind() != std::io::ErrorKind::Unsupported => return Swap::Not(err),
+        Err(_) => {}
+    }
+    let held = spare();
+    if let Err(err) = files::rename_noreplace(real, &held) {
+        return Swap::Not(err);
+    }
+    #[cfg(test)]
+    if let Some(between) = BETWEEN.get() {
+        between(real);
+    }
+    match files::rename_noreplace(new, real) {
+        Ok(()) => Swap::Done(held),
+        Err(err) => match files::rename_noreplace(&held, real) {
+            Ok(()) => Swap::Not(err),
+            Err(_) => Swap::Stuck {
+                old: held,
+                new: new.to_path_buf(),
+            },
+        },
+    }
+}
+
+/// A replace that stopped half way: both files are left as they are, and said where. Nothing is offered that would
+/// move either again.
+fn stuck(done: &mut Done, verb: &str, path: &Path, old: &Path, new: &Path) {
+    let said = format!(
+        "it could not be swapped in, nor the old one put back. The old one is now at {}, and the new one at {}",
+        old.display(),
+        new.display()
+    );
+    fail(done, verb, path, &said);
+}
+
+/// Gives a replaced file that no Trash takes a name of its own beside the new one.
+fn keep_beside(held: &Path, into: &Path, name: &OsStr) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(first) = KEEP_FAILS.get() {
+        first(into);
+        return Err(std::io::Error::other(
+            "there is no Trash for the old one, and it can't be kept beside",
+        ));
+    }
+    loop {
+        let kept = files::free_name_os(into, name);
+        match files::rename_noreplace(held, &kept) {
+            // Taken in that instant: the next free one.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            renamed => return renamed.map(|()| kept),
+        }
+    }
+}
+
+/// A replacement that is not to be, of an original that is half gone: the new one is the one place where all of it is,
+/// so it stays, and is named.
+fn half_moved(done: &mut Done, verb: &str, path: &Path, new: &Path) {
+    let said = format!(
+        "part of it was moved; everything copied is at {}",
+        new.display()
+    );
+    fail(done, verb, path, &said);
+}
+
+/// Undoes the making of `new`, a replacement that is not to be: a copy is removed, and what was moved goes back to
+/// `source`, across disks too. `moving` only where the original is gone; one that stayed keeps the only say.
+fn take_back(new: &Path, source: &Path, moving: bool, done: &mut Done) {
+    let taken = if moving {
+        files::move_item(new, source, &mut Tracker::new(None, None))
+    } else {
+        files::remove_tree(new)
+    };
+    if let Err(err) = taken {
+        fail(done, "take back", new, &err);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn archives_are_known_by_name() {
@@ -1207,36 +1737,84 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_replace_whose_old_file_cannot_be_trashed_cannot_be_undone_and_says_so() {
-        let dir = scratch("replace-no-trash");
-        std::fs::create_dir(dir.join("into")).unwrap();
+    /// A replace on a disk whose Trash cannot be made: its place is taken by a file.
+    fn replace_with_no_trash(dir: &Path, moving: bool) -> Done {
+        std::fs::create_dir_all(dir.join("into")).unwrap();
         std::fs::write(dir.join("into/a"), "old").unwrap();
         std::fs::write(dir.join("a"), "new").unwrap();
-        // A Trash that cannot be made: its place is taken by a file.
         std::fs::write(dir.join("trash"), "in the way").unwrap();
-        let done = run_with(
-            Op::Copy(vec![dir.join("a")], dir.join("into")),
+        let op = if moving { Op::Move } else { Op::Copy };
+        run_with(
+            op(vec![dir.join("a")], dir.join("into")),
             Options {
                 clash: Clash::Replace,
                 home_trash: Some(&dir.join("trash")),
-                choices: &[],
+                ..Options::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_replace_whose_old_file_cannot_be_trashed_keeps_it_beside_and_says_so() {
+        for moving in [false, true] {
+            let dir = scratch("replace-no-trash");
+            let done = replace_with_no_trash(&dir, moving);
+            assert_eq!(text(&dir, "into/a").as_deref(), Some("new"));
+            assert_eq!(
+                text(&dir, "into/a 2").as_deref(),
+                Some("old"),
+                "never deleted"
+            );
+            assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 2);
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            assert_eq!(done.results, vec![dir.join("into/a")]);
+            assert_eq!(done.notes, ["Replaced “a”; the old one is kept as “a 2”"]);
+            assert!(!done.undo.is_empty(), "Undo is offered");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_replace_moves_the_file_back_across_disks() {
+        let dir = scratch("replace-no-keep-far");
+        std::fs::create_dir_all(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/a"), "old").unwrap();
+        std::fs::write(dir.join("trash"), "in the way").unwrap();
+        let far = Path::new("/dev/shm").join(format!("autark-ops-back-{}", std::process::id()));
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("a"), "new").unwrap();
+        KEEP_FAILS.set(Some(|_| {}));
+        let done = run_with(
+            Op::Move(vec![far.join("a")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                home_trash: Some(&dir.join("trash")),
                 ..Options::default()
             },
         );
-        // The new file is in place and the old one is gone, so Undo must not take the new one away.
-        assert_eq!(std::fs::read(dir.join("into/a")).unwrap(), b"new");
+        KEEP_FAILS.set(None);
+        assert_eq!(text(&dir, "into/a").as_deref(), Some("old"));
+        assert_eq!(text(&far, "a").as_deref(), Some("new"), "{:?}", done.errors);
         assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
-        assert!(done.undo.is_empty(), "{:?}", done.undo);
-        assert_eq!(done.results, vec![dir.join("into/a")]);
-        assert!(
-            done.errors
-                .iter()
-                .any(|error| error.contains("the old one couldn't be kept")),
-            "{:?}",
-            done.errors
-        );
+        std::fs::remove_dir_all(&far).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replace_that_can_neither_trash_nor_keep_the_old_file_does_not_happen() {
+        for moving in [false, true] {
+            let dir = scratch("replace-no-keep");
+            KEEP_FAILS.set(Some(|_| {}));
+            let done = replace_with_no_trash(&dir, moving);
+            KEEP_FAILS.set(None);
+            assert_eq!(text(&dir, "into/a").as_deref(), Some("old"));
+            assert_eq!(text(&dir, "a").as_deref(), Some("new"));
+            assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 1);
+            assert!(done.results.is_empty() && done.undo.is_empty());
+            assert!(!done.errors.is_empty());
+            assert_eq!(sources(&done), [dir.join("a")]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -1332,9 +1910,9 @@ mod tests {
         let writing: Vec<_> = seen
             .iter()
             .filter(|(names, _)| {
-                names
-                    .iter()
-                    .any(|name| name == ".a.txt.autark-new.autark-part")
+                names.iter().map(|name| name.to_string_lossy()).any(|name| {
+                    name.starts_with(".a.txt.") && name.ends_with(".autark-new.autark-part")
+                })
             })
             .collect();
         assert!(!writing.is_empty(), "{seen:?}");
@@ -1591,6 +2169,780 @@ mod tests {
             assert!(a.exists() && far.join("a").exists(), "{:?}", done.errors);
         }
         let _ = std::fs::remove_dir_all(&far);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn sources(done: &Done) -> Vec<PathBuf> {
+        let again = done.again.as_ref().expect("something to try again");
+        again.sources().map(Path::to_path_buf).collect()
+    }
+
+    /// Every file and folder under `dir`, sorted, with what the files hold.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut all = Vec::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                let folder = path.is_dir();
+                all.push((
+                    path.strip_prefix(dir).unwrap().to_path_buf(),
+                    (!folder).then(|| std::fs::read(&path).unwrap_or_default()),
+                ));
+                if folder {
+                    folders.push(path);
+                }
+            }
+        }
+        all.sort();
+        all
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn retry(done: &Done, trash: &Path) -> Done {
+        run_with(
+            Op::Again(done.again.clone().expect("something to try again")),
+            Options {
+                home_trash: Some(trash),
+                ..Options::default()
+            },
+        )
+    }
+
+    /// `src` with a file and a folder that copy, and one of each that cannot be read until [`readable`].
+    fn half_readable(name: &str) -> PathBuf {
+        let dir = scratch(name);
+        std::fs::create_dir_all(dir.join("src/d/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("into")).unwrap();
+        for file in ["good", "bad", "d/one", "d/two", "d/sub/three"] {
+            std::fs::write(dir.join("src").join(file), file).unwrap();
+        }
+        mode(&dir.join("src/bad"), 0o000);
+        mode(&dir.join("src/d/two"), 0o000);
+        dir
+    }
+
+    fn readable(dir: &Path) {
+        mode(&dir.join("src/bad"), 0o644);
+        mode(&dir.join("src/d/two"), 0o644);
+    }
+
+    fn three(dir: &Path) -> Vec<PathBuf> {
+        ["good", "bad", "d"]
+            .map(|name| dir.join("src").join(name))
+            .to_vec()
+    }
+
+    #[test]
+    fn try_again_brings_only_what_did_not_go_and_doubles_nothing() {
+        let dir = half_readable("again");
+        let trash = dir.join("Trash");
+        let done = run(Op::Copy(three(&dir), dir.join("into")));
+        assert!(!done.errors.is_empty(), "root reads it anyway");
+        assert_eq!(sources(&done), [dir.join("src/bad"), dir.join("src/d")]);
+        let went = std::fs::metadata(dir.join("into/good")).unwrap().ino();
+        readable(&dir);
+        let done = retry(&done, &trash);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(done.again, None);
+        assert_eq!(
+            tree(&dir.join("into")),
+            tree(&dir.join("src")),
+            "and no “name 2”"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("into/good")).unwrap().ino(),
+            went
+        );
+        assert_eq!(done.results, vec![dir.join("into/bad"), dir.join("into/d")]);
+        let made: Vec<PathBuf> = vec![dir.join("into/bad"), dir.join("into/d/two")];
+        let made: Vec<Undo> = made
+            .into_iter()
+            .map(|path| Undo::Created { path })
+            .collect();
+        assert_eq!(done.undo, made, "only what this run made");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn try_again_that_fails_again_can_be_tried_once_more() {
+        let dir = half_readable("again-again");
+        let trash = dir.join("Trash");
+        let done = run(Op::Copy(three(&dir), dir.join("into")));
+        let done = retry(&done, &trash);
+        assert_eq!(sources(&done), [dir.join("src/bad"), dir.join("src/d")]);
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 2);
+        readable(&dir);
+        let done = retry(&done, &trash);
+        assert_eq!(done.again, None);
+        assert_eq!(tree(&dir.join("into")), tree(&dir.join("src")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_copy_that_was_taken_away_is_made_whole_again() {
+        let dir = half_readable("again-gone-target");
+        let done = run(Op::Copy(vec![dir.join("src/d")], dir.join("into")));
+        std::fs::remove_dir_all(dir.join("into/d")).unwrap();
+        readable(&dir);
+        let done = retry(&done, &dir.join("Trash"));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(tree(&dir.join("into/d")), tree(&dir.join("src/d")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn try_again_does_not_write_over_a_file_that_came_in_the_meantime() {
+        let dir = half_readable("again-taken");
+        let done = run(Op::Copy(vec![dir.join("src/bad")], dir.join("into")));
+        std::fs::write(dir.join("into/bad"), "someone else's").unwrap();
+        readable(&dir);
+        let done = retry(&done, &dir.join("Trash"));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/bad").as_deref(), Some("someone else's"));
+        assert_eq!(text(&dir, "into/bad 2").as_deref(), Some("bad"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_gone_since_is_said_and_left_out() {
+        let dir = half_readable("again-gone");
+        let done = run(Op::Copy(three(&dir), dir.join("into")));
+        readable(&dir);
+        std::fs::remove_file(dir.join("src/bad")).unwrap();
+        let done = retry(&done, &dir.join("Trash"));
+        assert_eq!(done.errors, ["“bad” is gone, so it was left out"]);
+        assert_eq!(done.again, None);
+        assert_eq!(text(&dir, "into/d/two").as_deref(), Some("d/two"));
+        assert_eq!(text(&dir, "into/bad"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_keeps_each_source_until_it_is_there_and_try_again_moves_it() {
+        // Across disks, where a move is a copy and then a removal.
+        let dir = half_readable("again-move");
+        let far = Path::new("/dev/shm").join(format!("autark-ops-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&far);
+        std::fs::create_dir_all(&far).unwrap();
+        assert!(
+            !files::same_disk(&dir.join("src"), &far),
+            "this needs two disks"
+        );
+        let mut before = tree(&dir.join("src"));
+        let done = run(Op::Move(three(&dir), far.clone()));
+        assert_eq!(sources(&done), [dir.join("src/bad"), dir.join("src/d")]);
+        assert_eq!(
+            tree(&far),
+            [("good".into(), Some(b"good".to_vec()))],
+            "nothing half there"
+        );
+        assert!(dir.join("src/d/one").exists() && dir.join("src/bad").exists());
+        readable(&dir);
+        let done = retry(&done, &dir.join("Trash"));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        for (path, holds) in &mut before {
+            // What could not be read then can be now.
+            if holds.is_some() {
+                *holds = Some(path.to_string_lossy().into_owned().into_bytes());
+            }
+        }
+        assert_eq!(tree(&far), before);
+        assert_eq!(tree(&dir.join("src")), []);
+        std::fs::remove_dir_all(&far).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_emptying_leaves_what_it_had_not_reached_in_the_trash() {
+        let dir = scratch("empty-cancel");
+        let trash = dir.join("Trash");
+        for name in ["one", "two", "three"] {
+            std::fs::write(dir.join(name), name).unwrap();
+            files::trash_item(&dir.join(name), "2026-12-31T10:00:00", &trash).unwrap();
+        }
+        let items = files::trashed_in(&trash, &[]);
+        let flag = AtomicBool::new(false);
+        // The first report comes with the first item gone.
+        let mut raise = |_: &Progress| flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let done = run_with(
+            Op::Delete(items),
+            Options {
+                cancel: Some(&flag),
+                progress: Some(&mut raise),
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        assert!(
+            done.cancelled && done.errors.is_empty(),
+            "{:?}",
+            done.errors
+        );
+        assert_eq!(files::trashed_in(&trash, &[]).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_move_to_another_disk_leaves_the_source_and_nothing_half_there() {
+        let dir = scratch("again-cancel");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/big"), vec![1u8; 3 << 20]).unwrap();
+        let far = Path::new("/dev/shm").join(format!("autark-ops-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&far);
+        std::fs::create_dir_all(&far).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut raise = |progress: &Progress| {
+            if progress.bytes > 0 {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let done = run_with(
+            Op::Move(vec![dir.join("src/big")], far.clone()),
+            Options {
+                cancel: Some(&flag),
+                progress: Some(&mut raise),
+                ..Options::default()
+            },
+        );
+        assert!(done.cancelled);
+        assert_eq!(done.again, None, "a cancel is not tried again");
+        assert_eq!(tree(&far), []);
+        assert_eq!(
+            std::fs::metadata(dir.join("src/big")).unwrap().len(),
+            3 << 20
+        );
+        std::fs::remove_dir_all(&far).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn try_again_keeps_the_answer_to_a_taken_name() {
+        let dir = half_readable("again-answers");
+        let trash = dir.join("Trash");
+        std::fs::write(dir.join("into/bad"), "old bad").unwrap();
+        std::fs::write(dir.join("into/good"), "old good").unwrap();
+        for (answer, kept) in [(Clash::Replace, None), (Clash::KeepBoth, Some("old bad"))] {
+            mode(&dir.join("src/bad"), 0o000);
+            std::fs::write(dir.join("into/bad"), "old bad").unwrap();
+            let done = run_with(
+                Op::Copy(vec![dir.join("src/bad")], dir.join("into")),
+                Options {
+                    choices: &[(dir.join("src/bad"), answer)],
+                    home_trash: Some(&trash),
+                    ..Options::default()
+                },
+            );
+            assert_eq!(text(&dir, "into/bad").as_deref(), Some("old bad"));
+            mode(&dir.join("src/bad"), 0o644);
+            let done = retry(&done, &trash);
+            assert!(done.errors.is_empty(), "{:?}", done.errors);
+            match kept {
+                // Replaced: the old one is in the Trash, not deleted.
+                None => {
+                    assert_eq!(text(&dir, "into/bad").as_deref(), Some("bad"));
+                    assert_eq!(text(&dir, "into/bad 2"), None);
+                    assert_eq!(text(&trash, "files/bad").as_deref(), Some("old bad"));
+                }
+                Some(old) => {
+                    assert_eq!(text(&dir, "into/bad").as_deref(), Some(old));
+                    assert_eq!(text(&dir, "into/bad 2").as_deref(), Some("bad"));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn try_again_of_a_merge_finishes_it_and_replaces_nothing_twice() {
+        let dir = two_folders("again-merge");
+        let trash = dir.join("Trash");
+        mode(&dir.join("src/d/sub/x"), 0o000);
+        let done = run_with(
+            Op::Copy(vec![dir.join("src/d")], dir.join("into")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        assert_eq!(sources(&done), [dir.join("src/d/sub/x")]);
+        mode(&dir.join("src/d/sub/x"), 0o644);
+        let done = retry(&done, &trash);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/d/sub/x").as_deref(), Some("new x"));
+        assert_eq!(text(&dir, "into/d/a").as_deref(), Some("new a"));
+        assert_eq!(text(&dir, "into/d/b").as_deref(), Some("old b"));
+        assert_eq!(text(&dir, "into/d/sub/y").as_deref(), Some("old y"));
+        // The one replaced file, once: `a` was not copied a second time over itself.
+        assert_eq!(std::fs::read_dir(trash.join("files")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_merged_move_takes_its_folder_only_once_all_of_it_went() {
+        let dir = two_folders("again-merge-move");
+        let trash = dir.join("Trash");
+        mode(&dir.join("src/d/sub"), 0o555);
+        let done = run_with(
+            Op::Move(vec![dir.join("src/d")], dir.join("into")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        assert!(dir.join("src/d/sub/x").exists(), "root moves it anyway");
+        // Still stuck: nothing is taken away.
+        let done = retry(&done, &trash);
+        assert!(dir.join("src/d/sub/x").exists());
+        mode(&dir.join("src/d/sub"), 0o755);
+        let done = retry(&done, &trash);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/d/sub/x").as_deref(), Some("new x"));
+        assert!(!dir.join("src/d").exists(), "all of it went");
+        assert_eq!(done.again, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_refused_for_room_can_be_tried_again() {
+        let dir = scratch("again-room");
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("a"), "a").unwrap();
+        let huge = std::fs::File::create(dir.join("huge")).unwrap();
+        // Under the 16 TB an ext4 file may have, and more than any test machine has free.
+        huge.set_len(1 << 43).unwrap();
+        let both = vec![dir.join("a"), dir.join("huge")];
+        let done = run(Op::Copy(both.clone(), dir.join("into")));
+        assert!(
+            done.errors[0].starts_with("There isn't room"),
+            "{:?}",
+            done.errors
+        );
+        assert_eq!(sources(&done), both);
+        huge.set_len(1).unwrap();
+        let done = retry(&done, &dir.join("Trash"));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(std::fs::read_dir(dir.join("into")).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A scratch folder on another disk than [`scratch`]'s.
+    fn far_scratch(name: &str) -> PathBuf {
+        let dir = Path::new("/dev/shm").join(format!("autark-ops-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn holds(dir: &Path) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Replaces `into/a` ("old") with `a` ("new"), doing `meanwhile` once, while the new one is written.
+    fn replace_meanwhile(dir: &Path, meanwhile: impl Fn(&Path)) -> Done {
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/a"), "old").unwrap();
+        std::fs::write(dir.join("a"), "new").unwrap();
+        let into = dir.join("into");
+        let mut waiting = true;
+        let mut watch = |progress: &Progress| {
+            if progress.bytes > 0 && std::mem::replace(&mut waiting, false) {
+                meanwhile(&into);
+            }
+        };
+        run_with(
+            Op::Copy(vec![dir.join("a")], into.clone()),
+            Options {
+                clash: Clash::Replace,
+                progress: Some(&mut watch),
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        )
+    }
+
+    #[test]
+    fn another_jobs_hidden_file_is_left_alone() {
+        let dir = scratch("theirs");
+        let done = replace_meanwhile(&dir, |into| {
+            std::fs::write(into.join(".a.autark-new"), "theirs").unwrap();
+        });
+        assert_eq!(text(&dir, "into/.a.autark-new").as_deref(), Some("theirs"));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/a").as_deref(), Some("new"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replace_never_takes_a_file_this_run_did_not_make() {
+        let dir = scratch("not-mine");
+        // Someone takes this run's own hidden name while it copies.
+        let done = replace_meanwhile(&dir, |into| {
+            let part = holds(into)
+                .into_iter()
+                .find(|path| path.extension().is_some_and(|end| end == "autark-part"))
+                .expect("the copy is under way");
+            std::fs::write(part.with_extension(""), "theirs").unwrap();
+        });
+        assert!(!done.errors.is_empty());
+        assert_eq!(text(&dir, "into/a").as_deref(), Some("old"));
+        let left: Vec<_> = holds(&dir.join("into"))
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        assert_eq!(left, ["theirs", "old"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_name_taken_in_the_middle_of_a_swap_is_not_written_over_and_both_files_are_named() {
+        let dir = scratch("swap-taken");
+        BETWEEN.set(Some(|real| std::fs::write(real, "theirs").unwrap()));
+        let done = replace_meanwhile(&dir, |_| {});
+        BETWEEN.set(None);
+        assert_eq!(text(&dir, "into/a").as_deref(), Some("theirs"));
+        let said = done.errors.join("\n");
+        let mut kept = Vec::new();
+        for path in holds(&dir.join("into")) {
+            if path != dir.join("into/a") {
+                assert!(said.contains(&path.display().to_string()), "{said}");
+                kept.push(std::fs::read_to_string(path).unwrap());
+            }
+        }
+        kept.sort();
+        assert_eq!(kept, ["new", "old"]);
+        assert!(done.results.is_empty() && done.undo.is_empty());
+        assert_eq!(done.again, None, "trying again would ask for a third one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_put_back_that_fails_says_where_both_files_are() {
+        let dir = scratch("stuck");
+        KEEP_FAILS.set(Some(|into| mode(into, 0o500)));
+        let done = replace_with_no_trash(&dir, false);
+        KEEP_FAILS.set(None);
+        mode(&dir.join("into"), 0o755);
+        let held = holds(&dir.join("into"));
+        // Running as root nothing is refused.
+        if text(&dir, "into/a").as_deref() == Some("new") {
+            let said = done.errors.join("\n");
+            for path in &held {
+                assert!(said.contains(&path.display().to_string()), "{said}");
+            }
+            assert_eq!(held.len(), 2);
+            assert!(done.undo.is_empty() && done.again.is_none());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn try_again_says_a_file_whose_name_was_taken_did_not_go_and_keeps_theirs() {
+        let dir = half_readable("again-inner-taken");
+        let trash = dir.join("Trash");
+        let done = run(Op::Copy(vec![dir.join("src/d")], dir.join("into")));
+        mode(&dir.join("src/d/two"), 0o644);
+        std::fs::write(dir.join("into/d/two"), "theirs").unwrap();
+        let done = retry(&done, &trash);
+        assert_eq!(done.errors.len(), 1, "{:?}", done.errors);
+        assert!(done.errors[0].contains("“two”"), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/d/two").as_deref(), Some("theirs"));
+        assert_eq!(sources(&done), [dir.join("src/d")], "still to be done");
+        std::fs::remove_file(dir.join("into/d/two")).unwrap();
+        let done = retry(&done, &trash);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/d/two"), text(&dir, "src/d/two"));
+        assert_eq!(done.again, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn try_again_says_a_file_inside_that_is_gone_since() {
+        let dir = half_readable("again-inner-gone");
+        let done = run(Op::Copy(vec![dir.join("src/d")], dir.join("into")));
+        std::fs::remove_file(dir.join("src/d/two")).unwrap();
+        let done = retry(&done, &dir.join("Trash"));
+        assert_eq!(done.errors, ["“two” is gone, so it was left out"]);
+        assert_eq!(done.again, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_moved_onto_itself_through_a_link_loses_nothing() {
+        let dir = scratch("self-link");
+        std::fs::create_dir_all(dir.join("p/d/empty")).unwrap();
+        std::fs::write(dir.join("p/d/f"), "f").unwrap();
+        std::os::unix::fs::symlink(dir.join("p"), dir.join("link")).unwrap();
+        let done = run_with(
+            Op::Move(vec![dir.join("p/d")], dir.join("link")),
+            Options {
+                clash: Clash::Merge,
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        assert!(dir.join("p/d/empty").is_dir(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "p/d/f").as_deref(), Some("f"));
+        assert!(!done.errors.is_empty(), "it is refused");
+        assert!(done.undo.is_empty() && done.again.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_replacing_move_whose_original_stays_can_be_undone() {
+        for no_trash in [false, true] {
+            let dir = scratch("leftover-undo");
+            let far = far_scratch("leftover-undo");
+            std::fs::create_dir(far.join("locked")).unwrap();
+            std::fs::write(far.join("locked/a"), "new").unwrap();
+            mode(&far.join("locked"), 0o500);
+            std::fs::create_dir(dir.join("into")).unwrap();
+            std::fs::write(dir.join("into/a"), "old").unwrap();
+            if no_trash {
+                std::fs::write(dir.join("Trash"), "in the way").unwrap();
+            }
+            let done = run_with(
+                Op::Move(vec![far.join("locked/a")], dir.join("into")),
+                Options {
+                    clash: Clash::Replace,
+                    home_trash: Some(&dir.join("Trash")),
+                    ..Options::default()
+                },
+            );
+            mode(&far.join("locked"), 0o700);
+            // Running as root the original is removed anyway.
+            if !done.errors.is_empty() {
+                assert_eq!(text(&dir, "into/a").as_deref(), Some("new"));
+                assert_eq!(text(&far, "locked/a").as_deref(), Some("new"));
+                let said = done.errors.join("\n");
+                assert!(
+                    said.contains(&dir.join("into/a").display().to_string()),
+                    "{said}"
+                );
+                assert!(!said.contains("autark-new"), "{said}");
+                let made = Undo::Created {
+                    path: dir.join("into/a"),
+                };
+                if no_trash {
+                    assert!(
+                        matches!(
+                            done.undo.as_slice(),
+                            [Undo::Moved { from, .. }, Undo::Moved { to, .. }]
+                                if *from == dir.join("into/a") && *to == dir.join("into/a")
+                        ),
+                        "{:?}",
+                        done.undo
+                    );
+                } else {
+                    assert!(
+                        matches!(done.undo.as_slice(), [Undo::Trashed(_), new] if *new == made),
+                        "{:?}",
+                        done.undo
+                    );
+                }
+                assert_eq!(done.again, None);
+            }
+            std::fs::remove_dir_all(&far).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn try_again_fills_a_read_only_folder_and_leaves_it_read_only() {
+        let dir = half_readable("again-read-only");
+        mode(&dir.join("src/d"), 0o555);
+        let done = run(Op::Copy(vec![dir.join("src/d")], dir.join("into")));
+        mode(&dir.join("src/d/two"), 0o644);
+        let done = retry(&done, &dir.join("Trash"));
+        let held = std::fs::metadata(dir.join("into/d")).unwrap();
+        let mode_after = std::os::unix::fs::PermissionsExt::mode(&held.permissions()) & 0o777;
+        mode(&dir.join("src/d"), 0o755);
+        mode(&dir.join("into/d"), 0o755);
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(text(&dir, "into/d/two"), text(&dir, "src/d/two"));
+        assert_eq!(mode_after, 0o555);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs the small disk of DISK=small tests/look/files.sh"]
+    fn a_disk_that_fills_up_mid_copy_leaves_nothing_half_there() {
+        // `DISK=small tests/look/files.sh test fills_up`
+        let Some(stick) = std::env::var_os("FILES_DISK").map(PathBuf::from) else {
+            eprintln!("skipped: run with DISK=small");
+            return;
+        };
+        if autark_common::kit::disk_space(&stick).is_none_or(|(free, _)| free > 30 << 20) {
+            eprintln!("skipped: run with DISK=small");
+            return;
+        }
+        let dir = scratch("fills-up");
+        std::fs::create_dir(stick.join("into")).unwrap();
+        std::fs::write(stick.join("into/big"), "old").unwrap();
+        std::fs::write(dir.join("big"), vec![7u8; 8 << 20]).unwrap();
+        let filler = stick.join("filler");
+        let mut waiting = true;
+        let mut fill_up = |progress: &Progress| {
+            if progress.bytes > 0 && std::mem::replace(&mut waiting, false) {
+                use std::io::Write;
+                let mut file = std::fs::File::create(&filler).unwrap();
+                for piece in [1 << 20, 4096] {
+                    while file.write_all(&vec![1u8; piece]).is_ok() {}
+                }
+            }
+        };
+        let done = run_with(
+            Op::Move(vec![dir.join("big")], stick.join("into")),
+            Options {
+                clash: Clash::Replace,
+                progress: Some(&mut fill_up),
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        assert!(!waiting, "the disk was filled mid-copy");
+        let said = done.errors.join("\n");
+        assert!(said.contains("No space"), "{said}");
+        assert_eq!(text(&stick, "into/big").as_deref(), Some("old"));
+        assert_eq!(holds(&stick.join("into")), [stick.join("into/big")]);
+        assert_eq!(std::fs::metadata(dir.join("big")).unwrap().len(), 8 << 20);
+        assert_eq!(sources(&done), [dir.join("big")]);
+        std::fs::remove_file(&filler).unwrap();
+        let done = retry(&done, &dir.join("Trash"));
+        assert!(done.errors.is_empty(), "{:?}", done.errors);
+        assert_eq!(
+            std::fs::read(stick.join("into/big")).unwrap(),
+            vec![7u8; 8 << 20]
+        );
+        assert!(!dir.join("big").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_takes_only_part_of_the_original_says_so_and_keeps_no_record_of_it() {
+        for (replacing, no_trash) in [(false, false), (true, false), (true, true)] {
+            let dir = scratch("part-gone");
+            let far = far_scratch("part-gone");
+            std::fs::create_dir_all(far.join("shut/d")).unwrap();
+            std::fs::write(far.join("shut/d/a"), "new").unwrap();
+            // The folder can be emptied but not taken away.
+            mode(&far.join("shut"), 0o500);
+            std::fs::create_dir(dir.join("into")).unwrap();
+            if replacing {
+                std::fs::create_dir(dir.join("into/d")).unwrap();
+                std::fs::write(dir.join("into/d/old"), "old").unwrap();
+            }
+            if no_trash {
+                std::fs::write(dir.join("Trash"), "in the way").unwrap();
+            }
+            let done = run_with(
+                Op::Move(vec![far.join("shut/d")], dir.join("into")),
+                Options {
+                    clash: Clash::Replace,
+                    home_trash: Some(&dir.join("Trash")),
+                    ..Options::default()
+                },
+            );
+            mode(&far.join("shut"), 0o700);
+            // Running as root it is taken away anyway.
+            if !done.errors.is_empty() {
+                let said = done.errors.join("\n");
+                let part = format!(
+                    "part of it was moved; everything copied is at {}",
+                    dir.join("into/d").display()
+                );
+                assert!(said.contains(&part), "{said}");
+                assert!(!far.join("shut/d/a").exists(), "part of it did go");
+                assert_eq!(text(&dir, "into/d/a").as_deref(), Some("new"));
+                assert!(done.undo.is_empty(), "{:?}", done.undo);
+                assert_eq!(done.again, None);
+                if replacing {
+                    let old = if no_trash {
+                        "into/d 2/old"
+                    } else {
+                        "Trash/files/d/old"
+                    };
+                    assert_eq!(text(&dir, old).as_deref(), Some("old"), "never deleted");
+                }
+            }
+            std::fs::remove_dir_all(&far).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_replace_whose_original_never_left_leaves_no_hidden_copy() {
+        let dir = scratch("whole-refused");
+        let far = far_scratch("whole-refused");
+        std::fs::create_dir(far.join("shut")).unwrap();
+        std::fs::write(far.join("shut/a"), "new").unwrap();
+        mode(&far.join("shut"), 0o500);
+        std::fs::create_dir(dir.join("into")).unwrap();
+        std::fs::write(dir.join("into/a"), "old").unwrap();
+        std::fs::write(dir.join("Trash"), "in the way").unwrap();
+        KEEP_FAILS.set(Some(|_| {}));
+        let done = run_with(
+            Op::Move(vec![far.join("shut/a")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        KEEP_FAILS.set(None);
+        mode(&far.join("shut"), 0o700);
+        assert!(!done.errors.is_empty());
+        assert_eq!(text(&far, "shut/a").as_deref(), Some("new"));
+        assert_eq!(text(&dir, "into/a").as_deref(), Some("old"));
+        assert_eq!(holds(&dir.join("into")), [dir.join("into/a")]);
+        std::fs::remove_dir_all(&far).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_replace_after_part_of_the_original_went_keeps_the_copy_and_names_it() {
+        let dir = scratch("part-refused");
+        let far = far_scratch("part-refused");
+        std::fs::create_dir_all(far.join("shut/d")).unwrap();
+        std::fs::write(far.join("shut/d/a"), "new").unwrap();
+        mode(&far.join("shut"), 0o500);
+        std::fs::create_dir_all(dir.join("into/d")).unwrap();
+        std::fs::write(dir.join("into/d/old"), "old").unwrap();
+        std::fs::write(dir.join("Trash"), "in the way").unwrap();
+        KEEP_FAILS.set(Some(|_| {}));
+        let done = run_with(
+            Op::Move(vec![far.join("shut/d")], dir.join("into")),
+            Options {
+                clash: Clash::Replace,
+                home_trash: Some(&dir.join("Trash")),
+                ..Options::default()
+            },
+        );
+        KEEP_FAILS.set(None);
+        mode(&far.join("shut"), 0o700);
+        // Running as root it is taken away whole, and there is nothing to see.
+        if !far.join("shut/d/a").exists() && far.join("shut/d").exists() {
+            assert_eq!(text(&dir, "into/d/old").as_deref(), Some("old"));
+            let said = done.errors.join("\n");
+            let at = said
+                .split("part of it was moved; everything copied is at ")
+                .nth(1)
+                .and_then(|rest| rest.lines().next())
+                .unwrap_or_else(|| panic!("{said}"));
+            assert_eq!(text(Path::new(at), "a").as_deref(), Some("new"), "{said}");
+            assert!(done.undo.is_empty() && done.again.is_none());
+        }
+        std::fs::remove_dir_all(&far).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

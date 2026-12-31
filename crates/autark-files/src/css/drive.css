@@ -1,0 +1,68 @@
+/* A drive (drive_page.rs, drives.rs, mount.rs). Linen rules first, each with :not(.frost). */
+
+window:not(.frost) .drive-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+window:not(.frost) .drive-body {
+  font-size: 13px;
+}
+
+window:not(.frost) .drive-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window:not(.frost) .drive-room {
+  font-size: 11px;
+}
+
+/* Linen's buttons are bare: the page's one action is filled in. */
+window:not(.frost) button.drive-action {
+  margin-top: 8px;
+  min-height: 28px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+/* This computer's disk: a taller meter. */
+window:not(.frost) progressbar.meter.disk-meter > trough,
+window:not(.frost) progressbar.meter.disk-meter > trough > progress {
+  min-height: 14px;
+  border-radius: 7px;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost .drive-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+window.files.frost .drive-body {
+  font-size: 13px;
+}
+
+window.files.frost .drive-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.files.frost .drive-room {
+  font-size: 11px;
+}
+
+window.files.frost button.drive-action {
+  margin-top: 8px;
+}
+
+/* This computer's disk: a taller meter. */
+window.files.frost progressbar.meter.disk-meter > trough,
+window.files.frost progressbar.meter.disk-meter > trough > progress {
+  min-height: 14px;
+  border-radius: 7px;
+}

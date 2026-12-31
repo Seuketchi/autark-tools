@@ -99,6 +99,10 @@ const IN_A_LIST: usize = 48;
 /// How many rows the answer's bar shows before they scroll.
 const ROWS: i32 = 5;
 
+/// How wide the labels of the answer's rows are at least, and the search field, as drawn.
+const LABEL: i32 = 64;
+const SEARCH: i32 = 180;
+
 /// Where one of the app's choices is answered.
 enum Chooser {
     List(gtk::DropDown, Vec<String>),
@@ -124,14 +128,18 @@ pub(crate) struct Dialog {
     only: RefCell<Option<PathBuf>>,
     choices: Vec<(String, Chooser)>,
     bar: gtk::Box,
+    /// The last row of `bar`: the note or the window's status, Cancel and the answer's button.
+    buttons: gtk::Box,
+    /// The warning sign before `note`.
+    sign: gtk::Image,
     /// Why the answer's button is off.
     note: gtk::Label,
     accept: gtk::Button,
     cancel: gtk::Button,
     /// The folder it was answered from, to start in next time.
     from: RefCell<Option<PathBuf>>,
-    /// Takes back a question that is up when the window goes.
-    asking: gio::Cancellable,
+    /// A question that is up, to take back when the window goes.
+    asking: RefCell<Option<glib::WeakRef<gtk::Window>>>,
 }
 
 /// `name` on one line, whatever is in it.
@@ -223,7 +231,8 @@ impl Dialog {
             .build();
         let mut rows = 0;
         let mut row = |label: &gtk::Label, widget: &gtk::Widget| {
-            label.set_xalign(1.0);
+            label.set_xalign(0.0);
+            label.set_size_request(LABEL, -1);
             ellipsize(label, 32);
             grid.attach(label, 0, rows, 1, 1);
             grid.attach(widget, 1, rows, 1, 1);
@@ -337,8 +346,12 @@ impl Dialog {
             .xalign(0.0)
             .hexpand(true)
             .wrap(true)
+            .visible(false)
             .css_classes(["note"])
             .build();
+        let sign = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        sign.add_css_class("note-sign");
+        sign.set_visible(false);
         let cancel = gtk::Button::with_mnemonic("_Cancel");
         let accept_label = common
             .accept_label
@@ -351,6 +364,7 @@ impl Dialog {
             ellipsize(&words, 32);
         }
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.append(&sign);
         buttons.append(&note);
         buttons.append(&cancel);
         buttons.append(&accept);
@@ -394,11 +408,13 @@ impl Dialog {
             only: RefCell::default(),
             choices,
             bar,
+            buttons,
+            sign,
             note,
             accept,
             cancel,
             from: RefCell::default(),
-            asking: gio::Cancellable::new(),
+            asking: RefCell::default(),
             request,
         }
     }
@@ -420,6 +436,9 @@ impl Dialog {
             .prepend(&gtk::WindowHandle::builder().child(&heading).build());
         win.main.append(&self.bar);
         win.window.set_title(Some(&self.title));
+        win.sheet.add_css_class("picker-sheet");
+        win.search.set_size_request(SEARCH, -1);
+        self.take_status(win);
 
         // The window names its own controls; the views are what a dialog is about.
         speak::name(&win.grid, "Files");
@@ -537,6 +556,50 @@ impl Dialog {
         }
     }
 
+    /// The dialog has no status bar of its own: what that would say goes beside the buttons.
+    fn take_status(&self, win: &Window) {
+        let Some(says) = win.status.parent().and_downcast::<gtk::Box>() else {
+            return;
+        };
+        if let Some(status_bar) = says.parent() {
+            status_bar.set_visible(false);
+        }
+        says.remove(&win.status);
+        win.status.set_hexpand(true);
+        win.status.set_xalign(0.0);
+        ellipsize(&win.status, 48);
+        self.buttons
+            .insert_child_after(&win.status, Some(&self.note));
+    }
+
+    /// What is chosen so far, in a few words: how many files, or the folder that would be. Nothing for a save,
+    /// whose name is in its field.
+    fn summary(&self, win: &Window) -> String {
+        let several = |n: usize, one: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {one}s"),
+        };
+        match self.kind {
+            Kind::Files { .. } => {
+                let selected = win.selected();
+                if selected.is_empty() || selected.iter().any(|entry| entry.is_dir) {
+                    String::new()
+                } else {
+                    several(selected.len(), "file")
+                }
+            }
+            Kind::Folders { .. } | Kind::SaveFiles => match self.folders(win).as_slice() {
+                [] => String::new(),
+                [one] => clip(
+                    &one.file_name().unwrap_or(one.as_os_str()).to_string_lossy(),
+                    SHOWN,
+                ),
+                many => several(many.len(), "folder"),
+            },
+            Kind::Save => String::new(),
+        }
+    }
+
     /// Lists only folders where one is chosen, and only the file type that is on elsewhere.
     fn filter_rows(self: &Rc<Self>, win: &Rc<Window>) {
         if !self.kind.folders() && self.filters.is_empty() {
@@ -581,8 +644,13 @@ impl Dialog {
             .is_none_or(|filter| passes(filter, entry))
     }
 
-    /// Words for a view that shows nothing although the folder has something in it.
-    pub(crate) fn empty(&self, win: &Window, total: u32) {
+    /// The views were counted and the status says so: the dialog says what is chosen instead, and has its own
+    /// words for a view that shows nothing although the folder has something in it.
+    pub(crate) fn counted(&self, win: &Window, total: u32) {
+        // A search with nothing picked keeps its count: a search can stop early, and that has to be said.
+        if win.search.text().is_empty() || !win.selected().is_empty() {
+            win.status.set_label(&self.summary(win));
+        }
         if total == 0 && win.store.n_items() > 0 && win.search.text().is_empty() {
             win.empty.retitle(if self.kind.folders() {
                 "No folders here"
@@ -696,11 +764,16 @@ impl Dialog {
         let (ready, why) = self.state(win);
         self.accept.set_sensitive(ready);
         self.note.set_label(why);
+        self.note.set_visible(!why.is_empty());
+        self.sign.set_visible(!why.is_empty());
+        win.status.set_visible(why.is_empty());
     }
 
     /// The window is closing.
     pub(crate) fn closed(&self, win: &Window) {
-        self.asking.cancel();
+        if let Some(question) = self.asking.take().and_then(|question| question.upgrade()) {
+            question.destroy();
+        }
         let path = Remembered::path();
         let mut remembered = Remembered::load(&path);
         let state = win.app.state.borrow();
@@ -869,26 +942,61 @@ fn save_as(win: &Window, dialog: &Rc<Dialog>, path: PathBuf) {
             // Named, since a search lists files of other folders than the one shown.
             let folder = path.parent().map(tilde).unwrap_or_default();
             let folder = one_line(OsStr::new(&folder));
-            let question = gtk::AlertDialog::builder()
-                .message(format!("Replace “{name}”?"))
-                .detail(format!(
-                    "“{folder}” already has a file of that name. Saving over it replaces what it holds."
-                ))
-                .buttons(["Cancel", "Replace"])
-                .cancel_button(0)
-                .default_button(0)
-                .modal(true)
-                .build();
-            let me = win.me.clone();
-            question.choose(Some(&win.window), Some(&dialog.asking), move |answer| {
-                if answer == Ok(1)
-                    && let Some(win) = me.upgrade()
-                {
-                    finish(&win, vec![path]);
-                }
-            });
+            replace(win, dialog, &name, &folder, path);
         }
     }
+}
+
+/// Asks whether `path`, a file that is there, is to be saved over, showing what it is. Only Replace answers;
+/// Cancel has the keyboard, and it, Enter and Escape leave the dialog as it was.
+fn replace(win: &Window, dialog: &Dialog, name: &str, folder: &str, path: PathBuf) {
+    let question = crate::dialog::sheet(win, &format!("Replace “{}”?", clip(name, SHOWN)));
+    question.text(&format!(
+        "“{folder}” already has a file of that name. Saving over it replaces what it holds."
+    ));
+    if let Some(entry) = Entry::read(&path) {
+        question.add(&there(win, &entry));
+    }
+    let go = question.button("Replace");
+    go.add_css_class("destructive-action");
+    let (me, closing) = (win.me.clone(), question.window.downgrade());
+    let path = RefCell::new(Some(path));
+    go.connect_clicked(move |_| {
+        let Some(path) = path.take() else {
+            return;
+        };
+        if let Some(question) = closing.upgrade() {
+            question.close();
+        }
+        if let Some(win) = me.upgrade() {
+            finish(&win, vec![path]);
+        }
+    });
+    dialog.asking.replace(Some(question.window.downgrade()));
+    question.show(&question.cancel);
+}
+
+/// The file a save would replace: its picture, size and date.
+fn there(win: &Window, entry: &Entry) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let picture = crate::icons::icon(entry, 60, 76, &win.app.thumbnails);
+    picture.set_valign(gtk::Align::Center);
+    card.append(&picture);
+    let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    words.set_valign(gtk::Align::Center);
+    let facts = format!(
+        "{} · {}",
+        crate::entry::size(entry.size),
+        crate::entry::date(entry.modified)
+    );
+    for (text, class) in [("Already here", "picker-which"), (&facts, "picker-facts")] {
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(0.0);
+        label.add_css_class(class);
+        words.append(&label);
+    }
+    card.append(&words);
+    card
 }
 
 /// A double click or Enter on the file `entry`.
@@ -1748,6 +1856,119 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&files_toml).unwrap(), text);
         mode(&ro, 0o755);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The labels of `root` that are on screen.
+    fn seen(root: &gtk::Widget) -> Vec<String> {
+        all(root)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .filter(|label| label.is_mapped() && !label.text().is_empty())
+            .map(|label| label.text().to_string())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn the_dialog_is_laid_out_as_drawn() {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "{} isn't throwaway",
+            home.display()
+        );
+        let dir = home.join("layout-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.DialogTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        picker::start(&app);
+        let shared = App::for_picking();
+        let show = |title: &str, request: Request| {
+            let win = ask(&app, &shared, title, request, |_| {});
+            win.window.present();
+            listed(&win);
+            win
+        };
+        let close = |win: Rc<Window>| {
+            win.window.close();
+            until("the window to close", || shared.windows.borrow().is_empty());
+        };
+        let settled = || {
+            let since = Instant::now();
+            until("it to settle", || {
+                since.elapsed() > Duration::from_millis(300)
+            });
+        };
+
+        // Icons and List only, the files on a sheet, and no status bar: what it would say is beside the buttons.
+        let win = show("Attach", open(Some(&dir), true, false));
+        settled();
+        let switch = win.grid_button.parent().unwrap();
+        let shown: Vec<bool> = all(&switch)
+            .into_iter()
+            .filter(|widget| widget.is::<gtk::ToggleButton>())
+            .map(|button| button.is_visible())
+            .collect();
+        assert_eq!(shown, [true, true, false], "no gallery");
+        assert!(win.sheet.has_css_class("picker-sheet"));
+        assert!(win.status.is_ancestor(&dialog(&win).bar));
+        select(&win, &["a.txt"]);
+        settled();
+        assert_eq!(win.status.text(), "1 file");
+        select(&win, &["a.txt", "b.txt"]);
+        settled();
+        assert_eq!(win.status.text(), "2 files");
+        win.selection.unselect_all();
+        settled();
+        assert_eq!(win.status.text(), "");
+        close(win);
+
+        // A folder dialog says what Select would choose.
+        let win = show("Choose", open(Some(&dir), false, true));
+        settled();
+        assert_eq!(win.status.text(), "layout-test");
+        select(&win, &["sub"]);
+        settled();
+        assert_eq!(win.status.text(), "sub");
+        close(win);
+
+        // Why a name can't be saved takes the place of the status, with a sign; a good one has neither.
+        let win = show("Save As", save(Some(&dir), "new.txt"));
+        let it = dialog(&win);
+        let field = it.name.clone().unwrap();
+        settled();
+        assert!(!it.note.is_visible() && win.status.is_visible());
+        field.set_text("a/b");
+        assert!(it.note.is_visible() && !win.status.is_visible());
+        assert!(it.note.prev_sibling().is_some_and(|sign| sign.is_visible()));
+        field.set_text("a.txt");
+        assert!(!it.note.is_visible() && win.status.is_visible());
+
+        // The question shows the file that is there, and Cancel has the keyboard.
+        it.accept.emit_clicked();
+        until("the question", || question("Replace").is_some());
+        settled();
+        let replace = question("Replace").unwrap();
+        assert!(replace.has_css_class("destructive-action"));
+        let asked = replace.root().and_downcast::<gtk::Window>().unwrap();
+        assert_eq!(asked.default_widget(), question("Cancel").map(Cast::upcast));
+        let said = seen(asked.upcast_ref());
+        assert!(said.iter().any(|said| said == "Already here"), "{said:?}");
+        assert!(
+            said.iter().any(|said| said.starts_with("1 byte · ")),
+            "{said:?}"
+        );
+        answer_question("Cancel");
+        close(win);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

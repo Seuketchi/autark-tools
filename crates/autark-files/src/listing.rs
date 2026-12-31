@@ -27,12 +27,17 @@ use crate::entry::{self, Entry};
 use crate::menus::Ctx;
 use crate::nav::Location;
 use crate::window::{Mode, Window};
-use crate::{drives, inbox, recents, search, tidy, views};
+use crate::{drives, inbox, page, recents, search, tidy, views};
 
 /// What Undo in the status bar does.
 pub type Undo = Rc<dyn Fn(&Window)>;
 /// What runs once the rows are all in.
 type Then = Box<dyn FnOnce(&Window)>;
+
+/// How long a folder is read before shapes stand where its items will be.
+const LOADING_AFTER: Duration = Duration::from_millis(200);
+/// What the status bar says while a job runs that has no word of its own yet.
+pub const WORKING: &str = "Working…";
 
 /// How long a message stays in the status bar.
 const MESSAGE: Duration = Duration::from_secs(6);
@@ -76,6 +81,14 @@ struct Part {
     arranged: Cell<Option<Arrangement>>,
     /// The selection changed and the info pane and the counts are to catch up, once, when the main loop is free.
     selection_due: Cell<bool>,
+    /// The read that has rows to show.
+    filled: Cell<u64>,
+    /// The folder is slow to read: shapes stand in for its items.
+    loading: Cell<bool>,
+    /// The folder shown could not be opened: its name and why.
+    failed: RefCell<Option<(String, String)>>,
+    /// What was listed last, and whether as a search: a page's header and body are that one's.
+    last: RefCell<Option<(Location, bool)>>,
 }
 
 pub fn install(win: &Rc<Window>) {
@@ -129,19 +142,33 @@ pub fn selection(store: &gio::ListStore, _list: &gtk::ColumnView) -> gtk::MultiS
     gtk::MultiSelection::new(Some(sorted))
 }
 
-/// The status bar: the counts or a message, and Undo beside it.
+/// The status bar: the counts or a message with Undo beside it, and the icon size at the end.
 pub fn status_bar() -> (gtk::CenterBox, gtk::Label, gtk::Button) {
     let status = gtk::Label::new(None);
     status.add_css_class("status");
+    // A long message is cut short rather than widening the window, which would take the preview away; pointing at one
+    // that is cut says all of it.
+    status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    status.set_has_tooltip(true);
+    status.connect_query_tooltip(|status, _, _, _, tooltip| {
+        let cut = status.layout().is_ellipsized();
+        if cut {
+            tooltip.set_text(Some(&status.label()));
+        }
+        cut
+    });
     let undo = gtk::Button::with_label("Undo");
     undo.add_css_class("undo");
+    // As high as drawn, not as high as the bar it stands in.
+    undo.set_valign(gtk::Align::Center);
     undo.set_visible(false);
     let status_bar = gtk::CenterBox::new();
     status_bar.add_css_class("status-bar");
-    let status_middle = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    status_middle.append(&status);
-    status_middle.append(&undo);
-    status_bar.set_center_widget(Some(&status_middle));
+    let says = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    says.append(&status);
+    says.append(&undo);
+    status_bar.set_start_widget(Some(&says));
+    status_bar.set_end_widget(Some(&views::size_slider()));
     (status_bar, status, undo)
 }
 
@@ -152,6 +179,7 @@ fn watched(location: &Location) -> Option<PathBuf> {
         Location::Trash => Some(files::home_trash().join("files")),
         Location::Recents => None,
         Location::Past { folder, .. } => Some(folder.clone()),
+        Location::Tidy | Location::Volume(_) => None,
     }
 }
 
@@ -311,7 +339,7 @@ fn settle(win: &Window, pending: Pending) {
         Location::Folder(_) => !inbox::only_stale(win),
         Location::Past { .. } => true,
         // The Trash's rows come from its info files; the Inbox counts and filters all it holds.
-        Location::Trash | Location::Recents => false,
+        Location::Trash | Location::Recents | Location::Tidy | Location::Volume(_) => false,
     };
     if pending.whole || !one_by_one {
         debug("refresh whole");
@@ -409,7 +437,9 @@ fn apply(win: &Window, read: Vec<(PathBuf, Option<Entry>)>) {
         win.store.insert(position, &views::object(entry));
     }
     select(win, &keep, false, true);
-    show_counts(win);
+    // A change to the folder is often the last message's own doing (a move to the Trash): it stays, with its Undo.
+    let said = win.part::<Part>().message.borrow().is_some() && win.status.label() != WORKING;
+    counts(win, said);
 }
 
 /// Whether two reads of a file would show the same.
@@ -504,6 +534,12 @@ fn load(win: &Window, keep: Option<Vec<PathBuf>>) {
     let part = win.part::<Part>();
     part.generation.set(part.generation.get() + 1);
     part.pending.take().stop();
+    part.loading.set(false);
+    part.failed.take();
+    let here = (location.clone(), !query.is_empty());
+    if part.last.replace(Some(here.clone())).as_ref() != Some(&here) {
+        page::clear(win);
+    }
     // What was to run once another place was listed won't: it was about that place's rows.
     part.then
         .borrow_mut()
@@ -548,7 +584,22 @@ fn load(win: &Window, keep: Option<Vec<PathBuf>>) {
                 }
             });
         }
-        Location::Recents => fill(win, named(recents::items())),
+        Location::Recents => {
+            let generation = part.generation.get();
+            let me = win.me.clone();
+            // GTK's list is taken here; its files are read on a worker.
+            let files = recents::files(win);
+            glib::spawn_future_local(async move {
+                let entries = files.await;
+                let _listed = listed;
+                if let Some(this) = current(&me, generation) {
+                    fill(&this, named(entries));
+                    select(&this, keep.as_deref().unwrap_or_default(), false, false);
+                }
+            });
+        }
+        // Pages of their own: there is nothing to list.
+        Location::Tidy | Location::Volume(_) => fill(win, Vec::new()),
         Location::Past { .. } => unreachable!("listed as its folder"),
         Location::Folder(folder) if !win.search.text().trim().is_empty() => {
             let text = win.search.text().trim().to_owned();
@@ -593,7 +644,45 @@ impl Drop for Listed {
                 run(&win);
             }
         }
+        page::shown(&win);
     }
+}
+
+/// Counts what the window has listed: the same as before while it still shows that listing.
+pub fn generation(win: &Window) -> u64 {
+    win.part::<Part>().generation.get()
+}
+
+/// Rows that come in pieces: the list is theirs until this is dropped or the window lists something else.
+pub struct Stream(Listed);
+
+/// Empties the list for rows that come in pieces (`append`).
+pub fn begin_stream(win: &Window) -> Stream {
+    let part = win.part::<Part>();
+    let generation = part.generation.get() + 1;
+    part.generation.set(generation);
+    part.pending.take().stop();
+    part.failed.take();
+    part.loading.set(false);
+    arrange(win);
+    fill(win, Vec::new());
+    Stream(Listed(win.me.clone(), generation))
+}
+
+/// Adds `entries` after what `stream` has brought so far. `false`, and nothing added, once the window has moved on.
+pub fn append(win: &Window, stream: &Stream, entries: Vec<Entry>) -> bool {
+    if win.part::<Part>().generation.get() != stream.0.1 {
+        return false;
+    }
+    add(win, entries);
+    true
+}
+
+/// Puts `entries` at the end of the list.
+fn add(win: &Window, entries: Vec<Entry>) {
+    let objects: Vec<glib::BoxedAnyObject> = entries.into_iter().map(views::object).collect();
+    win.store.splice(win.store.n_items(), 0, &objects);
+    show_counts(win);
 }
 
 /// Runs `then` once what the window lists is all in: now, or when the read under way ends.
@@ -673,6 +762,17 @@ fn read_folder(
 ) {
     let generation = win.part::<Part>().generation.get();
     let me = win.me.clone();
+    // The same place read again keeps its rows until the new ones are in.
+    if keep.is_none() {
+        let me = me.clone();
+        glib::timeout_add_local_once(LOADING_AFTER, move || {
+            if let Some(this) = current(&me, generation)
+                && this.part::<Part>().filled.get() != generation
+            {
+                loading(&this);
+            }
+        });
+    }
     glib::spawn_future_local(async move {
         let _listed = listed;
         let at = folder.clone();
@@ -697,12 +797,20 @@ fn read_folder(
         let names = match found {
             Ok(names) => names,
             Err(err) => {
-                fill(&this, Vec::new());
-                say(
-                    &this,
-                    &format!("Can't open “{}”: {err}", entry::tilde(&folder)),
-                    None,
+                let name = folder.file_name().map_or_else(
+                    || entry::tilde(&folder),
+                    |name| name.to_string_lossy().into_owned(),
                 );
+                // The system's own words, without its number for them.
+                let why = err.to_string();
+                let why = why
+                    .split(" (os error")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                this.part::<Part>().failed.replace(Some((name, why)));
+                fill(&this, Vec::new());
+                show_counts(&this);
                 return;
             }
         };
@@ -733,10 +841,7 @@ fn read_folder(
                     select(&this, keep, false, false);
                 }
             } else {
-                let objects: Vec<glib::BoxedAnyObject> =
-                    entries.into_iter().map(views::object).collect();
-                this.store.splice(this.store.n_items(), 0, &objects);
-                show_counts(&this);
+                add(&this, entries);
             }
             match batches.next() {
                 Some(next) => batch = next,
@@ -752,8 +857,26 @@ fn read_folder(
     });
 }
 
+/// Says the folder is still coming, with shapes where its items will be.
+fn loading(win: &Window) {
+    let part = win.part::<Part>();
+    part.loading.set(true);
+    // The last folder's rows are not this one's.
+    win.store.remove_all();
+    win.empty.loading();
+    if part.message.borrow().is_none() {
+        show_counts(win);
+    }
+}
+
 /// Shows `entries` in place of what the window lists.
 pub fn fill(win: &Window, entries: Vec<Entry>) {
+    let part = win.part::<Part>();
+    part.filled.set(part.generation.get());
+    if part.loading.replace(false) {
+        win.empty.root.set_visible(false);
+    }
+    drop(part);
     let entries = inbox::on_fill(win, entries);
     arrange(win);
     let objects: Vec<glib::BoxedAnyObject> = entries.into_iter().map(views::object).collect();
@@ -917,58 +1040,117 @@ fn selection_changed(win: &Window) {
     });
 }
 
+/// What is listed, as far as the status bar speaks of it.
+#[derive(Default)]
+struct Counts {
+    searching: bool,
+    stopped_early: bool,
+    trash: bool,
+    /// The folder would not open: there is nothing to count.
+    failed: bool,
+    total: u32,
+    selected: u64,
+    hidden: usize,
+    free: Option<u64>,
+}
+
+impl Counts {
+    fn words(&self) -> String {
+        let total = self.total;
+        let free = self
+            .free
+            .map(|free| format!("{} available", entry::size(free)));
+        if self.searching {
+            let found = match total {
+                1 => "1 result".to_owned(),
+                n => format!("{n} results"),
+            };
+            if self.stopped_early {
+                format!("{found}; the search stopped early, so there may be more")
+            } else {
+                found
+            }
+        } else if self.trash {
+            match total {
+                0 => "The Trash is empty".to_owned(),
+                1 => "1 item in the Trash".to_owned(),
+                n => format!("{} items in the Trash", entry::count(n as usize)),
+            }
+        } else if self.failed {
+            free.unwrap_or_default()
+        } else if self.selected > 0 {
+            format!(
+                "{} of {} selected",
+                entry::count(self.selected as usize),
+                entry::count(total as usize)
+            )
+        } else {
+            let mut items = if total == 1 {
+                "1 item".to_owned()
+            } else {
+                format!("{} items", entry::count(total as usize))
+            };
+            if self.hidden > 0 {
+                items.push_str(&format!(", {} hidden", entry::count(self.hidden)));
+            }
+            match free {
+                Some(free) => format!("{items}, {free}"),
+                None => items,
+            }
+        }
+    }
+}
+
 pub fn show_counts(win: &Window) {
+    counts(win, false);
+}
+
+/// [`show_counts`]. With `keep`, the status bar goes on saying its message and offering its Undo: only what else
+/// follows the counts is brought up to date.
+fn counts(win: &Window, keep: bool) {
+    let part = win.part::<Part>();
+    if part.loading.get() {
+        win.status.set_label("Loading…");
+        win.undo.set_visible(false);
+        return;
+    }
     let total = win.selection.n_items();
-    let selected = win.selection.selection().size();
-    let text = if !win.search.text().is_empty() {
-        let found = match total {
-            1 => "1 result".to_owned(),
-            n => format!("{n} results"),
-        };
-        if search::stopped_early(win) {
-            format!("{found}; the search stopped early, so there may be more")
-        } else {
-            found
-        }
-    } else if win.in_trash() {
-        match total {
-            0 => "The Trash is empty".to_owned(),
-            1 => "1 item in the Trash".to_owned(),
-            n => format!("{} items in the Trash", entry::count(n as usize)),
-        }
-    } else if selected > 0 {
-        format!(
-            "{} of {} selected",
-            entry::count(selected as usize),
-            entry::count(total as usize)
-        )
-    } else {
-        let mut items = if total == 1 {
-            "1 item".to_owned()
-        } else {
-            format!("{} items", entry::count(total as usize))
-        };
-        let hidden = win.part::<Part>().left_out.borrow().len();
-        if hidden > 0 {
-            items.push_str(&format!(", {} hidden", entry::count(hidden)));
-        }
-        match win.folder().and_then(|folder| drives::free_space(&folder)) {
-            Some(free) => format!("{items}, {} available", entry::size(free)),
-            None => items,
-        }
+    let failed = part.failed.borrow().clone();
+    let mut counts = Counts {
+        searching: !win.search.text().is_empty(),
+        trash: win.in_trash(),
+        failed: failed.is_some(),
+        total,
+        selected: win.selection.selection().size(),
+        hidden: part.left_out.borrow().len(),
+        ..Counts::default()
     };
-    win.status.set_label(&text);
-    win.undo.set_visible(false);
-    win.part::<Part>().undo.take();
-    win.empty
-        .show(&win.location.borrow(), !win.search.text().is_empty(), total);
+    if counts.searching {
+        counts.stopped_early = search::stopped_early(win);
+    } else if !counts.trash && counts.selected == 0 {
+        counts.free = win.folder().and_then(|folder| drives::free_space(&folder));
+    }
+    // The gallery says more of the one file picked (F-14).
+    let said = crate::gallery::status(win).unwrap_or_else(|| counts.words());
+    if !keep {
+        win.status.set_label(&said);
+        win.undo.set_visible(false);
+        part.undo.take();
+    }
+    match &failed {
+        Some((name, why)) if !counts.searching => win.empty.fail(name, why),
+        // No rows yet, but the search hasn't ended.
+        _ if counts.searching && total == 0 && search::running(win) => {
+            win.empty.root.set_visible(false);
+        }
+        _ => win
+            .empty
+            .show(&win.location.borrow(), counts.searching, total),
+    }
     if let Mode::Pick(pick) = &win.mode {
-        // An empty folder's hint is to drop or paste files in it, which a window that picks can't.
-        if win.folder().is_some()
-            && win.search.text().is_empty()
-            && let Some(hint) = win.empty.root.last_child()
-        {
-            hint.set_visible(false);
+        // Only a folder's own hint and button are about putting things in it.
+        if win.folder().is_some() && !counts.searching && failed.is_none() {
+            win.empty.picking();
         }
         pick.counted(win, total);
     }
@@ -1208,5 +1390,175 @@ mod tests {
         temp.make(&["a2.txt"]);
         let new = Entry::read(&temp.0.join("a2.txt")).unwrap();
         assert_eq!(place(&store, &new), 2);
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME (tests/look/files.sh)"]
+    fn a_slow_folder_shows_shapes_until_its_first_rows() {
+        use crate::App;
+
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {}",
+            home.display()
+        );
+        std::fs::create_dir_all(home.join("slow-test")).unwrap();
+        gtk::init().expect("a display");
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.LoadingTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let shared = App::new(crate::state::State::load());
+        let win = Window::new(&app, &shared, Location::Folder(home.join("slow-test")));
+        win.window.present();
+        let spin = || {
+            let end = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < end {
+                glib::MainContext::default().iteration(false);
+            }
+        };
+        // The first read is in before the slow one is made believe.
+        let listed = || {
+            let part = win.part::<Part>();
+            part.listed.get() == part.generation.get()
+        };
+        while !listed() {
+            spin();
+        }
+        spin();
+        loading(&win);
+        spin();
+        assert_eq!(win.status.label(), "Loading…");
+        assert!(win.empty.root.is_visible());
+        assert_eq!(win.store.n_items(), 0);
+        fill(&win, Entry::read(&home).into_iter().collect());
+        spin();
+        assert!(!win.empty.root.is_visible());
+        assert_eq!(win.status.label().split(',').next(), Some("1 item"));
+        win.window.close();
+    }
+
+    #[test]
+    fn the_status_bar_says_what_it_always_did() {
+        let search = |total, stopped_early| Counts {
+            searching: true,
+            stopped_early,
+            total,
+            ..Counts::default()
+        };
+        assert_eq!(search(0, false).words(), "0 results");
+        assert_eq!(search(1, false).words(), "1 result");
+        assert_eq!(
+            search(3, true).words(),
+            "3 results; the search stopped early, so there may be more"
+        );
+        let trash = |total| Counts {
+            trash: true,
+            total,
+            selected: 1,
+            ..Counts::default()
+        };
+        assert_eq!(trash(0).words(), "The Trash is empty");
+        assert_eq!(trash(1).words(), "1 item in the Trash");
+        assert_eq!(trash(2).words(), "2 items in the Trash");
+        let folder = Counts {
+            total: 13,
+            hidden: 2,
+            free: Some(71_000_000_000),
+            ..Counts::default()
+        };
+        let free = entry::size(71_000_000_000);
+        assert_eq!(
+            folder.words(),
+            format!("13 items, 2 hidden, {free} available")
+        );
+        let picked = Counts {
+            selected: 1,
+            total: 13,
+            ..Counts::default()
+        };
+        assert_eq!(picked.words(), "1 of 13 selected");
+        let shut = Counts {
+            failed: true,
+            free: Some(71_000_000_000),
+            ..Counts::default()
+        };
+        assert_eq!(shut.words(), format!("{free} available"));
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME (tests/look/files.sh)"]
+    fn a_long_message_takes_no_room_from_the_window() {
+        let win = crate::dialog::testing::window();
+        let narrowest = || win.status.measure(gtk::Orientation::Horizontal, -1).0;
+        // Whether pointing at the status says it, once it has been laid out.
+        let told = || {
+            crate::dialog::testing::spin();
+            let tooltip = gtk::glib::Object::new::<gtk::Tooltip>();
+            win.status
+                .emit_by_name::<bool>("query-tooltip", &[&0i32, &0i32, &false, &tooltip])
+        };
+        say(&win, &"a very long thing to say ".repeat(30), None);
+        assert!(narrowest() < 200, "{}", narrowest());
+        // What is cut off can still be read.
+        assert!(told());
+        // What is all there to read says nothing more.
+        say(&win, "3 items", None);
+        assert!(!told());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME (tests/look/files.sh)"]
+    fn what_was_said_and_its_undo_outlive_the_folder_catching_up() {
+        let win = crate::dialog::testing::window();
+        let until = |listed: &dyn Fn(u32) -> bool| {
+            for _ in 0..25 {
+                if listed(win.selection.n_items()) {
+                    return;
+                }
+                crate::dialog::testing::spin();
+            }
+            panic!("{} listed", win.selection.n_items());
+        };
+        std::fs::write(glib::home_dir().join("old"), "").unwrap();
+        until(&|listed| listed > 0);
+        crate::dialog::testing::spin();
+        let before = win.selection.n_items();
+        // As after a move to the Trash: said first, then the folder's watch tells the list.
+        let moved = "Moved “a” to the Trash";
+        say(&win, moved, Some(std::rc::Rc::new(|_: &Window| {})));
+        std::fs::write(glib::home_dir().join("new"), "").unwrap();
+        until(&|listed| listed == before + 1);
+        assert_eq!(win.status.label(), moved);
+        assert!(win.undo.is_visible());
+        // What only fills the time until a job ends gives way to the counts, as the files it makes arrive.
+        say(&win, WORKING, None);
+        std::fs::write(glib::home_dir().join("newer"), "").unwrap();
+        until(&|listed| listed == before + 2);
+        assert_ne!(win.status.label(), WORKING);
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME (tests/look/files.sh)"]
+    fn undo_keeps_its_own_height_inside_the_status_bar() {
+        let win = crate::dialog::testing::window();
+        say(&win, "Moved", Some(std::rc::Rc::new(|_: &Window| {})));
+        for _ in 0..20 {
+            if win.undo.height() > 0 {
+                break;
+            }
+            crate::dialog::testing::spin();
+        }
+        let bar = std::iter::successors(win.undo.parent(), |w| w.parent())
+            .find(|w| w.has_css_class("status-bar"))
+            .expect("the status bar");
+        assert!(
+            win.undo.height() > 0 && win.undo.height() < bar.height() - 4,
+            "{} in {}",
+            win.undo.height(),
+            bar.height()
+        );
     }
 }

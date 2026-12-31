@@ -4,6 +4,9 @@
 //! most `RUNNING` at a time, only for items still on screen (a request whose icon has gone away is
 //! dropped before it starts), and never for a FIFO, socket or device. What cannot be made is
 //! remembered in `thumbnails/fail/`, so it is not tried again until the file changes.
+//!
+//! What a folder's icon shows inside it (a "peek") is read the same way: off the main thread, only for a folder on
+//! screen, a bounded number of its entries, and from the cache alone, so none of its files is opened.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -21,7 +24,7 @@ use gtk::gdk_pixbuf::{Pixbuf, PixbufLoader};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
-use crate::entry::Entry;
+use crate::entry::{Entry, natural};
 
 /// Larger files aren't worth decoding for a thumbnail.
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -55,18 +58,116 @@ pub enum Want {
     Now,
 }
 
-type Waiting = Vec<(Box<dyn Fn() -> Want>, Box<dyn FnOnce(ImageSurface)>)>;
+/// One of the things a folder shows inside it.
+#[derive(Clone)]
+pub enum Peek {
+    /// Anything with no picture at hand: a drawn page.
+    Page,
+    /// Its thumbnail from the cache.
+    Picture(ImageSurface),
+}
 
-/// The thumbnails held in memory, each with the file time it was made for, the least recently used going first when
-/// there are more than `cap`.
-struct Lru {
-    held: HashMap<PathBuf, (Option<SystemTime>, ImageSurface)>,
+/// How many things a folder shows inside it.
+const PEEKS: usize = 3;
+/// How many of a folder's entries are looked at to choose them, however many it has.
+const PEEK_SCAN: usize = 64;
+/// The long side a peek's picture is kept at: they are drawn small.
+const PEEK_SIDE: i32 = 96;
+/// How many folders' peeks are kept in memory.
+const PEEKED: usize = 200;
+
+/// The names a folder shows: the first `PEEKS` by name among the first `PEEK_SCAN` it lists, hidden ones left out.
+fn first_names(names: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut names: Vec<OsString> = names
+        .take(PEEK_SCAN)
+        .filter(|name| !name.as_encoded_bytes().starts_with(b"."))
+        .collect();
+    names.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
+    names.truncate(PEEKS);
+    names
+}
+
+/// What was found in a folder: a picture or none for each thing it shows.
+struct Found {
+    pictures: Vec<Option<Rendered>>,
+    /// Whether looking again could not find more: no file is still to get its thumbnail.
+    complete: bool,
+}
+
+/// Looks into `folder`, unless it is a link. Only names are read from it, and for a regular file its thumbnail from
+/// the cache under `cache`: the file itself, and anything that is not a regular file, is never opened.
+fn look_inside(folder: &Path, cache: &Path) -> Found {
+    let mut found = Found {
+        pictures: Vec::new(),
+        complete: true,
+    };
+    if !folder.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return found;
+    }
+    let Ok(listing) = std::fs::read_dir(folder) else {
+        return found;
+    };
+    for name in first_names(listing.flatten().map(|file| file.file_name())) {
+        let path = folder.join(name);
+        let file = path.symlink_metadata().ok().filter(|meta| meta.is_file());
+        let picture = file.and_then(|meta| {
+            let name = cache_name(gio::File::for_path(&path).uri().as_str())?;
+            let mtime = seconds(meta.modified().ok()).to_string();
+            let cached = cached_thumbnail(cache, &name, &mtime);
+            if cached.is_none() && may_get_one(&path) && !failed_before(cache, &name, &mtime) {
+                found.complete = false;
+            }
+            small(&cached?)
+        });
+        found.pictures.push(picture);
+    }
+    found
+}
+
+/// Whether the file is of a kind that gets a thumbnail once it has been on screen, going by its name.
+fn may_get_one(path: &Path) -> bool {
+    let (kind, _) = gio::content_type_guess(Some(path), None);
+    kind.starts_with("image/") || kind.starts_with("video/") || kind == "application/pdf"
+}
+
+/// A cached thumbnail at the size a peek is kept at.
+fn small(pixbuf: &Pixbuf) -> Option<Rendered> {
+    let longest = pixbuf.width().max(pixbuf.height());
+    if longest <= PEEK_SIDE {
+        return Rendered::of(pixbuf);
+    }
+    let scaled = |length: i32| (length * PEEK_SIDE / longest).max(1);
+    let small = pixbuf.scale_simple(
+        scaled(pixbuf.width()),
+        scaled(pixbuf.height()),
+        gtk::gdk_pixbuf::InterpType::Bilinear,
+    )?;
+    Rendered::of(&small)
+}
+
+/// A folder's peeks as they are kept, and whether looking again could not find more.
+type Peeked = (Rc<[Peek]>, bool);
+
+/// What a job hands to the icons waiting for it.
+#[derive(Clone)]
+enum Made {
+    Thumbnail(ImageSurface),
+    /// A folder's peeks, and whether looking again could not find more.
+    Peeks(Rc<[Peek]>, bool),
+}
+
+type Waiting = Vec<(Box<dyn Fn() -> Want>, Box<dyn FnOnce(Made)>)>;
+
+/// What is held in memory, each with the file time it was made for, the least recently used going first when there
+/// are more than `cap`.
+struct Lru<T> {
+    held: HashMap<PathBuf, (Option<SystemTime>, T)>,
     /// Least recently used first.
     order: VecDeque<PathBuf>,
     cap: usize,
 }
 
-impl Lru {
+impl<T: Clone> Lru<T> {
     fn new(cap: usize) -> Self {
         Self {
             held: HashMap::new(),
@@ -75,22 +176,22 @@ impl Lru {
         }
     }
 
-    /// The thumbnail of `path` if it was made for this file time, now the most recently used.
-    fn get(&mut self, path: &Path, modified: Option<SystemTime>) -> Option<ImageSurface> {
-        let (made_for, surface) = self.held.get(path)?;
+    /// What is held for `path` if it was made for this file time, now the most recently used.
+    fn get(&mut self, path: &Path, modified: Option<SystemTime>) -> Option<T> {
+        let (made_for, value) = self.held.get(path)?;
         if *made_for != modified {
             return None;
         }
-        let surface = surface.clone();
+        let value = value.clone();
         self.order.retain(|held| held != path);
         self.order.push_back(path.to_path_buf());
-        Some(surface)
+        Some(value)
     }
 
-    fn insert(&mut self, path: PathBuf, modified: Option<SystemTime>, surface: ImageSurface) {
+    fn insert(&mut self, path: PathBuf, modified: Option<SystemTime>, value: T) {
         self.order.retain(|held| *held != path);
         self.order.push_back(path.clone());
-        self.held.insert(path, (modified, surface));
+        self.held.insert(path, (modified, value));
         while self.order.len() > self.cap {
             if let Some(oldest) = self.order.pop_front() {
                 self.held.remove(&oldest);
@@ -146,17 +247,29 @@ impl<T> Queue<T> {
 struct Job {
     path: PathBuf,
     modified: Option<SystemTime>,
-    content_type: String,
+    what: What,
+}
+
+enum What {
+    /// The thumbnail of a file of this content type.
+    Thumbnail(String),
+    /// What a folder shows inside it.
+    Peek,
 }
 
 #[derive(Clone)]
 pub struct Thumbnails {
-    loaded: Rc<RefCell<Lru>>,
+    loaded: Rc<RefCell<Lru<ImageSurface>>>,
+    peeked: Rc<RefCell<Lru<Peeked>>>,
+    /// The user's cache folder, where peeks look for thumbnails.
+    cache: Rc<PathBuf>,
     pending: Rc<RefCell<HashMap<PathBuf, Waiting>>>,
     queue: Rc<RefCell<Queue<Job>>>,
     running: Rc<Cell<usize>>,
     /// Whether a look at the queue is already planned for when the view has settled.
     settling: Rc<Cell<bool>>,
+    /// Whether something has asked since that look was planned.
+    unsettled: Rc<Cell<bool>>,
     /// Whether the memory monitor has been asked to tell us when memory runs low.
     watching: Rc<Cell<bool>>,
 }
@@ -165,10 +278,13 @@ impl Default for Thumbnails {
     fn default() -> Self {
         Self {
             loaded: Rc::new(RefCell::new(Lru::new(KEPT))),
+            peeked: Rc::new(RefCell::new(Lru::new(PEEKED))),
+            cache: Rc::new(glib::user_cache_dir()),
             pending: Rc::default(),
             queue: Rc::new(RefCell::new(Queue::new(WAITING))),
             running: Rc::default(),
             settling: Rc::default(),
+            unsettled: Rc::default(),
             watching: Rc::default(),
         }
     }
@@ -182,9 +298,13 @@ impl Thumbnails {
             return;
         }
         let loaded = Rc::downgrade(&self.loaded);
+        let peeked = Rc::downgrade(&self.peeked);
         gio::MemoryMonitor::dup_default().connect_low_memory_warning(move |_, _| {
             if let Some(loaded) = loaded.upgrade() {
                 forget(&loaded);
+            }
+            if let Some(peeked) = peeked.upgrade() {
+                forget(&peeked);
             }
         });
     }
@@ -198,6 +318,39 @@ impl Thumbnails {
             entry.is_image(),
             || thumbnailer_for(&entry.content_type, thumbnailers()).is_some(),
         )
+    }
+
+    /// Whether a folder's icon can show what is inside it: a folder, and not a link to one.
+    pub fn can_peek(entry: &Entry) -> bool {
+        entry.is_dir && !entry.link && !entry.broken
+    }
+
+    /// Calls `ready` with what the folder shows inside it: at once if it has been looked into, and later once it has.
+    /// The folder is only read while `want` says its icon is on screen. `ready` runs a second time when what was held
+    /// may have been waiting for a thumbnail.
+    pub fn peek(
+        &self,
+        entry: &Entry,
+        want: impl Fn() -> Want + 'static,
+        ready: impl Fn(Rc<[Peek]>) + 'static,
+    ) {
+        if !Self::can_peek(entry) {
+            return;
+        }
+        self.watch_memory();
+        let held = self.peeked.borrow_mut().get(&entry.path, entry.modified);
+        if let Some((peeks, complete)) = held {
+            ready(peeks);
+            if complete {
+                return;
+            }
+        }
+        let ready = move |made| {
+            if let Made::Peeks(peeks, _) = made {
+                ready(peeks);
+            }
+        };
+        self.wait_for(entry, What::Peek, Box::new(want), Box::new(ready));
     }
 
     /// Calls `ready` with the thumbnail, now if it's loaded, later if it has to be made, never if it can't be.
@@ -217,30 +370,59 @@ impl Thumbnails {
             ready(surface);
             return;
         }
+        let ready = move |made| {
+            if let Made::Thumbnail(surface) = made {
+                ready(surface);
+            }
+        };
+        let what = What::Thumbnail(entry.content_type.clone());
+        self.wait_for(entry, what, Box::new(want), Box::new(ready));
+    }
+
+    /// Queues the work for the entry, or joins those already waiting for it.
+    fn wait_for(
+        &self,
+        entry: &Entry,
+        what: What,
+        want: Box<dyn Fn() -> Want>,
+        ready: Box<dyn FnOnce(Made)>,
+    ) {
         let mut pending = self.pending.borrow_mut();
         if let Some(waiting) = pending.get_mut(&entry.path) {
-            waiting.push((Box::new(want), Box::new(ready)));
+            waiting.push((want, ready));
+            drop(pending);
+            self.settle();
             return;
         }
-        pending.insert(entry.path.clone(), vec![(Box::new(want), Box::new(ready))]);
+        pending.insert(entry.path.clone(), vec![(want, ready)]);
         drop(pending);
         let evicted = self.queue.borrow_mut().push(Job {
             path: entry.path.clone(),
             modified: entry.modified,
-            content_type: entry.content_type.clone(),
+            what,
         });
         if let Some(job) = evicted {
             self.pending.borrow_mut().remove(&job.path);
         }
-        self.pump();
-        // The view has not laid the new icons out yet, so none is known to be on screen: look again once it has.
-        if !self.settling.replace(true) {
-            let this = self.clone();
-            glib::timeout_add_local_once(SETTLE, move || {
-                this.settling.set(false);
-                this.pump();
-            });
+        // Not looked at here: the queue is gone through once for all that ask together.
+        self.settle();
+    }
+
+    /// The view has not laid out an icon that has just asked, so it is not yet known to be on screen: looks at the
+    /// queue again once it has, a full `SETTLE` after the last one asked.
+    fn settle(&self) {
+        self.unsettled.set(true);
+        if self.settling.replace(true) {
+            return;
         }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            while this.unsettled.replace(false) {
+                glib::timeout_future(SETTLE).await;
+                this.pump();
+            }
+            this.settling.set(false);
+        });
     }
 
     /// Looks at the queue again: the view scrolled, so other icons may be on screen now.
@@ -273,32 +455,78 @@ impl Thumbnails {
                 let Job {
                     path,
                     modified,
-                    content_type,
+                    what,
                 } = job;
                 let source = path.clone();
-                let made = gio::spawn_blocking(move || make(&source, modified, &content_type))
-                    .await
-                    .ok()
-                    .flatten();
+                let made = match what {
+                    What::Thumbnail(content_type) => {
+                        gio::spawn_blocking(move || make(&source, modified, &content_type))
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(Rendered::into_surface)
+                            .map(Made::Thumbnail)
+                    }
+                    What::Peek => {
+                        let cache = this.cache.as_ref().clone();
+                        gio::spawn_blocking(move || look_inside(&source, &cache))
+                            .await
+                            .ok()
+                            .map(|found| {
+                                let peeks = found.pictures.into_iter().map(|picture| {
+                                    picture
+                                        .and_then(Rendered::into_surface)
+                                        .map_or(Peek::Page, Peek::Picture)
+                                });
+                                Made::Peeks(peeks.collect(), found.complete)
+                            })
+                    }
+                };
                 this.running.set(this.running.get() - 1);
                 let waiting = this.pending.borrow_mut().remove(&path).unwrap_or_default();
-                let picture = made.and_then(Rendered::into_surface);
-                if let Some(picture) = picture {
-                    // Without a file time there is no telling a new file from the old one: nothing is kept.
-                    if modified.is_some() {
-                        this.loaded
-                            .borrow_mut()
-                            .insert(path, modified, picture.clone());
-                    }
+                if let Some(made) = made {
+                    this.hold(path, modified, &made);
                     for (want, ready) in waiting {
                         if want() != Want::Gone {
-                            ready(picture.clone());
+                            ready(made.clone());
                         }
                     }
                 }
                 this.pump();
             });
         }
+    }
+
+    /// Keeps what was made in memory. Without a file time there is no telling a new file from the old one: nothing is
+    /// kept.
+    fn hold(&self, path: PathBuf, modified: Option<SystemTime>, made: &Made) {
+        if modified.is_none() {
+            return;
+        }
+        match made {
+            Made::Thumbnail(surface) => {
+                self.loaded
+                    .borrow_mut()
+                    .insert(path, modified, surface.clone());
+            }
+            Made::Peeks(peeks, complete) => {
+                let held = (peeks.clone(), *complete);
+                self.peeked.borrow_mut().insert(path, modified, held);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cache(cache: PathBuf) -> Self {
+        Self {
+            cache: Rc::new(cache),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_peeked(&self, folder: &Path) -> bool {
+        self.peeked.borrow().held.contains_key(folder)
     }
 }
 
@@ -316,7 +544,7 @@ fn worth_trying(
 
 /// Forgets the thumbnails held in memory, for when memory runs low. The ones in the cache folder stay, so they come back
 /// from disk when they are needed again; what is on screen keeps its own copy.
-fn forget(loaded: &RefCell<Lru>) {
+fn forget<T: Clone>(loaded: &RefCell<Lru<T>>) {
     loaded.borrow_mut().clear();
 }
 
@@ -685,6 +913,19 @@ fn failed_before(cache: &Path, name: &str, mtime: &str) -> bool {
         .is_some_and(|value| value == mtime)
 }
 
+/// The thumbnail the cache holds under `name`, if it was made for the file time `mtime`.
+fn cached_thumbnail(cache: &Path, name: &str, mtime: &str) -> Option<Pixbuf> {
+    read_regular(&cache.join("thumbnails/large").join(name), MAX_CACHED)
+        .and_then(|bytes| decode_scaled(&bytes, SIZE))
+        .filter(|cached| {
+            cached_is_current(
+                cached.option("tEXt::Software").as_deref(),
+                cached.option("tEXt::Thumb::MTime").as_deref(),
+                mtime,
+            )
+        })
+}
+
 /// The thumbnail of the file at `path`, from the cache if it is there and not older than the file, else made (and put in
 /// the cache). A file without a time is made every time and nothing about it is kept.
 fn make(path: &Path, modified: Option<SystemTime>, content_type: &str) -> Option<Rendered> {
@@ -701,16 +942,7 @@ fn make(path: &Path, modified: Option<SystemTime>, content_type: &str) -> Option
     let mtime = seconds(modified).to_string();
     let cacheable = modified.is_some();
     if cacheable {
-        let cached = read_regular(&dir.join(&name), MAX_CACHED)
-            .and_then(|bytes| decode_scaled(&bytes, SIZE))
-            .filter(|cached| {
-                cached_is_current(
-                    cached.option("tEXt::Software").as_deref(),
-                    cached.option("tEXt::Thumb::MTime").as_deref(),
-                    &mtime,
-                )
-            });
-        if let Some(cached) = cached {
+        if let Some(cached) = cached_thumbnail(&cache, &name, &mtime) {
             return Rendered::of(&cached);
         }
         if failed_before(&cache, &name, &mtime) {
@@ -791,6 +1023,196 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh, empty folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("thumbs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Puts a thumbnail of `file` in `cache`, as made for the file time `mtime`.
+    fn cache_thumbnail(cache: &Path, file: &Path, mtime: u64) {
+        let uri = gio::File::for_path(file).uri();
+        let name = cache_name(uri.as_str()).unwrap();
+        let pixbuf = Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, 200, 100).unwrap();
+        pixbuf.fill(0xff00_00ff);
+        keep(
+            &pixbuf,
+            cache,
+            &cache.join("thumbnails/large"),
+            &name,
+            uri.as_str(),
+            &mtime.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn mtime(path: &Path) -> u64 {
+        seconds(path.symlink_metadata().unwrap().modified().ok())
+    }
+
+    /// Which of a folder's peeks have a picture.
+    fn pictured(found: &Found) -> Vec<bool> {
+        found.pictures.iter().map(Option::is_some).collect()
+    }
+
+    #[test]
+    fn a_folder_shows_its_first_three_things_by_name_and_no_hidden_one() {
+        let names = ["b10.txt", ".hidden", "b9.txt", "a.txt", "c.txt"].map(OsString::from);
+        assert_eq!(
+            first_names(names.into_iter()),
+            ["a.txt", "b9.txt", "b10.txt"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn no_more_of_a_folder_is_looked_at_than_the_limit() {
+        let taken = Cell::new(0);
+        let names = (0..10_000).map(|n| {
+            taken.set(taken.get() + 1);
+            OsString::from(format!("{n}"))
+        });
+        assert_eq!(first_names(names).len(), PEEKS);
+        assert_eq!(taken.get(), PEEK_SCAN);
+    }
+
+    #[test]
+    fn a_peek_is_the_cached_thumbnail_when_it_is_current_and_a_page_otherwise() {
+        let dir = scratch("peek");
+        let (folder, cache) = (dir.join("folder"), dir.join("cache"));
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.png", "b.png", "c.txt"] {
+            std::fs::write(folder.join(name), b"not read").unwrap();
+        }
+        cache_thumbnail(&cache, &folder.join("a.png"), mtime(&folder.join("a.png")));
+        // Made for an older file of that name.
+        cache_thumbnail(&cache, &folder.join("b.png"), 5);
+        let found = look_inside(&folder, &cache);
+        assert_eq!(pictured(&found), [true, false, false]);
+        let small = found.pictures[0].as_ref().unwrap();
+        assert_eq!((small.width, small.height), (96, 48), "kept small");
+        assert!(!found.complete, "b.png may get its thumbnail later");
+
+        cache_thumbnail(&cache, &folder.join("b.png"), mtime(&folder.join("b.png")));
+        let found = look_inside(&folder, &cache);
+        assert_eq!(pictured(&found), [true, true, false]);
+        assert!(found.complete);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_peek_opens_no_fifo_socket_or_link_target() {
+        let dir = scratch("peek-special");
+        let (folder, cache) = (dir.join("folder"), dir.join("cache"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let fifo = folder.join("a.png");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _socket = std::os::unix::net::UnixListener::bind(folder.join("b.png")).unwrap();
+        let target = dir.join("target.png");
+        std::fs::write(&target, b"x").unwrap();
+        let link = folder.join("c.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Thumbnails there for the asking, under the link's own name and under its target's.
+        for path in [&fifo, &link, &target] {
+            cache_thumbnail(&cache, path, mtime(path));
+        }
+        cache_thumbnail(&cache, &link, mtime(&target));
+        // Returns at once instead of waiting for a writer.
+        let found = look_inside(&folder, &cache);
+        assert_eq!(pictured(&found), [false, false, false]);
+
+        // A link to a folder is not gone into.
+        let other = dir.join("linked");
+        std::os::unix::fs::symlink(&folder, &other).unwrap();
+        assert!(look_inside(&other, &cache).pictures.is_empty());
+        let entry = Entry::read(&other).unwrap();
+        assert!(entry.is_dir && !Thumbnails::can_peek(&entry));
+        assert!(Thumbnails::can_peek(&Entry::read(&folder).unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs `context` until `done` or for `millis`.
+    fn run(context: &glib::MainContext, millis: u64, done: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + Duration::from_millis(millis);
+        while !done() && std::time::Instant::now() < until {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_folder_is_read_only_once_its_icon_is_on_screen() {
+        let dir = scratch("peek-screen");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"x").unwrap();
+        let entry = Entry::read(&folder).unwrap();
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let thumbnails = Thumbnails::with_cache(dir.join("cache"));
+                let screen = Rc::new(Cell::new(Want::Later));
+                let shown = Rc::new(Cell::new(0));
+                let ask = || {
+                    let (screen, shown) = (screen.clone(), shown.clone());
+                    thumbnails.peek(
+                        &entry,
+                        move || screen.get(),
+                        move |peeks| shown.set(peeks.len()),
+                    );
+                };
+                ask();
+                run(&context, 400, || false);
+                assert_eq!((shown.get(), thumbnails.running.get()), (0, 0));
+
+                screen.set(Want::Now);
+                thumbnails.nudge();
+                run(&context, 3000, || shown.get() > 0);
+                assert_eq!(shown.get(), 1);
+
+                // Asked again, it is there at once: nothing is read for it.
+                shown.set(0);
+                ask();
+                assert_eq!((shown.get(), thumbnails.running.get()), (1, 0));
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn asking_does_not_go_through_what_already_waits() {
+        let dir = scratch("peek-many");
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let thumbnails = Thumbnails::with_cache(dir.join("cache"));
+                let asked = Rc::new(Cell::new(0));
+                for n in 0..100 {
+                    let folder = dir.join(n.to_string());
+                    std::fs::create_dir_all(&folder).unwrap();
+                    let asked = asked.clone();
+                    let want = move || {
+                        asked.set(asked.get() + 1);
+                        Want::Later
+                    };
+                    thumbnails.peek(&Entry::read(&folder).unwrap(), want, |_| {});
+                }
+                // A view asks for hundreds as it fills: looking at the queue for each would grow as its square.
+                assert_eq!(asked.get(), 0);
+                run(&context, 400, || false);
+                assert_eq!(asked.get(), 100, "once each, when the view has settled");
+            })
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn forgetting_drops_what_is_loaded() {

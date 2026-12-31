@@ -1,0 +1,73 @@
+/* The Inbox (inbox.rs). Linen rules first, each with :not(.frost). */
+
+/* The picture of the files by age. */
+window:not(.frost) .inbox-stage {
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window:not(.frost) .inbox-count {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+window:not(.frost) .inbox-when {
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window:not(.frost) button.inbox-pill {
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 13px;
+  background: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window:not(.frost) button.inbox-pill:checked {
+  background: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+window.files.frost .inbox-stage {
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.files.frost .inbox-count {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+window.files.frost .inbox-when {
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files.frost button.inbox-pill {
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 13px;
+  background: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files.frost button.inbox-pill:checked {
+  background: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}

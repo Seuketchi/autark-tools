@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use autark_common::app as sheet;
+use autark_common::kit;
 use autark_common::theme::{self, Design};
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -66,6 +67,8 @@ pub struct Window {
     pub list_button: gtk::ToggleButton,
     /// Shown once `win.toggle-info` exists.
     pub info_toggle: gtk::ToggleButton,
+    /// The toolbar's three dots: what an empty spot's menu offers.
+    pub more: gtk::Button,
     pub search: gtk::SearchEntry,
     /// Hidden rows under the toolbar, for search's chips and the timeline's slider.
     #[allow(dead_code, reason = "filled by FILES-12 (search) and M7-03 (timeline)")]
@@ -73,6 +76,8 @@ pub struct Window {
     #[allow(dead_code, reason = "filled by FILES-12 (search) and M7-03 (timeline)")]
     pub timeline_slot: gtk::Box,
     pub info: Info,
+    /// The content sheet, with room over it for what covers all of it: a dialog, a question.
+    pub sheet: gtk::Overlay,
     /// Over the views when they list nothing.
     pub empty: views::Empty,
     pub status: gtk::Label,
@@ -124,7 +129,7 @@ impl Window {
         features::check(&this);
         let has = |name: &str| this.window.lookup_action(name).is_some();
         this.forward.set_visible(has("forward"));
-        this.info_toggle.set_visible(has("toggle-info") && this.room.get().info);
+        this.show_view_tools();
         this.dress(&theme::look());
         let me = Rc::downgrade(&this);
         theme::on_change(move |look| {
@@ -201,7 +206,7 @@ impl Window {
         let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
         side.add_css_class("sidebar");
         side.add_css_class("app-sidebar");
-        side.set_size_request(216, -1);
+        side.set_size_request(SIDEBAR_WIDTH, -1);
         // Rows expand to fill it; that mustn't widen the sidebar itself.
         side.set_hexpand(false);
         // Frost's window buttons sit here, at the top of the full-height sidebar, as a Finder window has them.
@@ -218,11 +223,11 @@ impl Window {
         );
 
         // Toolbar.
-        let back = gtk::Button::from_icon_name("go-previous-symbolic");
+        let back = gtk::Button::builder().child(&mark(BACK, 16)).build();
         back.add_css_class("back");
         back.set_tooltip_text(Some("Back (Alt+Left)"));
         speak::name(&back, "Back");
-        let forward = gtk::Button::from_icon_name("go-next-symbolic");
+        let forward = gtk::Button::builder().child(&mark(NEXT, 16)).build();
         forward.add_css_class("forward");
         forward.set_tooltip_text(Some("Forward (Alt+Right)"));
         speak::name(&forward, "Forward");
@@ -239,13 +244,17 @@ impl Window {
             .hexpand(true)
             .child(&crumbs)
             .build();
-        crumbs_holder.hadjustment().connect_changed(|bar| bar.set_value(bar.upper() - bar.page_size()));
+        crumbs_holder
+            .hadjustment()
+            .connect_changed(|bar| bar.set_value(bar.upper() - bar.page_size()));
         let empty_trash = gtk::Button::with_label("Empty Trash");
         empty_trash.add_css_class("empty-trash");
         empty_trash.set_action_name(Some("win.empty-trash"));
         let (switch, grid_button, list_button) = views::switch();
+        grid_button.set_child(Some(&mark(GRID, 16)));
+        list_button.set_child(Some(&mark(LIST, 16)));
         let info_toggle = gtk::ToggleButton::builder()
-            .icon_name("sidebar-show-right-symbolic")
+            .child(&mark(SIDE, 16))
             .tooltip_text("Info (Ctrl+Alt+I)")
             .action_name("win.toggle-info")
             .visible(false)
@@ -254,29 +263,50 @@ impl Window {
         speak::name(&info_toggle, "Info pane");
         let search = gtk::SearchEntry::builder()
             .placeholder_text("Search")
-            .width_chars(18)
+            .width_chars(8)
+            .max_width_chars(8)
             .build();
         search.add_css_class("search");
         speak::name(&search, "Search files");
         search.add_css_class("app-search");
-        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        // The capsule keeps its ring while something is typed in it.
+        search.connect_changed(|search| {
+            if search.text().is_empty() {
+                search.remove_css_class("typed");
+            } else {
+                search.add_css_class("typed");
+            }
+        });
+        let more = gtk::Button::builder()
+            .child(&mark(DOTS, 16))
+            .tooltip_text("More")
+            .visible(!mode.picks())
+            .build();
+        more.add_css_class("more");
+        speak::name(&more, "More");
+        let arrows = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        arrows.append(&back);
+        arrows.append(&forward);
+        // The picker keeps its own spacing: its frames are not these.
+        let apart = if mode.picks() { 12 } else { 10 };
+        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, apart);
         toolbar.add_css_class("files-toolbar");
         toolbar.add_css_class("app-header");
         let header_items: Vec<gtk::Widget> = vec![
-            back.clone().upcast(),
-            forward.clone().upcast(),
+            arrows.clone().upcast(),
             empty_trash.clone().upcast(),
             switch.clone().upcast(),
             info_toggle.clone().upcast(),
+            more.clone().upcast(),
             search.clone().upcast(),
         ];
         for widget in [
-            back.upcast_ref::<gtk::Widget>(),
-            forward.upcast_ref(),
+            arrows.upcast_ref::<gtk::Widget>(),
             crumbs_holder.upcast_ref(),
             empty_trash.upcast_ref(),
             switch.upcast_ref(),
             info_toggle.upcast_ref(),
+            more.upcast_ref(),
             search.upcast_ref(),
         ] {
             toolbar.append(widget);
@@ -298,9 +328,18 @@ impl Window {
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.set_vexpand(true);
         let empty = views::Empty::new();
-        let over = gtk::Overlay::builder().child(&views).hexpand(true).build();
+        let over = gtk::Overlay::builder()
+            .child(&views)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
         over.add_overlay(&empty.root);
-        body.append(&over);
+        // The rows over the views are over them alone: the preview starts at the sheet's top, beside them.
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        column.append(&search_slot);
+        column.append(&timeline_slot);
+        column.append(&over);
+        body.append(&column);
         body.append(
             &gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::External)
@@ -313,17 +352,14 @@ impl Window {
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
         main.set_hexpand(true);
         main.add_css_class("main");
-        // The views and the preview, with the rows over them, as one sheet; the toolbar and the status bar around it.
-        let content_sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content_sheet.set_overflow(gtk::Overflow::Hidden);
+        // The views and the preview, with the rows over the views, as one sheet; the toolbar and the status bar around it.
+        let sheet = gtk::Overlay::builder().child(&body).build();
+        sheet.set_overflow(gtk::Overflow::Hidden);
         if !mode.picks() {
-            content_sheet.add_css_class("app-sheet");
+            sheet.add_css_class("app-sheet");
         }
-        content_sheet.append(&search_slot);
-        content_sheet.append(&timeline_slot);
-        content_sheet.append(&body);
         main.append(&gtk::WindowHandle::builder().child(&toolbar).build());
-        main.append(&content_sheet);
+        main.append(&sheet);
         main.append(&status_bar);
         // Both side panes ask for no width of their own from the window, so a narrow window can go below what they
         // would need; `fit` takes them away, the preview first, when there isn't room.
@@ -361,10 +397,12 @@ impl Window {
             grid_button,
             list_button,
             info_toggle,
+            more,
             search,
             search_slot,
             timeline_slot,
             info,
+            sheet,
             empty,
             status,
             main,
@@ -450,12 +488,32 @@ impl Window {
             self.main.add_css_class("no-sidebar");
         }
         self.place_window_buttons();
+        // A narrow window's path bar keeps only where it is. Not while Go to Folder is being typed in it.
+        if !self
+            .crumbs
+            .first_child()
+            .is_some_and(|child| child.is::<gtk::Entry>())
+        {
+            nav::refresh_toolbar(self);
+        }
         let has_info = self.window.lookup_action("toggle-info");
         if let Some(action) = has_info.and_downcast_ref::<gio::SimpleAction>() {
             action.set_enabled(room.info);
         }
-        self.info_toggle.set_visible(has_info.is_some() && room.info);
+        self.show_view_tools();
         crate::info::fit(self);
+    }
+
+    /// The view switch and the info button: there wherever there are views to switch and something to say of what is
+    /// picked, which the Tidy page has neither of.
+    pub(crate) fn show_view_tools(&self) {
+        let views = *self.location.borrow() != Location::Tidy;
+        if let Some(switch) = self.grid_button.parent() {
+            switch.set_visible(views);
+        }
+        let has_info = self.window.lookup_action("toggle-info").is_some();
+        self.info_toggle
+            .set_visible(views && has_info && self.room.get().info);
     }
 
     /// Watches the window's width, for `fit`.
@@ -478,17 +536,98 @@ impl Window {
         });
     }
 
+    /// Whether the keyboard is on the files: in the icon view, the list or the gallery's strip, on a tile of a page over
+    /// them, or on the frame of a view with nothing in it. A page's header is inside the same views, and its own buttons
+    /// and files are not what is picked in them.
+    pub(crate) fn keys_on_files(&self) -> bool {
+        let Some(focus) = gtk::prelude::GtkWindowExt::focus(&self.window) else {
+            return false;
+        };
+        let frame = focus == *self.views.upcast_ref::<gtk::Widget>()
+            || focus.parent().as_ref() == Some(self.views.upcast_ref())
+            || focus.is::<crate::page::Host>();
+        frame
+            || std::iter::successors(Some(focus), |widget| widget.parent()).any(|widget| {
+                widget == *self.grid.upcast_ref::<gtk::Widget>()
+                    || widget == *self.list.upcast_ref::<gtk::Widget>()
+                    || widget.has_css_class("gallery-strip")
+                    || widget.has_css_class(views::PICKS)
+            })
+    }
+
+    /// Does what the files' own key `trigger` does where the keyboard is now, as the key would be handed up from
+    /// there, and says whether it did anything.
+    #[cfg(test)]
+    pub fn press_view_key(&self, trigger: &str) -> bool {
+        let written = |trigger: Option<gtk::ShortcutTrigger>| trigger.map(|t| t.to_str());
+        let wanted = written(gtk::ShortcutTrigger::parse_string(trigger));
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        std::iter::successors(focus, |widget| widget.parent()).any(|widget| {
+            let controllers = widget.observe_controllers();
+            (0..controllers.n_items())
+                .filter_map(|n| {
+                    controllers
+                        .item(n)
+                        .and_downcast::<gtk::ShortcutController>()
+                })
+                // Not GTK's own, such as a button's Space.
+                .filter(|keys| {
+                    matches!(
+                        keys.name().as_deref(),
+                        Some("view-keys" | "quicklook-space")
+                    )
+                })
+                .flat_map(|keys| {
+                    (0..keys.n_items())
+                        .filter_map(move |n| keys.item(n).and_downcast::<gtk::Shortcut>())
+                })
+                .filter(|shortcut| written(shortcut.trigger()) == wanted)
+                .any(|shortcut| {
+                    shortcut.action().is_some_and(|action| {
+                        action.activate(
+                            gtk::ShortcutActionFlags::empty(),
+                            &widget,
+                            shortcut.arguments().as_ref(),
+                        )
+                    })
+                })
+        })
+    }
+
+    /// The modules' keys for the files, for whatever shows them: the views, and a page that lies over them with tiles
+    /// of its own.
+    pub(crate) fn view_keys(&self) -> gtk::ShortcutController {
+        let keys = gtk::ShortcutController::new();
+        keys.set_name(Some("view-keys"));
+        for (trigger, action) in self.mode.features().iter().flat_map(|f| f.keys) {
+            let (me, action) = (self.me.clone(), format!("win.{action}"));
+            keys.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(trigger),
+                Some(gtk::CallbackAction::new(move |views, _| {
+                    let done = me.upgrade().is_some_and(|this| this.keys_on_files())
+                        && views.activate_action(&action, None).is_ok();
+                    if done {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                })),
+            ));
+        }
+        keys
+    }
+
     /// What every window does whatever modules it has: the views' own keys, and letting go of it when it closes.
     fn connect(&self) {
         // Keys that would steal from text fields stay on the views.
-        let keys = gtk::ShortcutController::new();
-        for (trigger, action) in self.mode.features().iter().flat_map(|f| f.keys) {
-            keys.add_shortcut(gtk::Shortcut::new(
-                gtk::ShortcutTrigger::parse_string(trigger),
-                Some(gtk::NamedAction::new(&format!("win.{action}"))),
-            ));
-        }
-        self.views.add_controller(keys);
+        self.views.add_controller(self.view_keys());
+
+        let me = self.me.clone();
+        self.more.connect_clicked(move |_| {
+            if let Some(this) = me.upgrade() {
+                menus::more(&this);
+            }
+        });
 
         let me = self.me.clone();
         self.window.connect_close_request(move |_| {
@@ -549,7 +688,11 @@ impl Window {
     pub fn folder(&self) -> Option<PathBuf> {
         match &*self.location.borrow() {
             Location::Folder(path) => Some(path.clone()),
-            Location::Trash | Location::Recents | Location::Past { .. } => None,
+            Location::Trash
+            | Location::Recents
+            | Location::Past { .. }
+            | Location::Tidy
+            | Location::Volume(_) => None,
         }
     }
 
@@ -577,7 +720,9 @@ impl Window {
     }
 
     pub fn focus_view(&self) {
-        if self.views.visible_child_name().as_deref() == Some("list") {
+        if self.views.visible_child_name().as_deref() == Some("gallery") {
+            crate::gallery::focus(self);
+        } else if self.views.visible_child_name().as_deref() == Some("list") {
             self.list.grab_focus();
         } else {
             self.grid.grab_focus();
@@ -596,8 +741,24 @@ impl Window {
 }
 
 /// How wide the sidebar is, and the preview pane beside the views.
-const SIDEBAR_WIDTH: i32 = 216;
-const INFO_WIDTH: i32 = 248;
+const SIDEBAR_WIDTH: i32 = 220;
+const INFO_WIDTH: i32 = crate::info::WIDTH;
+/// The least the main part is given beside the sidebar: the design's narrow window, 760, is without one.
+const MAIN_WIDTH: i32 = 580;
+
+/// The signs of the toolbar and the path bar, on 24 units (`kit::sign`).
+/// Back.
+pub(crate) const BACK: &str = "M14.5 6.5L9 12L14.5 17.5";
+/// Forward, and between two folders of the path.
+pub(crate) const NEXT: &str = "M9.5 6.5L15 12L9.5 17.5";
+/// Icons.
+pub(crate) const GRID: &str = "M5.5 4L9 4A1.5 1.5 0 0 1 10.5 5.5L10.5 9A1.5 1.5 0 0 1 9 10.5L5.5 10.5A1.5 1.5 0 0 1 4 9L4 5.5A1.5 1.5 0 0 1 5.5 4ZM15 4L18.5 4A1.5 1.5 0 0 1 20 5.5L20 9A1.5 1.5 0 0 1 18.5 10.5L15 10.5A1.5 1.5 0 0 1 13.5 9L13.5 5.5A1.5 1.5 0 0 1 15 4ZM5.5 13.5L9 13.5A1.5 1.5 0 0 1 10.5 15L10.5 18.5A1.5 1.5 0 0 1 9 20L5.5 20A1.5 1.5 0 0 1 4 18.5L4 15A1.5 1.5 0 0 1 5.5 13.5ZM15 13.5L18.5 13.5A1.5 1.5 0 0 1 20 15L20 18.5A1.5 1.5 0 0 1 18.5 20L15 20A1.5 1.5 0 0 1 13.5 18.5L13.5 15A1.5 1.5 0 0 1 15 13.5Z";
+/// List.
+pub(crate) const LIST: &str = "M9 6.5L20 6.5M9 12L20 12M9 17.5L20 17.5M4.15 6.5A0.65 0.65 0 1 1 5.45 6.5A0.65 0.65 0 1 1 4.15 6.5ZM4.15 12A0.65 0.65 0 1 1 5.45 12A0.65 0.65 0 1 1 4.15 12ZM4.15 17.5A0.65 0.65 0 1 1 5.45 17.5A0.65 0.65 0 1 1 4.15 17.5Z";
+/// The info pane.
+pub(crate) const SIDE: &str = "M5.5 5L18.5 5A2 2 0 0 1 20.5 7L20.5 17A2 2 0 0 1 18.5 19L5.5 19A2 2 0 0 1 3.5 17L3.5 7A2 2 0 0 1 5.5 5ZM14.5 5L14.5 19";
+/// More.
+pub(crate) const DOTS: &str = "M5.2 12A0.8 0.8 0 1 1 6.8 12A0.8 0.8 0 1 1 5.2 12ZM11.2 12A0.8 0.8 0 1 1 12.8 12A0.8 0.8 0 1 1 11.2 12ZM17.2 12A0.8 0.8 0 1 1 18.8 12A0.8 0.8 0 1 1 17.2 12Z";
 
 /// Which side panes a window has room for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,9 +778,15 @@ impl Room {
 /// goes first, then the sidebar, so the main part is never squeezed.
 pub fn room_for(width: i32, main: i32) -> Room {
     Room {
-        sidebar: width >= SIDEBAR_WIDTH + main,
+        sidebar: width >= SIDEBAR_WIDTH + main.max(MAIN_WIDTH),
         info: width >= SIDEBAR_WIDTH + main + INFO_WIDTH,
     }
+}
+
+/// A sign in the main ink, `size` pixels wide.
+pub(crate) fn mark(glyph: &'static str, size: i32) -> gtk::DrawingArea {
+    // 1.5 px strokes, as drawn.
+    kit::sign_stroked(glyph, size, 1.5, |palette| &palette.text)
 }
 
 /// Puts the window buttons in `bar`, first, or last when `last` (Linen's own buttons go at the right).
@@ -673,10 +840,16 @@ mod tests {
             }
         );
         // The edges: exactly enough keeps the pane.
+        // The pane is 264 wide, as drawn.
+        assert!(room_for(SIDEBAR_WIDTH + main + 264, main).info);
+        assert!(!room_for(SIDEBAR_WIDTH + main + 263, main).info);
         assert!(room_for(SIDEBAR_WIDTH + main + INFO_WIDTH, main).info);
         assert!(!room_for(SIDEBAR_WIDTH + main + INFO_WIDTH - 1, main).info);
         assert!(room_for(SIDEBAR_WIDTH + main, main).sidebar);
         assert!(!room_for(SIDEBAR_WIDTH + main - 1, main).sidebar);
+        // At the design's narrow width the sidebar is gone, however little the main part needs.
+        assert!(!room_for(760, 400).sidebar);
+        assert!(room_for(960, 400).sidebar);
     }
 
     /// Every widget under `root`, itself first.
@@ -752,6 +925,11 @@ mod tests {
             gtk::Overflow::Hidden,
             "its content keeps to the corners"
         );
+        assert_eq!(
+            *sheet,
+            win.sheet.clone().upcast::<gtk::Widget>(),
+            "what is laid over the sheet covers all of it"
+        );
         for content in [
             win.views.upcast_ref::<gtk::Widget>(),
             win.info.root.upcast_ref(),
@@ -774,11 +952,6 @@ mod tests {
 
         // What is on the glass is written and drawn in the main ink, or on the accent where picked: never a grey,
         // nor accent words.
-        for widget in &widgets {
-            if widget.has_css_class("progress-strip") {
-                widget.set_visible(true);
-            }
-        }
         // A place with a note and a branch mark, and a picked one.
         for current in [false, true] {
             let note = gtk::Label::new(Some(if current { "picked" } else { "12 GB" }));
@@ -831,15 +1004,7 @@ mod tests {
             );
             checked.push(what);
         }
-        for expected in [
-            "a glyph",
-            "Undo",
-            "Cancel",
-            "12 GB",
-            "picked",
-            "inner",
-            "pane-test",
-        ] {
+        for expected in ["a glyph", "Undo", "12 GB", "picked", "inner", "pane-test"] {
             assert!(
                 checked.iter().any(|seen| seen == expected),
                 "{expected} was not looked at: {checked:?}"

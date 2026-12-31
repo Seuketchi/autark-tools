@@ -45,12 +45,26 @@ fn main() -> glib::ExitCode {
         window.present();
     });
     let status = app.run_with_args::<&str>(&[]);
-    if failed.get() { glib::ExitCode::FAILURE } else { status }
+    if failed.get() {
+        glib::ExitCode::FAILURE
+    } else {
+        status
+    }
 }
 
-fn ask(app: &gtk::Application, window: &gtk::ApplicationWindow, save: bool, folder: &gio::File, fail: &Rc<Cell<bool>>) {
+fn ask(
+    app: &gtk::Application,
+    window: &gtk::ApplicationWindow,
+    save: bool,
+    folder: &gio::File,
+    fail: &Rc<Cell<bool>>,
+) {
     let dialog = gtk::FileDialog::builder()
-        .title(if save { "Save from the app" } else { "Open in the app" })
+        .title(if save {
+            "Save from the app"
+        } else {
+            "Open in the app"
+        })
         .initial_folder(folder)
         .build();
     if save {
@@ -83,7 +97,10 @@ fn ask(app: &gtk::Application, window: &gtk::ApplicationWindow, save: bool, fold
 
 /// Writes or reads the file chosen, as the app would.
 fn use_file(file: &gio::File, save: bool) -> Result<String, glib::Error> {
-    let path = file.path().map(|path| path.display().to_string()).unwrap_or_default();
+    let path = file
+        .path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
     if save {
         file.replace_contents(
             b"saved by portal_app\n",
@@ -95,6 +112,9 @@ fn use_file(file: &gio::File, save: bool) -> Result<String, glib::Error> {
         Ok(format!("saved {path}"))
     } else {
         let (bytes, _) = file.load_contents(gio::Cancellable::NONE)?;
-        Ok(format!("opened {path}: {}", String::from_utf8_lossy(&bytes).trim_end()))
+        Ok(format!(
+            "opened {path}: {}",
+            String::from_utf8_lossy(&bytes).trim_end()
+        ))
     }
 }
