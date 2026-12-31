@@ -1684,18 +1684,18 @@ pub mod tests {
     fn a_slow_try_that_ends_while_waiting_leaves_the_next_to_the_wait() {
         let (script, runs, err) = numbered(
             "slow",
-            "[ $n -eq 2 ] && { sleep 0.5; exit 1; }; echo held; exit 1",
+            "[ $n -eq 2 ] && { sleep 1; exit 1; }; echo held; exit 1",
         );
         // The second try has long given up on its lock screen when that ends.
         let pace = Pace {
-            start: Duration::from_millis(200),
-            held: Duration::from_secs(2),
+            start: Duration::from_millis(500),
+            held: Duration::from_secs(3),
             ..SOON
         };
         let ended = with_daemon_at(pace, &script, Silent::Nothing, async |logind, _| {
             until("the second try", || count(&runs) == 2).await;
             // It has ended by now, and the next try is not due.
-            gtk::glib::timeout_future(Duration::from_millis(1300)).await;
+            gtk::glib::timeout_future(Duration::from_millis(1800)).await;
             assert_eq!(count(&runs), 2);
             until("the next try", || count(&runs) == 3).await;
             assert_eq!(terminated(logind), 0);
