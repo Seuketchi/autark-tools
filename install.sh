@@ -38,7 +38,8 @@
 #   ~/.local/share/fonts/autark                       the fonts in data/fonts (Figtree, and its OFL.txt); then fc-cache -f on that folder
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
 # The exceptions are clipsend and its watcher's unit (above), and a unit or D-Bus file whose first line says this script installed
-# it: its Exec lines that name ~/.local/bin are pointed at /usr/bin, once every program they name is root's there. Never touched:
+# it: its Exec lines that name ~/.local/bin are pointed at /usr/bin, once every program they name is root's there. Such a unit
+# that is still byte for byte what the commit on that line has is brought up to date, with the old one in the backup. Never touched:
 # ~/.config/autark*, ai.toml, wayfire.ini, or anything else of yours: a copy in ~/.local/bin that one of your units, D-Bus files,
 # wayfire.ini or autostart entries still runs by its ~/.local/bin path stays where it is, and the run says which file names it.
 #
@@ -621,20 +622,24 @@ do_dry_run() {
   done < <(all_user_side_bins)
   say "  not installed: autark-init, autark-splash-font; autark-netpolicy is --root's (not enabled); the root helpers go to /usr/libexec"
   say
-  say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin, and an"
-  say "older clipsend or its older unit is moved into the backup):"
+  say "files, only if absent (an existing file is left as it is, but one this script installed is pointed at /usr/bin, and an"
+  say "older clipsend, or an older unit that nobody changed, is moved into the backup):"
   while IFS=$'\t' read -r kind src dest; do
     if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
       printf '  %-8s %-8s %s (yours%s)\n' keep "$kind" "$(tilde "$kept")" "$(portals_hint "$kept")"
       continue
     fi
+    kept=''
     if [ -e "$dest" ] || [ -L "$dest" ]; then
       if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point
-      elif [ "$kind" = unit ] && superseded "$dest"; then state=update
+      elif [ "$kind" = unit ] && { superseded "$dest" || outdated "$src" "$dest"; }; then state=update
       elif [ "$kind" = script ] && replaceable "$src" "$dest"; then state=replace
-      else state=keep; fi
+      else
+        state=keep
+        if [ "$kind" = unit ] && ! same_unit "$src" "$dest"; then kept=' (yours, and not the one here)'; fi
+      fi
     else state=install; fi
-    printf '  %-8s %-8s %s\n' "$state" "$kind" "$(tilde "$dest")"
+    printf '  %-8s %-8s %s%s\n' "$state" "$kind" "$(tilde "$dest")" "$kept"
   done < <(data_plan)
   say
   say "then    systemctl --user daemon-reload"
@@ -682,8 +687,22 @@ repointed() {
 superseded() {
   local sha
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  sha=$(if ours "$1"; then tail -n +2 "$1"; else cat "$1"; fi | sha256sum | cut -d' ' -f1)
+  sha=$(body "$1" | sha256sum | cut -d' ' -f1)
   in_list "$(basename "$1"):$sha" "$SUPERSEDED"
+}
+# The unit <file> as it was put there: without our first line, if it has one.
+body() { if ours "$1"; then tail -n +2 "$1"; else cat "$1"; fi; }
+# Is the unit <dest> the one the tree has in <src>?
+same_unit() { [ -f "$2" ] && cmp -s "$1" <(body "$2"); }
+# Is <dest> a unit of ours from an earlier commit that nobody changed: not the tree's <src>, and under our first line byte for byte
+# what the commit that line names has? Not when this clone lacks the commit, or the unit was built from uncommitted changes.
+outdated() { # <src> <dest>
+  local first at
+  ours "$2" && ! same_unit "$1" "$2" || return 1
+  IFS= read -r first < "$2"
+  [[ $first =~ \(commit\ ([0-9a-f]{7,64})\) ]] || return 1
+  at=${BASH_REMATCH[1]}:${1#"$HERE"/}
+  git -C "$HERE" cat-file -e "$at" 2> /dev/null && cmp -s <(git -C "$HERE" show "$at") <(body "$2")
 }
 # A unit or D-Bus file from the tree, under a first line that says who installed it, to stdout.
 with_header() { # <src>
@@ -800,7 +819,7 @@ do_install() {
           mv -f "$tmp" "$dest"
           FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
           say "pointed   $(tilde "$dest") at /usr/bin"
-        elif [ "$kind" = unit ] && superseded "$dest"; then
+        elif [ "$kind" = unit ] && { superseded "$dest" || outdated "$src" "$dest"; }; then
           k=$((k + 1)); u=$(basename "$dest")
           if systemctl --user is-enabled -q "$u" 2> /dev/null; then reenable+=" $u"; fi
           tmp=$(dirname "$dest")/.$u.new.$$
@@ -813,7 +832,8 @@ do_install() {
           say "updated   $(tilde "$dest") (yours is in $(tilde "$dir")/data/$k)"
         else
           kept='already there'
-          if [ "$kind" = script ] && [ "$(sha_of "$src")" != "$(sha_of "$dest" 2> /dev/null)" ]; then
+          if { [ "$kind" = script ] && [ "$(sha_of "$src")" != "$(sha_of "$dest" 2> /dev/null)" ]; } ||
+            { [ "$kind" = unit ] && ! same_unit "$src" "$dest"; }; then
             kept="yours, and not the one here: move it away and run ./install.sh again to get that"
           fi
           say "kept      $(tilde "$dest") ($kept)"

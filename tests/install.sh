@@ -670,6 +670,57 @@ check "clipsend: undoing the first brings the owner's back" "old clipsend" "$(ca
 check "clipsend: and it can still be run" 755 "$(stat -c %a "$C")"
 R=$R0
 
+# ---- a unit an earlier run put there, and nobody changed, is brought up to date ---------------------------------------------------------
+R0=$R; mkrepo "$TMP/repo.units"
+W=$R/crates/autark-alpha/data/autark-alpha.service
+commit() { git -C "$R" -c user.name=t -c user.email=t@t commit -q -am "$1"; }
+# a home with the units of the commit before the last one: newer <name> <what the last commit adds to alpha's unit>
+newer() {
+  git -C "$R" reset -q --hard "$(git -C "$R" rev-list --max-parents=0 HEAD)"
+  newhome "unit.$1"; U=$HOME/.config/systemd/user/autark-alpha.service
+  inst > /dev/null
+  echo "$2" >> "$W"; commit next
+  mkdir -p "$STUB_LOG/enabled"; rm -f "$STUB_LOG/enabled/autark-alpha.service"; : > "$STUB_LOG/systemctl.log"
+}
+newer same '# next version'; was=$(cat "$U"); : > "$STUB_LOG/enabled/autark-alpha.service"
+has "unit, untouched: dry-run says it would be updated" "$(inst --dry-run)" "update   unit     ~/.config/systemd/user/autark-alpha.service"
+out=$(inst); rc=$?
+check "unit, untouched: exits 0" 0 "$rc"
+has "unit, untouched: it is updated, and it says so" "$out" "updated   ~/.config/systemd/user/autark-alpha.service"
+check "unit, untouched: it is the tree's now" "$(cat "$W")" "$(tail -n +2 "$U")"
+has "unit, untouched: and names the new commit" "$(head -n 1 "$U")" "(commit $(git -C "$R" rev-parse HEAD))"
+has "unit, untouched: enabled, it is enabled anew" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user reenable autark-alpha.service"
+: > "$STUB_LOG/systemctl.log"
+inst --rollback > /dev/null
+check "unit, untouched: rollback brings the old one back" "$was" "$(cat "$U")"
+has "unit, untouched: and enables that one as it was" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user reenable autark-alpha.service"
+# its header may name the commit in short
+newer short '# next version'
+sed -i "1s/(commit \([0-9a-f]\{7\}\)[0-9a-f]*)/(commit \1)/" "$U"
+has "unit, short commit: it is updated" "$(inst)" "updated   ~/.config/systemd/user/autark-alpha.service"
+lacks "unit, short commit: one that was not enabled stays so" "$(cat "$STUB_LOG/systemctl.log")" "enable autark-alpha.service"
+# one that differs and is not as a commit had it is kept, and says that it differs
+differs="~/.config/systemd/user/autark-alpha.service (yours, and not the one here"
+kept_unit() { # <what>
+  local was dry out; was=$(cat "$U")
+  dry=$(inst --dry-run); out=$(inst)
+  has "unit, $1: dry-run says it would be kept, and differs" "$dry" "keep     unit     $differs"
+  has "unit, $1: it is kept, and says it differs" "$out" "kept      $differs"
+  check "unit, $1: and is as it was" "$was" "$(cat "$U")"
+}
+newer edited '# next version'; echo '# mine' >> "$U"; kept_unit "a line added"
+newer unknown '# next version'; sed -i "1s/(commit [0-9a-f]*)/(commit $(printf '%040d' 0))/" "$U"; kept_unit "an unknown commit"
+newer nocommit '# next version'; sed -i "1s/(commit [0-9a-f]*)/(commit unknown)/" "$U"; kept_unit "no commit"
+newer owner '# next version'; sed -i 1d "$U"; kept_unit "without our first line"
+# built from changes that were never committed: no commit has it
+newer dirty '# next version'; rm "$U"; echo '# not committed' >> "$W"; inst > /dev/null; git -C "$R" checkout -q -- .
+kept_unit "from uncommitted changes"
+# the same as the tree's under an older commit's line: nothing to do
+newer current '# next version'; inst > /dev/null; echo '# other' >> "$R/crates/autark-beta/src/main.rs"; commit other
+has "unit, as the tree's: it is left" "$(inst)" "kept      ~/.config/systemd/user/autark-alpha.service (already there)"
+rm -f "$STUB_LOG/enabled/autark-alpha.service"
+R=$R0
+
 # ---- failures leave things as they were ------------------------------------------------------------------------------------------
 newhome fail
 mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
