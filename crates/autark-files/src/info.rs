@@ -1,21 +1,25 @@
-//! The info pane: the selected item's icon or preview, what it is, when it changed, where it
-//! is, and Open (or Put Back in the Trash). Text files show their first lines.
+//! The info pane: what is picked, its picture, what it is, when it changed, where it is, and what can be done
+//! with it. Text files show their first lines. It opens when something is picked, its button keeps it shut, and
+//! it keeps off the Trash, which has its own list and bar. Get Info is a card over the window.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+use crate::dialog;
 use crate::entry::{self, Entry};
 use crate::icons;
 use crate::listing;
 use crate::menus::Ctx;
+use crate::speak;
 use crate::thumbnails::Thumbnails;
-use crate::window::Window;
+use crate::window::{self, Window};
 
 pub const ACTIONS: &[&str] = &["get-info", "toggle-info"];
 pub const RESERVED: &[&str] = &[];
@@ -45,11 +49,30 @@ pub fn install(win: &Rc<Window>) {
             drop(saved);
             // A hidden pane isn't kept up to date, so it catches up as it shows.
             if shown {
-                this.info.show(&this.selected());
+                this.info.show_now(&this.selected());
             }
         }
     });
     win.window.add_action(&toggle);
+
+    // The button is lit while the pane is on screen, so not while nothing is picked.
+    let button = win.info_toggle.clone();
+    let lit = move |pane: &gtk::Box| {
+        if pane.get_visible() {
+            button.remove_css_class("idle");
+        } else {
+            button.add_css_class("idle");
+        }
+    };
+    lit(&win.info.root);
+    win.info.root.connect_visible_notify(lit);
+
+    let me = win.me.clone();
+    win.search.connect_changed(move |search| {
+        if let Some(this) = me.upgrade() {
+            this.info.searching(!search.text().trim().is_empty());
+        }
+    });
 }
 
 /// Shows or hides the pane, which sits in a scrolled window of its own.
@@ -68,7 +91,7 @@ pub fn fit(win: &Window) {
     let shown = !win.app.state.borrow().hide_info;
     place(win, shown);
     if shown && win.room.get().info {
-        win.info.show(&win.selected());
+        win.info.show_now(&win.selected());
     }
 }
 
@@ -112,6 +135,20 @@ pub struct Summary {
 }
 
 /// How many entries a folder's summary looks at before it gives up and says "more than".
+/// The pane's width, as drawn.
+pub(crate) const WIDTH: i32 = 264;
+/// Where the picture goes in the pane: the room it has, and the most it takes of it.
+const ART_HEIGHT: i32 = 168;
+const ART_WIDTH: i32 = 224;
+const ART_HIGHEST: i32 = 160;
+/// A folder's picture: its 88 by 66, with the room `icons` leaves under it.
+const FOLDER: (i32, i32) = (88, 69);
+/// Get Info's card: its width, and the space inside its edge.
+const CARD_WIDTH: i32 = 420;
+const CARD_PADDING: i32 = 20;
+/// The close button's sign, on the 24 grid.
+const CROSS: &str = "M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5";
+
 const SUMMARY_BUDGET: usize = 20_000;
 
 /// Counts the items of `dir` and adds up its size, looking at no more than `budget` entries and
@@ -175,25 +212,32 @@ fn folder_label(summary: &Summary) -> String {
 const PREVIEW_BYTES: usize = 2048;
 const PREVIEW_LINES: usize = 14;
 
+#[derive(Clone)]
 pub struct Info {
     pub root: gtk::Box,
     art: gtk::Box,
     pub name: gtk::Label,
     kind: gtk::Label,
-    details: gtk::Grid,
-    preview: gtk::Label,
+    buttons: gtk::Box,
     pub open: gtk::Button,
-    empty: gtk::Label,
+    /// Quick Look, or Show in Folder for what a search found.
+    second: gtk::Button,
+    details: gtk::Box,
+    preview: gtk::Label,
     thumbnails: Thumbnails,
     /// Counts up with each selection shown, so a preview or a count that arrives late for an
     /// earlier one is left alone.
     generation: Rc<Cell<u64>>,
+    /// The pane on its way in (see `open_later`).
+    opening: Rc<Cell<Option<glib::SourceId>>>,
+    /// Set while the view shows the file large itself (see `keep_shut`).
+    shut: Rc<Cell<bool>>,
 }
 
 impl Info {
     pub fn new(thumbnails: Thumbnails) -> Self {
         let art = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        art.set_halign(gtk::Align::Center);
+        art.set_size_request(-1, ART_HEIGHT);
         let name = gtk::Label::builder()
             .justify(gtk::Justification::Center)
             .wrap(true)
@@ -207,77 +251,147 @@ impl Info {
             .max_width_chars(28)
             .build();
         kind.add_css_class("info-kind");
-        let details = gtk::Grid::builder()
-            .row_spacing(8)
-            .column_spacing(12)
-            .build();
+        let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        words.append(&name);
+        words.append(&kind);
+        let open = gtk::Button::with_label("Open");
+        open.add_css_class("open");
+        open.add_css_class("primary");
+        let second = gtk::Button::new();
+        second.add_css_class("second");
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::Center);
+        buttons.append(&open);
+        buttons.append(&second);
+        let details = gtk::Box::new(gtk::Orientation::Vertical, 8);
         details.add_css_class("details");
         let preview = gtk::Label::builder()
             .xalign(0.0)
             .yalign(0.0)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .max_width_chars(30)
+            .max_width_chars(28)
             .build();
         preview.add_css_class("preview");
-        let open = gtk::Button::with_label("Open");
-        open.add_css_class("open");
-        open.add_css_class("primary");
-        let empty = gtk::Label::new(Some("Select an item to preview it"));
-        empty.add_css_class("empty");
-        empty.set_margin_top(120);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
         root.add_css_class("info");
-        root.set_size_request(248, -1);
+        root.set_size_request(WIDTH, -1);
         root.set_hexpand(false);
+        root.set_visible(false);
         for widget in [
             art.upcast_ref::<gtk::Widget>(),
-            name.upcast_ref(),
-            kind.upcast_ref(),
+            words.upcast_ref(),
+            buttons.upcast_ref(),
             details.upcast_ref(),
-            open.upcast_ref(),
             preview.upcast_ref(),
-            empty.upcast_ref(),
         ] {
             root.append(widget);
         }
-        Self {
+        let info = Self {
             root,
             art,
             name,
             kind,
+            buttons,
+            open,
+            second,
             details,
             preview,
-            open,
-            empty,
             thumbnails,
             generation: Rc::new(Cell::new(0)),
-        }
+            opening: Rc::default(),
+            shut: Rc::default(),
+        };
+        info.searching(false);
+        info
     }
 
-    /// Whether the pane is on screen: when it isn't, there is no point in filling it.
+    /// Whether the pane is up to be filled: left open, in a window with room for it. It is on screen once
+    /// something is picked.
     pub fn shown(&self) -> bool {
-        self.root.is_visible()
+        self.root.parent().is_none_or(|holder| holder.is_visible())
     }
 
     pub fn show(&self, selected: &[Entry]) {
+        if !self.wanted(selected) {
+            self.stop_opening();
+            self.root.set_visible(false);
+        } else if self.root.get_visible() {
+            self.fill(selected);
+        } else {
+            self.open_later(selected.to_vec());
+        }
+    }
+
+    /// `show` for a pane that was asked for, which has no click to wait out.
+    fn show_now(&self, selected: &[Entry]) {
+        self.stop_opening();
+        self.root.set_visible(self.wanted(selected));
+        self.fill(selected);
+    }
+
+    /// Whether the pane has something to show of `selected`: nothing picked has not, nor has what is in the Trash.
+    fn wanted(&self, selected: &[Entry]) -> bool {
+        !self.shut.get()
+            && !selected.is_empty()
+            && selected.iter().all(|entry| entry.trashed.is_none())
+    }
+
+    /// Keeps the pane off the screen whatever is picked, while the view shows the file large itself: the
+    /// gallery. It comes back with the next change of the selection after this is taken off.
+    pub fn keep_shut(&self, shut: bool) {
+        self.shut.set(shut);
+        if shut {
+            self.stop_opening();
+            self.root.set_visible(false);
+        }
+    }
+
+    /// Opens the pane once a double click would be over: opening it moves the icons, and the second click of
+    /// one must land on what the first did. Nor does it open under a held button, in the middle of a drag.
+    /// It is filled only once it is up: a picture asked for while it is hidden would never be made.
+    fn open_later(&self, selected: Vec<Entry>) {
+        self.stop_opening();
+        let info = self.clone();
+        let wait = u64::try_from(self.root.settings().gtk_double_click_time()).unwrap_or(400);
+        let source = glib::timeout_add_local(Duration::from_millis(wait), move || {
+            if button_held(&info.root) {
+                return glib::ControlFlow::Continue;
+            }
+            info.opening.set(None);
+            info.root.set_visible(true);
+            info.fill(&selected);
+            glib::ControlFlow::Break
+        });
+        self.opening.set(Some(source));
+    }
+
+    fn stop_opening(&self) {
+        if let Some(source) = self.opening.take() {
+            source.remove();
+        }
+    }
+
+    fn searching(&self, searching: bool) {
+        let (label, action) = if searching {
+            ("Show in Folder", "win.show-in-folder")
+        } else {
+            ("Quick Look", "win.quick-look")
+        };
+        self.second.set_label(label);
+        self.second.set_action_name(Some(action));
+    }
+
+    fn fill(&self, selected: &[Entry]) {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         let one = match selected {
             [one] => Some(one),
             _ => None,
         };
-        for widget in [
-            self.art.upcast_ref::<gtk::Widget>(),
-            self.name.upcast_ref(),
-            self.kind.upcast_ref(),
-        ] {
-            widget.set_visible(!selected.is_empty());
-        }
-        self.empty.set_visible(selected.is_empty());
+        self.buttons.set_visible(one.is_some());
         self.details.set_visible(one.is_some());
-        self.open.set_visible(one.is_some());
         self.preview.set_visible(false);
         while let Some(child) = self.art.first_child() {
             self.art.remove(&child);
@@ -285,9 +399,18 @@ impl Info {
         while let Some(child) = self.details.first_child() {
             self.details.remove(&child);
         }
-        if selected.len() > 1 {
-            self.art
-                .append(&icons::icon(&selected[0], 92, 92, &self.thumbnails));
+        let Some(first) = selected.first() else {
+            return;
+        };
+        let art = match one {
+            Some(entry) => picture(entry, ART_WIDTH, ART_HIGHEST, &self.thumbnails),
+            None => fan(selected, &self.thumbnails),
+        };
+        art.set_halign(gtk::Align::Center);
+        art.set_valign(gtk::Align::Center);
+        art.set_hexpand(true);
+        self.art.append(&art);
+        if one.is_none() {
             self.name.set_label(&format!("{} items", selected.len()));
             let bytes: u64 = selected
                 .iter()
@@ -298,16 +421,7 @@ impl Info {
                 .set_label(&format!("{} in files", entry::size(bytes)));
             return;
         }
-        let Some(entry) = one else { return };
-        let (width, height) = if entry.is_dir {
-            (112, 92)
-        } else if entry.is_image() {
-            (200, 160)
-        } else {
-            (92, 92)
-        };
-        self.art
-            .append(&icons::icon(entry, width, height, &self.thumbnails));
+        let entry = first;
         self.name.set_label(&entry.name);
         self.kind.set_label(&if entry.is_dir {
             // The count and size come off the main thread, and the label says so meanwhile.
@@ -317,40 +431,13 @@ impl Info {
             format!("{}, {}", entry.kind(), entry::size(entry.size))
         });
 
-        let mut rows = vec![("Modified", entry::date(entry.modified))];
-        match &entry.trashed {
-            Some(trashed) => {
-                rows.push((
-                    "From",
-                    entry::tilde(trashed.original.parent().unwrap_or(&trashed.original)),
-                ));
-                rows.push(("Deleted", trashed.deleted.replace('T', " ")));
-            }
-            None => rows.push((
-                "Where",
-                entry::tilde(entry.path.parent().unwrap_or(&entry.path)),
-            )),
+        let folder = entry.path.parent().unwrap_or(&entry.path);
+        for (label, value) in [
+            ("Modified", entry::date(entry.modified)),
+            ("Where", entry::tilde(folder)),
+        ] {
+            self.details.append(&pair(label, &value).0);
         }
-        for (row, (label, value)) in rows.into_iter().enumerate() {
-            let label = gtk::Label::builder().label(label).xalign(0.0).build();
-            label.add_css_class("label");
-            let value = gtk::Label::builder()
-                .label(value)
-                .xalign(1.0)
-                .hexpand(true)
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .max_width_chars(18)
-                .justify(gtk::Justification::Right)
-                .build();
-            self.details.attach(&label, 0, row as i32, 1, 1);
-            self.details.attach(&value, 1, row as i32, 1, 1);
-        }
-        self.open.set_label(if entry.trashed.is_some() {
-            "Put Back"
-        } else {
-            "Open"
-        });
         if entry.is_text() && !entry.special && !entry.broken {
             self.preview_later(entry, generation);
         }
@@ -395,6 +482,66 @@ impl Info {
             }
         });
     }
+}
+
+/// Whether the pointer's main button is down.
+fn button_held(widget: &gtk::Box) -> bool {
+    widget
+        .display()
+        .default_seat()
+        .and_then(|seat| seat.pointer())
+        .is_some_and(|pointer| {
+            pointer
+                .modifier_state()
+                .contains(gtk::gdk::ModifierType::BUTTON1_MASK)
+        })
+}
+
+/// An item's picture, as large as it fits in `width` by `height`; a folder keeps the size it is drawn at.
+fn picture(entry: &Entry, width: i32, height: i32, thumbnails: &Thumbnails) -> gtk::Widget {
+    let (width, height) = if entry.is_dir {
+        (width.min(FOLDER.0), height.min(FOLDER.1))
+    } else {
+        (width, height)
+    };
+    icons::icon(entry, width, height, thumbnails)
+}
+
+/// Several picked: the first three, the first in front of the other two.
+fn fan(selected: &[Entry], thumbnails: &Thumbnails) -> gtk::Widget {
+    let fan = gtk::Fixed::new();
+    fan.set_size_request(220, ART_HIGHEST);
+    let behind = selected.iter().skip(1).take(2).zip([0.0, 118.0]);
+    for (entry, x) in behind {
+        fan.put(&picture(entry, 96, 110, thumbnails), x, 34.0);
+    }
+    if let Some(front) = selected.first() {
+        fan.put(&picture(front, 108, 140, thumbnails), 56.0, 8.0);
+    }
+    fan.upcast()
+}
+
+/// A label and its value on one line, and the value's own label.
+fn pair(label: &str, value: &str) -> (gtk::Box, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let label = gtk::Label::builder()
+        .label(label)
+        .xalign(0.0)
+        .yalign(0.0)
+        .build();
+    label.add_css_class("label");
+    let value = gtk::Label::builder()
+        .label(value)
+        .xalign(1.0)
+        .hexpand(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .max_width_chars(18)
+        .justify(gtk::Justification::Right)
+        .build();
+    row.append(&label);
+    row.append(&value);
+    (row, value)
 }
 
 /// The first lines of what a text file starts with, or `None` if it isn't readable text.
@@ -470,7 +617,7 @@ fn details(path: &Path) -> std::io::Result<Details> {
     })
 }
 
-/// Get Info: one item's details in a window of their own, the current folder's when nothing is
+/// Get Info: one item's details on a card over the window, the current folder's when nothing is
 /// selected.
 fn get_info(win: &Window) {
     let selected = win.selected();
@@ -514,10 +661,9 @@ fn show_details(win: &Window, entry: &Entry, found: &Details) {
         ),
     };
     let mut rows = vec![
-        ("Name", entry.name.clone()),
         ("Kind", entry.kind()),
         ("Size", size),
-        ("Where", entry.path.to_string_lossy().into_owned()),
+        ("Where", entry::tilde(&entry.path)),
         ("Modified", entry::date(entry.modified)),
         ("Permissions", found.permissions.clone()),
         ("Owner", format!("{}, {}", found.owner, found.group)),
@@ -525,53 +671,94 @@ fn show_details(win: &Window, entry: &Entry, found: &Details) {
     if let Some(target) = &found.link {
         rows.push(("Link to", target.to_string_lossy().into_owned()));
     }
-    let grid = gtk::Grid::builder()
-        .row_spacing(8)
-        .column_spacing(16)
-        .margin_top(16)
-        .margin_bottom(16)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-    for (row, (label, value)) in rows.into_iter().enumerate() {
-        // The paths can be copied from; the rest isn't worth starting out with a selection.
-        let copyable = matches!(label, "Where" | "Link to");
-        let label = gtk::Label::builder()
-            .label(label)
-            .xalign(1.0)
-            .yalign(0.0)
-            .build();
-        label.add_css_class("label");
-        let value = gtk::Label::builder()
-            .label(value)
-            .xalign(0.0)
-            .selectable(copyable)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .max_width_chars(48)
-            .build();
-        grid.attach(&label, 0, row as i32, 1, 1);
-        grid.attach(&value, 1, row as i32, 1, 1);
+    lay(win, entry, rows);
+}
+
+/// The card a window has up.
+#[derive(Default)]
+struct Part {
+    card: RefCell<glib::WeakRef<gtk::Window>>,
+}
+
+/// Puts the card up as one of the window's questions (`dialog`): the window behind dims and takes nothing until
+/// it is closed.
+fn lay(win: &Window, entry: &Entry, rows: Vec<(&str, String)>) {
+    // Asked again from outside (another program's Show Properties), the new card takes the old one's place.
+    let part = win.part::<Part>();
+    if let Some(old) = part.card.borrow().upgrade() {
+        old.close();
     }
-    let window = gtk::Window::builder()
-        .title(format!("{} Info", entry.name))
-        .transient_for(&win.window)
-        .child(&grid)
+    let title = format!("{} Info", entry.name);
+    let card = dialog::sheet(win, &title);
+    part.card.borrow().set(Some(&card.window));
+    card.window.add_css_class("getinfo");
+    // Nothing to cancel on a card that is only read: its way out is the cross beside the title, and Escape.
+    if let Some(buttons) = card.cancel.parent() {
+        buttons.set_visible(false);
+    }
+    let done = gtk::Button::builder()
+        .child(&window::mark(CROSS, 16))
+        .tooltip_text("Close (Esc)")
         .build();
-    window.add_css_class("getinfo");
-    let closing = gtk::EventControllerKey::new();
-    let weak = window.downgrade();
-    closing.connect_key_pressed(move |_, key, _, _| {
-        if key == gtk::gdk::Key::Escape
-            && let Some(window) = weak.upgrade()
-        {
+    done.add_css_class("getinfo-close");
+    speak::name(&done, "Close");
+    let closing = card.window.downgrade();
+    done.connect_clicked(move |_| {
+        if let Some(window) = closing.upgrade() {
             window.close();
-            return glib::Propagation::Stop;
         }
-        glib::Propagation::Proceed
     });
-    window.add_controller(closing);
-    window.present();
+    // The question's own title, with the cross at its end, and the card's narrower edge.
+    if let Some(content) = card.window.child() {
+        content.set_margin_top(CARD_PADDING);
+        content.set_margin_bottom(CARD_PADDING);
+        content.set_margin_start(CARD_PADDING);
+        content.set_margin_end(CARD_PADDING);
+        content.set_size_request(CARD_WIDTH - 2 * CARD_PADDING, -1);
+        if let Some(words) = content.first_child().and_downcast::<gtk::Box>()
+            && let Some(heading) = words.first_child().and_downcast::<gtk::Label>()
+        {
+            words.remove(&heading);
+            heading.set_hexpand(true);
+            heading.set_wrap(false);
+            heading.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            heading.set_max_width_chars(30);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            top.append(&heading);
+            top.append(&done);
+            words.prepend(&top);
+        }
+    }
+
+    let look = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    look.add_css_class("getinfo-look");
+    look.set_size_request(-1, 190);
+    let art = picture(entry, 130, 166, &win.app.thumbnails);
+    art.set_halign(gtk::Align::Center);
+    art.set_valign(gtk::Align::Center);
+    art.set_hexpand(true);
+    look.append(&art);
+    card.add(&look);
+
+    let details = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    details.add_css_class("details");
+    let mut paths = Vec::new();
+    for (label, value) in rows {
+        let (row, shown) = pair(label, &value);
+        shown.set_max_width_chars(40);
+        details.append(&row);
+        // The paths can be copied from.
+        if matches!(label, "Where" | "Link to") {
+            shown.set_selectable(true);
+            paths.push(shown);
+        }
+    }
+    card.add(&details);
+    card.show(&done);
+    // A label that can be selected is selected whole when the window first hands it the keyboard.
+    for path in paths {
+        path.select_region(0, 0);
+    }
 }
 
 #[cfg(test)]
@@ -715,5 +902,376 @@ mod tests {
         let fifo = temp.fifo("p");
         assert!(within_two_seconds(move || details(&fifo)).is_ok());
         assert!(details(&temp.0.join("missing")).is_err());
+    }
+
+    /// A window on a folder of two text files, in the sandbox's throwaway HOME, wide enough for the pane.
+    fn window_on(name: &str) -> (std::rc::Rc<crate::App>, std::rc::Rc<Window>) {
+        let home = gtk::glib::home_dir();
+        let folder = home.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "first\nsecond\n").unwrap();
+        std::fs::write(folder.join("b.txt"), "other").unwrap();
+        gtk::init().expect("a display");
+        autark_common::app::install(crate::CSS);
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.InfoTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let shared = crate::App::new(crate::state::State::load());
+        let win = open(&app, &shared, &folder);
+        (shared, win)
+    }
+
+    fn open(
+        app: &gtk::Application,
+        shared: &std::rc::Rc<crate::App>,
+        folder: &Path,
+    ) -> std::rc::Rc<Window> {
+        let win = Window::new(
+            app,
+            shared,
+            crate::nav::Location::Folder(folder.to_path_buf()),
+        );
+        win.window.set_default_size(1200, 712);
+        win.window.present();
+        wait(800);
+        assert!(
+            win.room.get().info,
+            "the window is wide enough for the pane"
+        );
+        win
+    }
+
+    fn wait(milliseconds: u64) {
+        let context = gtk::glib::MainContext::default();
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(milliseconds);
+        while std::time::Instant::now() < end {
+            while context.iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Longer than the time the pane waits for a second click.
+    fn wait_to_open() {
+        let settings = gtk::Settings::default().expect("settings");
+        wait(u64::try_from(settings.gtk_double_click_time()).unwrap() + 300);
+    }
+
+    fn pick(win: &Window, position: u32) {
+        win.selection.select_item(position, true);
+    }
+
+    fn all(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(all(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    fn words(root: &gtk::Widget) -> Vec<String> {
+        all(root)
+            .iter()
+            .filter(|widget| widget.is_visible())
+            .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+            .map(|label| label.text().to_string())
+            .collect()
+    }
+
+    fn button(win: &Window, label: &str) -> Option<gtk::Button> {
+        all(win.info.root.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.is_visible() && button.label().as_deref() == Some(label))
+    }
+
+    /// The words on the buttons that can be seen.
+    fn button_labels(root: &gtk::Widget) -> Vec<String> {
+        all(root)
+            .iter()
+            .filter(|widget| widget.is_mapped())
+            .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+            .filter_map(|button| button.label())
+            .map(|label| label.to_string())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn the_pane_opens_on_a_pick_and_stays_shut_across_picks_and_restarts() {
+        let (shared, win) = window_on("pane");
+        assert!(!win.info.root.is_visible(), "nothing picked, no pane");
+
+        pick(&win, 0);
+        wait(100);
+        assert!(
+            !win.info.root.is_visible(),
+            "the views hold still long enough for a double click"
+        );
+        wait_to_open();
+        assert!(win.info.root.is_visible());
+        assert_eq!(win.info.name.text(), "a.txt");
+        assert_eq!(win.info.root.parent().unwrap().width(), WIDTH);
+        assert!(!win.info_toggle.has_css_class("idle"));
+
+        pick(&win, 1);
+        wait(100);
+        assert_eq!(
+            win.info.name.text(),
+            "b.txt",
+            "an open pane follows at once"
+        );
+
+        win.selection.unselect_all();
+        wait(100);
+        assert!(!win.info.root.is_visible());
+        assert!(win.info_toggle.has_css_class("idle"));
+
+        let toggle = |win: &Window| {
+            gtk::prelude::ActionGroupExt::activate_action(&win.window, "toggle-info", None);
+        };
+        toggle(&win);
+        for position in [0, 1, 0] {
+            pick(&win, position);
+            wait_to_open();
+            assert!(!win.info.root.is_mapped(), "shut stays shut across picks");
+        }
+        let kept = crate::state::State::load();
+        assert!(kept.hide_info);
+
+        // Started again from what was saved.
+        let again = crate::App::new(kept);
+        let folder = gtk::glib::home_dir().join("pane");
+        let app = win.window.application().unwrap();
+        let next = open(&app, &again, &folder);
+        pick(&next, 0);
+        wait_to_open();
+        assert!(
+            !next.info.root.is_mapped(),
+            "shut stays shut across restarts"
+        );
+
+        toggle(&next);
+        wait(100);
+        assert!(next.info.root.is_mapped(), "asked for, it opens at once");
+        assert_eq!(next.info.name.text(), "a.txt");
+        drop(shared);
+    }
+
+    /// The colour in the middle of `widget` as it is drawn: blue, green, red, alpha.
+    fn middle(win: &Window, widget: &gtk::Widget) -> [u8; 4] {
+        let (width, height) = (widget.width(), widget.height());
+        let snapshot = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(widget)).snapshot(
+            &snapshot,
+            f64::from(width),
+            f64::from(height),
+        );
+        let node = snapshot.to_node().expect("something drawn");
+        let area = gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+        let texture = win
+            .window
+            .renderer()
+            .expect("a renderer")
+            .render_texture(&node, Some(&area));
+        let stride = texture.width() as usize * 4;
+        let mut pixels = vec![0; stride * texture.height() as usize];
+        texture.download(&mut pixels, stride);
+        // A whole pixel along: half a stride of an odd width would land inside one.
+        let at = stride * (texture.height() as usize / 2) + texture.width() as usize / 2 * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn a_picture_the_views_never_made_is_made_once_the_pane_is_up() {
+        let (_shared, win) = window_on("late");
+        // Outside the folder shown, so nothing has asked for its thumbnail.
+        let red = gtk::glib::home_dir().join("red.png");
+        let pixels =
+            gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 64, 48)
+                .expect("a picture");
+        pixels.fill(0xff00_00ff);
+        pixels.savev(&red, "png", &[]).unwrap();
+        win.info.show(&[Entry::read(&red).expect("the picture")]);
+        wait_to_open();
+        wait(1500);
+        let art = win.info.root.first_child().expect("the picture's place");
+        assert_eq!(middle(&win, &art), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn a_double_click_opens_nothing_in_the_pane() {
+        let (_shared, win) = window_on("quick");
+        pick(&win, 0);
+        wait(100);
+        // What opening a folder does: the pick is gone before the pane was due.
+        win.selection.unselect_all();
+        wait_to_open();
+        assert!(!win.info.root.is_visible());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn the_pane_offers_quick_look_and_for_results_show_in_folder() {
+        let (_shared, win) = window_on("offers");
+        pick(&win, 0);
+        wait_to_open();
+        assert!(button(&win, "Open").is_some());
+        let second = button(&win, "Quick Look").expect("Quick Look");
+        assert_eq!(second.action_name().as_deref(), Some("win.quick-look"));
+        assert!(words(win.info.root.upcast_ref()).contains(&"first\nsecond".to_owned()));
+
+        win.search.set_text("a.txt");
+        wait(1500);
+        pick(&win, 0);
+        wait_to_open();
+        let second = button(&win, "Show in Folder").expect("Show in Folder");
+        assert_eq!(second.action_name().as_deref(), Some("win.show-in-folder"));
+        assert!(button(&win, "Quick Look").is_none());
+
+        win.search.set_text("");
+        wait(1500);
+        pick(&win, 0);
+        wait_to_open();
+        assert!(button(&win, "Quick Look").is_some());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn several_picked_fan_their_pictures_and_offer_no_buttons() {
+        let (_shared, win) = window_on("several");
+        win.selection.select_all();
+        wait_to_open();
+        let seen = words(win.info.root.upcast_ref());
+        assert!(seen.contains(&"2 items".to_owned()), "{seen:?}");
+        assert!(
+            seen.iter().any(|line| line.ends_with(" in files")),
+            "{seen:?}"
+        );
+        assert!(button(&win, "Open").is_none() && button(&win, "Quick Look").is_none());
+        let fan = all(win.info.root.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.is::<gtk::Fixed>())
+            .expect("a fan");
+        assert_eq!(
+            all(&fan)
+                .into_iter()
+                .filter(|widget| widget.parent().as_ref() == Some(&fan))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn get_info_is_a_card_the_window_waits_behind() {
+        use crate::dialog::testing::{asked, escape, question};
+
+        let (_shared, win) = window_on("card");
+        pick(&win, 0);
+        wait(100);
+        let ask = || {
+            gtk::prelude::ActionGroupExt::activate_action(&win.window, "get-info", None);
+            wait(500);
+        };
+        ask();
+        let card = question();
+        assert!(card.is_modal(), "keys and clicks stay with the card");
+        assert_eq!(card.transient_for().as_ref(), Some(win.window.upcast_ref()));
+        assert!(win.window.has_css_class("asking"), "the window behind dims");
+        assert!(
+            all(card.upcast_ref())
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+                .all(|label| label.selection_bounds().is_none()),
+            "the card opens with nothing picked out"
+        );
+        let seen = words(card.upcast_ref());
+        for expected in [
+            "a.txt Info",
+            "Kind",
+            "Size",
+            "Where",
+            "~/card/a.txt",
+            "Modified",
+            "Permissions",
+            "Owner",
+        ] {
+            assert!(
+                seen.contains(&expected.to_owned()),
+                "{expected} in {seen:?}"
+            );
+        }
+        assert!(
+            button_labels(card.upcast_ref()).is_empty(),
+            "nothing to cancel"
+        );
+        assert!(crate::speak::tree::unnamed(card.upcast_ref()).is_empty());
+
+        escape(&card);
+        wait(100);
+        assert!(asked().is_empty(), "Escape closes it");
+        assert!(!win.window.has_css_class("asking"));
+
+        ask();
+        ask();
+        let card = question();
+        let close = all(card.upcast_ref())
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.has_css_class("getinfo-close"))
+            .expect("a close button");
+        close.emit_clicked();
+        wait(100);
+        assert!(asked().is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn what_is_in_the_trash_opens_no_pane() {
+        let (_shared, win) = window_on("binned");
+        let gone = gtk::glib::home_dir().join("gone.txt");
+        std::fs::write(&gone, "x").unwrap();
+        let trash = autark_common::files::home_trash();
+        assert!(trash.starts_with("/tmp"), "{}", trash.display());
+        let item = autark_common::files::trash_item(&gone, "2026-12-30T10:00:00", &trash).unwrap();
+        win.info
+            .show(&[Entry::trashed(&item).expect("in the Trash")]);
+        wait_to_open();
+        assert!(!win.info.root.is_visible());
+        // Asked for by its button, the same.
+        win.info
+            .show_now(&[Entry::trashed(&item).expect("in the Trash")]);
+        wait(100);
+        assert!(!win.info.root.is_visible());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn the_pane_starts_at_the_top_of_the_sheet_beside_the_search_chips() {
+        let (_shared, win) = window_on("beside");
+        win.search.set_text("a.txt");
+        wait(1500);
+        pick(&win, 0);
+        wait_to_open();
+        assert!(win.search_slot.is_mapped() && win.info.root.is_mapped());
+        let top = |widget: &gtk::Widget| {
+            widget
+                .compute_point(&win.sheet, &gtk::graphene::Point::new(0.0, 0.0))
+                .expect("on the sheet")
+        };
+        let pane = win
+            .info
+            .root
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .unwrap();
+        assert_eq!(top(&pane).y(), 0.0);
+        let chips = win.search_slot.upcast_ref::<gtk::Widget>();
+        assert!(top(chips).x() + chips.width() as f32 <= top(&pane).x());
     }
 }

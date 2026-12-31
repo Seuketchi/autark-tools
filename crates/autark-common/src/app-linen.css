@@ -5,3 +5,60 @@ window.autark-app:not(.frost) entry.search:focus-within {
   outline: none;
   box-shadow: 0 0 0 2px @accent_text;
 }
+
+/* A page's picture (`kit::picture`), as app.css draws it. */
+.picture { border-radius: 12px; border: 1px solid @border; }
+.picture-veil { background-color: @veil; }
+
+/* A question over a window (`kit::question`), and the window behind it, as app.css draws them. */
+window.autark-app.question:not(.frost) {
+  background-color: @surface;
+  border-radius: 14px;
+}
+
+window.autark-app.question:not(.frost) .ask-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.autark-app.question:not(.frost) .ask-detail {
+  color: @text2;
+}
+
+window.autark-app.question:not(.frost) button {
+  min-height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.06);
+  background-image: none;
+  box-shadow: none;
+  color: @text;
+}
+
+window.autark-app.question:not(.frost) button.primary {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.autark-app.question:not(.frost) button.destructive-action {
+  background-color: @danger;
+  color: @on_danger;
+  font-weight: 600;
+}
+
+/* The keyboard on a filled button: the ring goes inside, where it shows. */
+window.autark-app.question:not(.frost) button.primary:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+window.autark-app.question:not(.frost) button.destructive-action:focus-visible {
+  outline: 2px solid @on_danger;
+  outline-offset: -4px;
+}
+
+window.autark-app.asking:not(.frost) {
+  filter: brightness(0.7);
+}

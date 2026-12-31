@@ -2325,10 +2325,7 @@ mod tests {
             "[apps]\n\"off.desktop\" = false\n".into(),
         );
         write("card/dev/nvidiactl", String::new());
-        write(
-            "card/usr/share/autark/nvidia/10_nvidia.json",
-            String::new(),
-        );
+        write("card/usr/share/autark/nvidia/10_nvidia.json", String::new());
         for app in ["off", "on"] {
             let mark = dir.join(format!("{app}.env"));
             write(
@@ -2378,7 +2375,8 @@ mod tests {
 
     #[test]
     fn a_program_started_by_name_goes_by_that_apps_switch() {
-        let Some(_) = with_two_switches("a_program_started_by_name_goes_by_that_apps_switch") else {
+        let Some(_) = with_two_switches("a_program_started_by_name_goes_by_that_apps_switch")
+        else {
             return;
         };
         for (name, card) in [("off", Some(false)), ("on", Some(true)), ("nothing", None)] {

@@ -17,8 +17,9 @@ use gtk::prelude::*;
 use crate::menus::Ctx;
 use crate::window::Window;
 use crate::{
-    code, edit, filing, fm1, inbox, info, listing, mount, nav, open, progress, quicklook, recents,
-    search, sidebar, templates, tidy, tidy_report, views,
+    code, dialog, drive_page, edit, filing, fm1, gallery, home, inbox, info, listing, mount, nav,
+    open, page, progress, quicklook, recents, search, search_page, selection, sidebar, templates,
+    tidy, tidy_report, trash_page, views,
 };
 
 pub struct Feature {
@@ -68,6 +69,14 @@ pub const ALL: &[Feature] = &[
     feature!(templates),
     feature!(tidy_report),
     feature!(progress),
+    feature!(page),
+    feature!(dialog),
+    feature!(home),
+    feature!(gallery),
+    feature!(selection),
+    feature!(search_page),
+    feature!(trash_page),
+    feature!(drive_page),
 ];
 
 /// What a window that picks a file has: finding the file and looking at it, and making a folder. Nothing here
@@ -214,6 +223,8 @@ mod tests {
         // FILES-09
         ("view-grid", "views"),
         ("view-list", "views"),
+        // F-14
+        ("view-gallery", "gallery"),
         ("sort-by", "views"),
         ("zoom-in", "views"),
         ("zoom-out", "views"),
@@ -327,6 +338,7 @@ mod tests {
                 "add-favourite",
                 "remove-favourite",
                 "new-window",
+                "view-gallery",
                 "get-info",
                 "toggle-info",
                 "file-to",

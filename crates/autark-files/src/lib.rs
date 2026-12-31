@@ -7,12 +7,16 @@
 
 mod clash;
 mod code;
+mod dialog;
+mod drive_page;
 mod drives;
 mod edit;
 mod entry;
 mod features;
 mod filing;
 mod fm1;
+mod gallery;
+mod home;
 mod icons;
 mod inbox;
 mod info;
@@ -22,11 +26,14 @@ mod mount;
 mod nav;
 mod open;
 mod ops;
+mod page;
 pub mod picker;
 mod progress;
 mod quicklook;
 mod recents;
 mod search;
+mod search_page;
+mod selection;
 mod sidebar;
 mod speak;
 mod state;
@@ -34,6 +41,7 @@ mod templates;
 mod thumbnails;
 mod tidy;
 mod tidy_report;
+mod trash_page;
 mod views;
 pub mod window;
 
@@ -56,8 +64,22 @@ macro_rules! sheets {
 }
 sheets!(
     "files.css",
+    "css/sidebar.css",
+    "css/views.css",
+    "css/info.css",
+    "css/selection.css",
+    "css/dialog.css",
     "css/quicklook.css",
     "css/progress.css",
+    "css/clash.css",
+    "css/home.css",
+    "css/recents.css",
+    "css/gallery.css",
+    "css/search.css",
+    "css/inbox.css",
+    "css/trash.css",
+    "css/drive.css",
+    "css/tidy.css",
     "css/picker.css"
 );
 

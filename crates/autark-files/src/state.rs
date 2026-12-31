@@ -16,6 +16,8 @@ pub struct State {
     /// Folders in the sidebar, `~/` for the home folder.
     pub favourites: Vec<String>,
     pub list_view: bool,
+    /// Whether folders open in the gallery; it then wins over `list_view`.
+    pub gallery_view: bool,
     pub show_hidden: bool,
     pub sort_by: Sort,
     pub sort_descending: bool,
@@ -44,6 +46,7 @@ impl Default for State {
         Self {
             favourites: vec!["~".to_owned()],
             list_view: false,
+            gallery_view: false,
             show_hidden: false,
             sort_by: Sort::Name,
             sort_descending: false,
@@ -369,6 +372,17 @@ mod tests {
         assert_eq!(back.icon_size, 96);
         assert_eq!(back.start, "~/Documents");
         assert_eq!(back.sidebar_collapsed, ["Code"]);
+    }
+
+    #[test]
+    fn a_file_written_before_the_gallery_loads_and_the_choice_is_kept() {
+        let home = Home::new("gallery");
+        home.write_state("list_view = true\nshow_hidden = true\n");
+        let mut state = home.load();
+        assert!(state.list_view && state.show_hidden && !state.gallery_view);
+        state.gallery_view = true;
+        state.save_to(&home.state_file());
+        assert!(home.load().gallery_view);
     }
 
     #[test]

@@ -1,0 +1,73 @@
+/* Recents (recents.rs). Linen rules first, each with :not(.frost). */
+
+window:not(.frost) .recents-days .day {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Today's files on the picture. */
+window:not(.frost) .today-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+window:not(.frost) .today-file {
+  border-radius: 8px;
+  color: @text;
+}
+
+window:not(.frost) .today-file.selected {
+  background: @accent_soft;
+  box-shadow: inset 0 0 0 2px @accent;
+}
+
+window:not(.frost) .today-name {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window:not(.frost) .today-when {
+  font-size: 11px;
+}
+
+window:not(.frost) .recents-days flowboxchild {
+  padding: 0;
+  background: none;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost .recents-days .day {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Today's files on the picture. */
+window.files.frost .today-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+window.files.frost .today-file {
+  border-radius: 8px;
+  color: @text;
+}
+
+window.files.frost .today-file.selected {
+  background: @accent_soft;
+  box-shadow: inset 0 0 0 2px @accent;
+}
+
+window.files.frost .today-name {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files.frost .today-when {
+  font-size: 11px;
+}
+
+window.files.frost .recents-days flowboxchild {
+  padding: 0;
+  background: none;
+}

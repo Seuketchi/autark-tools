@@ -1,0 +1,132 @@
+/* The questions (dialog.rs): New Project, New Code Project, a repo about to be moved. Linen rules first, each with
+   :not(.frost). */
+
+/* The window behind a question, as the design's 30 % veil over it. */
+window.files.asking:not(.frost) {
+  filter: brightness(0.7);
+}
+
+window.files-dialog:not(.frost) {
+  background-color: @surface;
+  border-radius: 14px;
+}
+
+window.files-dialog:not(.frost) .ask-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.files-dialog:not(.frost) .ask-detail {
+  color: @text2;
+}
+
+window.files-dialog:not(.frost) .ask-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files-dialog:not(.frost) entry {
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.06);
+  color: @text;
+  border: none;
+  outline: none;
+  box-shadow: none;
+}
+
+window.files-dialog:not(.frost) entry:focus-within {
+  box-shadow: 0 0 0 2px @accent;
+}
+
+window.files-dialog:not(.frost) entry.bad {
+  box-shadow: 0 0 0 2px @danger;
+}
+
+window.files-dialog:not(.frost) .ask-problem {
+  color: @danger;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files-dialog:not(.frost) button {
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.06);
+}
+
+window.files-dialog:not(.frost) button:disabled {
+  opacity: 0.45;
+}
+
+window.files-dialog:not(.frost) button.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+/* Off: a plain button, faded, whatever it does when on. */
+window.files-dialog:not(.frost) button.suggested-action:disabled {
+  background-color: alpha(@text, 0.06);
+  color: @text;
+}
+
+window.files-dialog:not(.frost) button.destructive-action {
+  background-color: @danger;
+  color: @on_danger;
+  font-weight: 600;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost.asking {
+  filter: brightness(0.7);
+}
+
+window.files.frost.files-dialog {
+  background-color: @surface;
+  border: 1px solid @border;
+  border-radius: 18px;
+}
+
+window.files.frost.files-dialog .ask-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.files.frost.files-dialog .ask-detail {
+  color: @text2;
+}
+
+window.files.frost.files-dialog .ask-label {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files.frost.files-dialog entry {
+  min-height: 32px;
+  padding: 0 10px;
+}
+
+window.files.frost.files-dialog entry.bad {
+  box-shadow: 0 0 0 2px @danger;
+}
+
+window.files.frost.files-dialog .ask-problem {
+  color: @danger;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files.frost.files-dialog button {
+  min-height: 30px;
+  padding: 0 14px;
+}
+
+/* Off: a plain button, faded, whatever it does when on. */
+window.files.frost.files-dialog button.suggested-action:disabled {
+  background-color: @control;
+  color: @text;
+}

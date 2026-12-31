@@ -14,6 +14,7 @@ use crate::entry::Entry;
 use crate::listing;
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
+use crate::speak;
 use crate::state;
 use crate::window::{Mode, Window};
 
@@ -415,18 +416,19 @@ fn pick_terminal(apps: &[Terminal]) -> Option<&Terminal> {
 }
 
 fn terminals() -> Vec<Terminal> {
-    gio::AppInfo::all()
-        .into_iter()
-        .filter_map(|app| {
-            let desktop = app.downcast_ref::<gio_unix::DesktopAppInfo>()?;
-            let categories = desktop.categories().unwrap_or_default();
-            Some(Terminal {
-                id: app.id()?.to_string(),
-                emulator: categories.split(';').any(|name| name == "TerminalEmulator"),
-                program: app.executable(),
-            })
-        })
-        .collect()
+    gio::AppInfo::all().iter().filter_map(terminal_of).collect()
+}
+
+fn terminal_of(app: &gio::AppInfo) -> Option<Terminal> {
+    let desktop = app.downcast_ref::<gio_unix::DesktopAppInfo>()?;
+    // An entry with no Exec line has no program, and asking for it aborts the whole app.
+    app.commandline()?;
+    let categories = desktop.categories().unwrap_or_default();
+    Some(Terminal {
+        id: app.id()?.to_string(),
+        emulator: categories.split(';').any(|name| name == "TerminalEmulator"),
+        program: app.executable(),
+    })
 }
 
 /// The command that opens `terminal` in `folder`, on the graphics card or off it.
@@ -510,7 +512,7 @@ fn open_with_menu(selected: &[Entry]) -> Option<gio::Menu> {
     }
     let content_type = &selected.first()?.content_type;
     let apps = gio::AppInfo::all_for_type(content_type);
-    let menu = gio::Menu::new();
+    let listed = gio::Menu::new();
     for app in apps.iter().filter(|app| {
         selected
             .iter()
@@ -520,15 +522,132 @@ fn open_with_menu(selected: &[Entry]) -> Option<gio::Menu> {
         let Some(id) = app.id() else { continue };
         let item = gio::MenuItem::new(Some(&app.display_name()), None);
         item.set_action_and_target_value(Some("win.open-with"), Some(&id.to_variant()));
-        menu.append_item(&item);
+        // Drawn by `app_rows`, so that the app's icon stands beside its name.
+        item.set_attribute_value("custom", Some(&format!("app:{id}").to_variant()));
+        listed.append_item(&item);
     }
-    menu.append(Some("Other App…"), Some("win.open-other-app"));
+    let menu = gio::Menu::new();
+    if listed.n_items() > 0 {
+        menu.append_section(None, &listed);
+    }
+    menu.append_section(
+        None,
+        &menus::section(&[("Other App…", "win.open-other-app")]),
+    );
     Some(menu)
+}
+
+/// Gives `popover` the row of each app in `menu`: GTK's own rows show an icon or a name, not both.
+pub fn app_rows(popover: &gtk::PopoverMenu, menu: &gio::MenuModel) {
+    for n in 0..menu.n_items() {
+        for link in ["section", "submenu"] {
+            if let Some(inner) = menu.item_link(n, link) {
+                app_rows(popover, &inner);
+            }
+        }
+        let text = |name| {
+            menu.item_attribute_value(n, name, None)
+                .and_then(|value| value.get::<String>())
+        };
+        let (Some(slot), Some(label), Some(id)) = (text("custom"), text("label"), text("target"))
+        else {
+            continue;
+        };
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let app = gio::AppInfo::all()
+            .into_iter()
+            .find(|app| app.id().is_some_and(|found| found == id.as_str()));
+        if let Some(icon) = app.and_then(|app| app.icon()) {
+            let image = gtk::Image::from_gicon(&icon);
+            image.set_pixel_size(16);
+            line.append(&image);
+        }
+        line.append(
+            &gtk::Label::builder()
+                .label(&label)
+                .xalign(0.0)
+                .hexpand(true)
+                .build(),
+        );
+        let row = gtk::Button::builder()
+            .child(&line)
+            .action_name("win.open-with")
+            .action_target(&id.to_variant())
+            .build();
+        row.add_css_class("flat");
+        row.add_css_class("open-app");
+        speak::name(&row, &label);
+        let shown = popover.downgrade();
+        row.connect_clicked(move |_| {
+            if let Some(popover) = shown.upgrade() {
+                popover.popdown();
+            }
+        });
+        place(popover.upcast_ref(), &row, &slot);
+    }
+}
+
+/// Puts `row` in the slot the menu keeps for it. A submenu that opens beside its menu is a popover of its own, and
+/// GTK looks for a slot only in the popover it is given.
+fn place(widget: &gtk::Widget, row: &gtk::Button, slot: &str) -> bool {
+    widget
+        .downcast_ref::<gtk::PopoverMenu>()
+        .is_some_and(|popover| popover.add_child(row, slot))
+        || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+            .any(|child| place(&child, row, slot))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_app_stands_apart_from_the_apps() {
+        let entry = Entry {
+            path: "/tmp/a.txt".into(),
+            name: "a.txt".to_owned(),
+            is_dir: false,
+            size: 1,
+            modified: None,
+            content_type: "text/plain".to_owned(),
+            link: false,
+            broken: false,
+            special: false,
+            hidden: false,
+            trashed: None,
+        };
+        let menu = open_with_menu(&[entry]).expect("a menu");
+        let last = menu
+            .item_link(menu.n_items() - 1, "section")
+            .expect("a section of its own");
+        assert_eq!(last.n_items(), 1);
+        let action = last.item_attribute_value(0, "action", None);
+        assert_eq!(
+            action.and_then(|action| action.get::<String>()).as_deref(),
+            Some("win.open-other-app")
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a display (tests/look/files.sh)"]
+    fn an_app_row_is_drawn_inside_the_open_with_submenu() {
+        gtk::init().expect("a display");
+        let app = gio::MenuItem::new(Some("Viewer"), None);
+        app.set_action_and_target_value(Some("win.open-with"), Some(&"viewer".to_variant()));
+        app.set_attribute_value("custom", Some(&"app:viewer".to_variant()));
+        let apps = gio::Menu::new();
+        apps.append_item(&app);
+        let menu = gio::Menu::new();
+        menu.append_submenu(Some("Open With"), &apps);
+        let popover = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
+        app_rows(&popover, menu.upcast_ref());
+        fn drawn(widget: &gtk::Widget) -> bool {
+            widget.has_css_class("open-app")
+                || std::iter::successors(widget.first_child(), |child| child.next_sibling())
+                    .any(|child| drawn(&child))
+        }
+        assert!(drawn(popover.upcast_ref()));
+    }
 
     fn terminal(id: &str, emulator: bool, program: &str) -> Terminal {
         Terminal {
@@ -536,6 +655,17 @@ mod tests {
             emulator,
             program: PathBuf::from(program),
         }
+    }
+
+    /// QEMU's entry, as Arch ships it, has no Exec line, and GLib lists it all the same.
+    #[test]
+    fn an_app_with_no_exec_line_is_no_terminal_and_does_not_stop_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("org.example.NoExec.desktop");
+        let entry = "[Desktop Entry]\nType=Application\nName=No Exec\nNoDisplay=true\n";
+        std::fs::write(&path, entry).unwrap();
+        let app = gio_unix::DesktopAppInfo::from_filename(&path).expect("GLib takes the entry");
+        assert!(terminal_of(app.upcast_ref()).is_none());
     }
 
     #[test]

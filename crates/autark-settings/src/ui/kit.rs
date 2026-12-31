@@ -5,64 +5,16 @@
 // The shared kit comes before the pages that use it.
 #![allow(dead_code)]
 
-use autark_common::theme::{self, Palette};
+use autark_common::kit::sign;
+pub use autark_common::kit::tile;
 use gtk::prelude::*;
 
 use super::{describe, name, name_for_row, row_label, slider, wrapping};
-use crate::icon;
 
 /// The signs the kit draws itself, on 24 units.
 const BACK: &str = "M14.5 6.5L9 12L14.5 17.5";
 const NEXT: &str = "M9.5 6.5L15 12L9.5 17.5";
 const WARNING: &str = "M12 4L21 19.5L3 19.5ZM12 10L12 14.3M12 16.8L12.01 16.8";
-
-/// A sign by itself, in one of the palette's colours. A screen reader passes it by.
-fn sign(glyph: &'static str, size: i32, colour: fn(&Palette) -> &str) -> gtk::DrawingArea {
-    let area = drawing(size);
-    area.set_draw_func(move |_, cr, width, _| {
-        theme::set_source(cr, colour(&theme::look().palette), 1.0);
-        icon::stroke(cr, glyph, f64::from(width));
-    });
-    area
-}
-
-fn drawing(size: i32) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::builder()
-        .content_width(size)
-        .content_height(size)
-        // Never stretched by what holds it: a sign is drawn as wide as it is given.
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .accessible_role(gtk::AccessibleRole::Presentation)
-        .build();
-    theme::redraw_on_change(&area);
-    area
-}
-
-/// The rounded square a pane or an app stands in, 32 px in a row or 20 in a small one: `colour` (one of the `sys_*`)
-/// with a white sign, a path on 24 units.
-pub fn tile(size: i32, colour: fn(&Palette) -> &str, glyph: &'static str) -> gtk::DrawingArea {
-    let area = drawing(size);
-    area.set_draw_func(move |_, cr, width, _| {
-        let size = f64::from(width);
-        let radius = size / 4.0;
-        let quarter = std::f64::consts::FRAC_PI_2;
-        cr.new_path();
-        cr.arc(size - radius, radius, radius, -quarter, 0.0);
-        cr.arc(size - radius, size - radius, radius, 0.0, quarter);
-        cr.arc(radius, size - radius, radius, quarter, 2.0 * quarter);
-        cr.arc(radius, radius, radius, 2.0 * quarter, 3.0 * quarter);
-        cr.close_path();
-        let look = theme::look();
-        theme::set_source(cr, colour(&look.palette), 1.0);
-        let _ = cr.fill();
-        let inner = (size * 0.625).round();
-        cr.translate((size - inner) / 2.0, (size - inner) / 2.0);
-        theme::set_source(cr, &look.palette.knob, 1.0);
-        icon::stroke(cr, glyph, inner);
-    });
-    area
-}
 
 /// A row with a sign before it (a tile, or an app's icon), its words, and what stands at the end. It is 44 px, and
 /// taller with a note.
@@ -195,6 +147,7 @@ mod tests {
 
     use super::super::tests::{settle, shown, tree};
     use super::*;
+    use autark_common::theme;
 
     fn words(widget: &impl IsA<gtk::Widget>) -> Vec<String> {
         let mut found = Vec::new();

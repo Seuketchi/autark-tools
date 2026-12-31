@@ -345,7 +345,9 @@ mod tests {
                 .filter(|(_, (selector, _))| selector.split(',').any(|part| part.trim() == wanted))
                 .map(|(at, (_, body))| (at, body.as_str()))
                 .collect();
-            let (at, _) = *found.last().unwrap_or_else(|| panic!("no rule for {wanted}"));
+            let (at, _) = *found
+                .last()
+                .unwrap_or_else(|| panic!("no rule for {wanted}"));
             let bodies: Vec<&str> = found.iter().map(|(_, body)| *body).collect();
             (at, bodies.join("\n"))
         };
@@ -359,7 +361,10 @@ mod tests {
         const RING: [&str; 2] = ["outline: 2px solid @on_danger;", "outline-offset: -4px;"];
 
         // Delete and the like keep red words on the button's own fill.
-        for words in ["window.autark-app button.destructive", "popover button.destructive"] {
+        for words in [
+            "window.autark-app button.destructive",
+            "popover button.destructive",
+        ] {
             assert_eq!(listing(words).1, "color: @danger;", "{words}");
         }
         let confirm = "window.autark-app button.destructive-action";

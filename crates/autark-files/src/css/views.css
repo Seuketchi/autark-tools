@@ -1,0 +1,620 @@
+/* The icon and list views, the empty views and the status bar (views.rs, listing.rs, page.rs). Linen rules first, each with :not(.frost). */
+
+/* Views */
+window:not(.frost) .views scrolledwindow,
+window:not(.frost) gridview.icons,
+window:not(.frost) columnview.rows,
+window:not(.frost) columnview.rows listview {
+  background: none;
+  color: @text;
+}
+
+/* Six tiles 154 apart in the design's window, the first 20 in from the sheet's edge. */
+window:not(.frost) gridview.icons {
+  padding: 20px 31px 20px 17px;
+}
+
+window:not(.frost) gridview.icons > child {
+  margin: 0 3px 4px;
+  padding: 0;
+  border-radius: 10px;
+  background: none;
+}
+
+/* A tile: in the icon view, or by itself on a page (`.loose`). */
+window:not(.frost) .tile {
+  /* The themes give a grid item's box a margin and spacing of its own, which would push the rows apart. */
+  margin: 0;
+  border-spacing: 0;
+  padding: 8px 4px 0;
+  border-radius: 10px;
+}
+
+window:not(.frost) gridview.icons > child:selected,
+window:not(.frost) .tile.loose.selected {
+  background-color: @accent_soft;
+  box-shadow: inset 0 0 0 2px @accent;
+}
+
+window:not(.frost) .tile .name {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+window:not(.frost) gridview.icons > child:selected .name,
+window:not(.frost) .tile.loose.selected .name {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 500;
+}
+
+/* Something in the themes pads plain boxes inside grid items; the icon holders stay tight. */
+window:not(.frost) .tile box {
+  padding: 0;
+  margin: 0;
+  border: none;
+  min-height: 0;
+}
+
+window:not(.frost) .badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: @accent;
+  color: @on_accent;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+/* The list */
+window:not(.frost) columnview.rows {
+  padding: 20px 20px 0;
+  font-size: 13px;
+}
+
+window:not(.frost) columnview.rows > header {
+  margin-bottom: 2px;
+  padding-bottom: 1px;
+  box-shadow: inset 0 -1px alpha(@text, 0.1);
+}
+
+window:not(.frost) columnview.rows > header > button {
+  min-height: 28px;
+  padding: 0 12px 0 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 400;
+  color: @text2;
+}
+
+window:not(.frost) columnview.rows > header > button:first-child {
+  padding-left: 12px;
+}
+
+window:not(.frost) columnview.rows > header > button.sorted {
+  color: @text;
+  font-weight: 600;
+}
+
+/* Only the column sorted by wears an arrow. */
+window:not(.frost) columnview.rows > header > button sort-indicator {
+  min-width: 12px;
+  min-height: 12px;
+  margin-left: 4px;
+  -gtk-icon-size: 12px;
+  -gtk-icon-source: none;
+}
+
+window:not(.frost) columnview.rows > header > button sort-indicator.ascending {
+  -gtk-icon-source: -gtk-icontheme("pan-up-symbolic");
+}
+
+window:not(.frost) columnview.rows > header > button sort-indicator.descending {
+  -gtk-icon-source: -gtk-icontheme("pan-down-symbolic");
+}
+
+window:not(.frost) columnview.rows listview > row {
+  min-height: 36px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  background: none;
+}
+
+window:not(.frost) columnview.rows listview > row:selected {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window:not(.frost) columnview.rows listview > row > cell {
+  padding: 0 12px 0 0;
+}
+
+window:not(.frost) columnview.rows listview > row > cell:first-child {
+  padding-left: 12px;
+}
+
+window:not(.frost) columnview.rows .sub {
+  color: @text2;
+  font-weight: 400;
+}
+
+window:not(.frost) columnview.rows listview > row:selected .sub {
+  color: @on_accent;
+}
+
+/* What an empty view says */
+window:not(.frost) .empty-state .empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: @heading;
+}
+
+window:not(.frost) .empty-state .empty-hint {
+  font-size: 13px;
+  color: @text2;
+}
+
+window:not(.frost) .empty-state button.empty-action {
+  min-height: 30px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 6px;
+  background: @control;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: @text;
+}
+
+window:not(.frost) .empty-state button.empty-action:hover {
+  background: @control_hover;
+}
+
+/* The shapes of what is coming, where the tiles will be. */
+window:not(.frost) .empty-state flowbox.skeletons {
+  padding: 20px 17px;
+}
+
+window:not(.frost) .empty-state flowbox.skeletons > flowboxchild {
+  padding: 0;
+}
+
+/* Status bar */
+window:not(.frost) .status-bar {
+  min-height: 30px;
+  border-top: 1px solid alpha(@text, 0.06);
+}
+
+window:not(.frost) .status-bar {
+  padding: 0 12px;
+}
+
+window:not(.frost) .status {
+  font-size: 12px;
+  color: @text;
+}
+
+window:not(.frost) button.undo {
+  min-height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window:not(.frost) button.undo:hover {
+  background: @control_hover;
+}
+
+window:not(.frost) .icon-size scale {
+  min-width: 96px;
+  min-height: 14px;
+  padding: 0;
+}
+
+window:not(.frost) .icon-size scale trough {
+  min-height: 4px;
+  border: none;
+  border-radius: 2px;
+  background-color: @track;
+}
+
+window:not(.frost) .icon-size scale trough highlight {
+  min-height: 4px;
+  margin: 0;
+  border: none;
+  border-radius: 2px;
+  background-color: @accent;
+}
+
+window:not(.frost) .icon-size scale slider {
+  min-width: 12px;
+  min-height: 12px;
+  margin: -4px 0;
+  border: none;
+  border-radius: 6px;
+  background-color: @knob;
+  box-shadow: 0 1px 3px @shadow;
+}
+
+/* Icons and motion (FILES-09): the folders take the accent, as the sidebar's glyphs do; the rows ease over the motion
+   tokens (150 ms, off with reduce_motion because GTK then runs no transitions); a folder that would take a drop is
+   outlined. Nothing here runs at rest. */
+window:not(.frost) .folder-icon {
+  color: @accent;
+}
+
+/* On a selected row the folder would vanish into the accent, so it turns light. */
+window:not(.frost) columnview.rows listview > row:selected .folder-icon {
+  color: @on_accent;
+}
+
+window:not(.frost) .branch-mark {
+  color: @text3;
+}
+
+window:not(.frost) gridview.icons > child,
+window:not(.frost) columnview.rows listview > row {
+  transition: background-color var(--dur-fast) var(--ease), outline-color var(--dur-fast) var(--ease);
+}
+
+window:not(.frost) columnview.rows listview > row:hover:not(:selected) {
+  background-color: alpha(@text, 0.05);
+}
+
+window:not(.frost) gridview.icons > child.drop-target,
+window:not(.frost) columnview.rows listview > row.drop-target,
+window:not(.frost) .tile.loose.drop-target {
+  background-color: alpha(@accent, 0.16);
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+window:not(.frost) columnview.rows .num {
+  font-feature-settings: "tnum";
+}
+
+/* Inline rename: the name becomes a field in its place. */
+window:not(.frost) entry.rename {
+  min-height: 20px;
+  margin: 0 2px;
+  padding: 0 6px;
+  border: 2px solid @accent;
+  border-radius: 6px;
+  background-color: @surface;
+  box-shadow: none;
+  outline: none;
+  color: @text;
+  font-size: 12px;
+}
+
+window:not(.frost) entry.rename selection {
+  background-color: @accent_soft;
+  color: @text;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.files.frost columnview.rows listview > row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+/* Views */
+window.files.frost .views scrolledwindow,
+window.files.frost gridview.icons,
+window.files.frost columnview.rows,
+window.files.frost columnview.rows listview {
+  background: none;
+  color: @text;
+}
+
+/* Six tiles 154 apart in the design's window, the first 20 in from the sheet's edge. */
+window.files.frost gridview.icons {
+  padding: 20px 31px 20px 17px;
+}
+
+window.files.frost gridview.icons > child {
+  margin: 0 3px 4px;
+  padding: 0;
+  border-radius: 10px;
+  background: none;
+}
+
+/* A tile: in the icon view, or by itself on a page (`.loose`). */
+window.files.frost .tile {
+  /* The themes give a grid item's box a margin and spacing of its own, which would push the rows apart. */
+  margin: 0;
+  border-spacing: 0;
+  padding: 8px 4px 0;
+  border-radius: 10px;
+}
+
+window.files.frost gridview.icons > child:selected,
+window.files.frost .tile.loose.selected {
+  background-color: @accent_soft;
+  box-shadow: inset 0 0 0 2px @accent;
+}
+
+window.files.frost .tile .name {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+window.files.frost gridview.icons > child:selected .name,
+window.files.frost .tile.loose.selected .name {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 500;
+}
+
+/* Something in the themes pads plain boxes inside grid items; the icon holders stay tight. */
+window.files.frost .tile box {
+  padding: 0;
+  margin: 0;
+  border: none;
+  min-height: 0;
+}
+
+window.files.frost .badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: @accent;
+  color: @on_accent;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+/* The list */
+window.files.frost columnview.rows {
+  padding: 20px 20px 0;
+  font-size: 13px;
+}
+
+window.files.frost columnview.rows > header {
+  margin-bottom: 2px;
+  padding-bottom: 1px;
+  box-shadow: inset 0 -1px alpha(@text, 0.1);
+}
+
+window.files.frost columnview.rows > header > button {
+  min-height: 28px;
+  padding: 0 12px 0 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  font-size: 12px;
+  font-weight: 400;
+  color: @text2;
+}
+
+window.files.frost columnview.rows > header > button:first-child {
+  padding-left: 12px;
+}
+
+window.files.frost columnview.rows > header > button.sorted {
+  color: @text;
+  font-weight: 600;
+}
+
+/* Only the column sorted by wears an arrow. */
+window.files.frost columnview.rows > header > button sort-indicator {
+  min-width: 12px;
+  min-height: 12px;
+  margin-left: 4px;
+  -gtk-icon-size: 12px;
+  -gtk-icon-source: none;
+}
+
+window.files.frost columnview.rows > header > button sort-indicator.ascending {
+  -gtk-icon-source: -gtk-icontheme("pan-up-symbolic");
+}
+
+window.files.frost columnview.rows > header > button sort-indicator.descending {
+  -gtk-icon-source: -gtk-icontheme("pan-down-symbolic");
+}
+
+window.files.frost columnview.rows listview > row {
+  min-height: 36px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  background: none;
+}
+
+window.files.frost columnview.rows listview > row:selected {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.files.frost columnview.rows listview > row > cell {
+  padding: 0 12px 0 0;
+}
+
+window.files.frost columnview.rows listview > row > cell:first-child {
+  padding-left: 12px;
+}
+
+window.files.frost columnview.rows .sub {
+  color: @text2;
+  font-weight: 400;
+}
+
+window.files.frost columnview.rows listview > row:selected .sub {
+  color: @on_accent;
+}
+
+/* What an empty view says */
+window.files.frost .empty-state .empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.files.frost .empty-state .empty-hint {
+  font-size: 13px;
+  color: @text2;
+}
+
+window.files.frost .empty-state button.empty-action {
+  min-height: 30px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 6px;
+  background: @control;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: @text;
+}
+
+window.files.frost .empty-state button.empty-action:hover {
+  background: @control_hover;
+}
+
+/* The shapes of what is coming, where the tiles will be. */
+window.files.frost .empty-state flowbox.skeletons {
+  padding: 20px 17px;
+}
+
+window.files.frost .empty-state flowbox.skeletons > flowboxchild {
+  padding: 0;
+}
+
+/* Status bar */
+window.files.frost .status-bar {
+  min-height: 30px;
+  background-color: @surface;
+  box-shadow: inset 0 1px alpha(@text, 0.08);
+}
+
+window.files.frost .status-bar {
+  padding: 0 12px;
+}
+
+window.files.frost .status {
+  font-size: 12px;
+  color: @text;
+}
+
+window.files.frost button.undo {
+  min-height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.files.frost button.undo:hover {
+  background: @control_hover;
+}
+
+window.files.frost .icon-size scale {
+  min-width: 96px;
+  min-height: 14px;
+  padding: 0;
+}
+
+window.files.frost .icon-size scale trough {
+  min-height: 4px;
+  border: none;
+  border-radius: 2px;
+  background-color: @track;
+}
+
+window.files.frost .icon-size scale trough highlight {
+  min-height: 4px;
+  margin: 0;
+  border: none;
+  border-radius: 2px;
+  background-color: @accent;
+}
+
+window.files.frost .icon-size scale slider {
+  min-width: 12px;
+  min-height: 12px;
+  margin: -4px 0;
+  border: none;
+  border-radius: 6px;
+  background-color: @knob;
+  box-shadow: 0 1px 3px @shadow;
+}
+
+/* Icons and motion (FILES-09): the folders take the accent, as the sidebar's glyphs do; the rows ease over the motion
+   tokens (150 ms, off with reduce_motion because GTK then runs no transitions); a folder that would take a drop is
+   outlined. Nothing here runs at rest. */
+window.files.frost .folder-icon {
+  color: @accent;
+}
+
+/* On a selected row the folder would vanish into the accent, so it turns light. */
+window.files.frost columnview.rows listview > row:selected .folder-icon {
+  color: @on_accent;
+}
+
+window.files.frost .branch-mark {
+  color: @text3;
+}
+
+window.files.frost gridview.icons > child,
+window.files.frost columnview.rows listview > row {
+  transition: background-color var(--dur-fast) var(--ease), outline-color var(--dur-fast) var(--ease);
+}
+
+window.files.frost columnview.rows listview > row:hover:not(:selected) {
+  background-color: @control;
+}
+
+window.files.frost gridview.icons > child.drop-target,
+window.files.frost columnview.rows listview > row.drop-target,
+window.files.frost .tile.loose.drop-target {
+  background-color: alpha(@accent, 0.16);
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+window.files.frost columnview.rows .num {
+  font-feature-settings: "tnum";
+}
+
+/* Inline rename: the name becomes a field in its place. */
+window.files.frost entry.rename {
+  min-height: 20px;
+  margin: 0 2px;
+  padding: 0 6px;
+  border: 2px solid @accent;
+  border-radius: 6px;
+  background-color: @surface;
+  box-shadow: none;
+  outline: none;
+  color: @text;
+  font-size: 12px;
+}
+
+window.files.frost entry.rename selection {
+  background-color: @accent_soft;
+  color: @text;
+}
+
+window.files.frost.app-pane .status-bar {
+  background: none;
+  box-shadow: none;
+}

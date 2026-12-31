@@ -1,55 +1,156 @@
-/* The progress strip: FILES-08. Linen rules first, each with :not(.frost). */
+/* The card of a copy or move (progress.rs): FILES-08. Linen rules first, each with :not(.frost). */
 
-window:not(.frost) .progress-strip {
-  min-width: 360px;
+/* The card comes up from below and the mark springs: they start as `.entering` says and go from there. */
+window.files:not(.frost) .copy-card.arriving {
+  transition: transform 220ms ease-out, opacity 220ms ease-out;
 }
 
-window:not(.frost) .progress-strip label {
+window.files:not(.frost) .copy-card.arriving.entering {
+  transform: translateY(12px);
+  opacity: 0;
+}
+
+window.files:not(.frost) .copy-card .springs {
+  transition: transform 240ms cubic-bezier(0.3, 1.5, 0.6, 1), opacity 240ms ease-out;
+}
+
+window.files:not(.frost) .copy-card .springs.entering {
+  transform: scale(0.4);
+  opacity: 0;
+}
+
+window.files:not(.frost) .copy-card {
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid alpha(@text, 0.1);
+  background-color: @surface;
+  box-shadow: 0 8px 28px alpha(black, 0.18);
+}
+
+window.files:not(.frost) .copy-name {
   font-size: 12px;
-  color: @text3;
+  font-weight: 500;
 }
 
-window:not(.frost) .progress-strip progressbar {
-  min-width: 140px;
+window.files:not(.frost) .copy-says {
+  font-weight: 500;
 }
 
-window:not(.frost) .progress-strip button.cancel {
-  padding: 0 8px;
+window.files:not(.frost) .copy-more {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.files:not(.frost) .copy-card progressbar trough,
+window.files:not(.frost) .copy-card progressbar progress {
+  min-width: 0;
+  min-height: 6px;
+  margin: 0;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  border-radius: 3px;
+}
+
+window.files:not(.frost) .copy-card progressbar trough {
+  background-color: alpha(@text, 0.14);
+}
+
+window.files:not(.frost) .copy-card progressbar progress {
+  background-color: @accent;
+}
+
+window.files:not(.frost) .copy-card progressbar.failed progress {
+  background-color: @danger;
+}
+
+window.files:not(.frost) .copy-card button {
+  min-height: 30px;
+  padding: 0 12px;
   border-radius: 6px;
-  color: @accent_text;
-  font-size: 12px;
-  font-weight: 600;
+  background-color: alpha(@text, 0.06);
+  font-weight: 500;
 }
 
-window:not(.frost) .progress-strip button.cancel:hover {
-  background-color: alpha(@accent, 0.1);
+window.files:not(.frost) .copy-card button:disabled {
+  opacity: 0.45;
 }
 
 /* Frost: every rule starts with window.files.frost. */
 
-window.files.frost .progress-strip {
-  min-width: 360px;
+window.files.frost .copy-card.arriving {
+  transition: transform 220ms ease-out, opacity 220ms ease-out;
 }
 
-window.files.frost .progress-strip label {
-  font-size: 11px;
-  color: @text3;
+window.files.frost .copy-card.arriving.entering {
+  transform: translateY(12px);
+  opacity: 0;
 }
 
-window.files.frost .progress-strip progressbar {
-  min-width: 140px;
+window.files.frost .copy-card .springs {
+  transition: transform 240ms cubic-bezier(0.3, 1.5, 0.6, 1), opacity 240ms ease-out;
 }
 
-window.files.frost .progress-strip button.cancel {
-  min-height: 22px;
-  padding: 0 var(--space-2);
-  background: none;
-  color: @accent_text;
-  font-size: 11px;
-  font-weight: 600;
+window.files.frost .copy-card .springs.entering {
+  transform: scale(0.4);
+  opacity: 0;
 }
 
-window.files.frost .progress-strip button.cancel:hover {
-  background-color: @control;
+
+window.files.frost .copy-card {
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid @glass_line;
+  background-color: @raised;
+  box-shadow: inset 0 0 0 1px @glass_edge, var(--shadow-panel);
+}
+
+window.files.frost .copy-name {
+  font-size: 12px;
+  font-weight: 500;
   color: @text;
+}
+
+window.files.frost .copy-says {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.files.frost .copy-more {
+  font-size: 11px;
+  color: @text;
+}
+
+window.files.frost .copy-card progressbar trough,
+window.files.frost .copy-card progressbar progress {
+  min-width: 0;
+  min-height: 6px;
+  margin: 0;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  border-radius: 3px;
+}
+
+window.files.frost .copy-card progressbar trough {
+  background-color: alpha(@text, 0.14);
+}
+
+window.files.frost .copy-card progressbar progress {
+  background-color: @accent;
+}
+
+window.files.frost .copy-card progressbar.failed progress {
+  background-color: @danger;
+}
+
+window.files.frost .copy-card button {
+  min-height: 30px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: @control;
+}
+
+window.files.frost .copy-card button:disabled {
+  opacity: 0.45;
 }

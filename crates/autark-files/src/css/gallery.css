@@ -1,0 +1,74 @@
+/* The gallery view (gallery.rs): the design's picture ground (kit's .picture) with the file on it, and the strip
+   under it. Linen rules first, each with :not(.frost). */
+
+window:not(.frost) .gallery-picture {
+  border-radius: 4px;
+  box-shadow: 0 2px 10px alpha(black, 0.14);
+}
+
+window:not(.frost) .gallery button.gallery-arrow {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 18px;
+  background: @surface;
+  color: @text;
+  box-shadow: 0 2px 8px @shadow;
+}
+
+window:not(.frost) listview.gallery-strip {
+  background: none;
+}
+
+window:not(.frost) listview.gallery-strip > row {
+  padding: 5px;
+  background: none;
+}
+
+window:not(.frost) listview.gallery-strip .film-item {
+  border: 2px solid transparent;
+  border-radius: 8px;
+}
+
+window:not(.frost) listview.gallery-strip > row:selected .film-item {
+  border-color: @accent;
+  background: @accent_soft;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost .gallery-picture {
+  border-radius: 4px;
+  box-shadow: 0 2px 10px alpha(black, 0.14);
+}
+
+window.files.frost .gallery button.gallery-arrow {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 18px;
+  background: @surface;
+  color: @text;
+  box-shadow: 0 2px 8px @shadow;
+}
+
+window.files.frost listview.gallery-strip {
+  background: none;
+}
+
+window.files.frost listview.gallery-strip > row {
+  padding: 5px;
+  background: none;
+}
+
+window.files.frost listview.gallery-strip .film-item {
+  border: 2px solid transparent;
+  border-radius: 8px;
+}
+
+window.files.frost listview.gallery-strip > row:selected .film-item {
+  border-color: @accent;
+  background: @accent_soft;
+}
