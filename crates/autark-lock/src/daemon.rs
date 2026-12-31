@@ -47,12 +47,15 @@ struct Pace {
     retry: Duration,
     /// Between tries at the start while another program holds the lock.
     held: Duration,
+    /// How long a try at the start has.
+    start: Duration,
 }
 
 const PACE: Pace = Pace {
     ask: ASK_AGAIN,
     retry: RETRY,
     held: HELD_AGAIN,
+    start: START_WAIT,
 };
 
 #[zbus::proxy(
@@ -500,7 +503,7 @@ async fn run_on<'a>(
         };
         let mut hint = Hint::new(&session);
         let mut retry = Retry::new(pace.retry);
-        let mut start = StartWait::new(pace.held);
+        let mut start = StartWait::new(pace);
         if lost {
             // logind may still have the hint from before.
             hint.told = None;
@@ -624,6 +627,8 @@ async fn not_locked(
 /// anything but a held lock.
 struct StartWait {
     pause: Duration,
+    /// How long each try has.
+    wait: Duration,
     /// Never ready while there is no wait.
     due: Timer,
     /// The tries that failed since the last refused one. None while there is no wait.
@@ -633,9 +638,10 @@ struct StartWait {
 }
 
 impl StartWait {
-    fn new(pause: Duration) -> Self {
+    fn new(pace: Pace) -> Self {
         Self {
-            pause,
+            pause: pace.held,
+            wait: pace.start,
             due: Timer::terminated(),
             failures: None,
             refused: false,
@@ -656,7 +662,7 @@ impl StartWait {
     /// that the lock is held.
     async fn attempt(&mut self, hint: &mut Hint<'_>, screen: &mut Screen) -> Option<Locking> {
         screen.hush(self.refused);
-        let locking = hint.lock(screen, START_WAIT).await;
+        let locking = hint.lock(screen, self.wait).await;
         screen.hush(false);
         self.refused = locking == Locking::Held;
         match (locking, self.failures) {
@@ -1424,6 +1430,7 @@ pub mod tests {
         ask: Duration::from_millis(100),
         retry: Duration::from_millis(100),
         held: Duration::from_millis(100),
+        start: START_WAIT,
     };
 
     #[test]
@@ -1667,6 +1674,31 @@ pub mod tests {
                 hushed(&err)[..11],
                 [no, yes, yes, no, no, no, yes, yes, no, no, no]
             );
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn a_slow_try_that_ends_while_waiting_leaves_the_next_to_the_wait() {
+        let (script, runs, err) = numbered(
+            "slow",
+            "[ $n -eq 2 ] && { sleep 0.5; exit 1; }; echo held; exit 1",
+        );
+        // The second try has long given up on its lock screen when that ends.
+        let pace = Pace {
+            start: Duration::from_millis(200),
+            held: Duration::from_secs(2),
+            ..SOON
+        };
+        let ended = with_daemon_at(pace, &script, Silent::Nothing, async |logind, _| {
+            until("the second try", || count(&runs) == 2).await;
+            // It has ended by now, and the next try is not due.
+            gtk::glib::timeout_future(Duration::from_millis(1300)).await;
+            assert_eq!(count(&runs), 2);
+            until("the next try", || count(&runs) == 3).await;
+            assert_eq!(terminated(logind), 0);
         });
         assert!(ended.is_none(), "{ended:?}");
         std::fs::remove_file(&runs).unwrap();
