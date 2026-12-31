@@ -1,4 +1,4 @@
-//! Do Not Disturb is the notification daemon's Focus: `org.autark.Notifications1` has it as a property and a setter.
+//! Focus is the notification daemon's: `org.autark.Notifications1` has it as a property and a setter.
 //! Read when the panel opens; the daemon says nothing when it changes, so it is not watched.
 
 #[zbus::proxy(

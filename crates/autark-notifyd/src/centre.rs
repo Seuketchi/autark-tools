@@ -536,12 +536,7 @@ fn quick_settings(daemon: Weak<Daemon>, active: bool) -> (gtk::Box, gtk::ToggleB
     }
     focus.connect_toggled(move |focus| {
         let on = focus.is_active();
-        state.set_label(match (on, frost) {
-            (false, _) => "Off",
-            // The tile is narrow.
-            (true, true) => "On",
-            (true, false) => "Do not disturb",
-        });
+        state.set_label(if on { "On" } else { "Off" });
         if let Some(daemon) = daemon.upgrade()
             && daemon
                 .do_not_disturb

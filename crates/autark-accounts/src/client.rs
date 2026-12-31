@@ -26,7 +26,8 @@ pub trait Accounts {
     /// leave it empty for a manor that asks for none.
     fn add_manor(&self, address: &str, token: &str) -> zbus::Result<String>;
 
-    /// An account was added, removed or signed in again. It says nothing about which: ask `list`.
+    /// An account was added, removed or signed in again, or its sign-in ran out (`sign_in_expired` in `list`). It says
+    /// nothing about which: ask `list`.
     #[zbus(signal)]
     fn accounts_changed(&self) -> zbus::Result<()>;
 

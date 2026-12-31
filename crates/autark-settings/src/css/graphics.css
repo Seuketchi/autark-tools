@@ -1,0 +1,12 @@
+/* The Graphics card page: the two sides of its picture. */
+/* Not a row's name: it counts the apps folded away. */
+.folded-words {
+  font-size: 14px;
+  color: @text;
+}
+
+.side-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: @text;
+}

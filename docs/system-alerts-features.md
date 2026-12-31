@@ -24,7 +24,7 @@ wording or its assets.**
   costs no wakeups.
 - **Temperature.** Every `temperature_check` seconds (60, never less) the hottest processor sensor is read: the `hwmon`
   chips `coretemp`, `k10temp`, `zenpower`, `cpu_thermal` and `soc_thermal`, or else the thermal zones named for the
-  package, the processor or the SoC. At or over `temperature_celsius` (90) there is one notice, "The processor is running
+  package, the processor or the SoC. At or over `temperature_celsius` (93) there is one notice, "The processor is running
   hot", with the reading. It ends when the reading falls 7 degrees below the limit, so a reading that hovers does not
   repeat the notice. A machine with no such sensor starts no timer at all.
 - **Thresholds**: `~/.config/autark/alerts.toml` (or `/etc/autark/alerts.toml`), read when the service starts:
@@ -34,7 +34,7 @@ wording or its assets.**
   cpu_pressure = 50         # percent of a ten second window that tasks waited (10 to 100)
   cpu_minutes = 2           # for this long without a break (1 to 60)
   temperature = true
-  temperature_celsius = 90  # 50 to 120
+  temperature_celsius = 93  # 50 to 120
   temperature_check = 60    # seconds between looks, 60 to 3600
   ```
 

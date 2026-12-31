@@ -57,7 +57,7 @@ if [ "$1" = --user ]; then
     disable) rm -f "$STUB_LOG/enabled/$3" ;;
     *) exit 0 ;;
   esac
-else exit 0; fi
+else [ "$1" != enable ] || [ -z "${STUB_ENABLE_FAIL:-}" ] || { echo "Failed to enable $2" >&2; exit 1; }; fi
 EOS
 cat > "$S/busctl" << 'EOS'
 #!/bin/bash
@@ -162,6 +162,7 @@ mkrepo() { # dir
   printf '[[entry]]\nid = "x"\n' > "$a/00-example.toml"
   printf '[Unit]\nDescription=Beta\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/autark-beta\n' > "$R/crates/autark-beta/data/autark-beta.service"
   local h=$R/crates/autark-hw-helper/data s=$R/crates/autark-stats/data
+  mkdir -p "$h/boot"; cp "$ROOT"/crates/autark-hw-helper/data/boot/autark-hw-helper-revert.service "$h/boot/"
   printf '[Unit]\nDescription=hw helper\n[Service]\nType=dbus\nBusName=org.autark.Hardware1\nExecStart=/usr/libexec/autark-hw-helper\nUser=root\n' > "$h/autark-hw-helper.service"
   printf '[D-BUS Service]\nName=org.autark.Hardware1\nExec=/bin/false\nUser=root\nSystemdService=autark-hw-helper.service\n' > "$h/org.autark.Hardware1.service"
   echo '<busconfig/>' > "$h/org.autark.Hardware1.conf"; echo '<policyconfig/>' > "$h/org.autark.hardware.policy"
@@ -242,6 +243,21 @@ lacks "dry-run: netpolicy unit is not planned for the user" "$out" "autark-netpo
 lacks "dry-run: configs are not planned" "$out" "00-example.toml"
 has "dry-run: says nothing is enabled" "$out" "enable   nothing (--enable would enable: autark-alpha.service autark-alpha.timer"
 has "dry-run: points at --root" "$out" "./install.sh --root"
+
+# ---- pactl, which the sound balance needs -----------------------------------------------------------------------------------
+newhome pactl
+# Everything this machine has but pactl, and a folder holding a stand-in for it.
+mkdir -p "$TMP/no.pactl" "$TMP/has.pactl"
+ln -s /usr/bin/* "$TMP/no.pactl/" 2> /dev/null; rm -f "$TMP/no.pactl/pactl"
+printf '#!/bin/sh\n' > "$TMP/has.pactl/pactl"; chmod +x "$TMP/has.pactl/pactl"
+for mode in --dry-run ''; do
+  name=${mode:-install}
+  out=$(PATH=$S:$TMP/no.pactl inst $mode); rc=$?
+  check "$name without pactl: still exits 0" 0 "$rc"
+  has "$name without pactl: names it and its packages" "$out" "pactl is not installed (package libpulse, on Debian and Ubuntu pulseaudio-utils)"
+  out=$(PATH=$TMP/has.pactl:$PATH inst $mode)
+  lacks "$name with pactl: says nothing of it" "$out" "pactl is not installed"
+done
 
 # ---- the first install -----------------------------------------------------------------------------------------------------------
 newhome one
@@ -722,6 +738,7 @@ check "root run: exits 0" 0 "$rc"
 if [ "$rc" != 0 ]; then echo "$out" | sed 's/^/     | /' | head -n 30; fi
 for p in usr/libexec/autark-hw-helper usr/libexec/autark-stats-power usr/libexec/autark/autark-settings-helper \
   usr/lib/systemd/system/autark-hw-helper.service usr/lib/systemd/system/autark-stats-power.service \
+  usr/lib/systemd/system/autark-hw-helper-revert.service \
   usr/share/dbus-1/system-services/org.autark.Hardware1.service usr/share/dbus-1/system-services/org.autark.StatsPower1.service \
   usr/share/dbus-1/system.d/org.autark.Hardware1.conf usr/share/dbus-1/system.d/org.autark.StatsPower1.conf \
   usr/share/polkit-1/actions/org.autark.hardware.policy usr/bin/autark-launcher usr/bin/autark-dock usr/bin/autark-notifyd usr/bin/autark-bar \
@@ -798,7 +815,7 @@ RR=$(ls "$RS/backup")
 check "root run: the replaced helper is in the backup" "OLD hw helper" "$(cat "$RS/backup/$RR/files/1")"
 has "root run: daemon-reload and D-Bus reload ran" "$(cat "$STUB_LOG/systemctl.log")" "systemctl daemon-reload"
 has "root run: " "$(cat "$STUB_LOG/systemctl.log")" "systemctl reload dbus.service"
-lacks "root run: nothing enabled or restarted" "$(cat "$STUB_LOG/systemctl.log")" "enable"
+check "root run: the unit that puts holds back at boot is enabled, and nothing else is" "systemctl enable autark-hw-helper-revert.service" "$(grep enable "$STUB_LOG/systemctl.log")"
 lacks "root run: nothing restarted" "$(cat "$STUB_LOG/systemctl.log")" "restart"
 KBD=$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules
 check "root run: the keyboard light's udev rule is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw/data/70-autark-kbd-light.rules)" "$(cat "$KBD" 2> /dev/null)"
@@ -816,8 +833,13 @@ has "list: and that they match" "$out" "ok       /usr/libexec/autark/autark-sett
 has "list: the shell UI in /usr/bin is listed" "$out" "ok       /usr/bin/autark-launcher"
 # the same run again: nothing differs, nothing is backed up
 sleep 1
+: > "$STUB_LOG/systemctl.log"
 out=$(runroot); rc=$?
 check "second root run: exits 0" 0 "$rc"
+has "second root run: the boot unit is enabled again, in case that failed before" "$(cat "$STUB_LOG/systemctl.log")" "systemctl enable autark-hw-helper-revert.service"
+out=$(export STUB_ENABLE_FAIL=1; runroot); rc=$?
+check "root run: an enable that fails does not stop it" 0 "$rc"
+has "root run: and says the boot unit is not on" "$out" "could not enable autark-hw-helper-revert.service"
 has "second root run: files that match are left" "$out" "same     /usr/libexec/autark/autark-settings-helper"
 has "second root run: says nothing differs" "$out" "nothing differs"
 lacks "second root run: no restart line when nothing was swapped" "$out" "log out and back in"
@@ -825,6 +847,7 @@ check "second root run: no new backup folder" 1 "$(ls "$RS/backup" | wc -l)"
 # undo the first run: the helper that was there comes back, the new files go
 sleep 1
 export STUB_VER=8; out=$(runroot); rc=$?
+: > "$STUB_LOG/systemctl.log"
 # over the kept build folder: the tree is dated anew (git archive dates it with the commit, older than the last build)
 check "root run over the kept build folder: exits 0" 0 "$rc"
 check "root run over the kept build folder: installs this build, not the last one" "$(printf '\177ELF autark-settings-helper v8')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
@@ -836,8 +859,11 @@ has "root rollback: names the run" "$out" "rolled back"
 check "root rollback: a run that changed no udev rule leaves udev alone" "" "$(cat "$STUB_LOG/udevadm.log")"
 check "root rollback.sh (newest run): the v7 helper is back" "$(printf '\177ELF autark-settings-helper v7')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
 echo tampered > "$RFS/usr/lib/systemd/system/autark-stats-power.service"
+lacks "root rollback: a unit that was there before the run stays enabled" "$(cat "$STUB_LOG/systemctl.log")" "disable"
 : > "$STUB_LOG/udevadm.log"
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
+has "root rollback: the boot unit that the run added is disabled" "$(cat "$STUB_LOG/systemctl.log")" "systemctl disable autark-hw-helper-revert.service"
+absent "root rollback: and removed" "$RFS/usr/lib/systemd/system/autark-hw-helper-revert.service"
 check "root rollback: with the udev rule gone, udev reads the rules and looks at the hidraw devices again" \
   "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw" "$(cat "$STUB_LOG/udevadm.log")"
 has "root rollback: and says the access already given stays for now" "$out" "lasts until a reboot"
@@ -997,6 +1023,7 @@ for b in autark-hw-helper autark-vpn-helper autark-stats-power autark-settings-h
   lacks "this repo: $b stays out of ~/.local/bin" "$(grep -E '^  (new|replace) ' <<< "$out")" " $b"
 done
 has "this repo: a known binary is planned" "$out" " autark-files"
+has "this repo: the automations daemon is a user unit" "$out" "~/.config/systemd/user/autark-automations.service"
 has "this repo: the font is planned for the user" "$out" "~/.local/share/fonts/autark/Figtree-Variable.ttf"
 has "this repo: its licence is planned too" "$out" "~/.local/share/fonts/autark/OFL.txt"
 lacks "this repo: the font README is not planned" "$out" "fonts/autark/README.md"

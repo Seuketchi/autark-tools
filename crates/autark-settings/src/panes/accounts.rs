@@ -13,21 +13,38 @@ use gtk::glib;
 use gtk::prelude::*;
 use zeroize::Zeroizing;
 
+use super::users;
 use crate::{bus, privileged, ui};
 
 /// Whether the Manor form's Test button is on: it asks autark-manor's `Test`. Off, the form says it can't test.
+mod picture;
+
 const MANOR_CAN_TEST: bool = true;
 
 struct Accounts {
-    /// The session bus, once it is reached; a test hands in a private one.
     connection: RefCell<Option<zbus::Connection>>,
-    list: gtk::Box,
     status: gtk::Label,
-    /// The keyring's row with its Unlock button, shown while it is locked.
-    locked: gtk::Box,
-    waiting: gtk::Label,
-    /// Browser sign-ins not back yet.
-    signing_in: Cell<u32>,
+    picture: picture::Picture,
+    /// What is wrong, each in a card of its own.
+    notices: gtk::Box,
+    list: gtk::Box,
+    /// The list's heading line and the note under it, which make way for the empty card.
+    add: gtk::Button,
+    listed: gtk::Box,
+    empty: gtk::Box,
+    state: RefCell<State>,
+}
+
+/// What the pane was last told.
+#[derive(Default)]
+struct State {
+    /// None until the first read.
+    accounts: Option<Result<Vec<Account>, String>>,
+    locked: bool,
+    /// Browser sign-ins not back yet: the provider and what it is called.
+    waiting: Vec<(&'static str, &'static str)>,
+    /// The last browser sign-in that failed, and why.
+    failed: Option<(&'static str, &'static str, String)>,
 }
 
 pub fn build() -> gtk::Widget {
@@ -36,54 +53,63 @@ pub fn build() -> gtk::Widget {
 
 fn build_on(connection: Option<zbus::Connection>) -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title(
-        "Accounts",
-        Some("Sign in once for Mail, Contacts and the manor. Passwords and tokens are kept in your keyring."),
-    ));
+    column.append(&ui::title("Accounts", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_visible(false);
-    let waiting = ui::note("");
-    waiting.set_visible(false);
-    column.append(&waiting);
-    let locked = ui::group();
-    locked.set_visible(false);
-    column.append(&locked);
+    let pictured = picture::Picture::new();
+    column.append(&pictured.frame);
+    let notices = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    notices.set_visible(false);
+    column.append(&notices);
+
+    let list = ui::group();
+    let listed = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    listed.append(&list);
+    listed.append(&ui::note(SIGN_IN_ONCE));
+    let add = ui::button("Add account…", |_| {});
+    let empty = ui::group();
+    empty.add_css_class("accounts-empty");
+    empty.set_spacing(12);
+    empty.set_visible(false);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    body.append(&listed);
+    body.append(&empty);
+    column.append(&users::headed("Your accounts", &add, &body));
+    column.append(&users::section(&status));
+
     let pane = Rc::new(Accounts {
         connection: RefCell::new(connection),
-        list: ui::group(),
         status: status.clone(),
-        locked: locked.clone(),
-        waiting,
-        signing_in: Cell::new(0),
+        picture: pictured,
+        notices,
+        list,
+        add: add.clone(),
+        listed,
+        empty: empty.clone(),
+        state: RefCell::default(),
     });
-    let unlock = ui::button("Unlock", {
+    let title = gtk::Label::new(Some("No accounts yet."));
+    title.add_css_class("empty-title");
+    empty.append(&title);
+    let why = ui::note(SIGN_IN_ONCE);
+    why.set_xalign(0.5);
+    why.set_justify(gtk::Justification::Center);
+    empty.append(&why);
+    let first = ui::button("Add account…", |_| {});
+    first.add_css_class("suggested");
+    first.set_halign(gtk::Align::Center);
+    empty.append(&first);
+    for add in [add, first] {
+        add.set_widget_name("accounts:add");
         let pane = Rc::downgrade(&pane);
-        move |_| {
-            if let Some(pane) = pane.upgrade() {
-                pane.unlock();
-            }
-        }
-    });
-    unlock.set_widget_name("accounts:unlock");
-    ui::name(&unlock, "Unlock the keyring");
-    locked.append(&ui::row(
-        "The keyring is locked",
-        Some("Apps can't sign in until it is unlocked."),
-        &unlock,
-    ));
-    column.append(&ui::section("Your accounts", None, &pane.list));
-    let add = ui::button("Add account…", {
-        let pane = Rc::downgrade(&pane);
-        move |_| {
+        add.connect_clicked(move |_| {
             if let Some(pane) = pane.upgrade() {
                 pane.choose();
             }
-        }
-    });
-    add.set_widget_name("accounts:add");
-    add.set_halign(gtk::Align::Start);
-    column.append(&add);
+        });
+    }
+    pane.render();
     ui::status_at_top(&column, &status);
     // A change made by another program shows while the pane is open.
     glib::spawn_future_local(follow(Rc::downgrade(&pane)));
@@ -91,6 +117,9 @@ fn build_on(connection: Option<zbus::Connection>) -> gtk::Widget {
     page.connect_map(move |_| pane.refresh());
     page.upcast()
 }
+
+const SIGN_IN_ONCE: &str =
+    "Sign in once for Mail, Contacts and the manor. Passwords and tokens are kept in your keyring.";
 
 /// Reads the pane again once it listens (a change just before that is not missed), and then each time the accounts
 /// service says its accounts changed.
@@ -146,9 +175,10 @@ impl Accounts {
     }
 
     /// A failure, as "<what didn't happen> <why>"; a locked keyring also brings up Unlock.
-    fn failed(&self, what: &str, why: &str) {
+    fn failed(self: &Rc<Self>, what: &str, why: &str) {
         if why == LOCKED {
-            self.locked.set_visible(true);
+            self.state.borrow_mut().locked = true;
+            self.render();
         }
         self.say(Some(&format!("{what} {why}")));
     }
@@ -158,36 +188,147 @@ impl Accounts {
         let pane = self.clone();
         glib::spawn_future_local(async move {
             let accounts = pane.accounts().await;
-            pane.render(&accounts);
-            let secret =
-                accounts.is_ok_and(|all| all.iter().any(|account| account.auth != Auth::Anonymous));
+            let secret = accounts
+                .as_ref()
+                .is_ok_and(|all| all.iter().any(|account| account.auth != Auth::Anonymous));
+            pane.state.borrow_mut().accounts = Some(accounts);
+            pane.render();
             let locked = match pane.connection().await {
                 Ok(connection) if secret => keyring_locked(&connection).await,
                 _ => Some(false),
             };
             // A keyring that can't be asked leaves what a failed call last showed.
-            if let Some(locked) = locked {
-                pane.locked.set_visible(locked);
+            if let Some(locked) = locked
+                && pane.state.borrow().locked != locked
+            {
+                pane.state.borrow_mut().locked = locked;
+                pane.render();
             }
         });
     }
 
-    fn render(self: &Rc<Self>, accounts: &Result<Vec<Account>, String>) {
-        ui::rebuild_keeping_focus(&[&self.list], || {
+    /// Draws the picture, the notices and the list from what the pane was last told.
+    fn render(self: &Rc<Self>) {
+        let state = self.state.borrow();
+        let none = Vec::new();
+        let accounts = match &state.accounts {
+            Some(Ok(accounts)) => accounts,
+            _ => &none,
+        };
+        let failed = state
+            .failed
+            .as_ref()
+            .map(|&(provider, label, _)| (provider, label));
+        self.picture.show(
+            picture::nodes(accounts, &state.waiting, failed),
+            state.locked,
+        );
+        let empty = matches!(&state.accounts, Some(Ok(accounts)) if accounts.is_empty())
+            && state.waiting.is_empty();
+        self.empty.set_visible(empty);
+        self.listed.set_visible(!empty);
+        self.add.set_visible(!empty);
+        ui::rebuild_keeping_focus(&[&self.notices, &self.list], || {
+            ui::clear(&self.notices);
+            self.warn(&state, accounts);
+            self.notices
+                .set_visible(self.notices.first_child().is_some());
             ui::clear(&self.list);
-            match accounts {
-                Ok(accounts) if accounts.is_empty() => self.list.append(&line("No accounts yet.")),
-                Ok(accounts) => {
-                    for account in accounts {
-                        self.list.append(&self.row(account));
-                    }
+            // Signed in already or not: what the browser is open for has a row.
+            let renewing = |provider: &str| {
+                accounts
+                    .iter()
+                    .any(|account| account.sign_in_expired && account.provider == provider)
+            };
+            for &(provider, label) in &state.waiting {
+                if !renewing(provider) {
+                    let nothing = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    let row = ui::row(label, Some(&waiting_for(label)), &nothing);
+                    signed(&row, provider);
+                    row.add_css_class("found");
+                    self.list.append(&row);
                 }
-                Err(why) => self.list.append(&line(why)),
             }
+            if let Some(Err(why)) = &state.accounts {
+                self.list.append(&line(why));
+            }
+            for account in accounts {
+                let waiting = account.sign_in_expired
+                    && state
+                        .waiting
+                        .iter()
+                        .any(|(provider, _)| *provider == account.provider);
+                self.list.append(&self.row(account, waiting));
+            }
+            self.list.set_sensitive(!state.locked);
+            // Before the first read there is no card to show.
+            self.list.set_visible(self.list.first_child().is_some());
         });
     }
 
-    fn row(self: &Rc<Self>, account: &Account) -> gtk::Box {
+    /// The cards for what is wrong: a locked keyring, a sign-in that ran out, one that failed.
+    fn warn(self: &Rc<Self>, state: &State, accounts: &[Account]) {
+        if state.locked {
+            let unlock = self.again("Unlock", |pane| pane.unlock());
+            unlock.add_css_class("suggested");
+            unlock.set_widget_name("accounts:unlock");
+            ui::name(&unlock, "Unlock the keyring");
+            self.notices.append(&ui::notice(
+                "The keyring is locked",
+                Some("Apps can't sign in until it is unlocked."),
+                Some(&unlock),
+            ));
+        }
+        for account in accounts.iter().filter(|account| account.sign_in_expired) {
+            if state
+                .waiting
+                .iter()
+                .any(|(provider, _)| *provider == account.provider)
+            {
+                continue;
+            }
+            let provider = provider_name(account);
+            let button = oauth_provider(&account.provider).map(|(id, label)| {
+                let again = self.again("Sign in again…", move |pane| pane.sign_in(id, label));
+                again.add_css_class("suggested");
+                again.set_widget_name(&format!("accounts:again:{}", account.id));
+                again
+            });
+            let lost = match used_for(account) {
+                "Mail and contacts" => "Mail and Contacts get",
+                "Mail" => "Mail gets",
+                "Contacts" => "Contacts gets",
+                _ => "Apps get",
+            };
+            self.notices.append(&red(ui::notice(
+                &format!("{provider} needs you to sign in again"),
+                Some(&format!("{lost} nothing new from it until you do.")),
+                button.as_ref(),
+            )));
+        }
+        if let Some((provider, label, why)) = &state.failed {
+            let (provider, label) = (*provider, *label);
+            let retry = self.again("Sign in…", move |pane| pane.sign_in(provider, label));
+            retry.set_widget_name("accounts:retry");
+            self.notices.append(&red(ui::notice(
+                &format!("The {label} account wasn't added."),
+                Some(why),
+                Some(&retry),
+            )));
+        }
+    }
+
+    /// A button that has the pane do something.
+    fn again(self: &Rc<Self>, words: &str, act: impl Fn(&Rc<Self>) + 'static) -> gtk::Button {
+        let pane = Rc::downgrade(self);
+        ui::button(words, move |_| {
+            if let Some(pane) = pane.upgrade() {
+                act(&pane);
+            }
+        })
+    }
+
+    fn row(self: &Rc<Self>, account: &Account, waiting: bool) -> gtk::Box {
         let (provider, address) = (provider_name(account), address(account).to_owned());
         let remove = ui::button("Remove…", {
             let (pane, account) = (Rc::downgrade(self), account.clone());
@@ -206,11 +347,18 @@ impl Accounts {
             &remove,
             &format!("Remove the {} {address}", account_noun(account)),
         );
-        ui::row(
-            provider,
-            Some(&format!("{address} · {}", used_for(account))),
-            &remove,
-        )
+        remove.set_visible(!waiting);
+        let note = if waiting {
+            waiting_for(provider)
+        } else {
+            format!("{address} · {}", used_for(account))
+        };
+        let row = ui::row(provider, Some(&note), &remove);
+        signed(&row, &account.provider);
+        if account.sign_in_expired {
+            row.add_css_class("found");
+        }
+        row
     }
 
     fn remove(self: &Rc<Self>, account: Account) {
@@ -237,7 +385,10 @@ impl Accounts {
                 Err(why) => Err(why),
             };
             match done {
-                Ok(()) => pane.locked.set_visible(false),
+                Ok(()) => {
+                    pane.state.borrow_mut().locked = false;
+                    pane.render();
+                }
                 Err(why) => pane.say(Some(&why)),
             }
             pane.refresh();
@@ -247,7 +398,7 @@ impl Accounts {
     /// The four kinds of account to add.
     fn choose(self: &Rc<Self>) {
         let (window, column) = dialog(self.list.root(), "Add an account");
-        let group = ui::group();
+        let group = gtk::Box::new(gtk::Orientation::Vertical, 4);
         for (id, label, note, action) in [
             (
                 "google",
@@ -290,7 +441,9 @@ impl Accounts {
             });
             button.set_widget_name(&format!("add:{id}"));
             ui::name(&button, &format!("Add a {label} account"));
-            group.append(&ui::row(label, Some(note), &button));
+            let row = ui::row(label, Some(note), &button);
+            signed(&row, if id == "other" { "generic" } else { id });
+            group.append(&row);
         }
         column.append(&group);
         let buttons = buttons();
@@ -302,22 +455,29 @@ impl Accounts {
     /// Signs in to Google or Microsoft in the browser; the service waits for it to come back.
     fn sign_in(self: &Rc<Self>, provider: &'static str, label: &'static str) {
         self.say(None);
-        self.signing_in.set(self.signing_in.get() + 1);
-        self.waiting.set_label(&format!(
-            "Waiting for you to sign in to {label} in your browser…"
-        ));
-        self.waiting.set_visible(true);
+        {
+            let mut state = self.state.borrow_mut();
+            state.waiting.push((provider, label));
+            state.failed = None;
+        }
+        self.render();
         let pane = self.clone();
         glib::spawn_future_local(async move {
             let done = match pane.proxy().await {
                 Ok(proxy) => proxy.add_oauth(provider).await.map_err(said),
                 Err(why) => Err(why),
             };
-            pane.signing_in.set(pane.signing_in.get() - 1);
-            pane.waiting.set_visible(pane.signing_in.get() > 0);
-            if let Err(why) = done {
-                pane.failed(&format!("The {label} account wasn't added."), &why);
+            {
+                let mut state = pane.state.borrow_mut();
+                if let Some(at) = state.waiting.iter().position(|(one, _)| *one == provider) {
+                    state.waiting.remove(at);
+                }
+                if let Err(why) = done {
+                    state.locked |= why == LOCKED;
+                    state.failed = Some((provider, label, why));
+                }
             }
+            pane.render();
             pane.refresh();
         });
     }
@@ -362,7 +522,7 @@ impl Accounts {
                 Ok(Adding::Mail { new, password })
             }
         };
-        self.finish_form(&window, &column, fields, &[&password], submit);
+        self.finish_form(&window, &column, fields, &[&password], None, submit);
     }
 
     fn manor(self: &Rc<Self>) {
@@ -384,6 +544,7 @@ impl Accounts {
             let (answer, asked) = (answer.clone(), asked.clone());
             move || {
                 asked.set(asked.get() + 1);
+                answer.remove_css_class("reachable");
                 answer.set_label("");
             }
         };
@@ -417,6 +578,9 @@ impl Accounts {
                         Err(why) => why,
                     };
                     if asked.get() == mine {
+                        if text == verdict("reachable") {
+                            answer.add_css_class("reachable");
+                        }
                         answer.set_label(&text);
                     }
                 });
@@ -425,8 +589,6 @@ impl Accounts {
         test.set_widget_name("accounts:test");
         test.set_sensitive(MANOR_CAN_TEST);
         ui::name(&test, "Test the connection to the manor");
-        test.set_halign(gtk::Align::Start);
-        fields.append(&test);
         if !MANOR_CAN_TEST {
             fields.append(&ui::note("Testing the connection isn't available yet."));
         }
@@ -439,7 +601,7 @@ impl Accounts {
                 Ok(Adding::Manor { address, token })
             }
         };
-        self.finish_form(&window, &column, fields, &[&token], submit);
+        self.finish_form(&window, &column, fields, &[&token], Some(&test), submit);
     }
 
     /// Adds a form's fields, its error line and its buttons. `submit` reads the form; what is wrong with it, or what
@@ -451,6 +613,7 @@ impl Accounts {
         column: &gtk::Box,
         fields: gtk::Box,
         secrets: &[&gtk::PasswordEntry],
+        other: Option<&gtk::Button>,
         submit: impl Fn() -> Result<Adding, String> + 'static,
     ) {
         column.append(&fields);
@@ -530,6 +693,9 @@ impl Accounts {
         });
         let buttons = buttons();
         buttons.append(&cancel(window));
+        if let Some(other) = other {
+            buttons.append(other);
+        }
         buttons.append(&add);
         column.append(&buttons);
         for entry in &secrets {
@@ -760,6 +926,46 @@ async fn keyring_locked(connection: &zbus::Connection) -> Option<bool> {
 
 const LOCKED: &str = "The keyring is locked.";
 
+fn waiting_for(label: &str) -> String {
+    format!("Waiting for you to sign in to {label} in your browser…")
+}
+
+/// The providers whose sign-in is made in the browser.
+fn oauth_provider(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "google" => Some(("google", "Google")),
+        "outlook" => Some(("outlook", "Microsoft")),
+        _ => None,
+    }
+}
+
+/// Puts the provider's tile at the start of its row.
+fn signed(row: &gtk::Box, provider: &str) {
+    const MAIL: &str = "M3 6h18v12H3zM3 7.5l9 6 9-6";
+    const HOUSE: &str = "M4 10.5 12 4l8 6.5V20H4zM10 20v-6h4v6";
+    let tile = match provider {
+        "google" => ui::tile(32, |_| "#FF383C", MAIL),
+        "outlook" => ui::tile(32, |_| "#00C0E8", MAIL),
+        model::MANOR => ui::tile(32, |_| "#FF8D28", HOUSE),
+        _ => ui::tile(32, |_| "#0088FF", MAIL),
+    };
+    tile.set_valign(gtk::Align::Center);
+    row.prepend(&tile);
+    row.set_spacing(12);
+    row.add_css_class("item");
+}
+
+/// A notice about something that failed: its sign and title are red.
+fn red(card: gtk::Box) -> gtk::Box {
+    card.add_css_class("danger");
+    // The kit's sign is the warning's colour.
+    if let Some(sign) = card.first_child() {
+        card.remove(&sign);
+    }
+    card.prepend(&picture::alarm());
+    card
+}
+
 /// Why the manor couldn't be asked, naming the manor's service and not the accounts'.
 fn untested(error: zbus::Error) -> String {
     format!(
@@ -882,12 +1088,13 @@ fn dialog(root: Option<gtk::Root>, title: &str) -> (gtk::Window, gtk::Box) {
         .title(title)
         .modal(true)
         .resizable(false)
-        .default_width(420)
+        .default_width(440)
         .build();
     window.set_transient_for(parent.as_ref());
     window.set_application(parent.and_then(|parent| parent.application()).as_ref());
     window.add_css_class("settings");
     window.add_css_class("dialog");
+    window.add_css_class("accounts-dialog");
     let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
     column.add_css_class("page");
     let heading = gtk::Label::builder()
@@ -938,10 +1145,7 @@ fn fields() -> gtk::Box {
 /// A form's label over its control, which the label also names.
 fn field(label: &str, control: &(impl IsA<gtk::Widget> + IsA<gtk::Accessible>)) -> gtk::Box {
     ui::name(control, label);
-    let line = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    line.append(&ui::note(label));
-    line.append(control);
-    line
+    users::beside(label, control)
 }
 
 fn entry(name: &str, example: &str) -> gtk::Entry {
@@ -1624,6 +1828,112 @@ mod tests {
         until("the form to close", || dialogs(&holder).is_empty());
         assert_eq!(token.text(), "");
         assert!(!listed("s3cret"));
+        holder.close();
+    }
+
+    /// A shown pane against a fake service holding `accounts`, on a bus of its own.
+    fn shown_with(accounts: Vec<Account>) -> (PrivateBus, Fake, zbus::Connection, gtk::Window) {
+        private_display();
+        let bus = PrivateBus::start();
+        let fake = Fake::default();
+        *fake.accounts.lock().unwrap() = accounts;
+        let (server, client) = glib::MainContext::default().block_on(async {
+            let server = bus
+                .connect()
+                .name("org.autark.Accounts1")
+                .serve_at("/org/autark/Accounts1", fake.clone())
+                .build()
+                .await
+                .expect("the fake service");
+            let client = bus.connect().build().await.expect("the client");
+            (server, client)
+        });
+        gtk::init().expect("a private display");
+        crate::load_css();
+        let holder = gtk::Window::new();
+        holder.add_css_class("settings");
+        holder.set_default_size(960 - 252, 640);
+        holder.set_child(Some(&build_on(Some(client))));
+        holder.present();
+        until("the list", || fake.lists.load(Ordering::SeqCst) > 0);
+        spin();
+        (bus, fake, server, holder)
+    }
+
+    #[test]
+    #[ignore = "needs a private display"]
+    fn a_sign_in_that_ran_out_is_asked_for_again() {
+        let mut google = model::preset("google", "ada@gmail.com").unwrap();
+        google.id = "google".to_owned();
+        google.sign_in_expired = true;
+        let (_bus, fake, _server, holder) = shown_with(vec![google]);
+        until("the warning", || {
+            words(&holder).contains("Google needs you to sign in again")
+        });
+        assert!(words(&holder).contains("Mail and Contacts get nothing new from it until you do."));
+        click(&holder, "accounts:again:google");
+        // Said at once, before the service has answered.
+        assert!(
+            words(&holder).contains("Waiting for you to sign in to Google in your browser…"),
+            "{}",
+            words(&holder)
+        );
+        assert!(!words(&holder).contains("needs you to sign in again"));
+        until("the browser sign-in", || fake.called("add_oauth google"));
+        holder.close();
+    }
+
+    #[test]
+    #[ignore = "needs a private display"]
+    fn with_no_accounts_the_pane_offers_to_add_the_first() {
+        let (_bus, _fake, _server, holder) = shown_with(Vec::new());
+        until("the empty card", || {
+            words(&holder).contains("No accounts yet.")
+        });
+        let add: Vec<gtk::Button> = all_under(holder.upcast_ref())
+            .into_iter()
+            .filter(|widget| widget.widget_name() == "accounts:add" && widget.is_mapped())
+            .filter_map(|widget| widget.downcast().ok())
+            .collect();
+        assert_eq!(add.len(), 1, "one way to add");
+        assert!(add[0].has_css_class("suggested"));
+        holder.close();
+    }
+
+    /// The people are on Accounts, and a new one is made with the words the helper has always had.
+    #[test]
+    #[ignore = "needs a private display"]
+    fn a_person_is_added_from_accounts_with_the_helper_s_words() {
+        let (_bus, _fake, _server, holder) = shown_with(Vec::new());
+        assert!(words(&holder).contains("People on this laptop"));
+        assert!(words(&holder).contains("You · "), "{}", words(&holder));
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        privileged::fake_helper({
+            let calls = calls.clone();
+            move |args, _| {
+                calls.borrow_mut().push(args.to_vec());
+                Ok(String::new())
+            }
+        });
+        click(&holder, "people:add");
+        until("the form", || dialogs(&holder).len() == 1);
+        let form = dialogs(&holder).remove(0);
+        assert_eq!(unnamed(form.upcast_ref()), Vec::<String>::new());
+        named::<gtk::Entry>(&form, "person:login").set_text("kim");
+        named::<gtk::Entry>(&form, "person:full").set_text("Kim Reyes");
+        named::<gtk::PasswordEntry>(&form, "person:password").set_text("made-up");
+        named::<gtk::PasswordEntry>(&form, "person:again").set_text("made-up");
+        click(&form, "person:confirm");
+        spin();
+        privileged::answer_prompt(Some("pw"));
+        until("the name", || calls.borrow().len() == 2);
+        assert_eq!(
+            *calls.borrow(),
+            [
+                vec!["user-add", "kim", "no"],
+                vec!["user-fullname", "kim", "Kim Reyes"]
+            ]
+        );
         holder.close();
     }
 }

@@ -7,9 +7,10 @@
 //! Online), and put only its application (client) ID in `client_id`: `client_secret` stays empty, and
 //! PKCE takes its place.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 /// How an account signs in.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -51,6 +52,9 @@ pub struct Account {
     /// A manor's `https://` address, without a trailing slash; empty for every other account.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// The provider has refused the refresh token: nothing works until the person signs in again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in_expired: bool,
 }
 
 impl Account {
@@ -99,29 +103,194 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load() -> File {
-    let path = path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return File::default();
+    load_from(&path())
+}
+
+/// What is wrong with `text`, and on which line, without quoting it: the parser's own report shows the line, and the
+/// file holds a client secret.
+fn what_is_wrong(text: &str, message: &str, span: Option<std::ops::Range<usize>>) -> String {
+    // A value of the wrong kind is in the message itself, so only what was expected is kept of that one.
+    let message = match message.rsplit_once(", expected ") {
+        Some((said, wanted)) if said.starts_with("invalid ") || said.starts_with("unknown variant") => {
+            format!("expected {wanted}")
+        }
+        _ => message.to_owned(),
     };
-    toml::from_str(&text).unwrap_or_else(|err| {
-        eprintln!("accounts: {}: {err}", path.display());
+    match span.and_then(|span| text.get(..span.start)) {
+        Some(before) => format!("line {}: {message}", before.matches('\n').count() + 1),
+        None => message,
+    }
+}
+
+/// `text` read as the accounts file.
+fn parse(text: &str) -> Result<File, String> {
+    toml::from_str(text).map_err(|err| what_is_wrong(text, err.message(), err.span()))
+}
+
+/// The accounts file at `path`; an empty one where there is no file.
+pub(crate) fn try_load(path: &Path) -> Result<File, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(File::default()),
+        Err(err) => Err(err.to_string()),
+    }
+    .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+/// The accounts file at `path`; an empty one if it can't be read. For looking only: before a change, read it with
+/// `try_load`.
+pub fn load_from(path: &Path) -> File {
+    try_load(path).unwrap_or_else(|why| {
+        eprintln!("accounts: {why}");
         File::default()
     })
 }
 
-/// Saves the file, readable only by you, replacing the old one in one step.
+/// `value` as the keys and values it is written as.
+fn as_table(value: &impl Serialize) -> Result<toml::Table, String> {
+    toml::Table::try_from(value).map_err(|err| err.to_string())
+}
+
+/// A table for an account that is new to the file, its keys in the order a whole file has them.
+fn new_table(account: &Account) -> Result<Table, String> {
+    let written: DocumentMut = toml::to_string(account)
+        .map_err(|err| err.to_string())?
+        .parse()
+        .map_err(|err: toml_edit::TomlError| err.message().to_owned())?;
+    let mut table = Table::new();
+    for (key, item) in written.iter() {
+        table.insert(key, item.clone());
+    }
+    Ok(table)
+}
+
+/// Writes into `table` each key whose value differs between `before` and `after`, and takes out each that `after`
+/// leaves out. A value that is replaced keeps the spacing and comment around it.
+fn apply(table: &mut dyn TableLike, before: &toml::Table, after: &toml::Table) -> Result<(), String> {
+    for (key, value) in after {
+        if before.get(key) == Some(value) {
+            continue;
+        }
+        let mut new: toml_edit::Value = value
+            .to_string()
+            .parse()
+            .map_err(|err: toml_edit::TomlError| err.message().to_owned())?;
+        match table.get_mut(key).and_then(Item::as_value_mut) {
+            Some(old) => {
+                *new.decor_mut() = old.decor().clone();
+                *old = new;
+            }
+            None => {
+                table.insert(key, toml_edit::value(new));
+            }
+        }
+    }
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        table.remove(key);
+    }
+    Ok(())
+}
+
+/// The comments at the top of `text` that a blank line sets apart from what follows: they are about the file.
+fn heading(text: &str) -> &str {
+    let mut end = 0;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let line_is = line.trim();
+        if !line_is.is_empty() && !line_is.starts_with('#') {
+            break;
+        }
+        at += line.len();
+        if line_is.is_empty() {
+            end = at;
+        }
+    }
+    &text[..end]
+}
+
+/// `text` with what differs between the accounts it holds and `file` written into it, and everything else (comments,
+/// keys and tables of the person's own, how it is laid out) as it was.
+fn updated(text: &str, file: &File) -> Result<String, String> {
+    let before = parse(text)?;
+    let mut document: DocumentMut = text
+        .parse()
+        .map_err(|err: toml_edit::TomlError| what_is_wrong(text, err.message(), err.span()))?;
+    if before.account != file.account {
+        let item = document
+            .entry("account")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()));
+        // It read as accounts, so it is a list of tables; only an empty one doesn't convert.
+        let tables = std::mem::take(item)
+            .into_array_of_tables()
+            .unwrap_or_default();
+        let mut old: Vec<_> = before.account.iter().zip(tables).collect();
+        let mut new = ArrayOfTables::new();
+        for account in &file.account {
+            new.push(match old.iter().position(|(was, _)| was.id == account.id) {
+                Some(at) => {
+                    let (was, mut table) = old.remove(at);
+                    apply(&mut table, &as_table(was)?, &as_table(account)?)?;
+                    table
+                }
+                None => new_table(account)?,
+            });
+        }
+        *item = Item::ArrayOfTables(new);
+    }
+    for (name, was, is) in [
+        ("google", &before.google, &file.google),
+        ("microsoft", &before.microsoft, &file.microsoft),
+    ] {
+        if was != is {
+            let table = document
+                .entry(name)
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .ok_or_else(|| format!("{name} is not a table"))?;
+            apply(table, &as_table(was)?, &as_table(is)?)?;
+        }
+    }
+    let mut out = document.to_string();
+    // It is written as part of the first table, and would go with that one when it is removed.
+    let heading = heading(text);
+    if !out.contains(heading) {
+        out.insert_str(0, heading);
+    }
+    Ok(out)
+}
+
+/// Saves the file, readable only by you, replacing the old one in one step. Only what differs from the file on disk is
+/// written into it. One that doesn't read as accounts is left as it is, and that is the error.
 pub fn save(file: &File) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = path();
+    save_to(&path(), file)
+}
+
+pub fn save_to(path: &Path, file: &File) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
-    let text = toml::to_string_pretty(file).map_err(|err| format!("accounts: {err}"))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(old) => updated(&old, file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            toml::to_string_pretty(file).map_err(|err| err.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+    .map_err(|err| format!("{}: {err}", path.display()))?;
     let temporary = path.with_extension("toml.new");
-    std::fs::write(&temporary, text).map_err(|err| format!("{}: {err}", temporary.display()))?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+    // It holds a client secret, so it is made private rather than made private afterwards. One that a save cut short
+    // left behind goes first; if it can't, making the new one says why.
+    let _ = std::fs::remove_file(&temporary);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut new| new.write_all(text.as_bytes()))
         .map_err(|err| format!("{}: {err}", temporary.display()))?;
-    std::fs::rename(&temporary, &path).map_err(|err| format!("{}: {err}", path.display()))
+    std::fs::rename(&temporary, path).map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// An id from the address and provider that no other account has: `ada-gmail`, `ada-gmail-2`.
@@ -292,6 +461,196 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_file_is_private_from_its_first_byte() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("autark-accounts-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // What a save that was cut short left, which someone else could read and has open.
+        let left = dir.join("accounts.toml.new");
+        std::fs::write(&left, "left over").unwrap();
+        std::fs::set_permissions(&left, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut open = std::fs::File::open(&left).unwrap();
+
+        let mut file = File::default();
+        file.google.client_secret = "made up".to_owned();
+        let path = dir.join("accounts.toml");
+        save_to(&path, &file).unwrap();
+
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "left over");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(load_from(&path), file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file at a path of its own, holding `text`.
+    fn written(name: &str, text: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("autark-accounts-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// As a person may have written it: comments, keys and tables of their own, and most keys left out.
+    const BY_HAND: &str = r##"# My accounts.
+
+# The one for work.
+[[account]]
+id = "ada-work"
+name = "Work"   # shown in Mail
+provider = "generic"
+email = "ada@example.org"
+colour = "green"
+imap = "imap.example.org:993"
+
+[[account]]
+id = "ada-gmail"
+provider = "google"
+email = "ada@gmail.com"
+auth = "oauth"
+
+[google]
+# From the console.
+client_id = "id"
+client_secret = "made up"
+project = "mine"
+
+[later]
+key = 1
+"##;
+
+    #[test]
+    fn a_save_writes_what_changed_and_leaves_the_rest_as_it_was() {
+        let path = written("keeps", BY_HAND.as_bytes());
+        let mut file = load_from(&path);
+        save_to(&path, &file).unwrap();
+        assert_eq!(read(&path), BY_HAND);
+
+        file.account[0].name = "Office".to_owned();
+        file.account[1].sign_in_expired = true;
+        file.google.client_secret = "another".to_owned();
+        save_to(&path, &file).unwrap();
+        let expected = BY_HAND
+            .replace(r#"name = "Work"   #"#, r#"name = "Office"   #"#)
+            .replace("auth = \"oauth\"\n", "auth = \"oauth\"\nsign_in_expired = true\n")
+            .replace(r#""made up""#, r#""another""#);
+        assert_eq!(read(&path), expected);
+        assert_eq!(load_from(&path), file);
+
+        // What is left out when it is off goes from the file.
+        file.account[1].sign_in_expired = false;
+        save_to(&path, &file).unwrap();
+        assert!(!read(&path).contains("sign_in_expired"), "{}", read(&path));
+        assert_eq!(load_from(&path), file);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn accounts_come_and_go_without_taking_the_rest_with_them() {
+        let path = written("comes", BY_HAND.as_bytes());
+        let mut file = load_from(&path);
+
+        let added = preset("fastmail", "ada@fastmail.com").unwrap();
+        file.account.push(added);
+        save_to(&path, &file).unwrap();
+        let text = read(&path);
+        // Written in the order a whole file is.
+        assert!(text.contains("[[account]]\nid = \"\"\nname = \"ada@fastmail.com\"\nprovider = \"fastmail\""), "{text}");
+        assert!(text.starts_with(&BY_HAND[..BY_HAND.find("[google]").unwrap()]), "{text}");
+        assert!(text.contains("# From the console.") && text.contains("[later]\nkey = 1"), "{text}");
+        assert_eq!(load_from(&path), file);
+
+        // The first one goes, with its own comment. The one above it, about the file, stays.
+        file.account.remove(0);
+        save_to(&path, &file).unwrap();
+        let text = read(&path);
+        assert!(text.starts_with("# My accounts.\n\n"), "{text}");
+        assert!(!text.contains("for work") && !text.contains("colour"), "{text}");
+        assert!(text.contains("# From the console.") && text.contains("project = \"mine\""), "{text}");
+        assert_eq!(load_from(&path), file);
+
+        file.account.clear();
+        save_to(&path, &file).unwrap();
+        let text = read(&path);
+        assert!(text.starts_with("# My accounts.\n\n") && text.contains("[later]"), "{text}");
+        assert_eq!(load_from(&path), file);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn tables_written_on_one_line_are_kept_and_changed_too() {
+        let path = written(
+            "inline",
+            b"account = [{ id = \"a\", email = \"a@x.org\", mine = 1 }]\ngoogle = { client_id = \"id\" } # the client\n",
+        );
+        let mut file = load_from(&path);
+        file.account[0].name = "A \"quoted\"\nname \\ é".to_owned();
+        file.google.client_id = "new".to_owned();
+        save_to(&path, &file).unwrap();
+        let text = read(&path);
+        assert!(text.contains("mine = 1") && text.contains("# the client"), "{text}");
+        assert_eq!(load_from(&path), file);
+        // A table the file did not have yet.
+        file.microsoft.client_id = "ms".to_owned();
+        save_to(&path, &file).unwrap();
+        assert_eq!(load_from(&path), file);
+        std::fs::write(&path, "account = []\n").unwrap();
+        save_to(&path, &file).unwrap();
+        assert_eq!(load_from(&path), file);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        for (name, text) in [
+            ("broken", &b"[google]\nclient_id = \"half"[..]),
+            ("wrong", &b"[[account]]\nauth = \"oath\"\n"[..]),
+            ("binary", &b"\xff\xfe"[..]),
+        ] {
+            let path = written(name, text);
+            let why = save_to(&path, &File::default()).unwrap_err();
+            assert!(why.contains("accounts.toml"), "{why}");
+            assert_eq!(std::fs::read(&path).unwrap(), text);
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_error_about_the_file_never_quotes_it() {
+        const SECRET: &str = "GOCSPX-made-up";
+        for (n, text) in [
+            format!("[google]\nclient_secret = \"{SECRET}\n"),
+            format!("[google]\nclient_secret = {SECRET}\n"),
+            // Values of the wrong kind are quoted by the message itself.
+            format!("\ngoogle = \"{SECRET}\"\n"),
+            format!("[[account]]\nauth = \"{SECRET}\"\n"),
+            "[google]\nclient_secret = 8675309\n".to_owned(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = written(&format!("quiet-{n}"), text.as_bytes());
+            // What a read logs, and what a save says (which goes over the bus, to Settings and to the log).
+            for why in [try_load(&path).unwrap_err(), save_to(&path, &File::default()).unwrap_err()] {
+                assert!(!why.contains(SECRET) && !why.contains("8675309"), "{why}");
+                assert!(why.contains("accounts.toml: line 2: "), "{why}");
+            }
+            assert_eq!(load_from(&path), File::default());
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+        assert_eq!(try_load(Path::new("/nonexistent/accounts.toml")), Ok(File::default()));
+        assert!(try_load(Path::new("/")).is_err());
+    }
+
+    #[test]
     fn presets_fill_in_servers() {
         let google = preset("google", "ada@gmail.com").unwrap();
         assert_eq!(
@@ -427,6 +786,11 @@ mod tests {
         };
         file.account
             .push(preset("fastmail", "ada@fastmail.com").unwrap());
+        let text = toml::to_string_pretty(&file).unwrap();
+        assert_eq!(toml::from_str::<File>(&text).unwrap(), file);
+        // The mark of a sign-in that ran out is written only where there is one.
+        assert!(!text.contains("sign_in_expired"), "{text}");
+        file.account[0].sign_in_expired = true;
         let text = toml::to_string_pretty(&file).unwrap();
         assert_eq!(toml::from_str::<File>(&text).unwrap(), file);
         assert_eq!(

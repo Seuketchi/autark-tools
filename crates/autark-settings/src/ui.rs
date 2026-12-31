@@ -6,6 +6,15 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
+pub mod chain;
+mod clamp;
+mod kit;
+pub mod live;
+
+// The kit comes before the pages that use it.
+#[allow(unused_imports)]
+pub use kit::*;
+
 thread_local! {
     static PUTTING_BACK: Cell<bool> = const { Cell::new(false) };
 }
@@ -359,6 +368,23 @@ pub fn segmented<T>(
     bar
 }
 
+/// Presses the button at `index` of a [`segmented`] choice, or lets all of them up.
+pub fn press(pill: &gtk::Box, index: Option<usize>) {
+    let mut next = pill.first_child();
+    let mut at = 0;
+    while let Some(button) = next {
+        next = button.next_sibling();
+        if let Ok(button) = button.downcast::<gtk::ToggleButton>() {
+            if index == Some(at) {
+                button.set_active(true);
+            } else if index.is_none() {
+                button.set_active(false);
+            }
+        }
+        at += 1;
+    }
+}
+
 /// A slider with words at either end; `changed` fires as it moves.
 pub fn slider(
     min: f64,
@@ -375,7 +401,8 @@ pub fn slider(
     }
     let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
     scale.set_value(value);
-    scale.set_width_request(220);
+    // The design's 168 px track, and the sheet's 12 beside each end of it.
+    scale.set_width_request(192);
     scale.set_draw_value(false);
     wheel_needs_focus(&scale);
     scale.connect_value_changed(move |scale| changed(scale.value()));
@@ -459,9 +486,12 @@ pub fn clear(container: &gtk::Box) {
 /// The least width a pane asks of the window, in px: with the sidebar's 252, a window of 640 (half a 1.5-scaled screen).
 const PANE_MIN_WIDTH: i32 = 380;
 
+/// The widest a pane's column is: the design's cards, 620, and 40 of padding each side (settings.css's `.page`).
+const SHEET_WIDTH: i32 = 620 + 2 * 40;
+
 /// The pane's content in a scrolled column, as every pane is laid out.
 pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 20);
     column.add_css_class("page");
     // The pane's width is the window's, never its own: with `Never` the stack asks for the widest pane built so far,
     // and the window grows to it and stays (V2). Wrapped text gives way; whatever can't (a wide control) scrolls
@@ -470,7 +500,7 @@ pub fn page() -> (gtk::ScrolledWindow, gtk::Box) {
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .min_content_width(PANE_MIN_WIDTH)
         .propagate_natural_width(false)
-        .child(&column)
+        .child(&clamp::clamp(&column, SHEET_WIDTH))
         .vexpand(true)
         .build();
     (scrolled, column)
@@ -540,7 +570,17 @@ pub fn field(text: &str, width: i32, commit: impl Fn(&str) -> bool + 'static) ->
 }
 
 /// A call waiting to run, and its timer.
-type Waiting = Option<(gtk::glib::SourceId, Box<dyn FnOnce()>)>;
+type Waiting = Option<(gtk::glib::JoinHandle<()>, Box<dyn FnOnce()>)>;
+
+/// A timer on this thread's own main context, which is the default one except under a test.
+fn after(delay: std::time::Duration, run: impl FnOnce() + 'static) -> gtk::glib::JoinHandle<()> {
+    // Counted from now: the future is first polled on the loop's next turn.
+    let due = std::time::Instant::now() + delay;
+    gtk::glib::spawn_future_local(async move {
+        gtk::glib::timeout_future(due.saturating_duration_since(std::time::Instant::now())).await;
+        run();
+    })
+}
 
 /// Runs only the last of a burst of calls, `delay` after it: a slider's moves become one write.
 #[derive(Clone, Default)]
@@ -562,10 +602,10 @@ impl Debounce {
 
     pub fn run<T>(&self, delay: std::time::Duration, run: impl FnOnce() -> T + 'static) {
         if let Some((pending, _)) = self.0.borrow_mut().take() {
-            pending.remove();
+            pending.abort();
         }
         let slot = self.0.clone();
-        let id = gtk::glib::timeout_add_local_once(delay, move || {
+        let id = after(delay, move || {
             // It has fired, so its timer is not there to remove.
             let waiting = slot.borrow_mut().take();
             if let Some((_, run)) = waiting {
@@ -592,7 +632,7 @@ impl Debounce {
             return;
         }
         let slot = self.0.clone();
-        let id = gtk::glib::timeout_add_local_once(delay, move || {
+        let id = after(delay, move || {
             let waiting = slot.borrow_mut().take();
             if let Some((_, run)) = waiting {
                 run();
@@ -605,7 +645,7 @@ impl Debounce {
     pub fn flush(&self) {
         let waiting = self.0.borrow_mut().take();
         if let Some((id, run)) = waiting {
-            id.remove();
+            id.abort();
             run();
         }
     }
@@ -686,17 +726,20 @@ pub(crate) mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    /// The tests that run the default main context, one at a time: it has one owner.
-    static MAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Runs `test` with a main context of its own: the default one holds other tests' sources, which only their own
+    /// threads may run.
+    fn in_own_context(test: impl FnOnce(&gtk::glib::MainContext)) {
+        let context = gtk::glib::MainContext::new();
+        context
+            .with_thread_default(|| test(&context))
+            .expect("a context of this thread's own");
+    }
 
     /// Calls every 50 ms for 1.2 s: the debounce never runs, the throttle runs at least twice.
     #[test]
     fn a_throttle_keeps_running_while_calls_keep_coming_where_a_debounce_would_wait_forever() {
         use std::time::{Duration, Instant};
-        let _one = MAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let context = gtk::glib::MainContext::default();
-        let _owned = context.acquire().expect("the default main context");
-        {
+        in_own_context(|context| {
             let count = |throttle: bool| {
                 let runs = Rc::new(Cell::new(0));
                 let later = super::Debounce::default();
@@ -719,37 +762,36 @@ pub(crate) mod tests {
             };
             assert_eq!(count(false), 0);
             assert!(count(true) >= 2);
-        }
+        });
     }
 
     #[test]
     fn closing_puts_a_waiting_save_through_once() {
-        let _one = MAIN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let context = gtk::glib::MainContext::default();
-        let _owner = context.acquire().expect("the main context");
-        let saves = Rc::new(Cell::new(0));
-        let debounce = Debounce::saving();
-        debounce.run(std::time::Duration::from_secs(60), {
-            let saves = saves.clone();
-            move || saves.set(saves.get() + 1)
+        in_own_context(|context| {
+            let saves = Rc::new(Cell::new(0));
+            let debounce = Debounce::saving();
+            debounce.run(std::time::Duration::from_secs(60), {
+                let saves = saves.clone();
+                move || saves.set(saves.get() + 1)
+            });
+            flush_pending();
+            assert_eq!(saves.get(), 1);
+            // The timer is gone with it, and a second close has nothing left to do.
+            flush_pending();
+            while context.iteration(false) {}
+            assert_eq!(saves.get(), 1);
+            // A plain one (a refresh, say) waits for its timer.
+            let plain = Debounce::default();
+            plain.run(std::time::Duration::from_millis(1), {
+                let saves = saves.clone();
+                move || saves.set(saves.get() + 10)
+            });
+            flush_pending();
+            assert_eq!(saves.get(), 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            while context.iteration(false) {}
+            assert_eq!(saves.get(), 11);
         });
-        flush_pending();
-        assert_eq!(saves.get(), 1);
-        // The timer is gone with it, and a second close has nothing left to do.
-        flush_pending();
-        while context.iteration(false) {}
-        assert_eq!(saves.get(), 1);
-        // A plain one (a refresh, say) waits for its timer.
-        let plain = Debounce::default();
-        plain.run(std::time::Duration::from_millis(1), {
-            let saves = saves.clone();
-            move || saves.set(saves.get() + 10)
-        });
-        flush_pending();
-        assert_eq!(saves.get(), 1);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        while context.iteration(false) {}
-        assert_eq!(saves.get(), 11);
     }
 
     #[test]
@@ -871,8 +913,8 @@ pub(crate) mod tests {
         holder.set_default_size(708, 300);
         holder.set_child(Some(&row));
         holder.present();
-        let context = gtk::glib::MainContext::default();
-        while context.iteration(false) {}
+        // Until the compositor has given the window its size.
+        settle(300);
         let one_line = end.layout().line_count() == 1;
         let whole = end.measure(gtk::Orientation::Horizontal, -1).1;
         assert!(one_line, "'Autark 0.1' is on one line");
@@ -960,6 +1002,8 @@ pub(crate) mod tests {
                 || widget.is::<gtk::PasswordEntry>()
                 || widget.is::<gtk::SpinButton>()
                 || widget.is::<gtk::MenuButton>()
+                // The file picker a "Choose…" button opens: GTK's own, all of it.
+                || widget.type_().name().starts_with("GtkFileChooser")
         }
 
         pub fn unnamed(root: &gtk::Widget) -> Vec<String> {
@@ -1016,7 +1060,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn settle(ms: u64) {
+    pub fn settle(ms: u64) {
         let context = gtk::glib::MainContext::default();
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while std::time::Instant::now() < until {
@@ -1025,25 +1069,65 @@ pub(crate) mod tests {
         }
     }
 
-    /// #82 G32. Opens the real window on every pane, so it only runs on a private Broadway display and refuses
-    /// anything else, the desktop you are sitting at included. It needs a throwaway HOME, a private session bus and
-    /// no system bus: `gtk4-broadwayd :7 &`, then `HOME=$(mktemp -d) XDG_CONFIG_HOME=$HOME/.config
-    /// DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 dbus-run-session --
-    /// cargo test -p autark-settings every_control -- --ignored`.
+    /// The words of a button that asks for more before it does anything (a dialog, or fields in the pane): they end in
+    /// "…", as the desktop's buttons do, or are one of the few that say it another way.
+    fn asks(label: &str) -> bool {
+        label.ends_with('…') || label.starts_with("Add ") || label == "Set"
+    }
+
+    /// The buttons now on screen under `root` that [`asks`] picks, by their words.
+    fn askers(root: &gtk::Widget) -> Vec<(String, gtk::Button)> {
+        all_under(root)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .filter(|button| button.is_mapped() && button.is_sensitive())
+            .filter_map(|button| Some((button.label()?.to_string(), button)))
+            .filter(|(label, _)| asks(label))
+            .collect()
+    }
+
+    /// Why a test that presses buttons must not run here, going by the environment, if it must not.
+    fn not_the_sandbox(var: impl Fn(&str) -> String) -> Option<String> {
+        if !var("XDG_RUNTIME_DIR").starts_with("/tmp/lk.") {
+            return Some("not the sandbox's runtime folder".into());
+        }
+        if !var("HOME").starts_with("/tmp") {
+            return Some(format!("not a throwaway HOME: {}", var("HOME")));
+        }
+        let bus = var("DBUS_SYSTEM_BUS_ADDRESS");
+        (!(bus.starts_with("unix:path=/tmp/") || bus == "unix:path=/nonexistent"))
+            .then(|| format!("a real system bus: {bus:?}"))
+    }
+
+    /// A Broadway display leaves the session bus the desktop's own, so only the fake laptop will do.
     #[test]
-    #[ignore = "needs GDK_BACKEND=broadway"]
+    fn buttons_are_pressed_in_the_sandbox_only() {
+        let env = |backend: &'static str, runtime: &'static str| {
+            move |name: &str| {
+                match name {
+                    "GDK_BACKEND" => backend,
+                    "XDG_RUNTIME_DIR" => runtime,
+                    "HOME" => "/tmp/home",
+                    "DBUS_SYSTEM_BUS_ADDRESS" => "unix:path=/tmp/dbus-fake",
+                    _ => "",
+                }
+                .to_owned()
+            }
+        };
+        assert_eq!(not_the_sandbox(env("wayland", "/tmp/lk.abc")), None);
+        assert!(not_the_sandbox(env("broadway", "/run/user/1000")).is_some());
+    }
+
+    /// #82 G32. Opens the real window on every pane and presses every button that asks for more, so it only runs on the
+    /// fake laptop: `tests/look/settings.sh test every_control`.
+    #[test]
+    #[ignore = "needs the fake laptop's sandbox"]
     fn every_control_in_every_pane_has_a_name() {
-        assert_eq!(
-            std::env::var("GDK_BACKEND").as_deref(),
-            Ok("broadway"),
-            "this test opens windows: run it on a private Broadway display (see its doc comment)"
-        );
-        let home = std::env::var("HOME").unwrap_or_default();
-        assert!(
-            home.starts_with("/tmp"),
-            "run in a throwaway HOME, not {home}"
-        );
-        gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        if let Some(why) = not_the_sandbox(var) {
+            panic!("this test presses buttons and opens windows: {why}");
+        }
+        gtk::init().expect("a private display");
         crate::load_css();
         // A button's words are its LABELLED_BY, which would be read instead of the name.
         let worded = gtk::Button::with_label("Forget");
@@ -1059,55 +1143,91 @@ pub(crate) mod tests {
         app.register(gtk::gio::Cancellable::NONE).expect("register");
         let shell = crate::window::Shell::new(&app);
         shell.window.present();
+        let window = shell.window.upcast_ref::<gtk::Widget>();
         let mut missing = Vec::new();
+        let mut opened = Vec::new();
         for pane in crate::panes::PANES {
             shell.show(pane.id);
             settle(400);
-            let found = tree::unnamed(shell.window.upcast_ref());
+            let found = tree::unnamed(window);
             missing.extend(found.into_iter().map(|it| format!("{}: {it}", pane.id)));
-        }
-        // What is built later: the dialogs a button opens, and a new snippet's fields.
-        for (pane, button) in [
-            ("keyboard", "Add a layout…"),
-            ("keyboard", "Add a shortcut…"),
-            ("keyboard", "Set"),
-            ("users", "Add an account…"),
-            ("lock", "Change password…"),
-            ("launcher", "Add a snippet"),
-            ("accounts", "Add account…"),
-        ] {
-            shell.show(pane);
-            settle(400);
-            all_under(shell.window.upcast_ref())
-                .into_iter()
-                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
-                .find(|it| it.label().is_some_and(|label| label == button))
-                .unwrap_or_else(|| panic!("no {button:?} button in {pane}"))
-                .emit_clicked();
-            settle(400);
-            let dialogs: Vec<gtk::Window> = gtk::Window::list_toplevels()
-                .into_iter()
-                .filter_map(|top| top.downcast::<gtk::Window>().ok())
-                .filter(|top| top.is_visible() && top != shell.window.upcast_ref::<gtk::Window>())
-                .collect();
-            // The snippet is added to the pane; every other one opens a dialog.
-            assert_eq!(dialogs.len(), usize::from(pane != "launcher"), "{button}");
-            let root = dialogs.first().unwrap_or(shell.window.upcast_ref());
-            let found = tree::unnamed(root.upcast_ref());
-            missing.extend(
-                found
+            // What is built later: the dialogs a button opens, and fields it adds. One button of each wording.
+            let mut wordings: Vec<String> =
+                askers(window).into_iter().map(|(label, _)| label).collect();
+            wordings.dedup();
+            for wording in wordings {
+                shell.show(pane.id);
+                settle(400);
+                let Some((_, button)) = askers(window).into_iter().find(|(it, _)| *it == wording)
+                else {
+                    continue;
+                };
+                button.emit_clicked();
+                settle(400);
+                let dialogs: Vec<gtk::Window> = gtk::Window::list_toplevels()
                     .into_iter()
-                    .map(|it| format!("{pane}, {button}: {it}")),
-            );
-            for dialog in dialogs {
-                dialog.destroy();
+                    .filter_map(|top| top.downcast::<gtk::Window>().ok())
+                    .filter(|top| {
+                        top.is_visible() && top != shell.window.upcast_ref::<gtk::Window>()
+                    })
+                    .collect();
+                let roots = if dialogs.is_empty() {
+                    vec![window.clone()]
+                } else {
+                    opened.push(format!("{}: {wording}", pane.id));
+                    dialogs.iter().map(|it| it.clone().upcast()).collect()
+                };
+                for root in roots {
+                    let found = tree::unnamed(&root);
+                    missing.extend(
+                        found
+                            .into_iter()
+                            .map(|it| format!("{}, {wording}: {it}", pane.id)),
+                    );
+                }
+                for dialog in dialogs {
+                    dialog.destroy();
+                }
             }
         }
+        println!("dialogs opened: {opened:#?}");
+        assert!(!opened.is_empty(), "no button opened a dialog");
         // A kept pane stays in the window, so it is found again on each later pane: each once.
         let mut seen = std::collections::HashSet::new();
         missing.retain(|it| seen.insert(it.split_once(": ").map(|(_, what)| what.to_owned())));
         assert!(missing.is_empty(), "controls with no name: {missing:#?}");
         shell.window.close();
+    }
+
+    /// The colour `widget` shows at `x`, `y`, as (red, green, blue).
+    pub fn shown(widget: &impl IsA<gtk::Widget>, x: usize, y: usize) -> [u8; 3] {
+        let widget = widget.upcast_ref::<gtk::Widget>();
+        let (width, height) = (widget.width(), widget.height());
+        let snapshot = gtk::Snapshot::new();
+        gtk::WidgetPaintable::new(Some(widget)).snapshot(
+            &snapshot,
+            f64::from(width),
+            f64::from(height),
+        );
+        let texture = widget
+            .native()
+            .and_then(|native| native.renderer())
+            .expect("a renderer")
+            .render_texture(
+                snapshot.to_node().expect("something drawn"),
+                Some(&gtk::graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                )),
+            );
+        let stride = width as usize * 4;
+        let mut data = vec![0; stride * height as usize];
+        texture.download(&mut data, stride);
+        // Blue, green, red, alpha.
+        let at = y * stride + x * 4;
+        [data[at + 2], data[at + 1], data[at]]
     }
 
     /// The widgets under `root`, depth first.
@@ -1121,10 +1241,11 @@ pub(crate) mod tests {
         found
     }
 
-    /// V30: in the real Users pane, "Add an account…" is not touching the card above it.
+    /// V30: on the real Accounts pane, "Add a person…" is not touching the card above it: it stands in the line with
+    /// its own heading, and the sections keep the page's gap.
     #[test]
     #[ignore = "needs a display"]
-    fn the_add_account_button_in_users_is_clear_of_the_card_above() {
+    fn the_add_person_button_is_clear_of_the_card_above() {
         gtk::init().expect("a display");
         let users = crate::panes::build("users");
         let add = all_under(&users)
@@ -1133,13 +1254,14 @@ pub(crate) mod tests {
             .find(|button| {
                 button
                     .label()
-                    .is_some_and(|label| label.starts_with("Add an account"))
+                    .is_some_and(|label| label.starts_with("Add a person"))
             })
-            .expect("the Add an account button");
-        assert!(add.margin_top() >= 14, "a gap of {} px", add.margin_top());
+            .expect("the Add a person button");
+        let top = add.parent().expect("its line");
         assert!(
-            add.prev_sibling().is_some(),
-            "and it is under something, the card"
+            top.first_child()
+                .is_some_and(|first| first.has_css_class("section-heading")),
+            "beside the section's heading, over its card"
         );
     }
 
@@ -1199,6 +1321,63 @@ pub(crate) mod tests {
         assert!(too_wide.is_empty(), "wider than the window: {too_wide:?}");
     }
 
+    /// The design's sheet: cards 620 wide, however wide the window, and no wider than a narrow one leaves.
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_cards_are_620_wide_at_most() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        for (window, cards) in [(1400, 620), (500, 420)] {
+            let (scrolled, column) = page();
+            let card = group();
+            card.append(&row(
+                "A label",
+                Some("A note that is far longer than a card is wide, and then some more of it, so that it has to be wrapped onto lines"),
+                &value("42"),
+            ));
+            column.append(&card);
+            let holder = gtk::Window::new();
+            holder.set_default_size(window, 400);
+            holder.set_child(Some(&scrolled));
+            holder.present();
+            settle(400);
+            // With its border.
+            let wide = card.compute_bounds(&column).expect("laid out").width();
+            assert_eq!(wide as i32, cards, "in a window {window} wide");
+            holder.destroy();
+        }
+    }
+
+    /// The design's slider row is 44 px like every other, with a track of 168.
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_slider_row_is_44_high_with_a_168_px_track() {
+        gtk::init().expect("a display");
+        crate::load_css();
+        let (scrolled, column) = page();
+        let card = group();
+        let line = slider(0.0, 100.0, 1.0, 40.0, "", "", |_| {});
+        let scale = line
+            .first_child()
+            .and_downcast::<gtk::Scale>()
+            .expect("the scale");
+        let row = row("A slider", None, &line);
+        card.append(&row);
+        column.append(&card);
+        let holder = gtk::Window::new();
+        // As `settings`, whose sheet the rows are drawn by.
+        holder.add_css_class("settings");
+        autark_common::app::adopt(&holder);
+        holder.set_default_size(960 - 252, 400);
+        holder.set_child(Some(&scrolled));
+        holder.present();
+        settle(400);
+        // The only row of its card, so no hairline under it.
+        let high = row.compute_bounds(&column).expect("laid out").height();
+        assert_eq!((high as i32, scale.range_rect().width()), (44, 168));
+        holder.destroy();
+    }
+
     /// S49: the wheel over a slider without focus scrolls the page and leaves the value; with focus the slider takes it.
     #[test]
     #[ignore = "needs a display"]
@@ -1216,8 +1395,8 @@ pub(crate) mod tests {
         holder.set_default_size(700, 400);
         holder.set_child(Some(&scrolled));
         holder.present();
-        let context = gtk::glib::MainContext::default();
-        while context.iteration(false) {}
+        // Until the compositor has given the window its size.
+        settle(300);
         let scale = slider
             .first_child()
             .and_then(|first| first.next_sibling())

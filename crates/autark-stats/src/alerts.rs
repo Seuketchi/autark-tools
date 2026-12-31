@@ -27,8 +27,9 @@ use serde::Deserialize;
 /// cpu_pressure = 50         # percent of a ten second window that tasks waited for a processor
 /// cpu_minutes = 2           # for this long without a break
 /// temperature = true
-/// temperature_celsius = 90  # the hottest processor sensor, in degrees
+/// temperature_celsius = 93  # the hottest processor sensor, in degrees
 /// temperature_check = 60    # seconds between looks, 60 at the least
+/// memory = true             # ask to force quit something when memory runs short
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +40,7 @@ pub struct Config {
     pub temperature: bool,
     pub temperature_celsius: u32,
     pub temperature_check: u32,
+    pub memory: bool,
 }
 
 impl Default for Config {
@@ -48,8 +50,9 @@ impl Default for Config {
             cpu_pressure: 50,
             cpu_minutes: 2,
             temperature: true,
-            temperature_celsius: 90,
+            temperature_celsius: 93,
             temperature_check: 60,
+            memory: true,
         }
     }
 }
@@ -545,6 +548,17 @@ mod tests {
         (0..count)
             .map(|i| machine.fired(start + Duration::from_secs(10 * u64::from(i))))
             .collect()
+    }
+
+    #[test]
+    fn the_memory_warning_has_a_switch_and_the_hot_notice_waits_past_the_automations_ceiling() {
+        let config = Config::default();
+        assert!(config.memory);
+        // The automations hold the processor at 90 degrees: a notice there would come on every long load.
+        assert_eq!(config.temperature_celsius, 93);
+        let off: Config = toml::from_str("memory = false").unwrap();
+        assert!(!off.memory && off.cpu && off.temperature);
+        assert!(!config.cpu_differs(&off) && !config.temperature_differs(&off));
     }
 
     #[test]

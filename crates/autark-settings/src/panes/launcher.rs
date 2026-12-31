@@ -13,18 +13,64 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
 use crate::{config, privileged, ui};
 
+mod picture;
+
+use picture::Picture;
+
 const MODES: [(&str, &str); 3] = [("auto", "Clean"), ("ask", "Ask"), ("off", "Leave")];
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title(
-        "Launcher",
-        Some("Changes apply the next time the launcher needs them."),
-    ));
+    column.append(&ui::title("Launcher", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
     status.set_visible(false);
+
+    // ---- Picture -----------------------------------------------------------------------------------------------
+    let picture = Picture::new();
+    column.append(&picture.frame);
+
+    // ---- Snippets ----------------------------------------------------------------------------------------------
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let add = ui::button("Add a snippet", |_| {});
+    add.set_halign(gtk::Align::End);
+    add.set_hexpand(true);
+    let snippets = Rc::new(Snippets {
+        list: list.clone(),
+        add: add.clone(),
+        status: status.clone(),
+        flushes: Flushes::default(),
+        picture,
+    });
+    add.connect_clicked({
+        let snippets = Rc::downgrade(&snippets);
+        move |_| {
+            if let Some(snippets) = snippets.upgrade() {
+                snippets.add();
+            }
+        }
+    });
+    fill(&snippets);
+    // What is on the page reaches this weakly: the page itself holds it.
+    page.connect_destroy({
+        let snippets = RefCell::new(Some(snippets.clone()));
+        move |_| drop(snippets.take())
+    });
+    body.append(&list);
+    let said = ui::note(
+        "Type the keyword in the launcher to find a snippet; picking it copies its text, with {date}, {time} and {clipboard} filled in.",
+    );
+    said.set_wrap(true);
+    body.append(&said);
+    let section = ui::section("Snippets", None, &body);
+    section
+        .first_child()
+        .and_downcast::<gtk::Box>()
+        .expect("the heading's line")
+        .append(&add);
+    column.append(&section);
 
     // ---- Links -------------------------------------------------------------------------------------------------
     let group = ui::group();
@@ -45,9 +91,8 @@ pub fn build() -> gtk::Widget {
         Some("Take utm_source, fbclid and the like off a link you copy: do it, ask first, or leave it"),
         &modes,
     ));
-    column.append(&ui::section("Clean URL", None, &group));
 
-    // ---- Tracking parameters ------------------------------------------------------------------------------------
+    // The person's own tracking parameters wait behind "Edit…": most never need them.
     let params = params_path();
     let (area, _) = text_area(
         "Your tracking parameters, one name a line",
@@ -59,36 +104,25 @@ pub fn build() -> gtk::Widget {
         },
     );
     let own = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    ui::mark_row(&own);
     own.append(&area);
-    own.append(&ui::note(
-        "One name a line. A * at the end matches every name that starts that way; # starts a comment. Autark’s own list always applies.",
-    ));
-    column.append(&ui::section("Your tracking parameters", None, &own));
-
-    // ---- Snippets ----------------------------------------------------------------------------------------------
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    let flushes = Flushes::default();
-    fill(&list, &status, &flushes);
-    let add = ui::button("Add a snippet", {
-        let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
-        move |_| {
-            flush_all(&flushes);
-            let result = change_snippets(add_snippet);
-            let failed = result.is_err();
-            report(&status, result);
-            if !failed {
-                fill(&list, &status, &flushes);
-            }
-        }
+    let how = ui::note(
+        "One name a line. A * at the end matches every name that starts that way; # starts a comment.",
+    );
+    how.set_wrap(true);
+    own.append(&how);
+    let revealed = gtk::Revealer::builder().child(&own).build();
+    let edit = ui::button("Edit…", {
+        let revealed = revealed.clone();
+        move |_| revealed.set_reveal_child(!revealed.reveals_child())
     });
-    add.set_halign(gtk::Align::Start);
-    let snippets = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    snippets.append(&list);
-    snippets.append(&add);
-    snippets.append(&ui::note(
-        "Type the keyword in the launcher to find a snippet; picking it copies its text, with {date}, {time} and {clipboard} filled in.",
+    group.append(&ui::row(
+        "Your tracking parameters",
+        Some("Autark’s own list always applies."),
+        &edit,
     ));
-    column.append(&ui::section("Snippets", None, &snippets));
+    group.append(&revealed);
+    column.append(&ui::section("Clean URL", None, &group));
 
     // ---- Screenshots -------------------------------------------------------------------------------------------
     let group = ui::group();
@@ -404,11 +438,48 @@ fn flush_all(flushes: &Flushes) {
     }
 }
 
+/// The snippets' part of the page.
+struct Snippets {
+    list: gtk::Box,
+    /// "Add a snippet" beside the heading: an empty list has its own, in its card.
+    add: gtk::Button,
+    status: gtk::Label,
+    flushes: Flushes,
+    picture: Picture,
+}
+
+impl Snippets {
+    fn add(self: &Rc<Self>) {
+        flush_all(&self.flushes);
+        let result = change_snippets(add_snippet);
+        let failed = result.is_err();
+        report(&self.status, result);
+        if !failed {
+            fill(self);
+        }
+    }
+
+    /// Pictures what the file says now.
+    fn picture_again(&self) {
+        self.picture
+            .show(&snippets(&config::read_path(&config::path("snippets"))));
+    }
+}
+
 /// Makes the snippets' rows again from the file.
-fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
+fn fill(page: &Rc<Snippets>) {
+    let Snippets {
+        list,
+        add,
+        status,
+        flushes,
+        ..
+    } = &**page;
     ui::clear(list);
     flushes.borrow_mut().clear();
     let document = config::read_path(&config::path("snippets"));
+    page.picture.show(&snippets(&document));
+    add.set_visible(editable(&document) && !snippets(&document).is_empty());
     if !editable(&document) {
         let note = ui::note(
             "snippets.toml lists its snippets another way than [[snippet]] tables, so edit it by hand.",
@@ -419,15 +490,30 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
     }
     let all = snippets(&document);
     if all.is_empty() {
-        list.append(&ui::note("No snippets yet."));
+        let card = ui::group();
+        let inside = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        inside.add_css_class("empty-card");
+        inside.append(&gtk::Label::new(Some("No snippets yet.")));
+        let first = ui::button("Add a snippet", {
+            let page = Rc::downgrade(page);
+            move |_| {
+                if let Some(page) = page.upgrade() {
+                    page.add();
+                }
+            }
+        });
+        first.add_css_class("suggested-action");
+        first.set_halign(gtk::Align::Center);
+        inside.append(&first);
+        card.append(&inside);
+        list.append(&card);
     }
     for (index, snippet) in all.into_iter().enumerate() {
         let group = ui::group();
         // What the row shows of the file: a change goes in only while the file still says this at `index`.
         let seen = Rc::new(RefCell::new(snippet.clone()));
         let set = |key: &'static str| {
-            let (status, list, flushes, seen) =
-                (status.clone(), list.clone(), flushes.clone(), seen.clone());
+            let (status, page, seen) = (status.clone(), Rc::downgrade(page), seen.clone());
             move |value: &str| {
                 let value = value.to_owned();
                 let mut made = false;
@@ -441,9 +527,11 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
                         &status,
                         Err("snippets.toml changed, so the list was read again; make the change again.".to_owned()),
                     );
-                    let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
+                    let (page, status) = (page.clone(), status.clone());
                     glib::idle_add_local_once(move || {
-                        fill(&list, &status, &flushes);
+                        if let Some(page) = page.upgrade() {
+                            fill(&page);
+                        }
                         status.set_visible(true);
                     });
                     return false;
@@ -458,12 +546,18 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
                 }
                 let ok = result.is_ok();
                 report(&status, result);
+                if let Some(page) = page.upgrade() {
+                    page.picture_again();
+                }
                 ok
             }
         };
         let name_field = ui::field(&snippet.0, 28, set("name"));
+        name_field.set_width_request(260);
         group.append(&ui::row("Name", None, &name_field));
         let keyword_field = ui::field(&snippet.1, 12, set("keyword"));
+        keyword_field.set_width_request(260);
+        keyword_field.add_css_class("mono");
         group.append(&ui::row(
             "Keyword",
             Some("Optional: typing it finds the snippet"),
@@ -475,36 +569,43 @@ fn fill(list: &gtk::Box, status: &gtk::Label, flushes: &Flushes) {
         } else {
             format!("Text of the snippet {}", snippet.0)
         };
-        let (area, flush) = text_area(&called, &snippet.2, 80, move |text| {
+        let (area, flush) = text_area(&called, &snippet.2, 30, move |text| {
             change(&text);
         });
         flushes.borrow_mut().push(flush);
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        ui::mark_row(&body);
-        body.append(&ui::row_label("Text", None));
-        body.append(&area);
-        group.append(&body);
+        // One line high until its text has more, at the fields' width.
+        if let Some(scrolled) = area.child().and_downcast::<gtk::ScrolledWindow>() {
+            scrolled.set_propagate_natural_height(true);
+            scrolled.set_max_content_height(120);
+        }
+        area.set_size_request(260, -1);
+        area.add_css_class("snippet-text");
+        group.append(&ui::row("Text", None, &area));
         let remove = ui::button("Remove", {
-            let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
+            let page = Rc::downgrade(page);
             move |button| {
-                let (list, status, flushes) = (list.clone(), status.clone(), flushes.clone());
+                let page = page.clone();
                 privileged::confirm(
                     button,
                     "Remove this snippet?",
                     "Its name, keyword and text are deleted. This can't be undone.",
                     "Remove",
                     move || {
-                        flush_all(&flushes);
+                        let Some(page) = page.upgrade() else {
+                            return;
+                        };
+                        flush_all(&page.flushes);
                         let result = change_snippets(|document| remove_snippet(document, index));
                         let failed = result.is_err();
-                        report(&status, result);
+                        report(&page.status, result);
                         if !failed {
-                            fill(&list, &status, &flushes);
+                            fill(&page);
                         }
                     },
                 );
             }
         });
+        remove.add_css_class("danger");
         group.append(&ui::row("Remove this snippet", None, &remove));
         list.append(&group);
     }
@@ -704,5 +805,54 @@ mod tests {
                 .to_string_lossy()
                 .ends_with("autark/tracking-params.txt")
         );
+    }
+
+    fn all(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+        found.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            all(&next, found);
+            child = next.next_sibling();
+        }
+    }
+
+    fn labelled(page: &gtk::Widget, text: &str) -> Option<gtk::Label> {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        found
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .find(|label| label.text() == text)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_tracking_list_waits_behind_edit_and_the_first_snippet_is_pictured() {
+        let file = config::path("snippets");
+        assert!(file.starts_with("/tmp"), "not the real {}", file.display());
+        std::fs::create_dir_all(file.parent().expect("a folder")).unwrap();
+        std::fs::write(
+            &file,
+            "[[snippet]]\nname = \"Sign-off\"\nkeyword = \"sig\"\ntext = \"Best,\\nMe\"\n",
+        )
+        .unwrap();
+        gtk::init().expect("a display");
+        let page = build();
+        // The picture types the first snippet's keyword and shows it on one line.
+        assert!(labelled(&page, "Best, Me").is_some());
+        let mut widgets = Vec::new();
+        all(&page, &mut widgets);
+        let edit = widgets
+            .iter()
+            .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+            .find(|button| button.label().as_deref() == Some("Edit…"))
+            .expect("Edit…");
+        let list = widgets
+            .iter()
+            .find_map(|widget| widget.downcast_ref::<gtk::Revealer>())
+            .expect("the tracking list");
+        assert!(!list.reveals_child());
+        edit.emit_clicked();
+        assert!(list.reveals_child());
     }
 }

@@ -255,11 +255,36 @@ fn client_fields<'a>(client: &'a Client, fields: &[(&'a str, &'a str)]) -> Vec<(
     all
 }
 
-fn token_request(url: &str, fields: &[(&str, &str)]) -> Result<Value, String> {
+/// Why a new token was not had.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// `invalid_grant`: the provider no longer honours what was sent. For a refresh token, only signing in again helps.
+    GrantRefused(String),
+    /// Anything else, such as no network: it may work another time.
+    Other(String),
+}
+
+impl Failed {
+    /// What to say of it.
+    pub fn why(self) -> String {
+        match self {
+            Failed::GrantRefused(why) | Failed::Other(why) => why,
+        }
+    }
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Failed::Other(why)
+    }
+}
+
+fn token_request(url: &str, fields: &[(&str, &str)]) -> Result<Value, Failed> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
-        .https_only(true)
+        // Unit tests answer on this computer, in the clear.
+        .https_only(!cfg!(test))
         .build()
         .into();
     let response = agent
@@ -279,7 +304,11 @@ fn token_request(url: &str, fields: &[(&str, &str)]) -> Result<Value, String> {
             .as_str()
             .or(value["error"].as_str())
             .unwrap_or("refused");
-        return Err(format!("sign-in refused: {why}"));
+        let why = format!("sign-in refused: {why}");
+        return Err(match value["error"].as_str() {
+            Some("invalid_grant") => Failed::GrantRefused(why),
+            _ => Failed::Other(why),
+        });
     }
     Ok(value)
 }
@@ -303,7 +332,8 @@ pub fn exchange(
                 ("code_verifier", verifier),
             ],
         ),
-    )?;
+    )
+    .map_err(Failed::why)?;
     let (access, refresh) = read_tokens(&reply, provider, client)?;
     let refresh = refresh.ok_or("the provider sent no refresh token; remove the app's access in your account settings and try again")?;
     Ok((access, refresh))
@@ -315,7 +345,7 @@ pub fn refresh(
     provider: &Provider,
     client: &Client,
     refresh_token: &str,
-) -> Result<(Access, Option<String>), String> {
+) -> Result<(Access, Option<String>), Failed> {
     let reply = token_request(
         provider.token_url,
         &client_fields(
@@ -326,7 +356,7 @@ pub fn refresh(
             ],
         ),
     )?;
-    read_refreshed(&reply, provider, client, refresh_token)
+    Ok(read_refreshed(&reply, provider, client, refresh_token)?)
 }
 
 /// What a refresh reply holds: the access token, and a refresh token only if it is a different one.

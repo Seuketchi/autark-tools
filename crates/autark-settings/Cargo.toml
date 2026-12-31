@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
 autark-airplane = { version = "0.0.0", path = "../autark-airplane" }
+autark-hw = { version = "0.0.0", path = "../autark-hw" }
 autark-pkg = { version = "0.0.0", path = "../autark-pkg", default-features = false }
 autark-common = { version = "0.0.0", path = "../autark-common", features = ["audio", "style", "launch"] }
 autark-vpn-helper = { version = "0.0.0", path = "../autark-vpn-helper" }

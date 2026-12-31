@@ -1,5 +1,6 @@
-//! Notifications: Focus (do not disturb) through `autark-notifyd` live, its `notifyd.toml` for how long banners stay,
-//! how many show at once, and `alerts.toml` for when the processor is worth a notice.
+//! Notifications: Focus through `autark-notifyd` live, its `notifyd.toml` for how long banners stay, how many show
+//! at once, and `alerts.toml` for when the processor is worth a notice. The picture follows the daemon and the banner
+//! settings.
 //! The daemons follow their files, so every change applies as it is made. The chime is on the Sound pane, and the lock
 //! screen's text on Fingerprint & Lock.
 
@@ -7,10 +8,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use gtk::glib;
 use gtk::prelude::*;
 
 use crate::{bus, config, ui};
+
+mod picture;
 
 #[zbus::proxy(
     interface = "org.autark.Notifications1",
@@ -19,11 +23,28 @@ use crate::{bus, config, ui};
 )]
 trait Notifications {
     fn set_focus(&self, on: bool) -> zbus::Result<()>;
-    #[zbus(property)]
+    /// The daemon never signals it, so it is read each time.
+    #[zbus(property(emits_changed_signal = "false"))]
     fn focus(&self) -> zbus::Result<bool>;
+    /// What waits in the centre: app, icon, summary, body and when.
+    fn kept(&self) -> zbus::Result<Vec<(String, String, String, String, i64)>>;
 }
 
+/// The hot notice's temperature when `alerts.toml` names none, as `autark-stats` has it.
+const HOT: i64 = 93;
+
+const UNIT: &str = "autark-notifyd.service";
+
 pub fn build() -> gtk::Widget {
+    let (page, shown) = make();
+    let listening = glib::spawn_future_local(follow(page.downgrade(), shown));
+    // It waits on the daemon's name for good, holding the page's widgets, so it ends with the page.
+    page.add_weak_ref_notify_local(move || listening.abort());
+    page
+}
+
+/// The page, not yet told anything by the daemon.
+fn make() -> (gtk::Widget, Rc<Shown>) {
     let (page, column) = ui::page();
     column.append(&ui::title("Notifications", None));
     let status = ui::note("");
@@ -41,51 +62,68 @@ pub fn build() -> gtk::Widget {
     };
 
     let now = ui::group();
-    let updating = Rc::new(Cell::new(true));
+    let picture = picture::Picture::new();
+    let updating = Rc::new(Cell::new(false));
     let focus = ui::switch(false, {
-        let (report, updating) = (report.clone(), updating.clone());
+        let (report, updating, picture) = (report.clone(), updating.clone(), picture.clone());
         move |on| {
             if updating.get() {
                 return;
             }
-            let report = report.clone();
+            let (report, picture) = (report.clone(), picture.clone());
             glib::spawn_future_local(async move {
                 let result = async {
-                    NotificationsProxy::new(&bus::session().await?)
-                        .await?
-                        .set_focus(on)
-                        .await
+                    let proxy = NotificationsProxy::new(&bus::session().await?).await?;
+                    proxy.set_focus(on).await?;
+                    Ok::<_, zbus::Error>(proxy.kept().await.map_or(0, |kept| kept.len()))
                 }
                 .await;
-                report(result.map_err(|error| {
+                if let Ok(waiting) = result {
+                    picture.heard(Some((on, waiting)));
+                }
+                report(result.map(drop).map_err(|error| {
                     bus::message(error, "The notification centre (autark-notifyd)")
                 }));
             });
         }
     });
-    glib::spawn_future_local({
-        let (focus, updating, report) = (focus.clone(), updating.clone(), report.clone());
-        async move {
-            let on = async {
-                NotificationsProxy::new(&bus::session().await?)
-                    .await?
-                    .focus()
-                    .await
-            }
-            .await;
-            match on {
-                Ok(on) => focus.set_active(on),
-                Err(error) => report(Err(bus::message(
-                    error,
-                    "The notification centre (autark-notifyd)",
-                ))),
-            }
-            updating.set(false);
+    // Until the daemon answers there is nothing to switch.
+    focus.set_sensitive(false);
+    now.append(&ui::row("Focus", Some("Keep banners and sounds quiet; everything waits in the notification centre (Super+Shift+N)"), &focus));
+    column.append(&picture.frame);
+    let gone = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    gone.set_visible(false);
+    let restart = ui::button("Restart it", {
+        let report = report.clone();
+        move |button| {
+            button.set_sensitive(false);
+            let (report, button) = (report.clone(), button.clone());
+            glib::spawn_future_local(async move {
+                let started = gtk::gio::spawn_blocking(|| {
+                    super::night::start_service(UNIT, "autark-notifyd", &[])
+                })
+                .await;
+                report(started.unwrap_or_else(|_| Err("Couldn’t restart it.".to_owned())));
+                button.set_sensitive(true);
+            });
         }
     });
-    now.append(&ui::row("Focus", Some("Keep banners and sounds quiet; everything waits in the notification centre (Super+Shift+N)"), &focus));
-    column.append(&ui::section("Now", None, &now));
+    restart.add_css_class("suggested");
+    gone.append(&ui::notice(
+        "Notifications aren’t running",
+        Some("Apps can’t reach you until they do. Your choices are kept."),
+        Some(&restart),
+    ));
+    column.append(&gone);
+    column.append(&now);
+    let view = Rc::new(Shown {
+        picture,
+        gone,
+        focus,
+        updating,
+    });
 
+    let shown_picture = view.picture.clone();
     let document = config::read("notifyd");
     let banners = ui::group();
     let set = {
@@ -106,9 +144,16 @@ pub fn build() -> gtk::Widget {
     shown.set_xalign(1.0);
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let debounce = ui::Debounce::saving();
+    let max = config::get_int(&document, "max_banners")
+        .unwrap_or(3)
+        .clamp(1, 8);
+    let allowed = Rc::new(Cell::new(max as usize));
+    shown_picture.arrive(max as usize);
     line.append(&ui::slider(1.0, 30.0, 1.0, seconds as f64, "", "", {
         let (shown, set) = (shown.clone(), set.clone());
+        let (picture, allowed) = (shown_picture.clone(), allowed.clone());
         move |seconds| {
+            picture.arrive(allowed.get());
             let seconds = seconds.round() as i64;
             shown.set_label(&format!("{seconds} s"));
             let set = set.clone();
@@ -120,13 +165,10 @@ pub fn build() -> gtk::Widget {
     line.append(&shown);
     banners.append(&ui::row(
         "Banners stay for",
-        Some("When the app doesn't say"),
+        Some("When the app doesn’t say"),
         &line,
     ));
 
-    let max = config::get_int(&document, "max_banners")
-        .unwrap_or(3)
-        .clamp(1, 8);
     let counts: Vec<(String, String)> = (1..=6)
         .map(|count| (count.to_string(), count.to_string()))
         .collect();
@@ -139,7 +181,13 @@ pub fn build() -> gtk::Widget {
         Some("Older ones go straight to the centre"),
         &ui::choice(&counts, &max.to_string(), {
             let set = set.clone();
-            move |count| set("max_banners", count.parse::<i64>().unwrap_or(3).into())
+            let picture = shown_picture.clone();
+            move |count| {
+                let count = count.parse::<i64>().unwrap_or(3);
+                allowed.set(count as usize);
+                picture.arrive(count as usize);
+                set("max_banners", count.into())
+            }
         }),
     ));
     column.append(&ui::section("Banners", None, &banners));
@@ -221,7 +269,7 @@ pub fn build() -> gtk::Widget {
         Some("The hottest processor sensor"),
         &numbers(
             "temperature_celsius",
-            number("temperature_celsius", 90, 50, 120),
+            number("temperature_celsius", HOT, 50, 120),
             &[70, 75, 80, 85, 90, 95, 100, 105, 110],
             |degrees| format!("{degrees} °C"),
         ),
@@ -238,7 +286,63 @@ pub fn build() -> gtk::Widget {
     ));
     column.append(&ui::section("System alerts", None, &alerts));
     ui::status_at_top(&column, &status);
-    page.upcast()
+    (page.upcast(), view)
+}
+
+/// What the page shows of the daemon.
+struct Shown {
+    picture: Rc<picture::Picture>,
+    /// The notice that it isn't running, with "Restart it".
+    gone: gtk::Box,
+    focus: gtk::Switch,
+    /// Set while the switch is moved to match the daemon, so that isn't sent back as a change.
+    updating: Rc<Cell<bool>>,
+}
+
+impl Shown {
+    /// What the daemon said (Focus, and how many wait in the centre), or `None` when it isn't running.
+    fn heard(&self, daemon: Option<(bool, usize)>) {
+        self.gone.set_visible(daemon.is_none());
+        self.focus.set_sensitive(daemon.is_some());
+        if let Some((focus, _)) = daemon {
+            self.updating.set(true);
+            self.focus.set_active(focus);
+            self.updating.set(false);
+        }
+        self.picture.heard(daemon);
+    }
+}
+
+async fn read(proxy: &NotificationsProxy<'_>) -> Option<(bool, usize)> {
+    let focus = proxy.focus().await.ok()?;
+    Some((focus, proxy.kept().await.map_or(0, |kept| kept.len())))
+}
+
+/// Keeps the page in step with the daemon: asks when it starts or stops, and each time the page is shown again.
+async fn follow(page: glib::WeakRef<gtk::Widget>, shown: Rc<Shown>) {
+    let asked = async {
+        let proxy = NotificationsProxy::new(&bus::session().await?).await?;
+        let owners = proxy.inner().receive_owner_changed().await?;
+        Ok::<_, zbus::Error>((proxy, owners))
+    }
+    .await;
+    let Ok((proxy, mut owners)) = asked else {
+        shown.heard(None);
+        return;
+    };
+    if let Some(page) = page.upgrade() {
+        let (proxy, shown) = (proxy.clone(), shown.clone());
+        page.connect_map(move |_| {
+            let (proxy, shown) = (proxy.clone(), shown.clone());
+            glib::spawn_future_local(async move { shown.heard(read(&proxy).await) });
+        });
+    }
+    loop {
+        shown.heard(read(&proxy).await);
+        if owners.next().await.is_none() {
+            return;
+        }
+    }
 }
 
 /// `steps`, with `current` among them, in order.
@@ -271,6 +375,146 @@ fn minutes(count: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::tests::settle;
+
+    fn under(widget: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![widget.clone()];
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            found.extend(under(&next));
+            child = next.next_sibling();
+        }
+        found
+    }
+
+    /// The labels on screen.
+    fn said(page: &gtk::Widget) -> Vec<String> {
+        under(page)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .filter(|label| {
+                label.is_mapped()
+                    && std::iter::successors(Some(label.clone().upcast::<gtk::Widget>()), |w| {
+                        w.parent()
+                    })
+                    .all(|w| w.opacity() > 0.01)
+            })
+            .map(|label| label.text().to_string())
+            .collect()
+    }
+
+    /// The page in a window, with `notifyd` as its notifyd.toml.
+    fn open(notifyd: &str) -> (gtk::Window, gtk::Widget, Rc<Shown>) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {home}"
+        );
+        let config = std::path::PathBuf::from(home).join(".config/autark");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("notifyd.toml"), notifyd).unwrap();
+        let _ = std::fs::remove_file(config.join("alerts.toml"));
+        gtk::init().expect("a display");
+        crate::load_css();
+        let (page, shown) = make();
+        let window = gtk::Window::new();
+        window.set_default_size(700, 1400);
+        window.set_child(Some(&page));
+        window.present();
+        (window, page, shown)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a private bus"]
+    fn a_page_thrown_away_is_not_held_by_the_task_that_listens() {
+        gtk::init().expect("a display");
+        let page = build();
+        settle(500);
+        let switch = under(&page)
+            .into_iter()
+            .find_map(|widget| widget.downcast::<gtk::Switch>().ok())
+            .expect("the Focus switch")
+            .downgrade();
+        drop(page);
+        settle(500);
+        assert!(switch.upgrade().is_none());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_picture_shows_as_many_banners_as_may_stand_at_once() {
+        for (config, apps) in [
+            ("", &["Viber", "Files", "Notes"][..]),
+            ("max_banners = 1\n", &["Viber"][..]),
+        ] {
+            let (window, page, shown) = open(config);
+            shown.heard(Some((false, 0)));
+            settle(500);
+            let said = said(&page);
+            for app in ["Viber", "Files", "Notes", "Web"] {
+                assert_eq!(
+                    said.iter().any(|s| s == app),
+                    apps.contains(&app),
+                    "{app}: {said:?}"
+                );
+            }
+            window.close();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn under_focus_the_picture_says_how_many_wait_in_the_centre() {
+        let (window, page, shown) = open("");
+        shown.heard(Some((true, 3)));
+        settle(600);
+        let words = said(&page);
+        assert!(
+            words.iter().any(|s| s == "3 waiting in the centre"),
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|s| s == "Files"),
+            "behind the newest, no words: {words:?}"
+        );
+        shown.heard(Some((true, 0)));
+        settle(600);
+        assert!(said(&page).iter().any(|s| s == "Nothing waiting"));
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn with_no_daemon_the_page_says_so_and_offers_to_restart_it() {
+        let (window, page, shown) = open("");
+        shown.heard(None);
+        settle(500);
+        let words = said(&page);
+        for text in [
+            "Notifications aren’t running",
+            "Apps can’t reach you until they do. Your choices are kept.",
+            "Restart it",
+            // What is set stays in reach.
+            "Banners stay for",
+        ] {
+            assert!(words.iter().any(|s| s == text), "{text}: {words:?}");
+        }
+        assert!(
+            !words.iter().any(|s| s == "Viber"),
+            "no banner arrives: {words:?}"
+        );
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn with_no_file_hot_is_the_daemons_own_93_degrees() {
+        let (window, page, _shown) = open("");
+        settle(300);
+        let words = said(&page);
+        assert!(words.iter().any(|s| s == "93 °C"), "{words:?}");
+        window.close();
+    }
 
     #[test]
     fn a_value_from_the_file_between_the_steps_is_offered_in_its_place() {

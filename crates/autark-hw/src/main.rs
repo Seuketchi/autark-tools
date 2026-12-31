@@ -4,11 +4,11 @@
 //!   autark-hw doctor    only what needs attention, and what to do about it
 //!   autark-hw controls  the laptop's backlights, battery, fans, radios and power profile
 //!   autark-hw watch     stays running, and says when hardware that needs attention appears
+//!   autark-hw rules     stays running, and carries out the automations (see `rules`)
 
+#[path = "rules/daemon.rs"]
+mod daemon;
 mod gui;
-#[cfg(test)]
-#[path = "../../autark-common/testing/pane_check.rs"]
-mod pane_check;
 mod watch;
 
 use autark_hw::aliases;
@@ -18,7 +18,7 @@ use autark_hw::doctor::{self, Finding, Machine, Status};
 use autark_hw::kernel_log;
 
 const USAGE: &str =
-    "usage: autark-hw [devices|doctor|controls|watch]   (no command opens the window)";
+    "usage: autark-hw [devices|doctor|controls|watch|rules]   (no command opens Settings)";
 
 fn kernel() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -56,6 +56,7 @@ fn main() -> std::process::ExitCode {
     match command.as_deref() {
         None => return gui::run(),
         Some("watch") => return watch::run(),
+        Some("rules") => return daemon::run(),
         Some("devices") => {
             let (findings, _) = findings();
             let mut shown: Option<Class> = None;

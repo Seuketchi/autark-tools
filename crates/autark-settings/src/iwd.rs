@@ -109,7 +109,7 @@ pub struct Known {
     pub name: String,
     pub kind: String,
     pub auto_connect: bool,
-    last_connected: String,
+    pub last_connected: String,
 }
 
 type Properties = HashMap<String, OwnedVariant>;
