@@ -2514,7 +2514,8 @@ mod tests {
         std::fs::create_dir(dir.join("into")).unwrap();
         std::fs::write(dir.join("a"), "a").unwrap();
         let huge = std::fs::File::create(dir.join("huge")).unwrap();
-        huge.set_len(1 << 50).unwrap();
+        // Under the 16 TB an ext4 file may have, and more than any test machine has free.
+        huge.set_len(1 << 43).unwrap();
         let both = vec![dir.join("a"), dir.join("huge")];
         let done = run(Op::Copy(both.clone(), dir.join("into")));
         assert!(
