@@ -32,7 +32,9 @@ if [ -n "${AUTARK_TEST_WORK:-}" ]; then
   mkdir -p "$AUTARK_TEST_WORK"
   WORK=$(cd "$AUTARK_TEST_WORK" && pwd -P)
 else
-  WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/arch-binary.XXXXXX")
+  # Not under /var: autark-arch-run takes that for a system folder, so the tools could not run from the work folder.
+  mkdir -p "${TMPDIR:-$HOME/.cache}"
+  WORK=$(mktemp -d "${TMPDIR:-$HOME/.cache}/arch-binary.XXXXXX")
   WORK=$(cd "$WORK" && pwd -P)
   remove=yes
 fi
@@ -206,11 +208,30 @@ refused jq 'corrupted|signature|checksum|invalid'
 ok "a tampered package is refused"
 
 # --- upgrade and remove ------------------------------------------------------------------------------------------
+# A change while a tool runs: the tool keeps the root it was started from.
+HOME=$FILES setsid bash -c 'cd "$HOME" && exec "$0" -nostdin -loglevel error -re -f lavfi -i sine=duration=600 during.wav' \
+  "$ROOT/usr/bin/ffmpeg" &
+group=$!
+sleep 4
 pkg -y install htop >"$WORK/htop.log" 2>&1 || { tail -20 "$WORK/htop.log"; fail "install htop (its desktop file says Terminal=true)"; }
+[ -d "$ARCH-held-1" ] || fail "the old root was not kept for the running tool"
+kill -0 "$group" || fail "ffmpeg ended during the install"
+kill -INT -- "-$group"
+wait "$group" || true
+seconds=$(duration during.wav)
+between 1 "$seconds" 600 || fail "the tool that ran through the install did not finish its file (${seconds:-no} seconds)"
+ok "a tool running through an install keeps its root (${seconds}s written)"
 as_me "$ROOT/usr/bin/htop" --version >/dev/null || fail "htop does not run"
+before=$(stat -c %i "$ARCH")
 pkg upgrade >"$WORK/upgrade.log" 2>&1 || { tail -30 "$WORK/upgrade.log"; fail "upgrade"; }
 grep -q 'full system upgrade' "$WORK/upgrade.log" || { cat "$WORK/upgrade.log"; fail "upgrade is not of the whole root"; }
 ok "upgrade brings the whole private root up to date"
+# Right after an install there is nothing outdated, unless Arch released something meanwhile.
+if grep -q 'there is nothing to do' "$WORK/upgrade.log"; then
+  [ "$(stat -c %i "$ARCH")" = "$before" ] || fail "an upgrade with nothing to do copied the private root"
+  ok "and copies nothing when nothing is outdated"
+fi
+[ ! -e "$ARCH-next" ] && [ ! -e "$ARCH-held-1" ] || fail "a copy or an old private root was left behind"
 pkg remove htop >"$WORK/remove.log" 2>&1 || { tail -20 "$WORK/remove.log"; fail "remove htop"; }
 [ ! -e "$ROOT/usr/bin/htop" ] && [ ! -e "$ARCH/root/usr/bin/htop" ] || fail "htop is still there"
 [ -z "$(compgen -G "$ARCH/cache/htop-*")" ] || fail "htop's download stayed"
