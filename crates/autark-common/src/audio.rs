@@ -1,5 +1,5 @@
 //! Sound through PipeWire, for the bar, Settings and the tools that play effects: the outputs and inputs with
-//! their levels and which is the default ([`spawn`]), changes through `wpctl` ([`wpctl`]), the default
+//! their levels and which is the default ([`spawn`]), changes through `wpctl` ([`wpctl`]; `pactl` for a balance), the default
 //! input's live level ([`meter`]) and the two sound effects ([`play`]), synthesized here rather than shipped
 //! as files. PipeWire runs its own loop, so each of these has a thread of its own.
 //!
@@ -19,6 +19,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_channel::Sender;
 use pipewire as pw;
@@ -89,13 +90,17 @@ impl Snapshot {
 /// Changes go through `wpctl`: WirePlumber owns the hardware volume, so a volume set directly on the
 /// PipeWire node doesn't stick.
 pub fn wpctl(args: &[&str]) {
-    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    run("wpctl", args.iter().map(|arg| arg.to_string()).collect());
+}
+
+/// Runs a volume tool on a thread of its own, saying when it fails.
+fn run(program: &'static str, args: Vec<String>) {
     std::thread::spawn(
-        move || match std::process::Command::new("wpctl").args(&args).status() {
+        move || match std::process::Command::new(program).args(&args).status() {
             Ok(status) if !status.success() => {
-                eprintln!("audio: wpctl {}: {status}", args.join(" "))
+                eprintln!("audio: {program} {}: {status}", args.join(" "))
             }
-            Err(error) => eprintln!("audio: wpctl: {error}"),
+            Err(error) => eprintln!("audio: {program}: {error}"),
             Ok(_) => {}
         },
     );
@@ -107,27 +112,156 @@ pub fn set_default(id: u32) {
 }
 
 /// Sets an output's or an app's volume, 0 to 1 on the scale shown to people.
+/// An output that leans to one side keeps its balance.
 pub fn set_volume(id: u32, volume: f32) {
-    wpctl(&[
-        "set-volume",
-        &id.to_string(),
-        &format!("{:.2}", volume.max(0.0)),
-    ]);
+    let lean = leans().get(&id).cloned();
+    let lean = lean.as_ref().map(|(name, lean)| (name.as_str(), *lean));
+    let (program, args) = volume_command(id, volume.max(0.0), lean);
+    run(program, args);
+}
+
+/// Each output's name and balance by node id, as last seen or set: `wpctl` sets every channel alike, so a volume
+/// set without its balance would even it out.
+static LEANS: Mutex<BTreeMap<u32, (String, f32)>> = Mutex::new(BTreeMap::new());
+
+fn leans() -> MutexGuard<'static, BTreeMap<u32, (String, f32)>> {
+    LEANS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn volume_command(id: u32, volume: f32, lean: Option<(&str, f32)>) -> (&'static str, Vec<String>) {
+    match lean {
+        Some((name, lean)) if !even(lean) => {
+            // Two silent channels would have no balance left in them.
+            let volume = volume.max(RAW_FLOOR / PULSE_FULL);
+            ("pactl", pactl_args(name, balanced(volume, lean)))
+        }
+        _ => {
+            let args = ["set-volume", &id.to_string(), &format!("{volume:.2}")];
+            ("wpctl", args.map(str::to_owned).to_vec())
+        }
+    }
+}
+
+/// A balance too small to tell from none.
+fn even(balance: f32) -> bool {
+    balance.abs() < 0.005
+}
+
+/// `pactl`'s raw full volume, what it shows as 100%.
+const PULSE_FULL: f32 = 65536.0;
+/// The quietest a leaning output's louder side is set, in `pactl`'s raw volume: under -130 dB and shown as 0%, with
+/// both sides still apart for the way up.
+const RAW_FLOOR: f32 = 300.0;
+
+/// Steps the default output's volume by `step` with its balance kept, for a program that doesn't watch PipeWire,
+/// and waits for it; the new volume of its louder side. `None`, with nothing changed, when it's even or `pactl`
+/// can't say: the caller's own way does then.
+pub fn step_default_output(step: f32) -> Option<f32> {
+    let said = std::process::Command::new("pactl")
+        .args(["get-sink-volume", "@DEFAULT_SINK@"])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    let (args, loudest) = step_args(&String::from_utf8_lossy(&said.stdout), step)?;
+    let set = std::process::Command::new("pactl")
+        .args(args)
+        .status()
+        .ok()?;
+    set.success().then_some(loudest)
+}
+
+/// The arguments for [`step_default_output`] from what `pactl get-sink-volume` said, and the new louder side.
+fn step_args(said: &str, step: f32) -> Option<(Vec<String>, f32)> {
+    // "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: …": each raw value is two words before its percent.
+    let words: Vec<&str> = said.lines().next()?.split_whitespace().collect();
+    let channels = words
+        .windows(3)
+        .filter(|w| w[1] == "/" && w[2].ends_with('%'))
+        .map(|w| Some(w[0].parse::<f32>().ok()? / PULSE_FULL))
+        .collect::<Option<Vec<_>>>()?;
+    let [left, right] = channels[..] else {
+        return None;
+    };
+    let lean = balance_of([left, right]);
+    if even(lean) {
+        return None;
+    }
+    let level = left.max(right);
+    // Two silent channels have no balance left in them, so a step down stops short of that.
+    let loudest = (level + step)
+        .min(1.0)
+        .max(level.min(RAW_FLOOR / PULSE_FULL));
+    let args = pactl_args("@DEFAULT_SINK@", balanced(loudest, lean));
+    Some((args, loudest))
 }
 
 pub fn toggle_mute(id: u32) {
     wpctl(&["set-mute", &id.to_string(), "toggle"]);
 }
 
+/// The volumes of the left and the right channel for `volume` with the sound leaning by `balance`, from -1 (all
+/// left) through 0 (even) to 1 (all right): the side it leans to keeps `volume` and the other gives way.
+pub fn balanced(volume: f32, balance: f32) -> [f32; 2] {
+    let balance = balance.clamp(-1.0, 1.0);
+    [
+        volume * (1.0 - balance).min(1.0),
+        volume * (1.0 + balance).min(1.0),
+    ]
+}
+
+/// The balance two channel volumes make, the other way round from [`balanced`]; even when both are silent.
+pub fn balance_of([left, right]: [f32; 2]) -> f32 {
+    let loudest = left.max(right);
+    if loudest <= 0.0 {
+        0.0
+    } else {
+        (right - left) / loudest
+    }
+}
+
+/// `pactl`'s arguments for giving an output a volume of its own on each side. `wpctl` sets every channel alike.
+fn pactl_args(name: &str, channels: [f32; 2]) -> Vec<String> {
+    // Raw volumes: whole percents would round the quiet end of a balance away.
+    let raw = |volume: f32| format!("{:.0}", volume.max(0.0) * PULSE_FULL);
+    ["set-sink-volume", name]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(channels.map(raw))
+        .collect()
+}
+
+/// Sets an output's volume with its balance. `id` and `name` are the same device's; an even balance needs only
+/// `wpctl`.
+pub fn set_balanced(id: u32, name: &str, volume: f32, balance: f32) {
+    leans().insert(id, (name.to_owned(), balance));
+    set_volume(id, volume);
+}
+
 /// Watches PipeWire on a thread of its own; a snapshot comes each time something changes. The channel
 /// closes if PipeWire can't be reached at first; once it was, a lost connection (PipeWire restarting after a
 /// crash or an update) is tried again every `RECONNECT` until it comes back, for as long as anyone listens.
 pub fn spawn() -> async_channel::Receiver<Snapshot> {
+    follow(None)
+}
+
+/// An output's balance as PipeWire tells it, by id; `None` when it has no left and right.
+pub type Balance = (u32, Option<f32>);
+
+/// [`spawn`], and each device's [`Balance`] as it becomes known or changes.
+pub fn spawn_balanced() -> (
+    async_channel::Receiver<Snapshot>,
+    async_channel::Receiver<Balance>,
+) {
+    let (balances, received) = async_channel::unbounded();
+    (follow(Some(balances)), received)
+}
+
+fn follow(balances: Option<Sender<Balance>>) -> async_channel::Receiver<Snapshot> {
     let (updates, received) = async_channel::unbounded();
     std::thread::spawn(move || {
         let mut reached = false;
         loop {
-            match watch(updates.clone(), &mut reached) {
+            match watch(updates.clone(), balances.clone(), &mut reached) {
                 Err(error) if !reached => {
                     eprintln!("audio: {error}");
                     return;
@@ -222,7 +356,16 @@ impl State {
 }
 
 /// Follows PipeWire until the connection is lost; `reached` is set once it connects.
-fn watch(updates: Sender<Snapshot>, reached: &mut bool) -> Result<(), pw::Error> {
+fn watch(
+    updates: Sender<Snapshot>,
+    balances: Option<Sender<Balance>>,
+    reached: &mut bool,
+) -> Result<(), pw::Error> {
+    // After a lost connection node ids are handed out anew, so what was known by id would move the wrong node. Not on a
+    // watcher's first connection: another one in the process may have filled it since.
+    if *reached {
+        leans().clear();
+    }
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -293,6 +436,7 @@ fn watch(updates: Sender<Snapshot>, reached: &mut bool) -> Result<(), pw::Error>
                         };
                         state.borrow_mut().devices.insert(id, entry);
                         state.borrow_mut().send();
+                        let name = name.to_owned();
                         let listener = node
                             .add_listener_local()
                             .info({
@@ -332,10 +476,22 @@ fn watch(updates: Sender<Snapshot>, reached: &mut bool) -> Result<(), pw::Error>
                             })
                             .param({
                                 let state = state.clone();
+                                let balances = balances.clone();
                                 move |_, _, _, _, param| {
                                     let Some(level) = param.and_then(parse_props) else {
                                         return;
                                     };
+                                    let known = leans().get(&id).map_or(0.0, |(_, lean)| *lean);
+                                    let balance =
+                                        param.and_then(|param| parse_balance(param, known));
+                                    if let Some(lean) = balance
+                                        && direction == Direction::Output
+                                    {
+                                        leans().insert(id, (name.clone(), lean));
+                                    }
+                                    if let Some(balances) = &balances {
+                                        let _ = balances.send_blocking((id, balance));
+                                    }
                                     let mut state = state.borrow_mut();
                                     if let Some(device) = state.devices.get_mut(&id) {
                                         device.device.level = Some(level);
@@ -381,6 +537,8 @@ fn watch(updates: Sender<Snapshot>, reached: &mut bool) -> Result<(), pw::Error>
         })
         .global_remove(move |id| {
             nodes.borrow_mut().remove(&id);
+            // Ids are reused.
+            leans().remove(&id);
             let mut state = state.borrow_mut();
             if state.devices.remove(&id).is_some() {
                 state.send();
@@ -448,27 +606,47 @@ fn kind(bus: Option<&str>, name: &str) -> &'static str {
 
 /// The volume and mute from a node's `Props`; channels can differ, so the loudest one counts.
 fn parse_props(param: &Pod) -> Option<Level> {
+    let (volumes, muted) = volumes(param)?;
+    let volume = volumes.into_iter().fold(0.0, f32::max).cbrt();
+    Some(Level {
+        // What shows as 0% is nothing, the floor of a leaning output included: icons and sliders go by it.
+        volume: if volume < 0.005 { 0.0 } else { volume },
+        muted,
+    })
+}
+
+/// Each channel's linear volume, and whether it's muted, from a node's `Props`.
+fn volumes(param: &Pod) -> Option<(Vec<f32>, bool)> {
     let (_, Value::Object(object)) =
         PodDeserializer::deserialize_any_from(param.as_bytes()).ok()?
     else {
         return None;
     };
-    let mut level = Level::default();
-    let mut found = false;
+    let (mut channels, mut muted) = (None, false);
     for property in object.properties {
         match (property.key, property.value) {
             (
                 pw::spa::sys::SPA_PROP_channelVolumes,
                 Value::ValueArray(ValueArray::Float(volumes)),
-            ) => {
-                level.volume = volumes.into_iter().fold(0.0, f32::max).cbrt();
-                found = true;
-            }
-            (pw::spa::sys::SPA_PROP_mute, Value::Bool(muted)) => level.muted = muted,
+            ) => channels = Some(volumes),
+            (pw::spa::sys::SPA_PROP_mute, Value::Bool(value)) => muted = value,
             _ => {}
         }
     }
-    found.then_some(level)
+    Some((channels?, muted))
+}
+
+/// The balance from a node's `Props`; only two channels have one. `known`, the one it had, stays while the
+/// channels are still what it would make to `pactl`'s whole percents: both silent, or so quiet that rounding hides it.
+fn parse_balance(param: &Pod, known: f32) -> Option<f32> {
+    let [left, right] = volumes(param)?.0[..] else {
+        return None;
+    };
+    let shown = [left.cbrt(), right.cbrt()];
+    let made = balanced(shown[0].max(shown[1]), known);
+    // An even `known` has nothing to hold on to: the floor of a leaning output is within a percent of even.
+    let kept = !even(known) && (0..2).all(|side| (made[side] - shown[side]).abs() <= 0.0101);
+    Some(if kept { known } else { balance_of(shown) })
 }
 
 /// `default.audio.sink` holds JSON such as `{ "name": "alsa_output.pci-0000_00_1f.3.analog-stereo" }`.
@@ -518,11 +696,16 @@ impl Drop for Capture {
 
 /// Starts listening. If the sound system can't be reached the chunks simply never come, and the error is printed.
 pub fn capture_output() -> Capture {
+    capture_output_as("Screen recording")
+}
+
+/// [`capture_output`], listed among PipeWire's streams as `app`.
+pub fn capture_output_as(app: &'static str) -> Capture {
     // Room for several seconds, so a busy reader loses nothing; a reader that stops loses the newest.
     let (chunks, received) = async_channel::bounded(512);
     let (quit, quit_received) = pw::channel::channel();
     std::thread::spawn(move || {
-        if let Err(error) = capture(chunks, quit_received) {
+        if let Err(error) = capture(app, chunks, quit_received) {
             eprintln!("audio: capture: {error}");
         }
     });
@@ -555,7 +738,11 @@ fn stereo_format() -> Vec<u8> {
     .unwrap_or_default()
 }
 
-fn capture(chunks: Sender<Vec<f32>>, quit: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
+fn capture(
+    app: &str,
+    chunks: Sender<Vec<f32>>,
+    quit: pw::channel::Receiver<()>,
+) -> Result<(), pw::Error> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -572,7 +759,7 @@ fn capture(chunks: Sender<Vec<f32>>, quit: pw::channel::Receiver<()>) -> Result<
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Screen",
             *pw::keys::STREAM_CAPTURE_SINK => "true",
-            *pw::keys::APP_NAME => "Screen recording",
+            *pw::keys::APP_NAME => app,
         },
     )?;
     let _listener = stream
@@ -841,13 +1028,14 @@ pub fn play_anyway(effect: Effect) {
         // The first buffers can go before the stream is linked, so it starts with 50 ms of quiet.
         let mut padded = vec![0.0; RATE as usize / 20];
         padded.extend(samples(effect, RATE));
-        if let Err(error) = sound(padded) {
+        if let Err(error) = sound(padded, 1) {
             eprintln!("audio: effect: {error}");
         }
     });
 }
 
-fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
+/// Plays `samples`, mono or interleaved stereo.
+fn sound(samples: Vec<f32>, channels: usize) -> Result<(), pw::Error> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -878,18 +1066,18 @@ fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
                 };
                 let mut frames = 0;
                 if let Some(bytes) = data.data() {
-                    frames = bytes.len() / 4;
+                    frames = bytes.len() / (4 * channels);
                     if requested > 0 {
                         frames = frames.min(requested);
                     }
-                    for (index, sample) in bytes[..frames * 4]
+                    for (index, sample) in bytes[..frames * 4 * channels]
                         .as_chunks_mut::<4>()
                         .0
                         .iter_mut()
                         .enumerate()
                     {
                         *sample = samples
-                            .get(*played + index)
+                            .get(*played * channels + index)
                             .copied()
                             .unwrap_or(0.0)
                             .to_le_bytes();
@@ -898,9 +1086,9 @@ fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
                 *played += frames;
                 let chunk = data.chunk_mut();
                 *chunk.offset_mut() = 0;
-                *chunk.stride_mut() = 4;
-                *chunk.size_mut() = (frames * 4) as u32;
-                if *played >= samples.len() {
+                *chunk.stride_mut() = (4 * channels) as i32;
+                *chunk.size_mut() = (frames * 4 * channels) as u32;
+                if *played * channels >= samples.len() {
                     *quiet += 1;
                     if *quiet > 4 {
                         main_loop.quit();
@@ -915,7 +1103,10 @@ fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
         move |_| main_loop.quit()
     });
     let _ = timer.update_timer(Some(std::time::Duration::from_secs(3)), None);
-    let format = format(RATE, 1);
+    let format = match channels {
+        1 => format(RATE, 1),
+        _ => stereo_format(),
+    };
     let mut params = [Pod::from_bytes(&format).ok_or(pw::Error::CreationFailed)?];
     stream.connect(
         pw::spa::utils::Direction::Output,
@@ -925,6 +1116,39 @@ fn sound(samples: Vec<f32>) -> Result<(), pw::Error> {
     )?;
     main_loop.run();
     Ok(())
+}
+
+/// The test sound as interleaved stereo at `rate`: the chime on the left, then on the right, then on both, half a
+/// second each.
+pub fn test_sequence(rate: u32) -> Vec<f32> {
+    let part = rate as usize / 2;
+    // The last 20 ms of each part fade out.
+    let fade = rate as usize / 50;
+    let mut chime = samples(Effect::Alert, rate);
+    chime.resize(part, 0.0);
+    for (index, sample) in chime.iter_mut().enumerate() {
+        *sample *= ((part - 1 - index) as f32 / fade as f32).min(1.0);
+    }
+    [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+        .into_iter()
+        .flat_map(|[left, right]| {
+            chime
+                .iter()
+                .flat_map(move |sample| [sample * left, sample * right])
+        })
+        .collect()
+}
+
+/// Plays [`test_sequence`] on the default output, whatever `sound.toml` says of effects. It returns at once.
+pub fn play_sides() {
+    std::thread::spawn(|| {
+        // As [`play_anyway`] does.
+        let mut padded = vec![0.0; RATE as usize / 20 * 2];
+        padded.extend(test_sequence(RATE));
+        if let Err(error) = sound(padded, 2) {
+            eprintln!("audio: test sound: {error}");
+        }
+    });
 }
 
 /// An effect as mono samples at `rate`.
@@ -1313,5 +1537,233 @@ mod tests {
                 running: true,
             }]
         );
+    }
+
+    #[test]
+    fn balance_gives_two_channel_volumes() {
+        let close =
+            |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        for (balance, channels) in [
+            (0.0, [0.6, 0.6]),
+            (0.5, [0.3, 0.6]),
+            (-0.25, [0.6, 0.45]),
+            (2.0, [0.0, 0.6]),
+        ] {
+            let made = balanced(0.6, balance);
+            assert!(close(made, channels), "{balance}: {made:?}");
+        }
+        assert!((balance_of([0.3, 0.6]) - 0.5).abs() < 1e-6);
+        assert!((balance_of([0.6, 0.45]) + 0.25).abs() < 1e-6);
+        assert_eq!(balance_of([0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn each_side_is_set_through_pactl_by_the_nodes_name() {
+        assert_eq!(
+            pactl_args("alsa_output.x", [0.3, 0.6]),
+            ["set-sink-volume", "alsa_output.x", "19661", "39322"]
+        );
+    }
+
+    fn props(volumes: Vec<f32>) -> Vec<u8> {
+        let object = pw::spa::pod::Object {
+            type_: pw::spa::utils::SpaTypes::ObjectParamProps.as_raw(),
+            id: ParamType::Props.as_raw(),
+            properties: vec![pw::spa::pod::Property::new(
+                pw::spa::sys::SPA_PROP_channelVolumes,
+                Value::ValueArray(ValueArray::Float(volumes)),
+            )],
+        };
+        pw::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &Value::Object(object),
+        )
+        .unwrap()
+        .0
+        .into_inner()
+    }
+
+    #[test]
+    fn a_stereo_nodes_balance_is_read_on_the_scale_shown_to_people() {
+        // Linear volumes, whose cube roots are 0.3 and 0.6.
+        let stereo = props(vec![0.027, 0.216]);
+        let balance = parse_balance(Pod::from_bytes(&stereo).unwrap(), 0.0).expect("a balance");
+        assert!((balance - 0.5).abs() < 1e-4, "{balance}");
+        for other in [vec![0.5], vec![0.5; 6]] {
+            let other = props(other);
+            assert_eq!(parse_balance(Pod::from_bytes(&other).unwrap(), 0.0), None);
+        }
+    }
+
+    #[test]
+    fn a_silent_output_keeps_the_balance_it_had() {
+        let read = |volumes: [f32; 2], known| {
+            let node = props(volumes.map(|shown| shown.powi(3)).to_vec());
+            parse_balance(Pod::from_bytes(&node).unwrap(), known).expect("a balance")
+        };
+        let kept = read([0.0, 0.0], -0.5);
+        assert_eq!(kept, -0.5);
+        assert_eq!(balanced(0.5, kept), [0.5, 0.25]);
+        // So quiet that `pactl`'s whole percents hide the lean.
+        assert_eq!(read([0.01, 0.0], -0.5), -0.5);
+        // Made even by something else.
+        assert!(read([0.5, 0.5], -0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_volume_set_without_a_balance_keeps_the_one_the_output_has() {
+        let (program, args) = volume_command(4242, 0.5, Some(("alsa_output.x", -0.5)));
+        assert_eq!(program, "pactl");
+        assert_eq!(args, ["set-sink-volume", "alsa_output.x", "32768", "16384"]);
+        for even in [None, Some(("alsa_output.x", 0.001))] {
+            let (program, args) = volume_command(4242, 0.5, even);
+            assert_eq!(program, "wpctl");
+            assert_eq!(args, ["set-volume", "4242", "0.50"]);
+        }
+    }
+
+    #[test]
+    fn stepping_a_leaning_output_all_the_way_down_and_up_keeps_its_balance() {
+        // What `pactl get-sink-volume` would say of the raw volumes the step before set.
+        let said = |args: &[String]| {
+            format!(
+                "Volume: front-left: {} /  0% / -inf dB,   front-right: {} /  0% / -inf dB",
+                args[2], args[3]
+            )
+        };
+        let mut now =
+            "Volume: front-left: 6554 /  10% / -60.00 dB,   front-right: 3277 /   5% / -78.06 dB"
+                .to_owned();
+        for _ in 0..4 {
+            let (args, loudest) = step_args(&now, -0.05).expect("still leaning");
+            assert_eq!(
+                (loudest * 100.0).round(),
+                (loudest * 100.0).floor(),
+                "{loudest}"
+            );
+            now = said(&args);
+        }
+        let (args, loudest) = step_args(&now, -0.05).expect("still leaning");
+        assert_eq!(args[2..], ["300", "150"], "both sides still apart");
+        assert_eq!((loudest * 100.0).round(), 0.0, "and shown as silent");
+        let (args, _) = step_args(&said(&args), 0.05).expect("still leaning");
+        let [left, right] = [2, 3].map(|side| args[side].parse::<f32>().unwrap());
+        assert!((right / left - 0.5).abs() < 0.01, "{args:?}");
+        // Already quieter than the floor: going down does not make it louder.
+        let low = "Volume: front-left: 200 /  0% / -inf dB,   front-right: 100 /  0% / -inf dB";
+        assert_eq!(step_args(low, -0.05).unwrap().0[2..], ["200", "100"]);
+    }
+
+    /// Node ids are handed out anew by a restarted PipeWire. In a process of its own, pointed at no PipeWire, so that
+    /// the real one is never reached and the store holds only this test's.
+    #[test]
+    fn a_restarted_pipewire_starts_with_no_balance_from_before() {
+        const CHILD: &str = "AUTARK_TEST_NO_PIPEWIRE";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "audio::tests::a_restarted_pipewire_starts_with_no_balance_from_before",
+                ])
+                .env(CHILD, "1")
+                .env("PIPEWIRE_REMOTE", "/nonexistent/pipewire")
+                .env("XDG_RUNTIME_DIR", "/nonexistent")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+            return;
+        }
+        let remembered = || leans().contains_key(&4243);
+        leans().insert(4243, ("alsa_output.gone".to_owned(), -0.5));
+        let watch_once = |reached: &mut bool| {
+            let (updates, _received) = async_channel::unbounded();
+            assert!(
+                watch(updates, None, reached).is_err(),
+                "no PipeWire to reach"
+            );
+        };
+        // A watch that never connected leaves what another one knows.
+        watch_once(&mut false);
+        assert!(remembered());
+        watch_once(&mut true);
+        assert!(!remembered(), "the connection from before is gone");
+    }
+
+    #[test]
+    fn a_leaning_output_dragged_to_nothing_keeps_both_sides_and_reads_as_zero() {
+        for volume in [0.0, 0.002] {
+            let (program, args) = volume_command(4242, volume, Some(("alsa_output.x", -0.5)));
+            assert_eq!(program, "pactl");
+            assert_eq!(args, ["set-sink-volume", "alsa_output.x", "300", "150"]);
+        }
+        // What PipeWire then says of it: nothing to see, and still leaning, also to a watcher that knew no balance.
+        let floor = [300.0_f32, 150.0].map(|raw| (raw / 65536.0).powi(3));
+        let node = props(floor.to_vec());
+        let node = Pod::from_bytes(&node).unwrap();
+        assert_eq!(parse_props(node).unwrap().volume, 0.0);
+        for known in [0.0, -0.5] {
+            let balance = parse_balance(node, known).unwrap();
+            assert!((balance + 0.5).abs() < 0.001, "{balance}");
+        }
+        // Even ones go to true zero.
+        assert_eq!(volume_command(4242, 0.0, None).1[2], "0.00");
+    }
+
+    #[test]
+    fn a_volume_step_moves_both_sides_of_a_leaning_output_together() {
+        let said = "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 16384 /  25% / -36.12 dB\n        balance -0.50\n";
+        let (args, loudest) = step_args(said, 0.25).expect("a leaning output");
+        assert_eq!(
+            args,
+            ["set-sink-volume", "@DEFAULT_SINK@", "49152", "24576"]
+        );
+        assert_eq!(loudest, 0.75);
+        // Never past full.
+        assert_eq!(step_args(said, 0.9).unwrap().1, 1.0);
+        // Even, mono and unreadable ones are the caller's own to step.
+        let even =
+            "Volume: front-left: 32768 /  50% / -18.06 dB,   front-right: 32768 /  50% / -18.06 dB";
+        assert_eq!(step_args(even, 0.05), None);
+        assert_eq!(
+            step_args("Volume: mono: 32768 /  50% / -18.06 dB", 0.05),
+            None
+        );
+        assert_eq!(step_args("", 0.05), None);
+    }
+
+    #[test]
+    fn the_test_sound_goes_left_then_right_then_both() {
+        let samples = test_sequence(RATE);
+        let part = RATE as usize / 2;
+        assert_eq!(samples.len(), 3 * part * 2);
+        let heard = |index: usize, side: usize| {
+            samples[index * part * 2..(index + 1) * part * 2]
+                .iter()
+                .skip(side)
+                .step_by(2)
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        };
+        for (index, sides) in [[true, false], [false, true], [true, true]]
+            .iter()
+            .enumerate()
+        {
+            for (side, on) in sides.iter().enumerate() {
+                let peak = heard(index, side);
+                if *on {
+                    assert!(
+                        peak > 0.05 && peak < 0.6,
+                        "part {index}, side {side}: {peak}"
+                    );
+                } else {
+                    assert_eq!(peak, 0.0, "part {index}, side {side}");
+                }
+            }
+            // Each part has faded before the next begins, so there is no click.
+            assert!(samples[(index + 1) * part * 2 - 2].abs() < 0.01);
+        }
     }
 }

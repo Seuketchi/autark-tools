@@ -15,5 +15,11 @@ name = "autark-hw"
 path = "src/main.rs"
 
 [dependencies]
-autark-common = { version = "0.0.0", path = "../autark-common", features = ["style"] }
+async-io = "2.6.0"
+async-signal = "0.2.14"
+autark-common = { version = "0.0.0", path = "../autark-common", features = ["changes", "launch"] }
+futures-util = "0.3.34"
 gtk = { version = "0.11.5", package = "gtk4", features = ["v4_14"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+zbus = "6.0.0"

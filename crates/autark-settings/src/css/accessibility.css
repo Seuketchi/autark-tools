@@ -1,0 +1,13 @@
+/* The Accessibility page's own style. */
+
+/* The sample row in the page's picture. */
+.a11y-sample {
+  padding: 0 19px;
+  border: 1px solid @border;
+  border-radius: 12px;
+  background-color: @surface;
+  box-shadow: 0 8px 20px alpha(@shadow, 0.10);
+  color: @text;
+}
+
+.a11y-title { font-size: 14px; }

@@ -153,6 +153,16 @@ fn degrees(path: &Path) -> Option<String> {
     number::<i64>(path).map(|milli| format!("{:.0} °C", milli as f64 / 1000.0))
 }
 
+/// Whether the device at `device` (its udev path) has an iPhone's fast-charging supply set to fast.
+pub fn fast_charging(sys: &Path, device: &str) -> bool {
+    entries(&sys.join(device.trim_start_matches('/')).join("power_supply"))
+        .iter()
+        .any(|supply| {
+            file_name(supply).starts_with("apple_mfi_fastcharge")
+                && text(&supply.join("charge_type")).as_deref() == Some("Fast")
+        })
+}
+
 pub fn detect(sys: &Path) -> Controls {
     let mut controls = Controls::default();
     let dmi = sys.join("class/dmi/id");
@@ -384,6 +394,28 @@ pub fn write_value(path: &Path, value: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_iphone_charges_fast_when_its_own_supply_says_so() {
+        let root = std::env::temp_dir().join(format!("autark-hw-charge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let supply = |port: &str, name: &str, kind: &str| {
+            put(
+                &root,
+                &format!("devices/usb1/{port}/power_supply/{name}/charge_type"),
+                kind,
+            );
+        };
+        supply("1-5", "apple_mfi_fastcharge_1-10", "Fast\n");
+        supply("1-6", "apple_mfi_fastcharge_1-11", "Trickle\n");
+        // Another kind of supply that says Fast isn't an iPhone's.
+        supply("1-7", "hidpp_battery_0", "Fast\n");
+        assert!(fast_charging(&root, "/devices/usb1/1-5"));
+        assert!(!fast_charging(&root, "/devices/usb1/1-6"));
+        assert!(!fast_charging(&root, "/devices/usb1/1-7"));
+        assert!(!fast_charging(&root, "/devices/usb1/1-8"));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     fn put(root: &Path, path: &str, content: &str) {
         let full = root.join(path);

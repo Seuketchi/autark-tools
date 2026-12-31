@@ -306,7 +306,7 @@ macOS motion is quick and springy, with no long fades.
 | Drop-downs, Spotlight, banners | Appear in about 150–200 ms with a slight scale from 0.98 and an opacity fade **(E)** | GTK CSS `transition`, plus Wayfire `animate` fade for overlays |
 | Island expand / collapse | A spring with a small overshoot, about 300 ms **(E)** | `cubic-bezier(0.34, 1.3, 0.64, 1)`. GTK accepting y > 1 is unverified; check it in LOOK-3 |
 | Windows open | A fast zoom, about 200 ms **(E)** | Wayfire `animate`: `open_animation = zoom`, `duration = 200ms` (now 400 ms) |
-| Minimise | A genie-like squeeze | Wayfire `animate`: `minimize_animation = squeezimize` |
+| Minimise | A genie-like squeeze into the window's dock icon and back out of it, about 300 ms | `autark-dock` tells Wayfire where each window's icon is; Wayfire `animate`: `minimize_animation = squeezimize`, `squeezimize_duration = 300ms linear` (`data/wayfire/animate.ini`) |
 | Dock magnification | Already exists | Keep it; ease the release |
 | Reduce motion | Everything instant | Already handled by `theme.rs` (`transition-duration: 0s`) |
 

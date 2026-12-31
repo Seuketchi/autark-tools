@@ -1,0 +1,2 @@
+# Starts an iPhone or iPad on fast charging: apple_mfi_fastcharge leaves its power supply on "Trickle" until told.
+SUBSYSTEM=="power_supply", KERNEL=="apple_mfi_fastcharge*", ACTION=="add", ATTR{charge_type}="Fast"

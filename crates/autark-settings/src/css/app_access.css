@@ -1,0 +1,7 @@
+/* The App access page's own style. */
+
+.app-end { color: @on_picture; font-size: 12px; font-weight: 600; }
+
+window.settings entry.app-search { border-radius: 14px; min-height: 28px; }
+
+window.settings .group > .row.app-access-row { min-height: 45px; padding: 6px 16px 6px 15px; }

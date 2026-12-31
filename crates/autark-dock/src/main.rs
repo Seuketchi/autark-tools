@@ -1,6 +1,7 @@
 //! Dock with magnification and running-app indicators, at the bottom or either side of the screen, shown
 //! always or only when the pointer reaches its edge. `dock.toml` is watched, so Settings' changes apply at once.
 
+mod aim;
 mod config;
 mod speak;
 
@@ -9,11 +10,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use autark_common::graphics::{self, Change as Switch, Choices};
 use autark_common::motion::{self, Drive, SPRING_FOLLOW, SPRING_SETTLE, Spring, SpringValue};
 use autark_common::toplevels::{self, Toplevels, Window};
+use gdk_wayland::prelude::*;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use wayland_client::protocol::wl_output::WlOutput;
 
 use config::Position;
 
@@ -23,6 +27,8 @@ const GAP: i32 = 8;
 const SPREAD: f64 = 2.2;
 /// The gap between the dock and its edge of the screen.
 const MARGIN: i32 = 6;
+/// How far Frost's menu stands off its icon: the shelf's padding and the gap the design draws above it.
+const MENU_OFFSET: i32 = 31;
 /// How long the pointer must be gone before a hiding dock goes.
 const HIDE_AFTER: Duration = Duration::from_millis(400);
 
@@ -72,6 +78,8 @@ struct Dock {
     /// The open windows as last reported, to rebuild from when the config changes.
     windows: RefCell<Vec<Window>>,
     toplevels: RefCell<Option<Toplevels>>,
+    /// Tells the compositor where each window goes when it is minimised (see [`Dock::aim`]).
+    aim: RefCell<Option<Rc<aim::Aim>>>,
     /// The pointer in the window while it's over the dock.
     pointer: Cell<Option<(f64, f64)>>,
     /// The desktop file of each app id seen, `None` when it had none; the misses are forgotten when the number of
@@ -130,6 +138,7 @@ fn start(app: &gtk::Application) {
         apps: RefCell::default(),
         windows: RefCell::default(),
         toplevels: RefCell::default(),
+        aim: RefCell::default(),
         pointer: Cell::new(None),
         desktop_ids: RefCell::default(),
         installed_count: Cell::new(0),
@@ -149,7 +158,16 @@ fn start(app: &gtk::Application) {
             }
         }
     };
-    motion.connect_enter(moved.clone());
+    // Once a menu has closed, GTK makes enters of its own where the pointer last was on the dock, wherever it is now:
+    // only one the compositor bears out is the pointer. Its movements are always real.
+    motion.connect_enter({
+        let (dock, moved) = (Rc::downgrade(&dock), moved.clone());
+        move |motion, x, y| {
+            if dock.upgrade().is_some_and(|dock| pointer_on(&dock.window)) {
+                moved(motion, x, y);
+            }
+        }
+    });
     motion.connect_motion(moved);
     motion.connect_leave({
         let dock = Rc::downgrade(&dock);
@@ -178,14 +196,33 @@ fn start(app: &gtk::Application) {
             let Some(surface) = window.surface() else {
                 return;
             };
-            let (dock, size) = (dock.clone(), Cell::new((0, 0)));
-            surface.connect_layout(move |_, width, height| {
-                if size.replace((width, height)) != (width, height)
-                    && let Some(dock) = dock.upgrade()
-                {
-                    dock.update_input_region();
+            surface.connect_layout({
+                let (dock, size) = (dock.clone(), Cell::new((0, 0)));
+                move |_, width, height| {
+                    if size.replace((width, height)) != (width, height)
+                        && let Some(dock) = dock.upgrade()
+                    {
+                        dock.update_input_region();
+                    }
                 }
             });
+            surface.connect_enter_monitor({
+                let dock = dock.clone();
+                move |_, _| {
+                    if let Some(dock) = dock.upgrade() {
+                        dock.aim(true);
+                    }
+                }
+            });
+            // Whatever moved the icons drew a frame, and by its end they are laid out.
+            if let Some(clock) = window.frame_clock() {
+                let dock = dock.clone();
+                clock.connect_after_paint(move |_| {
+                    if let Some(dock) = dock.upgrade() {
+                        dock.aim(false);
+                    }
+                });
+            }
         }
     });
 
@@ -252,6 +289,7 @@ fn start(app: &gtk::Application) {
             }
             *dock.windows.borrow_mut() = windows.to_vec();
             dock.update();
+            dock.aim(true);
         }
     }) {
         Ok(toplevels) => *dock.toplevels.borrow_mut() = Some(toplevels),
@@ -260,6 +298,12 @@ fn start(app: &gtk::Application) {
             dock.update();
         }
     }
+    let watched = Rc::downgrade(&dock);
+    *dock.aim.borrow_mut() = aim::Aim::new(&WidgetExt::display(&dock.window), move || {
+        if let Some(dock) = watched.upgrade() {
+            dock.aim(false);
+        }
+    });
     dock.window.present();
     // Everything else holds the dock weakly; it lives as long as the program.
     DOCK.set(Some(dock));
@@ -378,8 +422,9 @@ impl Dock {
             0
         });
         // A hiding dock stays up while the pointer is on it: a change of look must not pull it away.
-        self.revealer
-            .set_reveal_child(!config.autohide || self.pointer.get().is_some());
+        self.revealer.set_reveal_child(
+            !config.autohide || self.pointer.get().is_some() || self.menu_open(),
+        );
     }
 
     /// Brings the icons up to date with the pinned list and the open windows. The icons are only made again when the
@@ -572,6 +617,18 @@ impl Dock {
             }
         });
         item.add_controller(click);
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter(|pointer, _, _| {
+            if let Some(item) = pointer.widget().and_downcast::<gtk::Box>() {
+                pointer_entered(&item);
+            }
+        });
+        pointer.connect_leave(|pointer| {
+            if let Some(item) = pointer.widget().and_downcast::<gtk::Box>() {
+                pointer_left(&item);
+            }
+        });
+        item.add_controller(pointer);
         let keys = gtk::EventControllerKey::new();
         keys.connect_key_pressed({
             let (dock, item) = (Rc::downgrade(self), item.downgrade());
@@ -660,7 +717,11 @@ impl Dock {
         let Some(app) = apps.get(index) else {
             return;
         };
-        let entries = menu_entries(&app.windows, app.info.is_some(), app.pinned);
+        let card = app
+            .info
+            .as_ref()
+            .and_then(|info| card_now(info, !app.windows.is_empty()));
+        let entries = menu_entries(&app.windows, app.info.is_some(), app.pinned, card);
         drop(apps);
         if entries.is_empty() {
             return;
@@ -668,6 +729,15 @@ impl Dock {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         let popover = gtk::Popover::builder().child(&list).build();
         popover.add_css_class("windows");
+        // However the menu goes (picked, dismissed, or its icon made again), a dock that waited for it may hide.
+        popover.connect_unmap({
+            let dock = Rc::downgrade(self);
+            move |_| {
+                if let Some(dock) = dock.upgrade() {
+                    dock.hide_soon();
+                }
+            }
+        });
         let mut after_windows = false;
         for (label, pick) in entries {
             let window = matches!(pick, Pick::Window(_));
@@ -676,7 +746,14 @@ impl Dock {
             } else if std::mem::take(&mut after_windows) {
                 list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             }
-            let button = gtk::Button::with_label(&label);
+            let card = match pick {
+                Pick::Card(card) => Some(card),
+                _ => None,
+            };
+            let button = match card {
+                Some(card) => card_button(&label, card),
+                None => gtk::Button::with_label(&label),
+            };
             button.add_css_class("flat");
             if let Some(label) = button.child().and_downcast::<gtk::Label>() {
                 label.set_xalign(0.0);
@@ -692,10 +769,44 @@ impl Dock {
                 }
             });
             list.append(&button);
+            // Under a line that can't be picked, and not dimmed with it: it says why.
+            if let Some(CardLine {
+                enabled: false,
+                note: Some(note),
+                ..
+            }) = card
+            {
+                list.append(&card_note(note));
+            }
         }
+        // Frost's menu is the shell's glass panel (frost.css): no arrow, and held clear of the shelf.
+        if frost() {
+            let (side, x, y) = match self.config.borrow().position {
+                Position::Bottom => (gtk::PositionType::Top, 0, -MENU_OFFSET),
+                Position::Left => (gtk::PositionType::Right, MENU_OFFSET, 0),
+                Position::Right => (gtk::PositionType::Left, -MENU_OFFSET, 0),
+            };
+            popover.set_has_arrow(false);
+            popover.set_position(side);
+            popover.set_offset(x, y);
+        }
+        // In the menu the pointer is off the icon, which is not always told (see [`pointer_entered`]).
+        let pointer = gtk::EventControllerMotion::new();
+        pointer.connect_enter({
+            let (item, popover) = (item.downgrade(), popover.downgrade());
+            move |_, x, y| {
+                if let (Some(item), Some(popover)) = (item.upgrade(), popover.upgrade()) {
+                    menu_entered(&item, &popover, x, y);
+                }
+            }
+        });
+        popover.add_controller(pointer);
         popover.set_parent(item);
         // Gone once closed, so menus don't pile up on an icon that stays.
         popover.connect_closed(|popover| {
+            if let Some(item) = popover.parent().and_downcast::<gtk::Box>() {
+                return_tooltips(&item);
+            }
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
         });
@@ -703,7 +814,9 @@ impl Dock {
             let popover = popover.clone();
             move |_| popover.unparent()
         });
+        let hovered = item.state_flags().contains(gtk::StateFlags::PRELIGHT);
         popover.popup();
+        hush_tooltips(item, hovered);
     }
 
     /// Does what was picked in an app's menu.
@@ -719,6 +832,22 @@ impl Dock {
                 }
             }
             Pick::NewWindow => self.open(index, true),
+            Pick::Card(card) => {
+                let entry = self
+                    .apps
+                    .borrow()
+                    .get(index)
+                    .and_then(|app| app.info.as_ref()?.id());
+                if let Some(entry) = entry
+                    && let Err(error) = card_picked(
+                        &autark_common::config::paths("graphics"),
+                        &graphics::switch_id(&entry),
+                        *card,
+                    )
+                {
+                    eprintln!("dock: the graphics card switch was not saved: {error}");
+                }
+            }
             Pick::Pin | Pick::Unpin => {
                 let pins = toggle_pin(&self.config.borrow().pinned, &id);
                 let paths = autark_common::config::paths("dock");
@@ -755,6 +884,11 @@ impl Dock {
         self.revealer.set_reveal_child(true);
     }
 
+    /// Whether an icon's menu is up. It hangs from the dock, so the dock stays shown under it.
+    fn menu_open(&self) -> bool {
+        self.items.borrow().first().is_some_and(menu_open)
+    }
+
     fn hide_soon(self: &Rc<Self>) {
         if !self.config.borrow().autohide {
             return;
@@ -766,7 +900,7 @@ impl Dock {
         let id = glib::timeout_add_local_once(HIDE_AFTER, move || {
             if let Some(dock) = dock.upgrade() {
                 dock.hide_timer.borrow_mut().take();
-                if dock.pointer.get().is_none() {
+                if dock.pointer.get().is_none() && !dock.menu_open() {
                     dock.revealer.set_reveal_child(false);
                     dock.update_input_region();
                 }
@@ -910,6 +1044,68 @@ impl Dock {
         !launching.is_empty()
     }
 
+    /// Tells the compositor where each window goes when it is minimised and comes from when it is restored: its app's
+    /// icon, where it is while the dock is shown, or the middle of the dock's edge for one with no icon here. `again`:
+    /// also the windows whose icon has not moved (see [`aim::Aim::point`]).
+    fn aim(&self, again: bool) {
+        // Not on every frame of the magnification: the icons are pointed at once they have settled.
+        if self.moving.get() {
+            return;
+        }
+        let (aim, surface) = (self.aim.borrow(), self.window.surface());
+        let (Some(aim), Some(surface)) = (&*aim, surface) else {
+            return;
+        };
+        // GTK doesn't lay out what a hidden dock doesn't show: icons made since it hid, or all of them if it started so.
+        if !self.panel.is_mapped() {
+            let (_, width, ..) = self.panel.measure(gtk::Orientation::Horizontal, -1);
+            let (_, height, ..) = self.panel.measure(gtk::Orientation::Vertical, width);
+            self.panel.allocate(width, height, -1, None);
+        }
+        let window = (surface.width(), surface.height());
+        let Some(shelf) = bounds(&self.panel, &self.panel).filter(|_| window.0 > 0) else {
+            return;
+        };
+        let Some(wl_surface) = surface
+            .downcast_ref::<gdk_wayland::WaylandSurface>()
+            .and_then(|surface| surface.wl_surface())
+        else {
+            return;
+        };
+        let display = WidgetExt::display(&self.window);
+        let ours = display.monitor_at_surface(&surface);
+        let config = self.config.borrow();
+        let (apps, icons) = (self.apps.borrow(), self.icons.borrow());
+        aim.point(&wl_surface, again, |app_id, outputs| {
+            let size = |monitor: &gdk::Monitor| {
+                let geometry = monitor.geometry();
+                (geometry.width(), geometry.height())
+            };
+            let ours = ours.as_ref()?;
+            let away = monitor_away(&display, ours, outputs);
+            let icon = apps
+                .iter()
+                .position(|app| app.windows.iter().any(|window| window.app_id == app_id))
+                .and_then(|index| icons.get(index));
+            match (away, icon) {
+                // Made again and not laid out yet: the frame that does it comes here too.
+                (None, Some(icon)) => bounds(icon, &self.panel)
+                    .map(|icon| aim::slot(config.position, window, shelf, icon)),
+                (away, _) => {
+                    let theirs = away.as_ref().unwrap_or(ours);
+                    let (ours, theirs) = (size(ours), size(theirs));
+                    Some(aim::edge(
+                        config.position,
+                        window,
+                        ours,
+                        theirs,
+                        config.size,
+                    ))
+                }
+            }
+        });
+    }
+
     fn update_input_region(&self) {
         let pad = if self.moving.get() {
             self.config.borrow().size
@@ -923,6 +1119,53 @@ impl Dock {
             &self.region,
             pad,
         );
+    }
+}
+
+/// Where `widget` is laid out, measured from `from`. None before it has been.
+fn bounds(widget: &impl IsA<gtk::Widget>, from: &gtk::Box) -> Option<aim::Rect> {
+    let bounds = widget.compute_bounds(from)?;
+    let round = |value: f32| value.round() as i32;
+    (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| {
+        (
+            round(bounds.x()),
+            round(bounds.y()),
+            round(bounds.width()),
+            round(bounds.height()),
+        )
+    })
+}
+
+/// The monitor a window on `outputs` is on, unless that is `ours`, the dock's.
+fn monitor_away(
+    display: &gdk::Display,
+    ours: &gdk::Monitor,
+    outputs: &[WlOutput],
+) -> Option<gdk::Monitor> {
+    let is_on = |monitor: &gdk::Monitor| {
+        monitor
+            .downcast_ref::<gdk_wayland::WaylandMonitor>()
+            .and_then(|monitor| monitor.wl_output())
+            .is_some_and(|output| outputs.contains(&output))
+    };
+    if is_on(ours) {
+        return None;
+    }
+    display
+        .monitors()
+        .iter::<gdk::Monitor>()
+        .flatten()
+        .find(is_on)
+}
+
+/// Whether the compositor has the pointer on the window's own surface; a menu is a surface of its own.
+fn pointer_on(window: &gtk::ApplicationWindow) -> bool {
+    let pointer = WidgetExt::display(window)
+        .default_seat()
+        .and_then(|seat| seat.pointer());
+    match (window.surface(), pointer) {
+        (Some(surface), Some(pointer)) => surface.device_position(&pointer).is_some(),
+        _ => false,
     }
 }
 
@@ -1309,7 +1552,86 @@ fn show_app(item: &gtk::Box, app: &App) {
     }
     let text = tooltip(&app_name(app), &app.windows);
     if item.tooltip_text().as_deref() != Some(text.as_str()) {
+        // Setting the text brings the tooltip back, so one put away for a menu (see [`hush_tooltips`]) is put away again.
+        let hushed = item.tooltip_text().is_some() && !item.has_tooltip();
         item.set_tooltip_text(Some(&text));
+        if hushed {
+            item.set_has_tooltip(false);
+        }
+    }
+}
+
+/// On an icon whose tooltip is put away: it is due back once no menu of the dock is open.
+const POINTER_LEFT: &str = "pointer-left";
+
+/// The icons of the dock that `item` is one of, itself among them: what has a tooltip on its shelf.
+fn icons(item: &gtk::Box) -> impl Iterator<Item = gtk::Box> {
+    let first = item.parent().and_then(|shelf| shelf.first_child());
+    std::iter::successors(first, |child| child.next_sibling())
+        .filter_map(|child| child.downcast::<gtk::Box>().ok())
+        .filter(|icon| icon.tooltip_text().is_some())
+}
+
+/// Puts every icon's tooltip away as a menu opens on `item`, as one would draw over the dock. They come back as the
+/// menu closes, but that of the menu's own icon waits until the pointer has left the icon too. `hovered`: the pointer
+/// was on the icon as the menu opened. Call it with the menu already up, as popping it up makes a leave of its own,
+/// with the pointer where it was.
+fn hush_tooltips(item: &gtk::Box, hovered: bool) {
+    for icon in icons(item) {
+        if icon == *item {
+            if hovered {
+                icon.remove_css_class(POINTER_LEFT);
+            } else {
+                icon.add_css_class(POINTER_LEFT);
+            }
+        } else if icon.has_tooltip() {
+            // Nothing to leave. One already put away keeps waiting as it was.
+            icon.add_css_class(POINTER_LEFT);
+        }
+        icon.set_has_tooltip(false);
+    }
+}
+
+/// The pointer is on this icon, so it has left the others: popping a menu up already told GTK the pointer was off the
+/// menu's icon, and going straight on to another one makes no second leave.
+fn pointer_entered(item: &gtk::Box) {
+    for icon in icons(item).filter(|icon| icon != item) {
+        pointer_left(&icon);
+    }
+}
+
+/// The pointer is in the menu of `item`, at `x`, `y` of it, so it is off the icon. Popping a menu up makes an enter
+/// of its own, before the menu has a size; that one is not the pointer.
+fn menu_entered(item: &gtk::Box, menu: &gtk::Popover, x: f64, y: f64) {
+    if menu.contains(x, y) {
+        pointer_left(item);
+    }
+}
+
+/// The pointer left the icon.
+fn pointer_left(item: &gtk::Box) {
+    if !item.has_tooltip() {
+        item.add_css_class(POINTER_LEFT);
+        return_tooltips(item);
+    }
+}
+
+/// Whether a menu is open on any icon of the dock that `item` is one of.
+fn menu_open(item: &gtk::Box) -> bool {
+    icons(item).any(|icon| {
+        std::iter::successors(icon.first_child(), |child| child.next_sibling())
+            .any(|child| child.is::<gtk::Popover>() && child.is_visible())
+    })
+}
+
+/// Gives back the tooltips that were put away and are due (see [`hush_tooltips`]), on the dock `item` is in.
+fn return_tooltips(item: &gtk::Box) {
+    if menu_open(item) {
+        return;
+    }
+    for icon in icons(item).filter(|icon| icon.has_css_class(POINTER_LEFT)) {
+        icon.remove_css_class(POINTER_LEFT);
+        icon.set_has_tooltip(true);
     }
 }
 
@@ -1323,11 +1645,63 @@ enum Pick {
     Unpin,
     /// Close every window of the app.
     Quit,
+    /// Turn the app's graphics card switch the other way.
+    Card(CardLine),
+}
+
+/// The graphics card's line of an app's menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardLine {
+    ticked: bool,
+    /// Whether it can be picked.
+    enabled: bool,
+    /// What is said under it.
+    note: Option<&'static str>,
+}
+
+/// The line for an app whose own switch is `on`: `locked` when the switches do nothing, the card `ready` or not, and
+/// `running` what the app, if it is open, was started with.
+fn card_line(on: bool, locked: bool, ready: bool, running: Option<bool>) -> CardLine {
+    let later = !locked && running.is_some_and(|card| card != on);
+    CardLine {
+        ticked: ready && on,
+        enabled: !locked,
+        note: if !ready {
+            Some("The card isn't ready")
+        } else {
+            later.then_some("From the next time it opens")
+        },
+    }
+}
+
+/// [`card_line`] for an installed app as things are now; `open` when it has windows.
+fn card_now(app: &gio::AppInfo, open: bool) -> Option<CardLine> {
+    let id = app.id()?;
+    let choices = Choices::load();
+    let ready = graphics::ready();
+    let running = open
+        .then(|| {
+            let exec = app.commandline().unwrap_or_default();
+            let apps = graphics::open_apps(std::path::Path::new("/proc"));
+            graphics::started_on_card(&apps, &id, &exec.to_string_lossy())
+        })
+        .flatten();
+    Some(card_line(
+        choices.app_on(&graphics::switch_id(&id)),
+        choices.locked(ready),
+        ready,
+        running,
+    ))
 }
 
 /// An app's menu: its windows by title, then New window and Keep in Dock (or Remove from Dock) for an installed app,
-/// and Quit while it has windows.
-fn menu_entries(windows: &[Window], installed: bool, pinned: bool) -> Vec<(String, Pick)> {
+/// its graphics card switch, and Quit while it has windows.
+fn menu_entries(
+    windows: &[Window],
+    installed: bool,
+    pinned: bool,
+    card: Option<CardLine>,
+) -> Vec<(String, Pick)> {
     let mut entries: Vec<(String, Pick)> = windows
         .iter()
         .map(|window| (window_label(window), Pick::Window(window.id)))
@@ -1340,10 +1714,60 @@ fn menu_entries(windows: &[Window], installed: bool, pinned: bool) -> Vec<(Strin
             ("Keep in Dock".to_owned(), Pick::Pin)
         });
     }
+    if let Some(card) = card {
+        entries.push(("Use the graphics card".to_owned(), Pick::Card(card)));
+    }
     if !windows.is_empty() {
         entries.push(("Quit".to_owned(), Pick::Quit));
     }
     entries
+}
+
+/// The graphics card's line as a button: the label, under it what is waiting, and a tick at the end while it is on.
+fn card_button(label: &str, line: CardLine) -> gtk::Button {
+    let words = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    words.set_hexpand(true);
+    let name = gtk::Label::new(Some(label));
+    name.set_xalign(0.0);
+    words.append(&name);
+    // A line that can't be picked has its note below the button instead, where it is not dimmed.
+    if let Some(note) = line.note.filter(|_| line.enabled) {
+        words.append(&card_note(note));
+    }
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    content.append(&words);
+    let tick = gtk::Image::from_icon_name("object-select-symbolic");
+    tick.set_valign(gtk::Align::Start);
+    tick.set_opacity(if line.ticked { 1.0 } else { 0.0 });
+    content.append(&tick);
+    let button = gtk::Button::builder()
+        .child(&content)
+        .accessible_role(gtk::AccessibleRole::MenuItemCheckbox)
+        .sensitive(line.enabled)
+        .build();
+    let checked = if line.ticked {
+        gtk::AccessibleTristate::True
+    } else {
+        gtk::AccessibleTristate::False
+    };
+    button.update_state(&[gtk::accessible::State::Checked(checked)]);
+    button.update_property(&[
+        gtk::accessible::Property::Label(label),
+        gtk::accessible::Property::Description(line.note.unwrap_or_default()),
+    ]);
+    button
+}
+
+fn card_note(note: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(note));
+    label.set_xalign(0.0);
+    label.add_css_class("note");
+    label
+}
+
+/// Saves the switch of the app `id` the other way from what `line` shows, into the first of `paths`.
+fn card_picked(paths: &[std::path::PathBuf], id: &str, line: CardLine) -> Result<(), String> {
+    graphics::save_in(paths, Switch::App(id, !line.ticked))
 }
 
 /// The pinned list with the app of this desktop file name taken off, or added at the end when it isn't there.
@@ -1877,6 +2301,185 @@ mod tests {
     }
 
     #[test]
+    fn frosts_menu_is_the_shells_menu_glass() {
+        let menu = frost_rule("window.dock.frost popover.windows > contents");
+        assert!(menu.contains("background-color: @glass_menu;"), "{menu}");
+        assert!(menu.contains("border: 1px solid @glass_line;"), "{menu}");
+        assert!(menu.contains("border-radius: var(--radius-panel);"), "{menu}");
+        assert!(menu.contains("box-shadow: var(--shadow-panel);"), "{menu}");
+        let line = frost_rule("window.dock.frost popover.windows button");
+        assert!(line.contains("border-radius: var(--radius-control);"), "{line}");
+        // The menu hangs from its icon, so the shelf's tile rule reaches its tick too.
+        let tick = frost_rule("window.dock.frost .panel popover.windows image");
+        assert!(tick.contains("background-color: transparent;"), "{tick}");
+    }
+
+    /// What needs real widgets. Run it in a private headless desktop (tests/look/session.sh) with `LOOK=frost`, never on
+    /// a desktop in use: `cargo test -p autark-dock --no-run`, then the test binary with `--ignored --exact
+    /// tests::the_menu_and_the_tooltip_on_a_display`.
+    #[test]
+    #[ignore = "opens windows: only in a private headless desktop"]
+    fn the_menu_and_the_tooltip_on_a_display() {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        assert!(runtime.starts_with("/tmp/lk."), "not a private desktop: {runtime}");
+        gtk::init().expect("a display to draw on");
+        load_css();
+        a_title_changing_leaves_a_put_away_tooltip_away();
+        a_put_away_tooltip_comes_back_once_the_pointer_has_left();
+        a_menu_puts_every_icons_tooltip_away();
+        for class in [&["dock"][..], &["dock", "frost"]] {
+            the_lines_of_a_menu_start_together(class);
+        }
+    }
+
+    /// Lets GTK lay out what was just put on screen.
+    fn settle() {
+        let context = glib::MainContext::default();
+        for _ in 0..30 {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The words of the graphics card's line start where those of the menu's other lines do.
+    fn the_lines_of_a_menu_start_together(classes: &[&str]) {
+        let window = gtk::Window::builder()
+            .css_classes(classes.to_vec())
+            .build();
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        window.set_child(Some(&item));
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let popover = gtk::Popover::builder().child(&list).build();
+        popover.add_css_class("windows");
+        popover.set_parent(&item);
+        let plain = gtk::Button::with_label("Keep in Dock");
+        let card = card_button("Use the graphics card", card_line(true, false, true, None));
+        for button in [&plain, &card] {
+            button.add_css_class("flat");
+            list.append(button);
+        }
+        window.present();
+        popover.popup();
+        settle();
+        let start = |widget: &gtk::Widget| {
+            let bounds = widget.compute_bounds(&list).expect("laid out");
+            bounds.x()
+        };
+        let plain = plain.child().expect("a label");
+        let words = card
+            .child()
+            .and_then(|content| content.first_child()?.first_child())
+            .expect("the card's label");
+        assert_eq!(start(&plain), start(&words), "{classes:?}");
+        popover.unparent();
+        window.destroy();
+    }
+
+    fn a_title_changing_leaves_a_put_away_tooltip_away() {
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        show_app(&item, &app("x", false, vec![window(1, "x", "One")]));
+        assert!(item.has_tooltip());
+        item.set_has_tooltip(false);
+        show_app(&item, &app("x", false, vec![window(1, "x", "Two")]));
+        assert!(!item.has_tooltip(), "the new title brought the tooltip back");
+        assert!(item.tooltip_text().is_some_and(|text| text.contains("Two")));
+    }
+
+    fn a_put_away_tooltip_comes_back_once_the_pointer_has_left() {
+        let window = gtk::Window::new();
+        let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        item.set_tooltip_text(Some("Editor"));
+        window.set_child(Some(&item));
+        let menu = gtk::Popover::builder()
+            .child(&gtk::Button::with_label("New window"))
+            .build();
+        menu.set_parent(&item);
+        window.present();
+        settle();
+        let open = |hovered| {
+            menu.popup();
+            hush_tooltips(&item, hovered);
+            assert!(!item.has_tooltip(), "shown beside the open menu");
+        };
+        let close = || {
+            menu.popdown();
+            return_tooltips(&item);
+        };
+
+        // Closed with the pointer still on the icon: away until it leaves.
+        open(true);
+        close();
+        assert!(!item.has_tooltip(), "back under a pointer that never left");
+        pointer_left(&item);
+        assert!(item.has_tooltip());
+        // Left while the menu was open: back when it closes, not before.
+        open(true);
+        pointer_left(&item);
+        assert!(!item.has_tooltip(), "back while the menu is open");
+        close();
+        assert!(item.has_tooltip());
+        // Opened from the keyboard with the pointer elsewhere: there is nothing to leave.
+        open(false);
+        close();
+        assert!(item.has_tooltip());
+        menu.unparent();
+        window.destroy();
+    }
+
+    fn a_menu_puts_every_icons_tooltip_away() {
+        let window = gtk::Window::new();
+        let panel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        window.set_child(Some(&panel));
+        let [icon, other] = ["Editor", "Files"].map(|name| {
+            let item = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            item.set_tooltip_text(Some(name));
+            panel.append(&item);
+            item
+        });
+        let menu = gtk::Popover::builder()
+            .child(&gtk::Button::with_label("New window"))
+            .build();
+        menu.set_parent(&icon);
+        window.present();
+        settle();
+
+        menu.popup();
+        hush_tooltips(&icon, true);
+        assert!(!other.has_tooltip(), "another icon's tooltip beside the menu");
+        // The pointer crosses the other icon and goes: its tooltip waits for the menu to close.
+        pointer_left(&other);
+        assert!(!other.has_tooltip(), "back while a menu of the dock is open");
+        show_app(&other, &app("x", false, vec![self::window(1, "x", "Two")]));
+        assert!(!other.has_tooltip(), "the new title brought it back");
+        menu.popdown();
+        return_tooltips(&icon);
+        assert!(other.has_tooltip(), "not back with the menu closed");
+        assert!(!icon.has_tooltip(), "back under a pointer that never left");
+        pointer_left(&icon);
+        assert!(icon.has_tooltip());
+        // Popping up left the icon as far as GTK knows, so going on to another one makes no second leave.
+        menu.popup();
+        hush_tooltips(&icon, true);
+        pointer_entered(&other);
+        assert!(!icon.has_tooltip(), "back while the menu is open");
+        menu.popdown();
+        return_tooltips(&icon);
+        assert!(icon.has_tooltip(), "the pointer has been on another icon");
+        // Into the menu, likewise. The enter GTK makes at (-1, -1) as the menu pops up is not the pointer.
+        for (at, left) in [(-1.0, false), (10.0, true)] {
+            menu.popup();
+            hush_tooltips(&icon, true);
+            settle();
+            menu_entered(&icon, &menu, at, at);
+            menu.popdown();
+            return_tooltips(&icon);
+            assert_eq!(icon.has_tooltip(), left, "entered at {at}");
+        }
+        menu.unparent();
+        window.destroy();
+    }
+
+    #[test]
     fn frosts_sheet_uses_tokens_and_lengths_that_exist() {
         use autark_common::theme::{Design, Palette, lengths};
         let css = include_str!("frost.css");
@@ -1965,7 +2568,7 @@ mod tests {
     #[test]
     fn the_menu_has_the_windows_then_new_window_keep_in_dock_and_quit() {
         let windows = [window(1, "x", "One"), window(2, "x", "Two")];
-        let picks: Vec<Pick> = menu_entries(&windows, true, false)
+        let picks: Vec<Pick> = menu_entries(&windows, true, false, None)
             .into_iter()
             .map(|(_, pick)| pick)
             .collect();
@@ -1979,17 +2582,83 @@ mod tests {
                 Pick::Quit
             ]
         );
-        let labels: Vec<String> = menu_entries(&[], true, true)
+        let labels: Vec<String> = menu_entries(&[], true, true, None)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         assert_eq!(labels, ["New window", "Remove from Dock"]);
         // An app with no desktop entry can't be started or pinned, only quit.
-        let picks: Vec<Pick> = menu_entries(&[window(3, "x", "")], false, false)
+        let picks: Vec<Pick> = menu_entries(&[window(3, "x", "")], false, false, None)
             .into_iter()
             .map(|(_, pick)| pick)
             .collect();
         assert_eq!(picks, [Pick::Window(3), Pick::Quit]);
+    }
+
+    #[test]
+    fn an_installed_apps_menu_has_the_graphics_line_above_quit() {
+        let line = card_line(true, false, true, None);
+        let entries = menu_entries(&[window(1, "x", "One")], true, false, Some(line));
+        assert_eq!(entries[3].0, "Use the graphics card");
+        let picks: Vec<Pick> = entries.into_iter().map(|(_, pick)| pick).collect();
+        assert_eq!(
+            picks,
+            [
+                Pick::Window(1),
+                Pick::NewWindow,
+                Pick::Pin,
+                Pick::Card(line),
+                Pick::Quit
+            ]
+        );
+    }
+
+    #[test]
+    fn the_graphics_line_is_ticked_locked_or_waiting_for_the_next_start() {
+        let line = |ticked, enabled, note| CardLine {
+            ticked,
+            enabled,
+            note,
+        };
+        // (the app's own switch, locked, ready, what the open app was started with)
+        assert_eq!(card_line(true, false, true, None), line(true, true, None));
+        assert_eq!(card_line(false, false, true, None), line(false, true, None));
+        assert_eq!(
+            card_line(false, false, true, Some(false)),
+            line(false, true, None)
+        );
+        let later = Some("From the next time it opens");
+        assert_eq!(
+            card_line(false, false, true, Some(true)),
+            line(false, true, later)
+        );
+        assert_eq!(
+            card_line(true, false, true, Some(false)),
+            line(true, true, later)
+        );
+        // The main switch off keeps the choice, and there is nothing to wait for.
+        assert_eq!(
+            card_line(true, true, true, Some(false)),
+            line(true, false, None)
+        );
+        assert_eq!(
+            card_line(true, true, false, Some(false)),
+            line(false, false, Some("The card isn't ready"))
+        );
+    }
+
+    #[test]
+    fn picking_the_graphics_line_saves_the_switch_the_other_way() {
+        let folder =
+            std::env::temp_dir().join(format!("autark-dock-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let paths = [folder.join("graphics.toml")];
+        let saved = || std::fs::read_to_string(&paths[0]).unwrap_or_default();
+        card_picked(&paths, "kiln.desktop", card_line(true, false, true, None)).unwrap();
+        assert!(saved().contains("\"kiln.desktop\" = false"), "{}", saved());
+        card_picked(&paths, "kiln.desktop", card_line(false, false, true, None)).unwrap();
+        assert!(!saved().contains("kiln.desktop"), "{}", saved());
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

@@ -1,21 +1,24 @@
 //! Appearance: edits `theme.toml`, which every Autark tool and the wallpaper watch, and passes the theme on to
 //! other GTK apps through their `settings.ini`. The pane follows the file too, so an edit by hand shows here.
 
+pub(super) mod picture;
+pub mod wallpaper;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use autark_common::theme::{
-    self, ACCENTS, Controls, Design, FROST_ACCENTS, Look, Mode, Palette, Theme,
-};
-use autark_common::wallpaper::{self, SCENES};
+use autark_common::theme::{self, ACCENTS, Controls, Design, FROST_ACCENTS, Look, Mode, Theme};
+use gtk::gio;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
 
+use crate::ui::live;
 use crate::{config, ui, wayfire};
 
-/// The theme cards' colours: ground, bar and window, as in the design.
-const LIGHT_CARD: [&str; 3] = ["#F6F4EF", "#E2DDD3", "#FFFFFF"];
-const DARK_CARD: [&str; 3] = ["#1A1916", "#26241F", "#2E2B26"];
+/// The theme cards' colours: ground and window, as in the design.
+const LIGHT_CARD: [&str; 2] = ["#DEE2E0", "#FCFCFA"];
+const DARK_CARD: [&str; 2] = ["#1B2230", "#34415A"];
+/// A theme or look card's face, inside its ring.
+const CARD: (i32, i32) = (108, 68);
 const THEMES: [(&str, &str); 3] = [("light", "Light"), ("dark", "Dark"), ("auto", "Auto")];
 const SIZES: [(&str, &str); 3] = [("100", "Default"), ("115", "Larger"), ("130", "Largest")];
 pub(super) const SIZE_NOTE: &str = "For Autark and other GTK apps";
@@ -38,11 +41,10 @@ const CONTROLS: [(&str, &str); 2] = [
     ("dots", "Dots at the left"),
     ("quiet", "Quiet buttons at the right"),
 ];
-const PICTURE: &str = "picture";
-/// A little smaller than the design's 140 by 80, so the picture card fits beside the four scenes.
-const WALL: (i32, i32) = (128, 73);
 
 struct Appearance {
+    /// The desktop at the top, as the choices below would draw it.
+    desktop: picture::Desktop,
     /// Each card or dot with the value it stands for, to mark the chosen one.
     looks: Vec<(&'static str, gtk::Button)>,
     themes: Vec<(&'static str, gtk::Button)>,
@@ -50,12 +52,11 @@ struct Appearance {
     accents: RefCell<Vec<(&'static str, gtk::Button)>>,
     accent_dots: gtk::Box,
     accent_design: Cell<Option<Design>>,
-    /// The rows that only the Frost look reads, dimmed in Linen.
-    frost_group: gtk::Box,
-    walls: Vec<(&'static str, gtk::Button)>,
     accent_label: gtk::Label,
-    /// The picture card's face, which shows the chosen picture.
-    picture: gtk::Picture,
+    /// The part that only the Frost look reads, locked in Linen.
+    frost: gtk::Box,
+    /// Where Auto's nights come from, shown under Auto.
+    night: gtk::Box,
     status: gtk::Label,
     /// Set while the controls are moved to match the file, so that isn't written back.
     syncing: std::cell::Cell<bool>,
@@ -76,127 +77,111 @@ pub fn build() -> gtk::Widget {
     status.set_wrap(true);
     status.set_visible(false);
 
+    let blur_available = wayfire::has_plugin("blur");
     let accent_label = ui::note("");
-    let picture = gtk::Picture::new();
-    picture.set_content_fit(gtk::ContentFit::Cover);
+    accent_label.add_css_class("appearance-accent-name");
     let pane = Rc::new_cyclic(|pane: &std::rc::Weak<Appearance>| {
         let themes = THEMES
             .iter()
             .map(|&(id, label)| {
                 let face = gtk::DrawingArea::builder()
-                    .content_width(140)
-                    .content_height(88)
+                    .content_width(CARD.0)
+                    .content_height(CARD.1)
                     .build();
                 face.set_draw_func(move |_, cr, width, height| {
                     draw_theme(cr, id, f64::from(width), f64::from(height))
                 });
                 theme::redraw_on_change(&face);
                 let pane = pane.clone();
-                (id, card(&face, label, move || set(&pane, "theme", id)))
+                let button = card(&face, label, move || set(&pane, "theme", id));
+                button.add_css_class("appearance-card");
+                (id, button)
             })
             .collect();
         let looks = LOOKS
             .iter()
             .map(|&(id, label)| {
                 let face = gtk::DrawingArea::builder()
-                    .content_width(140)
-                    .content_height(88)
+                    .content_width(CARD.0)
+                    .content_height(CARD.1)
                     .build();
                 let design = design_named(id);
-                face.set_draw_func(move |_, cr, width, _height| {
-                    draw_look(cr, design, f64::from(width))
-                });
+                face.set_draw_func(move |_, cr, _, _| draw_look(cr, design));
                 theme::redraw_on_change(&face);
                 let pane = pane.clone();
-                (id, card(&face, label, move || set_look(&pane, id)))
+                let button = card(&face, label, move || set_look(&pane, id));
+                button.add_css_class("appearance-card");
+                (id, button)
             })
             .collect();
-        let mut walls: Vec<(&str, gtk::Button)> = SCENES
-            .iter()
-            .map(|scene| {
-                let face = gtk::DrawingArea::builder()
-                    .content_width(WALL.0)
-                    .content_height(WALL.1)
-                    .build();
-                face.set_draw_func(move |_, cr, width, height| {
-                    // Linen has a dark scene; the card shows the one the theme would.
-                    let shown = wallpaper::scene_for(scene.id, theme::look().dark).unwrap_or(scene);
-                    wallpaper::draw(cr, shown, f64::from(width), f64::from(height))
-                });
-                theme::redraw_on_change(&face);
-                let pane = pane.clone();
-                (
-                    scene.id,
-                    card(&face, scene.label, move || {
-                        set(&pane, "wallpaper", scene.id)
-                    }),
-                )
-            })
-            .collect();
-        let face = gtk::Overlay::builder()
-            .width_request(WALL.0)
-            .height_request(WALL.1)
-            .child(&picture)
-            .build();
-        let plus = gtk::Image::from_icon_name("list-add-symbolic");
-        plus.add_css_class("choose");
-        face.add_overlay(&plus);
-        let pane_for_picture = pane.clone();
-        walls.push((
-            PICTURE,
-            card(&face, "Picture…", move || {
-                choose_picture(&pane_for_picture)
-            }),
-        ));
         Appearance {
+            desktop: picture::Desktop::new(blur_available),
             looks,
             themes,
             accents: RefCell::default(),
-            accent_dots: gtk::Box::new(gtk::Orientation::Horizontal, 14),
+            accent_dots: gtk::Box::new(gtk::Orientation::Horizontal, 12),
             accent_design: Cell::new(None),
-            frost_group: ui::group(),
-            walls,
             accent_label,
-            picture,
+            frost: gtk::Box::new(gtk::Orientation::Vertical, 0),
+            night: gtk::Box::new(gtk::Orientation::Horizontal, 20),
             status: status.clone(),
             syncing: Default::default(),
             switches: RefCell::default(),
-            blur_available: Cell::new(false),
+            blur_available: Cell::new(blur_available),
             choices: RefCell::default(),
             night_monitor: RefCell::default(),
         }
     });
+    column.append(&pane.desktop.frame);
+    column.append(&pick_pair(&pane));
+    auto_night(&pane);
+    column.append(&pane.night);
 
-    // Cards wrap onto another line when the window is narrow, instead of making it wider.
-    let row = |cards: &[(&str, gtk::Button)], spacing: i32| {
-        let line = gtk::FlowBox::builder()
-            .selection_mode(gtk::SelectionMode::None)
-            .homogeneous(false)
-            .max_children_per_line(16)
-            .column_spacing(spacing as u32)
-            .row_spacing(10)
-            .halign(gtk::Align::Start)
-            .build();
-        for (_, button) in cards {
-            line.append(button);
-            // The button is what takes focus, not its wrapper.
-            if let Some(wrapper) = button.parent() {
-                wrapper.set_focusable(false);
-            }
-        }
-        line
+    let tail = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    tail.append(&pane.accent_label);
+    pane.accent_dots.set_margin_end(4);
+    tail.append(&pane.accent_dots);
+    let accent = ui::group();
+    accent.append(&ui::row("Accent colour", None, &tail));
+    column.append(&accent);
+
+    let frost = ui::group();
+    let blur = {
+        let pane_for_switch = Rc::downgrade(&pane);
+        let switch = ui::switch(look.theme.blur, move |on| {
+            set_value(&pane_for_switch, "blur", on.into())
+        });
+        ui::name(&switch, "Blur");
+        switch.set_sensitive(blur_available);
+        switch
     };
-    column.append(&labelled("Look", &row(&pane.looks, 16)));
-    let themes = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    themes.append(&row(&pane.themes, 16));
-    themes.append(&auto_night(&pane));
-    column.append(&labelled("Theme", &themes));
-    let dots = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-    dots.append(&pane.accent_dots);
-    pane.accent_label.set_margin_start(6);
-    dots.append(&pane.accent_label);
-    column.append(&labelled("Accent colour", &dots));
-    column.append(&labelled("Wallpaper", &row(&pane.walls, 12)));
+    frost.append(&ui::row(
+        "Blur",
+        Some(if blur_available {
+            "Glass blurs what is behind it; off makes it near-opaque"
+        } else {
+            "Blur isn’t available right now. Glass is drawn near-opaque until it is back."
+        }),
+        &blur,
+    ));
+    pane.switches.borrow_mut().push(("blur", blur));
+    let buttons = {
+        let pane_for_choice = Rc::downgrade(&pane);
+        let current = control_name(look.theme.controls);
+        let dropdown = ui::choice(&CONTROLS, current, move |value| {
+            set_value(&pane_for_choice, "controls", value.into())
+        });
+        ui::name(&dropdown, "Window buttons");
+        dropdown
+    };
+    frost.append(&ui::row("Window buttons", None, &buttons));
+    pane.choices.borrow_mut().push(("controls", buttons));
+    pane.frost.append(&ui::section(
+        "Frost",
+        Some(&ui::note("Blur and buttons apply to the Frost look")),
+        &frost,
+    ));
+    column.append(&pane.frost);
 
     let group = ui::group();
     let document = config::read("theme");
@@ -215,45 +200,6 @@ pub fn build() -> gtk::Widget {
     ui::name(&fonts, "Font");
     group.append(&ui::row("Font", None, &fonts));
     pane.choices.borrow_mut().push(("font", fonts));
-    let frost = &pane.frost_group;
-    let blur_available = wayfire::has_plugin("blur");
-    let blur = {
-        let pane_for_switch = Rc::downgrade(&pane);
-        let switch = ui::switch(look.theme.blur, move |on| {
-            set_value(&pane_for_switch, "blur", on.into())
-        });
-        ui::name(&switch, "Blur");
-        switch.set_sensitive(blur_available);
-        switch
-    };
-    frost.append(&ui::row(
-        "Blur",
-        Some(if blur_available {
-            "Glass blurs what is behind it; off makes it near-opaque"
-        } else {
-            "Wayfire's blur plugin isn't loaded"
-        }),
-        &blur,
-    ));
-    pane.blur_available.set(blur_available);
-    pane.switches.borrow_mut().push(("blur", blur));
-    let buttons = {
-        let pane_for_choice = Rc::downgrade(&pane);
-        let current = control_name(look.theme.controls);
-        let dropdown = ui::choice(&CONTROLS, current, move |value| {
-            set_value(&pane_for_choice, "controls", value.into())
-        });
-        ui::name(&dropdown, "Window buttons");
-        dropdown
-    };
-    frost.append(&ui::row("Window buttons", None, &buttons));
-    pane.choices.borrow_mut().push(("controls", buttons));
-    column.append(&ui::section(
-        "Frost",
-        Some(&ui::note("Blur and buttons apply to the Frost look")),
-        frost,
-    ));
-
     for (key, label, note) in SWITCHES {
         let pane_for_switch = Rc::downgrade(&pane);
         let switch = ui::switch(
@@ -265,12 +211,48 @@ pub fn build() -> gtk::Widget {
         pane.switches.borrow_mut().push((key, switch));
     }
     column.append(&ui::section("Accessibility", None, &group));
+
+    if !super::names::dock::SHOWS_WALLPAPER {
+        let pane_for_picker = Rc::downgrade(&pane);
+        let picker = wallpaper::picker(move |result| {
+            if let Some(pane) = pane_for_picker.upgrade() {
+                pane.report(result);
+            }
+        });
+        column.append(&ui::section("Wallpaper", None, &picker));
+    }
     ui::status_at_top(&column, &status);
 
     pane.show(&look);
     // Kept by the listener, as a page once built stays for as long as Settings is open.
     theme::on_change(move |look| pane.show(look));
     page.upcast()
+}
+
+/// Theme and Look side by side; Look drops under Theme when the window is narrow.
+fn pick_pair(pane: &Appearance) -> gtk::FlowBox {
+    let pair = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .homogeneous(false)
+        .max_children_per_line(2)
+        .column_spacing(24)
+        .row_spacing(20)
+        .halign(gtk::Align::Start)
+        .css_classes(["appearance-pair"])
+        .build();
+    for (heading, cards) in [("Theme", &pane.themes), ("Look", &pane.looks)] {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        for (_, button) in cards {
+            line.append(button);
+        }
+        let section = ui::section(heading, None, &line);
+        pair.append(&section);
+        // The cards take focus, not what holds them.
+        if let Some(wrapper) = section.parent() {
+            wrapper.set_focusable(false);
+        }
+    }
+    pair
 }
 
 impl Appearance {
@@ -282,6 +264,7 @@ impl Appearance {
             Mode::Dark => "dark",
             Mode::Auto => "auto",
         };
+        self.desktop.show(look);
         mark(&self.themes, mode);
         mark(&self.looks, design_id(chosen.design));
         if self.accent_design.get() != Some(chosen.design) {
@@ -290,20 +273,8 @@ impl Appearance {
         let accent = accent_in(chosen.design, &chosen.accent);
         mark(&self.accents.borrow(), accent);
         self.accent_label.set_label(&title(accent));
-        self.frost_group
-            .set_sensitive(chosen.design == Design::Frost);
-        let picked = if wallpaper::is_picture(&chosen.wallpaper) {
-            PICTURE
-        } else {
-            chosen.wallpaper.as_str()
-        };
-        mark(&self.walls, picked);
-        if wallpaper::is_picture(&chosen.wallpaper) {
-            self.picture
-                .set_filename(Some(wallpaper::picture_path(&chosen.wallpaper)));
-        } else {
-            self.picture.set_paintable(gdk::Paintable::NONE);
-        }
+        ui::lock(&self.frost, chosen.design != Design::Frost);
+        self.night.set_visible(chosen.theme == Mode::Auto);
         self.syncing.set(true);
         for (key, switch) in self.switches.borrow().iter() {
             switch.set_active(match *key {
@@ -336,8 +307,8 @@ impl Appearance {
             .into_iter()
             .map(|(id, light, dark)| {
                 let face = gtk::DrawingArea::builder()
-                    .content_width(28)
-                    .content_height(28)
+                    .content_width(22)
+                    .content_height(22)
                     .build();
                 face.set_draw_func(move |_, cr, width, height| {
                     theme::set_source(cr, if theme::look().dark { dark } else { light }, 1.0);
@@ -353,7 +324,7 @@ impl Appearance {
                 theme::redraw_on_change(&face);
                 let button = gtk::Button::builder()
                     .child(&face)
-                    .css_classes(["dot"])
+                    .css_classes(["dot", "appearance-dot"])
                     .tooltip_text(title(id))
                     .build();
                 ui::name(&button, &title(id));
@@ -421,9 +392,9 @@ fn mark(buttons: &[(&str, gtk::Button)], chosen: &str) {
 }
 
 /// What the Auto theme says about when it is dark. Auto follows Night light's nights, so this reads
-/// `nightlight.toml` (at `path`, shown as written) the way the daemon does: its custom times, or the sun where
-/// it has a location, which is also what Auto uses while the schedule is off.
-fn auto_note(document: &toml_edit::DocumentMut, path: &str) -> String {
+/// `nightlight.toml` the way the daemon does: its custom times, or the sun where it has a location, which is also
+/// what Auto uses while the schedule is off.
+fn auto_note(document: &toml_edit::DocumentMut) -> String {
     let time =
         |key: &str, fallback: &str| config::get_str(document, key).unwrap_or(fallback.into());
     let (from, to) = (time("from", "22:00"), time("to", "07:00"));
@@ -432,49 +403,50 @@ fn auto_note(document: &toml_edit::DocumentMut, path: &str) -> String {
     let schedule = config::get_str(document, "schedule").unwrap_or_else(|| "sun".into());
     match (schedule.as_str(), located) {
         ("custom", _) => {
-            format!(
-                "Auto is dark from {from} to {to}, the times in Night light's schedule ({path})."
-            )
+            format!("Auto is dark from {from} to {to}, the times in Night light's schedule.")
         }
-        ("off", true) => format!(
-            "Night light's schedule is off, so Auto is dark from sunset to sunrise at its location ({path})."
-        ),
+        ("off", true) => {
+            "Night light's schedule is off, so Auto is dark from sunset to sunrise at its location."
+                .into()
+        }
         ("off", false) => format!(
-            "Night light's schedule is off and has no location, so Auto is dark from {from} to {to} ({path})."
+            "Night light's schedule is off and has no location, so Auto is dark from {from} to {to}."
         ),
-        (_, true) => format!(
-            "Auto is dark from sunset to sunrise at the location in Night light's schedule ({path})."
-        ),
+        (_, true) => {
+            "Auto is dark from sunset to sunrise at the location in Night light's schedule.".into()
+        }
         (_, false) => format!(
-            "Auto is dark from {from} to {to}: Night light's schedule is sunset to sunrise but has no location, so its custom times are used ({path})."
+            "Auto is dark from {from} to {to}: Night light's schedule is sunset to sunrise but has no location, so its custom times are used."
         ),
     }
 }
 
 /// Under the theme cards: where Auto's night times come from, and a way to change them. It follows
 /// `nightlight.toml`, so a change made in Display shows here.
-fn auto_night(pane: &Rc<Appearance>) -> gtk::Box {
+fn auto_night(pane: &Rc<Appearance>) {
     let path = config::path("nightlight");
     let home = std::env::var("HOME").unwrap_or_default();
-    let shown = shown_path(&path, &home);
     let note = ui::note("");
     note.set_wrap(true);
+    note.set_hexpand(true);
+    note.set_xalign(0.0);
+    // The file it comes from, for whoever looks for it.
+    note.set_tooltip_text(Some(&shown_path(&path, &home)));
     let refresh = {
         let note = note.clone();
-        move || note.set_label(&auto_note(&config::read("nightlight"), &shown))
+        move || note.set_label(&auto_note(&config::read("nightlight")))
     };
     refresh();
-    let line = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    line.append(&note);
+    pane.night.append(&note);
     let change = ui::button("Night light schedule…", |button| {
         // `win.show-pane` is Settings' own action for one pane to point at another.
         let _ = button.activate_action("win.show-pane", Some(&"display".to_variant()));
     });
-    change.set_halign(gtk::Align::Start);
+    change.set_valign(gtk::Align::Center);
     change.update_property(&[gtk::accessible::Property::Description(
         "Opens Display, where Night light's schedule is set",
     )]);
-    line.append(&change);
+    pane.night.append(&change);
     // A missing file is watched too; the monitor lives as long as the pane, which Settings keeps.
     let monitor = gio::File::for_path(&path)
         .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE);
@@ -482,7 +454,6 @@ fn auto_night(pane: &Rc<Appearance>) -> gtk::Box {
         monitor.connect_changed(move |_, _, _, _| refresh());
         *pane.night_monitor.borrow_mut() = Some(monitor);
     }
-    line
 }
 
 /// `path` with `home` at its start written as `~`.
@@ -491,16 +462,6 @@ fn shown_path(path: &std::path::Path, home: &str) -> String {
         Ok(rest) if !home.is_empty() => format!("~/{}", rest.display()),
         _ => path.display().to_string(),
     }
-}
-
-fn labelled(heading: &str, body: &impl IsA<gtk::Widget>) -> gtk::Box {
-    let section = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let label = gtk::Label::new(Some(heading));
-    label.add_css_class("section-heading");
-    label.set_xalign(0.0);
-    section.append(&label);
-    section.append(body);
-    section
 }
 
 /// "sage" as "Sage".
@@ -512,31 +473,36 @@ fn title(id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A theme card: a little desktop with a bar, a window and an accent stroke; Auto is half light, half dark.
+/// A theme card: a window on its ground with an accent stroke; Auto is half light, half dark.
 fn draw_theme(cr: &gtk::cairo::Context, id: &str, width: f64, height: f64) {
-    let accent = theme::look().palette.accent.clone();
-    let halves: &[(f64, [&str; 3])] = match id {
-        "dark" => &[(0.0, DARK_CARD)],
-        "auto" => &[(0.0, LIGHT_CARD), (0.5, DARK_CARD)],
-        _ => &[(0.0, LIGHT_CARD)],
+    let halves: &[(f64, Mode)] = match id {
+        "dark" => &[(0.0, Mode::Dark)],
+        "auto" => &[(0.0, Mode::Light), (0.5, Mode::Dark)],
+        _ => &[(0.0, Mode::Light)],
     };
-    for &(from, [ground, bar, window]) in halves {
+    for &(from, mode) in halves {
+        let [ground, window] = if mode == Mode::Dark {
+            DARK_CARD
+        } else {
+            LIGHT_CARD
+        };
+        let mut chosen = theme::look().theme.clone();
+        chosen.theme = mode;
         cr.save().ok();
         cr.rectangle(width * from, 0.0, width, height);
         cr.clip();
         theme::set_source(cr, ground, 1.0);
         cr.paint().ok();
-        theme::set_source(cr, bar, 1.0);
-        cr.rectangle(0.0, 0.0, width, 9.0);
-        cr.fill().ok();
         theme::set_source(cr, window, 1.0);
-        rounded(cr, 18.0, 22.0, 92.0, 52.0, 6.0);
+        cr.rectangle(18.0, 16.0, 72.0, 40.0);
         cr.fill().ok();
         cr.restore().ok();
+        // Auto's night half has a stroke of its own.
+        let x = if from > 0.0 { 60.0 } else { 26.0 };
+        live::source(cr, &chosen.palette().accent);
+        rounded(cr, x, 26.0, 22.0, 5.0, 2.5);
+        cr.fill().ok();
     }
-    theme::set_source(cr, &accent, 1.0);
-    rounded(cr, 28.0, 34.0, 40.0, 6.0, 3.0);
-    cr.fill().ok();
 }
 
 fn design_named(id: &str) -> Design {
@@ -617,65 +583,42 @@ fn choose_look(document: &mut toml_edit::DocumentMut, design: Design) {
     }
 }
 
-/// A look's card: a little desktop as the look draws it. Frost has a glassy bar, a window with its dots at the
-/// left and a flat accent stroke; Linen a solid bar and its quiet buttons at the right.
-fn draw_look(cr: &gtk::cairo::Context, design: Design, width: f64) {
-    let look = theme::look();
-    let palette = match design {
-        Design::Linen => Palette::linen(look.dark, &look.theme.accent, false),
-        Design::Frost => Palette::frost(look.dark, &look.theme.accent, false, true),
+/// A look's card: a window as the look draws it. Frost has its dots at the left, Linen its quiet buttons at the
+/// right.
+fn draw_look(cr: &gtk::cairo::Context, design: Design) {
+    let mut chosen = theme::look().theme.clone();
+    chosen.accent = accent_in(design, &chosen.accent).into();
+    chosen.design = design;
+    chosen.theme = Mode::Light;
+    chosen.contrast = false;
+    let palette = chosen.palette();
+    let (ground, window, radius, stroke) = match design {
+        Design::Linen => ("#E8E1D7", "#FFFFFF", 4.0, 25.5),
+        Design::Frost => ("#DEE2E0", LIGHT_CARD[1], 6.0, 31.5),
     };
-    theme::set_source(cr, &palette.wall, 1.0);
+    theme::set_source(cr, ground, 1.0);
     cr.paint().ok();
-    let bar = match design {
-        Design::Linen => palette.sidebar.clone(),
-        Design::Frost => theme::mix(&palette.surface, &palette.wall, 0.35),
-    };
-    theme::set_source(cr, &bar, 1.0);
-    cr.rectangle(
-        0.0,
-        0.0,
-        width,
-        if design == Design::Frost { 7.0 } else { 9.0 },
-    );
-    cr.fill().ok();
-    theme::set_source(cr, &palette.surface, 1.0);
-    rounded(
-        cr,
-        18.0,
-        22.0,
-        92.0,
-        52.0,
-        if design == Design::Frost { 8.0 } else { 6.0 },
-    );
+    theme::set_source(cr, window, 1.0);
+    rounded(cr, 18.0, 15.0, 72.0, 40.0, radius);
     cr.fill().ok();
     match design {
         Design::Frost => {
-            for (index, dot) in [&palette.dot_close, &palette.dot_minimize, &palette.dot_zoom]
-                .into_iter()
-                .enumerate()
-            {
-                theme::set_source(cr, dot, 1.0);
-                cr.arc(
-                    26.0 + 7.0 * index as f64,
-                    29.0,
-                    2.2,
-                    0.0,
-                    std::f64::consts::TAU,
-                );
-                cr.fill().ok();
+            for (x, dot) in [
+                (25.0, &palette.dot_close),
+                (31.0, &palette.dot_minimize),
+                (37.0, &palette.dot_zoom),
+            ] {
+                live::disc(cr, x, 22.0, 2.0, dot);
             }
         }
         Design::Linen => {
-            theme::set_source(cr, &palette.faint, 1.0);
-            for index in 0..3 {
-                rounded(cr, 82.0 + 8.0 * f64::from(index), 27.0, 5.0, 5.0, 2.0);
-                cr.fill().ok();
+            for x in [74.0, 80.0, 86.0] {
+                live::disc(cr, x, 21.0, 2.0, &palette.text3);
             }
         }
     }
-    theme::set_source(cr, &palette.accent, 1.0);
-    rounded(cr, 28.0, 42.0, 40.0, 6.0, 3.0);
+    live::source(cr, &palette.accent);
+    rounded(cr, 26.0, stroke, 30.0, 5.0, 2.5);
     cr.fill().ok();
 }
 
@@ -709,6 +652,11 @@ fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_ed
     if pane.syncing.get() {
         return true;
     }
+    change(key, value, |result| pane.report(result))
+}
+
+/// Writes `key` unless `theme.toml` already says so, as [`write_theme`] does.
+fn change(key: &str, value: toml_edit::Value, report: impl Fn(Result<(), String>)) -> bool {
     let document = config::read("theme");
     let same = match (&value, key) {
         (toml_edit::Value::String(text), _) => {
@@ -723,7 +671,7 @@ fn set_value(pane: &std::rc::Weak<Appearance>, key: &'static str, value: toml_ed
     if same {
         return true;
     }
-    write_theme(key, value, |result| pane.report(result))
+    write_theme(key, value, report)
 }
 
 /// Writes `key` to `theme.toml` and passes the theme on: to other GTK apps and, for Reduce motion, to Wayfire.
@@ -790,86 +738,137 @@ fn set_look(pane: &std::rc::Weak<Appearance>, id: &str) {
     pane.report(written);
 }
 
-/// Opens a file chooser for a picture, and makes it the wallpaper.
-fn choose_picture(pane: &std::rc::Weak<Appearance>) {
-    let filter = gtk::FileFilter::new();
-    filter.set_name(Some("Pictures"));
-    filter.add_pixbuf_formats();
-    let filters = gio::ListStore::new::<gtk::FileFilter>();
-    filters.append(&filter);
-    let dialog = gtk::FileDialog::builder()
-        .title("Choose a picture")
-        .modal(true)
-        .filters(&filters)
-        .default_filter(&filter)
-        .build();
-    let pictures = glib::user_special_dir(glib::UserDirectory::Pictures);
-    if let Some(folder) = pictures {
-        dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
-    }
-    let window = pane
-        .upgrade()
-        .and_then(|pane| pane.picture.root())
-        .and_downcast::<gtk::Window>();
-    let pane = pane.clone();
-    dialog.open(
-        window.as_ref(),
-        gio::Cancellable::NONE,
-        move |chosen| match chosen {
-            Ok(file) => {
-                if let Some(path) = file.path() {
-                    set(&pane, "wallpaper", &path.to_string_lossy());
-                }
-            }
-            Err(error)
-                if error.matches(gtk::DialogError::Dismissed)
-                    || error.matches(gtk::DialogError::Cancelled) => {}
-            Err(error) => {
-                if let Some(pane) = pane.upgrade() {
-                    pane.report(Err(format!("Couldn’t open the file chooser: {error}")));
-                }
-            }
-        },
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use autark_common::theme::Palette;
 
     fn document(text: &str) -> toml_edit::DocumentMut {
         text.parse().unwrap()
     }
 
-    const PATH: &str = "~/.config/autark/nightlight.toml";
+    fn all(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+        found.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            all(&next, found);
+            child = next.next_sibling();
+        }
+    }
+
+    fn find(page: &gtk::Widget, wanted: impl Fn(&gtk::Widget) -> bool) -> gtk::Widget {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        found.into_iter().find(wanted).expect("a widget")
+    }
+
+    fn labelled_as(page: &gtk::Widget, text: &str) -> gtk::Widget {
+        find(page, |widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text() == text)
+        })
+    }
+
+    fn says(page: &gtk::Widget, text: &str) -> bool {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        found.iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text() == text)
+        })
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_page_opens_on_the_desktop_with_theme_beside_look() {
+        use crate::ui::tests::{settle, shown};
+        let file = config::path("theme");
+        assert!(file.starts_with("/tmp"), "not the real {}", file.display());
+        std::fs::create_dir_all(file.parent().expect("a folder")).unwrap();
+        std::fs::write(&file, "theme = \"light\"\nlook = \"linen\"\n").unwrap();
+        gtk::init().expect("a display");
+        crate::load_css();
+        let page = build();
+        let window = gtk::Window::new();
+        window.set_default_size(720, 900);
+        // The sheet's CSS is Settings' own window's.
+        window.add_css_class("settings");
+        window.set_child(Some(&page));
+        window.present();
+        settle(500);
+
+        let desktop = find(&page, |widget| widget.has_css_class("desktop"));
+        let at = |widget: &gtk::Widget| {
+            widget
+                .compute_point(&page, &gtk::graphene::Point::zero())
+                .expect("on the page")
+        };
+        let (theme, look) = (labelled_as(&page, "Theme"), labelled_as(&page, "Look"));
+        assert_eq!(at(&theme).y(), at(&look).y(), "side by side");
+        assert!(at(&theme).x() < at(&look).x());
+        assert!(at(&desktop).y() < at(&theme).y(), "the picture comes first");
+
+        let above =
+            |text: &str| std::iter::successors(Some(labelled_as(&page, text)), gtk::Widget::parent);
+        let locked = |text: &str| above(text).any(|widget| widget.has_css_class("locked"));
+        assert!(locked("Blur") && locked("Window buttons"));
+        assert!(
+            locked("Blur and buttons apply to the Frost look"),
+            "the heading dims with its rows"
+        );
+        assert!(!locked("Accent colour"));
+        assert!(!says(&page, "Wallpaper"), "Desktop & Dock has the picker");
+
+        // Where Auto's nights come from is said only under Auto, and the picture shows both.
+        let schedule = labelled_as(&page, "Night light schedule…");
+        assert!(!schedule.is_mapped());
+        above("Auto")
+            .find_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .expect("its card")
+            .emit_clicked();
+        settle(1500);
+        assert_eq!(
+            config::get_str(&config::read("theme"), "theme").as_deref(),
+            Some("auto")
+        );
+        assert!(schedule.is_mapped());
+        let light = |x: usize| {
+            shown(&desktop, x, 60)
+                .iter()
+                .map(|&c| u32::from(c))
+                .sum::<u32>()
+        };
+        let (night, day) = (light(20), light(desktop.width() as usize - 20));
+        assert!(night + 150 < day, "night {night}, day {day}");
+        window.close();
+    }
 
     #[test]
     fn auto_says_where_its_custom_nights_come_from() {
-        let note = auto_note(
-            &document("schedule = \"custom\"\nfrom = \"18:00\"\nto = \"07:00\"\n"),
-            PATH,
-        );
+        let note = auto_note(&document(
+            "schedule = \"custom\"\nfrom = \"18:00\"\nto = \"07:00\"\n",
+        ));
         assert_eq!(
             note,
-            "Auto is dark from 18:00 to 07:00, the times in Night light's schedule (~/.config/autark/nightlight.toml)."
+            "Auto is dark from 18:00 to 07:00, the times in Night light's schedule."
         );
     }
 
     #[test]
     fn auto_follows_the_sun_where_there_is_a_location() {
-        let note = auto_note(
-            &document("schedule = \"sun\"\nlatitude = 7.07\nlongitude = 125.6\n"),
-            PATH,
-        );
+        let note = auto_note(&document(
+            "schedule = \"sun\"\nlatitude = 7.07\nlongitude = 125.6\n",
+        ));
         assert_eq!(
             note,
-            "Auto is dark from sunset to sunrise at the location in Night light's schedule (~/.config/autark/nightlight.toml)."
+            "Auto is dark from sunset to sunrise at the location in Night light's schedule."
         );
         // The schedule being off doesn't change what Auto does.
-        let off = auto_note(
-            &document("schedule = \"off\"\nlatitude = 7.07\nlongitude = 125.6\n"),
-            PATH,
-        );
+        let off = auto_note(&document(
+            "schedule = \"off\"\nlatitude = 7.07\nlongitude = 125.6\n",
+        ));
         assert!(off.contains("sunset to sunrise"), "{off}");
         assert!(off.contains("schedule is off"), "{off}");
     }
@@ -877,17 +876,13 @@ mod tests {
     #[test]
     fn auto_uses_the_set_times_until_a_location_is_set() {
         // The default schedule is the sun, and the daemon's own times are 22:00 to 07:00.
-        let note = auto_note(&document(""), PATH);
+        let note = auto_note(&document(""));
         assert!(
             note.starts_with("Auto is dark from 22:00 to 07:00"),
             "{note}"
         );
         assert!(note.contains("no location"), "{note}");
-        assert!(
-            note.ends_with("(~/.config/autark/nightlight.toml)."),
-            "{note}"
-        );
-        let half = auto_note(&document("latitude = 7.07\nfrom = \"20:30\"\n"), PATH);
+        let half = auto_note(&document("latitude = 7.07\nfrom = \"20:30\"\n"));
         assert!(
             half.starts_with("Auto is dark from 20:30 to 07:00"),
             "{half}"

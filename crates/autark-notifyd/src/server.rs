@@ -328,7 +328,7 @@ impl Control {
         let _ = self.events.send(Event::Focus(on)).await;
     }
 
-    /// Whether Focus (do not disturb) is on, for the bar's Do Not Disturb.
+    /// Whether Focus (do not disturb) is on, for the bar's Focus.
     #[zbus(property(emits_changed_signal = "false"))]
     fn focus(&self) -> bool {
         self.focus.load(Ordering::Relaxed)

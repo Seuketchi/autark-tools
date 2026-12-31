@@ -19,6 +19,8 @@ python3 tests/look/measure.py contrast out/blur-off-light.png 100,0,400,31 --vs 
 included), taken with `autark-shot screen`, so what you measure is what a user sees. Two runs of the same surface are
 identical except for the bar's clock text.
 
+- `settings.sh` is how Settings is shot and tested: **never `shoot.sh settings`**, whose private session bus leaves
+  Settings talking to the real system bus, radios and files. See "Settings on a fake laptop" below.
 - `session.sh` is the private desktop: its own session bus, `HOME` and short `XDG_RUNTIME_DIR`, and a headless Wayfire
   with `blur`, `session-lock` and `stipc`. Source it from any script that needs one. It unsets the real session's
   sockets, and `wf.py` refuses any runtime directory that isn't a harness one, so nothing here can send a key or a
@@ -63,9 +65,49 @@ identical except for the bar's clock text.
 - `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
   second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs
   `cargo build -p autark-dock --bins --examples`; `SHOT=file.png` also saves the icon's menu.
+- `dock-minimise.sh` minimises and restores windows in slow motion and works out from a picture on the way where each one
+  is going: its icon in the dock (shown, hidden or on the left), or the middle of the edge for a window on another
+  monitor. A click on the icon has to bring the window back. It needs
+  `cargo build -p autark-dock -p autark-shot` and foot; `DOCK=` runs another build of the dock.
+- `test_layer_surfaces.sh` checks that the bar, the launcher, the switcher and the dock of a whole-workspace release build
+  are layer surfaces: one crate's features can put libwayland-client before gtk4-layer-shell for all of them, and they
+  then open as plain windows.
 - `title-bars.sh <name> [light|dark] [decoration.ini]` shoots the title bar Wayfire draws for a window that asks for one
   (two foot windows), with Wayfire's defaults or with a `[decoration]` file such as `data/wayfire/decoration.ini`.
 - `prep/` holds those scripts, one per page that needs files or settings (see `prep/README.md`).
 - `out/` is ignored.
 
 Checks pass within ±2 px and ±6 per colour channel unless the ticket says otherwise.
+
+## Settings on a fake laptop
+
+```sh
+cargo build -p autark-settings -p autark-wallpaper -p autark-shot   # and: cargo build -p autark-settings --examples
+LOOK=frost tests/look/settings.sh bluetooth bluetooth              # -> tests/look/out/bluetooth.png, 1920x1400
+LOOK=frost tests/look/settings.sh bluetooth-dark bluetooth dark
+LOOK=frost TALL=944 tests/look/settings.sh appearance-whole appearance   # a taller window, for a -whole frame
+LOOK=frost STEPS='click:120,56;sleep:1;type:wifi' tests/look/settings.sh search appearance   # input first
+tests/look/settings.sh test search_                                # the crate's tests that match, ignored ones too
+tests/look/settings.sh selftest                                    # the sandbox holds what it says
+```
+
+A shot is the window alone at twice the size, as the design's PNGs are, over the wallpaper. Everything runs inside
+bubblewrap: no network, a private session and system D-Bus on which nothing can be started by name (so no keyring
+daemon), a fake `HOME`, a `/dev` with no device of the laptop's but the GPU's render node, `/sys` and `/etc` read-only
+with fake trees laid over them, and an empty `/run` and `/var`. The script stops if the real system bus, any socket under
+those four, `/run/user`, `/dev/rfkill`, a `/dev/hidraw*` or an input device shows inside. It does not hide the processor,
+the memory, the GPU or the disks' sizes.
+
+- `prep/settings-base.sh` makes the laptop: a user, a battery, two radios, and stub commands first on `PATH`
+  (`sudo`, `pkexec`, `networkctl`, `systemctl`, `wpctl`, ...). `prep/settings-<pane>.sh`, when there is one, runs after
+  it and adds what its page needs; a pane id's `-` is `_` in the name. The head of the base script says what a prep may
+  write and how a fake folder replaces the real one or merges with it. A fake under `/run/user` stops the run.
+- `examples/fake_settings_base.rs` serves a made-up BlueZ on the private system bus. A shot starts
+  `fake_settings_<pane>` (when built) and then `base`; `FAKES=` names others. A new fake refuses to run elsewhere with
+  `#[path = "fake_settings_base.rs"] mod base;` and `base::private_bus_only("fake_settings_<pane>")`.
+- Each test runs in a process of its own with a fresh `HOME`, on the headless Wayfire.
+- `SIZE`, `SCALE`, `SETTLE`, `KEEP` and the rest are in the head of the script. The design's frames use the green
+  accent: `THEME_EXTRA='accent = "green"'`.
+- While other work shares a target folder, hold one lock over the build and the shot, so that no other build replaces
+  the binaries between them: `flock /tmp/autark-settings-build.lock sh -c 'cargo build ... && tests/look/settings.sh ...'`,
+  with `CARGO_TARGET_DIR` or `AUTARK_BIN` saying where they are.

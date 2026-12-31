@@ -1,7 +1,7 @@
 //! Opening: an item in its default app or a folder in the window, Open With, and the command
 //! line (`autark-files [folder…]`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -304,20 +304,28 @@ fn open_with(win: &Window, app_id: &str) {
     launch_with(win, &app, &paths);
 }
 
-/// Opens `paths` in `app`, through GIO (the app's own command line, with the files as arguments,
-/// never through a shell).
+/// Opens `paths` in `app` as its launcher does (the app's own command line, with the files as arguments, never
+/// through a shell), so its graphics card switch counts here too.
 fn launch_with(win: &Window, app: &gio::AppInfo, paths: &[PathBuf]) {
-    let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
-    if let Err(err) = app.launch(
-        &files,
-        Some(&WidgetExt::display(&win.window).app_launch_context()),
-    ) {
-        listing::say(
-            win,
-            &format!("Couldn't open with {}: {err}", app.name()),
-            None,
-        );
-    }
+    let uris: Vec<String> = paths
+        .iter()
+        .map(|path| gio::File::for_path(path).uri().into())
+        .collect();
+    let context = WidgetExt::display(&win.window).app_launch_context();
+    let (app, me) = (app.clone(), win.me.clone());
+    glib::spawn_future_local(async move {
+        let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+        let started = autark_common::launch::launch_app(&app, &uris, Some(context.upcast_ref()));
+        if let Err(err) = started.await
+            && let Some(win) = me.upgrade()
+        {
+            listing::say(
+                &win,
+                &format!("Couldn't open with {}: {err}", app.name()),
+                None,
+            );
+        }
+    });
 }
 
 /// Open With → Other App…: any app, with a box to make it the one that opens this kind of file
@@ -421,6 +429,30 @@ fn terminals() -> Vec<Terminal> {
         .collect()
 }
 
+/// The command that opens `terminal` in `folder`, on the graphics card or off it.
+fn terminal_command(terminal: &Terminal, folder: &Path, card: bool) -> std::process::Command {
+    let mut request = autark_common::launch::Request::program([&terminal.program]);
+    // Ours takes the folder to open in; any other starts in the directory it is run in.
+    if terminal
+        .program
+        .file_name()
+        .is_some_and(|name| name == "autark-terminal")
+    {
+        request.argv.push(folder.into());
+    }
+    autark_common::graphics::prepare(&mut request, card);
+    let mut command = std::process::Command::new(&request.argv[0]);
+    command
+        .args(&request.argv[1..])
+        .env_clear()
+        .envs(request.env.unwrap_or_default())
+        .current_dir(folder)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
 /// Open in Terminal: where the selected folder is, or else where the window is.
 fn open_terminal(win: &Window) {
     let folder = match win.selected().as_slice() {
@@ -434,21 +466,8 @@ fn open_terminal(win: &Window) {
         listing::say(win, "No terminal app is installed", None);
         return;
     };
-    let mut command = std::process::Command::new(&terminal.program);
-    // Ours takes the folder to open in; any other starts in the directory it is run in.
-    if terminal
-        .program
-        .file_name()
-        .is_some_and(|name| name == "autark-terminal")
-    {
-        command.arg(&folder);
-    }
-    command
-        .current_dir(&folder)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    match command.spawn() {
+    let card = autark_common::graphics::on_card(&terminal.id);
+    match terminal_command(terminal, &folder, card).spawn() {
         Ok(mut child) => {
             // Let go of it when it ends, so it doesn't stay a zombie.
             std::thread::spawn(move || {
@@ -544,6 +563,27 @@ mod tests {
         ];
         assert_eq!(program(&flatpak), Some(PathBuf::from("/usr/bin/xterm")));
         assert!(pick_terminal(&flatpak[..2]).is_none());
+    }
+
+    #[test]
+    fn a_terminal_is_opened_on_the_card_or_off_it() {
+        let set = |command: &std::process::Command, name: &str| {
+            command
+                .get_envs()
+                .any(|(found, value)| found == name && value.is_some())
+        };
+        let ours = terminal(OURS, true, "/usr/bin/autark-terminal");
+        for card in [false, true] {
+            let command = terminal_command(&ours, Path::new("/tmp"), card);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["/tmp"]);
+            assert_eq!(command.get_current_dir(), Some(Path::new("/tmp")));
+            // The whole environment is given, so that nothing is inherited past the switch.
+            assert!(set(&command, "PATH") && set(&command, "WGPU_POWER_PREF"));
+            assert_eq!(set(&command, "__NV_PRIME_RENDER_OFFLOAD"), card);
+        }
+        let other = terminal("xterm.desktop", true, "/usr/bin/xterm");
+        let command = terminal_command(&other, Path::new("/tmp"), false);
+        assert_eq!(command.get_args().count(), 0);
     }
 
     #[test]

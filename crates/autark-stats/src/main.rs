@@ -3,6 +3,8 @@
 //! something is watching, so it costs nothing when no one looks.
 
 mod alerts;
+mod card;
+mod nvml;
 mod oom;
 mod power;
 mod psi;
@@ -81,7 +83,8 @@ async fn run() -> zbus::Result<()> {
         loop {
             let interval = watchers.lock().unwrap().values().min().copied();
             let Some(interval) = interval else {
-                // Nobody is looking: sleep until someone calls Watch.
+                // Nobody is looking: let go of the graphics card, and sleep until someone calls Watch.
+                let_go_of_card(sampler.clone()).await;
                 let _ = woken.recv().await;
                 continue;
             };
@@ -152,6 +155,12 @@ async fn run() -> zbus::Result<()> {
     Ok(())
 }
 
+/// Whether a pressure change that would be asked about is: not with `memory` off in `alerts.toml` (the first of
+/// `paths` that reads), which is looked at then, so the switch counts at once.
+fn may_ask_about_memory(ask: bool, paths: &[std::path::PathBuf]) -> bool {
+    ask && alerts::Config::load_from(paths).memory
+}
+
 /// Reads memory pressure on a thread of its own (it waits on the kernel), emits `Pressure` when the level changes,
 /// and at a high level asks the user, with a notice whose button opens Force Quit. It closes nothing itself.
 async fn watch_pressure(
@@ -196,7 +205,8 @@ async fn watch_pressure(
                 eprintln!("stats: sending a pressure change: {err}");
             }
             let replaced = notice.load(Ordering::Relaxed);
-            match server::notice_step(change.level, change.ask, replaced) {
+            let ask = may_ask_about_memory(change.ask, &autark_common::config::paths("alerts"));
+            match server::notice_step(change.level, ask, replaced) {
                 server::NoticeStep::Ask => match server::ask(&connection, replaced).await {
                     Ok(id) => {
                         notice.store(id, Ordering::Relaxed);
@@ -292,6 +302,12 @@ async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
         })
         .ok()?;
     answer.recv().await.ok()
+}
+
+/// Lets go of the graphics card, for when nobody is looking.
+async fn let_go_of_card(sampler: Arc<Mutex<Sampler>>) {
+    // Not on a thread of `blocking`'s pool, which would stay while nobody is looking.
+    let _ = apart(move || sampler.lock().unwrap().let_go()).await;
 }
 
 /// What the processor alerts say, for the notices.
@@ -609,5 +625,22 @@ async fn watch_space(connection: zbus::Connection, actions: server::Actions) -> 
             }
         }
         async_io::Timer::after(machine.next_check()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_is_asked_about_only_while_its_switch_is_on() {
+        let file = std::env::temp_dir().join(format!("autark-stats-memory-{}.toml", std::process::id()));
+        let paths = [file.clone()];
+        // No file at all: on.
+        assert!(may_ask_about_memory(true, &paths));
+        assert!(!may_ask_about_memory(false, &paths));
+        std::fs::write(&file, "memory = false\n").unwrap();
+        assert!(!may_ask_about_memory(true, &paths));
+        std::fs::remove_file(&file).unwrap();
     }
 }

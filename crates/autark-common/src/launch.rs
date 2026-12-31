@@ -162,6 +162,8 @@ use async_io::Timer;
 use futures_lite::{FutureExt, StreamExt};
 use zbus::{OwnedObjectPath, Variant as Value};
 
+use crate::graphics;
+
 /// The gate: `org.autark.NetPolicy1` on the system bus, at `/org/autark/NetPolicy1` (M6-03, the firewall).
 ///
 /// `Admit(s scope, u pid) -> ()` is called once the scope exists and holds the app, which is still stopped. `scope` is
@@ -926,17 +928,30 @@ pub enum Started {
 }
 
 /// Starts `app` with `uris` in its own scope, as [`launch`] does, with the environment of `context` (the startup
-/// notification, the activation token) when there is one. Entries that cannot be scoped are started by GIO (see
-/// [`Entry::unscoped_reason`]).
+/// notification, the activation token) when there is one, and on the graphics card unless the owner turned it off
+/// (see [`graphics`]). Entries that cannot be scoped are started by GIO (see [`Entry::unscoped_reason`]).
 pub async fn launch_app(
+    app: &gio::AppInfo,
+    uris: &[&str],
+    context: Option<&gio::AppLaunchContext>,
+) -> Result<Started, Error> {
+    launch_app_on(None, app, uris, context).await
+}
+
+/// [`launch_app`] on `buses`, or on the connections this process keeps.
+async fn launch_app_on(
+    buses: Option<&Buses>,
     app: &gio::AppInfo,
     uris: &[&str],
     context: Option<&gio::AppLaunchContext>,
 ) -> Result<Started, Error> {
     use gio::prelude::{AppInfoExt, AppLaunchContextExt};
     let entry = Entry::from_app_info(app);
+    let card = graphics::on_card(&entry.id);
     if let Some(reason) = entry.unscoped_reason() {
-        app.launch_uris(uris, context).map_err(Error::Gio)?;
+        let context = context.cloned().unwrap_or_else(gio::AppLaunchContext::new);
+        graphics::with_context(&context, card, || app.launch_uris(uris, Some(&context)))
+            .map_err(Error::Gio)?;
         return Ok(Started::Unscoped(reason));
     }
     // Asking for the startup id is what makes the compositor's activation token appear in the context's environment. GIO
@@ -955,8 +970,11 @@ pub async fn launch_app(
     let uris: Vec<String> = uris.iter().map(|uri| uri.to_string()).collect();
     let started = async {
         let mut launched = Vec::new();
-        for request in entry.requests(&uris, env)? {
-            launched.push(launch(&request).await?);
+        for request in requests_on(&entry, &uris, env, card)? {
+            launched.push(match buses {
+                Some(buses) => launch_on(buses, &request, &Options::default()).await?,
+                None => launch(&request).await?,
+            });
         }
         Ok(Started::Scoped(launched))
     }
@@ -968,6 +986,20 @@ pub async fn launch_app(
         context.launch_failed(id);
     }
     started
+}
+
+/// The entry's requests, each to start on the graphics card or off it (see [`graphics`]).
+fn requests_on(
+    entry: &Entry,
+    uris: &[String],
+    env: Option<Vec<(OsString, OsString)>>,
+    card: bool,
+) -> Result<Vec<Request>, Error> {
+    let mut requests = entry.requests(uris, env)?;
+    for request in &mut requests {
+        graphics::prepare(request, card);
+    }
+    Ok(requests)
 }
 
 /// The app that opens `uri`: the default for its content type if it is a file, else for its scheme.
@@ -1040,11 +1072,23 @@ pub fn open_uri_later(
     });
 }
 
+/// [`Request::program`] for a program started by its name, on the graphics card or off it as that app's switch says.
+pub fn named_program<I, S>(argv: I) -> Request
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut request = Request::program(argv);
+    let name = request.app.clone();
+    graphics::prepare_named(&mut request, &name);
+    request
+}
+
 /// For a GTK tool's click handler: runs `argv` (a program on the `PATH` and its arguments) in a scope of its own, from the
 /// main loop, and prints a failure as `<who>: starting <program>: ...`. For the tools' own companions (Settings, Notes,
 /// Files) that are started by name with arguments, as no desktop entry takes those.
 pub fn run_later(who: &'static str, argv: &[&str]) {
-    let request = Request::program(argv);
+    let request = named_program(argv);
     glib::spawn_future_local(async move {
         if let Err(err) = launch(&request).await {
             eprintln!("{who}: starting {}: {err}", request.app);
@@ -2241,6 +2285,109 @@ mod tests {
         assert!(entry.terminal && entry.dbus_activatable);
         assert_eq!(entry.exec, "/bin/sh -c true");
         assert_eq!(entry.path, Some(path));
+    }
+
+    #[test]
+    fn an_entrys_requests_start_on_the_card_or_off_it() {
+        let solid = entry("prime-run solidcraft %F");
+        let inherited = || Some(vec![("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into())]);
+        let offload = |request: &Request| {
+            let env = request.env.as_ref().expect("an environment of its own");
+            env.iter()
+                .any(|(name, _)| name == "__NV_PRIME_RENDER_OFFLOAD")
+        };
+        let off = requests_on(&solid, &[], inherited(), false).unwrap();
+        assert_eq!(off[0].argv, ["solidcraft"]);
+        assert!(!offload(&off[0]));
+        let on = requests_on(&solid, &[], None, true).unwrap();
+        assert_eq!(on[0].argv, ["prime-run", "solidcraft"]);
+        assert!(offload(&on[0]));
+    }
+
+    /// Runs the test `name` again in a process of its own, with a config and data folder that have two apps, `off`
+    /// switched off and `on` left alone, and a card that is ready. `None` in that process: the test goes on there.
+    fn with_two_switches(name: &str) -> Option<PathBuf> {
+        const CHILD: &str = "AUTARK_TEST_SWITCHES";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            return Some(dir.into());
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("switches-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |file: &str, text: String| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "autark/graphics.toml",
+            "[apps]\n\"off.desktop\" = false\n".into(),
+        );
+        write("card/dev/nvidiactl", String::new());
+        write(
+            "card/usr/share/autark/nvidia/10_nvidia.json",
+            String::new(),
+        );
+        for app in ["off", "on"] {
+            let mark = dir.join(format!("{app}.env"));
+            write(
+                &format!("applications/{app}.desktop"),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName={app}\nExec=sh -c \"env > {}\"\n",
+                    mark.display()
+                ),
+            );
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("launch::tests::{name}"), "--nocapture"])
+            .env(CHILD, &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env("AUTARK_TEST_CARD_ROOT", dir.join("card"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_dir_all(&dir);
+        None
+    }
+
+    const OFFLOAD: &str = "__NV_PRIME_RENDER_OFFLOAD";
+
+    #[test]
+    fn launch_app_starts_each_app_as_its_switch_says() {
+        use gio::prelude::Cast;
+        let Some(dir) = with_two_switches("launch_app_starts_each_app_as_its_switch_says") else {
+            return;
+        };
+        let rig = futures_lite::future::block_on(rig("switches", None, "done", false));
+        for (id, card) in [("off", false), ("on", true)] {
+            let file = dir.join(format!("applications/{id}.desktop"));
+            let app: gio::AppInfo = gio_unix::DesktopAppInfo::from_filename(&file)
+                .expect("an entry")
+                .upcast();
+            futures_lite::future::block_on(launch_app_on(Some(&rig.buses), &app, &[], None))
+                .expect("started");
+            let mark = dir.join(format!("{id}.env"));
+            assert!(appears(&mark), "{id} never ran");
+            std::thread::sleep(Duration::from_millis(100));
+            let env = std::fs::read_to_string(&mark).unwrap();
+            assert_eq!(env.contains(OFFLOAD), card, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_program_started_by_name_goes_by_that_apps_switch() {
+        let Some(_) = with_two_switches("a_program_started_by_name_goes_by_that_apps_switch") else {
+            return;
+        };
+        for (name, card) in [("off", Some(false)), ("on", Some(true)), ("nothing", None)] {
+            let request = named_program([name, "argument"]);
+            let found = request
+                .env
+                .map(|env| env.iter().any(|(set, _)| set == OFFLOAD));
+            assert_eq!(found, card, "{name}");
+        }
     }
 
     #[test]

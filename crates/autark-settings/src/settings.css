@@ -39,20 +39,21 @@ window.settings:not(.frost) .sidebar {
   border-right: 1px solid alpha(@text, 0.06);
 }
 
-/* Outranks the sheet's search capsule, whose own padding is a little less. */
+/* The design's search capsule, in both looks: 232 by 28 in the 252 wide sidebar. */
 window.settings entry.search {
-  margin: 0 4px 10px;
+  min-height: 28px;
+  margin: 0 0 10px;
   padding: 0 10px;
-}
-
-window.settings:not(.frost) entry.search {
-  min-height: 32px;
   border: none;
-  border-radius: 8px;
-  background-color: alpha(@text, 0.07);
+  border-radius: 999px;
+  background-color: @control;
   box-shadow: none;
   outline: none;
   color: @text;
+}
+
+window.settings entry.search:focus-within {
+  box-shadow: 0 0 0 2px @accent_text;
 }
 
 entry.search image {
@@ -132,6 +133,12 @@ button.result .pane-name {
   color: @heading;
 }
 
+/* A row's words, named or GTK greys them in a locked row on top of the card's 45 %. Before .note and
+   .warning, which some rows' words wear instead. */
+.row-label {
+  color: @text;
+}
+
 .note {
   font-size: 12px;
   color: @text2;
@@ -148,26 +155,87 @@ button.result .pane-name {
   color: @danger;
 }
 
+.warning {
+  color: @warning;
+}
+
 /* Over the open pane, clear of the window buttons. */
 .config-problems {
   margin: 52px 40px 0 40px;
 }
 
-/* Linen's groups; Frost's are the sheet's `app-group` and `app-row`. */
-window.settings:not(.frost) .group {
-  border-radius: 12px;
-  background-color: alpha(@text, 0.05);
-  border: 1px solid alpha(@text, 0.07);
+/* The design's card: rows split by hairlines, 44 high (28 and 8 above and below). The same in both looks. */
+window.settings .group {
+  border-radius: 10px;
+  background-color: @surface;
+  border: 1px solid @border;
 }
 
-window.settings:not(.frost) .group > .row {
-  min-height: 48px;
-  padding: 0 18px;
-  border-bottom: 1px solid alpha(@text, 0.06);
+window.settings .group > .row {
+  min-height: 28px;
+  padding: 8px 16px;
+  border-bottom: 1px solid @border;
 }
 
-window.settings:not(.frost) .group > .row:last-child {
+window.settings .group > .row:last-child {
   border-bottom: none;
+}
+
+/* A tinted row at an end of the card (found, or a door under the pointer) stays inside its corners. */
+window.settings .group > .row:first-child {
+  border-top-left-radius: 9px;
+  border-top-right-radius: 9px;
+}
+
+window.settings .group > .row:last-child {
+  border-bottom-left-radius: 9px;
+  border-bottom-right-radius: 9px;
+}
+
+/* A row with a sign before it (ui/kit.rs): the 32 px tile and 6 above and below make its 44. */
+window.settings .row.item {
+  min-height: 32px;
+  padding: 6px 16px 6px 12px;
+}
+
+/* A row that opens a sub-page. */
+window.settings button.row.door {
+  min-height: 52px;
+  padding: 0 12px;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+window.settings button.row.door:hover {
+  background-color: alpha(@text, 0.03);
+}
+
+/* A row that was searched for, or whose picture is playing above. */
+window.settings .row.found,
+window.settings button.row.found {
+  background-color: @accent_soft;
+}
+
+/* Greyed once: not again by what is disabled inside it. */
+window.settings .locked {
+  opacity: 0.45;
+}
+
+window.settings .locked button:disabled {
+  opacity: 1;
+}
+
+window.settings .notice {
+  padding: 12px 16px;
+  border-radius: 10px;
+  background-color: @surface;
+  border: 1px solid @border;
+}
+
+.notice-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: @warning;
 }
 
 .row-label {
@@ -180,33 +248,71 @@ window.settings:not(.frost) .group > .row:last-child {
   font-feature-settings: "tnum";
 }
 
-.arrangement {
-  border-radius: 12px;
-  background-color: alpha(@text, 0.05);
-  border: 1px solid alpha(@text, 0.07);
-}
+/* Controls: the design's, the same in both looks. */
 
-/* Controls */
-
-switch {
+window.settings switch {
+  padding: 2px;
   border: none;
+  border-radius: 999px;
+  background-color: @track;
+  background-image: none;
+  /* The ring is there on and off: without it the track and the knob are under 3:1 on the card. */
+  box-shadow: inset 0 0 0 1px @text2;
   outline-color: alpha(@accent, 0.4);
 }
 
-switch:checked {
+window.settings switch:checked {
   background-color: @accent;
 }
 
-scale trough {
-  min-height: 4px;
-  border: none;
-  background-color: alpha(@text, 0.12);
+window.settings switch image {
+  color: transparent;
 }
 
-scale highlight {
+window.settings switch slider {
+  min-width: 20px;
+  min-height: 20px;
   margin: 0;
   border: none;
+  border-radius: 999px;
+  background-color: @knob;
+  background-image: none;
+  box-shadow: 0 0 0 1px @text2;
+}
+
+window.settings switch:checked slider {
+  background-color: @on_accent;
+  box-shadow: none;
+}
+
+/* As high as the knob and no more, so a slider's row is 44 like every other. */
+window.settings scale {
+  padding: 6px 12px;
+}
+
+window.settings scale trough {
+  min-height: 5px;
+  border: none;
+  border-radius: 3px;
+  background-color: @track;
+}
+
+window.settings scale highlight {
+  margin: 0;
+  border: none;
+  border-radius: 3px;
   background-color: @accent;
+}
+
+window.settings scale slider {
+  min-width: 16px;
+  min-height: 16px;
+  margin: -6px;
+  border: none;
+  border-radius: 999px;
+  background-color: @knob;
+  background-image: none;
+  box-shadow: 0 0 0 0.5px alpha(@shadow, 0.12), 0 1px 3px alpha(@shadow, 0.35);
 }
 
 dropdown.choice > button {
@@ -231,22 +337,23 @@ dropdown.choice popover row:selected {
   color: @text;
 }
 
-window.settings:not(.frost) .segmented {
+window.settings .segmented {
   padding: 2px;
-  border-radius: 8px;
-  background-color: alpha(@text, 0.07);
+  border-radius: 6px;
+  background-color: @control;
 }
 
-.segmented button {
+window.settings .segmented button {
   min-height: 26px;
   padding: 0 12px;
-  border-radius: 6px;
+  border-radius: 4px;
   font-size: 12px;
 }
 
-.segmented button:checked {
-  background-color: @surface;
-  box-shadow: 0 1px 3px alpha(@text, 0.18);
+/* The app class is on both looks' windows; it outranks the shared sheet's dark segment. */
+window.settings.autark-app .segmented button:checked {
+  background-color: @control_on;
+  box-shadow: none;
   font-weight: 600;
 }
 
@@ -271,55 +378,67 @@ entry.field.invalid {
   border-color: @danger;
 }
 
-button.small {
+window.settings button.small {
   min-height: 30px;
   padding: 0 12px;
-  border-radius: 8px;
-  background-color: alpha(@text, 0.07);
-}
-
-button.small:hover {
-  background-color: alpha(@text, 0.11);
-}
-
-window.settings button.danger {
-  color: @danger;
-}
-
-button.small:disabled {
-  opacity: 0.45;
-}
-
-/* Display */
-
-.monitor {
-  border: 2px solid alpha(@surface, 0.9);
   border-radius: 6px;
-  background-image: linear-gradient(160deg, @accent_soft, @raised);
-  box-shadow: 0 4px 14px alpha(@shadow, 0.16);
+  background-color: @control;
+  font-weight: 500;
 }
 
-.monitor.selected {
-  border-color: @accent;
+window.settings button.small:hover {
+  background-color: @control_hover;
 }
 
-.monitor.off {
-  opacity: 0.55;
-}
-
-.monitor .strip {
-  min-height: 5px;
-  background-color: alpha(@text, 0.18);
-}
-
-.monitor-name {
-  font-size: 12px;
+/* `suggested` is what the panes' own dialogs call the primary button. */
+window.settings button.small.primary,
+window.settings button.small.suggested,
+window.settings button.small.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
   font-weight: 600;
 }
 
-.monitor-size {
-  font-size: 11px;
-  color: @text;
+window.settings button.small.primary:hover,
+window.settings button.small.suggested:hover,
+window.settings button.small.suggested-action:hover {
+  background-color: @accent;
+  filter: brightness(1.06);
+}
+
+window.settings button.small.primary:focus-visible,
+window.settings button.small.suggested:focus-visible,
+window.settings button.small.suggested-action:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+window.settings button.danger,
+window.settings button.destructive {
+  color: @danger;
+}
+
+/* A button lying on a picture. */
+window.settings button.small.glass {
+  min-height: 28px;
+  border: 1px solid @bubble_line;
+  background-color: @bubble;
+}
+
+window.settings button.small:disabled {
+  opacity: 0.45;
+}
+
+window.settings button.back {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  background-color: @control;
+}
+
+window.settings button.back:hover {
+  background-color: @control_hover;
 }
 
 /* Appearance */
@@ -390,7 +509,7 @@ button.row.pick .mark {
 
 /* Power */
 
-.group > .row.battery {
+window.settings .group > .row.battery {
   min-height: 72px;
 }
 
@@ -408,17 +527,23 @@ button.row.pick .mark {
   color: @text2;
 }
 
-.keycap {
-  min-width: 22px;
-  min-height: 24px;
-  padding: 0 7px;
-  border: 1px solid alpha(@text, 0.14);
-  border-bottom-width: 2px;
+/* A key as printed: 24 high and at least as wide; `lit` while it is one being shown. */
+window.settings .keycap {
+  min-width: 10px;
+  min-height: 22px;
+  padding: 0 6px;
+  border: 1px solid @track;
   border-radius: 6px;
   background-color: @surface;
   font-family: "Geist Mono", monospace;
   font-size: 11px;
-  color: @heading;
+  color: @text;
+}
+
+window.settings .keycap.lit {
+  border-color: @accent;
+  background-color: @accent;
+  color: @on_accent;
 }
 
 list.choices {
@@ -445,7 +570,6 @@ list.choices row {
    content's ground, the search capsule, the groups and their rows, the buttons, the segmented control, the sliders
    and the switches are the sheet's; Settings' own widgets are here. */
 
-.frost .arrangement,
 .frost .unavailable {
   border-radius: var(--radius-card);
   background-color: @surface;
@@ -478,15 +602,10 @@ window.settings.frost button.result {
   border-radius: var(--radius-control);
 }
 
-/* The sheet's cards are a step lighter in dark; Settings' groups and segmented control stay on the surface. */
+/* The sheet's cards are a step lighter in dark; Settings' groups stay on the surface. */
 window.settings.frost.dark .app-group {
   background-color: @surface;
-  border-color: alpha(@text, 0.08);
-}
-
-window.settings.frost.dark .app-segmented button:checked {
-  background-color: @surface;
-  box-shadow: 0 1px 3px alpha(@text, 0.18);
+  border-color: @border;
 }
 
 .frost .group > button.row.pick:first-child {
@@ -500,19 +619,16 @@ window.settings.frost.dark .app-segmented button:checked {
   background-color: @control;
 }
 
-window.settings.frost button.small {
-  min-height: 30px;
-}
-
-window.settings.frost .app-segmented button {
-  min-height: 26px;
-}
-
 /* One pane: the window is the glass (the shared sheet's `app-pane`), the sidebar and the open pane's name on it, the
    pane on the solid sheet. What stays on the glass is written in the main ink. */
 
 window.settings.frost.app-pane .app-content {
   background: none;
+}
+
+/* The design's 20 above what the sheet starts with. */
+window.settings.frost.app-pane .page {
+  padding-top: 20px;
 }
 
 window.settings.frost.app-pane .app-sheet {
@@ -529,7 +645,6 @@ window.settings.frost .pane-head {
   font-weight: 700;
 }
 
-window.settings.frost.app-pane .sidebar .nav-heading,
 window.settings.frost.app-pane .sidebar .search-note,
 window.settings.frost.app-pane .sidebar button.result .pane-name {
   color: @text;
@@ -539,3 +654,13 @@ window.settings.frost.app-pane .sidebar button.result .pane-name {
 window.settings.frost.app-pane .config-problems {
   margin-top: var(--space-4);
 }
+
+/* The picture a page opens on (ui/live.rs). */
+.picture { border-radius: 12px; border: 1px solid @border; }
+.picture-veil { background-color: @veil; }
+.picture.off { background-color: @control; }
+.picture.off .wall, .picture.off .picture-veil { opacity: 0; }
+
+/* The words under a disc of the way traffic goes (ui/chain.rs). */
+.chain-name { color: @on_picture; font-size: 13px; font-weight: 600; }
+.chain-said { color: @on_picture; font-size: 11px; }

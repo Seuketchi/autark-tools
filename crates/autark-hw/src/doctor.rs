@@ -95,13 +95,7 @@ pub fn diagnose(machine: &Machine) -> Vec<Finding> {
                     }
                 }
             }
-            // A "usb" or "usbhid"-style generic driver doesn't count as the answer for the device itself.
-            let driver_names: Vec<&String> = device
-                .drivers
-                .iter()
-                .filter(|driver| driver.as_str() != "usb")
-                .collect();
-            let status = if !driver_names.is_empty() {
+            let status = if !device.drivers.is_empty() {
                 Status::Working
             } else if candidates.is_empty() {
                 if device.class.needs_driver() {
@@ -120,8 +114,7 @@ pub fn diagnose(machine: &Machine) -> Vec<Finding> {
                 Status::Quiet
             };
             // The notes a device's drivers, bound or merely candidates, made.
-            let mut speakers: Vec<&str> =
-                driver_names.iter().map(|driver| driver.as_str()).collect();
+            let mut speakers: Vec<&str> = device.drivers.iter().map(String::as_str).collect();
             speakers.extend(candidates.iter().map(String::as_str));
             let heard: Vec<&Note> = machine
                 .notes
@@ -296,6 +289,48 @@ mod tests {
         assert_eq!(statuses[4], &Status::NoDriver);
         assert_eq!(statuses[5], &Status::Quiet);
         assert!(!findings[0].is_problem() && findings[4].is_problem() && !findings[5].is_problem());
+    }
+
+    /// An iPhone's fast-charge driver takes the USB device itself, not one of its interfaces (udev's database as it
+    /// reads with one plugged in).
+    #[test]
+    fn a_driver_bound_to_the_usb_device_itself_runs_it() {
+        let db = "\
+P: /devices/pci0000:00/0000:00:14.0/usb1/1-5
+E: DEVTYPE=usb_device
+E: DRIVER=apple-mfi-fastcharge
+E: PRODUCT=5ac/12a8/1405
+E: SUBSYSTEM=usb
+E: ID_USB_INTERFACES=:060101:fffe02:
+
+P: /devices/pci0000:00/0000:00:14.0/usb1/1-5/1-5:1.0
+E: DEVTYPE=usb_interface
+E: SUBSYSTEM=usb
+E: MODALIAS=usb:v05ACp12A8d1405dc00dsc00dp00ic06isc01ip01in00
+
+P: /devices/pci0000:00/0000:00:14.0/usb1/1-6
+E: DEVTYPE=usb_device
+E: DRIVER=usb
+E: PRODUCT=5ac/12a8/1405
+E: SUBSYSTEM=usb
+E: MODALIAS=usb:v05ACp12A8d1405dc00dsc00dp00ic00isc00ip00in00
+";
+        let devices = crate::devices::devices_from(&crate::devices::parse_db(db));
+        let findings = diagnose(&Machine {
+            devices: &devices,
+            aliases: &aliases::parse("alias usb:v05ACp12*d*dc*dsc*dp*ic*isc*ip*in* apple_mfi_fastcharge\n"),
+            loaded: &["apple_mfi_fastcharge".to_owned()],
+            notes: &[],
+            firmware_root: Path::new("/nonexistent-firmware-root"),
+        });
+        let at = |port: &str| {
+            findings.iter().find(|finding| finding.device.address == port).unwrap()
+        };
+        assert_eq!(at("1-5").status, Status::Working);
+        assert_eq!(at("1-5").device.drivers, ["apple-mfi-fastcharge"]);
+        // The USB core's own "usb" driver is on every device and runs none of them.
+        assert!(at("1-6").device.drivers.is_empty());
+        assert!(matches!(at("1-6").status, Status::Declined(_)));
     }
 
     #[test]

@@ -774,9 +774,9 @@ impl Page {
     }
 
     fn open(&self, path: &Path) {
-        if let Some(path) = path.to_str() {
-            autark_common::launch::run_later("island", &["xdg-open", path]);
-        }
+        let uri = gio::File::for_path(path).uri();
+        let context = self.widget.display().app_launch_context();
+        autark_common::launch::open_uri_later("island", &uri, &context);
         self.tell(PageEvent::Close);
     }
 

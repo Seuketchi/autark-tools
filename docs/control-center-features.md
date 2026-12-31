@@ -6,7 +6,7 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
 
 ## 1. What the reference panel is
 
-- **Tiles:** Wi-Fi, Bluetooth and AirDrop as rows of a block, Focus (Do Not Disturb) and Dark Mode as tiles beside it.
+- **Tiles:** Wi-Fi, Bluetooth and AirDrop as rows of a block, Focus and Dark Mode as tiles beside it.
 - **Two sliders:** Display (brightness) and Sound (volume).
 - **A now-playing strip:** the cover, the track, the artist, and pause and next.
 
@@ -18,7 +18,7 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
 | What each tile says, `theme.toml`'s edit, the slider mapping | `control/state.rs` (no widgets, tested) |
 | Wi-Fi | the bar's own `wifi::Source` (iwd, else NetworkManager); a click turns the radio on or off, and the row "Wi-Fi networks" under the tiles opens a page with the switch and the networks to join (`wifi::panel`) |
 | Bluetooth | `control/bluetooth.rs`: BlueZ on the system bus; a click powers the adapter |
-| Do Not Disturb | `control/focus.rs`: autark-notifyd's `Focus` property and `SetFocus` |
+| Focus | `control/focus.rs`: autark-notifyd's `Focus` property and `SetFocus` |
 | Dark mode | the theme (`theme::look()`); a click writes the other of `light` and `dark` into the user's `theme.toml` |
 | Display | `autark_common::backlight` for the level, logind's `Session.SetBrightness` to set it |
 | Sound | the bar's PipeWire source (`volume::source()`): the default output's level, and mute on its icon; the arrow at the slider opens a page to choose the output (`volume::outputs`) |
@@ -29,7 +29,7 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
 
 - **Click the icon** to open the panel, and again (or elsewhere) to close it.
 - **A tile** is lit while its thing is on. Wi-Fi names the network, Bluetooth names the device connected (or counts several),
-  Do Not Disturb and Dark mode say On or Off, and Dark mode says Auto while the theme follows the night.
+  Focus and Dark mode say On or Off, and Dark mode says Auto while the theme follows the night.
 - **A tile that has nothing behind it is left out**: no Wi-Fi device, no Bluetooth adapter. The ones left fill the grid.
 - **The sliders** send the latest value of a drag every 60 ms. Display is left out on a machine with no backlight (a desktop),
   Sound without an output, and the strip while no player runs.
@@ -43,7 +43,7 @@ bar. The owner wants ours to match it where it makes sense. This file is the lis
   bar's other surfaces, light or dark with the desktop, and every word on it is the main ink: it is nearly solid until
   `window_blur` says the compositor blurs popups.
 - **No AirDrop**, and no row for it: there is nothing behind it on this desktop.
-- **Do Not Disturb** is the notification daemon's Focus, so it also holds back banners that are not critical.
+- **Focus** is the notification daemon's, so it also holds back banners that are not critical.
 - **Dark mode writes the file** that Settings writes (`theme.toml`'s `theme` key, other keys and comments kept), and the
   desktop follows it live. From Auto, a click sets an explicit light or dark.
 - **Left out:** a Focus with kinds or schedules, a screen-time or keyboard-light slider, each app's own level and picking the

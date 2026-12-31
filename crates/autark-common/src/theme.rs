@@ -664,7 +664,7 @@ pub const MANOR: [(&str, &str, [&str; 4]); 20] = [
 ];
 
 /// The tokens before the Manor's.
-const SHARED: usize = 50;
+const SHARED: usize = 58;
 
 /// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
@@ -734,6 +734,22 @@ pub struct Palette {
     pub track: String,
     /// The selected row when its window isn't focused.
     pub selection_inactive: String,
+    /// The wash over the wallpaper in a page's picture.
+    pub veil: String,
+    /// A disc, label or button lying on that picture, and its hairline.
+    pub bubble: String,
+    pub bubble_line: String,
+    /// The part of a segmented choice that is on.
+    pub control_on: String,
+    /// The knob of a slider, and of a switch that is off.
+    pub knob: String,
+    /// The light behind something lit in a picture, in the accent's brighter shade.
+    pub glow: String,
+    /// Something running hot. Its words go on a `bubble`, never straight on the picture: there they are under
+    /// 3:1 over many wallpapers.
+    pub heat: String,
+    /// Words written straight on the picture.
+    pub on_picture: String,
     /// Frost's window dots.
     pub dot_close: String,
     pub dot_minimize: String,
@@ -839,6 +855,14 @@ impl Palette {
             control_hover: String::new(),
             track: String::new(),
             selection_inactive: String::new(),
+            veil: String::new(),
+            bubble: String::new(),
+            bubble_line: String::new(),
+            control_on: String::new(),
+            knob: String::new(),
+            glow: String::new(),
+            heat: String::new(),
+            on_picture: String::new(),
             dot_close: String::new(),
             dot_minimize: String::new(),
             dot_zoom: String::new(),
@@ -873,6 +897,24 @@ impl Palette {
         });
     }
 
+    /// The tokens of a page's picture and of the controls, which differ between the looks only in the shades given.
+    fn set_picture(&mut self, dark: bool, night_bubble: &str, control_on: &str, glow: &str) {
+        self.veil = rgba(&self.surface, 0.64);
+        (self.bubble, self.bubble_line, self.heat) = if dark {
+            (
+                rgba(night_bubble, 0.60),
+                rgba("#FFFFFF", 0.20),
+                "#FF9230".into(),
+            )
+        } else {
+            (rgba("#FFFFFF", 0.85), "#FFFFFF".into(), "#C8440F".into())
+        };
+        self.control_on = control_on.into();
+        self.knob = "#FFFFFF".into();
+        self.glow = glow.into();
+        self.on_picture = self.text.clone();
+    }
+
     /// The tokens both looks share: the window dots and the system colours.
     fn system(dark: bool) -> Self {
         let pick = |light: &str, dark_hex: &str| if dark { dark_hex } else { light }.to_owned();
@@ -903,6 +945,7 @@ impl Palette {
             .find(|(name, ..)| *name == accent)
             .copied()
             .unwrap_or(ACCENTS[0]);
+        let glow = dark_hex;
         let (dark_hex, on_dark) = readable_fill(dark_hex, on_dark);
         let (light_hex, on_light) = readable_fill(light_hex, "#FFFFFF");
         let mut palette = if dark {
@@ -980,6 +1023,14 @@ impl Palette {
         palette.control_hover = rgba(&palette.text, 0.12);
         palette.track = rgba(&palette.text, 0.12);
         palette.selection_inactive = rgba(&palette.text, 0.08);
+        let control_on = if dark {
+            mix(&palette.text, &palette.surface, 0.16)
+        } else {
+            palette.surface.clone()
+        };
+        palette.set_picture(dark, &control_on, &control_on, glow);
+        // Linen's night surface is lighter than Frost's: more of it has to lie over a pale photo.
+        palette.veil = rgba(&palette.surface, 0.70);
         palette.legible_accent_text(dark, None);
         palette.set_on_danger();
         if contrast {
@@ -1135,6 +1186,13 @@ impl Palette {
             }
         };
         palette.island_accent = "#93CDB1".into();
+        let (control_on, glow) = match (dark, name) {
+            (true, _) => ("#464F5E", dark_hex),
+            // The design's own light behind things; its accent by day is a deep green.
+            (false, "green") => ("#FCFCFB", "#74CFA2"),
+            (false, _) => ("#FCFCFB", dark_hex),
+        };
+        palette.set_picture(dark, "#344360", control_on, glow);
         // By day the darkest thing accent words sit on is a notification's card, `surface` at 0.92, over black.
         let card = mix(&palette.surface, "#000000", 0.92);
         palette.legible_accent_text(dark, (!dark).then_some(card.as_str()));
@@ -1234,6 +1292,14 @@ impl Palette {
             ("control_hover", &self.control_hover),
             ("track", &self.track),
             ("selection_inactive", &self.selection_inactive),
+            ("veil", &self.veil),
+            ("bubble", &self.bubble),
+            ("bubble_line", &self.bubble_line),
+            ("control_on", &self.control_on),
+            ("knob", &self.knob),
+            ("glow", &self.glow),
+            ("heat", &self.heat),
+            ("on_picture", &self.on_picture),
             ("dot_close", &self.dot_close),
             ("dot_minimize", &self.dot_minimize),
             ("dot_zoom", &self.dot_zoom),
@@ -2502,6 +2568,18 @@ windowcontrols:not(.autark-controls) button.close:hover {
                         }
                         check("on_accent on accent", &p.on_accent, &p.accent);
                         check("on_danger on danger", &p.on_danger, &p.danger);
+                        // A question's buttons rest on `track` and go a tenth toward the ink under the pointer
+                        // (app.css).
+                        for (ground_name, ground) in [
+                            ("ground", &p.ground),
+                            ("surface", &p.surface),
+                            ("raised", &p.raised),
+                        ] {
+                            let rest = over(&p.track, ground);
+                            let hover = mix(&p.text, &rest, 0.1);
+                            check(&format!("text on track over {ground_name}"), &p.text, &rest);
+                            check(&format!("text on a hovered track over {ground_name}"), &p.text, &hover);
+                        }
                         // A button's fill is translucent (Linen, Frost light) or opaque (Frost dark): what the
                         // text sits on is the fill over each ground. Text on a button is text, text2 or danger
                         // (.destructive); text3 is the placeholder in a field, which has the resting fill.
@@ -2782,11 +2860,76 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert_ne!(light.manor[..20], dark.manor[..20]);
     }
 
+    /// Every colour a shipped scene is drawn with.
+    fn scene_colours() -> Vec<&'static str> {
+        use crate::wallpaper::{Art, FROST_DARK, LINEN_DARK, SCENES};
+        SCENES
+            .iter()
+            .chain([&LINEN_DARK, &FROST_DARK])
+            .flat_map(|scene| match scene.art {
+                Art::Hills {
+                    sky,
+                    band,
+                    sun,
+                    hills,
+                } => [sky, band, sun].into_iter().chain(hills).collect(),
+                Art::Fields {
+                    top,
+                    bottom,
+                    fields,
+                    sweep,
+                } => [top, bottom, sweep.from, sweep.to]
+                    .into_iter()
+                    .chain(fields.iter().map(|field| field.colour))
+                    .collect::<Vec<_>>(),
+            })
+            .collect()
+    }
+
+    /// What lies on a page's picture (the wallpaper under the veil) reads, plain and in a bubble: over every colour of
+    /// every scene, and over black and white, which bound any photo.
+    #[test]
+    fn what_lies_on_a_picture_reads_in_both_looks() {
+        for design in [Design::Linen, Design::Frost] {
+            for dark in [false, true] {
+                let theme = Theme {
+                    design,
+                    theme: if dark { Mode::Dark } else { Mode::Light },
+                    ..Theme::default()
+                };
+                let palette = theme.palette();
+                let token = |name| token(&palette, name);
+                for colour in scene_colours().into_iter().chain(["#000000", "#FFFFFF"]) {
+                    let ground = over(token("veil"), colour);
+                    let bubble = over(token("bubble"), &ground);
+                    for (ink, under, least) in [
+                        ("on_picture", &ground, 4.5),
+                        ("text", &bubble, 4.5),
+                        // A large figure, which is written on a bubble only.
+                        ("heat", &bubble, 3.0),
+                    ] {
+                        let ratio = contrast_ratio(token(ink), under);
+                        assert!(
+                            ratio >= least,
+                            "{design:?} dark {dark}: {ink} on {under}, over {colour}, is {ratio:.2}"
+                        );
+                    }
+                }
+                // The choice that is on, in a segmented control.
+                let on = over(token("control_on"), &palette.surface);
+                assert!(
+                    contrast_ratio(&palette.text, &on) >= 4.5,
+                    "{design:?} dark {dark}: {on}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 90);
+        assert_eq!(tokens.len(), 98);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();

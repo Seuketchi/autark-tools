@@ -1,5 +1,5 @@
-//! Display: the monitors drawn as arranged (drag one to move it), the chosen one's resolution, refresh rate,
-//! scale and brightness or rotation, and night light. Monitors go through `org.autark.Displays1`, which
+//! Display: the monitors drawn as arranged (drag one to move it), the chosen one's brightness, scale, resolution,
+//! refresh rate and rotation, night light, and the way to the Graphics card page. Monitors go through `org.autark.Displays1`, which
 //! remembers each arrangement; brightness through logind, which may set the backlight without root.
 
 use std::cell::{Cell, RefCell};
@@ -10,6 +10,9 @@ use gtk::glib;
 use gtk::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use autark_common::{theme, wallpaper};
+
+use crate::ui::live;
 use crate::{bus, config, ui};
 
 #[zbus::proxy(
@@ -199,12 +202,21 @@ const ROTATIONS: [(&str, &str); 4] = [
     ("270", "270°"),
 ];
 
-/// A monitor in the arrangement: where it's drawn, in pixels.
+/// A monitor in the arrangement: its screen, its name and size, and where the screen is drawn, in pixels.
 struct Tile {
     head: usize,
-    widget: gtk::Box,
+    screen: gtk::DrawingArea,
+    words: gtk::Box,
     rect: (f64, f64, f64, f64),
+    /// Where its words go, from the screen's corner: under it, or inside it when another monitor is under it.
+    said_at: f64,
 }
+
+/// The arrangement's room for the hint above the screens and for their names below them.
+const HINT_ROOM: f64 = 40.0;
+const WORDS_ROOM: f64 = 40.0;
+/// How large a screen is drawn at most, in pixels per logical pixel: the design's laptop is 198 wide.
+const LARGEST: f64 = 0.103;
 
 struct Display {
     heads: RefCell<Vec<Head>>,
@@ -218,10 +230,6 @@ struct Display {
     monitor: gtk::Box,
     status: gtk::Label,
     backlight: Option<Backlight>,
-    /// "Keep these settings?" after a change, with the seconds left before the daemon goes back by itself.
-    keep: gtk::Box,
-    keep_label: gtk::Label,
-    countdown: RefCell<Option<glib::SourceId>>,
 }
 
 /// Seconds the daemon waits for Keep before it goes back (its `trial::KEEP_FOR`).
@@ -231,23 +239,19 @@ pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
     column.append(&ui::title("Display", None));
 
-    let area = gtk::DrawingArea::builder()
-        .hexpand(true)
-        .content_height(150)
-        .build();
+    let picture = live::picture(live::SCENE);
+    // Its size is what the screens are fitted into.
+    let area = gtk::DrawingArea::new();
+    picture.add_overlay(&area);
     let fixed = gtk::Fixed::new();
-    let overlay = gtk::Overlay::builder().child(&area).build();
-    overlay.add_overlay(&fixed);
-    overlay.add_css_class("arrangement");
-    overlay.set_overflow(gtk::Overflow::Hidden);
-    let hint = ui::note("Drag displays to arrange them");
-    hint.set_halign(gtk::Align::End);
-    hint.set_valign(gtk::Align::End);
-    hint.set_margin_end(12);
-    hint.set_margin_bottom(8);
+    picture.add_overlay(&fixed);
+    let hint = gtk::Label::new(Some("Drag displays to arrange them"));
+    hint.add_css_class("arrangement-hint");
+    hint.set_halign(gtk::Align::Start);
+    hint.set_valign(gtk::Align::Start);
     hint.set_can_target(false);
-    overlay.add_overlay(&hint);
-    column.append(&overlay);
+    picture.add_overlay(&hint);
+    column.append(&picture);
 
     let monitor = gtk::Box::new(gtk::Orientation::Vertical, 10);
     column.append(&monitor);
@@ -255,15 +259,6 @@ pub fn build() -> gtk::Widget {
     status.set_wrap(true);
     status.set_visible(false);
     ui::status_at_top(&column, &status);
-    let keep = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    keep.add_css_class("keep-display");
-    let keep_label = gtk::Label::new(None);
-    keep_label.set_hexpand(true);
-    keep_label.set_xalign(0.0);
-    keep_label.set_wrap(true);
-    keep.append(&keep_label);
-    keep.set_visible(false);
-    column.insert_child_after(&keep, Some(&status));
 
     let display = Rc::new(Display {
         heads: RefCell::default(),
@@ -276,28 +271,7 @@ pub fn build() -> gtk::Widget {
         monitor,
         status,
         backlight: Backlight::find(),
-        keep: keep.clone(),
-        keep_label,
-        countdown: RefCell::default(),
     });
-    keep.append(&ui::button("Go back", {
-        let display = Rc::downgrade(&display);
-        move |_| {
-            if let Some(display) = display.upgrade() {
-                display.decide(false);
-            }
-        }
-    }));
-    let kept = ui::button("Keep", {
-        let display = Rc::downgrade(&display);
-        move |_| {
-            if let Some(display) = display.upgrade() {
-                display.decide(true);
-            }
-        }
-    });
-    kept.add_css_class("suggested-action");
-    keep.append(&kept);
     area.connect_resize({
         let display = Rc::downgrade(&display);
         move |_, _, _| {
@@ -306,11 +280,34 @@ pub fn build() -> gtk::Widget {
             }
         }
     });
-    display.drag(&overlay);
+    display.drag(&picture);
     glib::spawn_future_local(watch(display.clone()));
 
     column.append(&super::night::build());
+    column.append(&card_door(&page));
     page.upcast()
+}
+
+/// The way to the Graphics card page, saying what it is set to each time the page is shown.
+fn card_door(page: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let group = ui::group();
+    let said = {
+        let group = group.clone();
+        move || {
+            ui::clear(&group);
+            group.append(&ui::door(
+                &ui::tile(32, |palette| &palette.sys_indigo, super::graphics::CHIP),
+                "Graphics card",
+                Some(&super::graphics::said()),
+                |door| {
+                    let _ = door.activate_action("win.show-pane", Some(&"graphics".to_variant()));
+                },
+            ));
+        }
+    };
+    said();
+    page.connect_map(move |_| said());
+    group
 }
 
 /// Lists the monitors, then follows `Changed`.
@@ -329,6 +326,10 @@ async fn watch(display: Rc<Display>) {
                 error,
                 "The displays daemon (autark-displays)",
             ));
+            // There is nothing to arrange.
+            if let Some(picture) = display.area.parent() {
+                picture.set_visible(false);
+            }
             return;
         }
     };
@@ -381,34 +382,24 @@ impl Display {
         self.rows();
     }
 
-    /// One tile per monitor; switched-off ones go after the rest, dimmed.
+    /// One screen per monitor; switched-off ones go after the rest, dimmed.
     fn tiles(self: &Rc<Self>) {
         for tile in self.tiles.borrow_mut().drain(..) {
-            self.fixed.remove(&tile.widget);
+            self.fixed.remove(&tile.screen);
+            self.fixed.remove(&tile.words);
         }
         let heads = self.heads.borrow();
         let mut tiles = Vec::new();
         for (index, head) in heads.iter().enumerate() {
-            let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            widget.add_css_class("monitor");
+            let screen = screen();
             if !head.enabled {
-                widget.add_css_class("off");
+                screen.add_css_class("off");
             }
-            widget.set_overflow(gtk::Overflow::Hidden);
-            let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            strip.add_css_class("strip");
-            widget.append(&strip);
-            let labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            labels.set_vexpand(true);
-            labels.set_valign(gtk::Align::Center);
-            let short = gtk::Label::new(Some(&if head.internal() {
-                "Built-in".to_owned()
-            } else {
-                head.title()
-            }));
-            short.add_css_class("monitor-name");
-            short.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            labels.append(&short);
+            let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            let name = gtk::Label::new(Some(&head.title()));
+            name.add_css_class("monitor-name");
+            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            words.append(&name);
             let (width, height) = head.logical();
             let looks = gtk::Label::new(Some(&if head.enabled {
                 format!("{width} × {height}")
@@ -416,13 +407,15 @@ impl Display {
                 "Off".into()
             }));
             looks.add_css_class("monitor-size");
-            labels.append(&looks);
-            widget.append(&labels);
-            self.fixed.put(&widget, 0.0, 0.0);
+            words.append(&looks);
+            self.fixed.put(&screen, 0.0, 0.0);
+            self.fixed.put(&words, 0.0, 0.0);
             tiles.push(Tile {
                 head: index,
-                widget,
+                screen,
+                words,
                 rect: (0.0, 0.0, 0.0, 0.0),
+                said_at: 0.0,
             });
         }
         drop(heads);
@@ -435,7 +428,7 @@ impl Display {
         let heads = self.heads.borrow();
         let (area_width, area_height) = (
             f64::from(self.area.width().max(300)),
-            f64::from(self.area.height().max(150)),
+            f64::from(self.area.height().max(live::SCENE)),
         );
         let on: Vec<&Head> = heads
             .iter()
@@ -455,9 +448,12 @@ impl Display {
         let off_width = 1920 * off as i32;
         let (total_width, total_height) =
             (f64::from(right - left + off_width), f64::from(bottom - top));
-        let k = ((area_width - 60.0) / total_width).min((area_height - 34.0) / total_height);
+        let room = area_height - HINT_ROOM - WORDS_ROOM;
+        let k = ((area_width - 60.0) / total_width)
+            .min(room / total_height)
+            .min(LARGEST);
         let origin_x = (area_width - total_width * k) / 2.0 - f64::from(left) * k;
-        let origin_y = (area_height - total_height * k) / 2.0 - f64::from(top) * k;
+        let origin_y = HINT_ROOM + (room - total_height * k) / 2.0 - f64::from(top) * k;
         self.view.set((k, origin_x, origin_y));
         let mut next_off = f64::from(right) * k + origin_x + 8.0;
         let selected = self.selected.borrow();
@@ -482,22 +478,36 @@ impl Display {
                 rect
             };
             tile.rect = rect;
-            // A short tile drops its size, then its name, so it isn't stretched past where it belongs.
-            let labels = tile.widget.last_child();
-            if let Some(size) = labels.as_ref().and_then(|labels| labels.last_child()) {
-                size.set_visible(rect.3 >= 44.0);
-            }
-            if let Some(labels) = labels {
-                labels.set_visible(rect.3 >= 28.0);
-            }
-            tile.widget
-                .set_size_request(rect.2.max(24.0) as i32, rect.3.max(12.0) as i32);
-            self.fixed.move_(&tile.widget, rect.0, rect.1);
-            if head.name == *selected {
-                tile.widget.add_css_class("selected");
+            let (width, height) = (rect.2.max(24.0) as i32, rect.3.max(12.0) as i32);
+            tile.screen.set_size_request(width, height);
+            self.fixed.move_(&tile.screen, rect.0, rect.1);
+            // With another monitor under it there is no room below: the words go on the screen.
+            let covered = head.enabled
+                && on.iter().any(|other| {
+                    other.y >= head.y + head.logical().1
+                        && other.x < head.x + head.logical().0
+                        && head.x < other.x + other.logical().0
+                });
+            tile.said_at = if covered {
+                f64::from(height) - 34.0
             } else {
-                tile.widget.remove_css_class("selected");
+                f64::from(height) + 6.0
+            };
+            tile.words.set_visible(!covered || height >= 44);
+            tile.words.set_size_request(width, -1);
+            if let Some(name) = tile.words.first_child().and_downcast::<gtk::Label>() {
+                // An ellipsized label asks for next to nothing in a Fixed, so it is told how long it is.
+                let chars = name.label().chars().count() as i32 + 1;
+                name.set_width_chars(chars.min((width / 8).max(3)));
+                name.set_max_width_chars((width / 8).max(3));
             }
+            self.fixed.move_(&tile.words, rect.0, rect.1 + tile.said_at);
+            if head.name == *selected {
+                tile.screen.add_css_class("selected");
+            } else {
+                tile.screen.remove_css_class("selected");
+            }
+            tile.screen.queue_draw();
         }
     }
 
@@ -534,9 +544,9 @@ impl Display {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 let tiles = display.tiles.borrow();
                 if let Some(tile) = tiles.iter().find(|tile| tile.head == index) {
-                    display
-                        .fixed
-                        .move_(&tile.widget, tile.rect.0 + dx, tile.rect.1 + dy);
+                    let (x, y) = (tile.rect.0 + dx, tile.rect.1 + dy);
+                    display.fixed.move_(&tile.screen, x, y);
+                    display.fixed.move_(&tile.words, x, y + tile.said_at);
                 }
             }
         });
@@ -668,42 +678,18 @@ impl Display {
         });
     }
 
-    /// Shows "Keep these settings?" counting down; at zero the daemon has gone back by itself.
+    /// Asks whether to keep what is being tried; the daemon goes back by itself after `KEEP_SECONDS`.
     fn ask_to_keep(self: &Rc<Self>) {
-        if let Some(source) = self.countdown.take() {
-            source.remove();
-        }
-        let left = Rc::new(Cell::new(KEEP_SECONDS));
-        let say = |label: &gtk::Label, left: u32| {
-            label.set_label(&format!(
-                "Keep these display settings? Going back in {left} s."
-            ));
-        };
-        say(&self.keep_label, left.get());
-        self.keep.set_visible(true);
         let display = Rc::downgrade(self);
-        let source = glib::timeout_add_seconds_local(1, move || {
-            let Some(display) = display.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            left.set(left.get().saturating_sub(1));
-            if left.get() == 0 {
-                display.countdown.replace(None);
-                display.keep.set_visible(false);
-                return glib::ControlFlow::Break;
+        keep_question(&self.area, KEEP_SECONDS, move |keep| {
+            if let Some(display) = display.upgrade() {
+                display.decide(keep);
             }
-            say(&display.keep_label, left.get());
-            glib::ControlFlow::Continue
         });
-        self.countdown.replace(Some(source));
     }
 
     /// Keep or Go back pressed.
     fn decide(self: &Rc<Self>, keep: bool) {
-        if let Some(source) = self.countdown.take() {
-            source.remove();
-        }
-        self.keep.set_visible(false);
         let Some(proxy) = self.proxy.borrow().clone() else {
             return;
         };
@@ -746,6 +732,13 @@ impl Display {
         let Some(mode) = head.mode.clone().filter(|_| head.enabled) else {
             return;
         };
+
+        if head.internal()
+            && let Some(backlight) = &self.backlight
+        {
+            group.append(&brightness_row(backlight));
+        }
+        group.append(&self.scale_row(&head));
 
         // Resolutions, largest first, and the refresh rates of the one in use.
         let mut sizes: Vec<(i32, i32)> = Vec::new();
@@ -837,61 +830,63 @@ impl Display {
             group.append(&self.battery_row());
         }
 
-        let mut scales: Vec<f64> = SCALES.to_vec();
-        if !scales
-            .iter()
-            .any(|scale| (scale - head.scale).abs() < 0.005)
-        {
-            scales.push(head.scale);
-            scales.sort_by(f64::total_cmp);
-        }
-        let values: Vec<String> = scales.iter().map(|scale| format!("{scale}")).collect();
-        let labels: Vec<String> = scales
-            .iter()
-            .map(|scale| format!("{:.0}%", scale * 100.0))
-            .collect();
-        let options: Vec<(&str, &str)> = values
-            .iter()
-            .map(String::as_str)
-            .zip(labels.iter().map(String::as_str))
-            .collect();
-        let current = scales
-            .iter()
-            .find(|scale| (*scale - head.scale).abs() < 0.005)
-            .map(|scale| format!("{scale}"))
-            .unwrap_or_default();
         let display = self.clone();
-        let scale = ui::segmented(&options, &current, move |value| {
-            if let Ok(scale) = value.parse::<f64>() {
-                display.change(|head| head.scale = scale);
-            }
+        let rotation = ui::choice(&ROTATIONS, &head.transform, move |value| {
+            let value = value.to_owned();
+            display.change(|head| head.transform = value);
         });
-        let (width, height) = head.logical();
-        let looks = format!("Looks like {width} × {height}");
-        group.append(&ui::row("Scale", Some(&looks), &scale));
+        group.append(&ui::row("Rotation", None, &rotation));
+    }
 
-        if head.internal() {
-            if let Some(backlight) = &self.backlight {
-                let backlight = backlight.clone();
-                let slider = ui::slider(
-                    5.0,
-                    100.0,
-                    1.0,
-                    backlight.percent(),
-                    "☼",
-                    "☀",
-                    move |percent| backlight.set(percent),
-                );
-                group.append(&ui::row("Brightness", None, &slider));
+    /// "Scale": a sample of each, the one in use picked, and what the screen then looks like.
+    fn scale_row(self: &Rc<Self>, head: &Head) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        ui::mark_row(&row);
+        row.add_css_class("scale-row");
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        top.append(&ui::row_label("Scale", None));
+        let (width, height) = head.logical();
+        let looks = ui::note(&format!("Looks like {width} × {height}"));
+        looks.set_wrap(false);
+        top.append(&looks);
+        row.append(&top);
+        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        cards.set_homogeneous(true);
+        for scale in scales(head.scale) {
+            let face = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            face.set_valign(gtk::Align::Center);
+            let sample = gtk::Label::new(Some("Aa"));
+            // The sample grows with the scale, from the text's own size.
+            let attributes = gtk::pango::AttrList::new();
+            attributes.insert(gtk::pango::AttrSize::new_size_absolute(
+                (11.0 * scale * f64::from(gtk::pango::SCALE)) as i32,
+            ));
+            sample.set_attributes(Some(&attributes));
+            face.append(&sample);
+            let percent = format!("{:.0}%", scale * 100.0);
+            face.append(&gtk::Label::new(Some(&percent)));
+            let card = gtk::Button::builder().child(&face).build();
+            card.add_css_class("scale-card");
+            ui::name(&card, &percent);
+            let picked = (scale - head.scale).abs() < 0.005;
+            if picked {
+                card.add_css_class("picked");
             }
-        } else {
+            card.update_state(&[gtk::accessible::State::Pressed(if picked {
+                gtk::AccessibleTristate::True
+            } else {
+                gtk::AccessibleTristate::False
+            })]);
             let display = self.clone();
-            let rotation = ui::choice(&ROTATIONS, &head.transform, move |value| {
-                let value = value.to_owned();
-                display.change(|head| head.transform = value);
+            card.connect_clicked(move |_| {
+                if !picked {
+                    display.change(|head| head.scale = scale);
+                }
             });
-            group.append(&ui::row("Rotation", None, &rotation));
+            cards.append(&card);
         }
+        row.append(&cards);
+        row
     }
 
     /// "60 Hz on battery": `battery_60hz` in displays.toml, which the daemon reads again when it changes.
@@ -1026,6 +1021,244 @@ fn snap(size: (i32, i32), wanted: (i32, i32), others: &[(i32, i32, i32, i32)]) -
         .unwrap_or(wanted)
 }
 
+/// The scales offered as samples: the five, and the one in use where it is none of them.
+fn scales(current: f64) -> Vec<f64> {
+    let mut scales = SCALES.to_vec();
+    if !scales.iter().any(|scale| (scale - current).abs() < 0.005) {
+        scales.push(current);
+        scales.sort_by(f64::total_cmp);
+    }
+    scales
+}
+
+fn brightness_row(backlight: &Backlight) -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    let said = gtk::Label::new(Some(&format!("{:.0}%", backlight.percent())));
+    said.add_css_class("value");
+    said.set_width_chars(4);
+    said.set_xalign(1.0);
+    let slider = ui::slider(5.0, 100.0, 1.0, backlight.percent(), "", "", {
+        let (backlight, said) = (backlight.clone(), said.clone());
+        move |percent| {
+            said.set_label(&format!("{percent:.0}%"));
+            backlight.set(percent);
+        }
+    });
+    line.append(&slider);
+    line.append(&said);
+    ui::row("Brightness", None, &line)
+}
+
+/// A monitor drawn as a small desktop: the wallpaper, a window and the dock, edged in the accent when picked.
+fn screen() -> gtk::DrawingArea {
+    let screen = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    screen.add_css_class("screen");
+    theme::redraw_on_change(&screen);
+    screen.set_draw_func(|screen, cr, width, height| {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let look = theme::look();
+        cr.push_group();
+        rounded(cr, 0.0, 0.0, width, height, 8.0);
+        live::source(cr, &look.palette.knob);
+        let _ = cr.fill();
+        let (w, h) = (width - 6.0, height - 6.0);
+        let _ = cr.save();
+        rounded(cr, 3.0, 3.0, w, h, 5.0);
+        cr.clip();
+        cr.translate(3.0, 3.0);
+        let scene =
+            wallpaper::scene_for(&look.theme.wallpaper, look.dark).unwrap_or(&wallpaper::SCENES[0]);
+        wallpaper::draw(cr, scene, w, h);
+        let paint = |colour: &str, alpha: f32| {
+            if let Ok(rgba) = gtk::gdk::RGBA::parse(theme::now(colour)) {
+                cr.set_source_rgba(
+                    rgba.red().into(),
+                    rgba.green().into(),
+                    rgba.blue().into(),
+                    alpha.into(),
+                );
+                let _ = cr.fill();
+            }
+        };
+        cr.rectangle(0.0, 0.0, w, h * 0.06);
+        paint(&look.palette.knob, 0.55);
+        let (x, y, ww, wh) = (w * 0.25, h * 0.2, w * 0.5, h * 0.48);
+        rounded(cr, x, y, ww, wh, 3.0);
+        paint(&look.palette.knob, 0.92);
+        rounded(cr, x + ww * 0.05, y + wh * 0.12, ww * 0.23, wh * 0.74, 2.0);
+        paint(&look.palette.text2, 0.25);
+        rounded(cr, w * 0.33, h * 0.86, w * 0.34, h * 0.08, 2.0);
+        paint(&look.palette.knob, 0.85);
+        let _ = cr.restore();
+        if screen.has_css_class("selected") {
+            rounded(cr, 1.0, 1.0, width - 2.0, height - 2.0, 7.0);
+            live::source(cr, &look.palette.accent);
+            cr.set_line_width(2.0);
+            let _ = cr.stroke();
+        }
+        let _ = cr.pop_group_to_source();
+        let _ = cr.paint_with_alpha(if screen.has_css_class("off") {
+            0.45
+        } else {
+            1.0
+        });
+    });
+    screen
+}
+
+fn rounded(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
+    let radius = radius.min(width / 2.0).min(height / 2.0).max(0.0);
+    let quarter = std::f64::consts::FRAC_PI_2;
+    cr.new_sub_path();
+    cr.arc(x + width - radius, y + radius, radius, -quarter, 0.0);
+    cr.arc(
+        x + width - radius,
+        y + height - radius,
+        radius,
+        0.0,
+        quarter,
+    );
+    cr.arc(
+        x + radius,
+        y + height - radius,
+        radius,
+        quarter,
+        2.0 * quarter,
+    );
+    cr.arc(x + radius, y + radius, radius, 2.0 * quarter, 3.0 * quarter);
+    cr.close_path();
+}
+
+/// Asks whether to keep a change, over the window `from` is in, counting `seconds` down. Keep and Go back answer
+/// it; closing it goes back. At nought the daemon has gone back by itself, and the question only leaves.
+fn keep_question(
+    from: &impl IsA<gtk::Widget>,
+    seconds: u32,
+    answer: impl Fn(bool) + 'static,
+) -> gtk::Window {
+    let parent = from.root().and_downcast::<gtk::Window>();
+    let window = gtk::Window::builder()
+        .title("Keep these display settings?")
+        .modal(true)
+        .resizable(false)
+        .default_width(400)
+        .build();
+    window.set_transient_for(parent.as_ref());
+    window.set_application(parent.and_then(|parent| parent.application()).as_ref());
+    window.add_css_class("settings");
+    window.add_css_class("dialog");
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    column.add_css_class("page");
+    column.add_css_class("keep-display");
+
+    let left = Rc::new(Cell::new(seconds));
+    let ring = gtk::DrawingArea::builder()
+        .content_width(112)
+        .content_height(112)
+        .accessible_role(gtk::AccessibleRole::Presentation)
+        .build();
+    theme::redraw_on_change(&ring);
+    ring.set_draw_func({
+        let left = left.clone();
+        move |_, cr, _, _| {
+            let look = theme::look();
+            let part = f64::from(left.get()) / f64::from(seconds.max(1));
+            let top = -std::f64::consts::FRAC_PI_2;
+            cr.set_line_width(8.0);
+            cr.set_line_cap(gtk::cairo::LineCap::Round);
+            cr.arc(56.0, 56.0, 50.0, 0.0, std::f64::consts::TAU);
+            live::source(cr, &look.palette.control);
+            let _ = cr.stroke();
+            cr.arc(56.0, 56.0, 50.0, top, top + part * std::f64::consts::TAU);
+            live::source(cr, &look.palette.accent);
+            let _ = cr.stroke();
+        }
+    });
+    let number = gtk::Label::new(Some(&seconds.to_string()));
+    number.add_css_class("keep-number");
+    let face = gtk::Overlay::builder()
+        .child(&ring)
+        .halign(gtk::Align::Center)
+        .build();
+    face.add_overlay(&number);
+    column.append(&face);
+    let heading = gtk::Label::new(Some("Keep these display settings?"));
+    heading.add_css_class("title");
+    heading.set_wrap(true);
+    column.append(&heading);
+    let going = |left: u32| format!("Going back in {left} s");
+    let said = gtk::Label::new(Some(&going(seconds)));
+    column.append(&said);
+
+    // Set once it is answered or has left by itself, so that closing it then says nothing more.
+    let done = Rc::new(Cell::new(false));
+    let answer = Rc::new(answer);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::Center);
+    buttons.set_margin_top(12);
+    // Go back first, so it has the focus: a screen that cannot be read is left with Enter.
+    for (label, keep) in [("Go back", false), ("Keep", true)] {
+        let (window, done, answer) = (window.downgrade(), done.clone(), answer.clone());
+        let button = ui::button(label, move |_| {
+            if !done.replace(true) {
+                answer(keep);
+            }
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+        });
+        if keep {
+            button.add_css_class("suggested");
+        }
+        buttons.append(&button);
+    }
+    column.append(&buttons);
+    window.set_child(Some(&column));
+    window.connect_close_request({
+        let done = done.clone();
+        move |_| {
+            if !done.replace(true) {
+                answer(false);
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed({
+        let window = window.downgrade();
+        move |_, key, _, _| match (key, window.upgrade()) {
+            (gtk::gdk::Key::Escape, Some(window)) => {
+                window.close();
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(keys);
+    let shown = window.downgrade();
+    glib::timeout_add_seconds_local(1, move || {
+        if done.get() {
+            return glib::ControlFlow::Break;
+        }
+        left.set(left.get().saturating_sub(1));
+        if left.get() == 0 {
+            done.set(true);
+            if let Some(window) = shown.upgrade() {
+                window.close();
+            }
+            return glib::ControlFlow::Break;
+        }
+        number.set_label(&left.get().to_string());
+        said.set_label(&going(left.get()));
+        ring.queue_draw();
+        glib::ControlFlow::Continue
+    });
+    window.present();
+    window
+}
+
 /// The laptop's backlight, set through logind.
 #[derive(Clone)]
 struct Backlight(autark_common::backlight::Backlight);
@@ -1128,5 +1361,64 @@ mod tests {
         assert_eq!(snap((2560, 1440), (-400, -1300), &[laptop]), (-426, -1440));
         // Bottoms lined up when close.
         assert_eq!(snap((1920, 1080), (-1900, -12), &[laptop]), (-1920, -13));
+    }
+
+    #[test]
+    fn the_scale_cards_are_the_five_samples_and_a_scale_already_set() {
+        assert_eq!(scales(1.0), [1.0, 1.25, 1.5, 1.75, 2.0]);
+        assert_eq!(scales(1.33), [1.0, 1.25, 1.33, 1.5, 1.75, 2.0]);
+    }
+
+    fn pump(for_how_long: std::time::Duration) {
+        let until = std::time::Instant::now() + for_how_long;
+        while std::time::Instant::now() < until {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+        if let Some(button) = root.downcast_ref::<gtk::Button>()
+            && button.label().as_deref() == Some(label)
+        {
+            return Some(button.clone());
+        }
+        std::iter::successors(root.first_child(), |child| child.next_sibling())
+            .find_map(|child| button(&child, label))
+    }
+
+    /// The 15 seconds are the daemon's: at nought it has gone back by itself, so the question only leaves.
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn the_question_leaves_at_nought_and_each_way_out_answers_once() {
+        gtk::init().expect("a display");
+        let answers = Rc::new(RefCell::new(Vec::new()));
+        let from = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let ask = |seconds| {
+            let answers = answers.clone();
+            let window = keep_question(&from, seconds, move |keep| answers.borrow_mut().push(keep));
+            pump(std::time::Duration::from_millis(50));
+            assert!(window.is_visible() && window.is_modal());
+            window
+        };
+        let press = |window: &gtk::Window, label: &str| {
+            let root = window.child().expect("a card");
+            button(&root, label).expect(label).emit_clicked();
+            pump(std::time::Duration::from_millis(50));
+            assert!(!window.is_visible(), "{label}");
+        };
+
+        let window = ask(1);
+        pump(std::time::Duration::from_millis(2300));
+        assert!(!window.is_visible());
+        assert!(answers.borrow().is_empty());
+
+        press(&ask(15), "Keep");
+        press(&ask(15), "Go back");
+        // Closing it any other way goes back.
+        let window = ask(15);
+        window.close();
+        pump(std::time::Duration::from_millis(50));
+        assert_eq!(*answers.borrow(), [true, false, false]);
     }
 }

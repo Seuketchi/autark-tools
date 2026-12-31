@@ -137,6 +137,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+ "toml_edit",
  "ureq",
  "zbus",
 ]
@@ -249,6 +250,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "toml_edit",
  "wayland-client",
  "wayland-protocols-wlr",
  "zbus",
@@ -291,10 +293,15 @@ name = "autark-dock"
 version = "0.0.0"
 dependencies = [
  "autark-common",
+ "gdk4-wayland",
+ "glib-unix",
  "gtk4",
  "gtk4-layer-shell",
  "serde",
  "toml_edit",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -317,8 +324,14 @@ dependencies = [
 name = "autark-hw"
 version = "0.0.0"
 dependencies = [
+ "async-io",
+ "async-signal",
  "autark-common",
+ "futures-util",
  "gtk4",
+ "wayland-client",
+ "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]
@@ -616,6 +629,7 @@ dependencies = [
  "autark-accounts",
  "autark-airplane",
  "autark-common",
+ "autark-hw",
  "autark-pkg",
  "autark-reclaim",
  "autark-vpn-helper",
@@ -675,6 +689,7 @@ dependencies = [
  "autark-common",
  "blocking",
  "futures-util",
+ "libloading",
  "rustix",
  "serde",
  "serde_json",
@@ -1017,6 +1032,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dlib"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,6 +1346,9 @@ dependencies = [
  "gio",
  "glib",
  "libc",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -2444,6 +2471,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
 name = "scrypt"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3022,6 +3055,7 @@ dependencies = [
  "cc",
  "downcast-rs",
  "rustix",
+ "scoped-tls",
  "smallvec",
  "wayland-sys",
 ]
@@ -3080,6 +3114,9 @@ version = "0.31.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
+ "dlib",
+ "log",
+ "once_cell",
  "pkg-config",
 ]
 

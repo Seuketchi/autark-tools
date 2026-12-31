@@ -91,7 +91,7 @@ fn section(name: &str, rows: Vec<Row>) -> (gtk::Box, Vec<(gtk::Box, Row)>) {
     (section, lines)
 }
 
-/// Asks Settings for its Keyboard pane, where every one of these is changed.
+/// Asks Settings for its Shortcuts page, where every one of these is changed.
 fn open_settings() {
     use std::process::Command;
     let wrapped = Command::new("autark-launch")
@@ -100,11 +100,11 @@ fn open_settings() {
             "autark-settings",
             "--",
             "autark-settings",
-            "keyboard",
+            "shortcuts",
         ])
         .spawn();
     if wrapped.is_err()
-        && let Err(error) = Command::new("autark-settings").arg("keyboard").spawn()
+        && let Err(error) = Command::new("autark-settings").arg("shortcuts").spawn()
     {
         eprintln!("keys: couldn’t open Settings: {error}");
     }

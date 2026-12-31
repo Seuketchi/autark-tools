@@ -89,7 +89,7 @@ pub fn write(options: &[(&str, String)]) -> Result<(), String> {
 }
 
 /// `write` on any file.
-fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), String> {
+pub fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), String> {
     change(path, |ini| {
         for (option, value) in options {
             let (section, key) = option
@@ -97,6 +97,15 @@ fn write_in(path: &std::path::Path, options: &[(&str, String)]) -> Result<(), St
                 .ok_or_else(|| format!("{option} isn't section/name"))?;
             ini.set(section, key, value);
         }
+        Ok(())
+    })
+    .map(drop)
+}
+
+/// Takes `key` out of `section` in the file at `path`, with every line its value runs over.
+pub fn remove_in(path: &std::path::Path, section: &str, key: &str) -> Result<(), String> {
+    change(path, |ini| {
+        ini.remove(section, key);
         Ok(())
     })
     .map(drop)
@@ -162,26 +171,6 @@ fn set_plugin_in(path: &std::path::Path, plugin: &str, on: bool) -> Result<Strin
         Ok(())
     })?;
     Ok(ini.list("core", "plugins").unwrap_or_default().join(" "))
-}
-
-/// A binding as people say it: `<super> KEY_LEFT | <super> KEY_KP4` is "Super + ←, Super + Keypad 4".
-pub fn describe_binding(binding: &str) -> String {
-    let binding = binding.trim();
-    if binding.is_empty() || binding == "none" {
-        return "Not set".to_owned();
-    }
-    binding
-        .split('|')
-        .map(|alternative| {
-            alternative
-                .split_whitespace()
-                .map(describe_key)
-                .collect::<Vec<_>>()
-                .join(" + ")
-        })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// A binding's keys in one canonical form, so two spellings of the same keys compare equal: modifiers under one name
@@ -394,35 +383,6 @@ fn capitalised_first(text: &str) -> String {
         .next()
         .map(|first| first.to_uppercase().chain(letters).collect())
         .unwrap_or_default()
-}
-
-fn describe_key(token: &str) -> String {
-    if let Some(modifier) = token.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
-        return match modifier {
-            "super" | "win" => "Super".to_owned(),
-            "ctrl" | "control" => "Ctrl".to_owned(),
-            other => capitalised(other),
-        };
-    }
-    match token {
-        "KEY_LEFT" => return "←".to_owned(),
-        "KEY_RIGHT" => return "→".to_owned(),
-        "KEY_UP" => return "↑".to_owned(),
-        "KEY_DOWN" => return "↓".to_owned(),
-        "BTN_LEFT" => return "left button".to_owned(),
-        "BTN_RIGHT" => return "right button".to_owned(),
-        "BTN_MIDDLE" => return "middle button".to_owned(),
-        _ => {}
-    }
-    if let Some(number) = token.strip_prefix("KEY_KP") {
-        return format!("Keypad {}", number.to_lowercase());
-    }
-    capitalised(
-        &token
-            .trim_start_matches("KEY_")
-            .trim_start_matches("BTN_")
-            .replace('_', " "),
-    )
 }
 
 fn capitalised(text: &str) -> String {
@@ -643,6 +603,17 @@ impl Ini {
         self.lines.splice(span, lines);
     }
 
+    /// Takes the key out, with every line its value runs over. A key that isn't there leaves everything as it is.
+    pub fn remove(&mut self, section: &str, key: &str) {
+        if let Some(mut span) = self.span(section, key) {
+            // As in `set`: comment-only and blank lines after the value stay.
+            while span.len() > 1 && Self::code(&self.lines[span.end - 1]).trim().is_empty() {
+                span.end -= 1;
+            }
+            self.lines.drain(span);
+        }
+    }
+
     /// Replaces the key's value (every line of it, when it runs over several), keeping a comment after it, or adds
     /// it at the end of its section, or adds the section.
     pub fn set(&mut self, section: &str, key: &str, value: &str) {
@@ -857,23 +828,6 @@ mod tests {
             "alpha grid zoom"
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn bindings_read_as_people_say_them() {
-        assert_eq!(describe_binding("<super>"), "Super");
-        assert_eq!(
-            describe_binding("<super> KEY_LEFT | <super> KEY_KP4"),
-            "Super + ←, Super + Keypad 4"
-        );
-        assert_eq!(describe_binding("<super> BTN_LEFT"), "Super + left button");
-        assert_eq!(
-            describe_binding("<super> <ctrl> <shift> KEY_X"),
-            "Super + Ctrl + Shift + X"
-        );
-        assert_eq!(describe_binding("<alt> KEY_ESC"), "Alt + Esc");
-        assert_eq!(describe_binding("none"), "Not set");
-        assert_eq!(describe_binding(""), "Not set");
     }
 
     fn describe_command(command: &str) -> String {

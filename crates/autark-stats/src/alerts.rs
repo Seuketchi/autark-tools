@@ -27,8 +27,9 @@ use serde::Deserialize;
 /// cpu_pressure = 50         # percent of a ten second window that tasks waited for a processor
 /// cpu_minutes = 2           # for this long without a break
 /// temperature = true
-/// temperature_celsius = 90  # the hottest processor sensor, in degrees
+/// temperature_celsius = 93  # the hottest processor sensor, in degrees
 /// temperature_check = 60    # seconds between looks, 60 at the least
+/// memory = true             # ask to force quit something when memory runs short
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +40,7 @@ pub struct Config {
     pub temperature: bool,
     pub temperature_celsius: u32,
     pub temperature_check: u32,
+    pub memory: bool,
 }
 
 impl Default for Config {
@@ -48,8 +50,9 @@ impl Default for Config {
             cpu_pressure: 50,
             cpu_minutes: 2,
             temperature: true,
-            temperature_celsius: 90,
+            temperature_celsius: 93,
             temperature_check: 60,
+            memory: true,
         }
     }
 }
@@ -481,7 +484,7 @@ pub fn cpu_text(minutes: u32) -> Text {
     Text {
         summary: "The processor is overloaded".to_owned(),
         body: format!(
-            "Apps have been waiting for it for {for_how_long}. Open the monitor to see which one is using it."
+            "Apps have been waiting for it for {for_how_long}. Open Activity to see which one is using it."
         ),
         icon: "utilities-system-monitor",
         urgency: 1,
@@ -548,6 +551,17 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_warning_has_a_switch_and_the_hot_notice_waits_past_the_automations_ceiling() {
+        let config = Config::default();
+        assert!(config.memory);
+        // The automations hold the processor at 90 degrees: a notice there would come on every long load.
+        assert_eq!(config.temperature_celsius, 93);
+        let off: Config = toml::from_str("memory = false").unwrap();
+        assert!(!off.memory && off.cpu && off.temperature);
+        assert!(!config.cpu_differs(&off) && !config.temperature_differs(&off));
+    }
+
+    #[test]
     fn a_changed_setting_restarts_only_the_alert_it_touches() {
         let old = Config::default();
         let hotter = Config {
@@ -599,6 +613,14 @@ mod tests {
         assert_eq!(trigger.wait(None), Wait::Stopped);
         assert!(stop.is_set() && stop.wait(None));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_processor_alert_sends_the_reader_to_the_window_its_button_opens() {
+        assert_eq!(
+            cpu_text(2).body,
+            "Apps have been waiting for it for 2 minutes. Open Activity to see which one is using it."
+        );
     }
 
     #[test]

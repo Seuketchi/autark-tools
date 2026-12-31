@@ -2,6 +2,8 @@
 //! checked here against a short list: a few sysfs files that are safe to set, each with the values it takes, and kernel
 //! modules that drive hardware that's actually present. The caller's say-so is never trusted: paths are rebuilt from
 //! checked parts, and values are read back as what they are.
+//!
+//! Three settings can also be held for a caller and put back afterwards (see `holds`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -25,6 +27,57 @@ fn choices(list: &str) -> Vec<String> {
     list.split_whitespace()
         .map(|word| word.trim_matches(|c| c == '[' || c == ']').to_owned())
         .collect()
+}
+
+/// The laptop's fans at full speed, and how the fans run otherwise.
+pub const COOLER_BOOST: &str = "/sys/devices/platform/msi-ec/cooler_boost";
+pub const FAN_MODE: &str = "/sys/devices/platform/msi-ec/fan_mode";
+/// How many degrees below its own limit an Intel CPU slows itself down.
+pub const TCC_OFFSET: &str = "/sys/bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius";
+/// The CPU's long-term power limit (PL1) in microwatts. There are two ways to it, and the lower one is thought to win.
+pub const POWER_LIMITS: [&str; 2] = [
+    "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw",
+    "/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw",
+];
+
+/// Where a setting that can be held is, whether or not its driver is loaded; `None` for any other path.
+pub fn holdable(sys: &Path, path: &str) -> Option<PathBuf> {
+    [COOLER_BOOST, TCC_OFFSET]
+        .into_iter()
+        .chain(POWER_LIMITS)
+        .find(|known| *known == path)
+        .and_then(|known| known.strip_prefix("/sys/"))
+        .map(|rel| sys.join(rel))
+}
+
+/// As `setting`, for a value that is held for a caller and put back afterwards. The CPU's power limit can only be
+/// held, never set for good.
+pub fn hold(sys: &Path, path: &str, value: &str) -> Result<(PathBuf, String), String> {
+    let file = holdable(sys, path).ok_or("that setting can't be held")?;
+    if !POWER_LIMITS.contains(&path) {
+        return setting(sys, path, value);
+    }
+    if !file.exists() {
+        return Err("this CPU's power limit can't be changed here".to_owned());
+    }
+    let microwatts: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| "a power limit is a number of microwatts".to_owned())?;
+    if !(15_000_000..=120_000_000).contains(&microwatts) {
+        return Err("a power limit is 15 to 120 watts".to_owned());
+    }
+    Ok((file, microwatts.to_string()))
+}
+
+/// Whether holding `path` at `value` would give the CPU more power than `prior`, what it had before: a hold is for
+/// cooling, and a smaller laptop's own limit may be far below the 120 watts allowed here.
+pub fn raises_power(path: &str, value: &str, prior: &str) -> bool {
+    POWER_LIMITS.contains(&path)
+        && match (value.parse::<u64>(), prior.parse::<u64>()) {
+            (Ok(value), Ok(prior)) => value > prior,
+            _ => true,
+        }
 }
 
 /// Turns a request to set `path` to `value` into the file to write and what to write, or says why not. `sys` is where
@@ -136,6 +189,26 @@ pub fn setting(sys: &Path, path: &str, value: &str) -> Result<(PathBuf, String),
             }
             Ok((dir.join(attribute), value.to_owned()))
         }
+        // How far below its own limit the CPU slows itself down. Less than 5 would let it run hotter than laptops are set to, and
+        // more than 20 would slow it down in everyday use. Firmware may refuse the write; the kernel says so.
+        [
+            "bus",
+            "pci",
+            "devices",
+            "0000:00:04.0",
+            "tcc_offset_degree_celsius",
+        ] => {
+            if !sys.join(rel).exists() {
+                return Err("this CPU's temperature ceiling can't be changed here".to_owned());
+            }
+            let degrees: u8 = value
+                .parse()
+                .map_err(|_| "a temperature offset is a number from 5 to 20".to_owned())?;
+            if !(5..=20).contains(&degrees) {
+                return Err("a temperature offset is a number from 5 to 20".to_owned());
+            }
+            Ok((sys.join(rel), degrees.to_string()))
+        }
         // A touchpad's off switch: the kernel's "inhibited" stops a device reporting. Touchpads only, found by name, so this can never
         // switch off the keyboard or the only pointer a person has; the caller's name must be a plain `inputN`.
         ["class", "input", name, "inhibited"] => {
@@ -217,6 +290,20 @@ mod tests {
             "turbo eco comfort\n",
         );
         put("devices/platform/msi-ec/cooler_boost", "off\n");
+        put(
+            "bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius",
+            "5\n",
+        );
+        for zone in ["intel-rapl:0", "intel-rapl-mmio:0"] {
+            put(
+                &format!("class/powercap/{zone}/constraint_0_power_limit_uw"),
+                "120000000\n",
+            );
+            put(
+                &format!("class/powercap/{zone}/constraint_1_power_limit_uw"),
+                "160000000\n",
+            );
+        }
         put("class/power_supply/ADP1/type", "Mains\n");
         put(
             "class/power_supply/ADP1/charge_control_end_threshold",
@@ -478,6 +565,81 @@ mod tests {
             ("/sys/class/input/input11/inhibited", "1; reboot"),
         ] {
             assert!(setting(&root, path, value).is_err(), "{path} = {value}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_cpus_temperature_ceiling_is_5_to_20_degrees_below_its_limit() {
+        let root = sys("tcc");
+        let file = root.join("bus/pci/devices/0000:00:04.0/tcc_offset_degree_celsius");
+        for value in ["5", "10", " 20\n"] {
+            let wanted = Ok((file.clone(), value.trim().to_owned()));
+            assert_eq!(setting(&root, TCC_OFFSET, value), wanted);
+            assert_eq!(hold(&root, TCC_OFFSET, value), wanted);
+        }
+        for value in ["4", "21", "0", "-10", "63", "ten", "", "10 0", "10.5"] {
+            assert!(setting(&root, TCC_OFFSET, value).is_err(), "{value}");
+            assert!(hold(&root, TCC_OFFSET, value).is_err(), "{value}");
+        }
+        for path in [
+            "/sys/bus/pci/devices/0000:00:02.0/tcc_offset_degree_celsius",
+            "/sys/bus/pci/devices/0000:00:04.0/remove",
+        ] {
+            assert!(setting(&root, path, "10").is_err(), "{path}");
+        }
+        fs::remove_file(file).unwrap();
+        assert!(setting(&root, TCC_OFFSET, "10").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_cpus_power_limit_can_be_held_from_15_to_120_watts_but_not_set() {
+        let root = sys("rapl");
+        for path in POWER_LIMITS {
+            for value in ["15000000", "45000000", "120000000"] {
+                assert_eq!(
+                    hold(&root, path, value),
+                    Ok((root.join(&path["/sys/".len()..]), value.to_owned()))
+                );
+                assert!(setting(&root, path, value).is_err(), "{path} = {value}");
+            }
+            for value in ["14999999", "120000001", "0", "45", "-1", "45 W", ""] {
+                assert!(hold(&root, path, value).is_err(), "{path} = {value}");
+            }
+        }
+        // The short-term limit and the package's other files stay out.
+        for path in [
+            "/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw",
+            "/sys/class/powercap/intel-rapl:0/enabled",
+            "/sys/class/powercap/intel-rapl:1/constraint_0_power_limit_uw",
+        ] {
+            assert!(hold(&root, path, "45000000").is_err(), "{path}");
+        }
+        fs::remove_dir_all(root.join("class/powercap/intel-rapl-mmio:0")).unwrap();
+        assert!(hold(&root, POWER_LIMITS[1], "45000000").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_cooler_boost_and_the_cpus_two_limits_can_be_held() {
+        let root = sys("holdable");
+        assert_eq!(
+            hold(&root, COOLER_BOOST, "on"),
+            Ok((
+                root.join("devices/platform/msi-ec/cooler_boost"),
+                "on".to_owned()
+            ))
+        );
+        assert!(hold(&root, COOLER_BOOST, "1").is_err());
+        for (path, value) in [
+            (FAN_MODE, "silent"),
+            ("/sys/devices/platform/msi-ec/shift_mode", "eco"),
+            ("/sys/firmware/acpi/platform_profile", "balanced"),
+            ("/sys/class/input/input11/inhibited", "1"),
+        ] {
+            assert!(setting(&root, path, value).is_ok(), "{path}");
+            assert!(hold(&root, path, value).is_err(), "{path}");
         }
         fs::remove_dir_all(&root).unwrap();
     }

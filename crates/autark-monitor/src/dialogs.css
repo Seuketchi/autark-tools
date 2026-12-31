@@ -1,0 +1,232 @@
+/* The Force quit and Quit apps windows, the questions, and the toolbar's menus. */
+
+window.force-quit {
+  color: @text;
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+window.force-quit:not(.frost) {
+  background-color: @surface;
+}
+
+window.force-quit .head {
+  padding: 16px 16px 12px;
+}
+
+window.force-quit .title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+window.force-quit .head .note {
+  padding: 0;
+  font-size: 12px;
+  color: @text2;
+}
+
+/* Both lists stand in a box of their own. */
+window.force-quit scrolledwindow {
+  margin: 0 8px;
+  border: 1px solid alpha(@text, 0.08);
+  border-radius: 10px;
+  background-color: @surface;
+}
+
+window.force-quit list.apps,
+window.quit-apps box.apps {
+  padding: 8px;
+  background: none;
+  color: @text;
+}
+
+window.force-quit list.apps row {
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+window.force-quit list.apps row:selected {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+/* "Busy", "Closing…" and "Still open" are plain words here. */
+window.force-quit .flag {
+  padding: 0;
+  background: none;
+  color: @text2;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+window.force-quit list.apps row:selected .flag {
+  color: @on_accent;
+}
+
+window.force-quit .error {
+  padding: 8px 16px 0;
+  font-size: 12px;
+  color: @danger;
+}
+
+window.force-quit .buttons {
+  padding: 12px;
+}
+
+window.force-quit:not(.frost) .buttons button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid alpha(@text, 0.12);
+  border-radius: 8px;
+  background-color: @surface;
+}
+
+window.force-quit:not(.frost) .buttons button.destructive-action {
+  border: none;
+  background-color: @danger;
+  color: @on_danger;
+  font-weight: 600;
+}
+
+window.force-quit:not(.frost) .buttons button.primary {
+  border: none;
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.force-quit:not(.frost) button:disabled {
+  opacity: 0.45;
+}
+
+/* Quit apps: a list with a button on each row, not a list to pick from */
+
+window.quit-apps .quit-row {
+  min-height: 32px;
+  padding: 0 4px 0 10px;
+  border-radius: 6px;
+}
+
+window.quit-apps .quit-row:hover {
+  background-color: alpha(@text, 0.04);
+}
+
+window.quit-apps .quit-row button {
+  min-height: 24px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+window.quit-apps:not(.frost) .quit-row button {
+  border: 1px solid alpha(@text, 0.12);
+  border-radius: 7px;
+  background-color: @surface;
+}
+
+/* A late Force quit: red words. */
+window.quit-apps:not(.frost) .quit-row button.destructive {
+  color: @danger;
+}
+
+/* The force quit list's picked row is filled with the accent, where the theme's ring cannot be seen: the keyboard's is
+   inset there, in the ink that reads on the fill. */
+window.force-quit.frost list.apps row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
+/* Questions. Their classes are GTK's alert's, so Frost's rules for its buttons hold (app.css). */
+
+window.activity-question {
+  font-family: "Geist", "Inter", sans-serif;
+  font-size: 13px;
+}
+
+window.activity-question .message-area {
+  padding: 20px 20px 8px;
+}
+
+window.activity-question .message-area label {
+  font-size: 13px;
+}
+
+window.activity-question .message-area label.title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+window.activity-question .named {
+  margin-top: 4px;
+}
+
+window.activity-question .named .more {
+  padding-left: 28px;
+}
+
+window.activity-question .dialog-action-area {
+  padding: 12px 20px 16px;
+}
+
+/* app.css spaces the buttons with border-spacing, which adds to the box's own 8 px: one of the two is enough. */
+window.dialog.message.activity-question .dialog-action-area {
+  border-spacing: 0;
+}
+
+/* The accent ring is too faint round Cancel on the question's glass. */
+window.activity-question .dialog-action-area button:focus-visible:not(.destructive-action):not(.suggested-action) {
+  outline: 2px solid @accent_text;
+  outline-offset: 2px;
+}
+
+window.activity-question:not(.frost) {
+  background-color: @surface;
+  color: @text;
+}
+
+window.activity-question:not(.frost) .dialog-action-area button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid alpha(@text, 0.12);
+  border-radius: 8px;
+  background-color: @surface;
+}
+
+window.activity-question:not(.frost) .dialog-action-area button.suggested-action {
+  border: none;
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.activity-question:not(.frost) .dialog-action-area button.destructive-action {
+  border: none;
+  background-color: @danger;
+  color: @on_danger;
+}
+
+window.activity-question:not(.frost) .dialog-action-area button:disabled {
+  opacity: 0.45;
+}
+
+/* The ⋯ menu and a row's menu */
+
+popover.activity-menu > contents {
+  min-width: 208px;
+  padding: 12px;
+  border-radius: 18px;
+}
+
+window.activity popover.activity-menu button {
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-weight: 400;
+}
+
+window.activity popover.activity-menu button:hover {
+  background-color: alpha(@text, 0.08);
+}
+
+window.activity.frost popover.activity-menu button:hover {
+  background-color: @control_hover;
+}

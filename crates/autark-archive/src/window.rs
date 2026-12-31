@@ -616,7 +616,7 @@ impl Window {
         } else {
             path.parent().map(Path::to_path_buf).unwrap_or(path)
         };
-        let request = autark_common::launch::Request::program([
+        let request = autark_common::launch::named_program([
             std::ffi::OsString::from("autark-files"),
             target.into_os_string(),
         ]);

@@ -11,15 +11,16 @@ use gtk::{gio, glib};
 
 use crate::{config, ui};
 
+mod picture;
+
+use picture::Picture;
+
 /// How tall the AI Agents page may be before it scrolls, in px: the range the Island keeps it in, and its default.
 const AGENTS_HEIGHT: (i64, i64, i64) = (160, 700, 300);
 
 pub fn build() -> gtk::Widget {
     let (page, column) = ui::page();
-    column.append(&ui::title(
-        "Island",
-        Some("The card at the top of the screen. Changes show in it at once."),
-    ));
+    column.append(&ui::title("Island", None));
     let status = ui::note("");
     status.add_css_class("error");
     status.set_wrap(true);
@@ -44,10 +45,27 @@ pub fn build() -> gtk::Widget {
 
     // ---- the Island --------------------------------------------------------------------------------------------
     let island = config::read("island");
+    let on = config::get_bool(&island, "enabled").unwrap_or(true);
+    let picture = Picture::new(on);
+    column.append(&picture.frame);
+    let said = ui::note("The card at the top of the screen. Changes show in it at once.");
+    said.set_wrap(true);
+    column.append(&said);
+    // What an Island that is off would not show, locked while it is.
+    let shown_only: Rc<std::cell::RefCell<Vec<gtk::Box>>> = Rc::default();
     let group = ui::group();
-    let enabled = ui::switch(config::get_bool(&island, "enabled").unwrap_or(true), {
-        let set = set.clone();
-        move |on| set("island", "enabled", Some(on.into()))
+    let enabled = ui::switch(on, {
+        let (set, picture, shown_only) = (set.clone(), picture.clone(), shown_only.clone());
+        move |on| {
+            let kept = set("island", "enabled", Some(on.into()));
+            if kept {
+                picture.set(on);
+                for part in shown_only.borrow().iter() {
+                    ui::lock(part, !on);
+                }
+            }
+            kept
+        }
     });
     group.append(&ui::row("Show the Island", None, &enabled));
     let height = agents_height(config::get_int(&island, "agents_height"));
@@ -75,14 +93,15 @@ pub fn build() -> gtk::Widget {
         },
     ));
     line.append(&value);
-    group.append(&ui::row(
+    let tall = ui::row(
         "AI Agents page height",
         Some("How tall the page grows before it scrolls"),
         &line,
-    ));
+    );
+    group.append(&tall);
     column.append(&ui::section("Island", None, &group));
 
-    // ---- Camera ------------------------------------------------------------------------------------------------
+    // ---- Pages -------------------------------------------------------------------------------------------------
     let group = ui::group();
     let saved = config::get_str(&config::read("island-camera"), "device").unwrap_or_default();
     let found = cameras(Path::new("/sys/class/video4linux"), Path::new("/dev"));
@@ -107,10 +126,8 @@ pub fn build() -> gtk::Widget {
         }),
         &camera,
     ));
-    column.append(&ui::section("Camera", None, &group));
+    camera.set_sensitive(!found.is_empty() || !saved.is_empty());
 
-    // ---- Clipboard ---------------------------------------------------------------------------------------------
-    let group = ui::group();
     let compact = ui::switch(
         config::get_bool(&config::read("island-clipboard"), "compact").unwrap_or(false),
         {
@@ -123,10 +140,7 @@ pub fn build() -> gtk::Widget {
         Some("One line for each copied item"),
         &compact,
     ));
-    column.append(&ui::section("Clipboard", None, &group));
 
-    // ---- Downloads ---------------------------------------------------------------------------------------------
-    let group = ui::group();
     let folder = config::get_str(&config::read("island-downloads"), "folder").unwrap_or_default();
     let shown = ui::value(&folder_label(&folder));
     shown.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -173,7 +187,12 @@ pub fn build() -> gtk::Widget {
         Some("The folder the Downloads page watches"),
         &end,
     ));
-    column.append(&ui::section("Downloads", None, &group));
+    let pages = ui::section("Pages", None, &group);
+    column.append(&pages);
+    for part in [tall, pages] {
+        ui::lock(&part, !on);
+        shown_only.borrow_mut().push(part);
+    }
 
     let tiles = ui::note(
         "The order of the Tools and which ones are hidden are changed inside the Island: open it, go to Tools and press Edit.",
@@ -330,5 +349,53 @@ mod tests {
         assert_eq!(options.len(), 4);
         assert_eq!(options[3].1, "/dev/video7 (not connected)");
         assert_eq!(camera_options(&found, "").len(), 3);
+    }
+
+    fn all(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>) {
+        found.push(widget.clone());
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            all(&next, found);
+            child = next.next_sibling();
+        }
+    }
+
+    fn labelled(page: &gtk::Widget, text: &str) -> Option<gtk::Label> {
+        let mut found = Vec::new();
+        all(page, &mut found);
+        found
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<gtk::Label>().ok())
+            .find(|label| label.text() == text)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn an_island_that_is_off_locks_what_it_would_show() {
+        let file = config::path("island");
+        assert!(file.starts_with("/tmp"), "not the real {}", file.display());
+        std::fs::create_dir_all(file.parent().expect("a folder")).unwrap();
+        std::fs::write(&file, "enabled = false\n").unwrap();
+        gtk::init().expect("a display");
+        let page = build();
+        let above = |text: &str| {
+            let label = labelled(&page, text).expect(text);
+            std::iter::successors(Some(label.upcast::<gtk::Widget>()), gtk::Widget::parent)
+        };
+        let locked = |text: &str| above(text).any(|widget| widget.has_css_class("locked"));
+        assert!(!locked("Show the Island"));
+        assert!(locked("AI Agents page height") && locked("Compact cards"));
+        let row = above("Show the Island")
+            .find(|widget| widget.has_css_class("row"))
+            .expect("its row");
+        row.last_child()
+            .and_downcast::<gtk::Switch>()
+            .expect("its switch")
+            .set_active(true);
+        assert!(!locked("AI Agents page height") && !locked("Compact cards"));
+        assert_eq!(
+            config::get_bool(&config::read("island"), "enabled"),
+            Some(true)
+        );
     }
 }
