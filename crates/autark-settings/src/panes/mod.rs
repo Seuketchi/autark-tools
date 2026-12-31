@@ -10,6 +10,7 @@ mod defaults;
 mod display;
 mod dock;
 mod features;
+mod graphics;
 mod island;
 mod keyboard;
 mod language;
@@ -114,6 +115,13 @@ pub const PANES: &[Pane] = &[
         label: "Display",
         glyph: "M3 4h18v12H3zM9 20h6M12 16v4",
         tile: ("#4FD8E6", "#1380C4"),
+        group: None,
+    },
+    Pane {
+        id: "graphics",
+        label: "Graphics card",
+        glyph: "M3 5v15M3 7h18v10H3M7 17v3h6v-3M15 9.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5z",
+        tile: ("#8C86FF", "#4A3FD6"),
         group: None,
     },
     Pane {
@@ -249,6 +257,7 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Wi-Fi", "wifi"),
     ("Known networks", "wifi"),
     ("Join a hidden network", "wifi"),
+    ("Airplane mode", "network"),
     ("Wired", "network"),
     ("IP address", "network"),
     ("DNS", "network"),
@@ -257,6 +266,7 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Bluetooth", "bluetooth"),
     ("Nearby", "bluetooth"),
     ("VPN", "vpn"),
+    ("Use the graphics card", "graphics"),
     ("OpenVPN", "vpn"),
     ("Add profile", "vpn"),
     ("Saved logins", "vpn"),
@@ -377,7 +387,11 @@ pub const INDEX: &[(&str, &str)] = &[
     ("Caps Lock", "keyboard"),
     ("Layouts", "keyboard"),
     ("Shortcuts", "keyboard"),
+    ("Colour theme", "terminal"),
     ("Colours", "terminal"),
+    ("Opacity", "terminal"),
+    ("Tab bar", "terminal"),
+    ("Status bar", "terminal"),
     ("Cursor and history", "terminal"),
     ("Scrollback", "terminal"),
 ];
@@ -386,6 +400,8 @@ pub const INDEX: &[(&str, &str)] = &[
 const ALIASES: &[(&str, &str)] = &[
     ("Wireless", "wifi"),
     ("Internet", "network"),
+    ("Aeroplane mode", "network"),
+    ("Flight mode", "network"),
     ("Ethernet cable", "network"),
     ("Colours", "appearance"),
     ("Background", "appearance"),
@@ -393,6 +409,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("Monitor", "display"),
     ("Screen", "display"),
     ("Audio", "sound"),
+    ("GPU", "graphics"),
+    ("NVIDIA", "graphics"),
     ("Speakers", "sound"),
     ("Headphones", "sound"),
     ("Clock", "datetime"),
@@ -417,6 +435,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("Yahoo", "accounts"),
     ("Manor", "accounts"),
     ("Contacts", "accounts"),
+    ("WireGuard", "vpn"),
+    ("wg", "vpn"),
     ("Upgrade", "updates"),
     ("Packages", "features"),
     ("Version", "about"),
@@ -447,6 +467,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("Text snippets", "launcher"),
     ("Screenshot folder", "launcher"),
     ("Terminal font", "terminal"),
+    ("iTerm2 colours", "terminal"),
     ("Terminal colours", "terminal"),
     ("Terminal cursor", "terminal"),
     ("Low battery warning", "power"),
@@ -609,7 +630,7 @@ pub const KEPT: &[(&str, &str)] = &[
     ),
     (
         "accounts",
-        "a sign-in in the browser is a task on this copy until it is done; the list is read again when shown",
+        "a sign-in in the browser is a task on this copy until it is done, and another follows AccountsChanged for good",
     ),
 ];
 
@@ -629,6 +650,7 @@ pub fn build(id: &str) -> gtk::Widget {
         "appearance" => appearance::build(),
         "display" => display::build(),
         "dock" => dock::build(),
+        "graphics" => graphics::build(),
         "island" => island::build(),
         "launcher" => launcher::build(),
         "sound" => sound::build(),
@@ -693,6 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn the_graphics_card_pane_follows_display_and_is_found() {
+        let display = PANES.iter().position(|pane| pane.id == "display");
+        assert_eq!(PANES[display.expect("Display") + 1].id, "graphics");
+        for query in ["graphics card", "gpu", "nvidia"] {
+            assert_eq!(first(query), Some("graphics"), "{query}");
+        }
+    }
+
+    #[test]
+    fn airplane_mode_is_found_on_network() {
+        for query in ["airplane", "airplane mode"] {
+            let hit = search(query).into_iter().next().expect(query);
+            assert_eq!((hit.pane, hit.row), ("network", Some("Airplane mode")), "{query}");
+        }
+        for query in ["aeroplane mode", "flight mode"] {
+            assert_eq!(first(query), Some("network"), "{query}");
+        }
+    }
+
+    #[test]
+    fn the_terminals_settings_are_found() {
+        assert_eq!(first("terminal"), Some("terminal"));
+        assert_eq!(first("iterm"), Some("terminal"));
+        assert!(search("font").iter().any(|hit| hit.pane == "terminal"));
+        for label in ["Colour theme", "Opacity", "Tab bar", "Status bar"] {
+            assert!(
+                search(label)
+                    .iter()
+                    .any(|hit| hit.pane == "terminal" && hit.row == Some(label)),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
     fn spellings_and_word_order_do_not_matter() {
         for query in ["color", "colour", "Accent color", "COLOUR"] {
             let hits = search(query);
@@ -707,6 +764,13 @@ mod tests {
         assert_eq!(first("e-cores"), Some("power"));
         assert_eq!(first("dock & desktop"), Some("dock"), "the `&` is no word");
         assert_eq!(first("Desktop & Dock"), Some("dock"));
+    }
+
+    #[test]
+    fn wireguard_is_found_on_vpn() {
+        for query in ["wireguard", "WireGuard", "wg"] {
+            assert_eq!(first(query), Some("vpn"), "{query}");
+        }
     }
 
     #[test]

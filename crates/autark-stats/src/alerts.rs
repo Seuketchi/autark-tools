@@ -481,7 +481,7 @@ pub fn cpu_text(minutes: u32) -> Text {
     Text {
         summary: "The processor is overloaded".to_owned(),
         body: format!(
-            "Apps have been waiting for it for {for_how_long}. Open the monitor to see which one is using it."
+            "Apps have been waiting for it for {for_how_long}. Open Activity to see which one is using it."
         ),
         icon: "utilities-system-monitor",
         urgency: 1,
@@ -599,6 +599,14 @@ mod tests {
         assert_eq!(trigger.wait(None), Wait::Stopped);
         assert!(stop.is_set() && stop.wait(None));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_processor_alert_sends_the_reader_to_the_window_its_button_opens() {
+        assert_eq!(
+            cpu_text(2).body,
+            "Apps have been waiting for it for 2 minutes. Open Activity to see which one is using it."
+        );
     }
 
     #[test]

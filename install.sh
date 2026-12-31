@@ -25,6 +25,10 @@
 #                                                     kept until you delete them.
 #   ~/.local/share/autark-tools/installed.toml        the commit sha and the files of the last run (--list reads it)
 #   ~/.config/systemd/user                            user units (their Exec lines name /usr/bin, as shipped)
+#   ~/.local/bin/clipsend                             the script that sends the clipboard to your other machines (data/clipsend; its two
+#                                                     units run it from there). An older version is replaced, and so is that
+#                                                     of clipsend-watch.service, with the old in the backup; one you
+#                                                     changed is left as it is.
 #   ~/.config/environment.d                           10-autark-path.conf: ~/.local/bin on the user manager's PATH (so services find it)
 #   ~/.config/xdg-desktop-portal                      wayfire-portals.conf: file dialogs of other apps are Autark's (only that; what
 #                                                     shares the screen and the rest stay as the system has them). Not written when
@@ -33,10 +37,10 @@
 #   ~/.local/share/applications, ~/.local/share/icons/hicolor/scalable/apps   .desktop files and icons
 #   ~/.local/share/fonts/autark                       the fonts in data/fonts (Figtree, and its OFL.txt); then fc-cache -f on that folder
 # A unit, activation file, .desktop file or icon that is already there is never overwritten: it may be yours, and it is left as it is.
-# The one exception is a unit or D-Bus file whose first line says this script installed it: its Exec lines that name ~/.local/bin are
-# pointed at /usr/bin, once every program they name is root's there. Never touched: ~/.config/autark*, ai.toml, wayfire.ini, or
-# anything else of yours: a copy in ~/.local/bin that one of your units, D-Bus files, wayfire.ini or autostart entries still runs
-# by its ~/.local/bin path stays where it is, and the run says which file names it.
+# The exceptions are clipsend and its watcher's unit (above), and a unit or D-Bus file whose first line says this script installed
+# it: its Exec lines that name ~/.local/bin are pointed at /usr/bin, once every program they name is root's there. Never touched:
+# ~/.config/autark*, ai.toml, wayfire.ini, or anything else of yours: a copy in ~/.local/bin that one of your units, D-Bus files,
+# wayfire.ini or autostart entries still runs by its ~/.local/bin path stays where it is, and the run says which file names it.
 #
 # If something fails after the first file has been changed, the run rolls itself back. ^C does the same.
 #
@@ -46,8 +50,13 @@
 #   2. unpacks `git archive` of that commit into a root-owned folder under /var/lib/autark-tools, refusing a tree with .cargo/,
 #      rust-toolchain*, or any link;
 #   3. runs THAT copy of this script with --root-apply, which builds every program but autark-init from that tree in a systemd-run sandbox
-#      (a throwaway user, no capabilities, only /tmp writable; the network stays on for crates.io, and Cargo.lock with --locked pins
-#      every crate by checksum), checks that the sandbox's output is ELF, and installs:
+#      (a throwaway user, no capabilities, only /tmp, its output folder and its build folder writable; the network stays on for
+#      crates.io, and Cargo.lock with --locked pins every crate by checksum). So that the build cannot freeze the machine, it runs one cargo job for each 3 GB of memory available
+#      (at most one per CPU, at least one, and counting no more than 60% of the machine's memory), is killed as a whole if it goes
+#      above 70% of RAM, may not swap, and runs at low CPU and disk priority. cargo's home and build folder are on disk and kept
+#      for the next install (/var/cache/private/autark-tools-build; delete it to build from nothing, which is also the thing to do
+#      if you stop trusting a crate or commit that was ever built there).
+#      It then checks that the sandbox's output is ELF, and installs:
 #        /usr/libexec/autark-hw-helper, /usr/libexec/autark-vpn-helper, /usr/libexec/autark-stats-power, /usr/libexec/autark/autark-settings-helper
 #        /usr/bin/autark-*, every other program         (root:root 0755; a copy with the same bytes but another owner, group or mode,
 #                                                       or a link, is replaced; a path that is not a file or a link stops the run)
@@ -56,6 +65,10 @@
 #        /usr/share/dbus-1/system.d/org.autark.{Hardware1,Vpn1,StatsPower1}.conf             (D-Bus policy)
 #        /usr/share/polkit-1/actions/org.autark.{hardware,vpn}.policy
 #        /usr/share/autark/reclaim.d/00-autark.toml        (the rules of "Free up space"; without them the cleaner says so)
+#        /usr/lib/udev/rules.d/70-autark-kbd-light.rules   (lets whoever is at the machine set the keyboard's light: USB 1462:1601's
+#                                                       hidraw node only; udev then looks at the hidraw devices again)
+#        /usr/lib/udev/rules.d/70-autark-iphone-charge.rules  (starts an iPhone or iPad on fast charging; one already plugged in
+#                                                       too)
 #        autark-netpolicy (the per-app firewall): /usr/bin/autark-netpolicy, /usr/lib/systemd/system/autark-netpolicy.service,
 #                                                       its D-Bus policy and org.autark.netpolicy.policy. NOT enabled: it fails
 #                                                       closed, so the owner turns it on by hand (systemctl enable --now autark-netpolicy)
@@ -66,14 +79,14 @@
 #        /usr/lib/wayfire/libautark-decor.so, /usr/share/wayfire/metadata/autark-decor.xml   (Autark's title bars, built with meson
 #                                                       in the same sandbox; wayfire.ini picks them with autark-decor in plugins=)
 #      Files that already match are left; the others are copied to /var/lib/autark-tools/backup/<TS>/ first, and each is installed by
-#      atomic rename. Then `systemctl daemon-reload` and a D-Bus config reload. It enables and restarts nothing: a shell UI that
+#      atomic rename. Then `systemctl daemon-reload`, a D-Bus config reload and a udev one. It enables and restarts nothing: a shell UI that
 #      is running has the old file's inode, which the Gate does not take, so log out and back in (or restart the four) after it.
 #   4. leaves /var/lib/autark-tools/installed-root.toml and /var/lib/autark-tools/rollback.sh; the latter undoes the run:
 #        su - -c 'sh /var/lib/autark-tools/rollback.sh [TS]'
 # Not installed by either side: autark-fingerprint-sudo and the other configs and examples under crates/*/data.
 #
 # Test settings (tests/install.sh; AUTARK_INSTALL_TEST=1, refused as root): AUTARK_INSTALL_ROOT=<dir> is put in front of every
-# system path that --root-apply writes, and the build output folder is under it. Nothing else is configurable.
+# system path that --root-apply writes and of the /proc/meminfo it reads, and the build output folder is under it. Nothing else is configurable.
 set -euo pipefail
 umask 022
 
@@ -128,7 +141,12 @@ ROOT_BINS="autark-hw-helper autark-vpn-helper autark-stats-power autark-settings
 SHELL_UI="autark-launcher autark-dock autark-notifyd autark-bar"
 SKIP_BINS="$ROOT_BINS autark-netpolicy autark-splash-font"
 # Data files that belong to root (--root installs them) or that are installed by hand: never put in the user's folders.
-SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service"
+SYSTEM_DATA="autark-hw-helper.service autark-vpn-helper.service autark-stats-power.service org.autark.Hardware1.service org.autark.Vpn1.service org.autark.StatsPower1.service autark-netpolicy.service autark-files-picker.service org.freedesktop.impl.portal.desktop.autark.service 70-autark-kbd-light.rules 70-autark-iphone-charge.rules"
+
+# Files of an earlier version that are brought up to date where they are found, as <name>:<sha256>; anything else that is
+# there is left as it is. clipsend is the script from before it was in this repository; clipsend-watch started at login
+# (default.target), before there was a desktop to watch, and then waited 5 minutes.
+SUPERSEDED="clipsend:9df565fd6479e6700c24f86d1535f9f688efaf5eb59f50388b58ce24be1a664e clipsend-watch.service:ed61ccb25e6d64591fdc90bef924c047891dcbad8ec5a6cd4164cf811435ffba"
 
 pkg_name() { # <crate dir>
   local n
@@ -175,6 +193,15 @@ data_plan() {
       esac
     done
   done < <(crate_dirs)
+  # clipsend, the one script that lives in ~/.local/bin, and its units
+  for f in "$HERE"/data/clipsend/*; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    case $base in
+      clipsend) printf 'script\t%s\t%s\n' "$f" "$BIN_DIR/$base" ;;
+      *.service) printf 'unit\t%s\t%s\n' "$f" "$UNIT_DIR/$base" ;;
+    esac
+  done
   # the user manager's environment: data/environment.d/*.conf go to ~/.config/environment.d
   for f in "$HERE"/data/environment.d/*.conf; do
     [ -f "$f" ] || continue
@@ -239,6 +266,8 @@ data:crates/autark-stats/data/org.autark.StatsPower1.conf:/usr/share/dbus-1/syst
 data:crates/autark-hw-helper/data/org.autark.hardware.policy:/usr/share/polkit-1/actions/org.autark.hardware.policy
 data:crates/autark-vpn-helper/data/org.autark.vpn.policy:/usr/share/polkit-1/actions/org.autark.vpn.policy
 data:crates/autark-reclaim/data/reclaim.d/00-autark.toml:/usr/share/autark/reclaim.d/00-autark.toml
+data:crates/autark-hw/data/70-autark-kbd-light.rules:/usr/lib/udev/rules.d/70-autark-kbd-light.rules
+data:crates/autark-hw/data/70-autark-iphone-charge.rules:/usr/lib/udev/rules.d/70-autark-iphone-charge.rules
 bin:autark-netpolicy:/usr/bin/autark-netpolicy
 data:crates/autark-netpolicy/data/autark-netpolicy.service:/usr/lib/systemd/system/autark-netpolicy.service
 data:crates/autark-netpolicy/data/org.autark.NetPolicy1.conf:/usr/share/dbus-1/system.d/org.autark.NetPolicy1.conf
@@ -259,6 +288,11 @@ reload_system() {
   systemctl reload dbus.service 2> /dev/null ||
     busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 ||
     warn "could not reload the D-Bus configuration; the new policy applies after a reboot"
+  # The keyboard is built in and can't be plugged in again, so udev is asked to look at it now. So is an iPhone that
+  # is plugged in already: its rule acts when the power supply is added.
+  { udevadm control --reload && udevadm trigger --subsystem-match=hidraw &&
+    udevadm trigger --action=add --subsystem-match=power_supply --sysname-match='apple_mfi_fastcharge*'; } ||
+    warn "could not reload udev; the keyboard light and iPhone fast charging work after a reboot"
 }
 
 # Every other program goes to /usr/bin too: one install place, the one the session's systemd PATH and a fresh Autark install use.
@@ -290,7 +324,8 @@ do_root() {
   say "As root, the command below will:"
   say "  - bundle HEAD as $owner, fetch it with fsck into its own repository, and stop unless it is $sha;"
   say "  - unpack git archive of it under /var/lib/autark-tools, and build every program but autark-init there in a systemd-run"
-  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked);"
+  say "    sandbox (throwaway user, no capabilities; network for crates.io, --locked). cargo's downloads and build folder are kept in"
+  say "    /var/cache/private/autark-tools-build: delete it if you stop trusting a crate or commit that was built there;"
   say "  - install these (the programs root:root 0755 in /usr/bin, the one place they live; the Gate wants the UI there), copying any that differ"
   say "    to /var/lib/autark-tools/backup/<ts>/ first (atomic rename; nothing enabled or restarted):"
   while IFS= read -r line; do
@@ -298,7 +333,7 @@ do_root() {
     if [ -e "$dest" ]; then state=replace; else state=new; fi
     say "      $state  $dest"
   done < <(root_files)
-  say "  - run systemctl daemon-reload and reload D-Bus; write /var/lib/autark-tools/installed-root.toml and rollback.sh."
+  say "  - run systemctl daemon-reload, reload D-Bus and udev; write /var/lib/autark-tools/installed-root.toml and rollback.sh."
   say "  Afterwards log out and back in (or restart $UI_NAMES): a shell UI that is already running has the old file's inode,"
   say "  and the Gate approves nothing from it until it is restarted."
   say
@@ -342,6 +377,7 @@ state() {
   else echo -; fi
 }
 tab=$(printf '\t')
+udev=
 while IFS="$tab" read -r kind dest newsha oldsha idx meta; do
   [ "$kind" = file ] || continue
   path=$ROOT_FS$dest
@@ -361,6 +397,7 @@ while IFS="$tab" read -r kind dest newsha oldsha idx meta; do
     tmp=$(dirname "$path")/.rollback.$$.$(basename "$path")
     cp -a "$dir/files/$idx" "$tmp" && mv -f "$tmp" "$path"; echo "restored: $dest"
   fi
+  case $dest in /usr/lib/udev/rules.d/*) udev=1 ;; esac
 done < "$dir/manifest"
 if grep -q "^backup = \"$ts\"" "$STATE/installed-root.toml" 2> /dev/null; then
   if [ -f "$dir/installed-root.toml.before" ]; then cp -a "$dir/installed-root.toml.before" "$STATE/installed-root.toml"; else rm -f "$STATE/installed-root.toml"; fi
@@ -368,9 +405,32 @@ fi
 : > "$dir/rolled-back"
 systemctl daemon-reload || echo "rollback.sh: systemctl daemon-reload failed" >&2
 systemctl reload dbus.service 2> /dev/null || busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig > /dev/null 2>&1 || true
+if [ -n "$udev" ]; then
+  { udevadm control --reload && udevadm trigger --subsystem-match=hidraw; } || echo "rollback.sh: could not reload udev" >&2
+  echo "access a removed udev rule had already given (the keyboard light's controller) lasts until a reboot"
+  echo "an iPhone that is plugged in keeps charging fast until it is unplugged"
+fi
 echo "rolled back $ts. A helper that is running keeps the binary it started with until it exits; log out and back in (or restart the shell UI: autark-launcher, autark-dock, autark-notifyd and autark-bar) if /usr/bin's changed."
 EOS
   } > "$1"
+}
+
+mem_kb() { sed -n "s/^$1:[[:space:]]*\([0-9]*\).*/\1/p" "$ROOT_FS/proc/meminfo" 2> /dev/null; } # <a /proc/meminfo key>
+
+# How many cargo jobs: one for each 3 GB of memory now available, no more than the CPUs, at least 1. With fat LTO and one codegen
+# unit (Cargo.toml) a job can take that much, and one per CPU has filled a 23 GB laptop and frozen it. No more than 60% of the
+# machine's memory counts: the build is killed above 70% of it.
+build_jobs() {
+  local kb total n cpus
+  kb=$(mem_kb MemAvailable) || kb=
+  total=$(mem_kb MemTotal) || total=
+  total=$((${total:-0} * 6 / 10))
+  [ "${kb:-0}" -le "$total" ] || kb=$total
+  cpus=$(nproc)
+  n=$((${kb:-0} / (3 * 1024 * 1024)))
+  [ "$n" -le "$cpus" ] || n=$cpus
+  [ "$n" -ge 1 ] || n=1
+  printf '%s\n' "$n"
 }
 
 do_root_apply() {
@@ -392,20 +452,34 @@ do_root_apply() {
 
   # Build in a sandbox. Its output folder (the unit's StateDirectory) is the only thing root reads back.
   rm -rf "$BUILD_OUT"
-  local bins; bins=$(root_bins)
+  local bins jobs; bins=$(root_bins); jobs=$(build_jobs)
   say "building every program but autark-init from $sha in a sandbox (this takes a while)"
+  say "building with CARGO_BUILD_JOBS=$jobs; the sandbox is held to 70% of RAM with no swap, and runs at low CPU and disk priority"
   chmod -R go+rX "$HERE" 2> /dev/null || true
+  # The build folder is kept between installs, and cargo rebuilds only what is newer than it. git archive dates every file with the
+  # commit, which can be older than the last build (another branch, an older commit), so the tree is dated now.
+  find "$HERE" -exec touch {} +
+  # ExecPaths: systemd mounts a DynamicUser's cache folder noexec (it is an ID-mapped mount), and cargo and meson run programs they
+  # compile there (build scripts, proc macros). The output folder stays noexec.
   systemd-run --wait --pipe --quiet \
     --property=DynamicUser=yes --property=StateDirectory=autark-tools-build --property=StateDirectoryMode=0755 \
     --property=PrivateTmp=yes --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
+    --property=CacheDirectory=autark-tools-build --property=ExecPaths=/var/cache/autark-tools-build \
     --property=PrivateDevices=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
     --property=RestrictSUIDSGID=yes --property=WorkingDirectory="$HERE" \
-    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp --setenv=CARGO_HOME=/tmp/cargo-home --setenv=CARGO_TARGET_DIR=/tmp/target \
+    --property=MemoryMax=70% --property=MemorySwapMax=0 --property=OOMPolicy=kill --property=Nice=10 --property=IOSchedulingClass=idle \
+    --setenv=CARGO_BUILD_JOBS="$jobs" \
+    --setenv=PATH=/usr/bin:/usr/sbin --setenv=HOME=/tmp \
     --setenv=AUTARK_BINS="$bins" \
-    /bin/sh -c 'set -eu; cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+    /bin/sh -c 'set -eu; export CARGO_TARGET_DIR="$CACHE_DIRECTORY/target"   # on disk and kept (/tmp is memory)
+      export CARGO_HOME="$CACHE_DIRECTORY/cargo-home"
+      rm -f "$CARGO_HOME/config" "$CARGO_HOME/config.toml"   # nothing an earlier build left may change what cargo runs
+      for b in $AUTARK_BINS; do rm -f "$CARGO_TARGET_DIR/release/$b"; done   # never hand back a program an earlier run built
+      cargo build --release --locked --workspace --exclude autark-init; for b in $AUTARK_BINS; do cp "$CARGO_TARGET_DIR/release/$b" "$STATE_DIRECTORY/$b"; done
+      rm -rf "$CARGO_TARGET_DIR/autark-decor"   # meson remembers the source folder, and each run unpacks a new one
       meson setup --buildtype=release "$CARGO_TARGET_DIR/autark-decor" plugins/autark-decor >/dev/null; ninja -C "$CARGO_TARGET_DIR/autark-decor" >/dev/null
       cp "$CARGO_TARGET_DIR/autark-decor/libautark-decor.so" "$STATE_DIRECTORY/libautark-decor.so"' ||
-    die "the sandboxed build failed; nothing was installed"
+    die "the sandboxed build failed; nothing was installed. It may have run out of memory: it ran $jobs cargo job(s), and is killed above 70% of RAM, without swap (journalctl -k tells)"
   for n in $bins libautark-decor.so; do
     f=$BUILD_OUT/$n
     [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && head -c 4 "$f" | cmp -s - <(printf '\177ELF') || die "the build left no ELF file for $n; nothing was installed"
@@ -537,14 +611,18 @@ do_dry_run() {
   done < <(all_user_side_bins)
   say "  not installed: autark-init, autark-splash-font; autark-netpolicy is --root's (not enabled); the root helpers go to /usr/libexec"
   say
-  say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin):"
+  say "files, only if absent (an existing file is never touched, but one this script installed is pointed at /usr/bin, and an"
+  say "older clipsend or its older unit is moved into the backup):"
   while IFS=$'\t' read -r kind src dest; do
     if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
       printf '  %-8s %-8s %s (yours%s)\n' keep "$kind" "$(tilde "$kept")" "$(portals_hint "$kept")"
       continue
     fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-      if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point; else state=keep; fi
+      if { [ "$kind" = unit ] || [ "$kind" = dbus ]; } && repointable "$dest"; then state=point
+      elif [ "$kind" = unit ] && superseded "$dest"; then state=update
+      elif [ "$kind" = script ] && replaceable "$src" "$dest"; then state=replace
+      else state=keep; fi
     else state=install; fi
     printf '  %-8s %-8s %s\n' "$state" "$kind" "$(tilde "$dest")"
   done < <(data_plan)
@@ -590,6 +668,29 @@ repointable() {
 repointed() {
   sed -e "1s|Exec points at .*|Exec points at /usr/bin.|" -e "s|^\(Exec[A-Za-z]*=\)$BIN_DIR/|\1/usr/bin/|" "$1"
 }
+# Is <file> as an earlier version had it (a unit under our first line or not), which this one replaces?
+superseded() {
+  local sha
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  sha=$(if ours "$1"; then tail -n +2 "$1"; else cat "$1"; fi | sha256sum | cut -d' ' -f1)
+  in_list "$(basename "$1"):$sha" "$SUPERSEDED"
+}
+# A unit or D-Bus file from the tree, under a first line that says who installed it, to stdout.
+with_header() { # <src>
+  local at=
+  if grep -q '^Exec[A-Za-z]*=/usr/bin/' "$1"; then at='; Exec points at /usr/bin'; fi   # (clipsend's units run it from ~/.local/bin)
+  printf '# Installed by autark-tools install.sh (commit %s)%s.\n' "$COMMIT" "$at"
+  cat "$1"
+}
+# Is <dest> another version of the script <src>, and not one of the owner's making: the known old one, or one that a run of
+# this put there?
+replaceable() {
+  local sha
+  [ -f "$2" ] && [ ! -L "$2" ] || return 1
+  sha=$(sha_of "$2")
+  [ "$sha" != "$(sha_of "$1")" ] || return 1
+  superseded "$2" || grep -qsF "$(printf 'bin\t%s\t%s\t' "$(basename "$2")" "$sha")" "$BACKUPS"/*/manifest
+}
 # Files of yours that may start a program by its ~/.local/bin path: the user units, the session D-Bus files, the compositor's
 # config and the autostart entries. (Units and D-Bus files this script installed are pointed at /usr/bin instead; see repointable.)
 callers() {
@@ -630,7 +731,7 @@ do_install() {
   trap ':' INT TERM   # the parent outlives a ^C (a handled signal is reset to default in the subshell, which dies and is rolled back)
   (
     set -e
-    FILELINES='' waiting=0 inuse=0 caller=''
+    FILELINES='' waiting=0 inuse=0 caller='' reenable=''
     # The programs are root's, in /usr/bin (./install.sh --root). A copy here comes first on PATH and would hide it: move it aside,
     # but only once root's is there, or the shell would be left with an older build, or none.
     while IFS= read -r n; do
@@ -661,6 +762,19 @@ do_install() {
 
     k=0
     while IFS=$'\t' read -r kind src dest; do
+      if [ "$kind" = script ] && { replaceable "$src" "$dest" || { [ ! -e "$dest" ] && [ ! -L "$dest" ]; }; }; then
+        n=$(basename "$dest"); new=$(sha_of "$src"); cur=none
+        mkdir -p "$BIN_DIR"
+        if [ -e "$dest" ]; then cp -a "$dest" "$dir/bin/$n"; cur=backup; fi
+        tmp=$BIN_DIR/.$n.new.$$
+        cp "$src" "$tmp"; chmod 0755 "$tmp"
+        printf 'bin\t%s\t%s\t%s\n' "$n" "$new" "$cur" >> "$dir/manifest"
+        mv -f "$tmp" "$dest"
+        FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
+        if [ "$cur" = backup ]; then say "replaced  $(tilde "$dest") (yours is in $(tilde "$dir")/bin)"
+        else say "installed $(tilde "$dest")"; fi
+        continue
+      fi
       if [ "$kind" = portals ] && kept=$(portals_kept "$dest"); then
         say "kept      $(tilde "$kept") (already there$(portals_hint "$kept"))"
         continue
@@ -676,15 +790,30 @@ do_install() {
           mv -f "$tmp" "$dest"
           FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
           say "pointed   $(tilde "$dest") at /usr/bin"
+        elif [ "$kind" = unit ] && superseded "$dest"; then
+          k=$((k + 1)); u=$(basename "$dest")
+          if systemctl --user is-enabled -q "$u" 2> /dev/null; then reenable+=" $u"; fi
+          tmp=$(dirname "$dest")/.$u.new.$$
+          with_header "$src" > "$tmp"; chmod 0644 "$tmp"
+          new=$(sha_of "$tmp")
+          cp -a "$dest" "$dir/data/$k"
+          printf 'update\t%s\t%s\t%s\n' "$dest" "$new" "$k" >> "$dir/manifest"
+          mv -f "$tmp" "$dest"
+          FILELINES+="  { path = \"$dest\", sha256 = \"$new\" },"$'\n'
+          say "updated   $(tilde "$dest") (yours is in $(tilde "$dir")/data/$k)"
         else
-          say "kept      $(tilde "$dest") (already there)"
+          kept='already there'
+          if [ "$kind" = script ] && [ "$(sha_of "$src")" != "$(sha_of "$dest" 2> /dev/null)" ]; then
+            kept="yours, and not the one here: move it away and run ./install.sh again to get that"
+          fi
+          say "kept      $(tilde "$dest") ($kept)"
         fi
         continue
       fi
       mkdir -p "$(dirname "$dest")"
       tmp=$(dirname "$dest")/.$(basename "$dest").new.$$
       if [ "$kind" = unit ] || [ "$kind" = dbus ]; then
-        { printf '# Installed by autark-tools install.sh (commit %s); Exec points at /usr/bin.\n' "$COMMIT"; cat "$src"; } > "$tmp"
+        with_header "$src" > "$tmp"
       else
         cp "$src" "$tmp"
       fi
@@ -707,6 +836,13 @@ do_install() {
 
     if systemctl --user daemon-reload; then say "systemctl --user daemon-reload: done"
     else warn "systemctl --user daemon-reload failed (no user session bus here?). Run it yourself."; fi
+
+    # An updated unit may be started by another target than the old one: what enabled it is made anew.
+    for u in $reenable; do
+      printf 'reenabled\t%s\n' "$u" >> "$dir/manifest"
+      systemctl --user reenable "$u" 2>&1 | sed 's/^/          /'
+      say "enabled   $u anew: it starts as the updated unit says from the next login"
+    done
 
     if [ -d "$FONT_DIR" ]; then
       if command -v fc-cache > /dev/null 2>&1 && fc-cache -f "$FONT_DIR" > /dev/null 2>&1; then say "fc-cache -f $(tilde "$FONT_DIR"): done"
@@ -780,6 +916,13 @@ do_rollback() {
           tmp=$(dirname "$a")/.$(basename "$a").rb.$$
           act cp -a "$dir/data/$c" "$tmp"; act mv -f "$tmp" "$a"; say "restored   $(tilde "$a") (pointed at ~/.local/bin again)"
         else say "left alone (changed since): $(tilde "$a")"; fi ;;
+      update)  # path newsha k: a unit of an earlier version that this run replaced; data/k is how it was
+        if [ "$(sha_of "$a" 2> /dev/null || echo -)" = "$b" ]; then
+          tmp=$(dirname "$a")/.$(basename "$a").rb.$$
+          act cp -a "$dir/data/$c" "$tmp"; act mv -f "$tmp" "$a"; say "restored   $(tilde "$a")"
+        else say "left alone (changed since): $(tilde "$a")"; fi ;;
+      reenabled)  # a unit whose old version is back: what enabled it is made anew once more
+        if systemctl --user is-enabled -q "$a" 2> /dev/null; then act systemctl --user reenable "$a" > /dev/null 2>&1 || warn "systemctl --user reenable $a failed; run it yourself"; fi ;;
       data)  # path newsha
         if [ ! -e "$a" ] && [ ! -L "$a" ]; then say "gone       $(tilde "$a")"
         elif [ "$(sha_of "$a" 2> /dev/null || echo -)" = "$b" ]; then act rm -f "$a"; say "removed    $(tilde "$a")"
@@ -834,13 +977,13 @@ do_list() {
     for d in $(ls -1 "$BACKUPS" | sort -r); do
       [ -f "$BACKUPS/$d/manifest" ] || continue
       runs=$((runs + 1))
-      nb=$(awk -F'\t' '$1 == "bin" && $4 == "backup"' "$BACKUPS/$d/manifest" | wc -l)
+      nb=$(awk -F'\t' '($1 == "bin" && $4 == "backup") || $1 == "update"' "$BACKUPS/$d/manifest" | wc -l)
       nn=$(awk -F'\t' '$1 == "bin" && $4 == "none"' "$BACKUPS/$d/manifest" | wc -l)
       nm=$(awk -F'\t' '$1 == "shadow"' "$BACKUPS/$d/manifest" | wc -l)
       np=$(awk -F'\t' '$1 == "repoint"' "$BACKUPS/$d/manifest" | wc -l)
       if [ -f "$BACKUPS/$d/rolled-back" ]; then mark="rolled back"; else mark="can be rolled back"; fi
-      if [ "$nb" != 0 ] || [ "$nn" != 0 ]; then printf '  %s  %s replaced, %s new; %s\n' "$d" "$nb" "$nn" "$mark"
-      else printf '  %s  %s moved aside, %s pointed at /usr/bin; %s\n' "$d" "$nm" "$np" "$mark"; fi
+      if [ "$nb" != 0 ] || [ "$nn" != 0 ]; then np="$np pointed at /usr/bin, $nb replaced, $nn new"; else np="$np pointed at /usr/bin"; fi
+      printf '  %s  %s moved aside, %s; %s\n' "$d" "$nm" "$np" "$mark"
     done
     [ "$runs" != 0 ] || say "  none"
   fi

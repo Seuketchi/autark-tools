@@ -10,28 +10,41 @@
 //! (see the constants), and an image file is deleted as soon as no entry in the history refers to it.
 //!
 //! A copy that a password manager flags is never read, let alone stored; see [`flagged`] and [`hint_says_secret`]. Nor
-//! is text that looks like a password ([`looks_like_password`]), or anything while the history is paused. What is kept
-//! goes after [`MAX_AGE`] unless it is pinned, and a copy the clipboard is cleared of within [`CLEARED_WITHIN`] goes
-//! at once: that is what a password manager that marks nothing (Bitwarden on Linux) does with what it copied.
+//! is what is copied in a password manager's window (see [`PASSWORD_MANAGERS`]), text that looks like a password
+//! ([`looks_like_password`]), or anything while the history is paused. What is kept goes after [`MAX_AGE`] unless it is
+//! pinned, and a copy the clipboard is cleared of within [`CLEARED_WITHIN`] goes at once: that is what a password
+//! manager that marks nothing (Bitwarden on Linux) does with what it copied.
+//!
+//! On Wayland a copy lives in the app it was made in, and goes when that app does. So the launcher puts the copy back
+//! on the clipboard from the history when the app closes, and when the launcher itself was what offered it and has been
+//! restarted (see [`Held`]). An app that closes and one that clears the clipboard look the same to the clipboard
+//! protocol; what tells them apart is whether the window the copy was made in closed too. While that window is open, a
+//! clipboard that empties was cleared, and stays empty.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use autark_common::paste::{MAX_PASTES, STALLED, write_within};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
 };
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
     zwlr_data_control_source_v1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
 };
 
 /// How many unpinned copies are kept, and the most one text may hold; a longer text is left out rather than cut short.
@@ -94,6 +107,44 @@ const HINT_TYPES: [&str; 2] = [
     "x-kde-passwordManagerHint",
     "text/x-kde-passwordManagerHint",
 ];
+/// Offered beside a copy that is put back on the clipboard after its app closed or the launcher restarted, so that
+/// clipsend (`data/clipsend`) can tell it from a new copy and does not send it to the other machines again.
+const KEPT_TYPE: &str = "application/x-autark-kept";
+/// Offered beside everything the launcher itself puts on the clipboard, so that it knows its own (see [`Held`]).
+const OWN_TYPE: &str = "application/x-autark-launcher";
+/// An app takes its selection with it when it closes, but may go on for a while after its window has (saving, say):
+/// this long after the window, a clipboard that empties is still the app closing.
+const CLOSED_WITHIN: Duration = Duration::from_secs(5);
+/// A password manager may hide its window as it copies, before the clipboard says so: one that was active this long
+/// before a copy counts as active still.
+const JUST_LEFT: Duration = Duration::from_secs(1);
+/// How often, and how many times, to look again for the window of a copy that is gone: the two of an app that closes
+/// can be a moment apart, an X11 app's above all.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+const LOOKS: usize = 10;
+/// How words begin in the app ids (in lower case) of password managers: `keeper` is not in `bookkeeper`. What is copied
+/// while a window of one is active is private as if it were marked (see [`flagged`]), since not all of them mark what
+/// they copy. A password manager that lives in the browser cannot be told from the browser: what it copies is private
+/// only if it marks it or it looks like a password.
+const PASSWORD_MANAGERS: [&str; 16] = [
+    "bitwarden",
+    "keepass",
+    "1password",
+    "protonpass",
+    "proton.pass",
+    "proton-pass",
+    "proton pass",
+    "enpass",
+    "lastpass",
+    "world.secrets",
+    "nordpass",
+    "dashlane",
+    "keeper",
+    "buttercup",
+    "qtpass",
+    "seahorse",
+];
+
 /// The hint's data is one word; more than this is not a hint.
 const HINT_BYTES: usize = 64;
 
@@ -984,6 +1035,7 @@ fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 /// What the offers say they hold: their types, as they're announced.
 type Types = Mutex<Vec<String>>;
 type Offer = zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
+type Toplevel = zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
 
 #[derive(Default)]
 struct State {
@@ -997,6 +1049,164 @@ struct State {
     /// Set while the history is paused: a copy is not read at all.
     paused: Arc<AtomicBool>,
     cancelled: bool,
+    /// The open windows, to tell an app that closed from one that cleared the clipboard.
+    windows: Windows,
+    /// Whether the compositor has said yet what is on the clipboard.
+    seen: bool,
+    /// Whether the selection was made in a password manager's window.
+    private: Private,
+    /// The number of a selection that emptied, until the main loop is told (see `State::tell_emptied`).
+    emptied: Option<u64>,
+}
+
+impl State {
+    /// Tells the main loop that the clipboard emptied, and what is known of why.
+    fn tell_emptied(&mut self) {
+        let Some(selection) = self.emptied.take() else {
+            return;
+        };
+        let change = if !std::mem::replace(&mut self.seen, true) {
+            Change::Vacant(selection)
+        } else if self.windows.copier_open() {
+            Change::Cleared(selection)
+        } else if self.windows.copier_closed() {
+            Change::Closed(selection)
+        } else {
+            Change::Gone(selection)
+        };
+        if let Some(sender) = &self.sender {
+            sender.send(change);
+        }
+    }
+}
+
+/// Whether the selection is private (see [`PASSWORD_MANAGERS`]). While it is, there is also an empty file that says so
+/// (see [`private_file`]): a launcher that starts finds the copy still there, but not which window it was made in. It
+/// takes what is on the clipboard then for the same copy. If something else was copied while no launcher ran, that one
+/// is left out for nothing, which is better than keeping a password.
+///
+/// A limit: a copy made while no launcher ran is private only if a password manager's window is open when one starts. If
+/// that has closed by then, and another program holds the copy, it looks like any other.
+#[derive(Default)]
+struct Private {
+    file: Option<PathBuf>,
+    now: bool,
+}
+
+impl Private {
+    /// As the launcher before this one left it.
+    fn open(file: Option<PathBuf>) -> Self {
+        let now = file
+            .as_deref()
+            .is_some_and(|file| std::fs::symlink_metadata(file).is_ok());
+        Self { file, now }
+    }
+
+    /// There is another selection, or none.
+    fn set(&mut self, private: bool) {
+        if std::mem::replace(&mut self.now, private) == private {
+            return;
+        }
+        let Some(file) = &self.file else {
+            return;
+        };
+        let done = if private {
+            write_runtime(file, b"")
+        } else {
+            std::fs::remove_file(file)
+        };
+        if let Err(error) = done {
+            eprintln!("launcher: {}: {error}", file.display());
+        }
+    }
+}
+
+/// The open windows (wlr-foreign-toplevel), and what became of the one the latest copy was made in. Without that
+/// protocol there are none, and only how soon after a copy the clipboard empties says whether it was cleared.
+struct WindowList<K> {
+    open: HashMap<K, Window>,
+    /// The window that was active when the latest copy was made.
+    copier: Option<K>,
+    /// When that window closed.
+    closed: Option<Instant>,
+    /// When a password manager's window was last active, if none is.
+    manager_left: Option<Instant>,
+}
+
+type Windows = WindowList<ObjectId>;
+
+#[derive(Default)]
+struct Window {
+    app_id: String,
+    active: bool,
+}
+
+impl Window {
+    /// Whether it is a password manager's.
+    fn manager(&self) -> bool {
+        let app_id = self.app_id.to_lowercase();
+        PASSWORD_MANAGERS.iter().any(|name| {
+            app_id
+                .match_indices(name)
+                .any(|(at, _)| !app_id[..at].ends_with(char::is_alphanumeric))
+        })
+    }
+}
+
+impl<K> Default for WindowList<K> {
+    fn default() -> Self {
+        Self {
+            open: HashMap::new(),
+            copier: None,
+            closed: None,
+            manager_left: None,
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> WindowList<K> {
+    /// Something was copied: most likely in the active window. Returns whether that is a password manager's, or one was
+    /// active just before.
+    fn copied(&mut self) -> bool {
+        self.closed = None;
+        let active = self.open.iter().find(|(_, window)| window.active);
+        self.copier = active.map(|(id, _)| id.clone());
+        active.is_some_and(|(_, window)| window.manager())
+            || self.manager_left.is_some_and(|at| at.elapsed() <= JUST_LEFT)
+    }
+
+    /// Whether a password manager's window is open, active or not.
+    fn any_manager(&self) -> bool {
+        self.open.values().any(Window::manager)
+    }
+
+    fn set_active(&mut self, id: K, active: bool) {
+        let window = self.open.entry(id).or_default();
+        if std::mem::replace(&mut window.active, active) && !active && window.manager() {
+            self.manager_left = Some(Instant::now());
+        }
+    }
+
+    fn close(&mut self, id: &K) {
+        let window = self.open.remove(id);
+        if window.is_some_and(|window| window.active && window.manager()) {
+            self.manager_left = Some(Instant::now());
+        }
+        if self.copier.as_ref() == Some(id) {
+            self.copier = None;
+            self.closed = Some(Instant::now());
+        }
+    }
+
+    /// Whether the window of the latest copy is known and still open.
+    fn copier_open(&self) -> bool {
+        self.copier.is_some()
+    }
+
+    /// Whether the window of the latest copy has just closed.
+    fn copier_closed(&self) -> bool {
+        self.closed.is_some_and(|at| at.elapsed() <= CLOSED_WITHIN)
+    }
 }
 
 /// What the clipboard thread tells the main loop, in order. Each carries the number of the selection it is about
@@ -1004,12 +1214,20 @@ struct State {
 pub enum Change {
     /// A new selection: what was on the clipboard before is no longer.
     Started(u64),
+    /// The same, made by the launcher itself.
+    Offered(u64),
     /// What the selection holds, to keep.
     Copied(u64, Incoming),
     /// The selection is empty text: the clipboard was cleared that way (Bitwarden does).
     Emptied(u64),
-    /// There is no selection: an app cleared the clipboard, or the app that held it closed.
+    /// There is no selection: an app cleared the clipboard, or the app that held it closed; it is not known which.
     Gone(u64),
+    /// There is no selection, and the window it was copied in is still open: the clipboard was cleared.
+    Cleared(u64),
+    /// There is no selection, and the window it was copied in has just closed.
+    Closed(u64),
+    /// There was no selection when the launcher started.
+    Vacant(u64),
 }
 
 /// What the main loop is to do about a [`Change`].
@@ -1022,25 +1240,55 @@ pub enum Step {
     /// The clipboard was emptied while it held this entry: forget it if it is fresh, or else offer it again, since
     /// most likely the app it came from has closed.
     Gone(String),
+    /// Offer this entry again: its app closed, or the launcher that was offering it was restarted.
+    Restore(String),
     Nothing,
 }
 
 /// Which history entry is on the clipboard now, and which was before, so that a clearing knows what it cleared. A
 /// secret, or anything not kept, is no entry: what was copied before it is never offered again in its place.
+///
+/// The id of an entry that the launcher itself offers is also kept in a file (see [`held_file`]) for as long as it is
+/// on the clipboard. It goes from there when the launcher stops; the next one finds the clipboard empty and the id in
+/// the file, and offers the entry again. What an app offers does not go with the launcher: if it is gone when the next
+/// one starts, it was cleared or its app has closed, and there is no telling which. The file holds only the id: what it
+/// stands for is in the history, where no secret is.
 #[derive(Default)]
 pub struct Held {
+    file: Option<PathBuf>,
     /// The latest selection's number; what comes for an older one is dropped.
     selection: u64,
+    /// Whether the launcher made it.
+    own: bool,
     current: Option<String>,
     before: Option<String>,
 }
 
 impl Held {
+    pub fn open(file: Option<PathBuf>) -> Self {
+        Self {
+            file,
+            ..Self::default()
+        }
+    }
+
+    /// Takes the entry off the clipboard.
+    fn release(&mut self) -> Option<String> {
+        if let Some(file) = &self.file
+            && let Err(error) = std::fs::remove_file(file)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("launcher: {}: {error}", file.display());
+        }
+        self.current.take()
+    }
+
     pub fn step(&mut self, change: Change) -> Step {
         match change {
-            Change::Started(selection) => {
+            Change::Started(selection) | Change::Offered(selection) => {
                 self.selection = selection;
-                self.before = self.current.take();
+                self.own = matches!(change, Change::Offered(_));
+                self.before = self.release();
                 Step::Nothing
             }
             Change::Copied(selection, incoming) if selection == self.selection => {
@@ -1052,7 +1300,29 @@ impl Held {
             Change::Gone(selection) => {
                 self.selection = selection;
                 self.before = None;
-                self.current.take().map_or(Step::Nothing, Step::Gone)
+                self.release().map_or(Step::Nothing, Step::Gone)
+            }
+            Change::Cleared(selection) => {
+                self.selection = selection;
+                self.before = None;
+                self.release().map_or(Step::Nothing, Step::Cleared)
+            }
+            Change::Closed(selection) => {
+                self.selection = selection;
+                self.before = None;
+                self.release().map_or(Step::Nothing, Step::Restore)
+            }
+            Change::Vacant(selection) => {
+                self.selection = selection;
+                // The launcher was offering this when it stopped. What happened until this one started is not known: if
+                // another app copied something and cleared it again meanwhile, this comes back all the same.
+                let left = self
+                    .file
+                    .as_ref()
+                    .and_then(|file| std::fs::read_to_string(file).ok())
+                    .filter(|id| is_hash(id));
+                self.release();
+                left.map_or(Step::Nothing, Step::Restore)
             }
             _ => Step::Nothing,
         }
@@ -1060,8 +1330,39 @@ impl Held {
 
     /// The latest selection was kept as `id`.
     pub fn kept(&mut self, id: String) {
+        if self.own
+            && let Some(file) = &self.file
+            && let Err(error) = write_runtime(file, id.as_bytes())
+        {
+            eprintln!("launcher: {}: {error}", file.display());
+        }
         self.current = Some(id);
     }
+}
+
+/// A file in `$XDG_RUNTIME_DIR/autark`, in memory and gone after logout.
+fn runtime_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("autark").join(name))
+}
+
+/// Writes a [`runtime_file`], at mode 0600.
+fn write_runtime(file: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_private(file, data)
+}
+
+/// Where [`Held`] keeps the id.
+pub fn held_file() -> Option<PathBuf> {
+    runtime_file("clipboard-held")
+}
+
+/// The file that is there while the selection is [`Private`].
+fn private_file() -> Option<PathBuf> {
+    runtime_file("clipboard-private")
 }
 
 /// What a thread has to hand over to the main loop, with a wake-up that is sent only when the main loop is not
@@ -1114,12 +1415,64 @@ impl Handoff {
     }
 }
 
-/// Watches the clipboard until the process ends; each change is put in the returned inbox. A copy a password manager
-/// flags is not even read, nor is any while `paused` is set. `wake` is called (from the thread that saw the change)
-/// when the inbox has something to take after being empty: the main loop takes it then, and has no timer looking
-/// meanwhile.
+/// A question about the selection, answered with its number and whether it was made in a password manager's window.
+type Question = Box<dyn FnOnce(u64, bool) + Send>;
+
+/// Asks the clipboard thread about the selection.
+#[derive(Clone, Default)]
+pub struct Selection(Arc<Mutex<Option<Watched>>>);
+
+/// The clipboard thread's connection, and the queue its events come by.
+type Watched = (Connection, QueueHandle<State>);
+
+impl Selection {
+    /// Has `answer` called from the clipboard thread, once that has heard of every selection made before this call: the
+    /// question goes by way of the compositor, which answers in order. It is dropped uncalled if the clipboard is not
+    /// watched.
+    pub fn ask(&self, answer: impl FnOnce(u64, bool) + Send + 'static) {
+        let watched = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((connection, handle)) = &*watched {
+            let question: Question = Box::new(answer);
+            connection
+                .display()
+                .sync(handle, Mutex::new(Some(question)));
+            let _ = connection.flush();
+        }
+    }
+
+    fn set(&self, watched: Option<Watched>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = watched;
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, Mutex<Option<Question>>> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        question: &Mutex<Option<Question>>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(answer) = question.lock().ok().and_then(|mut question| question.take()) {
+            answer(state.generation.load(Ordering::SeqCst), state.private.now);
+        }
+    }
+}
+
+/// Watches the clipboard until the process ends; each change is put in the returned inbox, and `selection` can be
+/// asked. A copy a password manager flags is not even read, nor is any while `paused` is set. `wake` is called (from
+/// the thread that saw the change) when the inbox has something to take after being empty: the main loop takes it then,
+/// and has no timer looking meanwhile.
 pub fn watch_clips(
     paused: Arc<AtomicBool>,
+    selection: Selection,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Arc<Inbox<Change>> {
     let inbox = Arc::new(Inbox::default());
@@ -1128,14 +1481,16 @@ pub fn watch_clips(
         wake: Arc::new(wake),
     };
     std::thread::spawn(move || {
-        if let Err(error) = run(handoff, paused) {
+        let ended = run(handoff, paused, &selection);
+        selection.set(None);
+        if let Err(error) = ended {
             eprintln!("launcher: clipboard history is off: {error}");
         }
     });
     inbox
 }
 
-fn run(sender: Handoff, paused: Arc<AtomicBool>) -> Result<(), String> {
+fn run(sender: Handoff, paused: Arc<AtomicBool>, selection: &Selection) -> Result<(), String> {
     let connection =
         Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
     let mut queue = connection.new_event_queue();
@@ -1144,6 +1499,7 @@ fn run(sender: Handoff, paused: Arc<AtomicBool>) -> Result<(), String> {
     let mut state = State {
         sender: Some(sender),
         paused,
+        private: Private::open(private_file()),
         ..State::default()
     };
     queue
@@ -1155,10 +1511,28 @@ fn run(sender: Handoff, paused: Arc<AtomicBool>) -> Result<(), String> {
         .clone()
         .ok_or("the compositor doesn't offer wlr-data-control")?;
     let _device = manager.get_data_device(&seat, &handle, ());
+    selection.set(Some((connection.clone(), handle)));
     loop {
         queue
             .blocking_dispatch(&mut state)
             .map_err(|error| format!("Wayland: {error}"))?;
+        if state.emptied.is_some() {
+            // An app that closes loses its selection and its windows together, in either order: once the compositor has
+            // answered this, both have been heard of.
+            queue
+                .roundtrip(&mut state)
+                .map_err(|error| format!("Wayland: {error}"))?;
+            for _ in 0..LOOKS {
+                if state.emptied.is_none() || !state.windows.copier_open() {
+                    break;
+                }
+                std::thread::sleep(LOOK_AGAIN);
+                queue
+                    .roundtrip(&mut state)
+                    .map_err(|error| format!("Wayland: {error}"))?;
+            }
+            state.tell_emptied();
+        }
         if state.cancelled {
             return Ok(());
         }
@@ -1170,6 +1544,13 @@ pub fn copy_clip(history: &History, id: &str, plain: bool) -> Result<(), String>
     serve(history.served(id, plain)?)
 }
 
+/// Puts the entry `id` back on the clipboard, which has lost it (see [`KEPT_TYPE`]).
+pub fn offer_again(history: &History, id: &str) -> Result<(), String> {
+    let mut served = history.served(id, false)?;
+    served.push((KEPT_TYPE.to_owned(), Vec::new()));
+    serve(served)
+}
+
 /// Puts `text` on the clipboard, as text of every kind a paste may ask for.
 pub fn copy_text(text: &str) -> Result<(), String> {
     serve(
@@ -1179,7 +1560,8 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     )
 }
 
-fn serve(served: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+fn serve(mut served: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    served.push((OWN_TYPE.to_owned(), Vec::new()));
     let connection =
         Connection::connect_to_env().map_err(|error| format!("no Wayland display: {error}"))?;
     let mut queue = connection.new_event_queue();
@@ -1217,6 +1599,28 @@ fn serve(served: Vec<(String, Vec<u8>)>) -> Result<(), String> {
         drop(connection);
     });
     Ok(())
+}
+
+/// Writes what is served as `mime` to `fd`, the pipe of an app that pastes. Each paste has a thread of its own: a pipe
+/// holds 64 KB, so writing a picture waits for the app to read it, and one that never does must not keep the others
+/// from pasting. With [`MAX_PASTES`] under way, `fd` is closed and the app gets nothing.
+fn answer(served: &Arc<Vec<(String, Vec<u8>)>>, mime: &str, fd: OwnedFd) {
+    let Some(index) = served.iter().position(|(offered, _)| offered == mime) else {
+        return;
+    };
+    // Every thread holds one, and the caller has its own.
+    if Arc::strong_count(served) > MAX_PASTES {
+        eprintln!("launcher: {MAX_PASTES} apps are pasting already; one more gets nothing");
+        return;
+    }
+    let served = served.clone();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        // An error is the app having closed its end, or not reading: there is no one to tell.
+        let _ = write_within(fd, &served[index].1, STALLED);
+    });
+    if let Err(error) = spawned {
+        eprintln!("launcher: a paste could not be written: {error}");
+    }
 }
 
 /// How long an owner may be silent before a read is given up, and the most one read may take.
@@ -1396,6 +1800,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "zwlr_data_control_manager_v1" => {
                 state.manager = Some(registry.bind(name, version.min(2), handle, ()))
             }
+            // Only the watcher needs the windows, not a connection that serves a copy.
+            "zwlr_foreign_toplevel_manager_v1" if state.sender.is_some() => {
+                registry.bind::<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, _, _>(
+                    name,
+                    version.min(3),
+                    handle,
+                    (),
+                );
+            }
             _ => {}
         }
     }
@@ -1429,19 +1842,33 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
     ) {
         match event {
             zwlr_data_control_device_v1::Event::Selection { id: Some(offer) } => {
+                state.tell_emptied();
+                let first = !std::mem::replace(&mut state.seen, true);
                 let types = offer
                     .data::<Types>()
                     .and_then(|types| types.lock().ok().map(|types| types.clone()))
                     .unwrap_or_default();
+                let own = types.iter().any(|offered| offered == OWN_TYPE);
+                // What the launcher offers is from the history, whatever window is active.
+                // Which window the one that is there at the start was made in, nobody saw: any password manager's that
+                // is open will do.
+                let unseen = first && (state.private.now || state.windows.any_manager());
+                let private = (state.windows.copied() || unseen) && !own;
+                state.private.set(private);
                 let generation = state.generation.clone();
                 let mine = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let started = if own {
+                    Change::Offered(mine)
+                } else {
+                    Change::Started(mine)
+                };
                 match state.sender.clone() {
-                    Some(sender) if state.paused.load(Ordering::SeqCst) => {
-                        sender.send(Change::Started(mine));
+                    Some(sender) if private || state.paused.load(Ordering::SeqCst) => {
+                        sender.send(started);
                         offer.destroy();
                     }
                     Some(sender) => {
-                        sender.send(Change::Started(mine));
+                        sender.send(started);
                         let connection = connection.clone();
                         std::thread::spawn(move || {
                             ingest(offer, connection, types, sender, generation, mine)
@@ -1452,10 +1879,9 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Stat
             }
             // The clipboard was emptied: reads of the copy before it are out of date.
             zwlr_data_control_device_v1::Event::Selection { id: None } => {
-                let selection = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                if let Some(sender) = &state.sender {
-                    sender.send(Change::Gone(selection));
-                }
+                state.tell_emptied();
+                state.private.set(false);
+                state.emptied = Some(state.generation.fetch_add(1, Ordering::SeqCst) + 1);
             }
             // A primary-selection offer (what's selected, not copied) isn't history.
             zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
@@ -1482,11 +1908,57 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Stat
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                if let Some((_, data)) = state.served.iter().find(|(mime, _)| *mime == mime_type) {
-                    let _ = std::fs::File::from(fd).write_all(data);
-                }
+                answer(&state.served, &mime_type, fd);
             }
             zwlr_data_control_source_v1::Event::Cancelled => state.cancelled = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            state.windows.open.insert(toplevel.id(), Window::default());
+        }
+    }
+
+    event_created_child!(State, zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (Toplevel, ()),
+    ]);
+}
+
+impl Dispatch<Toplevel, ()> for State {
+    fn event(
+        state: &mut Self,
+        toplevel: &Toplevel,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwlr_foreign_toplevel_handle_v1::{Event, State as Is};
+        let id = toplevel.id();
+        match event {
+            Event::AppId { app_id } => state.windows.open.entry(id).or_default().app_id = app_id,
+            Event::State { state: states } => {
+                let active = states
+                    .as_chunks::<4>()
+                    .0
+                    .contains(&(Is::Activated as u32).to_ne_bytes());
+                state.windows.set_active(id, active);
+            }
+            Event::Closed => {
+                state.windows.close(&id);
+                toplevel.destroy();
+            }
             _ => {}
         }
     }
@@ -2536,6 +3008,200 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_whose_app_closed_is_offered_again_however_fresh() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let mut held = Held::default();
+        let changes = vec![
+            Change::Started(1),
+            Change::Copied(1, Incoming::Text("from an app".to_owned())),
+            Change::Closed(2),
+        ];
+        let steps = follow(&mut held, &mut history, changes, 10);
+        assert_eq!(steps, [Step::Restore(history.view("")[0].id.clone())]);
+        // Nothing kept of the latest copy (a secret, say): nothing to offer.
+        let changes = vec![Change::Started(3), Change::Closed(4)];
+        assert!(follow(&mut held, &mut history, changes, 20).is_empty());
+    }
+
+    #[test]
+    fn a_restarted_launcher_offers_what_was_on_the_clipboard_and_nothing_else() {
+        let dir = Dir::new();
+        let mut history = History::open(dir.0.join("history"));
+        let file = dir.0.join("run/clipboard-held");
+        let copied = |held: &mut Held, history: &mut History, selection, text: &str| {
+            let changes = vec![
+                Change::Offered(selection),
+                Change::Copied(selection, Incoming::Text(text.to_owned())),
+            ];
+            assert!(follow(held, history, changes, 10).is_empty());
+        };
+        let restarted = |history: &mut History| {
+            let mut held = Held::open(Some(file.clone()));
+            follow(&mut held, history, vec![Change::Vacant(1)], 20)
+        };
+
+        let mut held = Held::open(Some(file.clone()));
+        copied(&mut held, &mut history, 1, "a note");
+        assert_eq!(mode(&file), 0o600);
+        let id = history.view("")[0].id.clone();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), id, "only the id");
+        assert_eq!(restarted(&mut history), [Step::Restore(id)]);
+        assert!(restarted(&mut history).is_empty(), "it is offered once");
+
+        // A secret came after it: the copy before it is not brought back.
+        copied(&mut held, &mut history, 2, "a note");
+        follow(&mut held, &mut history, vec![Change::Started(3)], 10);
+        assert!(restarted(&mut history).is_empty());
+        // The clipboard was cleared.
+        copied(&mut held, &mut history, 4, "a note");
+        follow(&mut held, &mut history, vec![Change::Gone(5)], 10);
+        assert!(restarted(&mut history).is_empty());
+        // An app's copy does not go with the launcher: gone at the next start, it was cleared or its app closed.
+        let changes = vec![
+            Change::Started(6),
+            Change::Copied(6, Incoming::Text("a note".to_owned())),
+        ];
+        follow(&mut held, &mut history, changes, 10);
+        assert!(restarted(&mut history).is_empty());
+        // Something else in the file is no id.
+        std::fs::write(&file, "../../secret").unwrap();
+        assert!(restarted(&mut history).is_empty());
+    }
+
+    #[test]
+    fn an_app_that_closed_is_told_from_one_that_cleared_the_clipboard() {
+        let window = |app_id: &str, active| Window {
+            app_id: app_id.to_owned(),
+            active,
+        };
+        let with = |app_id: &str| {
+            let mut windows = WindowList::default();
+            windows.open.insert(1, window("foot", false));
+            windows.open.insert(2, window(app_id, true));
+            windows.copied();
+            windows
+        };
+        let mut windows = with("org.gnome.TextEditor");
+        assert!(windows.copier_open() && !windows.copier_closed());
+        windows.close(&1);
+        assert!(!windows.copier_closed(), "another window closed");
+        windows.close(&2);
+        assert!(windows.copier_closed());
+        assert!(!windows.copier_open());
+        windows.copied();
+        assert!(!windows.copier_closed(), "that was the copy before");
+        assert!(!windows.copier_open(), "no window was active");
+
+        let mut windows = with("org.gnome.TextEditor");
+        windows.close(&2);
+        *windows.closed.as_mut().unwrap() -= CLOSED_WITHIN;
+        assert!(!windows.copier_closed(), "long before the clipboard emptied");
+    }
+
+    #[test]
+    fn a_copy_made_in_a_password_managers_window_is_private() {
+        let copied_in = |app_id: &str| {
+            let mut windows = WindowList::default();
+            for (id, app_id, active) in [(1, "Bitwarden", false), (2, app_id, true)] {
+                let app_id = app_id.to_owned();
+                windows.open.insert(id, Window { app_id, active });
+            }
+            windows.copied()
+        };
+        assert!(!WindowList::<u32>::default().any_manager());
+        for other in ["foot", "org.gnome.Bookkeeper", "timekeeper"] {
+            assert!(!copied_in(other), "{other}, with one open but not active");
+        }
+        for manager in [
+            "Bitwarden",
+            "org.keepassxc.KeePassXC",
+            "1Password",
+            "org.gnome.seahorse.Application",
+            "Keeper Password Manager",
+            "me.proton.Pass",
+            "keepersecurity",
+        ] {
+            assert!(copied_in(manager), "{manager}");
+        }
+    }
+
+    #[test]
+    fn a_restarted_launcher_knows_that_the_selection_is_private() {
+        let dir = Dir::new();
+        let file = dir.0.join("run/clipboard-private");
+        let left = || Private::open(Some(file.clone())).now;
+        let mut private = Private::open(Some(file.clone()));
+        assert!(!private.now, "nothing was left behind");
+        private.set(true);
+        assert!(left());
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "it says no more than that");
+        private.set(true);
+        assert!(left(), "another one");
+        // Taken up by the next launcher, and gone with the copy.
+        let mut next = Private::open(Some(file.clone()));
+        next.set(true);
+        assert!(left());
+        next.set(false);
+        assert!(!left());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_password_manager_that_was_active_a_moment_ago_counts() {
+        let windows = || {
+            let mut windows = WindowList::default();
+            for (id, app_id) in [(1, "foot"), (2, "Bitwarden")] {
+                let app_id = app_id.to_owned();
+                windows.open.insert(id, Window { app_id, active: false });
+            }
+            windows
+        };
+        // Another window takes over, or it closes, just before the clipboard says what it copied.
+        let mut switched = windows();
+        switched.set_active(2, true);
+        switched.set_active(2, false);
+        switched.set_active(1, true);
+        assert!(switched.copied());
+        *switched.manager_left.as_mut().unwrap() -= JUST_LEFT;
+        assert!(!switched.copied(), "a while ago");
+        let mut closed = windows();
+        closed.set_active(2, true);
+        closed.close(&2);
+        assert!(closed.copied());
+
+        // Another app's, or one that was open but not active, does not.
+        let mut other = windows();
+        other.set_active(1, true);
+        other.set_active(1, false);
+        other.set_active(2, false);
+        other.close(&2);
+        assert!(!other.copied());
+    }
+
+    #[test]
+    fn a_copy_cleared_while_its_app_is_open_is_never_offered_again() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.0);
+        let mut held = Held::default();
+        let changes = vec![
+            Change::Started(1),
+            Change::Copied(1, Incoming::Text("a note".to_owned())),
+            Change::Cleared(2),
+        ];
+        let steps = follow(&mut held, &mut history, changes, 10);
+        let id = history.view("")[0].id.clone();
+        assert_eq!(steps, [Step::Cleared(id.clone())]);
+        // However old: then it only stays in the history.
+        assert!(
+            !history
+                .forget_cleared(&id, 10 + CLEARED_WITHIN + 1)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn text_that_looks_like_a_password_is_not_kept() {
         for secret in [
             "Xk9#mP2qLw",
@@ -2665,6 +3331,44 @@ mod tests {
                 .len(),
             1000
         );
+    }
+
+    #[test]
+    fn an_app_that_never_reads_its_paste_does_not_hold_up_the_next_one() {
+        // More than a pipe holds (64 KB), so a write to a pipe nobody reads blocks.
+        let picture = png(7, 300_000);
+        let served = Arc::new(vec![("image/png".to_owned(), picture.clone())]);
+        let (stuck, writer) = pipe();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            answer(&served, "image/png", writer.into());
+            let (mut reader, writer) = pipe();
+            answer(&served, "image/png", writer.into());
+            let _ = done.send(read_within(&mut reader, MAX_IMAGE_BYTES, IDLE, TOTAL));
+        });
+        let second = finished.recv_timeout(Duration::from_secs(5));
+        assert!(second == Ok(Ok(picture)), "the second paste waits for the first");
+        drop(stuck);
+    }
+
+    #[test]
+    fn only_so_many_pastes_are_written_at_once() {
+        let served = Arc::new(vec![("image/png".to_owned(), png(7, 300_000))]);
+        let ask = || {
+            let (reader, writer) = pipe();
+            answer(&served, "image/png", writer.into());
+            reader
+        };
+        let read = |mut reader| read_within(&mut reader, MAX_IMAGE_BYTES, IDLE, TOTAL).unwrap();
+        let mut stuck: Vec<_> = (0..MAX_PASTES).map(|_| ask()).collect();
+        assert!(read(ask()).is_empty(), "one too many gets nothing, at once");
+        // One of them closes: there is room again.
+        drop(stuck.pop());
+        let start = Instant::now();
+        while Arc::strong_count(&served) > MAX_PASTES && start.elapsed() < TOTAL {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(read(ask()).len(), 300_000);
     }
 
     #[test]

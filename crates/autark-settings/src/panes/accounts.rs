@@ -3,11 +3,12 @@
 //! keyring. What is typed here goes there and nowhere else: it is never logged, saved or shown again.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use autark_accounts::client::AccountsProxy;
 use autark_accounts::model::{self, Account, Auth};
 use autark_accounts::secrets;
+use futures_util::StreamExt;
 use gtk::glib;
 use gtk::prelude::*;
 use zeroize::Zeroizing;
@@ -84,9 +85,34 @@ fn build_on(connection: Option<zbus::Connection>) -> gtk::Widget {
     add.set_halign(gtk::Align::Start);
     column.append(&add);
     ui::status_at_top(&column, &status);
+    // A change made by another program shows while the pane is open.
+    glib::spawn_future_local(follow(Rc::downgrade(&pane)));
     // The pane is kept (see `KEPT`), so it reads the list again each time it is shown.
     page.connect_map(move |_| pane.refresh());
     page.upcast()
+}
+
+/// Reads the pane again once it listens (a change just before that is not missed), and then each time the accounts
+/// service says its accounts changed.
+async fn follow(pane: Weak<Accounts>) {
+    let Some(first) = pane.upgrade() else { return };
+    let changes = match first.proxy().await {
+        Ok(proxy) => proxy.receive_accounts_changed().await.map_err(said),
+        Err(why) => Err(why),
+    };
+    drop(first);
+    let mut changes = match changes {
+        Ok(changes) => changes,
+        Err(why) => return eprintln!("settings: accounts: not following changes: {why}"),
+    };
+    loop {
+        let Some(pane) = pane.upgrade() else { return };
+        pane.refresh();
+        drop(pane);
+        if changes.next().await.is_none() {
+            return;
+        }
+    }
 }
 
 impl Accounts {
@@ -934,9 +960,11 @@ fn secret(name: &str, peek: bool) -> gtk::PasswordEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+
+    use zbus::object_server::SignalEmitter;
 
     use super::*;
     use crate::ui::tests::tree::unnamed;
@@ -1107,6 +1135,8 @@ mod tests {
     struct Fake {
         accounts: Arc<Mutex<Vec<Account>>>,
         calls: Arc<Mutex<Vec<String>>>,
+        /// How often the list was read.
+        lists: Arc<AtomicUsize>,
         locked: Arc<AtomicBool>,
     }
 
@@ -1123,6 +1153,7 @@ mod tests {
     #[zbus::interface(name = "org.autark.Accounts1")]
     impl Fake {
         fn list(&self) -> String {
+            self.lists.fetch_add(1, Ordering::SeqCst);
             serde_json::to_string(&*self.accounts.lock().unwrap()).unwrap()
         }
 
@@ -1175,6 +1206,9 @@ mod tests {
             self.asked("unlock".to_owned());
             self.locked.store(false, Ordering::SeqCst);
         }
+
+        #[zbus(signal)]
+        async fn accounts_changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
     }
 
     struct FakeManor;
@@ -1334,23 +1368,84 @@ mod tests {
         }
     }
 
-    /// The pane against a fake accounts service and keyring on a bus of its own: it lists, adds, and asks before it
-    /// removes. Only on a private Broadway display: `gtk4-broadwayd :7 &`, then `HOME=$(mktemp -d)
+    /// These tests open windows: only on a private Broadway display (`gtk4-broadwayd :7 &`, then `HOME=$(mktemp -d)
     /// XDG_CONFIG_HOME=$HOME/.config GDK_BACKEND=broadway BROADWAY_DISPLAY=:7 dbus-run-session -- cargo test -p
-    /// autark-settings the_accounts_pane -- --ignored`.
-    #[test]
-    #[ignore = "needs GDK_BACKEND=broadway"]
-    fn the_accounts_pane_lists_adds_and_asks_before_removing() {
-        assert_eq!(
-            std::env::var("GDK_BACKEND").as_deref(),
-            Ok("broadway"),
-            "this test opens windows: run it on a private Broadway display (see its doc comment)"
+    /// autark-settings <name> -- --ignored`) or in the look harness's headless session (`tests/look/session.sh`),
+    /// only in a throwaway HOME, and one test at a time: GTK starts once in a process.
+    fn private_display() {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        assert!(
+            var("GDK_BACKEND") == "broadway" || var("XDG_RUNTIME_DIR").starts_with("/tmp/lk."),
+            "this test opens windows: run it on a private display (see private_display)"
         );
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = var("HOME");
         assert!(
             home.starts_with("/tmp"),
             "run in a throwaway HOME, not {home}"
         );
+    }
+
+    /// An account added by another program shows without the pane being opened again.
+    #[test]
+    #[ignore = "needs a private display"]
+    fn the_accounts_pane_reads_again_when_the_accounts_change() {
+        private_display();
+        let bus = PrivateBus::start();
+        let fake = Fake::default();
+        let account = |id: &str, email: &str| {
+            let mut account = model::preset("google", email).unwrap();
+            account.id = id.to_owned();
+            account
+        };
+        *fake.accounts.lock().unwrap() = vec![account("one", "ada@gmail.com")];
+        let (server, client) = glib::MainContext::default().block_on(async {
+            let server = bus
+                .connect()
+                .name("org.autark.Accounts1")
+                .serve_at("/org/autark/Accounts1", fake.clone())
+                .build()
+                .await
+                .expect("the fake service");
+            let client = bus.connect().build().await.expect("the client");
+            (server, client)
+        });
+
+        gtk::init().expect("a private display");
+        let pane = build_on(Some(client));
+        // It reads once it listens, so nothing changed between the two is missed.
+        until("the first read", || fake.lists.load(Ordering::SeqCst) == 1);
+        let holder = gtk::Window::new();
+        holder.set_child(Some(&pane));
+        holder.present();
+        let listed = |text: &str| words(&holder).contains(text);
+        until("the list", || listed("ada@gmail.com"));
+        spin();
+
+        fake.accounts
+            .lock()
+            .unwrap()
+            .push(account("two", "grace@gmail.com"));
+        assert!(!listed("grace@gmail.com"));
+        glib::MainContext::default().block_on(async {
+            let served = server
+                .object_server()
+                .interface::<_, Fake>("/org/autark/Accounts1")
+                .await
+                .expect("the fake");
+            Fake::accounts_changed(served.signal_emitter())
+                .await
+                .expect("the signal");
+        });
+        until("the new account", || listed("grace@gmail.com"));
+        holder.close();
+    }
+
+    /// The pane against a fake accounts service and keyring on a bus of its own: it lists, adds, and asks before it
+    /// removes.
+    #[test]
+    #[ignore = "needs a private display"]
+    fn the_accounts_pane_lists_adds_and_asks_before_removing() {
+        private_display();
         let bus = PrivateBus::start();
         let fake = Fake::default();
         let long =
@@ -1383,7 +1478,7 @@ mod tests {
             (server, client)
         });
 
-        gtk::init().expect("a Broadway display (gtk4-broadwayd, BROADWAY_DISPLAY)");
+        gtk::init().expect("a private display");
         crate::load_css();
         let pane = build_on(Some(client));
         let holder = gtk::Window::new();

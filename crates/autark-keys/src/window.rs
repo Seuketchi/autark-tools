@@ -119,6 +119,7 @@ pub fn build(app: &gtk::Application) -> gtk::ApplicationWindow {
         .build();
     window.add_css_class("keys");
     autark_common::app::adopt(&window);
+    window.add_css_class("app-pane");
     let top = autark_common::app::Header::new("Keyboard shortcuts")
         .class("top")
         .install(&window);
@@ -200,6 +201,8 @@ pub fn build(app: &gtk::Application) -> gtk::ApplicationWindow {
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("app-content");
+    content.add_css_class("app-sheet");
+    content.set_overflow(gtk::Overflow::Hidden);
     content.append(&search);
     content.append(&scroller);
     content.append(&foot);
@@ -249,5 +252,32 @@ mod tests {
         assert_ne!(text, unavailable(ErrorKind::NotFound));
         assert!(text.contains("read"), "{text}");
         assert!(!text.contains('/'), "no path: {text}");
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Keys.PaneTest", include_str!("keys.css"));
+        let window = build(&app);
+        window.present();
+        check::spin();
+        let palette = autark_common::theme::look().palette.clone();
+        let header = check::find(&window, "app-header");
+        check::pane(
+            &window,
+            &[&check::find(&window, "list"), &check::find(&window, "foot")],
+            &[&header],
+            &palette.surface,
+        );
+        let seen = check::inks(&window);
+        assert!(seen.contains(&"Keyboard shortcuts".to_owned()), "{seen:?}");
     }
 }

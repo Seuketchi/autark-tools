@@ -881,14 +881,14 @@ window.notes.frost .find .count {
   color: @text3;
 }
 
-/* Quick switcher: a panel on the bar panels' glass */
+/* Quick switcher: a panel over the sheet, inside the window, where the compositor has nothing to blur: a solid fill */
 
 window.notes.frost .switcher {
   margin-top: 90px;
   padding: var(--space-3);
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
-  background-color: @glass;
+  background-color: @ground;
   box-shadow: var(--shadow-panel);
 }
 
@@ -903,13 +903,19 @@ window.notes.frost .switcher button.result {
   background: none;
 }
 
-window.notes.frost .switcher button.result.selected {
-  background-color: @card_on_glass;
-}
-
 window.notes.frost .switcher .folder-name {
   font-size: 12px;
-  color: @text3;
+  color: @text2;
+}
+
+/* The picked row is filled with the accent, as the current row is in the window's lists. */
+window.notes.frost .switcher button.result.selected {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.frost .switcher button.result.selected .folder-name {
+  color: @on_accent;
 }
 
 /* A single file opened on its own (`autark-notes <file>`) */
@@ -981,4 +987,51 @@ window.notes.frost .md-table label.th {
 window.notes.frost .md-table separator.md-rule {
   min-height: 1px;
   background-color: alpha(@text, 0.2);
+}
+
+/* One pane: the folders and the two headers on the window's glass; the list and the note meet as one sheet under the
+   headers. What stays on the glass is written and drawn in the main ink, or on the accent where picked. */
+
+window.notes.frost.app-pane .main,
+window.notes.frost.app-pane .list-pane {
+  background: none;
+  box-shadow: none;
+}
+
+window.notes.frost.app-pane .app-sheet {
+  margin: 0 0 var(--space-2);
+  border-radius: var(--radius-sheet) 0 0 var(--radius-sheet);
+}
+
+window.notes.frost.app-pane .list-pane .app-sheet {
+  box-shadow: inset -1px 0 alpha(@text, 0.08);
+}
+
+window.notes.frost.app-pane .main .app-sheet {
+  margin-right: var(--space-2);
+  border-radius: 0 var(--radius-sheet) var(--radius-sheet) 0;
+}
+
+/* A single file's window has the one sheet, under its one header. */
+window.notes.file.frost.app-pane .main .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+  border-radius: var(--radius-sheet);
+}
+
+window.notes.frost.app-pane .sidebar .heading,
+window.notes.frost.app-pane .sidebar > scrolledwindow .heading:first-child,
+window.notes.frost.app-pane button.folder:not(.current) image,
+window.notes.frost.app-pane button.folder:not(.current) .count,
+window.notes.frost.app-pane .toolbar .path {
+  color: @text;
+}
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.notes.frost button.folder.current:focus-visible,
+window.notes.frost button.note.current:focus-visible,
+window.notes.frost button.tag.current:focus-visible,
+window.notes.frost .switcher button.result.selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
 }

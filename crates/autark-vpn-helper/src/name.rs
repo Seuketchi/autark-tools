@@ -1,5 +1,5 @@
-//! A profile's name: its folder's under `~/.config/openvpn`, and the end of its tunnel's, `vpn-<name>`. Kept to what
-//! autark-vpn.sh takes, so the two agree on which profiles there are.
+//! A profile's name: its folder's under `~/.config/openvpn` or `~/.config/wireguard` (never both), and the end of its
+//! tunnel's, `vpn-<name>`. Kept to what autark-vpn.sh takes, so the two agree on which profiles there are.
 
 /// Says why `name` can't be a profile's name, if it can't.
 pub fn check(name: &str) -> Result<(), String> {

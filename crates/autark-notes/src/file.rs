@@ -46,6 +46,7 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
     window.add_css_class("notes");
     window.add_css_class("file");
     autark_common::app::adopt(&window);
+    window.add_css_class("app-pane");
     window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
     let buffer = gtk::TextBuffer::new(None);
@@ -106,8 +107,12 @@ pub fn open(app: &gtk::Application, path: &Path) -> Option<gtk::ApplicationWindo
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.add_css_class("main");
     content.append(&gtk::WindowHandle::builder().child(&bar).build());
-    content.append(&revealer);
-    content.append(&scroller);
+    let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sheet.add_css_class("app-sheet");
+    sheet.set_overflow(gtk::Overflow::Hidden);
+    sheet.append(&revealer);
+    sheet.append(&scroller);
+    content.append(&sheet);
     window.set_child(Some(&content));
 
     let file = Rc::new(File {

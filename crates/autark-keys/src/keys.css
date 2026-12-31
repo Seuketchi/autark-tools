@@ -103,3 +103,9 @@ window.keys.frost .cap {
 .foot button {
   min-height: 0;
 }
+
+/* One pane: the header on the window's glass, the shortcuts on the sheet under it. */
+
+window.keys.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}

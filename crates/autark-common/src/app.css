@@ -4,9 +4,12 @@
    Linen gets app-linen.css instead, and the level bars, the same in both, are in levelbar.css. Only app processes load
    it, so the unscoped rules below (tooltip, popover, window.dialog.alert) never reach the shell. Colours are tokens,
    lengths var(); the one exception is `.app-hud`,
-   the Island's black material with white on it in both modes. The knob of a switch or slider is white in both modes
-   as in Control Center, and the "now" tag is black on orange as in the Island: those are the `white` and `black`
-   keywords.
+   the Island's black material with white on it in both modes. The knob of a slider, and of a switch that is off, is
+   white in both modes as in Control Center, and the "now" tag is black on orange as in the Island: those are the
+   `white` and `black` keywords.
+
+   .app-pane and .app-sheet are opt-in: a window without them looks as before. A child of a sheet that paints its own
+   fill covers the sheet's corners unless the sheet clips it (`set_overflow(gtk::Overflow::Hidden)`).
 
    Classes:
      window.autark-app   an app window or dialog (`app::adopt` adds it): rounded corners, clear background
@@ -25,6 +28,7 @@
      button              a control-filled button, no border
      .primary            on a button: accent fill
      .destructive        on a button: danger text
+     .destructive-action on the button that confirms a destructive act: danger fill
      .flat               on a button: no fill until hovered
      .app-segmented      a row of linked toggle buttons, the checked one raised
      .app-card           a card on the window: surface, hairline, card radius
@@ -32,14 +36,16 @@
      .app-row            a row in a group
      .app-list           a list whose selected row is filled with the accent
      scale               a slider: track groove, accent fill, white round knob
-     switch              accent when on, white knob in both modes
+     switch              accent when on, ringed on and off; its knob white when off, the accent's text colour when on
      spinbutton          a number field with steppers
      .app-stepper        the same look for a hand-built stepper
-     popover             a popover or menu, on the app glass
+     popover             a popover or menu, on the menu glass
      tooltip             a glass capsule, as the dock's
      window.dialog.alert an alert, as a panel
      window.dialog.message the same, as GTK 4.22 names it
      .app-empty          an empty state: icon, caption and a primary button
+     .app-pane           on an adopted window that is one pane of glass: its header and sidebar have no fill of their own
+     .app-sheet          the solid sheet laid in such a pane, for its content
      .app-hud            media controls over pictures and video: the Island's black, white glyphs */
 
 /* Window */
@@ -68,6 +74,34 @@ window.dialog.message.csd {
 
 .app-content {
   background-color: @ground;
+}
+
+/* One pane: the window is the glass, the content a sheet on it. Words on glass are the main ink, never a grey. */
+
+window.autark-app.app-pane {
+  background-color: @glass_window;
+}
+
+window.autark-app.app-pane .app-header.app-header,
+window.autark-app.app-pane .app-sidebar {
+  background: none;
+  border: none;
+  box-shadow: none;
+}
+
+window.autark-app.app-pane .app-header .app-subtitle,
+window.autark-app.app-pane .app-sidebar .app-section,
+window.autark-app.app-pane .app-sidebar .app-subtitle,
+popover .app-section,
+popover .app-subtitle,
+popover.menu accelerator {
+  color: @text;
+}
+
+window.autark-app .app-sheet {
+  margin: var(--space-2);
+  border-radius: var(--radius-sheet);
+  background-color: @surface;
 }
 
 /* Header */
@@ -235,7 +269,7 @@ dropdown popover listview row {
 
 dropdown popover listview row:hover,
 dropdown popover listview row:selected {
-  background-color: @card_on_glass;
+  background-color: @control_hover;
 }
 
 /* Search */
@@ -314,10 +348,31 @@ popover button.primary:hover {
   filter: brightness(1.06);
 }
 
+/* The keyboard on an accent fill, where the accent ring would not show: an inset one in the ink that reads there. */
+window.autark-app button.primary:focus-visible,
+window.autark-app button.suggested-action:focus-visible,
+popover button.primary:focus-visible,
+window.dialog.alert .dialog-action-area button.suggested-action:focus-visible,
+window.dialog.message .dialog-action-area button.suggested-action:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
 window.autark-app button.destructive,
-window.autark-app button.destructive-action,
 popover button.destructive {
   color: @danger;
+}
+
+/* Only the button that confirms a destructive act. */
+window.autark-app button.destructive-action {
+  background-color: @danger;
+  color: @on_danger;
+  font-weight: 600;
+}
+
+window.autark-app button.destructive-action:hover {
+  background-color: @danger;
+  filter: brightness(1.06);
 }
 
 window.autark-app button.flat,
@@ -437,7 +492,10 @@ popover switch {
   border-radius: var(--radius-capsule);
   background-color: @track;
   background-image: none;
-  box-shadow: none;
+  /* The ring is there on and off: without it the track and the knob are under 3:1 on the sheet. The knob sits inside
+     it, so it never covers it. */
+  box-shadow: inset 0 0 0 1px @text2;
+  padding: 2px;
   outline-color: alpha(@accent, 0.4);
 }
 
@@ -453,11 +511,20 @@ popover switch image {
 
 window.autark-app switch slider,
 popover switch slider {
+  min-width: 20px;
+  min-height: 20px;
+  margin: 0;
   border: none;
   border-radius: var(--radius-capsule);
   background-color: white;
   background-image: none;
-  box-shadow: 0 1px 3px alpha(@shadow, 0.3);
+  box-shadow: 0 0 0 1px @text2;
+}
+
+window.autark-app switch:checked slider,
+popover switch:checked slider {
+  background-color: @on_accent;
+  box-shadow: none;
 }
 
 /* Steppers */
@@ -495,14 +562,14 @@ window.autark-app .app-stepper > button:hover {
   background-color: @control_hover;
 }
 
-/* Popovers and menus: the app glass, which reads with nothing blurred behind it */
+/* Popovers and menus: the menu glass, nearly solid until window_blur says it is blurred */
 
 popover > contents,
 popover.menu > contents {
   padding: var(--space-3);
   border: 1px solid @glass_line;
   border-radius: var(--radius-panel);
-  background-color: @glass_app;
+  background-color: @glass_menu;
   box-shadow: var(--shadow-panel);
   color: @text;
 }
@@ -522,7 +589,7 @@ popover.menu modelbutton {
 }
 
 popover.menu modelbutton:hover {
-  background-color: @card_on_glass;
+  background-color: @control_hover;
 }
 
 popover.menu separator {
@@ -585,7 +652,7 @@ window.dialog.message .dialog-action-area button {
   padding: 0 var(--space-3);
   border: none;
   border-radius: var(--radius-control);
-  background-color: @control;
+  background-color: @track;
   background-image: none;
   box-shadow: none;
   color: @text;
@@ -593,7 +660,7 @@ window.dialog.message .dialog-action-area button {
 
 window.dialog.alert .dialog-action-area button:hover,
 window.dialog.message .dialog-action-area button:hover {
-  background-color: @control_hover;
+  background-color: mix(@track, @text, 0.1);
 }
 
 window.dialog.alert .dialog-action-area button.suggested-action,
@@ -604,7 +671,16 @@ window.dialog.message .dialog-action-area button.suggested-action {
 
 window.dialog.alert .dialog-action-area button.destructive-action,
 window.dialog.message .dialog-action-area button.destructive-action {
-  color: @danger;
+  background-color: @danger;
+  color: @on_danger;
+}
+
+/* The keyboard on the red: the green ring would not show there, so an inset one, as on the green button. */
+window.autark-app button.destructive-action:focus-visible,
+window.dialog.alert .dialog-action-area button.destructive-action:focus-visible,
+window.dialog.message .dialog-action-area button.destructive-action:focus-visible {
+  outline: 2px solid @on_danger;
+  outline-offset: -4px;
 }
 
 /* Empty state */

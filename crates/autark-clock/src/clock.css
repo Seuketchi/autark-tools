@@ -246,6 +246,11 @@ window.clock.frost button.day:checked {
   color: @on_accent;
 }
 
+window.clock.frost button.day:checked:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
 window.clock.frost entry.field {
   min-height: 28px;
   padding: 0 var(--space-3);
@@ -285,4 +290,10 @@ window.clock.frost spinbutton.digits > button {
 
 window.clock.frost spinbutton.digits > button:hover {
   background-color: @control_hover;
+}
+
+/* One pane: the header on the window's glass, the pages on the sheet under it. */
+
+window.clock.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
 }

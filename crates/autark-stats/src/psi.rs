@@ -287,6 +287,11 @@ impl Kernel {
         })
     }
 
+    /// The file read.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn has_triggers(&self) -> bool {
         !self.triggers.is_empty()
     }

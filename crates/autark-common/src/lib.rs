@@ -13,12 +13,15 @@ pub mod config;
 pub mod desktop;
 pub mod files;
 pub mod frames;
+#[cfg(feature = "launch")]
+pub mod graphics;
 pub mod hours;
 #[cfg(feature = "launch")]
 pub mod launch;
 pub mod motion;
 #[cfg(feature = "outside")]
 pub mod outside;
+pub mod paste;
 pub mod shortcuts;
 #[cfg(feature = "style")]
 pub mod slider;

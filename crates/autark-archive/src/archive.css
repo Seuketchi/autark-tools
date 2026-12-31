@@ -130,3 +130,16 @@ button.plain:disabled {
 .status.error {
   color: @danger;
 }
+
+/* One pane: the header on the window's glass, the listing on the sheet under it. */
+
+window.archive.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
+}
+
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.archive.frost listview.contents > row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}

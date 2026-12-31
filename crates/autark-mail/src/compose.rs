@@ -209,6 +209,7 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
         .build();
     window.add_css_class("compose");
     app::adopt(&window);
+    window.add_css_class("app-pane");
     // Frost's small header with the dots; Linen keeps GTK's title bar.
     if theme::look().theme.design == Design::Frost {
         Header::new("New message")
@@ -222,10 +223,15 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let from = gtk::DropDown::from_strings(&refs);
-    let account = accounts
-        .iter()
-        .position(|account| account.email.eq_ignore_ascii_case(&draft.from))
-        .unwrap_or(draft.account.min(accounts.len() - 1));
+    // The account asked for while it is at the draft's address (two can share one), else the first that is. A kept
+    // draft only knows the address.
+    let at_address = |account: &Account| account.email.eq_ignore_ascii_case(&draft.from);
+    let account = match accounts.get(draft.account) {
+        Some(asked) if at_address(asked) => draft.account,
+        _ => {
+            (accounts.iter().position(at_address)).unwrap_or(draft.account.min(accounts.len() - 1))
+        }
+    };
     from.set_selected(account as u32);
     let to = gtk::Entry::builder().text(&draft.to).build();
     let cc = gtk::Entry::builder().text(&draft.cc).build();
@@ -284,7 +290,11 @@ pub fn open(mail: &Rc<Mail>, mut draft: Draft) {
     form.append(&files);
     form.append(&error);
     form.append(&bottom);
-    window.set_child(Some(&form));
+    let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sheet.add_css_class("app-sheet");
+    sheet.set_overflow(gtk::Overflow::Hidden);
+    sheet.append(&form);
+    window.set_child(Some(&sheet));
 
     let me = Rc::new(Compose {
         id: draft.id.clone(),

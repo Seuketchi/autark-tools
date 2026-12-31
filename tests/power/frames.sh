@@ -1,8 +1,8 @@
 #!/bin/sh
 # How smoothly the Island and the Control Center move, measured headless on the look harness's private desktop
 # (tests/look/session.sh): its own session bus, HOME and XDG_RUNTIME_DIR, and a headless Wayfire at the laptop's 144 Hz
-# with the Frost blur and animate settings of the Autark repo's config/wayfire/wayfire.ini. It never touches the live
-# session, and its teardown ends every process of the session.
+# with the Frost blur of data/wayfire/blur.ini and the animate settings of the Autark repo's wayfire.ini. It never touches
+# the live session, and its teardown ends every process of the session.
 #
 #   tests/power/frames.sh [--bin DIR] [--fakes DIR] [--refresh MHZ] [--blur-rule RULE] [--no-blur] [--out DIR] [WHAT]
 #
@@ -11,7 +11,8 @@
 #            one page over org.autark.Island1.Open, switched to another and closed (page-open, page-switch, page-close)
 #   cc       the Control Center opened and closed three times from its button in the bar
 # --refresh is the output's refresh rate in mHz (default 144000), --blur-rule replaces [blur] blur_by_default (to try
-# a rule before it goes into wayfire.ini), --no-blur leaves the blur plugin out, --out keeps the logs there.
+# a rule before it goes into wayfire.ini; the default is data/wayfire/blur.ini's), --no-blur leaves the blur plugin out,
+# --out keeps the logs there.
 #
 # Build first:  cargo build --release -p autark-bar --example fake_agents --example fake_mpris
 # It prints a line per kind of move, from frames.py: the moves, frames per move, frames per second, late frames (a gap
@@ -27,7 +28,8 @@ ROOT=$(cd "$HERE/../.." && pwd)
 BIN=$ROOT/target/release
 FAKES=$ROOT/target/release/examples
 REFRESH=144000
-RULE='(type is "panel") | (type is "overlay") | (app_id is "org.autark.Settings")'
+RULE=$(sed -n 's/^blur_by_default *= *//p' "$ROOT/data/wayfire/blur.ini")
+[ -n "$RULE" ] || { echo "frames.sh: no blur_by_default in data/wayfire/blur.ini" >&2; exit 2; }
 BLUR=1
 OUT=
 while [ $# -gt 1 ]; do
@@ -42,7 +44,7 @@ while [ $# -gt 1 ]; do
   esac
 done
 WHAT=${1:-all}
-case $WHAT in island | cc | all) ;; *) sed -n '2,23p' "$0" >&2; exit 2 ;; esac
+case $WHAT in island | cc | all) ;; *) sed -n '2,24p' "$0" >&2; exit 2 ;; esac
 for f in "$BIN/autark-bar" "$FAKES/fake_agents" "$FAKES/fake_mpris"; do
   [ -x "$f" ] || { echo "missing $f (build it first)" >&2; exit 2; }
 done
@@ -64,7 +66,7 @@ finish() {
 trap 'finish' EXIT
 trap 'exit 130' INT TERM
 
-# The Autark repo's Frost [blur] and [animate], on a 1920x1080 output at the laptop's rate.
+# Autark's Frost [blur] (data/wayfire/blur.ini) and the Autark repo's [animate], on a 1920x1080 output at the laptop's rate.
 INI=$(mktemp /tmp/frames-wayfire.XXXXXX)
 plugins="place ipc ipc-rules stipc animate session-lock foreign-toplevel"
 [ "$BLUR" = 0 ] || plugins="$plugins blur"

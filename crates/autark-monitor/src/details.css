@@ -1,0 +1,75 @@
+/* Details, in the sheet's place. */
+
+window.activity .details-head {
+  padding: 16px 20px 0;
+}
+
+.details-name {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+window.activity .details-busy {
+  font-size: 12px;
+  font-weight: 600;
+  color: mix(@warning, @text, 0.35);
+}
+
+window.activity .details-gone {
+  padding: 24px 20px;
+  color: @text2;
+}
+
+window.activity .details-facts {
+  padding: 20px 20px 0;
+}
+
+window.activity .details-key {
+  color: @text2;
+}
+
+window.activity .details-history {
+  padding: 20px 20px 16px;
+}
+
+.details-section,
+.details-now {
+  font-weight: 700;
+}
+
+.details-scale label {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.activity .details-columns {
+  min-height: 28px;
+  padding: 0 20px;
+  border-top: 1px solid alpha(@text, 0.08);
+  border-bottom: 1px solid alpha(@text, 0.08);
+}
+
+window.activity .details-columns label,
+window.activity .details-columns image {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.activity .details-columns .sorted label,
+window.activity .details-columns .sorted image {
+  font-weight: 600;
+  color: @text;
+}
+
+window.activity .details-row {
+  min-height: 28px;
+  padding: 0 20px;
+}
+
+window.activity:not(.frost) .details button.primary {
+  min-height: 28px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background-color: @accent;
+  color: @on_accent;
+}

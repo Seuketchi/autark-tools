@@ -149,7 +149,9 @@ pub fn parse_scope_name(unit: &str) -> Option<ScopeName> {
 
 // ---- Starting an app in its scope ----
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -159,6 +161,8 @@ use std::time::Duration;
 use async_io::Timer;
 use futures_lite::{FutureExt, StreamExt};
 use zbus::{OwnedObjectPath, Variant as Value};
+
+use crate::graphics;
 
 /// The gate: `org.autark.NetPolicy1` on the system bus, at `/org/autark/NetPolicy1` (M6-03, the firewall).
 ///
@@ -507,13 +511,18 @@ pub async fn launch_on(
 
 /// Whether the program is a file the app will find: a path from its folder, or a name on its `PATH`.
 fn has_program(request: &Request) -> bool {
-    let Some(program) = request.argv.first() else {
-        return false;
-    };
+    locate(request, Metadata::is_file).is_some()
+}
+
+/// Where the app will find the program, as `sh` would write it: the path it was asked for by, or the first file of that
+/// name on the app's `PATH` that `accept` takes. Relative paths are from the app's folder.
+fn locate(request: &Request, accept: impl Fn(&Metadata) -> bool) -> Option<PathBuf> {
+    let program = request.argv.first()?;
     let path = std::path::Path::new(program);
+    let base = request.cwd.clone().unwrap_or_else(|| ".".into());
+    let is_it = |found: &PathBuf| base.join(found).metadata().is_ok_and(|file| accept(&file));
     if path.components().count() > 1 || program.as_encoded_bytes().contains(&b'/') {
-        let base = request.cwd.clone().unwrap_or_else(|| ".".into());
-        return base.join(path).is_file();
+        return Some(path.to_path_buf()).filter(is_it);
     }
     // `sh` falls back to its own default PATH when the app's environment has none.
     let dirs = match &request.env {
@@ -524,7 +533,9 @@ fn has_program(request: &Request) -> bool {
             .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
         None => std::env::var_os("PATH").unwrap_or_default(),
     };
-    std::env::split_paths(&dirs).any(|dir| dir.join(path).is_file())
+    std::env::split_paths(&dirs)
+        .map(|dir| dir.join(path))
+        .find(is_it)
 }
 
 /// A child that waits to be told to run. It is killed when dropped before [`Stopped::resume`].
@@ -537,17 +548,44 @@ struct Stopped {
 }
 
 /// What the held `sh` runs: wait for `run` on its input, which is the pipe, and exec the program with the input the
-/// app is meant to have. `--` for a program whose name starts with `-`.
-const HOLD: &str = "read go && [ \"$go\" = run ] || exit 1; exec -- \"$0\" \"$@\" </dev/null";
+/// app is meant to have. No `--` after `exec`: dash has none, so the program is given as [`exec_word`] writes it.
+const HOLD: &str = "read go && [ \"$go\" = run ] || exit 1; exec \"$0\" \"$@\" </dev/null";
+
+/// The program as the held `sh` is to be given it. `exec` in bash and busybox reads a word that starts with `-` as an
+/// option, and dash has no `--` to end them, so such a program is given as a path that does not start with one.
+fn exec_word(request: &Request) -> OsString {
+    let program = request.argv.first().cloned().unwrap_or_default();
+    if !program.as_encoded_bytes().starts_with(b"-") {
+        return program;
+    }
+    let runs = |file: &Metadata| file.is_file() && file.permissions().mode() & 0o111 != 0;
+    // One that cannot be executed is still the file meant, and fails as itself: `./` and the bare name is another file.
+    let found = locate(request, runs)
+        .or_else(|| locate(request, Metadata::is_file))
+        .map_or(program, PathBuf::into_os_string);
+    if !found.as_encoded_bytes().starts_with(b"-") {
+        return found;
+    }
+    let mut here = OsString::from("./");
+    here.push(found);
+    here
+}
 
 impl Stopped {
     fn spawn(request: &Request) -> Result<Self, Error> {
+        Self::spawn_in(&["sh".as_ref()], request)
+    }
+
+    /// As [`Stopped::spawn`], with the `sh` named: `shell` is its program and any words before `-c`.
+    fn spawn_in(shell: &[&OsStr], request: &Request) -> Result<Self, Error> {
         let (reader, writer) = std::io::pipe().map_err(Error::Spawn)?;
-        let mut command = Command::new("sh");
+        let mut command = Command::new(shell[0]);
         command
+            .args(&shell[1..])
             .arg("-c")
             .arg(HOLD)
-            .args(&request.argv)
+            .arg(exec_word(request))
+            .args(request.argv.iter().skip(1))
             .stdin(Stdio::from(reader))
             .process_group(0);
         if let Some(env) = &request.env {
@@ -890,17 +928,30 @@ pub enum Started {
 }
 
 /// Starts `app` with `uris` in its own scope, as [`launch`] does, with the environment of `context` (the startup
-/// notification, the activation token) when there is one. Entries that cannot be scoped are started by GIO (see
-/// [`Entry::unscoped_reason`]).
+/// notification, the activation token) when there is one, and on the graphics card unless the owner turned it off
+/// (see [`graphics`]). Entries that cannot be scoped are started by GIO (see [`Entry::unscoped_reason`]).
 pub async fn launch_app(
+    app: &gio::AppInfo,
+    uris: &[&str],
+    context: Option<&gio::AppLaunchContext>,
+) -> Result<Started, Error> {
+    launch_app_on(None, app, uris, context).await
+}
+
+/// [`launch_app`] on `buses`, or on the connections this process keeps.
+async fn launch_app_on(
+    buses: Option<&Buses>,
     app: &gio::AppInfo,
     uris: &[&str],
     context: Option<&gio::AppLaunchContext>,
 ) -> Result<Started, Error> {
     use gio::prelude::{AppInfoExt, AppLaunchContextExt};
     let entry = Entry::from_app_info(app);
+    let card = graphics::on_card(&entry.id);
     if let Some(reason) = entry.unscoped_reason() {
-        app.launch_uris(uris, context).map_err(Error::Gio)?;
+        let context = context.cloned().unwrap_or_else(gio::AppLaunchContext::new);
+        graphics::with_context(&context, card, || app.launch_uris(uris, Some(&context)))
+            .map_err(Error::Gio)?;
         return Ok(Started::Unscoped(reason));
     }
     // Asking for the startup id is what makes the compositor's activation token appear in the context's environment. GIO
@@ -919,8 +970,11 @@ pub async fn launch_app(
     let uris: Vec<String> = uris.iter().map(|uri| uri.to_string()).collect();
     let started = async {
         let mut launched = Vec::new();
-        for request in entry.requests(&uris, env)? {
-            launched.push(launch(&request).await?);
+        for request in requests_on(&entry, &uris, env, card)? {
+            launched.push(match buses {
+                Some(buses) => launch_on(buses, &request, &Options::default()).await?,
+                None => launch(&request).await?,
+            });
         }
         Ok(Started::Scoped(launched))
     }
@@ -932,6 +986,20 @@ pub async fn launch_app(
         context.launch_failed(id);
     }
     started
+}
+
+/// The entry's requests, each to start on the graphics card or off it (see [`graphics`]).
+fn requests_on(
+    entry: &Entry,
+    uris: &[String],
+    env: Option<Vec<(OsString, OsString)>>,
+    card: bool,
+) -> Result<Vec<Request>, Error> {
+    let mut requests = entry.requests(uris, env)?;
+    for request in &mut requests {
+        graphics::prepare(request, card);
+    }
+    Ok(requests)
 }
 
 /// The app that opens `uri`: the default for its content type if it is a file, else for its scheme.
@@ -1004,11 +1072,23 @@ pub fn open_uri_later(
     });
 }
 
+/// [`Request::program`] for a program started by its name, on the graphics card or off it as that app's switch says.
+pub fn named_program<I, S>(argv: I) -> Request
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut request = Request::program(argv);
+    let name = request.app.clone();
+    graphics::prepare_named(&mut request, &name);
+    request
+}
+
 /// For a GTK tool's click handler: runs `argv` (a program on the `PATH` and its arguments) in a scope of its own, from the
 /// main loop, and prints a failure as `<who>: starting <program>: ...`. For the tools' own companions (Settings, Notes,
 /// Files) that are started by name with arguments, as no desktop entry takes those.
 pub fn run_later(who: &'static str, argv: &[&str]) {
-    let request = Request::program(argv);
+    let request = named_program(argv);
     glib::spawn_future_local(async move {
         if let Err(err) = launch(&request).await {
             eprintln!("{who}: starting {}: {err}", request.app);
@@ -1638,6 +1718,134 @@ mod tests {
         assert!(appears(&rig.mark));
     }
 
+    /// The `sh`s to try the held command with, each as its program and the words before `-c`: this system's `sh`, and
+    /// dash's and busybox's where they are installed.
+    fn shells() -> Vec<Vec<OsString>> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let found = |name: &str| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|program| program.is_file())
+                .map(PathBuf::into_os_string)
+        };
+        let mut shells = vec![vec![OsString::from("sh")]];
+        shells.extend(found("dash").map(|dash| vec![dash]));
+        shells.extend(found("busybox").map(|busybox| vec![busybox, "sh".into()]));
+        shells
+    }
+
+    /// Runs programs, some with names that start with `-`, through the held command in `shell`, with `env` added, and
+    /// checks that each gets its arguments as they are and `/dev/null` to read.
+    fn runs_programs_unchanged(name: &str, shell: &[OsString], env: &[(&str, &Path)]) {
+        let rig = futures_lite::future::block_on(rig(name, None, "done", false));
+        let shell: Vec<&OsStr> = shell.iter().map(OsString::as_os_str).collect();
+        let args = ["-n", "--", "-c", "a b", "$HOME", "'q' \"r\"", "*", ""];
+        // (the program as asked for, where its file is, the app's PATH)
+        for (program, file, path) in [
+            ("plain", "bin/plain", "bin"),
+            ("-weird", "bin/-weird", "bin"),
+            ("--", "bin/--", "bin"),
+            ("-rel/prog", "-rel/prog", ""),
+            ("-here", "-here", ""),
+        ] {
+            let file = rig.dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let _ = std::fs::remove_file(&rig.mark);
+            std::fs::write(
+                &file,
+                "#!/bin/sh\n{ printf '%s\\n' \"$@\"; [ /dev/stdin -ef /dev/null ] && echo null; } > ran.tmp && /bin/mv ran.tmp ran\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            // An empty entry in PATH is the app's folder.
+            let path = if path.is_empty() {
+                ":/usr/bin:/bin".to_string()
+            } else {
+                format!("{}:/usr/bin:/bin", rig.dir.join(path).display())
+            };
+            let mut vars: Vec<(OsString, OsString)> = vec![("PATH".into(), path.into())];
+            vars.extend(env.iter().map(|(k, v)| (k.into(), v.into())));
+            let request = Request {
+                app: "test".into(),
+                argv: std::iter::once(program)
+                    .chain(args)
+                    .map(OsString::from)
+                    .collect(),
+                env: Some(vars),
+                cwd: Some(rig.dir.clone()),
+            };
+            Stopped::spawn_in(&shell, &request)
+                .unwrap()
+                .resume()
+                .unwrap();
+            assert!(appears(&rig.mark), "{shell:?}: {program} never ran");
+            assert_eq!(
+                std::fs::read_to_string(&rig.mark).unwrap(),
+                format!("{}\nnull\n", args.join("\n")),
+                "{shell:?}: {program}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_sh_here_runs_a_program_with_its_arguments_unchanged() {
+        for (n, shell) in shells().iter().enumerate() {
+            runs_programs_unchanged(&format!("sh{n}"), shell, &[]);
+        }
+    }
+
+    /// dash has no `--` for `exec`, and bash and busybox read a word starting with `-` as an option of it. So the held
+    /// command must give `exec` no such word. This needs no dash: bash reads `BASH_ENV` first, and its `exec` there
+    /// refuses one.
+    #[test]
+    fn the_held_command_gives_exec_no_word_that_starts_with_a_dash() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("launch-strict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let strict = dir.join("strict-exec");
+        std::fs::write(
+            &strict,
+            "exec() { case $1 in -*) echo \"exec: $1: not found\" >&2; exit 127 ;; esac; builtin exec \"$@\"; }\n",
+        )
+        .unwrap();
+        runs_programs_unchanged("strict", &["bash".into()], &[("BASH_ENV", &strict)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file of that name on the app's `PATH` is what runs, or fails to: never a `./-name` in the app's folder.
+    #[test]
+    fn a_dash_name_that_cannot_be_executed_does_not_run_the_apps_folders_file() {
+        let rig = futures_lite::future::block_on(rig("noexec", None, "done", false));
+        let bin = rig.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("-tool"), "#!/bin/sh\n").unwrap();
+        let planted = rig.dir.join("-tool");
+        std::fs::write(
+            &planted,
+            format!("#!/bin/sh\necho hi > '{}'\n", rig.mark.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &planted,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let mut request = writes_mark(&rig);
+        request.argv = vec!["-tool".into()];
+        request.env = Some(vec![(
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", bin.display()).into(),
+        )]);
+        request.cwd = Some(rig.dir.clone());
+        let mut stopped = Stopped::spawn(&request).unwrap();
+        std::io::Write::write_all(&mut stopped.gate.take().unwrap(), b"run\n").unwrap();
+        let status = stopped.child.as_mut().unwrap().wait().unwrap();
+        assert!(!rig.mark.exists(), "the file in the app's folder ran");
+        assert!(!status.success(), "{status}");
+    }
+
     #[test]
     fn a_program_is_looked_for_on_the_path_the_app_will_have() {
         let rig = futures_lite::future::block_on(rig("path", None, "done", false));
@@ -2077,6 +2285,109 @@ mod tests {
         assert!(entry.terminal && entry.dbus_activatable);
         assert_eq!(entry.exec, "/bin/sh -c true");
         assert_eq!(entry.path, Some(path));
+    }
+
+    #[test]
+    fn an_entrys_requests_start_on_the_card_or_off_it() {
+        let solid = entry("prime-run solidcraft %F");
+        let inherited = || Some(vec![("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into())]);
+        let offload = |request: &Request| {
+            let env = request.env.as_ref().expect("an environment of its own");
+            env.iter()
+                .any(|(name, _)| name == "__NV_PRIME_RENDER_OFFLOAD")
+        };
+        let off = requests_on(&solid, &[], inherited(), false).unwrap();
+        assert_eq!(off[0].argv, ["solidcraft"]);
+        assert!(!offload(&off[0]));
+        let on = requests_on(&solid, &[], None, true).unwrap();
+        assert_eq!(on[0].argv, ["prime-run", "solidcraft"]);
+        assert!(offload(&on[0]));
+    }
+
+    /// Runs the test `name` again in a process of its own, with a config and data folder that have two apps, `off`
+    /// switched off and `on` left alone, and a card that is ready. `None` in that process: the test goes on there.
+    fn with_two_switches(name: &str) -> Option<PathBuf> {
+        const CHILD: &str = "AUTARK_TEST_SWITCHES";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            return Some(dir.into());
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("switches-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |file: &str, text: String| {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "autark/graphics.toml",
+            "[apps]\n\"off.desktop\" = false\n".into(),
+        );
+        write("card/dev/nvidiactl", String::new());
+        write(
+            "card/usr/share/autark/nvidia/10_nvidia.json",
+            String::new(),
+        );
+        for app in ["off", "on"] {
+            let mark = dir.join(format!("{app}.env"));
+            write(
+                &format!("applications/{app}.desktop"),
+                format!(
+                    "[Desktop Entry]\nType=Application\nName={app}\nExec=sh -c \"env > {}\"\n",
+                    mark.display()
+                ),
+            );
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("launch::tests::{name}"), "--nocapture"])
+            .env(CHILD, &dir)
+            .env("XDG_CONFIG_HOME", &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env("AUTARK_TEST_CARD_ROOT", dir.join("card"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_dir_all(&dir);
+        None
+    }
+
+    const OFFLOAD: &str = "__NV_PRIME_RENDER_OFFLOAD";
+
+    #[test]
+    fn launch_app_starts_each_app_as_its_switch_says() {
+        use gio::prelude::Cast;
+        let Some(dir) = with_two_switches("launch_app_starts_each_app_as_its_switch_says") else {
+            return;
+        };
+        let rig = futures_lite::future::block_on(rig("switches", None, "done", false));
+        for (id, card) in [("off", false), ("on", true)] {
+            let file = dir.join(format!("applications/{id}.desktop"));
+            let app: gio::AppInfo = gio_unix::DesktopAppInfo::from_filename(&file)
+                .expect("an entry")
+                .upcast();
+            futures_lite::future::block_on(launch_app_on(Some(&rig.buses), &app, &[], None))
+                .expect("started");
+            let mark = dir.join(format!("{id}.env"));
+            assert!(appears(&mark), "{id} never ran");
+            std::thread::sleep(Duration::from_millis(100));
+            let env = std::fs::read_to_string(&mark).unwrap();
+            assert_eq!(env.contains(OFFLOAD), card, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_program_started_by_name_goes_by_that_apps_switch() {
+        let Some(_) = with_two_switches("a_program_started_by_name_goes_by_that_apps_switch") else {
+            return;
+        };
+        for (name, card) in [("off", Some(false)), ("on", Some(true)), ("nothing", None)] {
+            let request = named_program([name, "argument"]);
+            let found = request
+                .env
+                .map(|env| env.iter().any(|(set, _)| set == OFFLOAD));
+            assert_eq!(found, card, "{name}");
+        }
     }
 
     #[test]

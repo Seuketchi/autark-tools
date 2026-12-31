@@ -13,6 +13,7 @@ use autark_pim::imap::{self, Folder, Imap, Summary};
 use autark_pim::mime::{self, Message, Outgoing};
 use autark_pim::smtp::{self, Login};
 use autark_pim::tls::{self, Io};
+use zbus::export::ordered_stream::OrderedStreamExt;
 
 use crate::logic;
 
@@ -324,21 +325,23 @@ fn page_in<S: Io>(
     Ok(logic::Page { summaries, more })
 }
 
-/// Signs in to Google in the browser (the one OAuth provider with mail here) and adds the account; returns when
-/// that is done, which waits for the person, so callers run it off the main thread.
-pub fn add_account() -> Result<(), String> {
-    async_io::block_on(async {
-        let connection = zbus::Connection::session()
-            .await
-            .map_err(|err| format!("the session bus: {err}"))?;
+/// Calls `changed` each time the accounts service says its accounts changed: one added in Settings shows here.
+pub async fn follow_accounts(mut changed: impl FnMut()) {
+    let listen = async {
+        let connection = zbus::Connection::session().await?;
         AccountsProxy::new(&connection)
+            .await?
+            .receive_accounts_changed()
             .await
-            .map_err(|err| format!("the accounts service: {err}"))?
-            .add_oauth("google")
-            .await
-            .map(|_| ())
-            .map_err(|err| format!("the accounts service: {err}"))
-    })
+    };
+    match listen.await {
+        Ok(mut changes) => {
+            while changes.next().await.is_some() {
+                changed();
+            }
+        }
+        Err(err) => eprintln!("mail: not following the accounts: {err}"),
+    }
 }
 
 /// Asks the accounts service to unlock the keyring (its own prompt asks for the password); waits for the person.

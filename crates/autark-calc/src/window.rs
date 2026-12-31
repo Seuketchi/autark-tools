@@ -76,6 +76,7 @@ impl Calc {
             .build();
         window.add_css_class("calc");
         autark_common::app::adopt(&window);
+        window.add_css_class("app-pane");
         // Only the window buttons: a calculator has no title to show.
         autark_common::app::Header::new("")
             .maximize(false)
@@ -147,6 +148,8 @@ impl Calc {
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.add_css_class("app-content");
+        content.add_css_class("app-sheet");
+        content.set_overflow(gtk::Overflow::Hidden);
         content.append(&display);
         content.append(&pad);
         calc.window.set_child(Some(&content));
@@ -279,5 +282,33 @@ mod tests {
         assert!(!is_plain_number("2+2"));
         assert!(!is_plain_number(""));
         assert!(!is_plain_number("50%"));
+    }
+}
+
+/// Frost's window is one pane: the frame on the glass, the content on a sheet. Needs a display and a throwaway HOME
+/// (tests/look/session.sh).
+#[cfg(test)]
+mod pane {
+    use super::*;
+    use crate::pane_check as check;
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn frosts_window_is_one_pane() {
+        let app = check::frost_app("org.autark.Calculator.PaneTest", include_str!("calc.css"));
+        let calc = Calc::new(&app);
+        calc.window.present();
+        check::spin();
+        let palette = autark_common::theme::look().palette.clone();
+        let header = check::find(&calc.window, "app-header");
+        // The keys keep the ground they have their own fills for.
+        check::pane(
+            &calc.window,
+            &[calc.entry.upcast_ref(), &check::find(&calc.window, "pad")],
+            &[&header],
+            &palette.ground,
+        );
+        check::inks(&calc.window);
+        check::ringed(&calc.window, &check::find(&calc.window, "equals"));
     }
 }

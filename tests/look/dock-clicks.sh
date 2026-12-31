@@ -7,6 +7,7 @@
 #   tests/look/dock-clicks.sh [light|dark]     prints "N of 20 clicks worked"; exit 1 unless all did
 #
 # DOCK=/path/to/autark-dock runs another build of the dock (an older one, to compare). CLICKS=n changes the count.
+# Then, with auto-hide on, that the dock stays under its open menu and hides again after it.
 # SHOT=file.png then right-clicks the icon and saves a screenshot of its menu there.
 set -eu
 
@@ -77,13 +78,115 @@ echo "the keyboard opened it"
 # The menu: Keep in Dock writes the pin to dock.toml, and Quit closes the window.
 python3 -I "$here/wf.py" click 640 758 BTN_RIGHT
 sleep 1
-python3 -I "$here/wf.py" click 640 654
+# Keep in Dock, above the graphics card's line, which every installed app's menu has.
+python3 -I "$here/wf.py" click 640 618
 sleep 1
 grep -q 'org.autark.FakeTitle.desktop' "$HOME/.config/autark/dock.toml" || {
   echo "dock-clicks.sh: Keep in Dock did not pin the app" >&2
   exit 1
 }
 echo "Keep in Dock pinned it"
+
+# Auto-hide: the dock stays up while its menu is open, wherever the pointer is, and the menu stays with it; once the
+# menu is closed it hides again. A line of the menu that still works is a menu, and so a dock, that stayed.
+pinned() {
+  grep -q 'org.autark.FakeTitle.desktop' "$HOME/.config/autark/dock.toml"
+}
+# Brings the hidden dock up from the screen's edge and opens the icon's menu.
+open_menu() {
+  # Twice, as a mouse moves: after a menu GTK may still hold the pointer to be on the dock, and then tells the dock
+  # only of its movement, not of its arrival.
+  python3 -I "$here/wf.py" move 639 799
+  python3 -I "$here/wf.py" move 640 799
+  sleep 1
+  python3 -I "$here/wf.py" move 640 758
+  sleep 0.5
+  python3 -I "$here/wf.py" click 640 758 BTN_RIGHT
+  sleep 1
+}
+# Keep in Dock, or Remove from Dock: the same line.
+pick_pin() {
+  python3 -I "$here/wf.py" click 640 618
+  sleep 1.5
+}
+printf 'autohide = true\n' >>"$HOME/.config/autark/dock.toml"
+sleep 1.5
+open_menu
+python3 -I "$here/wf.py" move 640 650
+sleep 1.5
+pick_pin
+if pinned; then
+  echo "dock-clicks.sh: the menu did not survive the pointer going into it on a hiding dock" >&2
+  exit 1
+fi
+echo "the menu stayed with the pointer in it"
+# Its line was picked with the pointer off the dock, so the dock has gone: the icon's place takes no click.
+python3 -I "$here/wf.py" click 640 758 BTN_RIGHT
+sleep 1
+pick_pin
+if pinned; then
+  echo "dock-clicks.sh: the dock did not hide once its menu was closed" >&2
+  exit 1
+fi
+echo "the dock hid once the menu was closed"
+open_menu
+python3 -I "$here/wf.py" move 200 200
+sleep 1.5
+pick_pin
+pinned || {
+  echo "dock-clicks.sh: the menu did not survive the pointer leaving a hiding dock" >&2
+  exit 1
+}
+echo "the menu stayed with the pointer off the dock"
+# A change of look lays the dock out again, which must not take it from under its menu either.
+cp "$HOME/.config/autark/theme.toml" "$LK_TMP/theme.toml"
+other=dark
+[ "${1:-light}" = light ] || other=light
+open_menu
+python3 -I "$here/wf.py" move 200 200
+sed -i "s/^theme = .*/theme = \"$other\"/" "$HOME/.config/autark/theme.toml"
+sleep 1.5
+pick_pin
+if pinned; then
+  echo "dock-clicks.sh: the menu did not survive a change of look on a hiding dock" >&2
+  exit 1
+fi
+echo "the menu stayed through a change of look"
+cp "$LK_TMP/theme.toml" "$HOME/.config/autark/theme.toml"
+# A line that leaves the dock's own file alone (the window's, at the top) lets the dock go too.
+open_menu
+python3 -I "$here/wf.py" click 640 540
+sleep 1.5
+was=no
+! pinned || was=yes
+python3 -I "$here/wf.py" click 640 758 BTN_RIGHT
+sleep 1
+pick_pin
+now=no
+! pinned || now=yes
+[ "$was" = "$now" ] || {
+  echo "dock-clicks.sh: the dock did not hide once a window was picked from its menu" >&2
+  exit 1
+}
+echo "the dock hid once a window was picked"
+# Closed by a click on its own icon, the menu leaves the pointer on the dock, which stays.
+open_menu
+python3 -I "$here/wf.py" click 640 758
+sleep 1.5
+python3 -I "$here/wf.py" click 640 758 BTN_RIGHT
+sleep 1
+was=no
+! pinned || was=yes
+pick_pin
+now=no
+! pinned || now=yes
+[ "$was" != "$now" ] || {
+  echo "dock-clicks.sh: the dock hid under the pointer once its menu was closed" >&2
+  exit 1
+}
+echo "the dock stayed under the pointer once its menu was closed"
+sed -i '/^autohide/d' "$HOME/.config/autark/dock.toml"
+sleep 1.5
 
 if [ -n "${SHOT:-}" ]; then
 python3 -I "$here/wf.py" click 640 758 BTN_RIGHT

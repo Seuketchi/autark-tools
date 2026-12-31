@@ -8,6 +8,9 @@
 //!
 //! It runs as the user, never as root, and only inside the home folder. See the library for what it refuses.
 
+#[cfg(test)]
+#[path = "../../autark-common/testing/pane_check.rs"]
+mod pane_check;
 mod picker;
 
 use autark_reclaim::plan::{System, Tier};

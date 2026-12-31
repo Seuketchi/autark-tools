@@ -82,7 +82,7 @@ Not installed anywhere by it: `autark-init`, the build tool `autark-splash-font`
 Every program belongs to root, in `/usr/bin`, and so do the hardware and power helpers that D-Bus starts as root, their system units, D-Bus policy and activation files, the polkit actions, Settings' helper (`/usr/libexec/autark/autark-settings-helper`, used by the Features pane), and the shell's UI in `/usr/bin` (`autark-launcher`, `autark-dock`, `autark-notifyd`, `autark-bar`; root:root 0755). `./install.sh --root` runs nothing as root; it prints one `su - -c '…'` command, with the commit sha in it, for you to read and run. As root, that command:
 
 1. has you (the checkout's owner, with git config and replace refs switched off) bundle `HEAD`; root fetches the bundle into its own bare repository with fsck and stops unless the commit is the printed sha, then unpacks `git archive` of it into a root-owned folder under `/var/lib/autark-tools` (a tree with `.cargo/`, `rust-toolchain*` or any link is refused);
-2. runs `install.sh --root-apply` from that copy, which builds every program but `autark-init` in a `systemd-run` sandbox (a throwaway user, no capabilities, `/tmp` the only writable place; the network is on for crates.io and `--locked` pins every crate by checksum) and checks that the output is ELF;
+2. runs `install.sh --root-apply` from that copy, which builds every program but `autark-init` in a `systemd-run` sandbox (a throwaway user, no capabilities, only `/tmp`, its output folder and its build folder, `/var/cache/private/autark-tools-build`, writable; the network is on for crates.io and `--locked` pins every crate by checksum) and checks that the output is ELF;
 3. installs the binaries, units, D-Bus files and polkit action, copying any file that differs to `/var/lib/autark-tools/backup/<ts>/` first, each by atomic rename (a `/usr/bin` copy whose bytes match but whose owner, group or mode is not root:root 0755, or which is a link, even a dangling one, is replaced too; a path there that is neither a file nor a link stops the run, and nothing reads through a link), then `systemctl daemon-reload` and a D-Bus config reload. It enables and restarts nothing, so a helper that is running keeps its old binary until it exits, and it prints a line telling you to log out and back in, or restart the four UI programs, when it swapped any of them, and to run the plain `./install.sh` next so the older copies in `~/.local/bin` go.
 
 It leaves `/var/lib/autark-tools/installed-root.toml` (shown by `--list`) and `/var/lib/autark-tools/rollback.sh`, which it writes before it changes anything, so a run that stops half way can be undone; undoing a same-bytes fix-up of owner or mode keeps root's 0755 file and prints what the old copy was (mode and owner); undo it with `su - -c 'sh /var/lib/autark-tools/rollback.sh'` (or `… rollback.sh <ts>`). The root build is of the commit, not of your working files, so commit what you want before `--root`.
@@ -153,6 +153,7 @@ sources = "/var/cache/autark/sources"
 cache = "/var/cache/autark/pkgs"      # signed archives
 db = "/var/lib/autark/pkg"            # what's installed
 build_user = "autark-build"
+arch_user = "autark-arch"             # owns the private Arch root of binaries from Arch
 keep = 2                              # builds kept per package, for rollback
 imported = "/var/lib/autark/imported" # recipes imported from Arch Linux, apart from the hand-written ones
 arch_importer = "/usr/src/autark/scripts/arch-import.py"
@@ -171,7 +172,9 @@ autark-pkg publish out/ --key /path/to/usb/release/autark-release.key [names…]
 
 `publish` takes the newest cached build of each package (or of `names`), checks each against the keys it trusts, copies it to `out/`, signs the copy with the release key, and writes `index` (name, version, sha256, size, file) with `index.minisig`. Upload the folder's files to the repository. `--password-file` reads the key's password from a file instead of asking.
 
-A package with no recipe is imported from Arch Linux: `autark-pkg install htop` asks, then runs `scripts/arch-import.py` as the
+A command-line tool with no recipe comes as Arch Linux's signed binary: `autark-pkg install ffmpeg` asks, then installs it with Arch's own pacman, in bubblewrap, into a private root (`/var/lib/autark/arch`, owned by the `autark-arch` user), and puts a wrapper for each command in `/usr/bin`; the wrapper runs it through `autark-arch-run` as you, with your home folder, the working folder and the network. That root has one state: `install` and `upgrade` bring every Arch tool in it up to date. A package with services, setuid programs, kernel modules or drivers is refused, and a desktop app or a library is built from source as below. Once, first: create the user (`autark-pkg` prints the command) and run `autark-pkg install pacman`.
+
+Otherwise a package with no recipe is imported from Arch Linux: `autark-pkg install htop` asks, then runs `scripts/arch-import.py` as the
 `autark-build` user, which reads Arch's PKGBUILD, downloads and checks its sources, and writes a recipe (and ones for the runtime
 dependencies no recipe has) into `imported`; the build then goes on as for any recipe. `-y` skips the question, `--no-arch` turns
 it off, `arch <names>` imports without installing, and `refresh [names]` imports the current Arch recipes again, so `upgrade` sees

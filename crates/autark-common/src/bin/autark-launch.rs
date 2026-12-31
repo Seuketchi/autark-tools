@@ -15,6 +15,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+use autark_common::graphics;
 use autark_common::launch::{self, Limits, Options, Request};
 use gio::prelude::{AppInfoExt, Cast};
 
@@ -92,10 +93,7 @@ async fn program(args: Vec<OsString>) -> Result<(), String> {
     if argv.is_empty() {
         return Err(USAGE.into());
     }
-    let mut request = Request::program(argv);
-    if let Some(app) = app {
-        request.app = app;
-    }
+    let request = program_request(app, argv);
     let options = Options {
         limits,
         ..Options::default()
@@ -104,4 +102,56 @@ async fn program(args: Vec<OsString>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The request `--app ID -- PROGRAM ARGS...` makes. A shortcut names its app, whose graphics switch then counts as it
+/// does from the dock. A name no entry goes by, as the session's own programs have, leaves the environment as it is.
+fn program_request(app: Option<String>, argv: Vec<OsString>) -> Request {
+    let mut request = Request::program(argv);
+    if let Some(app) = app {
+        graphics::prepare_named(&mut request, &app);
+        request.app = app;
+    }
+    request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The test runs itself again with a config and data folder of its own, where the app `off` is switched off.
+    #[test]
+    fn a_shortcut_starts_its_app_as_the_apps_switch_says() {
+        const CHILD: &str = "AUTARK_TEST_SHORTCUT";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("autark-shortcut-{}", std::process::id()));
+            for (file, text) in [
+                ("autark/graphics.toml", "[apps]\n\"off.desktop\" = false\n"),
+                (
+                    "applications/off.desktop",
+                    "[Desktop Entry]\nType=Application\nName=Off\nExec=true\n",
+                ),
+            ] {
+                let path = dir.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::a_shortcut_starts_its_app_as_the_apps_switch_says"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", &dir)
+                .env("XDG_DATA_HOME", &dir)
+                .env("__NV_PRIME_RENDER_OFFLOAD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        let request = program_request(Some("off".into()), vec!["true".into()]);
+        let env = request.env.expect("an environment of its own");
+        assert!(!env.iter().any(|(name, _)| name == "__NV_PRIME_RENDER_OFFLOAD"));
+        assert_eq!(request.app, "off");
+        assert_eq!(program_request(Some("nothing".into()), vec!["true".into()]).env, None);
+    }
 }

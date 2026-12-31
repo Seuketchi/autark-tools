@@ -1,12 +1,15 @@
 //! The Control Center: one status icon in the bar that opens a panel with the things one reaches for most. Wi-Fi,
-//! Bluetooth, Do Not Disturb and Dark mode as tiles; Display and Sound as sliders; and the music that plays. The bar has no
-//! icons of its own for Wi-Fi and sound: the panel has two more pages, one a Wi-Fi network picker (from the row under the
-//! tiles) and one for the output to use (from the arrow at the Sound slider), each with a way back.
+//! Bluetooth, Do Not Disturb, Dark mode, VPN and airplane mode as tiles; Display and Sound as sliders; and the music
+//! that plays. The bar has no icons of its own for Wi-Fi and sound: the panel has pages for them, one a Wi-Fi network
+//! picker (from the row under the tiles) and one for the output to use (from the arrow at the Sound slider), each with
+//! a way back.
 //!
 //! Wi-Fi, sound and the music come from the sources the bar already watches. What is new (Bluetooth, Focus, the
 //! screen's brightness) is read when the panel opens, and Bluetooth is watched only until it closes; a closed panel
-//! has no timer, no signal match and no read. The one timer is the 60 ms one-shot that spaces out a drag.
+//! has no timer, no signal match and no read. The one timer is the 60 ms one-shot that spaces out a drag. VPN and
+//! airplane mode also show in the bar, so each is followed for as long as the bar runs.
 
+mod airplane;
 mod bluetooth;
 mod display;
 mod focus;
@@ -57,6 +60,11 @@ async fn session() -> zbus::Result<zbus::Connection> {
     let connection = zbus::Connection::session().await?;
     SESSION.with(|cached| *cached.borrow_mut() = Some(connection.clone()));
     Ok(connection)
+}
+
+/// The plane the bar shows while airplane mode is on.
+pub fn airplane_glyph() -> gtk::Image {
+    airplane::glyph(airplane::hub().as_ref())
 }
 
 /// The bar's Control Center icon, with the panel it opens.
@@ -197,6 +205,7 @@ struct Panel {
     focus: Rc<TileView>,
     dark: Rc<TileView>,
     vpn: Rc<vpn::VpnTile>,
+    airplane: Option<Rc<airplane::AirplaneTile>>,
     display: gtk::Box,
     brightness: Rc<Level>,
     backlight: Rc<RefCell<Option<Backlight>>>,
@@ -343,6 +352,18 @@ impl Panel {
             }
         });
         widget.insert_child_after(&vpn.note, Some(&grid));
+        // None without a home: there is nowhere to keep what to switch back on.
+        let airplane = airplane::hub().map(|hub| {
+            let relayout = relayout.clone();
+            airplane::AirplaneTile::new(hub, &stack, back(&stack), move || {
+                if let Some(panel) = relayout.borrow().upgrade() {
+                    panel.layout();
+                }
+            })
+        });
+        if let Some(airplane) = &airplane {
+            widget.insert_child_after(&airplane.under, Some(&vpn.note));
+        }
         networks.connect_clicked({
             let (stack, wifi_source) = (stack.downgrade(), wifi_source.clone());
             move |_| {
@@ -369,6 +390,7 @@ impl Panel {
             focus,
             dark,
             vpn,
+            airplane,
             display,
             brightness,
             backlight,
@@ -491,15 +513,17 @@ impl Panel {
         while let Some(child) = self.grid.first_child() {
             self.grid.remove(&child);
         }
-        let mut index = 0;
-        for tile in [
+        let tiles = [
             &self.wifi,
             &self.bluetooth,
             &self.focus,
             &self.dark,
             &self.vpn.view,
-        ] {
-            if tile.button.is_visible() {
+        ];
+        let airplane = self.airplane.as_ref().map(|airplane| &airplane.view);
+        let mut index = 0;
+        for tile in tiles.into_iter().chain(airplane) {
+            if tile.button.get_visible() {
                 self.grid.attach(&tile.button, index % 2, index / 2, 1, 1);
                 index += 1;
             }
@@ -573,6 +597,9 @@ impl Panel {
             return;
         }
         self.strip.set_open(open);
+        if let Some(airplane) = &self.airplane {
+            airplane.set_open(open);
+        }
         for task in self.tasks.borrow_mut().drain(..) {
             task.abort();
         }
@@ -670,21 +697,56 @@ mod tests {
     use super::{MAIN, NETWORKS, slide};
 
     #[test]
-    fn the_panel_is_pure_black_and_white_and_its_stylesheet_moves_nothing() {
+    fn frosts_panel_is_glass_and_linens_black_and_its_stylesheet_moves_nothing() {
         let css = include_str!("control.css");
-        assert!(css.contains("background-color: #000000"));
         // Motion is drawn: the popover's appearance (menu.rs) and the stack's slide, never a CSS transition on a
         // size, a margin or a padding, which would resize the popup on every frame.
         assert!(!css.contains("transition") && !css.contains("animation"));
-        // Every rule is under the Control Center's own popover, so it touches no other panel.
-        for (selector, _) in crate::frost::rules(css) {
-            for part in selector.split(',') {
-                assert!(
-                    part.trim().starts_with("popover.panel.control-center"),
-                    "{part}"
-                );
+        let rules = crate::frost::rules(css);
+        for (selector, body) in &rules {
+            for part in selector.split(',').map(str::trim) {
+                // Every rule is under the Control Center's own popover, so it touches no other panel.
+                assert!(part.starts_with("popover.panel.control-center"), "{part}");
+                // A colour of its own is Linen's black and white. Under Frost there are only tokens.
+                if body.contains('#') || body.contains("rgb") {
+                    assert!(
+                        part.contains(":not(.frost)"),
+                        "{part} has a colour in Frost"
+                    );
+                }
             }
         }
+        // Linen's panel is black. Frost's takes the menu glass from bar.css, and nothing here paints over it.
+        let fill = |wanted: &str| {
+            crate::frost::rules(concat!(
+                include_str!("../bar.css"),
+                include_str!("control.css")
+            ))
+            .into_iter()
+            .filter(|(selector, _)| selector.split(',').any(|s| s.trim() == wanted))
+            .flat_map(|(_, body)| {
+                body.split(';')
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.trim() == "background-color")
+                    .map(|(_, value)| value.trim().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .next_back()
+        };
+        assert_eq!(
+            fill("popover.panel.control-center:not(.frost) > contents").as_deref(),
+            Some("#000000")
+        );
+        assert_eq!(
+            fill("popover.panel.frost > contents").as_deref(),
+            Some("@glass_menu")
+        );
+        assert_eq!(fill("popover.panel.control-center.frost > contents"), None);
+        // The level is read against the glass, so it is the main ink, not an accent.
+        assert_eq!(
+            fill("popover.panel.control-center.frost scale.control-level highlight").as_deref(),
+            Some("@text")
+        );
     }
 
     /// The two pages of a panel's stack, of different heights, in a window on a display of its own.

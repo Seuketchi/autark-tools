@@ -1,0 +1,287 @@
+{
+ "ts": 1797901200,
+ "chores": [
+  "Dishes",
+  "Laundry"
+ ],
+ "chores_all": [
+  {
+   "item": "Dishes",
+   "due": true,
+   "every": 1,
+   "days": [],
+   "since": 0
+  },
+  {
+   "item": "Laundry",
+   "due": true,
+   "every": 7,
+   "days": [
+    1
+   ],
+   "since": 1797850000
+  },
+  {
+   "item": "Floors",
+   "due": false,
+   "every": 7,
+   "days": [],
+   "since": 1797872400
+  },
+  {
+   "item": "Bins",
+   "due": false,
+   "every": 14,
+   "days": [],
+   "since": 100
+  }
+ ],
+ "groceries": [
+  "Rice",
+  "Eggs"
+ ],
+ "reminders": [
+  {
+   "at": 1797910000,
+   "text": "private-reminder"
+  }
+ ],
+ "logs": [
+  {
+   "at": 1797890000,
+   "kind": "private-log",
+   "what": "private-what",
+   "amount": 987654.25,
+   "unit": "private-unit"
+  }
+ ],
+ "finances": {
+  "balances": {
+   "private-account": 987654.25
+  },
+  "bills": [
+   {
+    "name": "private-bill",
+    "amount": 987654.25,
+    "day": 25,
+    "paid": false
+   }
+  ],
+  "paydays": [
+   {
+    "day": 30,
+    "amount": 987654.25
+   }
+  ],
+  "debts": [
+   {
+    "who": "private-person",
+    "amount": 987654.25
+   }
+  ],
+  "spend_month": 987654.25,
+  "by_cat": {
+   "private-cat": 987654.25
+  },
+  "budget": {
+   "private-cat": 987654.25
+  },
+  "month": "2026-12",
+  "daily": [
+   {
+    "d": 1,
+    "amt": 987654.25
+   }
+  ],
+  "months": [
+   {
+    "ym": "2026-12",
+    "amt": 987654.25
+   }
+  ],
+  "bill_hist": {
+   "private-bill": [
+    {
+     "month": "2026-11",
+     "amount": 987654.25
+    }
+   ]
+  },
+  "ledger": [
+   {
+    "id": 1,
+    "at": 1797000000,
+    "kind": "private-kind",
+    "account": "private-account",
+    "to": null,
+    "amount": 987654.25,
+    "category": "private-cat",
+    "note": "private-note",
+    "reverses": null,
+    "undone": false
+   }
+  ]
+ },
+ "recipes": [
+  {
+   "name": "private-recipe",
+   "minutes": 30,
+   "serves": 2,
+   "cooked": 0,
+   "ingredients": [],
+   "steps": [],
+   "tags": []
+  }
+ ],
+ "habits": [
+  {
+   "name": "private-habit",
+   "done7": [
+    false
+   ],
+   "streak": 0,
+   "today": false,
+   "nudge_hour": 20,
+   "count": 0,
+   "target": 1,
+   "unit": "private-unit"
+  }
+ ],
+ "calendar": [
+  {
+   "time": "14:30",
+   "title": "Dentist",
+   "allday": false
+  }
+ ],
+ "cal": [
+  {
+   "date": "2026-12-30",
+   "time": "10:00",
+   "end": "11:00",
+   "note": "private-note",
+   "title": "Later",
+   "allday": false
+  },
+  {
+   "date": "2026-12-23",
+   "time": "08:00",
+   "end": "09:00",
+   "note": "private-note",
+   "title": "Standup",
+   "allday": false
+  },
+  {
+   "date": "2026-12-22",
+   "time": "14:30",
+   "end": "15:00",
+   "note": "private-note",
+   "title": "Dentist",
+   "allday": false
+  },
+  {
+   "date": "2026-12-22",
+   "time": "07:00",
+   "end": "07:30",
+   "note": "private-note",
+   "title": "Run",
+   "allday": false
+  },
+  {
+   "date": "2026-12-22",
+   "time": "",
+   "end": "",
+   "note": "private-note",
+   "title": "Holiday",
+   "allday": true
+  },
+  {
+   "date": "2026-12-21",
+   "time": "18:00",
+   "end": "19:00",
+   "note": "private-note",
+   "title": "Gone",
+   "allday": false
+  }
+ ],
+ "tasks": [
+  {
+   "title": "private-task",
+   "due": "2026-12-23",
+   "list": "private-list",
+   "id": "private/1"
+  }
+ ],
+ "host": {
+  "host": "private-host",
+  "uptime": 100,
+  "load": [
+   0.1
+  ],
+  "cpus": 4,
+  "mem_total": 1,
+  "mem_avail": 1,
+  "disk_total": 1,
+  "disk_free": 1
+ },
+ "tailnet": {
+  "state": "Running",
+  "health": [],
+  "server": {
+   "name": "private-host",
+   "ip": "private-ip"
+  },
+  "peers": []
+ },
+ "prices": [
+  {
+   "item": "private-item",
+   "price": 987654.25,
+   "qty": 1,
+   "unit": "kg",
+   "day": "2026-12-01",
+   "store": "private-store"
+  }
+ ],
+ "pantry": [
+  {
+   "item": "private-item",
+   "state": "have",
+   "place": "fridge",
+   "qty": 1,
+   "unit": "",
+   "at": 1797000000
+  }
+ ],
+ "things": [
+  {
+   "item": "private-thing",
+   "kind": "private",
+   "label": "private",
+   "spot": "private",
+   "state": "ok",
+   "wash": null,
+   "photo": null,
+   "home": "private",
+   "at": 0
+  }
+ ],
+ "leads": [
+  {
+   "id": 1,
+   "domain": "private.example",
+   "name": "private-lead",
+   "email": "private@example.org",
+   "notes": "private-note",
+   "draft": "private-draft",
+   "stage": "new",
+   "score": 1,
+   "niche": "x",
+   "instagram": "x",
+   "market": "x",
+   "last_contact": 0,
+   "follow_up": 0,
+   "draft_at": 0
+  }
+ ]
+}

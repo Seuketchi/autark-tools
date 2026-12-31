@@ -18,6 +18,7 @@ use zbus::object_server::SignalEmitter;
 
 use crate::cache::{self, Cache};
 use crate::model::{Snapshot, State, Summary};
+use crate::old;
 use crate::wall::{self, Failure};
 
 pub const NAME: &str = "org.autark.Manor1";
@@ -27,11 +28,13 @@ pub const PATH: &str = "/org/autark/Manor1";
 pub struct Config {
     /// Between two reads of a wall that answers.
     pub interval: Duration,
-    /// The longest one read may take.
+    /// The longest one request may take; the summary and the board are given three times that.
     pub timeout: Duration,
     /// After a failure the wait starts here and doubles up to `longest_retry`.
     pub first_retry: Duration,
     pub longest_retry: Duration,
+    /// How long a wall without `/manor/summary` is read from its old pages before it is asked for again.
+    pub recheck: Duration,
     pub state_file: PathBuf,
     /// Off only in tests, whose wall is plain HTTP on this computer.
     pub https_only: bool,
@@ -44,6 +47,7 @@ impl Default for Config {
             timeout: Duration::from_secs(10),
             first_retry: Duration::from_secs(1),
             longest_retry: Duration::from_secs(15 * 60),
+            recheck: Duration::from_secs(30 * 60),
             state_file: cache::path(),
             https_only: true,
         }
@@ -151,6 +155,10 @@ struct Link {
     asked: Option<(String, String, Auth)>,
     token: Option<String>,
     failures: u32,
+    /// When the wall was last found to have no `/manor/summary`.
+    no_summary: Option<Instant>,
+    /// Which old pages failed at the last read, so each is logged when it starts and not every minute.
+    failing: [bool; 5],
 }
 
 /// Why the token wasn't given: what to show, and how long to wait.
@@ -188,9 +196,11 @@ impl Link {
         wait
     }
 
+    /// Forgets the token, and with it what was learnt of the wall it was for.
     fn forget_token(&mut self) {
         self.asked = None;
         self.token = None;
+        self.no_summary = None;
     }
 
     /// Asks for `account`'s token. When none is given, says why in the snapshot and returns the wait.
@@ -227,11 +237,38 @@ impl Link {
         }
     }
 
-    async fn read(&self, config: &Config, address: &str) -> Result<Summary, Failure> {
+    /// One read of `address`. `last` is what was read from it before, if anything.
+    async fn read(
+        &mut self,
+        config: &Config,
+        address: &str,
+        last: Option<Summary>,
+    ) -> Result<Summary, Failure> {
         let (address, token) = (address.to_owned(), self.token.clone());
         let (timeout, https_only) = (config.timeout, config.https_only);
-        blocking::unblock(move || wall::fetch(&address, token.as_deref(), timeout, https_only))
-            .await
+        // A wall that had no summary is asked for one again now and then, for when its server is updated.
+        let ask_summary = self
+            .no_summary
+            .is_none_or(|found| found.elapsed() >= config.recheck);
+        let reading = blocking::unblock(move || {
+            let token = token.as_deref();
+            wall::fetch(
+                &address,
+                token,
+                timeout,
+                https_only,
+                ask_summary,
+                last.as_ref(),
+            )
+        })
+        .await?;
+        if ask_summary {
+            self.no_summary = reading.old.then(Instant::now);
+        }
+        for line in started_failing(&mut self.failing, &reading.failures) {
+            eprintln!("manor: {line}");
+        }
+        Ok(reading.summary)
     }
 
     /// One read of the wall. Returns how long to wait before the next.
@@ -268,7 +305,8 @@ impl Link {
         if !held && let Err(wait) = self.ask(shared, &account).await {
             return wait;
         }
-        let mut read = self.read(config, &account.url).await;
+        let last = shared.lock().snapshot.summary.clone();
+        let mut read = self.read(config, &account.url, last.clone()).await;
         // The account may have another token by now: ask once more before calling it refused.
         if held && matches!(read, Err(Failure::Refused)) {
             let old = self.token.take();
@@ -276,7 +314,7 @@ impl Link {
                 return wait;
             }
             if self.token != old {
-                read = self.read(config, &account.url).await;
+                read = self.read(config, &account.url, last).await;
             }
         }
         match read {
@@ -460,9 +498,11 @@ impl Manor {
         let address = tested_address(&address, config.https_only).map_err(invalid)?;
         let token = manor_token(&token).map_err(invalid)?.map(str::to_owned);
         let (timeout, https_only) = (config.timeout, config.https_only);
-        let read =
-            blocking::unblock(move || wall::fetch(&address, token.as_deref(), timeout, https_only))
-                .await;
+        let read = blocking::unblock(move || {
+            let token = token.as_deref();
+            wall::fetch(&address, token, timeout, https_only, true, None)
+        })
+        .await;
         Ok(match read {
             Ok(_) => "reachable",
             Err(Failure::Refused) => "refused",
@@ -524,9 +564,49 @@ pub async fn run(connection: zbus::Connection, config: Config) -> Result<(), Str
     Ok(())
 }
 
+/// The lines to log: one for each page that has started to fail since the read before.
+fn started_failing(failing: &mut [bool; 5], failures: &[Option<Failure>; 5]) -> Vec<String> {
+    let lines = old::PAGES
+        .iter()
+        .zip(failures)
+        .zip(failing.iter())
+        .filter_map(|((path, failure), was)| {
+            // The kind of failure and our own words for it: nothing the wall sent.
+            let why = failure.as_ref().filter(|_| !was)?;
+            Some(format!("{path}: {why:?}"))
+        })
+        .collect();
+    *failing = failures.each_ref().map(Option::is_some);
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_page_is_logged_once_each_time_it_starts() {
+        let failures = |pages: &[usize]| {
+            std::array::from_fn(|page| {
+                pages
+                    .contains(&page)
+                    .then(|| Failure::Offline("timeout".to_owned()))
+            })
+        };
+        let mut failing = [false; 5];
+        assert_eq!(
+            started_failing(&mut failing, &failures(&[1])),
+            [r#"/kitchen/plan: Offline("timeout")"#]
+        );
+        // Still failing: no more of it. Another one starting is said.
+        assert_eq!(
+            started_failing(&mut failing, &failures(&[0, 1])),
+            [r#"/alfred: Offline("timeout")"#]
+        );
+        assert!(started_failing(&mut failing, &failures(&[])).is_empty());
+        // Back and gone again: said again.
+        assert_eq!(started_failing(&mut failing, &failures(&[1])).len(), 1);
+    }
 
     #[test]
     fn what_the_keyring_says_is_told_apart() {

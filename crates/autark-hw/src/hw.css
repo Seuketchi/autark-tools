@@ -75,6 +75,21 @@ window:not(.frost) .card {
   font-size: 13px;
 }
 
+/* The parts that need no driver, folded at the end of their card: the line to open them looks like a row. */
+.fold > box > title {
+  padding: 12px 16px;
+}
+
+.fold .detail {
+  color: @text3;
+  font-size: 13px;
+}
+
+.card .line + .fold,
+.fold .line:first-child {
+  border-top: 1px solid alpha(@text, 0.06);
+}
+
 .chip {
   padding: 3px 10px;
   border-radius: 999px;
@@ -159,6 +174,35 @@ window:not(.frost) switch slider {
   padding: 0 16px 14px;
 }
 
+/* The keyboard light's four zones, and what an effect has no use for. */
+.zones colorswatch {
+  min-width: 32px;
+  min-height: 20px;
+  border-radius: 6px;
+}
+
+/* The same inset all round: the sheet's button rule, which pads the sides only, is outranked. */
+window.hw .zones button {
+  min-height: 0;
+  min-width: 0;
+  padding: 4px;
+}
+
+window:not(.frost) .zones button {
+  border: none;
+  border-radius: 8px;
+  background-image: none;
+  background-color: alpha(@text, 0.08);
+  box-shadow: none;
+}
+
+.line:disabled .name,
+.line:disabled .detail,
+.line:disabled .slider,
+.line:disabled switch {
+  opacity: 0.45;
+}
+
 /* Frost: what the sheet doesn't know about. */
 
 /* The title starts 16 px in, as Files' and Notes' do (Linen's 14px 16px above is the same inset). */
@@ -180,6 +224,11 @@ window.hw.frost .line {
   padding: var(--space-2) var(--space-4);
 }
 
+window.hw.frost .fold > box > title {
+  min-height: 44px;
+  padding: 0 var(--space-4);
+}
+
 window.hw.frost .group {
   padding: var(--space-3) var(--space-4) var(--space-1);
   color: @text2;
@@ -190,4 +239,10 @@ window.hw.frost .group {
 
 window.hw.frost .actions {
   padding: 0 var(--space-4) var(--space-3);
+}
+
+/* One pane: the header on the window's glass, the page on the sheet under it. */
+
+window.hw.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) var(--space-2);
 }

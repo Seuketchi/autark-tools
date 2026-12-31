@@ -545,12 +545,21 @@ window.files.frost button.place.current {
   font-weight: 600;
 }
 
+/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
+   there, in the ink that reads on the fill. */
+window.files.frost button.place.current:focus-visible,
+window.files.frost columnview.rows listview > row:selected:focus-visible {
+  outline: 2px solid @on_accent;
+  outline-offset: -4px;
+}
+
 window.files.frost button.place .glyph {
   color: @accent;
 }
 
 window.files.frost button.place.current .glyph,
-window.files.frost button.place.current .note {
+window.files.frost button.place.current .note,
+window.files.frost button.place.current .branch-mark {
   color: @on_accent;
 }
 
@@ -821,4 +830,59 @@ window.files.frost entry.rename selection {
 window.files.frost.new-project label.error {
   color: @danger;
   font-size: 12px;
+}
+
+/* One pane: the window is the glass (the shared sheet's `app-pane`), with the views and the preview together on one
+   solid sheet (`app-sheet`). What stays on the glass is written and drawn in the main ink, or on the accent where
+   picked. The dialog that picks a file is not a pane. */
+
+window.files.frost.app-pane .main {
+  background: none;
+}
+
+window.files.frost.app-pane .app-sheet {
+  margin: 0 var(--space-2) 0 0;
+}
+
+window.files.frost.app-pane .main.no-sidebar .app-sheet {
+  margin-left: var(--space-2);
+}
+
+window.files.frost.app-pane .app-sidebar {
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+window.files.frost.app-pane .sidebar-head {
+  margin-left: 0;
+}
+
+window.files.frost.app-pane button.back,
+window.files.frost.app-pane button.forward {
+  background: none;
+}
+
+window.files.frost.app-pane button.back:hover,
+window.files.frost.app-pane button.forward:hover {
+  background-color: @control;
+}
+
+window.files.frost.app-pane button.place:not(.current) .glyph,
+window.files.frost.app-pane button.place:not(.current) .note,
+window.files.frost.app-pane button.place:not(.current) .branch-mark,
+window.files.frost.app-pane button.crumb,
+window.files.frost.app-pane .crumbs .separator,
+window.files.frost.app-pane .status-bar .status,
+window.files.frost.app-pane .status-bar button.undo,
+window.files.frost.app-pane .progress-strip label,
+window.files.frost.app-pane .progress-strip button.cancel {
+  color: @text;
+}
+
+window.files.frost.app-pane .status-bar {
+  background: none;
+  box-shadow: none;
+}
+
+window.files.frost.app-pane .info {
+  background: none;
 }

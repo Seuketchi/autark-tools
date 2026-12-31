@@ -74,3 +74,19 @@ tooltip {
   font-family: "Geist", "Inter", sans-serif;
   font-size: 12px;
 }
+
+/* Every line of an app's menu starts at the same place. GTK pads a button that holds only a label more than one that
+   holds anything else, which set the graphics card's line 7 px to the left of the rest. */
+popover.windows button {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+/* What is said under the graphics card's line in an app's menu, in its button or under a line that is off. */
+popover.windows label.note {
+  font-size: 12px;
+}
+
+popover.windows > contents > box > label.note {
+  padding: 0 16px 4px;
+}

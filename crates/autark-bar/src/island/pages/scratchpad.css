@@ -62,10 +62,10 @@ textview.island-pad-text text {
   color: #ffffff;
 }
 
-/* The ring of the find and rename fields is the green accent, not the toolkit's blue outline (I26). */
+/* The ring of the find and rename fields is the Island's accent, not the toolkit's blue outline (I26). */
 .island-scratchpad entry:focus-within {
   outline: none;
-  box-shadow: 0 0 0 2px alpha(@accent, 0.6);
+  box-shadow: 0 0 0 2px @island_accent;
 }
 
 .island-scratchpad entry text {

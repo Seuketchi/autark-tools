@@ -11,6 +11,7 @@ async-channel = "2.5.0"
 async-io = "2.6.0"
 autark-accounts = { version = "0.0.0", path = "../autark-accounts" }
 blocking = "1.7.0"
+chrono = "0.4.45"
 futures-util = "0.3.34"
 rustls-native-certs = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }

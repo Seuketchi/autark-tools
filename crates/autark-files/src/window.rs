@@ -146,6 +146,10 @@ impl Window {
             .build();
         window.add_css_class("files");
         sheet::adopt(&window);
+        // One pane of glass with the content laid in it. A dialog that picks keeps its solid window.
+        if !mode.picks() {
+            window.add_css_class("app-pane");
+        }
         window.set_titlebar(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
 
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -309,10 +313,17 @@ impl Window {
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
         main.set_hexpand(true);
         main.add_css_class("main");
+        // The views and the preview, with the rows over them, as one sheet; the toolbar and the status bar around it.
+        let content_sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content_sheet.set_overflow(gtk::Overflow::Hidden);
+        if !mode.picks() {
+            content_sheet.add_css_class("app-sheet");
+        }
+        content_sheet.append(&search_slot);
+        content_sheet.append(&timeline_slot);
+        content_sheet.append(&body);
         main.append(&gtk::WindowHandle::builder().child(&toolbar).build());
-        main.append(&search_slot);
-        main.append(&timeline_slot);
-        main.append(&body);
+        main.append(&content_sheet);
         main.append(&status_bar);
         // Both side panes ask for no width of their own from the window, so a narrow window can go below what they
         // would need; `fit` takes them away, the preview first, when there isn't room.
@@ -432,6 +443,12 @@ impl Window {
             return;
         }
         self.side_holder.set_visible(room.sidebar);
+        // The sheet leaves its left edge to the sidebar, and needs its own without one.
+        if room.sidebar {
+            self.main.remove_css_class("no-sidebar");
+        } else {
+            self.main.add_css_class("no-sidebar");
+        }
         self.place_window_buttons();
         let has_info = self.window.lookup_action("toggle-info");
         if let Some(action) = has_info.and_downcast_ref::<gio::SimpleAction>() {
@@ -660,6 +677,304 @@ mod tests {
         assert!(!room_for(SIDEBAR_WIDTH + main + INFO_WIDTH - 1, main).info);
         assert!(room_for(SIDEBAR_WIDTH + main, main).sidebar);
         assert!(!room_for(SIDEBAR_WIDTH + main - 1, main).sidebar);
+    }
+
+    /// Every widget under `root`, itself first.
+    fn all(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut found = vec![root.clone()];
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            found.extend(all(&widget));
+            child = widget.next_sibling();
+        }
+        found
+    }
+
+    fn spin() {
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        while std::time::Instant::now() < end {
+            context.iteration(false);
+        }
+    }
+
+    fn colour_is(widget: &gtk::Widget, hex: &str) -> bool {
+        let (got, want) = (widget.color(), gtk::gdk::RGBA::parse(hex).unwrap());
+        [
+            (got.red(), want.red()),
+            (got.green(), want.green()),
+            (got.blue(), want.blue()),
+            (got.alpha(), want.alpha()),
+        ]
+        .iter()
+        .all(|(got, want)| (got - want).abs() < 0.01)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/session.sh)"]
+    fn frosts_window_is_one_pane_with_the_content_on_a_sheet() {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {}",
+            home.display()
+        );
+        std::fs::create_dir_all(home.join(".config/autark")).unwrap();
+        std::fs::write(
+            home.join(".config/autark/theme.toml"),
+            "look = \"frost\"\ntheme = \"light\"\n",
+        )
+        .unwrap();
+        let folder = home.join("pane-test/inner");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "x").unwrap();
+        gtk::init().expect("a display");
+        sheet::install(crate::CSS);
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.PaneTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let shared = App::new(crate::state::State::load());
+        let win = Window::new(&app, &shared, Location::Folder(folder));
+        win.window.set_default_size(1100, 640);
+        win.window.present();
+        spin();
+        assert!(win.window.has_css_class("app-pane"));
+
+        let widgets = all(win.window.upcast_ref());
+        let sheet = widgets
+            .iter()
+            .find(|widget| widget.has_css_class("app-sheet"))
+            .expect("a sheet");
+        assert_eq!(
+            sheet.overflow(),
+            gtk::Overflow::Hidden,
+            "its content keeps to the corners"
+        );
+        for content in [
+            win.views.upcast_ref::<gtk::Widget>(),
+            win.info.root.upcast_ref(),
+            win.search_slot.upcast_ref(),
+            win.timeline_slot.upcast_ref(),
+        ] {
+            assert!(content.is_ancestor(sheet), "{} is content", content.type_());
+        }
+        for frame in [
+            win.sidebar.upcast_ref::<gtk::Widget>(),
+            win.toolbar.upcast_ref(),
+            win.status.upcast_ref(),
+        ] {
+            assert!(
+                !frame.is_ancestor(sheet),
+                "{} is on the glass",
+                frame.type_()
+            );
+        }
+
+        // What is on the glass is written and drawn in the main ink, or on the accent where picked: never a grey,
+        // nor accent words.
+        for widget in &widgets {
+            if widget.has_css_class("progress-strip") {
+                widget.set_visible(true);
+            }
+        }
+        // A place with a note and a branch mark, and a picked one.
+        for current in [false, true] {
+            let note = gtk::Label::new(Some(if current { "picked" } else { "12 GB" }));
+            note.add_css_class("note");
+            let marked = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            marked.append(&note);
+            marked.append(&crate::icons::branch_mark());
+            let row = gtk::Button::builder().child(&marked).build();
+            row.add_css_class("place");
+            if current {
+                row.add_css_class("current");
+            }
+            win.sidebar.append(&row);
+        }
+        spin();
+        // Shown last: a status that comes in late, as the free space does, takes Undo away again.
+        win.undo.set_visible(true);
+        let look = theme::look();
+        let palette = &look.palette;
+        let mut checked = Vec::new();
+        for widget in all(win.window.upcast_ref()) {
+            let drawn = widget.is::<gtk::Label>()
+                || widget.has_css_class("glyph")
+                || widget.has_css_class("branch-mark");
+            // A field and the view switch have a solid fill of their own; a disabled control is meant to be faint.
+            let own_fill = widget.ancestor(gtk::SearchEntry::static_type()).is_some()
+                || widget.ancestor(gtk::Popover::static_type()).is_some();
+            if !drawn
+                || !widget.is_mapped()
+                || !widget.is_sensitive()
+                || own_fill
+                || widget.is_ancestor(sheet)
+            {
+                continue;
+            }
+            let picked = std::iter::successors(Some(widget.clone()), |w| w.parent())
+                .any(|w| w.has_css_class("current") && w.has_css_class("place"));
+            let want = if picked {
+                &palette.on_accent
+            } else {
+                &palette.text
+            };
+            let what = widget
+                .downcast_ref::<gtk::Label>()
+                .map_or_else(|| "a glyph".to_owned(), |label| label.text().to_string());
+            assert!(
+                colour_is(&widget, want),
+                "{what:?} is {}, not {want}",
+                widget.color()
+            );
+            checked.push(what);
+        }
+        for expected in [
+            "a glyph",
+            "Undo",
+            "Cancel",
+            "12 GB",
+            "picked",
+            "inner",
+            "pane-test",
+        ] {
+            assert!(
+                checked.iter().any(|seen| seen == expected),
+                "{expected} was not looked at: {checked:?}"
+            );
+        }
+
+        // The sidebar is the sheet's left edge; without one the sheet has its own, as wide as its right one.
+        let left = || {
+            let origin = gtk::graphene::Point::new(0.0, 0.0);
+            sheet
+                .compute_point(&win.main, &origin)
+                .expect("a place")
+                .x()
+        };
+        assert_eq!(left(), 0.0, "beside the sidebar");
+        win.window.set_default_size(460, 640);
+        spin();
+        assert!(!win.side_holder_visible(), "{} px wide", win.window.width());
+        assert_eq!(left(), 8.0, "with the sidebar gone");
+        win.window.set_default_size(1100, 640);
+        spin();
+        assert_eq!(left(), 0.0, "and back");
+        win.window.close();
+    }
+
+    /// The colour `widget` is drawn in, `x` px in from its left edge and half-way down.
+    fn drawn_at(widget: &gtk::Widget, x: usize) -> [u8; 3] {
+        // Its own size, padding included: `width()` is the content's, and would scale the picture.
+        let paintable = gtk::WidgetPaintable::new(Some(widget));
+        let width = paintable.intrinsic_width() as usize;
+        let height = paintable.intrinsic_height() as usize;
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, width as f64, height as f64);
+        let texture = widget
+            .native()
+            .and_then(|native| native.renderer())
+            .expect("a renderer")
+            .render_texture(
+                snapshot.to_node().expect("something drawn"),
+                Some(&gtk::graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                )),
+            );
+        let mut pixels = vec![0; width * height * 4];
+        texture.download(&mut pixels, width * 4);
+        let at = (height / 2 * width + x) * 4;
+        // Blue first.
+        [pixels[at + 2], pixels[at + 1], pixels[at]]
+    }
+
+    fn near(got: [u8; 3], hex: &str) -> bool {
+        let want = gtk::gdk::RGBA::parse(hex).unwrap();
+        [want.red(), want.green(), want.blue()]
+            .iter()
+            .zip(got)
+            .all(|(want, got)| (want * 255.0 - f32::from(got)).abs() < 3.0)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/session.sh)"]
+    fn the_keyboard_is_ringed_on_the_rows_filled_with_the_accent() {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {}",
+            home.display()
+        );
+        std::fs::create_dir_all(home.join(".config/autark")).unwrap();
+        std::fs::write(
+            home.join(".config/autark/theme.toml"),
+            "look = \"frost\"\ntheme = \"light\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join("ring-test")).unwrap();
+        gtk::init().expect("a display");
+        sheet::install(crate::CSS);
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.RingTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let shared = App::new(crate::state::State::load());
+        let win = Window::new(&app, &shared, Location::Folder(home));
+        win.window.set_default_size(1100, 640);
+        win.window.present();
+        spin();
+        let look = theme::look();
+        let palette = &look.palette;
+        // The ring is inset: the fill shows at the edge, then the ring, in the ink that reads on it.
+        let ringed = |row: &gtk::Widget, what: &str| {
+            gtk::prelude::GtkWindowExt::set_focus_visible(&win.window, false);
+            spin();
+            assert!(
+                near(drawn_at(row, 3), &palette.accent),
+                "{what} without the keyboard: {:?}",
+                drawn_at(row, 3)
+            );
+            gtk::prelude::GtkWindowExt::set_focus_visible(&win.window, true);
+            spin();
+            assert!(
+                row.state_flags().contains(gtk::StateFlags::FOCUS_VISIBLE),
+                "{what} is not where the keyboard is"
+            );
+            assert!(near(drawn_at(row, 0), &palette.accent), "{what}'s edge");
+            assert!(
+                near(drawn_at(row, 3), &palette.on_accent),
+                "{what}'s ring is {:?}, not {}",
+                drawn_at(row, 3),
+                palette.on_accent
+            );
+        };
+
+        let place = all(win.sidebar.upcast_ref())
+            .into_iter()
+            .find(|widget| widget.has_css_class("place") && widget.has_css_class("current"))
+            .expect("the picked place");
+        place.grab_focus();
+        ringed(&place, "the picked place");
+
+        win.views.set_visible_child_name("list");
+        spin();
+        win.selection.select_item(0, true);
+        win.focus_view();
+        spin();
+        let row = std::iter::successors(gtk::prelude::GtkWindowExt::focus(&win.window), |widget| {
+            widget.parent()
+        })
+        .find(|widget| widget.css_name() == "row")
+        .expect("the keyboard on a row of the list");
+        assert!(row.state_flags().contains(gtk::StateFlags::SELECTED));
+        ringed(&row, "the selected row");
+        win.window.close();
     }
 
     #[test]

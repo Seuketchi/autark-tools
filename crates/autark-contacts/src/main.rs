@@ -1,9 +1,14 @@
 //! Contacts: every account's address books in one place, over CardDAV. Accounts are signed in once, by
 //! `autark-accounts`. While it runs it also serves `org.autark.Contacts1` for Mail.
 
+#[cfg(test)]
+mod add_account_test;
 mod backend;
 mod editor;
 mod logic;
+#[cfg(test)]
+#[path = "../../autark-common/testing/pane_check.rs"]
+mod pane_check;
 mod service;
 mod window;
 

@@ -1,6 +1,7 @@
 //! What each part of the Control Center says for the state it is given. No widgets here: the tiles, the sliders and
 //! the strip only show these, so the words and the rules are tested without a display.
 
+use autark_airplane::Status;
 use autark_common::theme::Mode;
 
 use super::bluetooth::Bluetooth;
@@ -44,6 +45,40 @@ pub fn bluetooth_tile(state: &Bluetooth) -> Option<Tile> {
             },
         )),
     }
+}
+
+/// The airplane tile, or nothing on a machine with no radio. It stays while airplane mode is on or radios are still
+/// to be switched back, whatever radios there are now.
+pub fn airplane_tile(status: &Status, radios: bool) -> Option<Tile> {
+    let waiting = !status.pending.is_empty();
+    if !radios && !status.on && !waiting {
+        return None;
+    }
+    Some(match (status.on, status.trial_left) {
+        (true, Some(0)) => tile(true, "Coming back"),
+        (true, Some(left)) => tile(true, format!("{left} s left")),
+        (true, None) => tile(true, "On"),
+        (false, _) if waiting => tile(false, "Waiting"),
+        (false, _) => tile(false, "Off"),
+    })
+}
+
+/// The line under the tiles: how long until the radios come back, what is still to be switched back, or which are on
+/// although airplane mode is (`on_anyway`).
+pub fn airplane_note(status: &Status, on_anyway: &[String]) -> Option<String> {
+    if !status.on {
+        return (!status.pending.is_empty())
+            .then(|| format!("Waiting to switch back on: {}.", status.pending.join(", ")));
+    }
+    if status.trial_left == Some(0) {
+        return Some("The radios are coming back.".to_owned());
+    }
+    let still = (!on_anyway.is_empty()).then(|| format!("Still switched on: {}.", on_anyway.join(", ")));
+    let trial = status
+        .trial_left
+        .map(|left| format!("The radios come back in {left} s unless you keep airplane mode on."));
+    let lines: Vec<String> = still.into_iter().chain(trial).collect();
+    (!lines.is_empty()).then(|| lines.join(" "))
 }
 
 /// Do Not Disturb is the notification daemon's Focus.
@@ -167,6 +202,62 @@ mod tests {
     }
 
     use super::*;
+
+    fn airplane(on: bool, trial_left: Option<u64>, pending: &[&str]) -> Status {
+        Status {
+            on,
+            trial_left,
+            pending: pending.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_airplane_tile_counts_down_and_is_left_out_without_a_radio() {
+        let off = airplane(false, None, &[]);
+        assert_eq!(airplane_tile(&off, false), None);
+        assert_eq!(airplane_tile(&off, true), Some(tile(false, "Off")));
+        let kept = airplane(true, None, &[]);
+        assert_eq!(airplane_tile(&kept, true), Some(tile(true, "On")));
+        let trial = airplane(true, Some(87), &[]);
+        assert_eq!(airplane_tile(&trial, true), Some(tile(true, "87 s left")));
+        let due = airplane(true, Some(0), &[]);
+        assert_eq!(airplane_tile(&due, true), Some(tile(true, "Coming back")));
+        // A radio that went away must not take the way out of airplane mode with it.
+        assert_eq!(airplane_tile(&kept, false), Some(tile(true, "On")));
+        let waiting = airplane(false, None, &["phy0"]);
+        assert_eq!(airplane_tile(&waiting, false), Some(tile(false, "Waiting")));
+    }
+
+    #[test]
+    fn the_airplane_line_says_when_the_radios_come_back_or_which_are_waited_for() {
+        let note = |status: Status, on: &[&str]| {
+            let on: Vec<String> = on.iter().map(|name| (*name).to_owned()).collect();
+            airplane_note(&status, &on)
+        };
+        assert_eq!(note(airplane(false, None, &[]), &["Wi-Fi (phy0)"]), None);
+        assert_eq!(note(airplane(true, None, &[]), &[]), None);
+        assert_eq!(
+            note(airplane(true, Some(87), &[]), &[]).as_deref(),
+            Some("The radios come back in 87 s unless you keep airplane mode on.")
+        );
+        // The time is up and the revert is on its way.
+        assert_eq!(
+            note(airplane(true, Some(0), &[]), &[]).as_deref(),
+            Some("The radios are coming back.")
+        );
+        assert_eq!(
+            note(airplane(false, None, &["Wi-Fi (phy0)"]), &[]).as_deref(),
+            Some("Waiting to switch back on: Wi-Fi (phy0).")
+        );
+        assert_eq!(
+            note(airplane(true, None, &[]), &["Wi-Fi (phy0)"]).as_deref(),
+            Some("Still switched on: Wi-Fi (phy0).")
+        );
+        assert_eq!(
+            note(airplane(true, Some(5), &[]), &["Wi-Fi (phy0)"]).as_deref(),
+            Some("Still switched on: Wi-Fi (phy0). The radios come back in 5 s unless you keep airplane mode on.")
+        );
+    }
 
     #[test]
     fn the_wifi_tile_names_the_network_and_is_left_out_without_a_device() {

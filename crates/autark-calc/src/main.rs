@@ -2,6 +2,9 @@
 //! from it; Esc clears. See `calc` for what it understands.
 
 mod calc;
+#[cfg(test)]
+#[path = "../../autark-common/testing/pane_check.rs"]
+mod pane_check;
 mod window;
 
 use gtk::glib;

@@ -1,9 +1,12 @@
-//! The tunnels: one openvpn each, started from a sanitised copy of the caller's profile in a folder only root can
-//! read, and driven through its management socket. What openvpn asks for goes out as an `Event` for the bus to send
-//! the person who connected; their answer comes back through `answer`. No D-Bus here, so a test can drive it all.
+//! The tunnels. An OpenVPN one is one openvpn, started from a sanitised copy of the caller's profile in a folder only
+//! root can read, and driven through its management socket. A WireGuard one has no process: systemd-networkd builds it
+//! (`wg_net`) once its owner has answered with its keys, and a thread follows its interface. What a tunnel asks for
+//! goes out as an `Event` for the bus to send the person who connected; their answer comes back through `answer`. No
+//! D-Bus here, so a test can drive it all.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -13,7 +16,13 @@ use std::time::{Duration, Instant};
 
 use crate::files::{self, Dir};
 use crate::mgmt::{self, DynamicChallenge, Login, Message, Pending, Request};
-use crate::{name, profile, trust};
+use crate::wg_keys::Keys;
+use crate::wg_profile::{self, Conf, Key, Preshared};
+use crate::{name, profile, trust, wg_net};
+
+/// What a call for a tunnel that isn't there, or has nothing to answer, is refused with; the client goes by these.
+pub(crate) const NOT_CONNECTED: &str = "isn't connected";
+pub(crate) const NOT_ASKING: &str = "isn't asking for anything";
 
 /// Where things are; `Config::system()` in the helper, somewhere else in a test.
 #[derive(Clone)]
@@ -25,6 +34,8 @@ pub struct Config {
     /// How `openvpn` is checked before root runs it: `trust::root_owned` in the helper. Only a test, which can't have a
     /// root-owned fake, passes something else; nothing a caller sends can change it.
     pub trust_openvpn: fn(&Path) -> Result<PathBuf, String>,
+    /// Where WireGuard tunnels are built.
+    pub wireguard: wg_net::Host,
 }
 
 impl Config {
@@ -34,6 +45,7 @@ impl Config {
             run_dir: PathBuf::from("/run/autark-vpn"),
             dns_updown: PathBuf::from("/usr/libexec/openvpn/dns-updown"),
             trust_openvpn: trust::root_owned,
+            wireguard: wg_net::Host::system(),
         }
     }
 }
@@ -97,6 +109,17 @@ struct Inner {
     /// Its owner stopped it: what openvpn says as it goes is no failure. Stopped while it waits for a login, it says
     /// "could not read Auth username/password/ok/string from management interface", which is only the stop.
     stopping: bool,
+    /// Set for a WireGuard tunnel, which has no openvpn.
+    wireguard: Option<Wireguard>,
+}
+
+struct Wireguard {
+    conf: Conf,
+    table: u32,
+    /// The keys have come, so the tunnel is being built or is up.
+    built: bool,
+    /// When it's taken down again unless its owner keeps it.
+    trial: Option<Instant>,
 }
 
 struct Tunnel {
@@ -108,11 +131,88 @@ pub struct Manager {
     config: Config,
     sink: Sink,
     tunnels: Mutex<HashMap<String, Arc<Tunnel>>>,
+    /// Held while networkd is given or relieved of a tunnel: its reload is of everything.
+    networkd: Mutex<()>,
 }
 
 /// `~/.config/openvpn`, where autark-vpn.sh keeps the profiles too.
 pub fn profiles_dir(home: &Path) -> PathBuf {
     home.join(".config/openvpn")
+}
+
+/// The stored copy of `uid`'s WireGuard profile, which has no keys in it.
+fn read_wireguard(home: &Path, uid: u32, profile_name: &str) -> Result<Conf, String> {
+    let folder = wg_profile::profiles_dir(home).join(profile_name);
+    let dir = Dir::open(&folder, uid).map_err(|e| e.into_message(&folder.display().to_string()))?;
+    let file = format!("{profile_name}.conf");
+    let text = dir
+        .read(&file)
+        .map_err(|e| e.into_message(&folder.join(&file).display().to_string()))?;
+    let text = String::from_utf8(text).map_err(|_| format!("{file} isn't text"))?;
+    let conf = wg_profile::parse_stored(&text).map_err(|refusal| format!("{file}, {refusal}"))?;
+    // Keys are answered from the keyring: one written here would be passed over.
+    let keyed = conf.private_key.is_some()
+        || conf.peers.iter().any(|peer| matches!(peer.preshared_key, Preshared::Given(_)));
+    if keyed {
+        return Err(format!("{file} holds a key; import it, so the key goes to the keyring"));
+    }
+    Ok(conf)
+}
+
+/// Whether `profile_name` is a WireGuard profile. An OpenVPN one of the same name comes first.
+fn is_wireguard(home: &Path, profile_name: &str) -> bool {
+    let openvpn = profiles_dir(home).join(profile_name).join(format!("{profile_name}.ovpn"));
+    let wireguard = wg_profile::profiles_dir(home)
+        .join(profile_name)
+        .join(format!("{profile_name}.conf"));
+    std::fs::symlink_metadata(openvpn).is_err() && std::fs::symlink_metadata(wireguard).is_ok()
+}
+
+/// What a WireGuard tunnel asks for: the private key, and the preshared key of each peer that has one, in the
+/// profile's order.
+fn keys_request(profile_name: &str, conf: &Conf) -> Request {
+    let shared = conf.peers.iter().filter(|peer| peer.preshared_key != Preshared::Absent);
+    let fields = std::iter::once("private-key").chain(shared.map(|_| "preshared-key"));
+    Request {
+        kind: "private-key".to_owned(),
+        prompt: format!("The keys of {profile_name}"),
+        fields: fields.map(str::to_owned).collect(),
+        echo: false,
+    }
+}
+
+/// The answer to `keys_request`, each value a key and nothing else.
+fn keys_from(conf: &Conf, values: &[String]) -> Result<Keys, String> {
+    let wrong = || "that isn't the profile's keys".to_owned();
+    let mut values = values.iter().map(|value| Key::parse(value).ok_or_else(wrong));
+    let private = values.next().ok_or_else(wrong)??;
+    let mut preshared = Vec::new();
+    for peer in &conf.peers {
+        preshared.push(match peer.preshared_key {
+            Preshared::Absent => None,
+            _ => Some(values.next().ok_or_else(wrong)??),
+        });
+    }
+    match values.next() {
+        None => Ok(Keys { private, preshared }),
+        Some(_) => Err(wrong()),
+    }
+}
+
+fn keep_request(conf: &Conf) -> Request {
+    let what = if wg_net::is_full(conf) {
+        "All traffic now goes through this VPN"
+    } else {
+        "Every name is now looked up through this VPN"
+    };
+    Request {
+        kind: "keep".to_owned(),
+        prompt: format!(
+            "{what}, and someone is connected to this computer remotely. It disconnects in 2 minutes unless you keep it."
+        ),
+        fields: Vec::new(),
+        echo: false,
+    }
 }
 
 /// A profile ready to run: its config and the files it names, read before anything is started.
@@ -170,6 +270,7 @@ impl Manager {
             config,
             sink: Arc::new(sink),
             tunnels: Mutex::new(HashMap::new()),
+            networkd: Mutex::new(()),
         })
     }
 
@@ -184,31 +285,40 @@ impl Manager {
         self.tunnels.lock().unwrap().is_empty()
     }
 
-    /// The caller's profiles: name, state, and whether a login is saved for it.
+    /// The caller's profiles: name, state, and whether a login is saved for it (a WireGuard one has none).
     pub fn list(&self, uid: u32, home: &Path) -> Vec<(String, String, bool)> {
-        let Ok(entries) = std::fs::read_dir(profiles_dir(home)) else {
-            return Vec::new();
-        };
         let tunnels = self.tunnels.lock().unwrap();
-        let mut out: Vec<(String, String, bool)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
+        let state = |profile_name: &str| {
+            tunnels
+                .get(profile_name)
+                .filter(|tunnel| tunnel.uid == uid)
+                .map_or(State::Disconnected, |tunnel| tunnel.inner.lock().unwrap().state)
+                .as_str()
+                .to_owned()
+        };
+        // The folders in `base` that are `uid`'s and hold a profile with `ending`.
+        let found = |base: PathBuf, ending: &'static str| {
+            let entries = std::fs::read_dir(base).into_iter().flatten().filter_map(Result::ok);
+            entries.filter_map(move |entry| {
                 let profile_name = entry.file_name().into_string().ok()?;
                 name::check(&profile_name).ok()?;
                 let dir = Dir::open(&entry.path(), uid).ok()?;
-                if !dir.has(&format!("{profile_name}.ovpn")) {
-                    return None;
-                }
-                let state = tunnels
-                    .get(&profile_name)
-                    .filter(|tunnel| tunnel.uid == uid)
-                    .map_or(State::Disconnected, |tunnel| {
-                        tunnel.inner.lock().unwrap().state
-                    });
-                let saved = dir.has("auth");
-                Some((profile_name, state.as_str().to_owned(), saved))
+                dir.has(&format!("{profile_name}.{ending}"))
+                    .then_some((profile_name, dir))
+            })
+        };
+        let mut out: Vec<(String, String, bool)> = found(profiles_dir(home), "ovpn")
+            .map(|(profile_name, dir)| {
+                let now = state(&profile_name);
+                (profile_name, now, dir.has("auth"))
             })
             .collect();
+        for (profile_name, _) in found(wg_profile::profiles_dir(home), "conf") {
+            if !out.iter().any(|(listed, ..)| *listed == profile_name) {
+                let now = state(&profile_name);
+                out.push((profile_name, now, false));
+            }
+        }
         out.sort();
         out
     }
@@ -220,11 +330,11 @@ impl Manager {
             .get(profile_name)
             .filter(|tunnel| tunnel.uid == uid)
             .cloned()
-            .ok_or_else(|| format!("{profile_name} isn't connected"))
+            .ok_or_else(|| format!("{profile_name} {NOT_CONNECTED}"))
     }
 
-    /// Starts `profile_name` from `uid`'s profiles in `home`. What openvpn asks for goes to `listener`; asked again
-    /// while it waits for an answer, the question goes again, to the new listener.
+    /// Starts `profile_name` from `uid`'s profiles in `home`. What the tunnel asks for goes to `listener`; asked
+    /// again while it waits for an answer, the question goes again, to the new listener.
     pub fn connect(
         self: &Arc<Self>,
         uid: u32,
@@ -243,8 +353,12 @@ impl Manager {
                     ));
                 }
                 let mut inner = tunnel.inner.lock().unwrap();
-                let request = match (&inner.state, &inner.pending) {
-                    (State::NeedsInput, Some(pending)) => mgmt::ask(pending, inner.saved.as_ref()),
+                let request = match (&inner.wireguard, inner.state, &inner.pending) {
+                    (Some(wireguard), ..) if inner.stopping || wireguard.built => {
+                        (!inner.stopping && wireguard.trial.is_some()).then(|| keep_request(&wireguard.conf))
+                    }
+                    (Some(wireguard), ..) => Some(keys_request(profile_name, &wireguard.conf)),
+                    (None, State::NeedsInput, Some(pending)) => mgmt::ask(pending, inner.saved.as_ref()),
                     _ => None,
                 };
                 let Some(request) = request else {
@@ -276,27 +390,227 @@ impl Manager {
                     saved: None,
                     last_error: String::new(),
                     stopping: false,
+                    wireguard: None,
                 }),
             });
             tunnels.insert(profile_name.to_owned(), tunnel.clone());
             tunnel
         };
-        match self.start(&tunnel, uid, home, profile_name) {
-            Ok(()) => {
+        let started = if is_wireguard(home, profile_name) {
+            self.ask_for_keys(&tunnel, home, profile_name)
+        } else {
+            self.start(&tunnel, uid, home, profile_name).map(|()| {
                 self.emit(vec![Event::State {
                     owner: uid,
                     name: profile_name.to_owned(),
                     state: State::Connecting,
                     detail: String::new(),
-                }]);
-                Ok(())
-            }
+                }])
+            })
+        };
+        match started {
+            Ok(()) => Ok(()),
             Err(error) => {
                 self.tunnels.lock().unwrap().remove(profile_name);
                 let _ = std::fs::remove_dir_all(self.config.run_dir.join(profile_name));
                 Err(error)
             }
         }
+    }
+
+    /// The first half of a WireGuard connect: the profile is read, and its owner asked for its keys. Nothing is built
+    /// until they come.
+    fn ask_for_keys(&self, tunnel: &Tunnel, home: &Path, profile_name: &str) -> Result<(), String> {
+        let conf = read_wireguard(home, tunnel.uid, profile_name)?;
+        let request = keys_request(profile_name, &conf);
+        let listener = {
+            let tunnels = self.tunnels.lock().unwrap();
+            // Each tunnel routes by a table of its own.
+            let table = (wg_net::MARK..)
+                .find(|&table| {
+                    !tunnels.values().any(|other| {
+                        let inner = other.inner.lock().unwrap();
+                        inner.wireguard.as_ref().is_some_and(|wireguard| wireguard.table == table)
+                    })
+                })
+                .ok_or("there are too many tunnels")?;
+            let mut inner = tunnel.inner.lock().unwrap();
+            inner.wireguard = Some(Wireguard {
+                conf,
+                table,
+                built: false,
+                trial: None,
+            });
+            inner.state = State::NeedsInput;
+            inner.listener.clone()
+        };
+        self.emit(vec![
+            Event::NeedsInput {
+                listener,
+                name: profile_name.to_owned(),
+                request,
+            },
+            Event::State {
+                owner: tunnel.uid,
+                name: profile_name.to_owned(),
+                state: State::NeedsInput,
+                detail: String::new(),
+            },
+        ]);
+        Ok(())
+    }
+
+    /// The rest of a WireGuard connect, with the keys: the tunnel is built and followed. Or, once it's up on trial,
+    /// an empty answer keeps it.
+    fn answer_wireguard(
+        self: &Arc<Self>,
+        tunnel: Arc<Tunnel>,
+        profile_name: &str,
+        values: &[String],
+    ) -> Result<(), String> {
+        let state = |state: State, detail: String| Event::State {
+            owner: tunnel.uid,
+            name: profile_name.to_owned(),
+            state,
+            detail,
+        };
+        let nothing_asked = || format!("{profile_name} {NOT_ASKING}");
+        let (conf, table, keys) = {
+            let mut inner = tunnel.inner.lock().unwrap();
+            let now = inner.state;
+            let stopping = inner.stopping;
+            let wireguard = inner.wireguard.as_mut().filter(|_| !stopping).ok_or_else(nothing_asked)?;
+            if wireguard.built {
+                if !values.is_empty() || wireguard.trial.take().is_none() {
+                    return Err(nothing_asked());
+                }
+                drop(inner);
+                self.emit(vec![state(now, String::new())]);
+                return Ok(());
+            }
+            let keys = keys_from(&wireguard.conf, values)?;
+            wireguard.built = true;
+            let built = (wireguard.conf.clone(), wireguard.table, keys);
+            inner.state = State::Connecting;
+            built
+        };
+        self.emit(vec![state(State::Connecting, String::new())]);
+        let host = &self.config.wireguard;
+        let link = name::tunnel(profile_name);
+        // The lookups first: they may take long, and others shouldn't wait for them.
+        let built = wg_net::resolved(host, &conf).and_then(|conf| {
+            let _one = self.networkd.lock().unwrap();
+            // Disconnected while the lookups ran: nothing is built.
+            if tunnel.inner.lock().unwrap().stopping {
+                return Ok(false);
+            }
+            wg_net::up(host, &link, table, &conf, &keys).map(|()| true)
+        });
+        if !matches!(built, Ok(true)) {
+            self.tunnels.lock().unwrap().remove(profile_name);
+            let stopping = tunnel.inner.lock().unwrap().stopping;
+            let detail = match &built {
+                Err(why) if !stopping => why.clone(),
+                _ => String::new(),
+            };
+            self.emit(vec![state(State::Disconnected, detail)]);
+            // Stopped by its owner: whatever else went wrong is nothing to tell them.
+            return if stopping { Ok(()) } else { built.map(drop) };
+        }
+        // A peer that never answers would leave all traffic, or every lookup, with nowhere to go.
+        if (wg_net::is_full(&conf) || !conf.dns.is_empty()) && wg_net::remote(&host.proc_net) {
+            let listener = {
+                let mut inner = tunnel.inner.lock().unwrap();
+                if let Some(wireguard) = inner.wireguard.as_mut() {
+                    wireguard.trial = Some(Instant::now() + host.trial);
+                }
+                inner.listener.clone()
+            };
+            self.emit(vec![Event::NeedsInput {
+                listener,
+                name: profile_name.to_owned(),
+                request: keep_request(&conf),
+            }]);
+        }
+        let manager = self.clone();
+        let profile_name = profile_name.to_owned();
+        std::thread::spawn(move || manager.follow(&tunnel, &profile_name, wg_net::probes(&conf)));
+        Ok(())
+    }
+
+    /// Watches a built WireGuard tunnel until it's stopped or lost, then removes it. It's connected once its
+    /// interface has heard from a peer.
+    fn follow(&self, tunnel: &Tunnel, profile_name: &str, probes: Vec<SocketAddr>) {
+        let host = &self.config.wireguard;
+        let link = name::tunnel(profile_name);
+        let state = |state: State| Event::State {
+            owner: tunnel.uid,
+            name: profile_name.to_owned(),
+            state,
+            detail: String::new(),
+        };
+        let started = Instant::now();
+        let mut seen = false;
+        let mut probed: Option<Instant> = None;
+        let detail = loop {
+            let connected = {
+                let mut inner = tunnel.inner.lock().unwrap();
+                if inner.stopping {
+                    break String::new();
+                }
+                let trial = inner.wireguard.as_ref().and_then(|wireguard| wireguard.trial);
+                if trial.is_some_and(|until| Instant::now() >= until) {
+                    inner.stopping = true;
+                    inner.state = State::Disconnecting;
+                    drop(inner);
+                    self.emit(vec![state(State::Disconnecting)]);
+                    break "someone was connected remotely, and it wasn't kept".to_owned();
+                }
+                inner.state == State::Connected
+            };
+            match wg_net::heard(host, &link) {
+                None if seen => break "the tunnel's interface is gone".to_owned(),
+                None if started.elapsed() > host.appear => {
+                    break "networkd didn't make the tunnel's interface; its log says why".to_owned();
+                }
+                None => {}
+                Some(bytes) => {
+                    seen = true;
+                    if bytes > 0 && !connected {
+                        let mut inner = tunnel.inner.lock().unwrap();
+                        if !inner.stopping {
+                            inner.state = State::Connected;
+                            drop(inner);
+                            self.emit(vec![state(State::Connected)]);
+                        }
+                    } else if !connected && probed.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+                        probes.iter().for_each(|&address| (host.probe)(&link, address));
+                        probed = Some(Instant::now());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(if connected { 500 } else { 50 }));
+        };
+        let removed = {
+            let _one = self.networkd.lock().unwrap();
+            // This thread built it, so it goes even if the files saying so are gone.
+            let removed = wg_net::remove(host, &link);
+            self.tunnels.lock().unwrap().remove(profile_name);
+            removed
+        };
+        let detail = match removed {
+            Ok(()) => detail,
+            Err(error) => {
+                eprintln!("vpn helper: {link} isn't all removed: {error}");
+                format!("it couldn't be removed: {error}")
+            }
+        };
+        self.emit(vec![Event::State {
+            owner: tunnel.uid,
+            name: profile_name.to_owned(),
+            state: State::Disconnected,
+            detail,
+        }]);
     }
 
     fn start(
@@ -590,13 +904,16 @@ impl Manager {
     }
 
     /// Answers what `profile_name` asked its owner for; `values` in the order of the request's fields.
-    pub fn answer(&self, uid: u32, profile_name: &str, values: &[String]) -> Result<(), String> {
+    pub fn answer(self: &Arc<Self>, uid: u32, profile_name: &str, values: &[String]) -> Result<(), String> {
         let tunnel = self.mine(uid, profile_name)?;
+        if tunnel.inner.lock().unwrap().wireguard.is_some() {
+            return self.answer_wireguard(tunnel, profile_name, values);
+        }
         let mut inner = tunnel.inner.lock().unwrap();
         let pending = inner
             .pending
             .take()
-            .ok_or_else(|| format!("{profile_name} isn't asking for anything"))?;
+            .ok_or_else(|| format!("{profile_name} {NOT_ASKING}"))?;
         let lines = match mgmt::answer(&pending, inner.saved.as_ref(), values) {
             Ok(lines) => lines,
             Err(error) => {
@@ -619,10 +936,46 @@ impl Manager {
         Ok(())
     }
 
+    /// Removes what's left of WireGuard tunnels this helper doesn't have: a helper that died left them.
+    pub fn sweep(&self) {
+        let host = &self.config.wireguard;
+        let _one = self.networkd.lock().unwrap();
+        for link in wg_net::leftovers(host) {
+            let live = self.tunnels.lock().unwrap().iter().any(|(profile_name, tunnel)| {
+                let inner = tunnel.inner.lock().unwrap();
+                name::tunnel(profile_name) == link
+                    && inner.wireguard.as_ref().is_some_and(|wireguard| wireguard.built)
+            });
+            if !live && let Err(error) = wg_net::down(host, &link) {
+                eprintln!("vpn helper: {link} isn't all removed: {error}");
+            }
+        }
+    }
+
     /// Stops `profile_name`, if it's the caller's.
     pub fn disconnect(&self, uid: u32, profile_name: &str) -> Result<(), String> {
         let tunnel = self.mine(uid, profile_name)?;
         let mut inner = tunnel.inner.lock().unwrap();
+        if let Some(built) = inner.wireguard.as_ref().map(|wireguard| wireguard.built) {
+            if inner.stopping {
+                return Ok(());
+            }
+            inner.stopping = true;
+            // A built one is removed by the thread that follows it.
+            let now = if built { State::Disconnecting } else { State::Disconnected };
+            inner.state = now;
+            drop(inner);
+            if !built {
+                self.tunnels.lock().unwrap().remove(profile_name);
+            }
+            self.emit(vec![Event::State {
+                owner: uid,
+                name: profile_name.to_owned(),
+                state: now,
+                detail: String::new(),
+            }]);
+            return Ok(());
+        }
         if Self::send(&mut inner, &["signal SIGTERM".to_owned()]).is_err() {
             let pid = inner
                 .pid

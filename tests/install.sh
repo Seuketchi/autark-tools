@@ -26,16 +26,24 @@ S=$TMP/stubs; mkdir -p "$S"
 cat > "$S/cargo" << 'EOS'
 #!/bin/bash
 # Logs its arguments and where it ran. Builds the --bin names it is given, else $STUB_BINS, into $CARGO_TARGET_DIR/release (default ./target).
-echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target})" >> "$STUB_LOG/cargo.log"
+echo "cargo $* (in $(pwd), target ${CARGO_TARGET_DIR:-./target}), jobs ${CARGO_BUILD_JOBS:-unset}, home ${CARGO_HOME:-unset}" >> "$STUB_LOG/cargo.log"
 [ -z "${STUB_CARGO_FAIL:-}" ] || { echo "error: could not compile" >&2; exit 101; }
+# like cargo: build scripts are run from the target folder, which a noexec mount refuses
+if [ -n "${STUB_NOEXEC:-}" ] && [[ ${CARGO_TARGET_DIR:-./target}/ == "$STUB_NOEXEC"/* ]]; then
+  echo "error: failed to run custom build command: $CARGO_TARGET_DIR/release/build/x/build-script-build (never executed): Permission denied (os error 13)" >&2; exit 101
+fi
 bins=()
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --bin ] && bins+=("${args[i + 1]}"); done
 [ ${#bins[@]} -gt 0 ] || read -r -a bins <<< "$STUB_BINS"
-out=${CARGO_TARGET_DIR:-./target}/release; mkdir -p "$out"
+out=${CARGO_TARGET_DIR:-./target}/release; mkdir -p "$out/deps"
 for b in "${bins[@]}"; do
   [ "$b" = "${STUB_SKIP:-}" ] && continue
-  printf '\177ELF %s v%s\n' "$b" "${STUB_VER:-1}" > "$out/$b"; chmod +x "$out/$b"
+  # like cargo: rebuilt only when a source is newer than the last artifact, and copied out to release/ every time
+  if [ ! -e "$out/deps/$b" ] || [ -n "$(find . -type f -newer "$out/deps/$b" -print -quit)" ]; then
+    printf '\177ELF %s v%s\n' "$b" "${STUB_VER:-1}" > "$out/deps/$b"; chmod +x "$out/deps/$b"
+  fi
+  cp -p "$out/deps/$b" "$out/$b"
 done
 EOS
 cat > "$S/systemctl" << 'EOS'
@@ -60,31 +68,44 @@ cat > "$S/systemd-run" << 'EOS'
 # systemd-run --wait ... --property=K=V --setenv=K=V CMD ARGS: run CMD here, with the setenv values (but a temp CARGO_TARGET_DIR/HOME)
 echo "systemd-run $*" >> "$STUB_LOG/systemd-run.log"
 [ -z "${STUB_SANDBOX_FAIL:-}" ] || { echo "sandbox failed" >&2; exit 1; }
-wd=.
+wd=. dynamic=0 cache= execpaths=
 while [ $# -gt 0 ]; do
   case $1 in
     --property=WorkingDirectory=*) wd=${1#--property=WorkingDirectory=}; shift ;;
     --setenv=PATH=* | --setenv=HOME=*) shift ;;   # the stand-ins live on the caller's PATH
     --setenv=*) export "${1#--setenv=}"; shift ;;
+    --property=DynamicUser=yes) dynamic=1; shift ;;
+    --property=ExecPaths=*) execpaths+=" ${1#--property=ExecPaths=}"; shift ;;
+    --property=CacheDirectory=*)   # kept from run to run, under the temp root
+      cache=${1#--property=CacheDirectory=}
+      export CACHE_DIRECTORY=$AUTARK_INSTALL_ROOT/var/cache/private/$cache; mkdir -p "$CACHE_DIRECTORY"; shift ;;
     -*) shift ;;
     *) break ;;
   esac
 done
 export CARGO_TARGET_DIR=$STUB_LOG/sandbox-target CARGO_HOME=$STUB_LOG/sandbox-cargo STATE_DIRECTORY=$AUTARK_INSTALL_ROOT/var/lib/private/autark-tools-build
 mkdir -p "$STATE_DIRECTORY"
+# systemd mounts a DynamicUser's cache folder noexec (it is an ID-mapped mount), unless ExecPaths= names it
+if [ "$dynamic" = 1 ] && [ -n "$cache" ] && [[ " $execpaths " != *" /var/cache/$cache "* ]]; then export STUB_NOEXEC=$CACHE_DIRECTORY; fi
 cd "$wd" && "$@"
 EOS
 cat > "$S/meson" << 'EOS'
 #!/bin/bash
-# meson setup [--options] BUILDDIR SOURCEDIR: logs, and makes the build folder.
+# meson setup [--options] BUILDDIR SOURCEDIR: logs, and makes the build folder. Like meson, a folder already set up stays as it is.
 echo "meson $*" >> "$STUB_LOG/meson.log"
-for a in "$@"; do case $a in -*) ;; setup) ;; *) mkdir -p "$a"; break ;; esac; done
+dirs=(); for a in "$@"; do case $a in -* | setup) ;; *) dirs+=("$a") ;; esac; done
+[ -e "${dirs[0]}/source" ] || { mkdir -p "${dirs[0]}"; printf '%s\n' "$PWD/${dirs[1]}" > "${dirs[0]}/source"; }
 EOS
 cat > "$S/ninja" << 'EOS'
 #!/bin/bash
 # ninja -C BUILDDIR: "builds" the Wayfire plugin there.
 echo "ninja $*" >> "$STUB_LOG/meson.log"
-[ "$1" = -C ] && printf '\177ELF libautark-decor.so v%s\n' "${STUB_VER:-1}" > "$2/libautark-decor.so"
+[ "$1" = -C ] && [ -d "$(cat "$2/source")" ] || { echo "ninja: error: the source folder is gone" >&2; exit 1; }
+printf '\177ELF libautark-decor.so v%s\n' "${STUB_VER:-1}" > "$2/libautark-decor.so"
+EOS
+cat > "$S/nproc" << 'EOS'
+#!/bin/bash
+echo "${STUB_NPROC:-12}"
 EOS
 cat > "$S/su" << 'EOS'
 #!/bin/bash
@@ -92,6 +113,10 @@ cat > "$S/su" << 'EOS'
 echo "su $*" >> "$STUB_LOG/su.log"
 if [ "$1" = -s ]; then exec bash -c "$5"; fi
 exit 0
+EOS
+cat > "$S/udevadm" << 'EOS'
+#!/bin/bash
+echo "udevadm $*" >> "$STUB_LOG/udevadm.log"
 EOS
 cat > "$S/fc-cache" << 'EOS'
 #!/bin/bash
@@ -102,7 +127,7 @@ EOS
 chmod +x "$S"/*
 export STUB_LOG=$TMP/log; mkdir -p "$STUB_LOG"
 export PATH=$S:$PATH
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME CARGO_TARGET_DIR AUTARK_INSTALL_ROOT AUTARK_INSTALL_TEST WAYFIRE_CONFIG_FILE CARGO_BUILD_JOBS STUB_NPROC CACHE_DIRECTORY
 export STUB_BINS="autark-launcher autark-dock autark-notifyd autark-bar autark-alpha autark-beta autark-beta-helper autark-stats autark-stats-power autark-settings autark-settings-helper autark-fingerprint-sudo autark-hw-helper autark-vpn-helper autark-splash-font autark-netpolicy autark-files autark-files-picker"
 
 # ---- the repository ------------------------------------------------------------------------------------------------------------
@@ -153,6 +178,7 @@ mkrepo() { # dir
   mkdir -p "$R/crates/autark-reclaim/data/reclaim.d"
   printf '[[entry]]\nid = "trash"\nkind = "trash"\nauto = true\n' > "$R/crates/autark-reclaim/data/reclaim.d/00-autark.toml"
   echo '<policyconfig/>' > "$R/crates/autark-netpolicy/data/org.autark.netpolicy.policy"
+  mkdir -p "$R/crates/autark-hw/data"; cp "$ROOT"/crates/autark-hw/data/*.rules "$R/crates/autark-hw/data/"
   mkdir -p "$R/plugins/autark-decor"
   echo "project('autark-decor', 'cpp')" > "$R/plugins/autark-decor/meson.build"
   echo '<wayfire/>' > "$R/plugins/autark-decor/autark-decor.xml"
@@ -527,6 +553,107 @@ check "fonts: a failing fc-cache is a warning, the install stands" 0 "$rc"
 has "fonts: and the warning says how to refresh" "$out" "fc-cache did not refresh ~/.local/share/fonts/autark"
 exists "fonts: the font is installed" "$HOME/.local/share/fonts/autark/Figtree-Variable.ttf"
 
+# ---- clipsend: a script in ~/.local/bin and its two units; a copy that differs is replaced, and is in the backup -------------------------
+R0=$R; mkrepo "$TMP/repo.clip"; mkdir "$R/data/clipsend"; cp "$ROOT"/data/clipsend/* "$R/data/clipsend/"
+newhome clip; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
+out=$(inst --dry-run)
+has "clipsend: dry-run plans the script" "$out" "install  script   ~/.local/bin/clipsend"
+has "clipsend: and its units" "$out" "install  unit     ~/.config/systemd/user/clipsend-watch.service"
+has "clipsend: --enable would enable them" "$out" "clipsend-receive.service clipsend-watch.service"
+out=$(inst); rc=$?
+check "clipsend: exits 0" 0 "$rc"
+check "clipsend: the script is the repo's" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+check "clipsend: and can be run" 755 "$(stat -c %a "$C")"
+for u in clipsend-watch.service clipsend-receive.service; do
+  check "clipsend: $u is the repo's, under a line that says who installed it" "$(cat "$ROOT/data/clipsend/$u")" "$(tail -n +2 "$HOME/.config/systemd/user/$u")"
+  check "clipsend: $u does not claim to run from /usr/bin" "# Installed by autark-tools install.sh (commit $(git -C "$R" rev-parse HEAD))." "$(head -n 1 "$HOME/.config/systemd/user/$u")"
+done
+out=$(inst --rollback)
+absent "clipsend: rollback removes the script it created" "$C"
+absent "clipsend: and the units" "$HOME/.config/systemd/user/clipsend-watch.service"
+# the watcher needs the desktop: it starts with it, not at login before there is one, and stops with it
+W=$ROOT/data/clipsend/clipsend-watch.service
+for line in After=graphical-session.target PartOf=graphical-session.target WantedBy=graphical-session.target; do
+  check "clipsend: the watcher's unit has $line" 1 "$(grep -cx "$line" "$W")"
+done
+lacks "clipsend: and nothing starts it at login" "$(cat "$W")" "default.target"
+# --enable turns them on for everyone who has this script: each does nothing where there is nothing for it to do
+check "clipsend: the watcher only runs with machines to send to" 1 "$(grep -cx 'ConditionPathExists=%h/.config/clipsend/peers' "$W")"
+cond=$(sed -n "s/^ExecCondition=\/bin\/sh -c '\(.*\)'$/\1/p" "$ROOT/data/clipsend/clipsend-receive.service")
+mkdir -p "$TMP/has.tailscale" "$TMP/no.tailscale"; printf '#!/bin/sh\n' > "$TMP/has.tailscale/tailscale"; chmod 755 "$TMP/has.tailscale/tailscale"
+check "clipsend: the receiver runs with Tailscale" 0 "$([ -n "$cond" ] && PATH=$TMP/has.tailscale /bin/sh -c "$cond"; echo $?)"
+r=$([ -n "$cond" ] && PATH=$TMP/no.tailscale /bin/sh -c "$cond"; echo $?)
+check "clipsend: and is skipped, not failed, without (exit 1 to 254)" yes "$([ "$r" -ge 1 ] && [ "$r" -le 254 ] && echo yes || echo no)"
+SD=; for f in /usr/lib/systemd/systemd /lib/systemd/systemd; do [ -x "$f" ] && { SD=$f; break; }; done
+# what a user manager would start for <target>, from a HOME and a runtime folder of its own (--test starts nothing, and needs no bus)
+starts() { env -i PATH=/usr/bin:/bin HOME="$UH" XDG_CONFIG_HOME="$UH/.config" XDG_RUNTIME_DIR="$UH/run" timeout 20 "$SD" --user --test --unit="$1" 2> /dev/null | tr -d '\0'; }
+UH=$TMP/home.manager; mkdir -p "$UH/.config/systemd/user/graphical-session.target.wants" "$UH/run"; chmod 700 "$UH/run"
+cp "$W" "$UH/.config/systemd/user/"; ln -s ../clipsend-watch.service "$UH/.config/systemd/user/graphical-session.target.wants/"
+if [ -n "$SD" ] && desktop=$(starts graphical-session.target) && grep -q "Action: graphical-session.target -> start" <<< "$desktop"; then
+  has "clipsend: systemd starts the watcher with the desktop" "$desktop" "Action: clipsend-watch.service -> start"
+  has "clipsend: after it" "$(awk '/ Unit [^ ]*:$/ { mine = / clipsend-watch.service:$/ } mine' <<< "$desktop")" "After: graphical-session.target"
+  lacks "clipsend: and not at login" "$(starts default.target)" "Action: clipsend-watch.service"
+else ok "clipsend: no systemd user manager to ask here, so what it would start is not checked"; fi
+# the owner's units from before that: the watcher's is updated, and what enabled it moves with it
+OLDW=$TMP/old-watch.service
+printf '%s\n' '[Unit]' 'Description=clipsend: Universal Clipboard, every copy also goes to your online peers' 'After=graphical-session.target' '' \
+  '[Service]' 'ExecStart=%h/.local/bin/clipsend --watch' 'Restart=always' 'RestartSec=30' '' '[Install]' 'WantedBy=default.target' > "$OLDW"
+for by in owner install.sh; do   # as the owner wrote it, and as an earlier install.sh put it there
+  newhome "clip.$by"; U=$HOME/.config/systemd/user/clipsend-watch.service; mkdir -p "$(dirname "$U")"
+  if [ "$by" = owner ]; then cp "$OLDW" "$U"; else { echo "# Installed by autark-tools install.sh (commit old)."; cat "$OLDW"; } > "$U"; fi
+  was=$(cat "$U")
+  mkdir -p "$STUB_LOG/enabled"; : > "$STUB_LOG/enabled/clipsend-watch.service"; : > "$STUB_LOG/systemctl.log"
+  has "clipsend: dry-run says the old unit ($by's) would be updated" "$(inst --dry-run)" "update   unit     ~/.config/systemd/user/clipsend-watch.service"
+  out=$(inst)
+  has "clipsend: the old unit ($by's) is updated, and it says so" "$out" "updated   ~/.config/systemd/user/clipsend-watch.service"
+  check "clipsend: it is the repo's now ($by's)" "$(cat "$W")" "$(tail -n +2 "$U")"
+  has "clipsend: enabled, it is enabled anew: with the desktop, not at login ($by's)" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user reenable clipsend-watch.service"
+  : > "$STUB_LOG/systemctl.log"
+  inst --rollback > /dev/null
+  check "clipsend: rollback brings the old unit back ($by's)" "$was" "$(cat "$U")"
+  has "clipsend: and enables that one as it was ($by's)" "$(cat "$STUB_LOG/systemctl.log")" "systemctl --user reenable clipsend-watch.service"
+  rm -f "$STUB_LOG/enabled/clipsend-watch.service"; : > "$STUB_LOG/systemctl.log"
+  out=$(inst)
+  lacks "clipsend: a watcher that was not enabled stays so ($by's)" "$(cat "$STUB_LOG/systemctl.log")" "enable clipsend-watch.service"
+done
+# the owner's copy from before it was in the repository, and a unit they changed
+newhome clip2; C=$HOME/.local/bin/clipsend; T=$HOME/.local/share/autark-tools
+mkdir -p "$HOME/.local/bin" "$HOME/.config/systemd/user"
+# a stand-in for the old script, which the copy of install.sh here is told to know; the real one's sha256 is in install.sh
+echo 'old clipsend' > "$C"; chmod 755 "$C"
+sed -i "s/^SUPERSEDED=\"/&clipsend:$(sha256sum < "$C" | cut -d' ' -f1) /" "$R/install.sh"
+echo 'my unit' > "$HOME/.config/systemd/user/clipsend-watch.service"
+has "clipsend: dry-run says it would replace the owner's" "$(inst --dry-run)" "replace  script   ~/.local/bin/clipsend"
+out=$(inst); rc=$?
+check "clipsend: exits 0 over the owner's copy" 0 "$rc"
+has "clipsend: says the owner's copy was replaced, and where it is" "$out" "replaced  ~/.local/bin/clipsend (yours is in ~/.local/share/autark-tools/backup/"
+check "clipsend: the owner's copy is in the backup" "old clipsend" "$(cat "$T"/backup/*/bin/clipsend)"
+check "clipsend: the script is the repo's now" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+check "clipsend: the owner's unit is kept" "my unit" "$(cat "$HOME/.config/systemd/user/clipsend-watch.service")"
+has "clipsend: list counts it" "$(inst --list)" "0 moved aside, 0 pointed at /usr/bin, 1 replaced, 0 new; can be rolled back"
+sleep 1
+out=$(inst)
+has "clipsend: a second install leaves it" "$out" "kept      ~/.local/bin/clipsend (already there)"
+inst --rollback > /dev/null
+# a later version of ours replaces ours; one the owner changed stays
+echo '# next version' >> "$R/data/clipsend/clipsend"; sleep 1
+out=$(inst)
+has "clipsend: a later version replaces the one a run put there" "$out" "replaced  ~/.local/bin/clipsend"
+check "clipsend: with the new one" "$(sha256sum < "$R/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+inst --rollback > /dev/null; sleep 1
+echo '# my change' >> "$C"; mine=$(sha256sum < "$C")
+has "clipsend: dry-run would keep one the owner changed" "$(inst --dry-run)" "keep     script   ~/.local/bin/clipsend"
+out=$(inst)
+check "clipsend: one the owner changed is left alone" "$mine" "$(sha256sum < "$C")"
+has "clipsend: and it says how to get this one" "$out" "kept      ~/.local/bin/clipsend (yours, and not the one here: move it away"
+inst --rollback > /dev/null
+cp "$ROOT/data/clipsend/clipsend" "$R/data/clipsend/clipsend"; cp "$ROOT/data/clipsend/clipsend" "$C"
+check "clipsend: undoing the second install changes nothing" "$(sha256sum < "$ROOT/data/clipsend/clipsend")" "$(sha256sum < "$C")"
+inst --rollback > /dev/null
+check "clipsend: undoing the first brings the owner's back" "old clipsend" "$(cat "$C")"
+check "clipsend: and it can still be run" 755 "$(stat -c %a "$C")"
+R=$R0
+
 # ---- failures leave things as they were ------------------------------------------------------------------------------------------
 newhome fail
 mkdir -p "$HOME/.local/bin"; echo 'old alpha' > "$HOME/.local/bin/autark-alpha"; chmod +x "$HOME/.local/bin/autark-alpha"
@@ -571,6 +698,9 @@ bash -n <<< "$inner" && ok "root: the command parses as bash" || bad "root: the 
 sh -n <<< "$inner" && ok "root: the command parses as sh" || bad "root: the command does not parse as sh"
 has "root: the list says which files are replaced or new" "$out" "/usr/libexec/autark/autark-settings-helper"
 has "root: the undo is printed" "$out" "su - -c 'sh /var/lib/autark-tools/rollback.sh'"
+has "root: says where the build cache is" "$out" "/var/cache/private/autark-tools-build"
+has "root: and when to delete it" "$out" "stop trusting a crate or commit"
+has "help: says when to delete the build cache too" "$(cd "$R" && ./install.sh --help | tr '\n' ' ' | tr -s ' ')" "stop trusting a crate or commit"
 for b in $SHELLUI; do has "root: the file list has /usr/bin/$b" "$out" "  /usr/bin/$b"; done
 has "root: it says the UI must be restarted after an upgrade" "$out" "log out and back in"
 lacks "root: the file list names nothing in ~/.local/bin" "$(grep -E '^      (new|replace) ' <<< "$out")" ".local"
@@ -586,7 +716,8 @@ runroot() { # a --root command, with the real system folders moved into $RFS and
   i=${i//\/var\/lib\/autark-tools/$RFS/var/lib/autark-tools}
   AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT=$RFS timeout 120 bash -c "$i" 2>&1
 }
-: > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"; : > "$STUB_LOG/systemd-run.log"
+: > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemctl.log"; : > "$STUB_LOG/systemd-run.log"; : > "$STUB_LOG/udevadm.log"
+mkdir -p "$RFS/var/cache/private/autark-tools-build/cargo-home"; echo '[build]' > "$RFS/var/cache/private/autark-tools-build/cargo-home/config.toml"
 export STUB_VER=7
 out=$(runroot); rc=$?
 check "root run: exits 0" 0 "$rc"
@@ -644,6 +775,21 @@ sr=$(cat "$STUB_LOG/systemd-run.log")
 for prop in DynamicUser=yes NoNewPrivileges=yes ProtectSystem=strict ProtectHome=yes PrivateTmp=yes CapabilityBoundingSet= StateDirectory=autark-tools-build; do
   has "root run: the sandbox has $prop" "$sr" "--property=$prop"
 done
+# the build can't eat the machine: it is capped, and runs behind everything else
+for prop in MemoryMax=70% MemorySwapMax=0 OOMPolicy=kill Nice=10 IOSchedulingClass=idle CacheDirectory=autark-tools-build; do
+  has "root run: the build unit has $prop" "$sr" "--property=$prop"
+done
+# cargo runs the build scripts it compiles from the cache folder, which systemd mounts noexec for a DynamicUser
+has "root run: programs in the cache folder can run" "$sr" "--property=ExecPaths=/var/cache/autark-tools-build "
+# past MemoryHigh a build with no swap is only slowed, for good: it must be killed instead
+lacks "root run: the build unit is never only throttled" "$sr" "MemoryHigh"
+has "root run: cargo's home is in the cache folder too" "$cl" ", home $RFS/var/cache/private/autark-tools-build/cargo-home"
+lacks "root run: nothing of cargo's is under /tmp" "$sr" "/tmp/cargo-home"
+absent "root run: a config left in cargo's kept home is not obeyed" "$RFS/var/cache/private/autark-tools-build/cargo-home/config.toml"
+# cargo's build folder is on disk, not in the sandbox's /tmp (that is memory), and is kept for the next install
+has "root run: cargo builds in the cache folder" "$cl" "target $RFS/var/cache/private/autark-tools-build/target)"
+lacks "root run: nothing is built under /tmp/target" "$sr" "/tmp/target"
+exists "root run: the build folder is kept" "$RFS/var/cache/private/autark-tools-build/target/release"
 check "root run: the unpacked source is cleaned up" "" "$(ls -d "$RFS"/var/lib/autark-tools/src.* 2> /dev/null)"
 absent "root run: the build output is cleaned up" "$RFS/var/lib/private/autark-tools-build"
 RS=$RFS/var/lib/autark-tools
@@ -656,6 +802,16 @@ has "root run: daemon-reload and D-Bus reload ran" "$(cat "$STUB_LOG/systemctl.l
 has "root run: " "$(cat "$STUB_LOG/systemctl.log")" "systemctl reload dbus.service"
 lacks "root run: nothing enabled or restarted" "$(cat "$STUB_LOG/systemctl.log")" "enable"
 lacks "root run: nothing restarted" "$(cat "$STUB_LOG/systemctl.log")" "restart"
+KBD=$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules
+check "root run: the keyboard light's udev rule is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw/data/70-autark-kbd-light.rules)" "$(cat "$KBD" 2> /dev/null)"
+check "root run: the udev rule is mode 644" 644 "$(stat -c %a "$KBD" 2> /dev/null)"
+PHONE=$RFS/usr/lib/udev/rules.d/70-autark-iphone-charge.rules
+check "root run: the iPhone charging udev rule is the commit's" "$(git -C "$R" show HEAD:crates/autark-hw/data/70-autark-iphone-charge.rules)" "$(cat "$PHONE" 2> /dev/null)"
+check "root run: the charging rule is mode 644" 644 "$(stat -c %a "$PHONE" 2> /dev/null)"
+# the keyboard is built in and cannot be plugged in again, and a phone may already be plugged in: udev is told to look now
+check "root run: udev reads the rules, looks at the hidraw devices again and adds a plugged-in iPhone's supply again" \
+  "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw"$'\n'"udevadm trigger --action=add --subsystem-match=power_supply --sysname-match=apple_mfi_fastcharge*" \
+  "$(cat "$STUB_LOG/udevadm.log")"
 out=$(cd "$R" && AUTARK_INSTALL_TEST=1 AUTARK_INSTALL_ROOT=$RFS ./install.sh --list)
 has "list: shows the root pieces" "$out" "root pieces: commit $SHA"
 has "list: and that they match" "$out" "ok       /usr/libexec/autark/autark-settings-helper"
@@ -670,13 +826,24 @@ lacks "second root run: no restart line when nothing was swapped" "$out" "log ou
 check "second root run: no new backup folder" 1 "$(ls "$RS/backup" | wc -l)"
 # undo the first run: the helper that was there comes back, the new files go
 sleep 1
-export STUB_VER=8; out=$(runroot)
+export STUB_VER=8; out=$(runroot); rc=$?
+# over the kept build folder: the tree is dated anew (git archive dates it with the commit, older than the last build)
+check "root run over the kept build folder: exits 0" 0 "$rc"
+check "root run over the kept build folder: installs this build, not the last one" "$(printf '\177ELF autark-settings-helper v8')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
+check "root run over the kept build folder: the plugin too" "$(printf '\177ELF libautark-decor.so v8')" "$(cat "$RFS/usr/lib/wayfire/libautark-decor.so")"
+: > "$STUB_LOG/udevadm.log"
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" 2>&1); rc=$?
 check "root rollback: exits 0" 0 "$rc"
 has "root rollback: names the run" "$out" "rolled back"
+check "root rollback: a run that changed no udev rule leaves udev alone" "" "$(cat "$STUB_LOG/udevadm.log")"
 check "root rollback.sh (newest run): the v7 helper is back" "$(printf '\177ELF autark-settings-helper v7')" "$(cat "$RFS/usr/libexec/autark/autark-settings-helper")"
 echo tampered > "$RFS/usr/lib/systemd/system/autark-stats-power.service"
+: > "$STUB_LOG/udevadm.log"
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
+check "root rollback: with the udev rule gone, udev reads the rules and looks at the hidraw devices again" \
+  "udevadm control --reload"$'\n'"udevadm trigger --subsystem-match=hidraw" "$(cat "$STUB_LOG/udevadm.log")"
+has "root rollback: and says the access already given stays for now" "$out" "lasts until a reboot"
+has "root rollback: and that a plugged-in iPhone keeps charging fast for now" "$out" "until it is unplugged"
 has "root rollback of the first run: restores" "$out" "restored: /usr/libexec/autark-hw-helper"
 has "root rollback of the first run: leaves what changed since" "$out" "left alone (changed since): /usr/lib/systemd/system/autark-stats-power.service"
 check "root rollback: and it is still the changed file" "tampered" "$(cat "$RFS/usr/lib/systemd/system/autark-stats-power.service")"
@@ -684,12 +851,36 @@ absent "root rollback: installed-root.toml goes with the only run left" "$RS/ins
 check "root rollback: the old hw helper is back" "OLD hw helper" "$(cat "$RFS/usr/libexec/autark-hw-helper")"
 check "root rollback: the old unit is back" "OLD unit" "$(cat "$RFS/usr/lib/systemd/system/autark-hw-helper.service")"
 absent "root rollback: a file that was new is removed" "$RFS/usr/share/polkit-1/actions/org.autark.hardware.policy"
+absent "root rollback: and the keyboard light's udev rule" "$RFS/usr/lib/udev/rules.d/70-autark-kbd-light.rules"
+absent "root rollback: and the iPhone charging rule" "$RFS/usr/lib/udev/rules.d/70-autark-iphone-charge.rules"
 for p in usr/share/xdg-desktop-portal/portals/autark.portal usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.autark.service \
   usr/lib/systemd/user/autark-files-picker.service usr/bin/autark-files-picker; do
   absent "root rollback: the file chooser goes whole: /$p" "$RFS/$p"
 done
 out=$(AUTARK_INSTALL_TEST=1 sh "$RS/rollback.sh" "$RR" 2>&1); rc=$?
 check "root rollback: a run is undone once" 1 "$rc"
+
+# cargo's jobs: min(CPUs, min(MemAvailable, 60% of MemTotal) / 3 GB), at least 1. meminfo "-" is a system where it cannot be read.
+jobs_case() { # <cpus> <MemAvailable kB | -> <jobs> <what> [MemTotal kB]
+  rm -rf "$RFS"; mkdir -p "$RFS/proc"
+  [ "$2" = - ] || printf 'MemTotal:       %s kB\nMemFree:        1 kB\nMemAvailable:   %s kB\n' "${5:-99999999}" "$2" > "$RFS/proc/meminfo"
+  : > "$STUB_LOG/cargo.log"; : > "$STUB_LOG/systemd-run.log"
+  out=$(export STUB_NPROC=$1; runroot); rc=$?
+  check "jobs ($4): the root run exits 0" 0 "$rc"
+  has "jobs ($4): cargo gets $3" "$(cat "$STUB_LOG/cargo.log")" ", jobs $3"
+  has "jobs ($4): the systemd-run line sets it" "$(cat "$STUB_LOG/systemd-run.log")" "--setenv=CARGO_BUILD_JOBS=$3 "
+  has "jobs ($4): and it is printed" "$out" "building with CARGO_BUILD_JOBS=$3"
+}
+RFS=$TMP/rootfs-jobs
+jobs_case 12 12421428 3 "memory is the limit"
+jobs_case 12 9437184 3 "exactly 9 GB"
+jobs_case 12 9437183 2 "just under 9 GB"
+jobs_case 4 67108864 4 "CPUs are the limit"
+jobs_case 12 2097152 1 "less than 3 GB"
+jobs_case 12 - 1 "no meminfo"
+jobs_case 12 23000000 4 "60% of a 23 GB laptop is the limit" 24297940
+jobs_case 12 23000000 3 "60% of the machine is exactly 9 GB" 15728640
+jobs_case 12 23000000 2 "60% of the machine is just under 9 GB" 15728630
 
 # /usr/bin: a copy that a user could write is replaced even when its bytes match, an old build is backed up and comes back on rollback
 RFS=$TMP/rootfs2; rm -rf "$RFS"; mkdir -p "$RFS/usr/bin"
@@ -788,9 +979,15 @@ out=$(runroot); rc=$?
 check "root run: a link in the archive is refused" 1 "$rc"
 has "root run: and says so" "$out" "holds a link"
 R=$R_SAVE
+out=$(export STUB_SKIP=autark-beta; runroot); rc=$?
+check "root run: a program this build did not make is not taken from the last one" 1 "$rc"
+has "root run: and nothing is installed" "$out" "nothing was installed"
 out=$(export STUB_SANDBOX_FAIL=1; runroot); rc=$?
 check "root run: a failed sandbox build installs nothing" 1 "$rc"
 has "root run: and says so" "$out" "nothing was installed"
+why=$(grep 'nothing was installed' <<< "$out")
+has "root run: the failure names memory" "$why" "out of memory"
+has "root run: and how many jobs ran" "$why" "cargo job(s)"
 
 # ---- this repository --------------------------------------------------------------------------------------------------------------
 newhome real
@@ -829,11 +1026,19 @@ for f in "$ROOT"/crates/*/data/*; do
       | org.autark.Vpn1.conf | org.autark.vpn.policy) continue ;;                    # --root installs these
     autark-netpolicy.service | org.autark.NetPolicy1.conf | org.autark.netpolicy.policy | autark-app.nft) continue ;;   # netpolicy: --root (not enabled)
     autark-files-picker.service | org.freedesktop.impl.portal.desktop.autark.service) continue ;;   # the file chooser: --root, with its .portal
+    70-autark-kbd-light.rules | 70-autark-iphone-charge.rules) continue ;;           # the udev rules: --root
     install-helper.sh) continue ;;                                                   # run by hand, as root
   esac
   unclassified+=" $base"
 done
 check "this repo: every data file is installed, on the root list, or a known config" "" "$unclassified"
+# the keyboard light's udev rule: one line, for that one USB device, numbered before 73-seat-late.rules, which is what acts on uaccess
+check "this repo: the udev rule lets the seat's user reach the MS-1565 and nothing else" \
+  'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="1601", TAG+="uaccess"' \
+  "$(grep -hv -e '^#' -e '^$' "$ROOT"/crates/autark-hw/data/70-autark-kbd-light.rules 2> /dev/null)"
+check "this repo: the udev rule starts an iPhone on fast charging, and does nothing else" \
+  'SUBSYSTEM=="power_supply", KERNEL=="apple_mfi_fastcharge*", ACTION=="add", ATTR{charge_type}="Fast"' \
+  "$(grep -hv -e '^#' -e '^$' "$ROOT"/crates/autark-hw/data/70-autark-iphone-charge.rules 2> /dev/null)"
 # what is planned for the user must not look like something root runs
 bad_units=
 for f in "$ROOT"/crates/*/data/*.service "$ROOT"/crates/*/data/*.timer; do
@@ -850,6 +1055,7 @@ check "this repo: the D-Bus file names the unit" autark-files-picker.service "$(
 has "this repo: and the program serves it" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"$name\""
 has "this repo: the .desktop file is named for the dialogs' app id" "$(cat "$ROOT/crates/autark-files/src/picker/service.rs")" "\"org.autark.FilePicker\""
 check "this repo: no root unit is planned for the user's folders" "" "$bad_units"
+has "this repo: clipsend is planned for the user" "$out" "~/.local/bin/clipsend"
 
 echo
 if [ "$fail" = 0 ]; then echo "all passed"; else echo "FAILED"; fi

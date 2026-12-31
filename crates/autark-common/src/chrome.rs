@@ -197,6 +197,13 @@ mod tests {
             assert!(dots.contains(want), "{want}");
         }
         assert!(!dots.contains("28px"), "none of the quiet buttons' rules");
+        // A ring in the main ink, inside the 12 px, so a dot keeps its edge over any glass.
+        let dot = dots
+            .split("windowcontrols.autark-controls.autark-controls button {")
+            .nth(1)
+            .and_then(|rule| rule.split('}').next())
+            .expect("a rule for every dot");
+        assert!(dot.contains("box-shadow: inset 0 0 0 1px @text;"), "{dot}");
     }
 
     /// White on the dark looks' danger (a light red) is 2.1:1, so the close button's hover takes `@on_danger`.

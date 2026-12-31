@@ -9,6 +9,9 @@ mod editor;
 mod file;
 mod graph;
 mod markdown;
+#[cfg(test)]
+#[path = "../../autark-common/testing/pane_check.rs"]
+mod pane_check;
 mod save;
 mod state;
 mod switcher;

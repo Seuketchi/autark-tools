@@ -18,8 +18,11 @@
 #   LOOK           linen or frost: written to theme.toml as `look`
 #   THEME_EXTRA    more lines for theme.toml
 #   WAYFIRE_INI    a wayfire.ini to use instead of the generated one
+#   SIZE           the output's size, WxH (default 1280x800)
+#   BLUR_INI       a file with a [blur] section to use instead of the generated one, such as data/wayfire/blur.ini
+#                  (the generated one blurs everything). Neither SIZE nor BLUR_INI is read when WAYFIRE_INI is set.
 #   BLUR           0 to leave the blur plugin out
-#   WLR_RENDER_DRM_DEVICE  the GPU's render node (default /dev/dri/renderD128)
+#   WLR_RENDER_DRM_DEVICE  the GPU's render node (default: the first one an Intel or AMD GPU drives, which is printed)
 #   KEEP           1 to leave $LK_TMP (the logs, the screenshots) behind and print where it is
 # Needs wayfire, dbus-daemon and python3.
 
@@ -29,9 +32,37 @@ LK_REPO=$(cd "$LK_HERE" && git rev-parse --show-toplevel 2>/dev/null || echo "$L
 LK_PIDS=
 LK_LEFT=
 
+# lk_render_node [SYSFS]: the first render node an Intel or AMD driver has. The headless Wayfire fails on NVIDIA's,
+# and which GPU gets which number can change from one boot to the next.
+lk_render_node() {
+  for lk_node in "${1:-/sys/class/drm}"/renderD*; do
+    lk_driver=$(readlink -f "$lk_node/device/driver" 2>/dev/null) || continue
+    case ${lk_driver##*/} in i915 | xe | amdgpu)
+      echo "/dev/dri/${lk_node##*/}"
+      return 0
+      ;;
+    esac
+  done
+  return 1
+}
+
 session_start() {
   # $1: the theme, light or dark.
   theme=${1:-light}
+  # Checked before anything is started, so that a mistake leaves nothing to clean up.
+  case ${SIZE:-1280x800} in
+    *[!0-9x]* | *x*x* | x* | *x) lk_size_bad=1 ;;
+    *x*) lk_size_bad= ;;
+    *) lk_size_bad=1 ;;
+  esac
+  [ -z "$lk_size_bad" ] || {
+    echo "session.sh: SIZE is WxH, such as 1440x900, not '$SIZE'" >&2
+    return 1
+  }
+  [ -z "${BLUR_INI:-}" ] || grep -qs '^\[blur\]' "$BLUR_INI" || {
+    echo "session.sh: BLUR_INI ($BLUR_INI) is not a file with a [blur] section" >&2
+    return 1
+  }
   LK_TMP=$(mktemp -d /tmp/lk.XXXXXX)
   mkdir -p "$LK_TMP/run" "$LK_TMP/home/.config/autark" "$LK_TMP/home/Pictures"
   chmod 700 "$LK_TMP/run"
@@ -44,7 +75,12 @@ session_start() {
   export XDG_RUNTIME_DIR=$LK_TMP/run HOME=$LK_TMP/home XDG_CONFIG_HOME=$LK_TMP/home/.config
   export XDG_DATA_HOME=$LK_TMP/home/.local/share XDG_CACHE_HOME=$LK_TMP/home/.cache XDG_STATE_HOME=$LK_TMP/home/.local/state
   export WLR_BACKENDS=headless WLR_RENDERER=gles2 GDK_BACKEND=wayland
-  export WLR_RENDER_DRM_DEVICE=${WLR_RENDER_DRM_DEVICE:-/dev/dri/renderD128}
+  if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
+    # None of those (a virtual machine's GPU, say): the first node, as before.
+    WLR_RENDER_DRM_DEVICE=$(lk_render_node) || WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+    echo "session.sh: render node $WLR_RENDER_DRM_DEVICE" >&2
+  fi
+  export WLR_RENDER_DRM_DEVICE
   # Nothing from the desktop this runs on may leak in: its sockets would take our clicks and keys.
   unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS WAYFIRE_SOCKET WAYFIRE_CONFIG_FILE SWAYSOCK XDG_SESSION_ID XDG_SESSION_TYPE
 
@@ -63,9 +99,14 @@ plugins = $plugins
 preferred_decoration_mode = client
 
 [output:HEADLESS-1]
-mode = 1280x800@60000
+mode = ${SIZE:-1280x800}@60000
 position = 0,0
 
+EOF
+    if [ -n "${BLUR_INI:-}" ]; then
+      cat "$BLUR_INI" >>"$ini"
+    else
+      cat >>"$ini" <<EOF
 [blur]
 blur_by_default = all
 method = kawase
@@ -76,6 +117,7 @@ saturation = 1.4
 alpha_threshold = 0.5
 alpha_exponent = 2.0
 EOF
+    fi
   fi
   wayfire -c "$ini" >"$LK_TMP/wayfire.log" 2>&1 &
   LK_WAYFIRE=$!
