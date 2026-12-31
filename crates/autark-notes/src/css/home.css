@@ -28,8 +28,6 @@ window:not(.frost) .home-page .map-count {
 window:not(.frost) .home-page button.open-lit {
   min-height: 30px;
   padding: 0 12px;
-  background-color: @accent;
-  color: @on_accent;
   font-size: 13px;
   font-weight: 600;
 }

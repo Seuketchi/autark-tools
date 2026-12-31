@@ -23,7 +23,8 @@ fn file(root: &Path) -> PathBuf {
 
 impl State {
     pub fn load(root: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(file(root)) else {
+        // Only a file is read: a folder of notes from elsewhere may bring a pipe here, and the start would wait on it.
+        let Ok(text) = crate::vault::read_text(&file(root)) else {
             return Self::default();
         };
         toml::from_str(&text).unwrap_or_else(|err| {
@@ -106,6 +107,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "keep me");
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn a_state_that_is_no_file_does_not_hang_the_start() {
+        let root = folder("fifo");
+        std::fs::create_dir_all(root.join(".autark-notes")).unwrap();
+        let pipe = root.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // Nothing writes to it: a read of it would wait for ever.
+        std::os::unix::fs::symlink(&pipe, file(&root)).unwrap();
+        let (done, waited) = std::sync::mpsc::channel();
+        let read = root.clone();
+        std::thread::spawn(move || done.send(State::load(&read).pinned));
+        let pinned = waited.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(pinned, Ok(Vec::new()), "still reading");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

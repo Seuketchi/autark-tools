@@ -28,6 +28,8 @@ struct File {
     /// Where recovery copies go, and the one made of the text that could not be saved.
     recovery: PathBuf,
     copy: RefCell<Option<PathBuf>>,
+    /// The copy of another program's version that a save which then failed has made.
+    theirs: crate::save::Made,
     dirty: Cell<bool>,
     /// The file's text as last read or written, to tell a change made outside from ours.
     last_read: RefCell<String>,
@@ -201,6 +203,7 @@ fn build(app: &gtk::Application, path: &Path, recovery: PathBuf) -> Option<Rc<Fi
         mode,
         recovery,
         copy: RefCell::default(),
+        theirs: RefCell::default(),
         dirty: Cell::new(false),
         last_read: RefCell::new(text),
         dot,
@@ -452,6 +455,7 @@ impl File {
             &self.recovery,
             previous.as_deref(),
             &self.mode,
+            &self.theirs,
         );
         match saved {
             Ok(kept) => {
@@ -706,6 +710,7 @@ fn save_to(
     recovery: &Path,
     previous: Option<&Path>,
     mode: &Cell<u32>,
+    made: &crate::save::Made,
 ) -> Result<Option<PathBuf>, (std::io::Error, Option<PathBuf>)> {
     let name = path
         .file_name()
@@ -715,7 +720,7 @@ fn save_to(
         let _ = crate::save::folder(recovery);
         crate::save::copy_path(recovery, &format!("{name} (changed outside)"))
     };
-    crate::save::save(path, text, last_read, mode, theirs).map_err(|err| {
+    crate::save::save(path, text, last_read, mode, made, theirs).map_err(|err| {
         let copy = crate::save::keep(recovery, &name, text, previous, mode.get())
             .inspect_err(|copy_err| {
                 eprintln!("notes: keeping a copy of {}: {copy_err}", path.display())
@@ -752,6 +757,7 @@ mod tests {
             &recovery,
             None,
             &Cell::new(0o644),
+            &Default::default(),
         )
         .unwrap()
         .expect("theirs kept");
@@ -760,7 +766,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed");
         // As we left it: nothing to keep.
         assert_eq!(
-            save_to(&path, "again", "typed", &recovery, None, &Cell::new(0o644)).unwrap(),
+            save_to(
+                &path,
+                "again",
+                "typed",
+                &recovery,
+                None,
+                &Cell::new(0o644),
+                &Default::default()
+            )
+            .unwrap(),
             None
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -774,8 +789,16 @@ mod tests {
         // Its folder is moved away by another program.
         std::fs::rename(&dir, dir.with_extension("moved")).unwrap();
         let recovery = dir.with_extension("recovery");
-        let (_, copy) =
-            save_to(&path, "typed", "old", &recovery, None, &Cell::new(0o644)).unwrap_err();
+        let (_, copy) = save_to(
+            &path,
+            "typed",
+            "old",
+            &recovery,
+            None,
+            &Cell::new(0o644),
+            &Default::default(),
+        )
+        .unwrap_err();
         assert_eq!(std::fs::read_to_string(copy.unwrap()).unwrap(), "typed");
         std::fs::remove_dir_all(dir.with_extension("moved")).unwrap();
         std::fs::remove_dir_all(&recovery).unwrap();
@@ -791,13 +814,30 @@ mod tests {
         mode_to(&path, 0o600);
         let recovery = dir.join("recovery");
         let seen = Cell::new(0o600);
-        let theirs = save_to(&path, "typed", "as opened", &recovery, None, &seen)
-            .unwrap()
-            .expect("theirs kept");
+        let theirs = save_to(
+            &path,
+            "typed",
+            "as opened",
+            &recovery,
+            None,
+            &seen,
+            &Default::default(),
+        )
+        .unwrap()
+        .expect("theirs kept");
         assert_eq!(mode(&theirs), 0o600);
         // Its folder is moved away: what it was is remembered.
         std::fs::rename(&folder, dir.join("moved")).unwrap();
-        let (_, copy) = save_to(&path, "more", "typed", &recovery, None, &seen).unwrap_err();
+        let (_, copy) = save_to(
+            &path,
+            "more",
+            "typed",
+            &recovery,
+            None,
+            &seen,
+            &Default::default(),
+        )
+        .unwrap_err();
         assert_eq!(mode(&copy.unwrap()), 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -833,6 +873,41 @@ mod tests {
         file.view.grab_focus();
         settle();
         file
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn tries_that_fail_keep_their_version_once() {
+        let (dir, path, file) = opened("retries");
+        let recovery = dir.join("recovery");
+        crate::save::folder(&recovery).unwrap();
+        let theirs = || {
+            std::fs::read_dir(&recovery)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains("(changed outside)")
+                })
+                .count()
+        };
+        std::fs::write(&path, "from sync").unwrap();
+        // Their version can be kept, elsewhere, but ours can't be written beside the file.
+        mode_to(&dir, 0o500);
+        type_in(&file, "mine");
+        for _ in 0..3 {
+            file.save(false);
+        }
+        assert_eq!(theirs(), 1);
+        // Changed again outside: that version is kept too, once.
+        std::fs::write(&path, "from sync, later").unwrap();
+        file.save(false);
+        file.save(false);
+        assert_eq!(theirs(), 2);
+        mode_to(&dir, 0o700);
+        file.save(false);
+        assert!(read(&path).ends_with("mine"), "{}", read(&path));
+        assert_eq!(theirs(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[gtk::test]

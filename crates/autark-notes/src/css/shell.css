@@ -165,6 +165,17 @@ window:not(.frost) .views button:checked {
   box-shadow: 0 1px 2px alpha(@text, 0.12);
 }
 
+/* What a page asks for first is filled with the accent. */
+window.notes:not(.frost) button.primary {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.notes:not(.frost) button.primary:hover {
+  filter: brightness(0.96);
+}
+
 /* Frost: the shared app sheet (autark-common's app.css) draws the window, the two header rows (`.app-header`), the
    sidebar's glass, the section labels, Note and Graph (`.app-segmented`), the capsule search, the fields, the buttons,
    menus, tooltips and alerts; these sheets lay Notes out on it. Tokens and var() only. */

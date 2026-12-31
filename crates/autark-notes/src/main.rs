@@ -235,17 +235,18 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// "Open note", "Use ~/Notes", "Try again", "New note" and "Create …": what a page asks for first.
     #[test]
-    fn open_note_is_filled_with_the_accent_in_linen() {
+    fn primary_buttons_are_filled_with_the_accent_in_linen() {
         let (_, css) = SHEETS
             .iter()
-            .find(|(file, _)| *file == "css/home.css")
-            .expect("Home's sheet");
+            .find(|(file, _)| *file == "css/shell.css")
+            .expect("the window's sheet");
         let linen = css.split("/* Frost:").next().unwrap();
         let rule = linen
-            .split_once("window:not(.frost) .home-page button.open-lit {")
+            .split_once("window.notes:not(.frost) button.primary {")
             .and_then(|(_, rest)| rest.split_once('}'))
-            .expect("a rule for Open note")
+            .expect("a rule for them")
             .0;
         assert!(rule.contains("background-color: @accent;"), "{rule}");
         assert!(rule.contains("color: @on_accent;"), "{rule}");
