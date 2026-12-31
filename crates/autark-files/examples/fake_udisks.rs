@@ -7,8 +7,12 @@
 //!
 //! Modes: `mounted` starts with the stick mounted; `two` gives it a second volume, BACKUP; `hidden`
 //! adds a hidden partition that is mounted (the drive is busy even when it is the only one);
-//! `busy` makes Unmount fail with DeviceBusy; `deny` makes Mount fail with NotAuthorized and
-//! `dismissed` with NotAuthorizedDismissed; `stuck` makes PowerOff fail.
+//! `busy` makes Unmount fail with DeviceBusy and `slow` never answer (the drive stays ejecting);
+//! `deny` makes Mount fail with NotAuthorized and `dismissed` with NotAuthorizedDismissed; `stuck`
+//! makes PowerOff fail. `label=<name>` names the
+//! stick's volume (USB STICK) and `size=<bytes>` is what every volume says it holds (16 GB).
+//!
+//! Mount puts a few files in an empty folder, and leaves one that holds something as it is.
 //!
 //! The mounts are made in `$FAKE_UDISKS_MEDIA` (default: a folder of the temporary folder); give
 //! Files the same folder in `AUTARK_FILES_MEDIA`, and `DBUS_SYSTEM_BUS_ADDRESS` set to the private
@@ -48,6 +52,7 @@ enum Error {
 #[derive(Default)]
 struct Modes {
     busy: bool,
+    slow: bool,
     deny: bool,
     dismissed: bool,
     stuck: bool,
@@ -184,13 +189,16 @@ impl Filesystem {
             )));
         }
         let path = self.media.0.join(&self.label);
-        std::fs::create_dir_all(path.join("Photos"))
-            .map_err(|error| Error::Failed(error.to_string()))?;
-        for (name, text) in [
-            ("notes.txt", "from the stick\n"),
-            ("Photos/cat.txt", "meow\n"),
-        ] {
-            let _ = std::fs::write(path.join(name), text);
+        let failed = |error: std::io::Error| Error::Failed(error.to_string());
+        std::fs::create_dir_all(&path).map_err(failed)?;
+        if std::fs::read_dir(&path).map_err(failed)?.next().is_none() {
+            std::fs::create_dir(path.join("Photos")).map_err(failed)?;
+            for (name, text) in [
+                ("notes.txt", "from the stick\n"),
+                ("Photos/cat.txt", "meow\n"),
+            ] {
+                let _ = std::fs::write(path.join(name), text);
+            }
         }
         *self.mounted.lock().unwrap() = Some(path.clone());
         eprintln!("fake_udisks: Mount {}", path.display());
@@ -243,6 +251,10 @@ impl Filesystem {
                 "Error unmounting: target is busy".to_owned(),
             ));
         }
+        if self.modes.slow {
+            eprintln!("fake_udisks: Unmount {} never ends", self.label);
+            std::future::pending::<()>().await;
+        }
         if self.mounted.lock().unwrap().take().is_none() {
             return Err(Error::NotMounted("Device is not mounted".to_owned()));
         }
@@ -264,6 +276,7 @@ struct Volume<'a> {
 async fn add_volume(
     server: &zbus::ObjectServer,
     volume: &Volume<'_>,
+    size: u64,
     media: &Arc<Media>,
     modes: &Arc<Modes>,
 ) -> zbus::Result<()> {
@@ -272,7 +285,7 @@ async fn add_volume(
         label: volume.label.to_owned(),
         hidden: volume.hidden,
         system: volume.system,
-        size: 16_000_000_000,
+        size,
     };
     server.at(volume.object.as_str(), block).await?;
     server
@@ -294,6 +307,7 @@ fn main() {
     let has = |mode: &str| args.iter().any(|arg| arg == mode);
     let modes = Arc::new(Modes {
         busy: has("busy"),
+        slow: has("slow"),
         deny: has("deny"),
         dismissed: has("dismissed"),
         stuck: has("stuck"),
@@ -303,6 +317,16 @@ fn main() {
         PathBuf::from,
     )));
     let (mounted, two, hidden) = (has("mounted"), has("two"), has("hidden"));
+    let value = |key: &str| args.iter().find_map(|arg| arg.strip_prefix(key));
+    let label = value("label=").unwrap_or("USB STICK").to_owned();
+    let size = match value("size=").map(str::parse) {
+        None => 16_000_000_000,
+        Some(Ok(size)) => size,
+        Some(Err(error)) => {
+            eprintln!("fake_udisks: size= takes bytes: {error}");
+            std::process::exit(2);
+        }
+    };
     let served = gtk::glib::MainContext::default().block_on(async move {
         let connection = zbus::connection::Builder::session()
             .name("org.freedesktop.UDisks2")
@@ -311,7 +335,7 @@ fn main() {
         let server = connection.object_server();
         server.at(ROOT, zbus::fdo::ObjectManager).await?;
         let block = |name: &str| format!("{ROOT}/block_devices/{name}");
-        let mut volumes = vec![("sdb1", "USB STICK", false)];
+        let mut volumes = vec![("sdb1", label.as_str(), false)];
         if two {
             volumes.push(("sdb2", "BACKUP", false));
         }
@@ -356,7 +380,7 @@ fn main() {
                 hidden: *hidden,
                 system: false,
             };
-            add_volume(server, &volume, &media, &modes).await?;
+            add_volume(server, &volume, size, &media, &modes).await?;
         }
         let system = Volume {
             object: block("nvme0n1p2"),
@@ -365,7 +389,7 @@ fn main() {
             hidden: false,
             system: true,
         };
-        add_volume(server, &system, &media, &modes).await?;
+        add_volume(server, &system, size, &media, &modes).await?;
         // What starts mounted: the stick if asked, and always the hidden partition.
         let start: Vec<String> = [(mounted, "sdb1"), (hidden, "sdb3")]
             .into_iter()

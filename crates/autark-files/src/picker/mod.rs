@@ -99,7 +99,7 @@ impl Pick {
     /// The views were counted: `total` rows are listed.
     pub(crate) fn counted(&self, win: &Window, total: u32) {
         if let Some(dialog) = &self.dialog {
-            dialog.empty(win, total);
+            dialog.counted(win, total);
         }
     }
 }
@@ -131,7 +131,13 @@ pub fn open(
     let folder = folder
         .filter(|folder| folder.is_dir())
         .unwrap_or_else(|| state::start_folder(&shared.state.borrow().start, &glib::home_dir()));
-    Window::with_mode(app, shared, Location::Folder(folder), Mode::Pick(pick))
+    let win = Window::with_mode(app, shared, Location::Folder(folder), Mode::Pick(pick));
+    // Icons and List only: a dialog has no gallery, and the switch's third button would stay greyed out.
+    let switch = win.grid_button.parent();
+    if let Some(gallery) = switch.and_then(|switch| switch.last_child()) {
+        gallery.set_visible(false);
+    }
+    win
 }
 
 /// The context menu of a window that picks: `menus::context_menu` with only the items of its own modules.
@@ -397,19 +403,17 @@ mod tests {
         edit::cancel_rename(&win);
 
         // Closed without choosing: Quick Look goes with it, and nothing keeps the window.
-        let looking = || {
-            gtk::Window::list_toplevels()
-                .iter()
-                .any(|window| window.has_css_class("quicklook"))
-        };
         run("quick-look");
-        assert!(looking());
+        assert!(
+            crate::dialog::testing::all::<gtk::Widget>(&win.sheet)
+                .iter()
+                .any(|widget| widget.has_css_class("quicklook"))
+        );
         win.window.close();
         until("the no", || !answers.borrow().is_empty());
         assert_eq!(answers.take(), [None]);
         let gone = Rc::downgrade(&win);
         drop(win);
-        until("Quick Look to close", || !looking());
         until("the window to be let go of", || gone.upgrade().is_none());
 
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), text);

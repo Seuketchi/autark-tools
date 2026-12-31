@@ -2,16 +2,18 @@
 //! The chips sit in the window's search slot while there is text in the box. What is found comes from the
 //! sources (`Source`), asked in turn: `plocate` (M7-04) and Recoll (M7-07) will come first, and the name walk
 //! last, unless a source before it covers the whole scope. Hidden things stay hidden as the folders show them
-//! (`tidy`), unless Show Hidden is on. The sources run on a worker thread; a new search, an emptied box or
-//! leaving the folder (which empties it) cancels the one before. Nothing runs at rest.
+//! (`tidy`), unless Show Hidden is on. The sources run on a worker thread and say what they find as they go; the
+//! window shows it every tenth of a second, under a picture (`search_page`) once half a second has passed. A new
+//! search, an emptied box or leaving the folder (which empties it) cancels the one before. Nothing runs at rest.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -19,7 +21,7 @@ use gtk::{gio, glib};
 use crate::entry::{Category, Entry};
 use crate::menus::Ctx;
 use crate::window::Window;
-use crate::{listing, nav, speak, tidy, views};
+use crate::{listing, nav, search_page, speak, tidy, views};
 
 pub const ACTIONS: &[&str] = &["find"];
 pub const RESERVED: &[&str] = &[];
@@ -30,6 +32,14 @@ pub const KEYS: &[(&str, &str)] = &[];
 const MAX_VISITED: usize = 100_000;
 /// How many name matches a search shows at most.
 const MAX_RESULTS: usize = 300;
+/// How often a search under way shows what it has found.
+const BEAT: Duration = Duration::from_millis(100);
+/// A search that takes longer than this gets its picture.
+const SLOW: Duration = Duration::from_millis(500);
+/// How many finds in one folder are held before they are told.
+const TOLD: usize = 32;
+/// The sign on a chosen kind.
+const TICK_SIGN: &str = "M5 12.5L10 17.5L19 7";
 
 /// Where a search looks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -101,8 +111,29 @@ pub trait Source: Send + Sync {
     /// What `query` finds, best first. Blocks: it runs on a worker thread, and stops soon after `cancelled` is set.
     fn find(&self, query: &Query, cancelled: &AtomicBool) -> Found;
 
+    /// `find`, saying which folder it reads and what it finds while it does. A source that can't say as it goes says
+    /// it all at the end.
+    fn find_telling(
+        &self,
+        query: &Query,
+        cancelled: &AtomicBool,
+        tell: &mut dyn FnMut(Step<'_>),
+    ) -> Found {
+        let found = self.find(query, cancelled);
+        tell(Step::Found(found.hits.clone()));
+        found
+    }
+
     /// Whether this source finds everything under `root` the walk would, so the sources after it needn't be asked.
     fn covers(&self, root: &Path) -> bool;
+}
+
+/// What a search under way says of itself.
+pub enum Step<'a> {
+    /// The folder it is reading now.
+    Reading(&'a Path),
+    /// What it has found since the last time, in the order found.
+    Found(Vec<Hit>),
 }
 
 /// What a source or a search found, and whether it stopped before it had looked everywhere.
@@ -117,7 +148,16 @@ pub struct Walk;
 
 impl Source for Walk {
     fn find(&self, query: &Query, cancelled: &AtomicBool) -> Found {
-        walk(query, cancelled)
+        walk(query, cancelled, &mut |_| {})
+    }
+
+    fn find_telling(
+        &self,
+        query: &Query,
+        cancelled: &AtomicBool,
+        tell: &mut dyn FnMut(Step<'_>),
+    ) -> Found {
+        walk(query, cancelled, tell)
     }
 
     fn covers(&self, _root: &Path) -> bool {
@@ -133,41 +173,79 @@ fn sources() -> Vec<Arc<dyn Source>> {
 /// Asks each source in turn, up to the first that covers the root, and merges what they find: each path once with
 /// its best score, only what the query's kinds and the hidden rule let through, best first, at most `MAX_RESULTS`
 /// name matches and `MAX_LOOSE` candidates.
+#[cfg(test)]
 pub fn gather(sources: &[Arc<dyn Source>], query: &Query, cancelled: &AtomicBool) -> Found {
-    let mut hits: Vec<Hit> = Vec::new();
+    gather_telling(sources, query, cancelled, &mut |_| {})
+}
+
+/// `gather`, passing on what the sources say as they go: each thing once, only what the query lets through, and no
+/// more of them than the search will keep.
+fn gather_telling(
+    sources: &[Arc<dyn Source>],
+    query: &Query,
+    cancelled: &AtomicBool,
+    tell: &mut dyn FnMut(Step<'_>),
+) -> Found {
+    let mut kept = Kept::default();
     let mut cut = false;
-    let mut at: HashMap<PathBuf, usize> = HashMap::new();
-    let mut rules = Rules::default();
     for source in sources {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
-        let found = source.find(query, cancelled);
-        cut |= found.cut;
-        for hit in found.hits {
-            if !hit.entry.path.starts_with(&query.root)
-                || !query.wants(&hit.entry)
-                || (!query.hidden && rules.hidden(&query.root, &hit.entry))
-            {
-                continue;
-            }
-            match at.get(&hit.entry.path) {
-                Some(&n) => hits[n].score = hits[n].score.max(hit.score),
-                None => {
-                    at.insert(hit.entry.path.clone(), hits.len());
-                    hits.push(hit);
+        let found = source.find_telling(query, cancelled, &mut |step| match step {
+            Step::Found(hits) => {
+                let new: Vec<Hit> = hits
+                    .into_iter()
+                    .filter_map(|hit| kept.take(query, hit))
+                    .collect();
+                if !new.is_empty() {
+                    tell(Step::Found(new));
                 }
             }
+            reading => tell(reading),
+        });
+        cut |= found.cut;
+        for hit in found.hits {
+            kept.take(query, hit);
         }
         if source.covers(&query.root) {
             break;
         }
     }
+    let mut hits = kept.hits;
     // Stable: equal scores keep the order they were found in, nearest first.
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
     cut |= hits.len() > MAX_RESULTS;
     hits.truncate(MAX_RESULTS);
     Found { hits, cut }
+}
+
+/// What the sources have found so far, each path once.
+#[derive(Default)]
+struct Kept {
+    hits: Vec<Hit>,
+    at: HashMap<PathBuf, usize>,
+    rules: Rules,
+}
+
+impl Kept {
+    /// Keeps `hit` if the query lets it through. Gives it back if it is new, and among the first `MAX_RESULTS`.
+    fn take(&mut self, query: &Query, hit: Hit) -> Option<Hit> {
+        if !hit.entry.path.starts_with(&query.root)
+            || !query.wants(&hit.entry)
+            || (!query.hidden && self.rules.hidden(&query.root, &hit.entry))
+        {
+            return None;
+        }
+        if let Some(&n) = self.at.get(&hit.entry.path) {
+            self.hits[n].score = self.hits[n].score.max(hit.score);
+            return None;
+        }
+        self.at.insert(hit.entry.path.clone(), self.hits.len());
+        let new = (self.hits.len() < MAX_RESULTS).then(|| hit.clone());
+        self.hits.push(hit);
+        new
+    }
 }
 
 /// Each folder's hidden rule, read once.
@@ -199,8 +277,8 @@ impl Rules {
 
 /// Walks `query.root` breadth first. Hidden folders aren't gone into and hidden names aren't matched, unless the
 /// query shows hidden things; links to folders aren't followed, as they can loop. It stops at `MAX_RESULTS` name
-/// matches, or after `MAX_VISITED` items.
-fn walk(query: &Query, cancelled: &AtomicBool) -> Found {
+/// matches, or after `MAX_VISITED` items. It says which folder it is in, and what it found there.
+fn walk(query: &Query, cancelled: &AtomicBool, tell: &mut dyn FnMut(Step<'_>)) -> Found {
     if query.words.is_empty() {
         return Found::default();
     }
@@ -209,6 +287,8 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Found {
     let mut hits = Vec::new();
     let mut queue = VecDeque::from([query.root.clone()]);
     let (mut visited, mut named) = (0, 0);
+    // How many of the finds have been told.
+    let mut told = 0;
     'walk: while let Some(dir) = queue.pop_front() {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -217,7 +297,11 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Found {
             continue;
         };
         let rule = (!query.hidden).then(|| tidy::Rule::of(&dir));
+        tell(Step::Reading(&dir));
         for item in items.flatten() {
+            if cancelled.load(Ordering::Relaxed) {
+                break 'walk;
+            }
             visited += 1;
             if visited > MAX_VISITED || named >= MAX_RESULTS {
                 cut = true;
@@ -242,7 +326,19 @@ fn walk(query: &Query, cancelled: &AtomicBool) -> Found {
             if is_dir && !(query.one_disk && item.metadata().map(|meta| meta.dev()).ok() != disk) {
                 queue.push_back(item.path());
             }
+            if hits.len() - told >= TOLD {
+                tell(Step::Found(hits[told..].to_vec()));
+                told = hits.len();
+            }
         }
+        if hits.len() > told {
+            tell(Step::Found(hits[told..].to_vec()));
+            told = hits.len();
+        }
+    }
+    // A walk that stops at a cap stops inside a folder, with finds it has not told yet.
+    if hits.len() > told && !cancelled.load(Ordering::Relaxed) {
+        tell(Step::Found(hits[told..].to_vec()));
     }
     hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
     Found { hits, cut }
@@ -278,7 +374,7 @@ fn score(name: &str, words: &[String]) -> Option<u32> {
 #[derive(Default)]
 struct Part {
     /// The chips, in the search slot.
-    chips: OnceCell<gtk::Box>,
+    chips: OnceCell<gtk::FlowBox>,
     scope: Cell<Scope>,
     kinds: RefCell<Vec<Category>>,
     /// Stops the search running now.
@@ -287,6 +383,16 @@ struct Part {
     generation: Cell<u64>,
     /// The last search stopped before it had looked everywhere.
     cut: Cell<bool>,
+    /// A search is under way: no rows yet doesn't mean none will come.
+    running: Cell<bool>,
+    /// Sources a test puts in the place of the real ones.
+    #[cfg(test)]
+    sources: RefCell<Option<Vec<Arc<dyn Source>>>>,
+}
+
+/// Whether a search is under way.
+pub fn running(win: &Window) -> bool {
+    win.part::<Part>().running.get()
 }
 
 /// Whether the search shown stopped early, so what it shows may not be all there is.
@@ -330,14 +436,23 @@ pub fn menu(_win: &Window, _ctx: &Ctx) -> Option<gio::Menu> {
 }
 
 /// The scope and kind chips. Changing one searches again.
-fn chips(win: &Window) -> gtk::Box {
-    // In the window's search slot, shown only while searching.
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+fn chips(win: &Window) -> gtk::FlowBox {
+    // In the window's search slot, shown only while searching. The kinds go on a line of their own when the two
+    // don't fit side by side.
+    let bar = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .max_children_per_line(2)
+        .column_spacing(16)
+        .row_spacing(10)
+        .halign(gtk::Align::Start)
+        .build();
     bar.add_css_class("search-chips");
     bar.set_margin_start(16);
     bar.set_margin_end(16);
     bar.set_margin_top(6);
     bar.set_margin_bottom(6);
+    let label = gtk::Label::new(Some("Search in"));
+    label.add_css_class("search-label");
     let scopes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     scopes.add_css_class("app-segmented");
     scopes.add_css_class("linked");
@@ -364,16 +479,25 @@ fn chips(win: &Window) -> gtk::Box {
         });
         scopes.append(&chip);
     }
-    bar.append(&scopes);
-    let kinds = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    kinds.add_css_class("app-segmented");
-    kinds.add_css_class("linked");
+    let place = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    place.append(&label);
+    place.append(&scopes);
+    bar.append(&place);
+    let kinds = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     speak::group(&kinds, "Only these kinds");
     for (kind, label) in KINDS {
-        let chip = gtk::ToggleButton::with_label(label);
+        let tick = autark_common::kit::sign(TICK_SIGN, 12, |palette| &palette.on_accent);
+        tick.set_visible(false);
+        let face = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        face.append(&tick);
+        face.append(&gtk::Label::new(Some(label)));
+        let chip = gtk::ToggleButton::builder().child(&face).build();
+        chip.add_css_class("kind-chip");
+        speak::name(&chip, label);
         chip.set_focus_on_click(false);
         let me = win.me.clone();
         chip.connect_toggled(move |chip| {
+            tick.set_visible(chip.is_active());
             let Some(this) = me.upgrade() else {
                 return;
             };
@@ -387,6 +511,12 @@ fn chips(win: &Window) -> gtk::Box {
         kinds.append(&chip);
     }
     bar.append(&kinds);
+    // The keyboard goes to the chips themselves, not to what the box wraps them in.
+    for n in 0..2 {
+        if let Some(child) = bar.child_at_index(n) {
+            child.set_focusable(false);
+        }
+    }
     bar
 }
 
@@ -413,6 +543,71 @@ fn root(scope: Scope, folder: &Path, home: &Path) -> PathBuf {
     }
 }
 
+/// What a search's worker has said that the window hasn't shown yet.
+#[derive(Default)]
+struct News {
+    reading: Option<PathBuf>,
+    hits: Vec<Hit>,
+}
+
+/// One search under way, as the window follows it.
+struct Job {
+    generation: u64,
+    /// The listing it writes into.
+    listing: Cell<u64>,
+    cancelled: Arc<AtomicBool>,
+    news: Arc<Mutex<News>>,
+    /// Set once the list's rows are this search's.
+    rows: RefCell<Option<listing::Stream>>,
+    began: Instant,
+    done: Cell<bool>,
+}
+
+impl Job {
+    /// The window, while this search is still what it shows. Once it isn't, the walk is stopped.
+    fn live(&self, win: &Weak<Window>) -> Option<Rc<Window>> {
+        let win = win.upgrade();
+        let live = win.clone().filter(|win| {
+            win.part::<Part>().generation.get() == self.generation
+                && listing::generation(win) == self.listing.get()
+        });
+        if live.is_none() {
+            self.cancelled.store(true, Ordering::Relaxed);
+            // Listed over without another search having begun: nothing is running any more.
+            if let Some(win) = win
+                && win.part::<Part>().generation.get() == self.generation
+            {
+                win.part::<Part>().running.set(false);
+            }
+        }
+        live
+    }
+
+    /// Shows what the worker has said since the last time.
+    fn beat(&self, win: &Window) {
+        let News { reading, hits } =
+            std::mem::take(&mut *self.news.lock().unwrap_or_else(PoisonError::into_inner));
+        let slow = self.began.elapsed() >= SLOW;
+        // Until there is something to show for this search, the rows there are stay.
+        if self.rows.borrow().is_none() && (slow || !hits.is_empty()) {
+            let rows = listing::begin_stream(win);
+            self.listing.set(listing::generation(win));
+            self.rows.replace(Some(rows));
+            // What the search before said, that it found nothing, is not this one's.
+            win.empty.root.set_visible(false);
+        }
+        search_page::news(win, reading.as_deref(), &hits);
+        if !hits.is_empty()
+            && let Some(rows) = &*self.rows.borrow()
+        {
+            listing::append(win, rows, hits.into_iter().map(|hit| hit.entry).collect());
+        }
+        if slow {
+            search_page::show(win);
+        }
+    }
+}
+
 /// Searches for `text` from `folder`, in the scope and kinds the chips say, showing what is found as it comes.
 pub fn start(win: &Window, folder: &Path, text: &str, hidden: bool) {
     let part = win.part::<Part>();
@@ -422,35 +617,92 @@ pub fn start(win: &Window, folder: &Path, text: &str, hidden: bool) {
     }
     let generation = part.generation.get() + 1;
     part.generation.set(generation);
+    part.cut.set(false);
+    part.running.set(true);
     show_chips(win, true);
     views::show_where(&win.list, true);
+    views::mark(win, text);
     let root = root(part.scope.get(), folder, &glib::home_dir());
     let mut query = Query::new(&root, text, hidden, &part.kinds.borrow());
     query.one_disk = part.scope.get() == Scope::Home;
+    search_page::looking(win, &query.root);
+    let job = Rc::new(Job {
+        generation,
+        listing: Cell::new(listing::generation(win)),
+        cancelled: cancelled.clone(),
+        news: Arc::default(),
+        rows: RefCell::default(),
+        began: Instant::now(),
+        done: Cell::new(false),
+    });
+    let sources = sources();
+    #[cfg(test)]
+    let sources = part.sources.borrow().clone().unwrap_or(sources);
+    let news = job.news.clone();
+    let worker = gio::spawn_blocking(move || {
+        gather_telling(&sources, &query, &cancelled, &mut |step| {
+            let mut news = news.lock().unwrap_or_else(PoisonError::into_inner);
+            match step {
+                Step::Reading(folder) => news.reading = Some(folder.to_path_buf()),
+                Step::Found(hits) => news.hits.extend(hits),
+            }
+        })
+    });
+    let (me, beating) = (win.me.clone(), job.clone());
+    glib::timeout_add_local(BEAT, move || {
+        if beating.done.get() {
+            return glib::ControlFlow::Break;
+        }
+        match beating.live(&me) {
+            Some(win) => {
+                beating.beat(&win);
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        }
+    });
     let me = win.me.clone();
     glib::spawn_future_local(async move {
-        let Ok(hits) = gio::spawn_blocking(move || gather(&sources(), &query, &cancelled)).await
-        else {
+        let found = worker.await;
+        job.done.set(true);
+        let (Ok(found), Some(win)) = (found, job.live(&me)) else {
             return;
         };
-        let current = |me: &Weak<Window>| {
-            me.upgrade()
-                .filter(|this| this.part::<Part>().generation.get() == generation)
+        let part = win.part::<Part>();
+        part.running.set(false);
+        part.cut.set(found.cut);
+        // All of it, best first, in place of what came as it was found; what was picked stays picked.
+        let picked: Vec<PathBuf> = win.selected().into_iter().map(|entry| entry.path).collect();
+        // Only what was picked among this search's own rows: a selection left from before it goes with its rows.
+        let picked = if job.rows.borrow().is_some() {
+            picked
+        } else {
+            Vec::new()
         };
-        let Some(this) = current(&me) else { return };
-        this.part::<Part>().cut.set(hits.cut);
-        listing::fill(&this, hits.hits.into_iter().map(|hit| hit.entry).collect());
+        let nothing = found.hits.is_empty();
+        listing::fill(&win, found.hits.into_iter().map(|hit| hit.entry).collect());
+        if nothing {
+            win.empty.show(&win.location.borrow(), true, 0);
+        }
+        drop(job.rows.take());
+        if !picked.is_empty() {
+            listing::select_paths(&win, &picked);
+        }
+        search_page::finish(&win);
     });
 }
 
 /// The search box is empty: stops the search running, so its results don't land on the folder, and puts the
-/// chips and the Where column away.
+/// chips, the picture and the Where column away.
 fn stop(win: &Window) {
     let part = win.part::<Part>();
     if let Some(running) = part.cancel.take() {
         running.store(true, Ordering::Relaxed);
     }
     part.generation.set(part.generation.get() + 1);
+    part.running.set(false);
+    search_page::dismiss(win);
+    views::mark(win, "");
     show_chips(win, false);
     views::show_where(&win.list, false);
 }
@@ -735,8 +987,244 @@ mod tests {
             return;
         }
         let mut query = Query::new(root, "cgroup.procs", true, &[]);
-        assert!(!walk(&query, &AtomicBool::new(false)).hits.is_empty());
+        assert!(
+            !walk(&query, &AtomicBool::new(false), &mut |_| {})
+                .hits
+                .is_empty()
+        );
         query.one_disk = true;
-        assert!(walk(&query, &AtomicBool::new(false)).hits.is_empty());
+        assert!(
+            walk(&query, &AtomicBool::new(false), &mut |_| {})
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_walk_says_what_it_reads_and_finds_as_it_goes() {
+        let temp = Temp::new("steps");
+        temp.make(&["plan.md", "a/plan b.md"]);
+        let query = Query::new(&temp.0, "plan", false, &[]);
+        let mut said = Vec::new();
+        walk(&query, &AtomicBool::new(false), &mut |step| match step {
+            Step::Reading(folder) => said.push(folder.display().to_string()),
+            Step::Found(hits) => said.extend(paths(&hits, &temp.0)),
+        });
+        let root = temp.0.display().to_string();
+        let under = temp.0.join("a").display().to_string();
+        assert_eq!(said, [&root, "plan.md", &under, "a/plan b.md"]);
+    }
+
+    #[test]
+    fn what_is_told_along_the_way_is_what_the_search_keeps() {
+        let temp = Temp::new("told");
+        let many: Vec<String> = (0..MAX_RESULTS + 50)
+            .map(|n| format!("plan-{n}.txt"))
+            .collect();
+        temp.make(&many.iter().map(String::as_str).collect::<Vec<_>>());
+        temp.make(&[".cache/plan"]);
+        // A source that finds one the walk will find too, and one that is hidden.
+        let fake = Fake(
+            vec![
+                (temp.0.join("plan-1.txt"), 40),
+                (temp.0.join(".cache/plan"), 100),
+            ],
+            false,
+        );
+        let sources: Vec<Arc<dyn Source>> = vec![Arc::new(fake), Arc::new(Walk)];
+        let query = Query::new(&temp.0, "plan", false, &[]);
+        let mut told = Vec::new();
+        let mut times = 0;
+        let found = gather_telling(&sources, &query, &AtomicBool::new(false), &mut |step| {
+            if let Step::Found(hits) = step {
+                times += 1;
+                told.extend(paths(&hits, &temp.0));
+            }
+        });
+        assert!(times > 2, "in pieces, not all at once: {times}");
+        assert_eq!(told.len(), MAX_RESULTS);
+        assert_eq!(found.hits.len(), MAX_RESULTS);
+        assert!(found.cut);
+        told.sort();
+        told.dedup();
+        assert_eq!(told.len(), MAX_RESULTS, "each once");
+        assert!(!told.iter().any(|path| path.starts_with(".cache")));
+    }
+
+    #[test]
+    fn a_walk_stops_after_a_hundred_thousand_items_and_says_so() {
+        assert_eq!((MAX_VISITED, MAX_RESULTS), (100_000, 300));
+        let temp = Temp::new("visited");
+        for n in 0..=MAX_VISITED {
+            std::fs::File::create(temp.0.join(format!("{n}"))).unwrap();
+        }
+        let query = Query::new(&temp.0, "plan", false, &[]);
+        let found = gather(&sources(), &query, &AtomicBool::new(false));
+        assert!(found.hits.is_empty());
+        assert!(found.cut);
+    }
+
+    /// A search that finds one file, waits until it is let go, then finds another.
+    struct Gate {
+        early: PathBuf,
+        late: PathBuf,
+        open: AtomicBool,
+        /// Whether it had been cancelled when it was let go.
+        cancelled: AtomicBool,
+        over: AtomicBool,
+    }
+
+    impl Gate {
+        fn new(folder: &Path) -> Arc<Self> {
+            Arc::new(Self {
+                early: folder.join("early.txt"),
+                late: folder.join("late.txt"),
+                open: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                over: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Source for Gate {
+        fn find(&self, query: &Query, cancelled: &AtomicBool) -> Found {
+            self.find_telling(query, cancelled, &mut |_| {})
+        }
+
+        fn find_telling(
+            &self,
+            _query: &Query,
+            cancelled: &AtomicBool,
+            tell: &mut dyn FnMut(Step<'_>),
+        ) -> Found {
+            let hit = |path: &Path| Hit::new(Entry::read(path).unwrap(), 1);
+            tell(Step::Found(vec![hit(&self.early)]));
+            let end = Instant::now() + Duration::from_secs(20);
+            while !self.open.load(Ordering::Relaxed) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.cancelled
+                .store(cancelled.load(Ordering::Relaxed), Ordering::Relaxed);
+            tell(Step::Found(vec![hit(&self.late)]));
+            self.over.store(true, Ordering::Relaxed);
+            Found {
+                hits: vec![hit(&self.early), hit(&self.late)],
+                cut: false,
+            }
+        }
+
+        fn covers(&self, _root: &Path) -> bool {
+            true
+        }
+    }
+
+    fn until(done: impl Fn() -> bool) -> bool {
+        let context = glib::MainContext::default();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() && Instant::now() < end {
+            context.iteration(false);
+        }
+        done()
+    }
+
+    fn spin(for_: Duration) {
+        let end = Instant::now() + for_;
+        until(|| Instant::now() >= end);
+    }
+
+    fn rows(win: &Window) -> Vec<String> {
+        (0..win.store.n_items())
+            .filter_map(|n| win.store.item(n).as_ref().and_then(views::entry_of))
+            .map(|entry| entry.name)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME (tests/look/files.sh)"]
+    fn results_come_as_they_are_found_and_none_land_once_the_search_is_left() {
+        let home = glib::home_dir();
+        assert!(
+            home.starts_with("/tmp"),
+            "run in a throwaway HOME, not {}",
+            home.display()
+        );
+        let folder = home.join("search-test");
+        std::fs::create_dir_all(folder.join("other")).unwrap();
+        for name in ["early.txt", "late.txt"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        gtk::init().expect("a display");
+        autark_common::app::install(crate::CSS);
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.SearchTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let shared = crate::App::new(crate::state::State::load());
+        let at = crate::nav::Location::Folder(folder.clone());
+        let win = Window::new(&app, &shared, at);
+        win.window.present();
+        let settings = gtk::Settings::default().unwrap();
+        settings.set_gtk_enable_animations(true);
+        assert!(until(|| rows(&win).len() == 3));
+        let search = |gate: Option<&Arc<Gate>>, text: &str| {
+            let sources = gate.map(|gate| vec![gate.clone() as Arc<dyn Source>]);
+            win.part::<Part>().sources.replace(sources);
+            win.search.set_text(text);
+        };
+
+        // The first find is a row while the search goes on; the picture only comes once it has been half a second.
+        let gate = Gate::new(&folder);
+        let typed = Instant::now();
+        search(Some(&gate), "a");
+        assert!(until(|| rows(&win) == ["early.txt"]));
+        assert!(running(&win));
+        assert!(!win.empty.root.is_visible());
+        assert_eq!(search_page::shown(&win), (false, false));
+        assert!(until(|| search_page::shown(&win).0));
+        assert!(typed.elapsed() >= SLOW);
+        assert!(until(|| search_page::shown(&win).1));
+        // Nothing moves while the window is away, or under Reduce motion.
+        win.window.set_visible(false);
+        assert!(until(|| !search_page::shown(&win).1));
+        win.window.set_visible(true);
+        assert!(until(|| search_page::shown(&win).1));
+        settings.set_gtk_enable_animations(false);
+        assert!(until(|| !search_page::shown(&win).1));
+        settings.set_gtk_enable_animations(true);
+        // At the end everything is there and the picture has gone.
+        gate.open.store(true, Ordering::Relaxed);
+        assert!(until(|| !running(&win)));
+        assert_eq!(rows(&win), ["early.txt", "late.txt"]);
+        assert!(!stopped_early(&win));
+        assert!(until(|| !search_page::shown(&win).0));
+
+        // A new query cancels the one before, and what that finds afterwards lands nowhere.
+        let gate = Gate::new(&folder);
+        search(Some(&gate), "b");
+        assert!(until(|| rows(&win) == ["early.txt"]));
+        search(None, "other");
+        assert!(until(|| rows(&win) == ["other"]));
+        gate.open.store(true, Ordering::Relaxed);
+        assert!(until(|| gate.over.load(Ordering::Relaxed)));
+        spin(BEAT * 3);
+        assert!(gate.cancelled.load(Ordering::Relaxed));
+        assert_eq!(rows(&win), ["other"]);
+
+        // So does leaving the folder.
+        let gate = Gate::new(&folder);
+        search(Some(&gate), "c");
+        assert!(until(|| rows(&win) == ["early.txt"]));
+        assert!(until(|| search_page::shown(&win).0));
+        let there = crate::nav::Location::Folder(folder.join("other"));
+        crate::nav::go(&win, there, true);
+        assert!(!running(&win));
+        assert!(!search_page::shown(&win).0);
+        gate.open.store(true, Ordering::Relaxed);
+        assert!(until(|| gate.over.load(Ordering::Relaxed)));
+        spin(BEAT * 3);
+        assert!(gate.cancelled.load(Ordering::Relaxed));
+        assert!(rows(&win).is_empty(), "{:?}", rows(&win));
+        win.window.destroy();
     }
 }

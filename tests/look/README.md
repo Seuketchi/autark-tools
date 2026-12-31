@@ -21,6 +21,9 @@ identical except for the bar's clock text.
 
 - `settings.sh` is how Settings is shot and tested: **never `shoot.sh settings`**, whose private session bus leaves
   Settings talking to the real system bus, radios and files. See "Settings on a fake laptop" below.
+- `files.sh` is how Files is shot, tested and timed: **never `shoot.sh files`** on a machine whose drives matter, for the
+  same reason. See "Files on a fake laptop" below.
+- `sandbox.sh` is the bubblewrap part `settings.sh` and `files.sh` share; its head says what a script gives it.
 - `session.sh` is the private desktop: its own session bus, `HOME` and short `XDG_RUNTIME_DIR`, and a headless Wayfire
   with `blur`, `session-lock` and `stipc`. Source it from any script that needs one. It unsets the real session's
   sockets, and `wf.py` refuses any runtime directory that isn't a harness one, so nothing here can send a key or a
@@ -117,3 +120,27 @@ the memory, the GPU or the disks' sizes.
 - While other work shares a target folder, hold one lock over the build and the shot, so that no other build replaces
   the binaries between them: `flock /tmp/autark-settings-build.lock sh -c 'cargo build ... && tests/look/settings.sh ...'`,
   with `CARGO_TARGET_DIR` or `AUTARK_BIN` saying where they are.
+
+## Files on a fake laptop
+
+```sh
+cargo build -p autark-files -p autark-wallpaper -p autark-shot   # and: cargo build -p autark-files --examples
+tests/look/files.sh before-home home light                       # -> tests/look/out/before-home.png, 2400x1424
+tests/look/files.sh picker-save-dark picker-save dark            # the picker, 1840x1280
+LOOK=linen tests/look/files.sh trash-linen trash
+DISK=small tests/look/files.sh drive-full drive                  # a nearly full stick
+DRIVE='mounted busy' tests/look/files.sh busy drive             # other modes of the disks service (here: won't eject)
+tests/look/files.sh test window                                  # the crate's tests that match, ignored ones too
+tests/look/files.sh bench                                        # files-bench.sh: window up, 20,000 listed, idle
+tests/look/files.sh selftest                                     # the sandbox holds what it says
+```
+
+The sandbox is the one of Settings above, with the same checks and no real `/run/media`, `/media` or `/mnt`. Inside is
+alex's made-up home with the Files design's "Low Tide" tree, its own Trash and recent files, dated from today
+(`prep/files-design.sh`), and `examples/fake_udisks.rs` on the private system bus with a stick, "Field USB". HOME and
+the stick are file systems of their own, so what is moved between them crosses disks and the stick can run out of room.
+Each can only say how much is free, not how much of a bigger disk is taken: a usage meter reads nearly empty.
+
+The states and variables are in the head of the script. Files is shot in Frost with the green accent, as the design is
+drawn, though Linen is the default look. An Inbox file is old by its status change time too, which no script can set, so
+a shot preloads a few lines of C that report the modification time for it; tests and the bench run without.

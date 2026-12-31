@@ -1,125 +1,6 @@
-//! The live picture a page opens on: the wallpaper under a veil, what lies on it, and its motion.
+//! The live picture a page opens on: the shared kit's (`autark_common::kit`), tested here with Settings' sheet.
 
-// The shared kit comes before the pages that draw with it.
-#![allow(dead_code)]
-
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
-use autark_common::{motion, theme, wallpaper};
-use gtk::prelude::*;
-
-/// How high a page's picture is: a line of things, or a scene.
-pub const LINE: i32 = 184;
-pub const SCENE: i32 = 220;
-
-/// The frame of a page's picture, `height` high: the desktop's wallpaper under the veil, following a change of it.
-/// What the page draws goes on top, with `add_overlay`. With the class `off` it is a plain panel.
-pub fn picture(height: i32) -> gtk::Overlay {
-    let frame = gtk::Overlay::new();
-    frame.add_css_class("picture");
-    frame.set_overflow(gtk::Overflow::Hidden);
-    frame.set_size_request(-1, height);
-    // As autark-wallpaper chooses: a picture of the person's own, else the scene the theme names.
-    let scene = gtk::DrawingArea::new();
-    scene.add_css_class("wall");
-    scene.set_draw_func(|_, cr, width, height| {
-        let look = theme::look();
-        let scene =
-            wallpaper::scene_for(&look.theme.wallpaper, look.dark).unwrap_or(&wallpaper::SCENES[0]);
-        wallpaper::draw(cr, scene, width.into(), height.into());
-    });
-    let own = gtk::Picture::new();
-    own.add_css_class("wall");
-    own.set_content_fit(gtk::ContentFit::Cover);
-    own.set_can_shrink(true);
-    let veil = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    veil.add_css_class("picture-veil");
-    frame.set_child(Some(&scene));
-    frame.add_overlay(&own);
-    frame.add_overlay(&veil);
-    // Called on every frame of a fade: the file is read only when the choice changes.
-    let shown = RefCell::new(String::new());
-    let show = move || {
-        let chosen = theme::look().theme.wallpaper.clone();
-        if *shown.borrow() != chosen {
-            let file = wallpaper::is_picture(&chosen).then(|| wallpaper::picture_path(&chosen));
-            own.set_visible(file.is_some());
-            own.set_filename(file);
-            shown.replace(chosen);
-        }
-        scene.queue_draw();
-    };
-    show();
-    theme::on_fade(&frame, show);
-    frame
-}
-
-/// Sets `colour`, a palette token's value (`#RRGGBB` or `rgba(...)`), for cairo to paint with.
-pub fn source(cr: &gtk::cairo::Context, colour: &str) {
-    let rgba = gtk::gdk::RGBA::parse(theme::now(colour)).unwrap_or(gtk::gdk::RGBA::TRANSPARENT);
-    cr.set_source_rgba(
-        rgba.red().into(),
-        rgba.green().into(),
-        rgba.blue().into(),
-        rgba.alpha().into(),
-    );
-}
-
-/// A filled disc of a palette token's colour.
-pub fn disc(cr: &gtk::cairo::Context, x: f64, y: f64, radius: f64, colour: &str) {
-    cr.new_path();
-    cr.arc(x, y, radius, 0.0, std::f64::consts::TAU);
-    source(cr, colour);
-    let _ = cr.fill();
-}
-
-/// A disc lying on the picture, with its hairline; the sign on it is the caller's, in `text`.
-pub fn bubble(cr: &gtk::cairo::Context, x: f64, y: f64, radius: f64) {
-    let look = theme::look();
-    disc(cr, x, y, radius, &look.palette.bubble);
-    cr.arc(x, y, radius - 0.5, 0.0, std::f64::consts::TAU);
-    source(cr, &look.palette.bubble_line);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-}
-
-/// Calls `step` on every frame of `widget`'s with the seconds since it started, and redraws it, for as long as `step`
-/// returns true. Only while the widget is mapped and motion is on: otherwise no tick callback stays on it, and the
-/// picture rests as it was built. A new map starts again from nought. Turning Reduce motion off while the page is open
-/// leaves its picture still until then.
-pub fn animate(widget: &impl IsA<gtk::Widget>, step: impl FnMut(f64) -> bool + 'static) {
-    let step = Rc::new(RefCell::new(step));
-    let drive = motion::Drive::default();
-    let start = {
-        let drive = drive.clone();
-        move |widget: &gtk::Widget| {
-            if !motion::enabled() {
-                return;
-            }
-            let (step, began) = (step.clone(), Cell::new(None));
-            let weak = widget.downgrade();
-            drive.start(widget, move |now| {
-                if !motion::enabled() {
-                    return false;
-                }
-                let first = began.get().unwrap_or(now);
-                began.set(Some(first));
-                let more = step.borrow_mut()((now - first) as f64 / 1e6);
-                if let Some(widget) = weak.upgrade() {
-                    widget.queue_draw();
-                }
-                more
-            });
-        }
-    };
-    let widget = widget.upcast_ref::<gtk::Widget>();
-    if widget.is_mapped() {
-        start(widget);
-    }
-    widget.connect_map(start);
-    widget.connect_unmap(move |_| drive.stop());
-}
+pub use autark_common::kit::{LINE, SCENE, animate, bubble, disc, picture, source};
 
 #[cfg(test)]
 mod tests {
@@ -128,6 +9,7 @@ mod tests {
 
     use super::super::tests::{settle, shown};
     use super::*;
+    use gtk::prelude::*;
 
     /// How many steps come in the next 300 ms.
     fn moved(steps: &Cell<u32>) -> u32 {
@@ -136,34 +18,6 @@ mod tests {
         let before = steps.get();
         settle(300);
         steps.get() - before
-    }
-
-    /// The pixel at `x`, `y` as (red, green, blue, alpha), premultiplied, as cairo keeps it.
-    fn pixel(surface: &mut gtk::cairo::ImageSurface, x: usize, y: usize) -> [u8; 4] {
-        surface.flush();
-        let stride = surface.stride() as usize;
-        let data = surface.data().expect("the pixels");
-        let at = y * stride + x * 4;
-        let argb = u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
-        let [a, r, g, b] = argb.to_be_bytes();
-        [r, g, b, a]
-    }
-
-    #[test]
-    fn a_disc_takes_a_token_with_or_without_alpha() {
-        for (colour, centre) in [
-            ("#FF0000", [255, 0, 0, 255]),
-            ("rgba(255, 0, 0, 0.50)", [128, 0, 0, 128]),
-        ] {
-            let mut surface =
-                gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 20, 20).unwrap();
-            {
-                let cr = gtk::cairo::Context::new(&surface).unwrap();
-                disc(&cr, 10.0, 10.0, 8.0, colour);
-            }
-            assert_eq!(pixel(&mut surface, 10, 10), centre, "{colour}");
-            assert_eq!(pixel(&mut surface, 1, 1), [0, 0, 0, 0], "round: {colour}");
-        }
     }
 
     fn near(colour: [u8; 3], to: [u8; 3]) -> bool {

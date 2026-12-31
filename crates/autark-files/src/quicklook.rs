@@ -1,25 +1,33 @@
 //! Quick Look: a large preview of the selection on Space, arrows to step, Esc or Space to close
-//! (FILES-06). Files are read off the main thread, only if they are regular files, with a size
-//! bound (see `info::read_start`). Images are decoded off the main thread too and scaled down to
-//! what a screen can show. Its look is in `css/quicklook.css`.
+//! (FILES-06). It is a layer over the content sheet that grows out of the file and goes back to it.
+//! While it is open the keyboard is its own: no key reaches what is under it. Files are read off the
+//! main thread, only if they are regular files, with a size bound (see `info::read_start`). Images
+//! are decoded off the main thread too and scaled down to what a screen can show. Its look is in
+//! `css/quicklook.css`.
 //!
-//! The decoding here is its own, small and self-contained; it could share `thumbnails` for the
-//! first paint of an image once that settles.
+//! The decoding here is its own, small and self-contained; until it is done an image shows what the
+//! views show of it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use autark_common::{kit, motion};
 use gtk::gdk_pixbuf::PixbufLoader;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::subclass::prelude::ObjectSubclassIsExt;
+use gtk::{gdk, gio, glib, graphene, pango};
 
 use crate::entry::{self, Entry};
 use crate::icons;
 use crate::info;
 use crate::menus::Ctx;
-use crate::window::Window;
+use crate::nav::Location;
+use crate::speak;
+use crate::views;
+use crate::window::{self, Window};
 
 pub const ACTIONS: &[&str] = &["quick-look"];
 pub const RESERVED: &[&str] = &[];
@@ -40,6 +48,22 @@ const LINE_CHARS: usize = 2000;
 /// How much of a text file shows.
 const TEXT_BYTES: usize = 64 * 1024;
 const TEXT_LINES: usize = 400;
+
+/// The panel, where the sheet has room for it, and what is left around it where it hasn't.
+const PANEL: (i32, i32) = (736, 560);
+const MARGIN: i32 = 16;
+/// The panel's header and foot, and what is left at each side of a picture.
+const NAME_HEIGHT: i32 = 44;
+const FOOT_HEIGHT: i32 = 48;
+const SIDE: i32 = 17;
+/// Out of the file, back into it, and from one item to the next.
+const OPENING: Duration = Duration::from_millis(260);
+const CLOSING: Duration = Duration::from_millis(200);
+const STEPPING: Duration = Duration::from_millis(120);
+
+/// On 24 units.
+const CROSS: &str = "M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5";
+const WARNING: &str = "M12 4L21 19.5L3 19.5ZM12 10L12 14.3M12 16.8L12.01 16.8";
 
 /// What Quick Look shows of an item.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,7 +100,7 @@ fn stepped(current: Option<u32>, total: u32, delta: i32) -> Option<u32> {
 
 #[derive(Default)]
 struct Part {
-    /// The Quick Look window, while it is open.
+    /// The layer, while Quick Look is open.
     open: RefCell<Option<Look>>,
     /// Counts up with each item shown, so a late image or text for an earlier one is dropped.
     generation: Arc<AtomicU64>,
@@ -84,16 +108,124 @@ struct Part {
 
 #[derive(Clone)]
 struct Look {
-    window: gtk::Window,
-    stage: gtk::Box,
-    caption: gtk::Label,
+    /// Over all of the sheet; a click on it outside the panel closes it.
+    layer: gtk::Box,
+    panel: gtk::Box,
+    name: gtk::Label,
+    open: gtk::Button,
+    body: gtk::Stack,
+    kind: gtk::Label,
+    growth: Growth,
+    drive: motion::Drive,
+    /// Where the keyboard was, and on which item it was opened.
+    before: glib::WeakRef<gtk::Widget>,
+    first: u32,
+    /// Where the window was: it closes when that changes under it.
+    location: Location,
+}
+
+mod imp {
+    use std::cell::Cell;
+
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+    use gtk::{glib, graphene, gsk};
+
+    /// Lays the panel in the middle of the layer, or on its way there from the file's place.
+    #[derive(Default)]
+    pub struct Growth {
+        /// Where the file stands in the sheet, when it is on screen.
+        pub from: Cell<Option<graphene::Rect>>,
+        /// How far the panel has grown: 0 in the file's place, 1 in its own.
+        pub at: Cell<f64>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Growth {
+        const NAME: &'static str = "AutarkFilesQuickLook";
+        type Type = super::Growth;
+        type ParentType = gtk::LayoutManager;
+    }
+
+    impl ObjectImpl for Growth {}
+
+    impl LayoutManagerImpl for Growth {
+        fn measure(&self, _: &gtk::Widget, _: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn allocate(&self, layer: &gtk::Widget, width: i32, height: i32, _baseline: i32) {
+            let (Some(place), Some(panel)) = (layer.first_child(), layer.last_child()) else {
+                return;
+            };
+            let least = panel.measure(gtk::Orientation::Horizontal, -1).0;
+            let wide = super::PANEL.0.min(width - 2 * super::MARGIN).max(least);
+            let least = panel.measure(gtk::Orientation::Vertical, wide).0;
+            let tall = super::PANEL.1.min(height - 2 * super::MARGIN).max(least);
+            let rect = ((width - wide) / 2, (height - tall) / 2, wide, tall);
+            let (from, at) = (self.from.get(), self.at.get());
+            let (x, y, scale) = match from {
+                Some(from) => super::grow(&from, rect, at),
+                None => (rect.0 as f32, rect.1 as f32, 1.0),
+            };
+            let moved = gsk::Transform::new()
+                .translate(&graphene::Point::new(x, y))
+                .scale(scale, scale);
+            panel.allocate(wide, tall, -1, Some(moved));
+
+            // The file's place stays, empty, while the panel is between it and its own.
+            let empty = from.filter(|_| at < 1.0);
+            place.set_child_visible(empty.is_some());
+            if let Some(empty) = empty {
+                let (wide, tall) = (empty.width() as i32, empty.height() as i32);
+                place.measure(gtk::Orientation::Horizontal, -1);
+                place.measure(gtk::Orientation::Vertical, wide);
+                let to = graphene::Point::new(empty.x(), empty.y());
+                let there = gsk::Transform::new().translate(&to);
+                place.allocate(wide, tall, -1, Some(there));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Growth(ObjectSubclass<imp::Growth>) @extends gtk::LayoutManager;
+}
+
+/// The room for a picture in a panel `wide` by `tall`.
+fn picture_room(wide: i32, tall: i32) -> (i32, i32) {
+    (wide - 2 * SIDE, tall - NAME_HEIGHT - FOOT_HEIGHT)
+}
+
+/// Where the panel, whose own place is `(x, y, wide, tall)`, is drawn `at` (0 to 1) of the way out of
+/// `from`: where its corner goes and how large it is. At 0 the picture it holds, taken to be of
+/// `from`'s shape, lies on `from`.
+fn grow(
+    from: &graphene::Rect,
+    (x, y, wide, tall): (i32, i32, i32, i32),
+    at: f64,
+) -> (f32, f32, f32) {
+    let (room_wide, room_tall) = picture_room(wide, tall);
+    let (room_wide, room_tall) = (room_wide as f32, room_tall as f32);
+    let fit = (room_wide / from.width()).min(room_tall / from.height());
+    let picture_x = SIDE as f32 + (room_wide - from.width() * fit) / 2.0;
+    let picture_y = NAME_HEIGHT as f32 + (room_tall - from.height() * fit) / 2.0;
+    let at = at as f32;
+    let between = |start: f32, end: f32| start + (end - start) * at;
+    let scale = between(1.0 / fit, 1.0);
+    (
+        between(from.x(), x as f32 + picture_x) - scale * picture_x,
+        between(from.y(), y as f32 + picture_y) - scale * picture_y,
+        scale,
+    )
 }
 
 pub fn install(win: &Rc<Window>) {
     win.add_action("quick-look", toggle);
-    // Space on the views, ahead of the views' own handling of it, which only toggles the item's
-    // selection; and never from a text field, which keeps its space.
+    // Space on the files, ahead of the views' own handling of it, which only toggles the item's
+    // selection; never from a text field, which keeps its space, nor from a header's button, which it presses.
     let keys = gtk::ShortcutController::new();
+    keys.set_name(Some("quicklook-space"));
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let me = win.me.clone();
     keys.add_shortcut(gtk::Shortcut::new(
@@ -102,7 +234,7 @@ pub fn install(win: &Rc<Window>) {
             let Some(this) = me.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if in_text_field(&this) {
+            if in_text_field(&this) || !this.keys_on_files() {
                 return glib::Propagation::Proceed;
             }
             toggle(&this);
@@ -110,6 +242,45 @@ pub fn install(win: &Rc<Window>) {
         })),
     ));
     win.views.add_controller(keys);
+
+    // Every key while it is open, ahead of the app's own keys and whatever else listens on the
+    // window: the newest capture controller of a widget is asked first.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_name(Some("quicklook-keys"));
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let me = win.me.clone();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        me.upgrade().map_or(glib::Propagation::Proceed, |this| {
+            pressed(&this, key, state)
+        })
+    });
+    win.window.add_controller(keys);
+
+    let me = win.me.clone();
+    win.window.connect_focus_widget_notify(move |_| {
+        // Once whatever is moving the keyboard is done with it.
+        let me = me.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(this) = me.upgrade() {
+                hold_focus(&this);
+            }
+        });
+    });
+    let me = win.me.clone();
+    win.selection.connect_items_changed(move |_, _, _, _| {
+        let Some(this) = me.upgrade() else {
+            return;
+        };
+        let moved = this
+            .part::<Part>()
+            .open
+            .borrow()
+            .as_ref()
+            .is_some_and(|look| look.location != *this.location.borrow());
+        if moved {
+            close(&this);
+        }
+    });
 }
 
 /// Whether the keyboard focus is in a text field.
@@ -128,90 +299,362 @@ pub fn menu(_win: &Window, _ctx: &Ctx) -> Option<gio::Menu> {
     None
 }
 
-/// Space: opens Quick Look on the selection, or closes it when it is open.
-fn toggle(win: &Window) {
-    let open = win.part::<Part>().open.take();
-    if let Some(look) = open {
-        look.window.close();
-        return;
-    }
-    let Some(first) = win.selected().into_iter().next() else {
-        return;
+/// A key while Quick Look is open: it does what it does here, or nothing.
+fn pressed(win: &Window, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+    let Some(look) = win.part::<Part>().open.borrow().clone() else {
+        return glib::Propagation::Proceed;
     };
-    let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    stage.set_vexpand(true);
-    stage.set_hexpand(true);
-    stage.add_css_class("quicklook-stage");
-    let caption = gtk::Label::new(None);
-    caption.add_css_class("quicklook-caption");
-    caption.set_margin_top(8);
-    caption.set_margin_bottom(12);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.append(&stage);
-    content.append(&caption);
-    let window = gtk::Window::builder()
-        .transient_for(&win.window)
-        // Closing the window it looks into closes it too.
-        .destroy_with_parent(true)
-        .default_width(820)
-        .default_height(620)
-        .child(&content)
-        .build();
-    window.add_css_class("quicklook");
-    window.add_css_class("files");
-    if win.window.has_css_class("frost") {
-        window.add_css_class("frost");
-    }
-    let look = Look {
-        window: window.clone(),
-        stage,
-        caption,
+    let held = state
+        & (gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK);
+    let plain = held.is_empty();
+    let on_button = || {
+        gtk::prelude::GtkWindowExt::focus(&win.window)
+            .is_some_and(|focus| focus.is::<gtk::Button>() && focus.is_ancestor(&look.layer))
     };
-
-    let keys = gtk::EventControllerKey::new();
-    let me = win.me.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        let Some(this) = me.upgrade() else {
+    match key {
+        gdk::Key::Escape | gdk::Key::space if plain => close(win),
+        gdk::Key::Left | gdk::Key::Up if plain => step(win, -1),
+        gdk::Key::Right | gdk::Key::Down if plain => step(win, 1),
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab if plain => {
+            let way = if state.contains(gdk::ModifierType::SHIFT_MASK) {
+                gtk::DirectionType::TabBackward
+            } else {
+                gtk::DirectionType::TabForward
+            };
+            if !look.panel.child_focus(way) {
+                look.panel.grab_focus();
+                look.panel.child_focus(way);
+            }
+        }
+        gdk::Key::Return | gdk::Key::KP_Enter if plain && on_button() => {
             return glib::Propagation::Proceed;
-        };
-        match key {
-            gdk::Key::Escape | gdk::Key::space => close(&this),
-            gdk::Key::Left | gdk::Key::Up => step(&this, -1),
-            gdk::Key::Right | gdk::Key::Down => step(&this, 1),
-            _ => return glib::Propagation::Proceed,
         }
-        glib::Propagation::Stop
-    });
-    window.add_controller(keys);
-    let me = win.me.clone();
-    window.connect_close_request(move |_| {
-        if let Some(this) = me.upgrade() {
-            this.part::<Part>().open.take();
+        // Copying the text that shows, and closing the window.
+        gdk::Key::a | gdk::Key::c | gdk::Key::w if held == gdk::ModifierType::CONTROL_MASK => {
+            return glib::Propagation::Proceed;
         }
-        glib::Propagation::Proceed
-    });
-    *win.part::<Part>().open.borrow_mut() = Some(look);
-    show(win, &first);
-    window.present();
+        _ => {}
+    }
+    glib::Propagation::Stop
 }
 
+/// The keyboard went somewhere else while Quick Look was open. The views get none of it: it comes
+/// back. Anywhere else (the sidebar, the search field) was asked for, and Quick Look makes way.
+fn hold_focus(win: &Window) {
+    let Some(look) = win.part::<Part>().open.borrow().clone() else {
+        return;
+    };
+    let Some(focus) = gtk::prelude::GtkWindowExt::focus(&win.window) else {
+        return;
+    };
+    if focus == look.layer || focus.is_ancestor(&look.layer) {
+        return;
+    }
+    if focus == win.views || focus.is_ancestor(&win.views) || focus.has_css_class("tile") {
+        look.panel.grab_focus();
+    } else {
+        leave(win, false);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_open(win: &Window) -> bool {
+    win.part::<Part>().open.borrow().is_some()
+}
+
+/// Space: opens Quick Look on the selection, or closes it when it is open.
+fn toggle(win: &Window) {
+    if win.part::<Part>().open.borrow().is_some() {
+        close(win);
+    } else {
+        open(win);
+    }
+}
+
+/// The position of the first item picked.
+fn picked(win: &Window) -> Option<u32> {
+    let bits = win.selection.selection();
+    (bits.size() > 0).then(|| bits.minimum())
+}
+
+/// Where the picked item's picture is in the sheet, when it is on screen.
+fn place_of(win: &Window) -> Option<graphene::Rect> {
+    picked(win)
+        .and_then(|position| views::bounds(win, position))
+        .filter(|place| place.width() > 0.0 && place.height() > 0.0)
+}
+
+fn open(win: &Window) {
+    let Some(first) = picked(win) else {
+        return;
+    };
+    let Some(entry) = win.entry_at(first) else {
+        return;
+    };
+    let look = build(win, first);
+    let moving = motion::enabled();
+    look.growth.imp().from.set(place_of(win));
+    look.growth.imp().at.set(if moving { 0.0 } else { 1.0 });
+    if moving {
+        look.panel.add_css_class("growing");
+    }
+    *win.part::<Part>().open.borrow_mut() = Some(look.clone());
+    win.sheet.add_overlay(&look.layer);
+    show(win, &entry);
+    look.panel.grab_focus();
+    if moving {
+        animate(&look, 1.0, OPENING, || {});
+    }
+}
+
+/// Closes it, the keyboard going back to the item.
 fn close(win: &Window) {
-    if let Some(look) = win.part::<Part>().open.take() {
-        look.window.close();
+    leave(win, true);
+}
+
+/// The layer takes no more input and shrinks into the file it came from. The keyboard goes back to the item at
+/// once, unless `back` says it is wanted where it now is.
+fn leave(win: &Window, back: bool) {
+    let part = win.part::<Part>();
+    let Some(look) = part.open.take() else {
+        return;
+    };
+    part.generation.fetch_add(1, Ordering::Relaxed);
+    look.layer.set_can_target(false);
+    if back {
+        give_focus_back(win, &look);
+    }
+    if !motion::enabled() || !look.layer.is_mapped() {
+        win.sheet.remove_overlay(&look.layer);
+        return;
+    }
+    look.layer.set_can_focus(false);
+    look.growth.imp().from.set(place_of(win));
+    look.panel.add_css_class("growing");
+    let (sheet, layer) = (win.sheet.downgrade(), look.layer.downgrade());
+    animate(&look, 0.0, CLOSING, move || {
+        // Not from inside the layer's own frame.
+        glib::idle_add_local_once(move || {
+            if let (Some(sheet), Some(layer)) = (sheet.upgrade(), layer.upgrade()) {
+                sheet.remove_overlay(&layer);
+            }
+        });
+    });
+}
+
+/// Moves the panel from where it is to `to` of the way, then runs `done`.
+fn animate(look: &Look, to: f64, over: Duration, done: impl FnOnce() + 'static) {
+    let (growth, panel) = (look.growth.clone(), look.panel.clone());
+    let layer = look.layer.downgrade();
+    let start = growth.imp().at.get();
+    let mut began = None;
+    let mut done = Some(done);
+    look.drive.start(&look.layer, move |now| {
+        let began = *began.get_or_insert(now);
+        let share = ((now - began) as f64 / over.as_micros() as f64).min(1.0);
+        // The frame fades in around the picture, which the sheet does from here on. A closing
+        // one already has the class, and keeps it.
+        if to > start && share > 0.0 {
+            panel.remove_css_class("growing");
+        }
+        growth
+            .imp()
+            .at
+            .set(start + (to - start) * motion::ease(share));
+        if let Some(layer) = layer.upgrade() {
+            layer.queue_allocate();
+        }
+        if share < 1.0 {
+            return true;
+        }
+        if let Some(done) = done.take() {
+            done();
+        }
+        false
+    });
+}
+
+/// The same item has the keyboard again, or the one the arrows ended on.
+fn give_focus_back(win: &Window, look: &Look) {
+    let before = look.before.upgrade().filter(|before| before.is_mapped());
+    let position = picked(win);
+    // A tile of its own on a page is in no list to be scrolled to.
+    let its_item = before
+        .as_ref()
+        .filter(|before| before.is_ancestor(&win.views) || before.has_css_class("tile"));
+    if position == Some(look.first)
+        && let Some(item) = its_item
+    {
+        item.grab_focus();
+        return;
+    }
+    win.focus_view();
+    if let Some(position) = position {
+        show_item(win, position, gtk::ListScrollFlags::FOCUS);
+    }
+}
+
+/// Scrolls the view shown to the item at `position`.
+fn show_item(win: &Window, position: u32, flags: gtk::ListScrollFlags) {
+    if win.views.visible_child_name().as_deref() == Some("list") {
+        win.list.scroll_to(position, None, flags, None);
+    } else {
+        win.grid.scroll_to(position, flags, None);
     }
 }
 
 /// Moves the selection `delta` items on, and shows what it lands on.
 fn step(win: &Window, delta: i32) {
     let selection = &win.selection;
-    let current = selection.selection().minimum();
-    let current = (selection.selection().size() > 0).then_some(current);
+    let current = picked(win);
     let Some(next) = stepped(current, selection.n_items(), delta) else {
         return;
     };
+    if current == Some(next) {
+        return;
+    }
     selection.select_item(next, true);
-    if let Some(entry) = win.selected().into_iter().next() {
+    // Where it goes back to has to be on screen.
+    show_item(win, next, gtk::ListScrollFlags::NONE);
+    if let Some(entry) = win.entry_at(next) {
         show(win, &entry);
+    }
+}
+
+/// A button with only a sign on it.
+fn sign_button(glyph: &'static str, name: &str, class: &str) -> gtk::Button {
+    let button = gtk::Button::builder()
+        .child(&window::mark(glyph, 16))
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", class])
+        .build();
+    speak::name(&button, name);
+    button
+}
+
+/// Runs `run` on the window when `button` is pressed.
+fn on_click(button: &gtk::Button, win: &Window, run: fn(&Window)) {
+    let me = win.me.clone();
+    button.connect_clicked(move |_| {
+        if let Some(this) = me.upgrade() {
+            run(&this);
+        }
+    });
+}
+
+fn build(win: &Window, first: u32) -> Look {
+    let growth: Growth = glib::Object::new();
+    let layer = gtk::Box::builder()
+        .css_classes(["quicklook"])
+        .accessible_role(gtk::AccessibleRole::Dialog)
+        .build();
+    layer.set_layout_manager(Some(growth.clone()));
+    let place = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    place.add_css_class("quicklook-place");
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    panel.add_css_class("quicklook-panel");
+    panel.set_focusable(true);
+    panel.set_overflow(gtk::Overflow::Hidden);
+    // In this order: the layout takes the first for the file's place and the last for the panel.
+    layer.append(&place);
+    layer.append(&panel);
+
+    let cross = sign_button(CROSS, "Close", "quicklook-close");
+    cross.set_tooltip_text(Some("Close (Esc)"));
+    on_click(&cross, win, close);
+    let name = gtk::Label::new(None);
+    name.set_ellipsize(pango::EllipsizeMode::Middle);
+    name.add_css_class("quicklook-title");
+    let open = gtk::Button::builder()
+        .label("Open")
+        .valign(gtk::Align::Center)
+        .css_classes(["quicklook-open"])
+        .build();
+    on_click(&open, win, |win| {
+        close(win);
+        gio::prelude::ActionGroupExt::activate_action(&win.window, "open", None);
+    });
+    let top = gtk::CenterBox::new();
+    top.set_start_widget(Some(&cross));
+    top.set_center_widget(Some(&name));
+    top.set_end_widget(Some(&open));
+    top.set_height_request(NAME_HEIGHT);
+    top.add_css_class("quicklook-name");
+
+    let body = gtk::Stack::new();
+    body.set_vexpand(true);
+    body.set_hexpand(true);
+    body.set_transition_duration(motion::millis(STEPPING));
+    body.set_transition_type(if motion::enabled() {
+        gtk::StackTransitionType::Crossfade
+    } else {
+        gtk::StackTransitionType::None
+    });
+    body.connect_transition_running_notify(|body| {
+        if !body.is_transition_running() {
+            drop_hidden(body);
+        }
+    });
+
+    let previous = sign_button(window::BACK, "Previous", "quicklook-step");
+    on_click(&previous, win, |win| step(win, -1));
+    let next = sign_button(window::NEXT, "Next", "quicklook-step");
+    on_click(&next, win, |win| step(win, 1));
+    let kind = gtk::Label::new(None);
+    kind.add_css_class("quicklook-caption");
+    let foot = gtk::CenterBox::new();
+    foot.set_start_widget(Some(&previous));
+    foot.set_center_widget(Some(&kind));
+    foot.set_end_widget(Some(&next));
+    foot.set_height_request(FOOT_HEIGHT);
+    foot.add_css_class("quicklook-foot");
+
+    panel.append(&top);
+    panel.append(&body);
+    panel.append(&foot);
+
+    let outside = gtk::GestureClick::new();
+    let me = win.me.clone();
+    outside.connect_released(move |gesture, _, x, y| {
+        let layer = gesture.widget();
+        if let Some(this) = me.upgrade()
+            && layer.is_some_and(|layer| {
+                layer.pick(x, y, gtk::PickFlags::DEFAULT).as_ref() == Some(&layer)
+            })
+        {
+            close(&this);
+        }
+    });
+    layer.add_controller(outside);
+
+    let before = glib::WeakRef::new();
+    before.set(gtk::prelude::GtkWindowExt::focus(&win.window).as_ref());
+    Look {
+        layer,
+        panel,
+        name,
+        open,
+        body,
+        kind,
+        growth,
+        drive: motion::Drive::default(),
+        before,
+        first,
+        location: win.location.borrow().clone(),
+    }
+}
+
+/// Lets go of the items stepped away from.
+fn drop_hidden(body: &gtk::Stack) {
+    let shown = body.visible_child();
+    let mut child = body.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if Some(&widget) != shown.as_ref() {
+            body.remove(&widget);
+        }
     }
 }
 
@@ -300,117 +743,388 @@ fn text(path: &std::path::Path) -> Option<String> {
     )
 }
 
-/// Shows `entry` in the open Quick Look window.
+/// Puts `content` alone in `page`.
+fn fill(page: &gtk::Box, content: &impl IsA<gtk::Widget>) {
+    while let Some(child) = page.first_child() {
+        page.remove(&child);
+    }
+    content.set_vexpand(true);
+    content.set_hexpand(true);
+    page.append(content);
+}
+
+/// Something in the middle of the panel, and what it says under it.
+fn said(what: &impl IsA<gtk::Widget>, words: &str, space: i32) -> gtk::Box {
+    let held = gtk::Box::new(gtk::Orientation::Vertical, space);
+    held.set_valign(gtk::Align::Center);
+    held.set_halign(gtk::Align::Center);
+    what.set_halign(gtk::Align::Center);
+    held.append(what);
+    let label = gtk::Label::new(Some(words));
+    label.add_css_class("quicklook-says");
+    held.append(&label);
+    held
+}
+
+/// An item with nothing to look into: its picture, and that.
+fn nothing(win: &Window, entry: &Entry) -> gtk::Box {
+    let icon = icons::icon(entry, 130, 170, &win.app.thumbnails);
+    said(&icon, "Nothing to show", 16)
+}
+
+fn broken() -> gtk::Box {
+    let circle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    circle.add_css_class("quicklook-circle");
+    circle.set_size_request(72, 72);
+    let sign = kit::sign(WARNING, 24, |palette| &palette.warning);
+    sign.set_vexpand(true);
+    circle.append(&sign);
+    said(&circle, "This image can’t be shown", 12)
+}
+
+/// The decoded image, as large as there is room for in its own shape.
+fn picture(found: Decoded) -> gtk::AspectFrame {
+    let ratio = found.width as f32 / found.height as f32;
+    let texture = gdk::MemoryTexture::new(
+        found.width,
+        found.height,
+        if found.alpha {
+            gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gdk::MemoryFormat::R8g8b8
+        },
+        &glib::Bytes::from_owned(found.pixels),
+        found.stride as usize,
+    );
+    let picture = gtk::Picture::for_paintable(&texture);
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    picture.set_overflow(gtk::Overflow::Hidden);
+    picture.add_css_class("quicklook-picture");
+    let frame = gtk::AspectFrame::new(0.5, 0.5, ratio, false);
+    frame.set_child(Some(&picture));
+    frame.set_margin_start(SIDE);
+    frame.set_margin_end(SIDE);
+    frame
+}
+
+/// Shows `entry` in the open Quick Look.
 fn show(win: &Window, entry: &Entry) {
     let part = win.part::<Part>();
     let Some(look) = part.open.borrow().clone() else {
         return;
     };
     let generation = part.generation.fetch_add(1, Ordering::Relaxed) + 1;
-    look.window.set_title(Some(&entry.name));
-    look.caption.set_label(&if entry.is_dir {
+    let name = entry.display_name();
+    speak::name(&look.layer, &name);
+    look.name.set_label(&name);
+    // A window that picks has no Open, and nothing is opened out of the Trash.
+    look.open
+        .set_visible(entry.trashed.is_none() && win.window.lookup_action("open").is_some());
+    look.kind.set_label(&if entry.is_dir {
         "Folder".to_owned()
     } else {
         format!("{}, {}", entry.kind(), entry::size(entry.size))
     });
-    while let Some(child) = look.stage.first_child() {
-        look.stage.remove(&child);
-    }
-    let icon = || icons::icon(entry, 160, 160, &win.app.thumbnails);
-    let place = |widget: &gtk::Widget| {
-        widget.set_vexpand(true);
-        widget.set_hexpand(true);
-        look.stage.append(widget);
-    };
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let path = entry.path.clone();
     let current = part.generation.clone();
     match preview_of(entry) {
-        Preview::Icon => {
-            let icon = icon();
-            icon.set_halign(gtk::Align::Center);
-            icon.set_valign(gtk::Align::Center);
-            place(&icon);
-        }
+        Preview::Icon => fill(&page, &nothing(win, entry)),
         Preview::Image => {
-            let waiting = gtk::Label::new(Some("Loading…"));
-            place(waiting.upcast_ref());
-            let stage = look.stage.clone();
+            // What the views show of it, at once: it is what grows out of the file.
+            let wide = win.sheet.width() - 2 * MARGIN;
+            let tall = win.sheet.height() - 2 * MARGIN;
+            let (wide, tall) = picture_room(PANEL.0.min(wide), PANEL.1.min(tall));
+            let soon = icons::icon(entry, wide.max(64), tall.max(64), &win.app.thumbnails);
+            soon.set_halign(gtk::Align::Center);
+            soon.set_valign(gtk::Align::Center);
+            fill(&page, &soon);
+            let page = page.clone();
             glib::spawn_future_local(async move {
                 let worker = current.clone();
                 let decoded = gio::spawn_blocking(move || decode(&path, &worker, generation)).await;
                 if current.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                while let Some(child) = stage.first_child() {
-                    stage.remove(&child);
+                match decoded {
+                    Ok(Some(found)) => fill(&page, &picture(found)),
+                    _ => fill(&page, &broken()),
                 }
-                let picture = match decoded {
-                    Ok(Some(found)) => {
-                        let texture = gdk::MemoryTexture::new(
-                            found.width,
-                            found.height,
-                            if found.alpha {
-                                gdk::MemoryFormat::R8g8b8a8
-                            } else {
-                                gdk::MemoryFormat::R8g8b8
-                            },
-                            &glib::Bytes::from_owned(found.pixels),
-                            found.stride as usize,
-                        );
-                        let picture = gtk::Picture::for_paintable(&texture);
-                        picture.set_content_fit(gtk::ContentFit::Contain);
-                        picture.upcast::<gtk::Widget>()
-                    }
-                    _ => gtk::Label::new(Some("This image can't be shown")).upcast(),
-                };
-                picture.set_vexpand(true);
-                picture.set_hexpand(true);
-                stage.append(&picture);
             });
         }
         Preview::Text => {
-            let waiting = gtk::Label::new(Some("Loading…"));
-            place(waiting.upcast_ref());
-            let stage = look.stage.clone();
+            let label = gtk::Label::builder()
+                .xalign(0.0)
+                .yalign(0.0)
+                .selectable(true)
+                .css_classes(["quicklook-text"])
+                .build();
+            let scrolled = gtk::ScrolledWindow::builder()
+                .child(&label)
+                .css_classes(["quicklook-paper"])
+                .margin_start(12)
+                .margin_end(12)
+                .build();
+            fill(&page, &scrolled);
+            let (page, entry, me) = (page.clone(), entry.clone(), win.me.clone());
             glib::spawn_future_local(async move {
                 let read = gio::spawn_blocking(move || text(&path)).await;
                 if current.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                while let Some(child) = stage.first_child() {
-                    stage.remove(&child);
+                match read.ok().flatten() {
+                    Some(read) => label.set_label(&read),
+                    None => {
+                        if let Some(this) = me.upgrade() {
+                            fill(&page, &nothing(&this, &entry));
+                        }
+                    }
                 }
-                let label = gtk::Label::builder()
-                    .label(
-                        read.ok()
-                            .flatten()
-                            .unwrap_or_else(|| "Nothing to show".to_owned()),
-                    )
-                    .xalign(0.0)
-                    .yalign(0.0)
-                    .selectable(true)
-                    .margin_top(16)
-                    .margin_bottom(16)
-                    .margin_start(20)
-                    .margin_end(20)
-                    .build();
-                label.add_css_class("quicklook-text");
-                let scrolled = gtk::ScrolledWindow::builder()
-                    .child(&label)
-                    .vexpand(true)
-                    .hexpand(true)
-                    .build();
-                stage.append(&scrolled);
             });
         }
+    }
+    look.body.add_child(&page);
+    look.body.set_visible_child(&page);
+    if !look.body.is_transition_running() {
+        drop_hidden(&look.body);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use gtk::gdk_pixbuf::Pixbuf;
+    use gtk::glib::translate::IntoGlib;
 
     use super::*;
+    use crate::dialog::testing::{all, words};
+
+    #[test]
+    fn the_panel_grows_from_the_files_place_into_its_own() {
+        // A place of the picture's room's shape, 3 to 2.
+        let from = graphene::Rect::new(40.0, 50.0, 96.0, 64.0);
+        let panel = (118, 35, PANEL.0, PANEL.1);
+        assert_eq!(picture_room(PANEL.0, PANEL.1), (702, 468));
+        assert_eq!(grow(&from, panel, 1.0), (118.0, 35.0, 1.0));
+        let (x, y, scale) = grow(&from, panel, 0.0);
+        let near = |found: f32, wanted: f32| (found - wanted).abs() < 0.01;
+        assert!(near(x + SIDE as f32 * scale, 40.0), "{x} at {scale}");
+        assert!(near(y + NAME_HEIGHT as f32 * scale, 50.0), "{y} at {scale}");
+        assert!(near(702.0 * scale, 96.0) && near(468.0 * scale, 64.0));
+    }
+
+    /// A window on a folder of `files`, in the sandbox's throwaway HOME, with no motion.
+    fn window_on(name: &str, files: &[&str]) -> (Rc<crate::App>, Rc<Window>) {
+        let folder = glib::home_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in files {
+            std::fs::write(folder.join(file), "not what its name says\n").unwrap();
+        }
+        gtk::init().expect("a display");
+        autark_common::app::install(crate::CSS);
+        let app = gtk::Application::builder()
+            .application_id("org.autark.Files.LookTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let shared = crate::App::new(crate::state::State::load());
+        let win = Window::new(&app, &shared, Location::Folder(folder));
+        win.window.set_default_size(1200, 712);
+        win.window.present();
+        wait(800);
+        still(true);
+        (shared, win)
+    }
+
+    fn still(still: bool) {
+        gtk::Settings::default()
+            .expect("settings")
+            .set_gtk_enable_animations(!still);
+    }
+
+    fn wait(milliseconds: u64) {
+        let context = glib::MainContext::default();
+        let end = std::time::Instant::now() + Duration::from_millis(milliseconds);
+        while std::time::Instant::now() < end {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Picks the item at `position`, with the keyboard on it.
+    fn pick(win: &Window, position: u32) {
+        win.selection.select_item(position, true);
+        win.focus_view();
+        show_item(win, position, gtk::ListScrollFlags::FOCUS);
+        wait(100);
+    }
+
+    fn run(win: &Window, action: &str) {
+        gio::prelude::ActionGroupExt::activate_action(&win.window, action, None);
+        wait(300);
+    }
+
+    /// Whether the window keeps `key` from everything under Quick Look, having done with it what it does.
+    fn key(win: &Window, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        let controllers = win.window.observe_controllers();
+        let keys = (0..controllers.n_items())
+            .filter_map(|n| {
+                controllers
+                    .item(n)
+                    .and_downcast::<gtk::EventControllerKey>()
+            })
+            .find(|keys| keys.name().as_deref() == Some("quicklook-keys"))
+            .expect("Quick Look's keys");
+        let kept = keys.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &state]);
+        wait(300);
+        kept
+    }
+
+    fn plain(win: &Window, pressed: gdk::Key) -> bool {
+        key(win, pressed, gdk::ModifierType::empty())
+    }
+
+    fn layer(win: &Window) -> Option<gtk::Box> {
+        all::<gtk::Box>(&win.sheet)
+            .into_iter()
+            .find(|found| found.has_css_class("quicklook"))
+    }
+
+    fn focus(win: &Window) -> gtk::Widget {
+        gtk::prelude::GtkWindowExt::focus(&win.window).expect("something has the keyboard")
+    }
+
+    /// Whether the keyboard is on the item at `position`, not merely somewhere in the views.
+    fn on_item(win: &Window, position: u32) -> bool {
+        let focus = focus(win);
+        let place = views::bounds(win, position).expect("the item on screen");
+        focus.is_ancestor(&win.views)
+            && focus.width() < win.views.width() / 2
+            && focus
+                .compute_bounds(&win.sheet)
+                .is_some_and(|bounds| bounds.contains_point(&place.center()))
+    }
+
+    fn title(win: &Window) -> String {
+        let look = win.part::<Part>().open.borrow().clone().expect("open");
+        look.name.label().to_string()
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn focus_goes_back_to_the_same_item_or_the_one_the_arrows_ended_on() {
+        let (_shared, win) = window_on("back", &["a.zip", "b.zip", "c.zip"]);
+        pick(&win, 1);
+        assert!(on_item(&win, 1));
+        run(&win, "quick-look");
+        let over = layer(&win).expect("Quick Look over the sheet");
+        assert!(focus(&win).is_ancestor(&over) && title(&win) == "b.zip");
+        assert!(plain(&win, gdk::Key::Escape));
+        assert!(layer(&win).is_none() && on_item(&win, 1));
+
+        run(&win, "quick-look");
+        assert!(plain(&win, gdk::Key::Right));
+        assert_eq!(title(&win), "c.zip");
+        // It stops at the end, and the selection follows.
+        assert!(plain(&win, gdk::Key::Down));
+        assert_eq!(title(&win), "c.zip");
+        assert_eq!(picked(&win), Some(2));
+        assert!(plain(&win, gdk::Key::space));
+        assert!(layer(&win).is_none() && on_item(&win, 2));
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn keys_do_not_reach_the_views_while_it_is_open() {
+        let (_shared, win) = window_on("keys", &["a.zip", "b.zip"]);
+        pick(&win, 0);
+        run(&win, "quick-look");
+        // The views' keys, Delete among them, are heard only where the keyboard is in the views.
+        assert!(!focus(&win).is_ancestor(&win.views));
+        let control = gdk::ModifierType::CONTROL_MASK;
+        for (pressed, state) in [
+            (gdk::Key::Delete, gdk::ModifierType::empty()),
+            (gdk::Key::Delete, gdk::ModifierType::SHIFT_MASK),
+            (gdk::Key::F2, gdk::ModifierType::empty()),
+            (gdk::Key::F5, gdk::ModifierType::empty()),
+            (gdk::Key::BackSpace, gdk::ModifierType::empty()),
+            (gdk::Key::Return, gdk::ModifierType::empty()),
+            (gdk::Key::z, control),
+            (gdk::Key::i, control),
+        ] {
+            assert!(key(&win, pressed, state), "{pressed:?} is kept");
+        }
+        assert!(layer(&win).is_some() && title(&win) == "a.zip");
+        // Copying what shows stays possible.
+        assert!(!key(&win, gdk::Key::c, control));
+        // Sent to the views, the keyboard comes back.
+        win.grid.grab_focus();
+        wait(300);
+        assert!(!focus(&win).is_ancestor(&win.views));
+
+        run(&win, "quick-look");
+        assert!(!plain(&win, gdk::Key::Delete), "closed, it keeps nothing");
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn what_cannot_be_looked_into_is_said() {
+        let (_shared, win) = window_on("says", &["a.zip", "b.png"]);
+        pick(&win, 0);
+        run(&win, "quick-look");
+        let said = || words(&layer(&win).expect("open"));
+        assert!(
+            said().contains(&"Nothing to show".to_owned()),
+            "{:?}",
+            said()
+        );
+        assert!(plain(&win, gdk::Key::Right));
+        wait(500);
+        assert!(
+            said().contains(&"This image can’t be shown".to_owned()),
+            "{:?}",
+            said()
+        );
+        assert!(!said().contains(&"Nothing to show".to_owned()));
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn it_makes_way_for_the_keyboard_asked_elsewhere() {
+        let (_shared, win) = window_on("away", &["a.zip"]);
+        pick(&win, 0);
+        run(&win, "quick-look");
+        win.search.grab_focus();
+        wait(300);
+        assert!(layer(&win).is_none());
+        assert!(focus(&win).is_ancestor(&win.search));
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn it_grows_out_and_goes_back_unless_motion_is_reduced() {
+        let (_shared, win) = window_on("moves", &["a.zip"]);
+        pick(&win, 0);
+        let grown = || {
+            let look = win.part::<Part>().open.borrow().clone().expect("open");
+            look.growth.imp().at.get()
+        };
+        run(&win, "quick-look");
+        assert_eq!(grown(), 1.0, "at once with motion reduced");
+        assert!(plain(&win, gdk::Key::Escape));
+        assert!(layer(&win).is_none());
+
+        still(false);
+        gio::prelude::ActionGroupExt::activate_action(&win.window, "quick-look", None);
+        assert_eq!(grown(), 0.0, "from the file's place");
+        wait(600);
+        assert_eq!(grown(), 1.0);
+        gio::prelude::ActionGroupExt::activate_action(&win.window, "quick-look", None);
+        // Closed to the keyboard at once, and gone once it is back in the file.
+        assert!(on_item(&win, 0));
+        assert!(layer(&win).is_some());
+        wait(600);
+        assert!(layer(&win).is_none());
+    }
 
     /// `name` with `contents` in a folder of this test's own (the tests run side by side).
     fn entry_of(test: &str, name: &str, contents: &[u8]) -> (std::path::PathBuf, Entry) {

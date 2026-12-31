@@ -13,13 +13,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+use autark_common::kit;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib, pango};
 
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
-use crate::speak;
 use crate::window::Window;
+use crate::{dialog, speak};
 
 pub const ACTIONS: &[&str] = &["new-project", "new-code-project"];
 pub const RESERVED: &[&str] = &[];
@@ -71,6 +72,14 @@ impl Kind {
         }
     }
 
+    /// The sheets of paper in the dialog's folder.
+    fn pages(self) -> usize {
+        match self {
+            Kind::Project => 1,
+            Kind::Code => 2,
+        }
+    }
+
     fn make(self, home: &Path, name: &str) -> Result<PathBuf, String> {
         match self {
             Kind::Project => make_project(home, name),
@@ -116,6 +125,13 @@ fn check_name(typed: &str) -> Result<&str, String> {
     }
 }
 
+fn taken(parent: &Path, name: &str) -> String {
+    format!(
+        "There is already something called “{name}” in {}.",
+        crate::entry::tilde(parent)
+    )
+}
+
 /// Makes the folder `name` in `parent`, which has to be new: an existing folder, file or link of that name is an
 /// error, never replaced. `parent` and what is above it are made if they are missing.
 fn create_new_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
@@ -124,10 +140,7 @@ fn create_new_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let path = parent.join(name);
     match std::fs::create_dir(&path) {
         Ok(()) => Ok(path),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
-            "There is already something called “{name}” in {}.",
-            crate::entry::tilde(parent)
-        )),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(taken(parent, name)),
         Err(err) => Err(format!("Couldn't make “{name}”: {err}")),
     }
 }
@@ -217,98 +230,90 @@ fn git_init_with(
     }
 }
 
+/// The warning's sign, on 24 units.
+const WARN: &str = "M12 4L21 19.5L3 19.5ZM12 10L12 14.3M12 16.8L12.01 16.8";
+
+/// Whether `typed` can name a new folder in `parent`, and why not. `make` still refuses a name that is taken by the
+/// time it gets there.
+fn judge(parent: &Path, typed: &str) -> Result<(), String> {
+    let name = check_name(typed)?;
+    if parent.join(name).symlink_metadata().is_ok() {
+        return Err(taken(parent, name));
+    }
+    Ok(())
+}
+
 /// The dialog that asks for the name, makes the folder and opens it.
 fn ask(win: &Window, kind: Kind) {
-    let home = glib::home_dir();
-    let dialog = gtk::Window::builder()
-        .title(kind.title())
-        .transient_for(&win.window)
-        .modal(true)
-        .resizable(false)
-        .default_width(400)
-        .build();
-    dialog.add_css_class("new-project");
-    dialog.add_css_class("files");
-    if win.window.has_css_class("frost") {
-        dialog.add_css_class("frost");
-    }
+    let parent = kind.parent(&glib::home_dir());
+    let question = dialog::sheet(win, kind.title());
+    question.width(420);
+    question.art(&dialog::folder_art(88, kind.pages()));
+    question.text(&format!(
+        "It will be made in {}",
+        crate::entry::tilde(&parent)
+    ));
 
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    content.set_margin_top(18);
-    content.set_margin_bottom(18);
-    content.set_margin_start(18);
-    content.set_margin_end(18);
-    let heading = gtk::Label::builder()
-        .label(kind.title())
-        .xalign(0.0)
-        .build();
-    heading.add_css_class("heading");
-    let where_to = gtk::Label::builder()
-        .label(format!(
-            "It will be made in {}",
-            crate::entry::tilde(&kind.parent(&home))
-        ))
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    where_to.add_css_class("dim-label");
-    let field = gtk::Entry::builder()
-        .placeholder_text("Name")
-        .activates_default(true)
-        .build();
+    let named = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let label = gtk::Label::builder().label("Name").xalign(0.0).build();
+    label.add_css_class("ask-label");
+    let field = gtk::Entry::builder().activates_default(true).build();
     speak::name(&field, "Name");
-    let problem = gtk::Label::builder()
+    named.append(&label);
+    named.append(&field);
+    let problem = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    problem.add_css_class("ask-problem");
+    problem.set_visible(false);
+    let says = gtk::Label::builder()
         .xalign(0.0)
         .wrap(true)
-        .visible(false)
+        .wrap_mode(pango::WrapMode::WordChar)
+        .max_width_chars(1)
+        .hexpand(true)
         .build();
-    problem.add_css_class("error");
-    let cancel = gtk::Button::with_label("Cancel");
-    let create = gtk::Button::with_label("Create");
+    let warn = kit::sign(WARN, 14, |palette| &palette.danger);
+    warn.set_valign(gtk::Align::Start);
+    problem.append(&warn);
+    problem.append(&says);
+    question.add(&named);
+    question.add(&problem);
+    let create = question.button("Create");
     create.add_css_class("suggested-action");
     create.set_sensitive(false);
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    buttons.append(&cancel);
-    buttons.append(&create);
-    content.append(&heading);
-    content.append(&where_to);
-    content.append(&field);
-    content.append(&problem);
-    content.append(&buttons);
-    dialog.set_child(Some(&content));
-    dialog.set_default_widget(Some(&create));
+    question.window.set_default_widget(Some(&create));
 
-    // Create is there once the name is one.
-    let (button, message) = (create.clone(), problem.clone());
-    field.connect_changed(move |field| {
-        button.set_sensitive(check_name(&field.text()).is_ok());
-        message.set_visible(false);
-    });
-    let closing = dialog.downgrade();
-    cancel.connect_clicked(move |_| {
-        if let Some(dialog) = closing.upgrade() {
-            dialog.close();
-        }
-    });
-    let escape = gtk::EventControllerKey::new();
-    let closing = dialog.downgrade();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape
-            && let Some(dialog) = closing.upgrade()
-        {
-            dialog.close();
-            return glib::Propagation::Stop;
-        }
-        glib::Propagation::Proceed
-    });
-    dialog.add_controller(escape);
+    // Says why the name won't do, in the field and under it, or nothing.
+    let refuse = {
+        let (field, problem, says) = (field.downgrade(), problem.clone(), says.clone());
+        Rc::new(move |why: Option<&str>| {
+            problem.set_visible(why.is_some());
+            says.set_label(why.unwrap_or_default());
+            if let Some(field) = field.upgrade() {
+                if why.is_some() {
+                    field.add_css_class("bad");
+                } else {
+                    field.remove_css_class("bad");
+                }
+            }
+        })
+    };
+    // Create is there once the name is one that is free.
+    let judged = {
+        let (button, refuse, parent) = (create.clone(), refuse.clone(), parent);
+        Rc::new(move |typed: &str| {
+            let found = judge(&parent, typed);
+            button.set_sensitive(found.is_ok());
+            // Nothing is said of a name not typed yet.
+            refuse(found.err().filter(|_| !typed.trim().is_empty()).as_deref());
+        })
+    };
+    let changed = judged.clone();
+    field.connect_changed(move |field| changed(&field.text()));
 
-    let (me, dialog_weak, field_weak, problem, button) = (
+    let (me, dialog_weak, field_weak, button) = (
         win.me.clone(),
-        dialog.downgrade(),
+        question.window.downgrade(),
         field.downgrade(),
-        problem.clone(),
         create.clone(),
     );
     create.connect_clicked(move |_| {
@@ -322,16 +327,17 @@ fn ask(win: &Window, kind: Kind) {
         // Once, however often it is clicked: the work is done off the main thread.
         button.set_sensitive(false);
         field.set_sensitive(false);
-        let (me, dialog, field, problem, button, home) = (
+        let (me, dialog, field, button, home) = (
             me.clone(),
             dialog_weak.clone(),
             field.downgrade(),
-            problem.clone(),
             button.clone(),
             glib::home_dir(),
         );
+        let (judged, refuse) = (judged.clone(), refuse.clone());
         glib::spawn_future_local(async move {
-            let made = gio::spawn_blocking(move || kind.make(&home, &typed))
+            let name = typed.clone();
+            let made = gio::spawn_blocking(move || kind.make(&home, &name))
                 .await
                 .unwrap_or_else(|_| Err("Couldn't make it.".to_owned()));
             match made {
@@ -344,9 +350,11 @@ fn ask(win: &Window, kind: Kind) {
                     }
                 }
                 Err(text) => {
-                    problem.set_label(&text);
-                    problem.set_visible(true);
-                    button.set_sensitive(true);
+                    // A name taken meanwhile turns Create off; after another failure it can be tried again.
+                    judged(&typed);
+                    if button.is_sensitive() {
+                        refuse(Some(&text));
+                    }
                     if let Some(field) = field.upgrade() {
                         field.set_sensitive(true);
                         field.grab_focus();
@@ -356,8 +364,7 @@ fn ask(win: &Window, kind: Kind) {
         });
     });
 
-    dialog.present();
-    field.grab_focus();
+    question.show(&field);
 }
 
 #[cfg(test)]
@@ -398,6 +405,67 @@ mod tests {
             .stdout(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn a_taken_name_disables_create_and_says_why() {
+        use crate::dialog::testing::*;
+
+        let win = window();
+        let taken = glib::home_dir().join("code").join("taken-here");
+        std::fs::create_dir_all(&taken).unwrap();
+        std::fs::write(taken.join("mine.txt"), "mine").unwrap();
+        let before = names(&glib::home_dir().join("code"));
+        gtk::prelude::ActionGroupExt::activate_action(&win.window, "new-code-project", None);
+        spin();
+        let asked_now = question();
+        let field = all::<gtk::Entry>(&asked_now).remove(0);
+        let create = button(&asked_now, "Create");
+        let says = |part: &str| words(&asked_now).iter().any(|line| line.contains(part));
+
+        for (typed, why) in [
+            (
+                "taken-here",
+                "already something called “taken-here” in ~/code.",
+            ),
+            ("a/b", "can't have a /"),
+            ("..", "can't start with a dot"),
+            ("../out", "can't have a /"),
+        ] {
+            field.set_text(typed);
+            spin();
+            assert!(!create.is_sensitive(), "{typed}");
+            assert!(says(why), "{typed}: {:?}", words(&asked_now));
+            assert!(field.has_css_class("bad"), "{typed}");
+            // Enter in the field asks for Create, which is off.
+            field.emit_activate();
+            spin();
+            assert_eq!(asked(), std::slice::from_ref(&asked_now), "{typed}");
+        }
+        assert_eq!(names(&taken), ["mine.txt"]);
+        assert_eq!(names(&glib::home_dir().join("code")), before);
+
+        for (typed, on) in [("taken-here-2", true), ("", false)] {
+            field.set_text(typed);
+            spin();
+            assert_eq!(create.is_sensitive(), on, "{typed:?}");
+            assert!(!field.has_css_class("bad"), "{typed:?}");
+            assert!(!says("already") && !says("can't"), "{typed:?}");
+        }
+
+        // Taken between the typing and the click: refused, said, and Create goes off.
+        field.set_text("late");
+        std::fs::write(glib::home_dir().join("code/late"), "x").unwrap();
+        create.emit_clicked();
+        spin();
+        assert_eq!(question(), asked_now);
+        assert!(says("already something called “late”"));
+        assert!(!create.is_sensitive() && field.has_css_class("bad"));
+        assert_eq!(
+            std::fs::read_to_string(glib::home_dir().join("code/late")).unwrap(),
+            "x"
+        );
     }
 
     #[test]

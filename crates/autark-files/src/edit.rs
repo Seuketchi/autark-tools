@@ -19,7 +19,7 @@ use crate::listing::{self, Undo};
 use crate::menus::{self, Ctx, Section};
 use crate::nav::{self, Location};
 use crate::ops::{self, Clash, Op, Options};
-use crate::progress::Job;
+use crate::progress::{self, Job, Outcome, Trip};
 use crate::window::Window;
 use crate::{Clip, code, drives, views};
 
@@ -61,25 +61,65 @@ pub const KEYS: &[(&str, &str)] = &[
 /// What can be taken back and put again: each entry is what one operation did.
 #[derive(Default)]
 struct History {
-    undo: Vec<Vec<ops::Undo>>,
-    redo: Vec<Vec<ops::Undo>>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The number of the newest step.
+    last: u64,
+}
+
+/// One operation as Undo takes it back, with the number a second try of it asks for.
+struct Step {
+    number: u64,
+    records: Vec<ops::Undo>,
 }
 
 /// How many operations Undo remembers.
 const HISTORY: usize = 100;
 
 impl History {
-    /// A new operation was done: what was to be redone no longer follows from it.
-    fn did(&mut self, records: Vec<ops::Undo>) {
+    /// A new operation was done: what was to be redone no longer follows from it. Gives the step's number.
+    fn did(&mut self, records: Vec<ops::Undo>) -> Option<u64> {
         if records.is_empty() {
-            return;
+            return None;
         }
         self.redo.clear();
-        Self::keep(&mut self.undo, records);
+        self.last += 1;
+        let number = self.last;
+        Self::keep(&mut self.undo, Step { number, records });
+        Some(number)
     }
 
-    fn keep(stack: &mut Vec<Vec<ops::Undo>>, records: Vec<ops::Undo>) {
-        stack.push(records);
+    /// What a second try did is part of the step of the first, which is then the latest: one Undo takes back both.
+    fn did_more(&mut self, step: Option<u64>, records: Vec<ops::Undo>) -> Option<u64> {
+        let found = step.and_then(|number| self.undo.iter().position(|had| had.number == number));
+        let Some(at) = found else {
+            return self.did(records);
+        };
+        if records.is_empty() {
+            return step;
+        }
+        let mut entry = self.undo.remove(at);
+        for record in records {
+            // What was put into a folder the step made goes to the Trash with that folder.
+            let inside = matches!(&record, ops::Undo::Created { path } if entry.records.iter().any(|had| {
+                matches!(had, ops::Undo::Created { path: folder } if path.starts_with(folder))
+            }));
+            if !inside {
+                entry.records.push(record);
+            }
+        }
+        self.redo.clear();
+        Self::keep(&mut self.undo, entry);
+        step
+    }
+
+    /// Whether the step of this number can still be taken back.
+    fn has(&self, number: u64) -> bool {
+        self.undo.iter().any(|step| step.number == number)
+    }
+
+    fn keep(stack: &mut Vec<Step>, step: Step) {
+        stack.push(step);
         if stack.len() > HISTORY {
             stack.remove(0);
         }
@@ -88,6 +128,9 @@ impl History {
 
 struct Part {
     history: RefCell<History>,
+    /// Told how many items are left while the Trash is emptied.
+    emptying: RefCell<Vec<progress::Watch>>,
+    emptied: RefCell<Vec<Rc<dyn Fn()>>>,
     /// An undo or redo is running: the next waits for it.
     busy: Cell<bool>,
     rename: gtk::Popover,
@@ -105,6 +148,8 @@ impl Default for Part {
         let rename = gtk::Popover::builder().child(&rename_entry).build();
         Self {
             history: Default::default(),
+            emptying: Default::default(),
+            emptied: Default::default(),
             busy: Cell::new(false),
             rename,
             rename_entry,
@@ -677,27 +722,24 @@ fn empty_trash(win: &Window) {
     confirm(
         win,
         &format!("Delete {what} in the Trash for good?"),
-        move |this| run(this, Op::Delete(items), Then::Nothing),
+        move |this| run(this, Op::Delete(items), Then::Emptied),
     );
 }
 
+/// Has `then` told how many items are left in the Trash while `win` empties it.
+pub fn on_emptying(win: &Window, then: impl Fn(usize) + 'static) {
+    win.part::<Part>().emptying.borrow_mut().push(Rc::new(then));
+}
+
+/// Has `then` called when `win`'s emptying of the Trash is over, however it went: the items left
+/// (`on_emptying`) stay above nought after a cancel or a delete that failed.
+pub fn on_emptied(win: &Window, then: impl Fn() + 'static) {
+    win.part::<Part>().emptied.borrow_mut().push(Rc::new(then));
+}
+
 fn confirm(win: &Window, question: &str, then: impl FnOnce(&Window) + 'static) {
-    let dialog = gtk::AlertDialog::builder()
-        .message(question)
-        .detail("This can't be undone.")
-        .buttons(["Cancel", "Delete"])
-        .cancel_button(0)
-        .default_button(0)
-        .modal(true)
-        .build();
-    let me = win.me.clone();
-    dialog.choose(Some(&win.window), gio::Cancellable::NONE, move |answer| {
-        if answer == Ok(1)
-            && let Some(this) = me.upgrade()
-        {
-            then(&this);
-        }
-    });
+    let detail = "This can’t be undone.";
+    crate::dialog::confirm(win, question, detail, "Delete", true, then).width(400);
 }
 
 fn new_folder(win: &Window) {
@@ -836,6 +878,7 @@ pub fn perform(win: &Window, op: Op) {
 
 /// [`perform`], then `done` with whether it went through: not cancelled, no errors, and something done. It isn't
 /// called when the user stops it before it starts (a clash or a user folder's warning, cancelled).
+#[allow(dead_code, reason = "Tidy moved to perform_numbered (F-19)")]
 pub fn perform_then(win: &Window, op: Op, done: impl FnOnce(&Window, bool) + 'static) {
     run(win, op, Then::Report(Box::new(done)));
 }
@@ -879,14 +922,14 @@ fn step(win: &Window, way: Way) {
         listing::say(win, "Still working on the last one", None);
         return;
     }
-    let records = {
+    let found = {
         let mut history = part.history.borrow_mut();
         match way {
             Way::Undo => history.undo.pop(),
             Way::Redo => history.redo.pop(),
         }
     };
-    let Some(records) = records else {
+    let Some(Step { number, records }) = found else {
         let nothing = match way {
             Way::Undo => "Nothing to undo",
             Way::Redo => "Nothing to redo",
@@ -897,8 +940,11 @@ fn step(win: &Window, way: Way) {
     part.busy.set(true);
     let (home, stamp) = (files::home_trash(), now());
     let me = win.me.clone();
+    // Known to be under way, as a copy is, so a drive it is using isn't ejected.
+    let under_way = Job::unseen(win, &touched(&records));
     glib::spawn_future_local(async move {
         let reverted = gio::spawn_blocking(move || revert(&records, &home, &stamp)).await;
+        drop(under_way);
         let Some(this) = me.upgrade() else { return };
         let part = this.part::<Part>();
         part.busy.set(false);
@@ -918,17 +964,26 @@ fn step(win: &Window, way: Way) {
         {
             let mut history = part.history.borrow_mut();
             // The other way's stack gets what puts it back; a redo isn't a new operation.
+            progress::history_changed(&this, |number| history.has(number));
             if !inverses.is_empty() {
+                let step = Step {
+                    number,
+                    records: inverses.clone(),
+                };
                 match way {
-                    Way::Undo => History::keep(&mut history.redo, inverses.clone()),
-                    Way::Redo => History::keep(&mut history.undo, inverses.clone()),
+                    Way::Undo => History::keep(&mut history.redo, step),
+                    Way::Redo => History::keep(&mut history.undo, step),
                 }
             }
             // What couldn't be taken back stays where it was, for another try.
             if !failed.is_empty() {
+                let step = Step {
+                    number,
+                    records: failed,
+                };
                 match way {
-                    Way::Undo => History::keep(&mut history.undo, failed),
-                    Way::Redo => History::keep(&mut history.redo, failed),
+                    Way::Undo => History::keep(&mut history.undo, step),
+                    Way::Redo => History::keep(&mut history.redo, step),
                 }
             }
         }
@@ -963,6 +1018,20 @@ fn step(win: &Window, way: Way) {
     });
 }
 
+/// Every path taking `records` back reads or writes.
+fn touched(records: &[ops::Undo]) -> Trip {
+    let sources: Vec<PathBuf> = records
+        .iter()
+        .flat_map(|record| match record {
+            ops::Undo::Moved { from, to } => vec![from.clone(), to.clone()],
+            ops::Undo::Created { path } => vec![path.clone()],
+            ops::Undo::Trashed(item) => vec![item.path.clone(), item.original.clone()],
+        })
+        .collect();
+    let into = sources.first().cloned().unwrap_or_default();
+    Trip { sources, into }
+}
+
 /// What `revert` did.
 struct Reverted {
     /// What undoes it in turn, in the order it was done.
@@ -987,6 +1056,18 @@ fn revert(records: &[ops::Undo], home_trash: &Path, now: &str) -> Reverted {
             reverted.errors.push(format!(
                 "“{}” is no longer there, so that step was skipped",
                 gone.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            continue;
+        }
+        // Likewise where the name it holds in the Trash went to another file: that one stays, and the record can
+        // never act again.
+        if let ops::Undo::Trashed(item) = record
+            && let Some(why) = files::lost(item)
+        {
+            let name = item.original.file_name().unwrap_or_default();
+            reverted.errors.push(format!(
+                "Couldn't put back “{}”: {why}",
+                name.to_string_lossy()
             ));
             continue;
         }
@@ -1073,6 +1154,8 @@ fn verb(op: &Op) -> &'static str {
         Op::Compress(..) => "Compressing",
         Op::Extract(..) => "Extracting",
         Op::Rename(..) => "Renaming",
+        Op::Again(again) if again.moving => "Moving",
+        Op::Again(_) => "Copying",
     }
 }
 
@@ -1086,15 +1169,23 @@ fn notify_done(app: &gtk::Application, what: &str, done: &ops::Done) {
         format!("{what}: not all of it went")
     };
     let notification = gio::Notification::new(&title);
-    let body = match done.errors.as_slice() {
-        [] => done.message.clone(),
-        [one] => one.clone(),
-        [first, rest @ ..] => format!("{first} (and {} more)", rest.len()),
-    };
+    let body = summary(done);
     if !body.is_empty() {
         notification.set_body(Some(&body));
     }
     app.send_notification(None, &notification);
+}
+
+/// A run in one line, for the status bar and a notification.
+fn summary(done: &ops::Done) -> String {
+    let said = match done.errors.as_slice() {
+        // The notes say more than the count of what went.
+        [] if !done.notes.is_empty() => String::new(),
+        [] => done.message.clone(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} (and {} more)", rest.len()),
+    };
+    with_notes(said, &done.notes)
 }
 
 /// The folder apps save into that `op` would move away, trash or rename, if it is one.
@@ -1133,7 +1224,7 @@ fn proceed(win: &Window, op: Op, then: Then) {
             _ => unreachable!("only a copy or a move has names to clash"),
         };
         clash::ask(win, &into, taken, moving, move |win, choices| {
-            launch_choosing(win, op, Clash::KeepBoth, &choices, then);
+            launch_choosing(win, op, Clash::KeepBoth, &choices, then, None);
         });
     }
 }
@@ -1141,15 +1232,81 @@ fn proceed(win: &Window, op: Op, then: Then) {
 /// Runs `op` off the main thread, with the strip following it and Cancel stopping it, and
 /// reports how it went.
 fn launch(win: &Window, op: Op, clash: Clash, then: Then) {
-    launch_choosing(win, op, clash, &[], then);
+    launch_choosing(win, op, clash, &[], then, None);
+}
+
+/// What a second try carries on from: the step the first one made, and its trip.
+struct Second {
+    step: Option<u64>,
+    trip: Option<Trip>,
+}
+
+/// What a copy or move takes where, for its card.
+fn trip(op: &Op) -> Option<Trip> {
+    match op {
+        Op::Copy(sources, into) | Op::Move(sources, into) => Some(Trip {
+            sources: sources.clone(),
+            into: into.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// What the card says went wrong: the first thing, how many more, and what was done otherwise than asked.
+fn failure(done: &ops::Done) -> String {
+    let first = done.why.as_ref().or(done.errors.first());
+    let failed = match (first, done.errors.len()) {
+        (None, _) => String::new(),
+        (Some(first), 0 | 1) => first.clone(),
+        (Some(first), many) => format!("{first} (and {} more)", many - 1),
+    };
+    with_notes(failed, &done.notes)
+}
+
+/// `said`, and after it every note: a file that was kept under another name is never left unsaid.
+fn with_notes(said: String, notes: &[String]) -> String {
+    notes.iter().fold(said, |said, note| {
+        if said.is_empty() {
+            note.clone()
+        } else {
+            format!("{said}; {note}")
+        }
+    })
+}
+
+/// What the card says of a run that all went: what was done otherwise than asked, or how much.
+fn went(done: &ops::Done, items: usize) -> String {
+    if !done.notes.is_empty() {
+        return with_notes(String::new(), &done.notes);
+    }
+    match items {
+        1 => "1 item".to_owned(),
+        _ => format!("{} items", crate::entry::count(items)),
+    }
 }
 
 /// [`launch`], with an answer of its own for some of the sources (see `Options::choices`).
-fn launch_choosing(win: &Window, op: Op, clash: Clash, choices: &[(PathBuf, Clash)], then: Then) {
+fn launch_choosing(
+    win: &Window,
+    op: Op,
+    clash: Clash,
+    choices: &[(PathBuf, Clash)],
+    then: Then,
+    second: Option<Second>,
+) {
     let choices = choices.to_vec();
-    listing::say(win, "Working…", None);
+    listing::say(win, listing::WORKING, None);
     let what = verb(&op);
-    let job = Job::start(win, what);
+    let (first, trip) = match second {
+        Some(second) => (second.step, second.trip),
+        None => (None, trip(&op)),
+    };
+    let job = Job::start(win, what, trip.as_ref());
+    let emptying = matches!(then, Then::Emptied);
+    if emptying {
+        let followers = win.part::<Part>().emptying.borrow().clone();
+        job.watch(move |left| followers.iter().for_each(|told| told(left)));
+    }
     let (cancel, mut report) = (job.cancel.clone(), job.reporter());
     let me = win.me.clone();
     // Files stays running while the job does, even with its last window closed: a copy or move is never cut off
@@ -1171,8 +1328,7 @@ fn launch_choosing(win: &Window, op: Op, clash: Clash, choices: &[(PathBuf, Clas
             )
         })
         .await;
-        job.finish();
-        let Ok(done) = done else { return };
+        let Ok(mut done) = done else { return };
         let Some(this) = me.upgrade() else {
             if let Some(app) = app {
                 notify_done(&app, what, &done);
@@ -1180,7 +1336,7 @@ fn launch_choosing(win: &Window, op: Op, clash: Clash, choices: &[(PathBuf, Clas
             return;
         };
         this.app.each_window(listing::reload_keeping_selection);
-        if !matches!(then, Then::Nothing) {
+        if !matches!(then, Then::Nothing | Then::Emptied) {
             listing::select_paths(&this, &done.results);
         }
         if let Then::Cut(cut) = &then
@@ -1204,15 +1360,61 @@ fn launch_choosing(win: &Window, op: Op, clash: Clash, choices: &[(PathBuf, Clas
             }
         }
         let can_undo = !done.undo.is_empty();
-        this.part::<Part>().history.borrow_mut().did(done.undo);
-        let undo = can_undo.then(|| Rc::new(|win: &Window| step(win, Way::Undo)) as Undo);
-        match done.errors.as_slice() {
-            [] if done.message.is_empty() => listing::show_counts(&this),
-            [] => listing::say(&this, &done.message, undo),
-            [one] => listing::say(&this, one, None),
-            [first, rest @ ..] => {
-                listing::say(&this, &format!("{first} (and {} more)", rest.len()), None)
+        let number = {
+            let part = this.part::<Part>();
+            let mut history = part.history.borrow_mut();
+            let number = history.did_more(first, std::mem::take(&mut done.undo));
+            if can_undo {
+                progress::history_changed(&this, |step| history.has(step));
             }
+            number
+        };
+        let undo = can_undo.then(|| Rc::new(|win: &Window| step(win, Way::Undo)) as Undo);
+        // A copy or move has a card for how it went: when it lasted long enough to show one, when something can be
+        // tried again, and when a replaced file had to be kept.
+        let outcome = if done.cancelled || trip.is_none() {
+            Outcome::Gone
+        } else if !done.errors.is_empty() {
+            if done.again.is_none() && !job.shown() {
+                Outcome::Gone
+            } else {
+                let more = failure(&done);
+                let again = done.again.take().map(|again| {
+                    let trip = trip.clone();
+                    Box::new(move |win: &Window| {
+                        let second = Second { step: number, trip };
+                        let op = Op::Again(again);
+                        launch_choosing(win, op, Clash::KeepBoth, &[], Then::Select, Some(second));
+                    }) as Box<dyn FnOnce(&Window)>
+                });
+                Outcome::Failed {
+                    more,
+                    step: number,
+                    again,
+                }
+            }
+        } else if job.shown() || !done.notes.is_empty() {
+            let more = went(&done, job.total());
+            let undo = can_undo
+                .then(|| Box::new(|win: &Window| step(win, Way::Undo)) as Box<dyn FnOnce(&Window)>);
+            Outcome::Done { more, undo }
+        } else {
+            Outcome::Gone
+        };
+        if job.end(outcome) {
+            listing::show_counts(&this);
+        } else {
+            let line = summary(&done);
+            if line.is_empty() {
+                listing::show_counts(&this);
+            } else {
+                listing::say(&this, &line, undo.filter(|_| done.errors.is_empty()));
+            }
+        }
+        // After the job has ended: its end says the count one last time.
+        if emptying {
+            let followers = this.part::<Part>().emptied.borrow().clone();
+            followers.iter().for_each(|told| told());
         }
         let went = !done.cancelled && done.errors.is_empty() && !done.results.is_empty();
         if !done.no_trash.is_empty() {
@@ -1246,6 +1448,8 @@ enum Then {
     Cut(Vec<PathBuf>),
     /// Select what it made, and say whether it went through (`perform_then`).
     Report(Done),
+    /// The whole Trash is being deleted: `on_emptying` is told how far it has got.
+    Emptied,
 }
 
 /// Told whether an operation went through.
@@ -1263,6 +1467,7 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog::testing;
     use crate::ops::Undo as Record;
 
     /// A temporary folder, removed when the test ends, whether it passes or not.
@@ -1407,6 +1612,43 @@ mod tests {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains("no longer there"), "{errors:?}");
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The record's name in the Trash went to another file since: Undo leaves that one, says so, and does not keep a
+    /// record that could only be refused again.
+    #[test]
+    fn undo_of_a_trash_leaves_a_file_that_took_its_name() {
+        let temp = Temp::new("swapped");
+        let dir = temp.0.clone();
+        let trash = dir.join("Trash");
+        std::fs::write(dir.join("a"), "first").unwrap();
+        let done = ops::run_with(
+            Op::Trash(vec![dir.join("a")], "2026-12-31T10:00:00".into()),
+            ops::Options {
+                home_trash: Some(&trash),
+                ..ops::Options::default()
+            },
+        );
+        let Some(Record::Trashed(item)) = done.undo.first() else {
+            panic!("{:?}", done.undo);
+        };
+        let back = files::restore(item).unwrap();
+        std::fs::rename(back, dir.join("kept")).unwrap();
+        std::fs::write(dir.join("a"), "second").unwrap();
+        files::trash_item(&dir.join("a"), "2026-12-31T10:00:00", &trash).unwrap();
+
+        let Reverted {
+            inverses,
+            errors,
+            failed,
+        } = revert(&done.undo, &trash, "t");
+        assert!(
+            errors.len() == 1 && errors[0].contains("left"),
+            "{errors:?}"
+        );
+        assert!(inverses.is_empty() && failed.is_empty(), "{failed:?}");
+        assert!(!dir.join("a").exists());
+        assert_eq!(std::fs::read(trash.join("files/a")).unwrap(), b"second");
     }
 
     /// F5: Undo after Put Back moves the file to the Trash again.
@@ -1558,6 +1800,196 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("into/a")).unwrap(), b"new");
     }
 
+    /// Spins the main loop until `done`, for work on other threads.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..50 {
+            if done() {
+                return;
+            }
+            testing::spin();
+        }
+        panic!("{what} never happened");
+    }
+
+    /// A new file in the Trash of the throwaway HOME.
+    fn trashed(name: &str) -> files::Trashed {
+        let path = glib::home_dir().join(name);
+        std::fs::write(&path, name).unwrap();
+        let trash = files::home_trash();
+        assert!(trash.starts_with("/tmp"), "{}", trash.display());
+        files::trash_item(&path, &now(), &trash).unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn empty_trash_asks_with_cancel_first_and_deletes_only_what_it_counted() {
+        let win = testing::window();
+        let counted = trashed("counted.txt");
+        let all = || files::trashed(&[]).len();
+        let before = all();
+        let left = Rc::new(Cell::new(usize::MAX));
+        let told = left.clone();
+        on_emptying(&win, move |n| told.set(n));
+        empty_trash(&win);
+        testing::spin();
+        let question = testing::question();
+        let words = testing::words(&question);
+        assert!(
+            words[0].starts_with("Delete ") && words[0].ends_with(" in the Trash for good?"),
+            "{words:?}"
+        );
+        assert_eq!(words[1], "This can’t be undone.");
+        assert!(testing::button(&question, "Delete").has_css_class("destructive-action"));
+        testing::enter(&question);
+        testing::spin();
+        assert_eq!(all(), before, "Enter is Cancel");
+
+        empty_trash(&win);
+        testing::spin();
+        let late = trashed("late.txt");
+        testing::button(&testing::question(), "Delete").emit_clicked();
+        until("the Trash emptied", || all() == 1 && left.get() == 0);
+        assert!(late.path.exists(), "what came after the count stays");
+        assert!(!counted.path.exists());
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn closing_the_window_does_not_cut_a_copy() {
+        let win = testing::window();
+        let (from, into) = (glib::home_dir().join("many"), glib::home_dir().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        for n in 0..3000 {
+            std::fs::write(from.join(format!("{n}")), [7u8; 4096]).unwrap();
+        }
+        perform(&win, Op::Copy(vec![from], into.clone()));
+        win.window.close();
+        drop(win);
+        let there = || std::fs::read_dir(into.join("many")).map_or(0, |all| all.count());
+        until("the whole copy", || there() == 3000);
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn try_again_finishes_the_copy_and_one_undo_takes_both_runs_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let win = testing::window();
+        let (from, into) = (glib::home_dir().join("some"), glib::home_dir().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let (good, bad) = (from.join("good"), from.join("bad"));
+        std::fs::write(&good, "good").unwrap();
+        std::fs::write(&bad, "bad").unwrap();
+        let mode = |mode| std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        perform(&win, Op::Copy(vec![good, bad.clone()], into.clone()));
+        let button = || {
+            testing::all::<gtk::Button>(&win.sheet)
+                .into_iter()
+                .find(|button| button.label().as_deref() == Some("Try again"))
+        };
+        until("the card", || {
+            button().is_some_and(|button| button.is_mapped())
+        });
+        let words = testing::words(&win.sheet);
+        assert!(
+            words.iter().any(|w| w == "bad: Permission denied"),
+            "{words:?}"
+        );
+        mode(0o644).unwrap();
+        button().unwrap().emit_clicked();
+        until("the second copy", || into.join("bad").exists());
+        testing::spin();
+        assert_eq!(std::fs::read_dir(&into).unwrap().count(), 2);
+        step(&win, Way::Undo);
+        until("the undo", || {
+            std::fs::read_dir(&into).unwrap().count() == 0
+        });
+        assert_eq!(std::fs::read_dir(&from).unwrap().count(), 2);
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn a_copy_that_did_not_fit_is_whole_after_space_is_freed_and_tried_again() {
+        // `DISK=small tests/look/files.sh test did_not_fit`: a stick of 64 MiB with 40 of them taken.
+        let Some(stick) = std::env::var_os("FILES_DISK").map(PathBuf::from) else {
+            eprintln!("skipped: run with DISK=small");
+            return;
+        };
+        if autark_common::kit::disk_space(&stick).is_none_or(|(free, _)| free > 30 << 20) {
+            eprintln!("skipped: run with DISK=small");
+            return;
+        }
+        let win = testing::window();
+        let from = glib::home_dir().join("trip");
+        std::fs::create_dir_all(from.join("deeper")).unwrap();
+        let files = [
+            ("a.bin", 1 << 20),
+            ("deeper/b.bin", 30 << 20),
+            ("deeper/c.txt", 3),
+        ];
+        for (n, (file, len)) in files.iter().enumerate() {
+            std::fs::write(from.join(file), vec![n as u8 + 1; *len]).unwrap();
+        }
+        perform(&win, Op::Copy(vec![from.clone()], stick.clone()));
+        let button = || {
+            testing::all::<gtk::Button>(&win.sheet)
+                .into_iter()
+                .find(|button| button.label().as_deref() == Some("Try again"))
+        };
+        until("the card", || {
+            button().is_some_and(|button| button.is_mapped())
+        });
+        assert!(!stick.join("trip").exists(), "nothing half there");
+        // Free the space: what took it was on the stick already.
+        for other in std::fs::read_dir(&stick).unwrap().flatten() {
+            files::remove_tree(&other.path()).unwrap();
+        }
+        button().unwrap().emit_clicked();
+        until("the copy", || {
+            files.iter().all(|(file, _)| {
+                std::fs::read(stick.join("trip").join(file)).ok()
+                    == std::fs::read(from.join(file)).ok()
+            })
+        });
+        assert_eq!(std::fs::read_dir(&stick).unwrap().count(), 1, "no “trip 2”");
+        assert_eq!(std::fs::read_dir(stick.join("trip")).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read_dir(stick.join("trip/deeper"))
+                .unwrap()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_second_try_adds_to_the_step_of_the_first() {
+        let made = |path: &str| ops::Undo::Created { path: path.into() };
+        let mut history = History::default();
+        let first = history.did(vec![made("/into/d"), made("/into/a")]);
+        let other = history.did(vec![made("/elsewhere/x")]);
+        let step = history.did_more(first, vec![made("/into/d/two"), made("/into/b")]);
+        assert_eq!(step, first, "one step");
+        assert_eq!(history.undo.len(), 2);
+        // The latest thing done, so one Ctrl+Z takes back both runs; what is inside a folder of the first run
+        // goes with that folder.
+        let top = history.undo.last().unwrap();
+        assert_eq!(
+            top.records,
+            [made("/into/d"), made("/into/a"), made("/into/b")]
+        );
+        assert!(history.has(first.unwrap()) && history.has(other.unwrap()));
+        // A step that is gone (taken back, or too old) can't be added to.
+        history.undo.pop();
+        assert!(!history.has(first.unwrap()));
+        let new = history.did_more(first, vec![made("/into/c")]);
+        assert_ne!(new, first);
+        assert_eq!(history.undo.last().unwrap().records, [made("/into/c")]);
+        // Nothing went and nothing to add to: no step.
+        assert_eq!(history.did_more(None, Vec::new()), None);
+    }
+
     #[test]
     fn history_forgets_the_redo_stack_on_a_new_operation_and_keeps_a_limit() {
         let record = |n: usize| {
@@ -1567,7 +1999,13 @@ mod tests {
         };
         let mut history = History::default();
         history.did(record(1));
-        History::keep(&mut history.redo, record(2));
+        History::keep(
+            &mut history.redo,
+            Step {
+                number: 0,
+                records: record(2),
+            },
+        );
         history.did(Vec::new());
         assert_eq!(history.redo.len(), 1, "an empty operation changes nothing");
         history.did(record(3));
@@ -1623,6 +2061,113 @@ mod tests {
         );
         assert_eq!(parse_copied_files("copy\n"), None);
         assert_eq!(parse_copied_files("https://example.com/"), None);
+    }
+
+    #[test]
+    fn what_was_kept_is_said_whatever_else_happened() {
+        let note = |name: &str| format!("Replaced “{name}”; the old one is kept as “{name} 2”");
+        let mut done = ops::Done {
+            message: "Copied 2 items".to_owned(),
+            notes: vec![note("a"), note("b")],
+            ..ops::Done::default()
+        };
+        let both = |said: String| {
+            assert!(
+                said.contains(&note("a")) && said.contains(&note("b")),
+                "{said}"
+            );
+            said
+        };
+        both(went(&done, 2));
+        both(summary(&done));
+        done.errors = vec!["Couldn't copy “c”: no".to_owned()];
+        done.why = Some("c: no".to_owned());
+        assert!(both(failure(&done)).starts_with("c: no"));
+        assert!(both(summary(&done)).starts_with("Couldn't copy “c”: no"));
+        done.errors.push("Couldn't copy “d”: no".to_owned());
+        assert!(both(failure(&done)).contains("(and 1 more)"));
+        assert!(both(summary(&done)).contains("(and 1 more)"));
+    }
+
+    #[test]
+    fn a_folder_that_changes_while_it_is_moved_to_another_disk_stays_whole_and_undo_leaves_it_so() {
+        let temp = Temp::new("split");
+        let far =
+            Temp(Path::new("/dev/shm").join(format!("autark-edit-split-{}", std::process::id())));
+        let (from, into) = (far.0.join("d"), temp.0.join("into"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir(&into).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(from.join(name), name).unwrap();
+        }
+        let mut waiting = true;
+        let mut late = |progress: &autark_common::files::Progress| {
+            if progress.bytes > 0 && std::mem::replace(&mut waiting, false) {
+                std::fs::write(from.join("late"), "late").unwrap();
+            }
+        };
+        let trash = temp.0.join("Trash");
+        let done = ops::run_with(
+            Op::Move(vec![from.clone()], into.clone()),
+            Options {
+                progress: Some(&mut late),
+                home_trash: Some(&trash),
+                ..Options::default()
+            },
+        );
+        let held = || {
+            let mut names: Vec<_> = std::fs::read_dir(&from)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let said = done.errors.join("\n");
+        assert!(
+            said.contains("changed while it was moved, so the original stays"),
+            "{said}"
+        );
+        assert_eq!(held(), ["a", "b", "c", "late"], "the original stays whole");
+
+        let reverted = revert(&done.undo, &trash, "2026-10-17T18:30:00");
+        assert!(reverted.errors.is_empty(), "{:?}", reverted.errors);
+        assert_eq!(held(), ["a", "b", "c", "late"]);
+        assert!(!into.join("d").exists(), "Undo takes the copy away");
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn a_drive_is_busy_while_undo_and_redo_move_things_on_it() {
+        let win = testing::window();
+        let (from, stick) = (
+            glib::home_dir().join("from"),
+            glib::home_dir().join("stick"),
+        );
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&stick).unwrap();
+        std::fs::write(from.join("a"), "a").unwrap();
+        perform(&win, Op::Move(vec![from.join("a")], stick.clone()));
+        let part = win.part::<Part>();
+        until("the move", || {
+            part.history.borrow().undo.len() == 1 && !crate::progress::busy_under(&stick)
+        });
+        step(&win, Way::Undo);
+        assert!(
+            crate::progress::busy_under(&stick),
+            "Undo is taking it back"
+        );
+        until("the undo", || !part.busy.get());
+        assert!(from.join("a").exists());
+        assert!(!crate::progress::busy_under(&stick), "and then it is done");
+        step(&win, Way::Redo);
+        assert!(
+            crate::progress::busy_under(&stick),
+            "Redo is putting it there"
+        );
+        until("the redo", || !part.busy.get());
+        assert!(stick.join("a").exists());
+        assert!(!crate::progress::busy_under(&stick));
     }
 
     #[test]

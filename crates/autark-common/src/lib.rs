@@ -16,6 +16,8 @@ pub mod frames;
 #[cfg(feature = "launch")]
 pub mod graphics;
 pub mod hours;
+#[cfg(feature = "style")]
+pub mod kit;
 #[cfg(feature = "launch")]
 pub mod launch;
 pub mod motion;

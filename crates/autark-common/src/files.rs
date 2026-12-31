@@ -2,6 +2,8 @@
 //! moving whole trees (with progress, cancel and no hang on a FIFO), and the freedesktop Trash
 //! (so files trashed here show up in any other app's Trash, and the other way round).
 
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -187,8 +189,34 @@ pub struct Tracker<'a> {
     pub skipped: Vec<PathBuf>,
     /// Things inside a tree that failed while the rest went on.
     pub errors: Vec<(PathBuf, io::Error)>,
-    /// Set by a move across disks whose copy is complete but whose original couldn't be removed.
+    /// Set by a move across disks whose copy is complete but whose original stays, whole or in part: it couldn't be
+    /// removed, or it changed while it was moved.
     pub leftover: bool,
+    /// Set with `leftover` when some of the original had gone before the rest could not.
+    pub split: bool,
+    /// While a move across disks copies: what it copied, a folder after what is in it, so that just that is removed.
+    copied: Option<Vec<Copied>>,
+}
+
+/// A file, link or folder a move across disks copied.
+struct Copied {
+    path: PathBuf,
+    folder: bool,
+    /// As it was before it was read.
+    seen: Seen,
+}
+
+/// Which file it was and what it held: its disk and number, its length and when it was last written.
+type Seen = (u64, u64, u64, i64, i64);
+
+fn seen(metadata: &std::fs::Metadata) -> Seen {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    )
 }
 
 impl<'a> Tracker<'a> {
@@ -205,6 +233,19 @@ impl<'a> Tracker<'a> {
             skipped: Vec::new(),
             errors: Vec::new(),
             leftover: false,
+            split: false,
+            copied: None,
+        }
+    }
+
+    /// Notes that `path` was copied, and what `metadata`, taken before it was read, said of it.
+    fn copied(&mut self, path: &Path, metadata: &std::fs::Metadata) {
+        if let Some(copied) = &mut self.copied {
+            copied.push(Copied {
+                path: path.to_owned(),
+                folder: metadata.is_dir(),
+                seen: seen(metadata),
+            });
         }
     }
 
@@ -354,6 +395,7 @@ fn copy_node(from: &Path, to: &Path, tracker: &mut Tracker, made: &mut bool) -> 
     if kind.is_symlink() {
         std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
         *made = true;
+        tracker.copied(from, &metadata);
         tracker.item_done(from);
     } else if kind.is_dir() {
         std::fs::create_dir(to)?;
@@ -385,6 +427,7 @@ fn copy_node(from: &Path, to: &Path, tracker: &mut Tracker, made: &mut bool) -> 
             copy_time(&metadata, &folder);
             let _ = folder.sync_all();
         }
+        tracker.copied(from, &metadata);
         tracker.item_done(from);
     } else if is_special(&kind) {
         tracker.skipped.push(from.to_owned());
@@ -449,6 +492,7 @@ fn copy_file(
     })();
     match result {
         Ok(()) => {
+            tracker.copied(from, &metadata);
             tracker.item_done(from);
             Ok(())
         }
@@ -618,7 +662,9 @@ fn copy_attributes(from: &impl std::os::fd::AsFd, to: &impl std::os::fd::AsFd) {
 
 /// Moves to `to`, which must not exist: renames, or on another disk copies and then removes the
 /// original, but only once the whole copy has succeeded. A copy that lost something (an error, a
-/// special file, a cancel) is removed again and the original is left as it was.
+/// special file, a cancel) is removed again and the original is left as it was. If anything in the original was
+/// written to, taken away or added while it was copied, none of it is removed; if removing it stops part way,
+/// `tracker.split` says so. Either way the copy stays and the move reports it.
 pub fn move_item(from: &Path, to: &Path, tracker: &mut Tracker) -> io::Result<()> {
     match rename_noreplace(from, to) {
         Ok(()) => {
@@ -629,32 +675,134 @@ pub fn move_item(from: &Path, to: &Path, tracker: &mut Tracker) -> io::Result<()
         Err(error) => return Err(error),
     }
     let (skipped, errors) = (tracker.skipped.len(), tracker.errors.len());
-    copy_item(from, to, tracker)?;
+    tracker.copied = Some(Vec::new());
+    let result = copy_item(from, to, tracker);
+    let copied = tracker.copied.take().unwrap_or_default();
+    result?;
     if tracker.skipped.len() > skipped || tracker.errors.len() > errors {
-        let _ = remove_tree(to);
+        // A lone special file makes nothing, so what is at `to` is not this move's.
+        if !tracker.skipped[skipped..].iter().any(|path| path == from) {
+            let _ = remove_tree(to);
+        }
         return Err(io::Error::other(if tracker.skipped.len() > skipped {
             "it holds files that can't be moved to another disk"
         } else {
             "not everything could be copied, so the original stays"
         }));
     }
-    remove_tree(from).map_err(|error| {
-        tracker.leftover = true;
-        io::Error::new(
+    let Err(stays) = remove_original(from, copied) else {
+        return Ok(());
+    };
+    tracker.leftover = true;
+    tracker.split = stays.part_gone;
+    let at = to.display();
+    Err(match stays.error {
+        error if stays.part_gone => io::Error::new(
+            error.map_or(io::ErrorKind::Other, |error| error.kind()),
+            format!("part of it was moved; everything copied is at {at}"),
+        ),
+        None => io::Error::other(format!(
+            "it changed while it was moved, so the original stays; the copy is at {at}"
+        )),
+        Some(error) => io::Error::new(
             error.kind(),
-            format!(
-                "the copy at {} is complete, but the original couldn't be removed: {error}",
-                to.display()
-            ),
-        )
+            format!("the copy at {at} is complete, but the original couldn't be removed: {error}"),
+        ),
     })
 }
 
-/// Renames without replacing: the name must be free, also if it was taken a moment ago. A file
-/// goes by hard link and then unlink, which fails if `to` exists; a folder, and a disk without
-/// hard links, by plain rename after a look (a name taken in that instant is replaced, but a
-/// folder only if it is empty).
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+/// Why the original of a move across disks is still there, whole or in part.
+struct Stays {
+    /// Some of it was removed before this.
+    part_gone: bool,
+    /// None when it changed, or got something new, while it was moved.
+    error: Option<io::Error>,
+}
+
+/// Removes what was copied of `from`, a folder only once it is empty. Everything is looked at before anything
+/// goes, so that an original that changed while it was copied stays whole; each file is looked at once more as its
+/// turn comes, and the first thing that can't go ends it.
+///
+/// The limit: a write that lands between a file's last look and its removal goes with it, as does one that keeps the
+/// length and falls in the same tick of the clock. The change time would not close this: removing another hard link
+/// to a file changes it, so a tree with two links to one file would seem to change under us.
+fn remove_original(from: &Path, copied: Vec<Copied>) -> Result<(), Stays> {
+    let mut part_gone = false;
+    let stays = |part_gone, error| Err(Stays { part_gone, error });
+    // Gone already is no change to speak of here: its folder's time says it, when it was in one.
+    let as_copied = |file: &Copied| match file.path.symlink_metadata() {
+        Ok(now) => Ok(seen(&now) == file.seen),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    };
+    for file in &copied {
+        match as_copied(file) {
+            Ok(true) => {}
+            Ok(false) => return stays(false, None),
+            Err(error) => return stays(false, Some(error)),
+        }
+    }
+    for file in &copied {
+        // A folder's time changes as what is in it goes: `remove_dir` takes only an empty one.
+        if !file.folder {
+            match as_copied(file) {
+                Ok(true) => {}
+                Ok(false) => return stays(part_gone, None),
+                Err(error) => return stays(part_gone, Some(error)),
+            }
+        }
+        let remove = || {
+            if file.folder {
+                std::fs::remove_dir(&file.path)
+            } else {
+                std::fs::remove_file(&file.path)
+            }
+        };
+        let removed = match remove() {
+            // A folder you own but can't write to is made writable, as `remove_tree` does, but none outside `from`.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && file.path != from => {
+                writable(file.path.parent().unwrap_or(from), false);
+                remove()
+            }
+            removed => removed,
+        };
+        match removed {
+            Ok(()) => part_gone = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                return stays(part_gone, None);
+            }
+            Err(error) => return stays(part_gone, Some(error)),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs just before a rename, to take the name in the instant after it was looked at.
+    static BEFORE_RENAME: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Has the next rename find that the two names are on different disks, as under a bind mount.
+    static ACROSS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Renames without replacing: the name must be free, also if it is taken in this very instant. Only a disk that
+/// can't be asked for that (some FAT and network ones) goes the older way: a file by hard link and then unlink,
+/// which fails if `to` exists; a folder, and a disk without hard links, by plain rename after a look.
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(taken) = BEFORE_RENAME.get() {
+        taken(to);
+    }
+    #[cfg(test)]
+    if ACROSS.take() {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => return Ok(()),
+        Err(error) if !flag_refused(error) => return Err(error.into()),
+        Err(_) => {}
+    }
     if !from.symlink_metadata()?.is_dir() {
         match std::fs::hard_link(from, to) {
             Ok(()) => {
@@ -677,6 +825,22 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
     std::fs::rename(from, to)
+}
+
+/// Swaps what two names hold, both at once, so neither is ever without one. `Unsupported` on a disk that can't.
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    renameat_with(CWD, one, CWD, other, RenameFlags::EXCHANGE).map_err(|error| {
+        if flag_refused(error) {
+            io::ErrorKind::Unsupported.into()
+        } else {
+            error.into()
+        }
+    })
+}
+
+/// The disk, or the kernel, does not take a flag of `renameat2`.
+fn flag_refused(error: Errno) -> bool {
+    matches!(error, Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
 }
 
 /// Copies a file, a symlink (as a link) or a whole folder, keeping permissions and times. Fails
@@ -729,18 +893,23 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
         }
         let parent = from.parent().unwrap_or(Path::new("."));
         let temporary = free_name_os(parent, OsStr::new(".autark-renaming"));
-        std::fs::rename(from, &temporary)?;
-        std::fs::rename(&temporary, to).inspect_err(|_| {
-            let _ = std::fs::rename(&temporary, from);
-        })?;
-        // Where `to` is a second name for the file (a hard link), rename does nothing, and the
-        // temporary name is still there.
-        if temporary.symlink_metadata().is_ok() {
-            std::fs::remove_file(&temporary)?;
-        }
-        return Ok(());
+        rename_noreplace(from, &temporary)?;
+        return match rename_noreplace(&temporary, to) {
+            // Where `to` is a second name for the file (a hard link), it is there already: the other one goes.
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && to
+                        .symlink_metadata()
+                        .is_ok_and(|held| (held.dev(), held.ino()) == (own.dev(), own.ino())) =>
+            {
+                std::fs::remove_file(&temporary)
+            }
+            renamed => renamed.inspect_err(|_| {
+                let _ = rename_noreplace(&temporary, from);
+            }),
+        };
     }
-    std::fs::rename(from, to)
+    rename_noreplace(from, to)
 }
 
 /// Removes a file, a link or a whole folder. A folder you own but can't write to (a Go module cache, a read-only
@@ -828,6 +997,66 @@ pub struct Trashed {
     /// As the `.trashinfo` file says: local time, `2026-10-17T18:30:00`.
     pub deleted: String,
     info: PathBuf,
+    /// The disk and inode of the file at `path` when it was listed or trashed, which tell it from a later one that
+    /// took its name. Without them it is neither put back nor deleted.
+    id: Option<(u64, u64)>,
+}
+
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    path.symlink_metadata()
+        .map(|found| (found.dev(), found.ino()))
+}
+
+/// The `Path=` and `DeletionDate=` of the `.trashinfo` at `info`, in the Trash `trash`.
+fn trash_record(info: &Path, trash: &Path) -> io::Result<(Option<PathBuf>, String)> {
+    let text = std::fs::read(info)?;
+    let (mut original, mut deleted) = (None, String::new());
+    for line in text.split(|byte| *byte == b'\n') {
+        if let Some(value) = line.strip_prefix(b"Path=") {
+            let value = PathBuf::from(OsString::from_vec(unescape(value)));
+            // Relative paths are relative to the disk the Trash is on.
+            original = Some(if value.is_absolute() {
+                value
+            } else {
+                trash.parent().unwrap_or(trash).join(value)
+            });
+        } else if let Some(value) = line.strip_prefix(b"DeletionDate=") {
+            deleted = String::from_utf8_lossy(value).trim_end().to_owned();
+        }
+    }
+    Ok((original, deleted))
+}
+
+/// Refuses an item whose name in the Trash may hold something else than what was listed: Put Back or an emptying
+/// frees the name, and the next file of that name thrown away takes it, one nobody asked to touch.
+fn check_same(item: &Trashed) -> io::Result<()> {
+    let Some(id) = item.id else {
+        return Err(io::Error::other(
+            "there is no telling whether it is still the same file, so it was left in the Trash",
+        ));
+    };
+    let now = identity(&item.path)?;
+    let trash = item.info.parent().and_then(Path::parent);
+    let (original, deleted) = trash_record(&item.info, trash.unwrap_or(&item.info))?;
+    if now != id || original.as_ref() != Some(&item.original) || deleted != item.deleted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the Trash holds another file under that name now, so it was left there",
+        ));
+    }
+    Ok(())
+}
+
+/// Why `item` can never again be put back or deleted as it was listed, where that is so: its name in the Trash
+/// holds another file now, or there is no telling. None too for a disk that couldn't be read, which may answer later.
+pub fn lost(item: &Trashed) -> Option<io::Error> {
+    check_same(item).err().filter(|error| {
+        item.id.is_none()
+            || matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            )
+    })
 }
 
 /// Why something couldn't be trashed.
@@ -980,11 +1209,17 @@ pub fn trash_item_as(
             Err(err) => return Err(err.into()),
         }
     };
-    if let Err(err) = move_tree(&path, &target) {
-        let _ = std::fs::remove_file(&info_file);
+    let mut tracker = Tracker::quiet();
+    if let Err(err) = move_item(&path, &target, &mut tracker) {
+        // Where the copy is all there and only part of the original could follow, what did leave is in the Trash
+        // alone: it keeps its record, so it is listed there.
+        if !tracker.leftover {
+            let _ = std::fs::remove_file(&info_file);
+        }
         return Err(err.into());
     }
     Ok(Trashed {
+        id: identity(&target).ok(),
         path: target,
         original,
         deleted: now.to_owned(),
@@ -1064,32 +1299,19 @@ pub fn trashed_in(home_trash: &Path, mounts: &[PathBuf]) -> Vec<Trashed> {
             else {
                 continue;
             };
-            let Ok(text) = std::fs::read(&info) else {
+            let Ok((original, deleted)) = trash_record(&info, &trash) else {
                 continue;
             };
-            let (mut original, mut deleted) = (None, String::new());
-            for line in text.split(|byte| *byte == b'\n') {
-                if let Some(value) = line.strip_prefix(b"Path=") {
-                    let value = PathBuf::from(OsString::from_vec(unescape(value)));
-                    // Relative paths are relative to the disk the Trash is on.
-                    original = Some(if value.is_absolute() {
-                        value
-                    } else {
-                        trash.parent().unwrap_or(&trash).join(value)
-                    });
-                } else if let Some(value) = line.strip_prefix(b"DeletionDate=") {
-                    deleted = String::from_utf8_lossy(value).trim_end().to_owned();
-                }
-            }
             let path = trash.join("files").join(name);
             if let Some(original) = original
-                && path.symlink_metadata().is_ok()
+                && let Ok(id) = identity(&path)
             {
                 found.push(Trashed {
                     path,
                     original,
                     deleted,
                     info,
+                    id: Some(id),
                 });
             }
         }
@@ -1098,8 +1320,10 @@ pub fn trashed_in(home_trash: &Path, mounts: &[PathBuf]) -> Vec<Trashed> {
     found
 }
 
-/// Puts an item back where it was; under a free name if that's taken now. Returns where it went.
+/// Puts an item back where it was; under a free name if that's taken now. Returns where it went. Refuses where the
+/// Trash may hold another file under its name by now.
 pub fn restore(item: &Trashed) -> io::Result<PathBuf> {
+    check_same(item)?;
     let parent = item
         .original
         .parent()
@@ -1112,8 +1336,9 @@ pub fn restore(item: &Trashed) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Deletes an item for good.
+/// Deletes an item for good. Refuses where the Trash may hold another file under its name by now.
 pub fn delete(item: &Trashed) -> io::Result<()> {
+    check_same(item)?;
     remove_tree(&item.path)?;
     let _ = std::fs::remove_file(&item.info);
     Ok(())
@@ -1421,6 +1646,75 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
         delete(&items[0]).unwrap();
         assert!(trashed_in(&home, &[]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Trashes a new `a.txt` that says `text`.
+    fn trash_a(dir: &Path, text: &str, now: &str) -> Trashed {
+        let file = dir.join("a.txt");
+        std::fs::write(&file, text).unwrap();
+        trash_item(&file, now, &dir.join("data/Trash")).unwrap()
+    }
+
+    /// The names a list gave out are reused: a file put back frees its name in the Trash, and the next one thrown
+    /// away takes it. A list made before must not delete or put back that one.
+    #[test]
+    fn a_file_that_took_a_listed_ones_name_in_the_trash_is_left_there() {
+        let dir = scratch("swapped");
+        let now = "2026-10-17T18:30:00";
+        trash_a(&dir, "counted", now);
+        let listed = trashed_in(&dir.join("data/Trash"), &[]).remove(0);
+        let back = restore(&listed).unwrap();
+        std::fs::rename(back, dir.join("kept.txt")).unwrap();
+        let late = trash_a(&dir, "never counted", now);
+        assert_eq!(late.path, listed.path);
+
+        for refused in [delete(&listed).err(), restore(&listed).err()] {
+            let said = refused.expect("refused").to_string();
+            assert!(said.contains("left"), "{said}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&late.path).unwrap(),
+            "never counted"
+        );
+        assert_eq!(trashed_in(&dir.join("data/Trash"), &[]).len(), 1);
+        assert!(!dir.join("a.txt").exists());
+        delete(&late).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A disk may give a new file the inode of one that was deleted: the record beside it tells the two apart.
+    #[test]
+    fn a_trash_record_that_says_otherwise_keeps_the_file() {
+        let dir = scratch("record");
+        let item = trash_a(&dir, "kept", "2026-10-17T18:30:00");
+        let info = dir.join("data/Trash/info/a.txt.trashinfo");
+        let written = std::fs::read_to_string(&info).unwrap();
+        for other in [
+            written.replace("18:30:00", "18:31:00"),
+            written.replace("a.txt", "b.txt"),
+        ] {
+            std::fs::write(&info, other).unwrap();
+            assert!(delete(&item).is_err());
+            assert!(restore(&item).is_err());
+            assert_eq!(std::fs::read_to_string(&item.path).unwrap(), "kept");
+        }
+        std::fs::write(&info, written).unwrap();
+        delete(&item).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_item_whose_file_was_never_told_apart_is_left_in_the_trash() {
+        let dir = scratch("unknown");
+        let mut item = trash_a(&dir, "kept", "2026-10-17T18:30:00");
+        item.id = None;
+        for refused in [delete(&item).err(), restore(&item).err()] {
+            let said = refused.expect("refused").to_string();
+            assert!(said.contains("no telling"), "{said}");
+        }
+        assert!(lost(&item).is_some());
+        assert_eq!(std::fs::read_to_string(&item.path).unwrap(), "kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1887,6 +2181,123 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&far).unwrap();
+    }
+
+    fn append(path: &Path, more: &[u8]) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(more).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_grows_while_it_is_moved_to_another_disk_stays() {
+        let dir = scratch("grows");
+        let Some(far) = other_disk("grows", &dir) else {
+            return;
+        };
+        let log = dir.join("log");
+        std::fs::write(&log, vec![1u8; 1 << 20]).unwrap();
+        let mut grown = false;
+        let mut grow = |progress: &Progress| {
+            if progress.bytes > 0 && !std::mem::replace(&mut grown, true) {
+                append(&log, b"more");
+            }
+        };
+        let mut tracker = Tracker::new(None, Some(&mut grow));
+        let result = move_item(&log, &far.join("log"), &mut tracker);
+        let error = result.expect_err("the original changed").to_string();
+        assert!(
+            error.contains("changed while it was moved, so the original stays"),
+            "{error}"
+        );
+        assert!(tracker.leftover, "the copy is kept");
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), (1 << 20) + 4);
+        assert_eq!(std::fs::metadata(far.join("log")).unwrap().len(), 1 << 20);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&far).unwrap();
+    }
+
+    #[test]
+    fn what_changes_or_comes_into_a_folder_while_it_is_moved_stays() {
+        let dir = scratch("grows-tree");
+        let Some(far) = other_disk("grows-tree", &dir) else {
+            return;
+        };
+        let (from, to) = (dir.join("d"), far.join("d"));
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        for file in ["log", "sub/still"] {
+            std::fs::write(from.join(file), vec![1u8; 1 << 20]).unwrap();
+        }
+        let mut grown = false;
+        let mut grow = |progress: &Progress| {
+            // Both grow: whichever is being copied now is one the copy has too little of.
+            if progress.bytes > 0 && !std::mem::replace(&mut grown, true) {
+                append(&from.join("log"), b"more");
+                append(&from.join("sub/still"), b"more");
+                std::fs::write(from.join("late"), "late").unwrap();
+            }
+        };
+        let mut tracker = Tracker::new(None, Some(&mut grow));
+        let error = move_item(&from, &to, &mut tracker)
+            .expect_err("the folder changed")
+            .to_string();
+        assert!(error.contains("changed while it was moved"), "{error}");
+        for file in ["log", "sub/still"] {
+            let held = std::fs::metadata(from.join(file)).expect("the original stays whole");
+            assert_eq!(held.len(), (1 << 20) + 4, "“{file}” lost what was added");
+        }
+        assert!(from.join("late").exists());
+        assert!(!tracker.split);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&far).unwrap();
+    }
+
+    #[test]
+    fn a_name_taken_in_the_instant_of_a_rename_is_not_written_over() {
+        let dir = scratch("instant");
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/x"), "x").unwrap();
+        BEFORE_RENAME.set(Some(|to| std::fs::create_dir(to).unwrap()));
+        let moved = move_item(&dir.join("d"), &dir.join("taken"), &mut Tracker::quiet());
+        BEFORE_RENAME.set(None);
+        assert_eq!(
+            moved.expect_err("an empty folder was replaced").kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(dir.join("d/x").exists());
+        assert_eq!(std::fs::read_dir(dir.join("taken")).unwrap().count(), 0);
+
+        std::fs::write(dir.join("a"), "mine").unwrap();
+        BEFORE_RENAME.set(Some(|to| std::fs::write(to, "theirs").unwrap()));
+        let renamed = rename(&dir.join("a"), &dir.join("b"));
+        BEFORE_RENAME.set(None);
+        assert_eq!(
+            renamed.expect_err("a new file was replaced").kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("b")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_to_string(dir.join("a")).unwrap(), "mine");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_reached_the_trash_stays_listed_when_the_original_cannot_all_follow() {
+        let dir = scratch("trash-leftover");
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("f"), "f").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let trash = dir.join("Trash");
+        ACROSS.set(true);
+        let result = trash_item(&locked.join("f"), "2026-10-17T18:30:00", &trash);
+        ACROSS.set(false);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root may remove it after all.
+        if result.is_err() {
+            assert_eq!(std::fs::read(trash.join("files/f")).unwrap(), b"f");
+            assert!(trash.join("info/f.trashinfo").exists(), "it is not listed");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,185 @@
+/* The home page (home.rs). Linen rules first, each with :not(.frost). */
+
+window:not(.frost) button.shelf-title,
+window:not(.frost) button.shelf-item {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  box-shadow: none;
+  color: @text;
+}
+
+window:not(.frost) button.shelf-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+/* Pointed at, a file is lifted. */
+window:not(.frost) .shelf-art {
+  transition: transform 150ms ease-out, filter 150ms ease-out;
+}
+
+window:not(.frost) button.shelf-item:hover .shelf-art {
+  transform: translateY(-8px);
+  filter: drop-shadow(0 8px 10px @shadow);
+}
+
+window:not(.frost) .shelf-name {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window:not(.frost) .shelf-when {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+window:not(.frost) .shelf-pill {
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 14px;
+  background: @surface;
+  color: @text;
+  box-shadow: 0 2px 8px @shadow;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* What may need you: three cards. */
+window:not(.frost) .door {
+  min-height: 60px;
+  padding: 0 12px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background: @surface;
+  box-shadow: none;
+  color: @text;
+}
+
+window:not(.frost) button.door:hover {
+  border-color: @accent;
+}
+
+window:not(.frost) .door .door-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window:not(.frost) .door .door-note {
+  color: @text2;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+window:not(.frost) progressbar.meter > trough,
+window:not(.frost) progressbar.meter > trough > progress {
+  min-width: 0;
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+  box-shadow: none;
+}
+
+window:not(.frost) progressbar.meter > trough {
+  background: @track;
+}
+
+window:not(.frost) progressbar.meter > trough > progress {
+  background: @accent;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+window.files.frost button.shelf-title,
+window.files.frost button.shelf-item {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  box-shadow: none;
+  color: @text;
+}
+
+window.files.frost button.shelf-title {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+/* Pointed at, a file is lifted. */
+window.files.frost .shelf-art {
+  transition: transform 150ms ease-out, filter 150ms ease-out;
+}
+
+window.files.frost button.shelf-item:hover .shelf-art {
+  transform: translateY(-8px);
+  filter: drop-shadow(0 8px 10px @shadow);
+}
+
+window.files.frost .shelf-name {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.files.frost .shelf-when {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+window.files.frost .shelf-pill {
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 14px;
+  background: @surface;
+  color: @text;
+  box-shadow: 0 2px 8px @shadow;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* What may need you: three cards. */
+window.files.frost .door {
+  min-height: 60px;
+  padding: 0 12px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background: @surface;
+  box-shadow: none;
+  color: @text;
+}
+
+window.files.frost button.door:hover {
+  border-color: @accent;
+}
+
+window.files.frost .door .door-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+window.files.frost .door .door-note {
+  color: @text2;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+window.files.frost progressbar.meter > trough,
+window.files.frost progressbar.meter > trough > progress {
+  min-width: 0;
+  min-height: 6px;
+  border: none;
+  border-radius: 3px;
+  box-shadow: none;
+}
+
+window.files.frost progressbar.meter > trough {
+  background: @track;
+}
+
+window.files.frost progressbar.meter > trough > progress {
+  background: @accent;
+}

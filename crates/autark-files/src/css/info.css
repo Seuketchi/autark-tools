@@ -1,0 +1,192 @@
+/* The info pane and Get Info's card (info.rs). Linen rules first, each with :not(.frost). */
+
+/* Info pane */
+window:not(.frost) .info {
+  padding: 20px 16px;
+  border-left: 1px solid alpha(@text, 0.06);
+}
+
+window:not(.frost) .info-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window:not(.frost) .info-kind {
+  font-size: 12px;
+  color: @text2;
+}
+
+window:not(.frost) .info .details {
+  padding-top: 14px;
+  border-top: 1px solid alpha(@text, 0.06);
+  font-size: 12px;
+}
+
+window:not(.frost) .info .details .label {
+  color: @text3;
+}
+
+window:not(.frost) .info button.open,
+window:not(.frost) .info button.second {
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+}
+
+window:not(.frost) .info button.second {
+  background-color: alpha(@text, 0.06);
+}
+
+window:not(.frost) .info button.open {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window:not(.frost) .info .preview {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background-color: alpha(@text, 0.04);
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  color: @heading;
+}
+
+/* Lit only while the pane is on screen. */
+window:not(.frost) button.info-toggle.idle:checked {
+  background-color: transparent;
+}
+
+/* Get Info: one of the questions (css/dialog.css), with a cross for a way out. */
+window:not(.frost).files-dialog.getinfo button.getinfo-close {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+}
+
+window:not(.frost).files-dialog.getinfo button.getinfo-close:hover {
+  background-color: alpha(@text, 0.06);
+}
+
+window:not(.frost).getinfo .getinfo-look {
+  border-radius: 10px;
+  background-color: alpha(@text, 0.04);
+}
+
+window:not(.frost).getinfo .details {
+  padding-top: 16px;
+  border-top: 1px solid alpha(@text, 0.08);
+  font-size: 12px;
+}
+
+window:not(.frost).getinfo .details .label {
+  color: @text3;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+
+/* The info pane and the status bar */
+window.files.frost .info {
+  padding: var(--space-5) var(--space-4);
+  background-color: @ground;
+  box-shadow: inset 1px 0 @border;
+}
+
+window.files.frost .info-name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+window.files.frost .info-kind {
+  font-size: 12px;
+  color: @text2;
+}
+
+window.files.frost .info .details {
+  padding-top: 14px;
+  border-top: 1px solid @border;
+  font-size: 12px;
+}
+
+window.files.frost .info .details .label {
+  color: @text2;
+}
+
+window.files.frost .info button.open,
+window.files.frost .info button.second {
+  min-width: 0;
+  min-height: 30px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+  font-size: 13px;
+}
+
+window.files.frost .info button.open {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.files.frost .info button.second {
+  background-color: @control;
+  color: @text;
+  font-weight: 500;
+}
+
+window.files.frost .info .preview {
+  padding: 10px var(--space-3);
+  border-radius: var(--radius-card);
+  background-color: @raised;
+  border: 1px solid @border;
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: @text;
+}
+
+window.files.frost.app-pane .info {
+  background: none;
+}
+
+window.files.frost button.info-toggle.idle:checked {
+  background-color: transparent;
+}
+
+window.files.frost button.info-toggle.idle:checked:hover {
+  background-color: @control;
+}
+
+/* Get Info */
+window.files.frost.files-dialog.getinfo button.getinfo-close {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+}
+
+window.files.frost.files-dialog.getinfo button.getinfo-close:hover {
+  background-color: @control;
+}
+
+window.files.frost.getinfo .getinfo-look {
+  border-radius: 10px;
+  background-color: @raised;
+}
+
+window.files.frost.getinfo .details {
+  padding-top: var(--space-4);
+  border-top: 1px solid @border;
+  font-size: 12px;
+}
+
+window.files.frost.getinfo .details .label {
+  color: @text2;
+}

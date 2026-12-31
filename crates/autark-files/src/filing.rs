@@ -129,6 +129,23 @@ fn archived_as(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(autark_common::files::free_name_os(&into, path.file_name()?))
 }
 
+/// Whether File To… and Move to Archive go with `selected` in `location`, told from what is picked alone, at every
+/// change of the selection: the groups are read for the menu, when it is asked for.
+pub fn offers(location: &Location, selected: &[Entry]) -> (bool, bool) {
+    if !matches!(location, Location::Folder(_)) || selected.iter().any(|entry| is_repo(&entry.path))
+    {
+        return (false, false);
+    }
+    let paths: Vec<PathBuf> = selected.iter().map(|entry| entry.path.clone()).collect();
+    let root = root();
+    let file_to = GROUPS
+        .into_iter()
+        .map(|name| root.join(name))
+        .any(|group| group.is_dir() && !paths.iter().any(|path| group.starts_with(path)));
+    let archive = archive_folder(&root, inbox::folder().as_deref(), &paths).is_some();
+    (file_to, archive)
+}
+
 pub fn menu(_win: &Window, ctx: &Ctx) -> Option<gio::Menu> {
     build(ctx, &root(), inbox::folder().as_deref())
 }

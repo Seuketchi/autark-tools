@@ -1,0 +1,47 @@
+/* The Trash (trash_page.rs). Linen rules first, each with :not(.frost). */
+
+/* The picture of the bin, with how many items there are and the button. */
+window:not(.frost) .trash-title {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+window:not(.frost) .trash-body {
+  color: @text;
+  font-size: 13px;
+}
+
+window:not(.frost) .trash-stage button.empty-trash {
+  min-height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 8px;
+  background: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Frost: every rule starts with window.files.frost. */
+window.files.frost .trash-title {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+window.files.frost .trash-body {
+  color: @text;
+  font-size: 13px;
+}
+
+window.files.frost .trash-stage button.empty-trash {
+  min-height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 8px;
+  background: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}

@@ -1,7 +1,9 @@
 #!/bin/sh
-# How fast and how live Files' listing is, in a private headless desktop (session.sh) with the files-app fixture.
+# How fast and how live Files' listing is, on files.sh's fake laptop with the files-app fixture.
 #
-#   tests/look/files-bench.sh      prints the numbers and a verdict for each, and exits 1 if any misses
+#   tests/look/files.sh bench      prints the numbers and a verdict for each, and exits 1 if any misses
+#
+# files.sh sources this inside its sandbox, with the private desktop up; run by itself it only asks files.sh to.
 #
 # It opens ~/Big (20,000 files) with FILES_DEBUG=1 and reads Files' own log lines:
 #   files: window up <ms>                          ms from the process starting to its window being mapped
@@ -18,12 +20,12 @@
 # Environment: AUTARK_BIN (see session.sh; it needs autark-files). Files' log is left in out/files-bench.log.
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
-LK_SOURCE=$here/shoot.sh
-. "$here/session.sh"
-trap 'session_stop' EXIT INT TERM
+# Never on the real desktop, whose drives and Trash Files would list.
+case ${1:-} in
+  __measure) ;;
+  *) exec "$(dirname "$0")/files.sh" bench ;;
+esac
 
-session_start dark
 sh "$here/prep/files-app.sh"
 log=$LK_TMP/autark-files.log
 export FILES_DEBUG=1
@@ -92,5 +94,5 @@ sleep 10
 idle=$(($(ticks) - start))
 verdict "idle 10 s: CPU ticks" "$idle" "$([ "$idle" -eq 0 ] && echo 1)" "0"
 
-cp "$log" "$here/out/files-bench.log" 2>/dev/null || true
+cp "$log" /tmp/stage/logs/files-bench.log 2>/dev/null || true
 exit $failed

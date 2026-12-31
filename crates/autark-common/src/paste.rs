@@ -27,11 +27,13 @@ pub fn write_within(fd: OwnedFd, mut data: &[u8], stalled: Duration) -> io::Resu
             Ok(written) => data = &data[written..],
             Err(Errno::INTR) => {}
             // The pipe is full: wait until there is room, or the reader is gone (the next write says so).
-            Err(Errno::AGAIN) => match poll(&mut [PollFd::new(&fd, PollFlags::OUT)], Some(&timeout)) {
-                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
-                Ok(_) | Err(Errno::INTR) => {}
-                Err(error) => return Err(error.into()),
-            },
+            Err(Errno::AGAIN) => {
+                match poll(&mut [PollFd::new(&fd, PollFlags::OUT)], Some(&timeout)) {
+                    Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             Err(error) => return Err(error.into()),
         }
     }

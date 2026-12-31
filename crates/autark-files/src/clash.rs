@@ -1,16 +1,17 @@
 //! The question a copy or move asks when the name is already taken: both files side by side with their sizes and
 //! dates, one answer for this one or for all that are left, and for two folders a Merge besides Replace.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use gtk::prelude::*;
-use gtk::{gdk, glib};
 
 use crate::entry::{self, Entry};
 use crate::ops::Clash;
-use crate::speak;
 use crate::window::Window;
+use crate::{dialog, icons, speak};
 
 /// What it says about one side: "1.2 MB · Today 14:32", or for a folder "3 items · 16 Oct 2026".
 pub fn facts(path: &Path) -> String {
@@ -145,58 +146,25 @@ pub(crate) fn show(
     let shown = name.to_string_lossy();
     let merge = can_merge(source, &existing);
 
-    let dialog = gtk::Window::builder()
-        .title("Already exists")
-        .transient_for(&win.window)
-        .modal(true)
-        .resizable(false)
-        .default_width(440)
-        .build();
-    dialog.add_css_class("files");
-    if win.window.has_css_class("frost") {
-        dialog.add_css_class("frost");
-    }
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    for set in [
-        gtk::Widget::set_margin_top,
-        gtk::Widget::set_margin_bottom,
-        gtk::Widget::set_margin_start,
-        gtk::Widget::set_margin_end,
-    ] {
-        set(content.upcast_ref(), 18);
-    }
-    let heading = gtk::Label::builder()
-        .label(format!("“{shown}” already exists in this folder."))
-        .xalign(0.0)
-        .wrap(true)
-        .build();
-    heading.add_css_class("heading");
-    content.append(&heading);
+    let heading = format!("“{shown}” already exists in this folder.");
+    let question = dialog::sheet(win, &heading);
+    // The window is named for what it is; the heading says which file.
+    question.window.set_title(Some("Already exists"));
+    speak::describe(&question.window, &heading);
+    question.width(536);
 
-    let (old, new) = (
-        std::fs::metadata(&existing).and_then(|m| m.modified()).ok(),
-        std::fs::metadata(source).and_then(|m| m.modified()).ok(),
-    );
-    let (old_note, new_note) = which_is_newer(old, new);
-    let side = |title: &str, path: &Path, note: &str| {
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        let title = gtk::Label::builder().label(title).xalign(0.0).build();
-        let facts = gtk::Label::builder()
-            .label(format!("{}{note}", facts(path)))
-            .xalign(0.0)
-            .wrap(true)
-            .build();
-        facts.add_css_class("dim-label");
-        row.append(&title);
-        row.append(&facts);
-        row
-    };
-    content.append(&side("Already here", &existing, old_note));
-    content.append(&side(
+    let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let (old_note, new_note) = which_is_newer(modified(&existing), modified(source));
+    let both_sides = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    both_sides.set_homogeneous(true);
+    both_sides.append(&side(win, "Already here", &existing, !old_note.is_empty()));
+    both_sides.append(&side(
+        win,
         if moving { "Moving" } else { "Copying" },
         source,
-        new_note,
+        !new_note.is_empty(),
     ));
+    question.add(&both_sides);
 
     let all = gtk::CheckButton::with_label(&if later == 1 {
         "Do this for the 1 other as well".to_owned()
@@ -207,26 +175,24 @@ pub(crate) fn show(
         "A folder and a file with the same name are still asked about when you choose Merge.",
     ));
     all.set_visible(later > 0);
-    content.append(&all);
+    question.add(&all);
 
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    let make = |label: &str| gtk::Button::with_label(label);
-    let (cancel, skip, both, join, replace) = (
-        make("Cancel"),
-        make("Skip"),
-        make("Keep Both"),
-        make("Merge"),
-        make("Replace"),
-    );
+    let skip = question.button("Skip");
+    let join = question.button("Merge");
+    let replace = question.button("Replace");
+    let both = question.button("Keep Both");
     join.set_visible(merge);
     join.set_tooltip_text(Some(
         "Put what is in the folder into the one already there. A file with the same name is replaced.",
     ));
     replace.set_tooltip_text(Some("The old one goes to the Trash."));
     // Spoken after the button's name, so "Skip" and "Replace" say which file they are about.
-    let (verb, gerund) = if moving { ("move", "moving") } else { ("copy", "copying") };
-    speak::describe(&cancel, &format!("Stop {gerund} “{shown}”"));
+    let (verb, gerund) = if moving {
+        ("move", "moving")
+    } else {
+        ("copy", "copying")
+    };
+    speak::describe(&question.cancel, &format!("Stop {gerund} “{shown}”"));
     speak::describe(
         &skip,
         &format!("Leave the one already here, and don’t {verb} “{shown}”"),
@@ -244,21 +210,16 @@ pub(crate) fn show(
         &format!("Put “{shown}” in place of the one already here. The old one goes to the Trash."),
     );
     both.add_css_class("suggested-action");
-    for button in [&cancel, &skip, &both, &join, &replace] {
-        buttons.append(button);
-    }
-    content.append(&buttons);
-    dialog.set_child(Some(&content));
-    dialog.set_default_widget(Some(&both));
+    question.window.set_default_widget(Some(&both));
 
-    let answer = std::rc::Rc::new(std::cell::RefCell::new(Some(answer)));
+    let answer = Rc::new(RefCell::new(Some(answer)));
     for (button, clash) in [
         (&skip, Clash::Skip),
         (&both, Clash::KeepBoth),
         (&join, Clash::Merge),
         (&replace, Clash::Replace),
     ] {
-        let (answer, all, dialog) = (answer.clone(), all.clone(), dialog.downgrade());
+        let (answer, all, dialog) = (answer.clone(), all.clone(), question.window.downgrade());
         button.connect_clicked(move |_| {
             let answer = answer.borrow_mut().take();
             let everyone = all.is_visible() && all.is_active();
@@ -270,30 +231,61 @@ pub(crate) fn show(
             }
         });
     }
-    let closing = dialog.downgrade();
-    cancel.connect_clicked(move |_| {
-        if let Some(dialog) = closing.upgrade() {
-            dialog.close();
-        }
-    });
-    let escape = gtk::EventControllerKey::new();
-    let closing = dialog.downgrade();
-    escape.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape
-            && let Some(dialog) = closing.upgrade()
-        {
-            dialog.close();
-            return glib::Propagation::Stop;
-        }
-        glib::Propagation::Proceed
-    });
-    dialog.add_controller(escape);
-    dialog.present();
+    question.show(&both);
+}
+
+/// One side of the question: whose it is, what it looks like, its size and date, and "Newer" on the newer one.
+fn side(win: &Window, title: &str, path: &Path, newer: bool) -> gtk::Box {
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    card.add_css_class("clash-side");
+    let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    head.add_css_class("clash-head");
+    let which = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    which.add_css_class("clash-which");
+    head.append(&which);
+    if newer {
+        card.add_css_class("newer");
+        let pill = gtk::Label::new(Some("Newer"));
+        pill.add_css_class("clash-newer");
+        head.append(&pill);
+    }
+    card.append(&head);
+
+    let look = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    look.set_size_request(212, 142);
+    look.set_halign(gtk::Align::Center);
+    if let Some(entry) = Entry::read(path) {
+        // A folder is drawn narrower than a picture, as the design has it.
+        let width = if entry.is_dir { 132 } else { 206 };
+        let picture = icons::icon(&entry, width, 138, &win.app.thumbnails);
+        picture.set_halign(gtk::Align::Center);
+        picture.set_valign(gtk::Align::Center);
+        picture.set_hexpand(true);
+        look.append(&picture);
+    }
+    card.append(&look);
+
+    let said = gtk::Label::builder()
+        .label(facts(path))
+        .xalign(0.0)
+        .wrap(true)
+        .max_width_chars(1)
+        .build();
+    said.add_css_class("clash-facts");
+    card.append(&said);
+    card
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialog::testing;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::time::Duration;
 
     fn scratch(name: &str) -> PathBuf {
@@ -326,6 +318,91 @@ mod tests {
         assert_eq!(which_is_newer(late, early), (" · Newer", ""));
         assert_eq!(which_is_newer(late, late), ("", ""));
         assert_eq!(which_is_newer(None, late), ("", ""));
+    }
+
+    /// The buttons on screen, in order.
+    fn buttons(question: &gtk::Window) -> Vec<String> {
+        testing::all::<gtk::Button>(question)
+            .into_iter()
+            .filter(|button| button.is_mapped())
+            .filter_map(|button| button.label().map(String::from))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a display and a HOME and XDG_STATE_HOME in the temporary folder (tests/look/files.sh)"]
+    fn a_taken_name_shows_both_and_marks_the_newer_one() {
+        let win = testing::window();
+        let home = gtk::glib::home_dir();
+        let (from, into) = (home.join("from"), home.join("into"));
+        for folder in [&from, &into] {
+            std::fs::create_dir_all(folder.join("Photos")).unwrap();
+            std::fs::write(folder.join("same.txt"), "x").unwrap();
+        }
+        let old = std::fs::File::options()
+            .append(true)
+            .open(into.join("same.txt"))
+            .unwrap();
+        old.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let ask = |name: &str, later: usize| {
+            let said = said.clone();
+            show(
+                &win,
+                &into,
+                &from.join(name),
+                later,
+                false,
+                move |clash, all| {
+                    said.borrow_mut().push((clash, all));
+                },
+            );
+            testing::spin();
+            testing::question()
+        };
+
+        let question = ask("same.txt", 3);
+        assert_eq!(question.title().as_deref(), Some("Already exists"));
+        assert!(question.has_css_class("files-dialog"));
+        let words = testing::words(&question);
+        assert_eq!(words[0], "“same.txt” already exists in this folder.");
+        assert_eq!(words.iter().filter(|word| *word == "Newer").count(), 1);
+        assert!(words.iter().any(|word| word == "Already here"));
+        assert!(words.iter().any(|word| word == "Copying"));
+        let newer: Vec<gtk::Box> = testing::all::<gtk::Box>(&question)
+            .into_iter()
+            .filter(|side| side.has_css_class("newer"))
+            .collect();
+        assert_eq!(newer.len(), 1);
+        assert!(testing::words(&newer[0]).contains(&"Copying".to_owned()));
+        assert_eq!(
+            buttons(&question),
+            ["Cancel", "Skip", "Replace", "Keep Both"]
+        );
+        let unnamed = crate::speak::tree::unnamed(question.upcast_ref());
+        assert!(unnamed.is_empty(), "{unnamed:#?}");
+        testing::all::<gtk::CheckButton>(&question)[0].set_active(true);
+        testing::enter(&question);
+        testing::spin();
+        assert_eq!(*said.borrow(), [(Clash::KeepBoth, true)]);
+
+        let question = ask("Photos", 0);
+        assert_eq!(
+            buttons(&question),
+            ["Cancel", "Skip", "Merge", "Replace", "Keep Both"]
+        );
+        testing::escape(&question);
+        testing::spin();
+        assert!(testing::asked().is_empty());
+        let question = ask("Photos", 0);
+        testing::button(&question, "Cancel").emit_clicked();
+        testing::spin();
+        assert_eq!(
+            said.borrow().len(),
+            1,
+            "a cancelled question answers nothing"
+        );
     }
 
     #[test]

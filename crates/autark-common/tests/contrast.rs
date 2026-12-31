@@ -9,7 +9,8 @@
 use std::path::{Path, PathBuf};
 
 use autark_common::theme::{
-    ACCENTS, Design, FROST_ACCENTS, Mode, Palette, Theme, contrast_ratio, mix,
+    ACCENTS, CONTACT_FACES, Design, FACES, FROST_ACCENTS, MAIL_FACES, Mode, Palette, Theme,
+    contrast_ratio, mix,
 };
 
 const TEXT: f64 = 4.5;
@@ -28,11 +29,9 @@ const MARKS: [(&str, &str); 5] = [
 
 /// Rules left out: pictures in the accent as the design draws them, each with its name in text beside it, and text
 /// whose ground is no colour of the look.
-const LEFT_OUT: [(&str, &str); 15] = [
-    ("autark-files/src/files.css", " .folder-icon"),
-    ("autark-files/src/files.css", " .page-icon"),
-    ("autark-files/src/files.css", " .glyph"),
-    ("autark-files/src/files.css", " .empty-icon"),
+const LEFT_OUT: [(&str, &str); 13] = [
+    ("autark-files/src/css/views.css", " .folder-icon"),
+    ("autark-files/src/css/sidebar.css", " .glyph"),
     ("autark-notes/src/notes.css", "button.folder image"),
     ("autark-notes/src/notes.css", "button.folder:hover image"),
     ("autark-notes/src/notes.css", "button.note image"),
@@ -373,6 +372,18 @@ fn text_reads_in_every_stylesheet() {
         found.extend(failures(&file, &std::fs::read_to_string(&path).unwrap()));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Faces are drawn with cairo and not from a stylesheet, so their colours are checked here.
+#[test]
+fn white_initials_read_on_every_face() {
+    assert_eq!((MAIL_FACES.len(), CONTACT_FACES.len()), (7, 6));
+    assert_eq!(MAIL_FACES.end, CONTACT_FACES.start);
+    assert_eq!(CONTACT_FACES.end, FACES.len());
+    for face in FACES {
+        let ratio = contrast_ratio("#FFFFFF", face);
+        assert!(ratio >= TEXT, "white on {face} is {ratio:.2}");
+    }
 }
 
 /// The title bars Wayfire draws cannot read the palette, so their colours are written out: they are the palette's.

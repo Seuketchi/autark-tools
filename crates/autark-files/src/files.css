@@ -26,62 +26,7 @@ window.files:not(.frost) .titlebar {
   box-shadow: none;
 }
 
-/* Sidebar */
-
-window:not(.frost) .sidebar {
-  background-color: @sidebar;
-  border-right: 1px solid alpha(@text, 0.06);
-  padding: 14px 10px;
-}
-
-window:not(.frost) .sidebar .heading {
-  padding: 16px 8px 6px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: @text3;
-}
-
-window:not(.frost) button.place {
-  min-height: 32px;
-  padding: 0 8px;
-  border-radius: 8px;
-}
-
-window:not(.frost) button.place:hover {
-  background-color: alpha(@text, 0.05);
-}
-
-window:not(.frost) button.place.current {
-  background-color: alpha(@text, 0.08);
-  font-weight: 600;
-}
-
-window:not(.frost) button.place .glyph {
-  color: @accent;
-}
-
-window:not(.frost) button.place .note {
-  font-size: 11px;
-  color: @text2;
-}
-
-/* A section's heading is a button so the keyboard reaches it; it looks like the label it is, with a ring on focus. */
-window:not(.frost) button.section-head {
-  min-height: 0;
-  padding: 0;
-  border-radius: 6px;
-  background: none;
-  box-shadow: none;
-}
-
-window:not(.frost) button.section-head:focus-visible {
-  outline: 2px solid @accent;
-  outline-offset: -2px;
-}
-
 /* Toolbar */
-
 window:not(.frost) .files-toolbar {
   min-height: 56px;
   padding: 0 16px;
@@ -97,6 +42,13 @@ window:not(.frost) button.back {
 
 window:not(.frost) button.back:disabled {
   color: @faint;
+}
+
+/* The arrows and the path bar's chevrons are drawn in the main ink, which `color` doesn't reach. */
+window:not(.frost) button.back:disabled,
+window:not(.frost) button.forward:disabled,
+window:not(.frost) .crumbs .separator {
+  opacity: 0.4;
 }
 
 window:not(.frost) .crumbs {
@@ -163,192 +115,21 @@ window:not(.frost) entry.search image {
   color: @text3;
 }
 
-/* Views */
-
-window:not(.frost) .views scrolledwindow,
-window:not(.frost) gridview.icons,
-window:not(.frost) columnview.rows,
-window:not(.frost) columnview.rows listview {
-  background: none;
-  color: @text;
-}
-
-window:not(.frost) gridview.icons {
-  padding: 20px;
-}
-
-window:not(.frost) gridview.icons > child {
-  margin: 0;
-  padding: 10px 4px;
-  border-radius: 10px;
-  background: none;
-}
-
-window:not(.frost) gridview.icons > child:selected {
-  background-color: alpha(@accent, 0.12);
-}
-
-window:not(.frost) gridview.icons .name {
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 12px;
-}
-
-window:not(.frost) gridview.icons > child:selected .name {
-  background-color: @accent;
-  color: @on_accent;
-}
-
-/* Something in the themes pads plain boxes inside grid items; the icon holders stay tight. */
-window:not(.frost) .tile box {
-  padding: 0;
-  margin: 0;
+/* Go to Folder's list in Linen. */
+window:not(.frost) popover.go-to-list button {
+  min-height: 28px;
+  padding: 0 10px;
   border: none;
-  min-height: 0;
-}
-
-window:not(.frost) .badge {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background-color: @accent;
-  color: @on_accent;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-}
-
-window:not(.frost) columnview.rows {
-  margin: 12px 20px;
-  font-size: 13px;
-}
-
-window:not(.frost) columnview.rows > header {
-  border-bottom: 1px solid alpha(@text, 0.06);
-}
-
-window:not(.frost) columnview.rows > header > button {
-  padding: 0 12px 8px;
-  border: none;
+  border-radius: 6px;
   background: none;
   box-shadow: none;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: @text3;
+  color: @text;
+  font-weight: 400;
 }
 
-window:not(.frost) columnview.rows listview > row {
-  min-height: 36px;
-  border-radius: 8px;
-  background: none;
-}
-
-window:not(.frost) columnview.rows listview > row:selected {
+window:not(.frost) popover.go-to-list button.current {
   background-color: @accent;
   color: @on_accent;
-}
-
-window:not(.frost) columnview.rows listview > row > cell {
-  padding: 0 12px;
-}
-
-window:not(.frost) columnview.rows .sub {
-  color: @text2;
-}
-
-window:not(.frost) columnview.rows listview > row:selected .sub {
-  color: @on_accent;
-}
-
-/* Info pane */
-
-window:not(.frost) .info {
-  padding: 28px 20px;
-  border-left: 1px solid alpha(@text, 0.06);
-}
-
-window:not(.frost) .info-name {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-window:not(.frost) .info-kind {
-  font-size: 12px;
-  color: @text2;
-}
-
-window:not(.frost) .info .details {
-  margin-top: 8px;
-  padding-top: 14px;
-  border-top: 1px solid alpha(@text, 0.06);
-  font-size: 12px;
-}
-
-window:not(.frost) .info .details .label {
-  color: @text3;
-}
-
-window:not(.frost) button.open {
-  min-height: 32px;
-  margin-top: 6px;
-  border-radius: 8px;
-  background-color: @accent;
-  color: @on_accent;
-  font-weight: 600;
-}
-
-window:not(.frost) .info .preview {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background-color: alpha(@text, 0.04);
-  font-family: "Geist Mono", monospace;
-  font-size: 11px;
-  color: @heading;
-}
-
-window:not(.frost) .info .empty {
-  color: @text3;
-}
-
-/* What an empty view says */
-
-window:not(.frost) .empty-state .empty-icon {
-  color: alpha(@text, 0.25);
-}
-
-window:not(.frost) .empty-state .empty-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: @heading;
-}
-
-window:not(.frost) .empty-state .empty-hint {
-  font-size: 12px;
-  color: @text3;
-}
-
-/* Status bar */
-
-window:not(.frost) .status-bar {
-  min-height: 30px;
-  border-top: 1px solid alpha(@text, 0.06);
-}
-
-window:not(.frost) .status {
-  font-size: 12px;
-  color: @text3;
-}
-
-window:not(.frost) button.undo {
-  padding: 0 8px;
-  border-radius: 6px;
-  color: @accent_text;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-window:not(.frost) button.undo:hover {
-  background-color: alpha(@accent, 0.1);
 }
 
 /* Menus and the rename popover, in Linen rather than the system theme. */
@@ -399,65 +180,47 @@ window:not(.frost) entry.search selection {
   color: @text;
 }
 
-/* Icons and motion (FILES-09): the folders and page glyphs take the accent, as the sidebar's glyphs do; the rows ease
-   over the motion tokens (150 ms, off with reduce_motion because GTK then runs no transitions); a folder that would take
-   a drop is outlined. Nothing here runs at rest. */
-
-window:not(.frost) .folder-icon,
-window:not(.frost) .page-icon {
-  color: @accent;
+/* The toolbar's own buttons, and the menus' keys, ticks and app rows. */
+window:not(.frost) button.info-toggle,
+window:not(.frost) button.more {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 8px;
 }
 
-/* On a selected row the folder would vanish into the accent, so it turns light. */
-window:not(.frost) columnview.rows listview > row:selected .folder-icon {
+window:not(.frost) button.info-toggle:checked,
+window:not(.frost) button.more:hover {
+  background-color: alpha(@text, 0.06);
+}
+
+window:not(.frost) popover.menu modelbutton:hover accelerator,
+window:not(.frost) popover.menu modelbutton:selected accelerator {
   color: @on_accent;
 }
 
-window:not(.frost) .branch-mark {
-  color: @text3;
+window:not(.frost) popover.menu radio {
+  -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
+  min-width: 14px;
+  min-height: 14px;
+  border: none;
+  background: none;
+  box-shadow: none;
 }
 
-window:not(.frost) gridview.icons > child,
-window:not(.frost) columnview.rows listview > row {
-  transition: background-color var(--dur-fast) var(--ease), outline-color var(--dur-fast) var(--ease);
+window:not(.frost) popover.menu radio:not(:checked) {
+  opacity: 0;
 }
 
-window:not(.frost) columnview.rows listview > row:hover:not(:selected) {
-  background-color: alpha(@text, 0.05);
+window:not(.frost) popover.menu button.open-app {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
 }
 
-window:not(.frost) gridview.icons > child.drop-target,
-window:not(.frost) columnview.rows listview > row.drop-target {
-  background-color: alpha(@accent, 0.16);
-  outline: 2px solid @accent;
-  outline-offset: -2px;
-}
-
-window:not(.frost) columnview.rows .num {
-  font-feature-settings: "tnum";
-}
-
-/* Inline rename: the name becomes a field in its place. */
-window:not(.frost) entry.rename {
-  min-height: 22px;
-  padding: 0 6px;
-  border: 1px solid @accent;
-  border-radius: 5px;
-  background-color: @surface;
-  box-shadow: 0 0 0 3px alpha(@accent, 0.25);
-  color: @text;
-  font-size: 12px;
-}
-
-window:not(.frost) entry.rename selection {
-  background-color: alpha(@accent, 0.25);
-  color: @text;
-}
-
-/* New Project dialog: the palette's danger colour, which reads on the dark and the light sheet alike. */
-window:not(.frost).new-project label.error {
-  color: @danger;
-  font-size: 12px;
+window:not(.frost) popover.menu button.open-app:hover,
+window:not(.frost) popover.menu button.open-app:focus-visible {
+  background-color: @accent;
+  color: @on_accent;
 }
 
 /* Frost: the shared app sheet (autark-common's app.css) draws the window, the header row (`.app-header` on the
@@ -478,19 +241,27 @@ window.files.frost .files-toolbar {
 }
 
 window.files.frost .crumbs {
-  font-size: 13px;
+  font-size: 14px;
+}
+
+/* The app header spaces the boxes inside it, which would add to the path's own spacing. */
+window.files.frost .app-header .crumbs {
+  border-spacing: 0;
 }
 
 window.files.frost .crumbs .separator {
   color: @text3;
 }
 
+/* The words stand 4px from the signs between them; the fill under the pointer reaches past them. */
 window.files.frost button.crumb {
   min-height: 24px;
+  margin: 0 -4px;
   padding: 0 var(--space-1);
   border-radius: var(--radius-control);
   background: none;
-  color: @text2;
+  color: @text;
+  font-weight: 400;
 }
 
 window.files.frost button.crumb:hover {
@@ -498,17 +269,39 @@ window.files.frost button.crumb:hover {
 }
 
 window.files.frost button.crumb.current {
-  color: @text;
-  font-weight: 700;
+  font-size: 15px;
+  font-weight: 600;
 }
 
-window.files.frost button.back {
+window.files.frost button.back,
+window.files.frost button.forward,
+window.files.frost button.info-toggle,
+window.files.frost button.more {
   min-width: 28px;
+  min-height: 28px;
   padding: 0;
+  border-radius: 6px;
+}
+
+window.files.frost button.info-toggle,
+window.files.frost button.more {
+  background: none;
+}
+
+window.files.frost button.info-toggle:hover,
+window.files.frost button.info-toggle:checked,
+window.files.frost button.more:hover {
+  background-color: @control;
+}
+
+window.files.frost button.back:disabled,
+window.files.frost button.forward:disabled {
+  opacity: 0.4;
 }
 
 window.files.frost .view-switch button {
-  min-width: 32px;
+  min-width: 34px;
+  min-height: 26px;
   padding: 0;
 }
 
@@ -516,258 +309,131 @@ window.files.frost entry.search {
   min-width: 200px;
 }
 
-/* The sidebar: rows as Settings has them, the current one filled with the accent. */
-window.files.frost .app-sidebar {
-  padding: 0 var(--space-3) var(--space-2);
+/* A capsule 200 wide, ringed while it is typed in or holds words. */
+window.files.frost.app-pane entry.search {
+  min-width: 180px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-capsule);
 }
 
-/* The window buttons' row at the top of the sidebar: the header's height, the dots where the header puts them. */
-window.files.frost .sidebar-head {
-  min-height: 52px;
-  margin-left: -4px;
+window.files.frost.app-pane entry.search:focus-within,
+window.files.frost.app-pane entry.search.typed {
+  outline: none;
+  box-shadow: inset 0 0 0 2px @accent;
 }
 
-window.files.frost button.place {
-  min-height: var(--row-height);
-  padding: 0 var(--space-2);
-  border-radius: var(--radius-control);
-  background: none;
+window.files.frost.app-pane entry.search image {
   color: @text;
 }
 
-window.files.frost button.place:hover {
-  background-color: @control;
+/* Go to Folder's list: the folders that what is typed begins, the one the keys are on filled. */
+window.files.frost popover.go-to-list > contents {
+  padding: 6px;
+  border-radius: 10px;
 }
 
-window.files.frost button.place.current {
-  background-color: @accent;
-  color: @on_accent;
-  font-weight: 600;
-}
-
-/* On a row filled with the accent the theme's ring, itself in the accent, cannot be seen: the keyboard's is inset
-   there, in the ink that reads on the fill. */
-window.files.frost button.place.current:focus-visible,
-window.files.frost columnview.rows listview > row:selected:focus-visible {
-  outline: 2px solid @on_accent;
-  outline-offset: -4px;
-}
-
-window.files.frost button.place .glyph {
-  color: @accent;
-}
-
-window.files.frost button.place.current .glyph,
-window.files.frost button.place.current .note,
-window.files.frost button.place.current .branch-mark {
-  color: @on_accent;
-}
-
-window.files.frost button.place .note {
-  font-size: 11px;
-  color: @text3;
-}
-
-/* A section's heading is a button so the keyboard reaches it; it looks like the label it is, with a ring on focus. */
-window.files.frost button.section-head {
-  min-height: 0;
-  padding: 0;
+window.files.frost popover.go-to-list button {
+  min-height: 26px;
+  padding: 0 10px;
+  border: none;
   border-radius: 6px;
   background: none;
   box-shadow: none;
+  color: @text;
+  font-weight: 400;
 }
 
-window.files.frost button.section-head:focus-visible {
-  outline: 2px solid @accent;
-  outline-offset: -2px;
+window.files.frost popover.go-to-list button.current {
+  background-color: @accent;
+  color: @on_accent;
 }
 
-/* The views */
+/* Go to Folder, over the path bar. */
+window.files.frost .crumbs entry.go-to {
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background-color: @control;
+  outline: none;
+  box-shadow: inset 0 0 0 2px @accent;
+  font-size: 13px;
+}
 
-window.files.frost .views scrolledwindow,
-window.files.frost gridview.icons,
-window.files.frost columnview.rows,
-window.files.frost columnview.rows listview {
+window.files.frost .crumbs entry.go-to.error {
+  box-shadow: inset 0 0 0 2px @danger;
+}
+
+/* The menus: rows 26 high, the one pointed at filled with the accent, its keys small at the right. */
+window.files.frost popover.menu > contents {
+  min-width: 226px;
+  padding: 6px;
+  border-radius: 10px;
+}
+
+window.files.frost popover.menu.more > contents {
+  min-width: 236px;
+}
+
+window.files.frost popover.menu modelbutton,
+window.files.frost popover.menu button.open-app {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+}
+
+window.files.frost popover.menu button.open-app {
   background: none;
   color: @text;
+  font-weight: 400;
 }
 
-window.files.frost gridview.icons {
-  padding: var(--space-4);
-}
-
-window.files.frost gridview.icons > child {
-  padding: 10px 4px;
-  border-radius: var(--radius-card);
-  background: none;
-}
-
-window.files.frost gridview.icons > child:selected {
-  background-color: @control;
-}
-
-window.files.frost gridview.icons .name {
-  padding: 1px 6px;
-  border-radius: var(--radius-control);
-  font-size: 12px;
-}
-
-window.files.frost gridview.icons > child:selected .name {
+window.files.frost popover.menu modelbutton:hover,
+window.files.frost popover.menu modelbutton:selected,
+window.files.frost popover.menu button.open-app:hover,
+window.files.frost popover.menu button.open-app:focus-visible {
   background-color: @accent;
   color: @on_accent;
 }
 
-window.files.frost .tile box {
-  padding: 0;
-  margin: 0;
-  border: none;
-  min-height: 0;
-}
-
-window.files.frost .badge {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background-color: @accent;
-  color: @on_accent;
+window.files.frost popover.menu accelerator {
   font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
 }
 
-window.files.frost columnview.rows {
-  margin: var(--space-3) var(--space-4);
+window.files.frost popover.menu modelbutton:hover accelerator,
+window.files.frost popover.menu modelbutton:selected accelerator {
+  color: @on_accent;
 }
 
-window.files.frost columnview.rows > header {
-  box-shadow: inset 0 -1px alpha(@text, 0.08);
+window.files.frost popover.menu separator {
+  margin: 4px 6px;
 }
 
-/* The column titles as section labels (`.app-section`). */
-window.files.frost columnview.rows > header > button {
-  min-height: 0;
-  padding: 0 var(--space-3) var(--space-2);
+window.files.frost popover.menu arrow.right {
+  -gtk-icon-size: 10px;
+  min-width: 12px;
+  min-height: 12px;
+  color: @text;
+  opacity: 1;
+}
+
+window.files.frost popover.menu modelbutton:hover arrow.right,
+window.files.frost popover.menu modelbutton:selected arrow.right {
+  color: @on_accent;
+}
+
+/* The view that is on wears a tick, not a radio's dot. */
+window.files.frost popover.menu radio {
+  -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
+  min-width: 14px;
+  min-height: 14px;
   border: none;
-  border-radius: 0;
   background: none;
   box-shadow: none;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: @text3;
 }
 
-window.files.frost columnview.rows listview > row {
-  min-height: 32px;
-  border-radius: var(--radius-control);
-  background: none;
-}
-
-window.files.frost columnview.rows listview > row:hover {
-  background-color: @control;
-}
-
-window.files.frost columnview.rows listview > row:selected {
-  background-color: @accent;
-  color: @on_accent;
-}
-
-window.files.frost columnview.rows listview > row > cell {
-  padding: 0 var(--space-3);
-}
-
-window.files.frost columnview.rows .sub {
-  color: @text2;
-}
-
-window.files.frost columnview.rows listview > row:selected .sub {
-  color: @on_accent;
-}
-
-/* The info pane and the status bar */
-
-window.files.frost .info {
-  padding: var(--space-6) var(--space-4);
-  background-color: @ground;
-  box-shadow: inset 1px 0 alpha(@text, 0.08);
-}
-
-window.files.frost .info-name {
-  font-size: 15px;
-  font-weight: 700;
-}
-
-window.files.frost .info-kind {
-  font-size: 12px;
-  color: @text2;
-}
-
-window.files.frost .info .details {
-  margin-top: var(--space-2);
-  padding-top: var(--space-3);
-  border-top: 1px solid alpha(@text, 0.08);
-  font-size: 12px;
-}
-
-window.files.frost .info .details .label {
-  color: @text3;
-}
-
-window.files.frost button.open {
-  margin-top: var(--space-1);
-}
-
-window.files.frost .info .preview {
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-card);
-  background-color: @surface;
-  border: 1px solid alpha(@text, 0.08);
-  font-family: "Geist Mono", monospace;
-  font-size: 11px;
-  color: @text;
-}
-
-window.files.frost .info .empty {
-  color: @text3;
-}
-
-window.files.frost .empty-state .empty-icon {
-  color: alpha(@text, 0.25);
-}
-
-window.files.frost .empty-state .empty-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: @text;
-}
-
-window.files.frost .empty-state .empty-hint {
-  font-size: 12px;
-  color: @text3;
-}
-
-window.files.frost .status-bar {
-  min-height: 30px;
-  background-color: @surface;
-  box-shadow: inset 0 1px alpha(@text, 0.08);
-}
-
-window.files.frost .status {
-  font-size: 11px;
-  color: @text3;
-}
-
-window.files.frost button.undo {
-  min-height: 22px;
-  padding: 0 var(--space-2);
-  background: none;
-  color: @accent_text;
-  font-size: 11px;
-  font-weight: 600;
-}
-
-window.files.frost button.undo:hover {
-  background-color: @control;
-  color: @text;
+window.files.frost popover.menu radio:not(:checked) {
+  opacity: 0;
 }
 
 window.files.frost popover entry selection,
@@ -776,84 +442,52 @@ window.files.frost entry.search selection {
   color: @text;
 }
 
-/* Icons and motion (FILES-09): the same on Frost's tokens. */
-
-window.files.frost .folder-icon,
-window.files.frost .page-icon {
-  color: @accent;
-}
-
-window.files.frost columnview.rows listview > row:selected .folder-icon {
-  color: @on_accent;
-}
-
-window.files.frost .branch-mark {
-  color: @text3;
-}
-
-window.files.frost gridview.icons > child,
-window.files.frost columnview.rows listview > row {
-  transition: background-color var(--dur-fast) var(--ease), outline-color var(--dur-fast) var(--ease);
-}
-
-window.files.frost columnview.rows listview > row:hover:not(:selected) {
-  background-color: @control;
-}
-
-window.files.frost gridview.icons > child.drop-target,
-window.files.frost columnview.rows listview > row.drop-target {
-  background-color: alpha(@accent, 0.16);
-  outline: 2px solid @accent;
-  outline-offset: -2px;
-}
-
-window.files.frost columnview.rows .num {
-  font-feature-settings: "tnum";
-}
-
-window.files.frost entry.rename {
-  min-height: 22px;
-  padding: 0 var(--space-2);
-  border: 1px solid @accent;
-  border-radius: var(--radius-control);
-  background-color: @surface;
-  box-shadow: 0 0 0 3px alpha(@accent, 0.25);
-  color: @text;
-  font-size: 12px;
-}
-
-window.files.frost entry.rename selection {
-  background-color: alpha(@accent, 0.25);
-  color: @text;
-}
-
-window.files.frost.new-project label.error {
-  color: @danger;
-  font-size: 12px;
-}
-
 /* One pane: the window is the glass (the shared sheet's `app-pane`), with the views and the preview together on one
    solid sheet (`app-sheet`). What stays on the glass is written and drawn in the main ink, or on the accent where
    picked. The dialog that picks a file is not a pane. */
-
 window.files.frost.app-pane .main {
   background: none;
 }
 
 window.files.frost.app-pane .app-sheet {
   margin: 0 var(--space-2) 0 0;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px @glass_line;
+}
+
+/* The design's frame: a header 48 high, its window buttons level with the sidebar's, and 34 under the sheet. */
+window.files.frost.app-pane .app-header.files-toolbar {
+  min-height: 48px;
+  padding: 0 12px 0 4px;
+}
+
+window.files.frost.app-pane .main.no-sidebar .files-toolbar {
+  padding-left: 8px;
+}
+
+window.files.frost.app-pane .main.no-sidebar .files-toolbar .search {
+  min-width: 150px;
+}
+
+window.files.frost.app-pane .main.no-sidebar .files-toolbar windowcontrols {
+  margin: 0 0 0 8px;
+}
+
+window.files.frost.app-pane .app-sidebar .sidebar-head {
+  min-height: 48px;
+}
+
+/* The dots 20 apart, as drawn: their own margins are all that is between them. */
+window.files.frost.app-pane windowcontrols.autark-controls {
+  border-spacing: 0;
+}
+
+window.files.frost.app-pane .status-bar {
+  min-height: 34px;
 }
 
 window.files.frost.app-pane .main.no-sidebar .app-sheet {
   margin-left: var(--space-2);
-}
-
-window.files.frost.app-pane .app-sidebar {
-  padding: 0 var(--space-2) var(--space-2);
-}
-
-window.files.frost.app-pane .sidebar-head {
-  margin-left: 0;
 }
 
 window.files.frost.app-pane button.back,
@@ -866,23 +500,7 @@ window.files.frost.app-pane button.forward:hover {
   background-color: @control;
 }
 
-window.files.frost.app-pane button.place:not(.current) .glyph,
-window.files.frost.app-pane button.place:not(.current) .note,
-window.files.frost.app-pane button.place:not(.current) .branch-mark,
 window.files.frost.app-pane button.crumb,
-window.files.frost.app-pane .crumbs .separator,
-window.files.frost.app-pane .status-bar .status,
-window.files.frost.app-pane .status-bar button.undo,
-window.files.frost.app-pane .progress-strip label,
-window.files.frost.app-pane .progress-strip button.cancel {
+window.files.frost.app-pane .crumbs .separator {
   color: @text;
-}
-
-window.files.frost.app-pane .status-bar {
-  background: none;
-  box-shadow: none;
-}
-
-window.files.frost.app-pane .info {
-  background: none;
 }

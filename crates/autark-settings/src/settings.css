@@ -655,9 +655,7 @@ window.settings.frost.app-pane .config-problems {
   margin-top: var(--space-4);
 }
 
-/* The picture a page opens on (ui/live.rs). */
-.picture { border-radius: 12px; border: 1px solid @border; }
-.picture-veil { background-color: @veil; }
+/* A page's picture with nothing to show is a plain panel. The picture itself is the app sheets' (`kit::picture`). */
 .picture.off { background-color: @control; }
 .picture.off .wall, .picture.off .picture-veil { opacity: 0; }
 

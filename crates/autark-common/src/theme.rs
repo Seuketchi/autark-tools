@@ -663,8 +663,17 @@ pub const MANOR: [(&str, &str, [&str; 4]); 20] = [
     ),
 ];
 
+/// The colours of people's faces, the same in every look, each with white initials on it: Mail's seven (moss, sea,
+/// plum, clay, gold, slate, teal), then Contacts' six. `kit::face_colour` picks from one of the two ranges.
+pub const FACES: [&str; 13] = [
+    "#2C6049", "#28547A", "#6B4468", "#8F4B2A", "#75591A", "#424F78", "#2B625F", "#3565C9",
+    "#B4482B", "#2C7A55", "#9B4F92", "#8A6410", "#2B7489",
+];
+pub const MAIL_FACES: std::ops::Range<usize> = 0..7;
+pub const CONTACT_FACES: std::ops::Range<usize> = 7..13;
+
 /// The tokens before the Manor's.
-const SHARED: usize = 58;
+const SHARED: usize = 85;
 
 /// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
@@ -767,6 +776,41 @@ pub struct Palette {
     pub sys_purple: String,
     pub sys_pink: String,
     pub sys_gray: String,
+    /// The two-tone folder of Files, and the lit edge of its front.
+    pub folder_back: String,
+    pub folder_front: String,
+    pub folder_edge: String,
+    /// A drawn page and what is on it, the same in light and dark, as a sheet of paper is.
+    pub paper: String,
+    pub paper_ink: String,
+    pub paper_line: String,
+    pub paper_rule: String,
+    pub paper_green: String,
+    pub paper_leaf: String,
+    pub paper_wash: String,
+    /// A letter on the paper: its quieter words, the folds of its envelope and the envelope's inside.
+    pub paper_ink2: String,
+    pub paper_fold: String,
+    pub paper_inside: String,
+    /// A drawn page of code: its night and its inks, the same in light and dark.
+    pub code_night: String,
+    pub code_ink: String,
+    pub code_key: String,
+    pub code_text: String,
+    pub code_note: String,
+    /// A drawn drive, the same in light and dark.
+    pub drive_body: String,
+    pub drive_shade: String,
+    pub drive_dark: String,
+    /// A sheet of paper that turns dark at night: a note's card.
+    pub card: String,
+    /// The folders of Notes as dots: the system colours, deepened by day so that a dot reads on a page's picture.
+    pub dot_green: String,
+    pub dot_orange: String,
+    pub dot_purple: String,
+    pub dot_blue: String,
+    /// A note in no folder.
+    pub dot_gray: String,
     /// [`MANOR`]'s colours in this theme, then in the Island.
     pub manor: [String; 2 * MANOR.len()],
 }
@@ -878,6 +922,33 @@ impl Palette {
             sys_purple: String::new(),
             sys_pink: String::new(),
             sys_gray: String::new(),
+            folder_back: String::new(),
+            folder_front: String::new(),
+            folder_edge: String::new(),
+            paper: String::new(),
+            paper_ink: String::new(),
+            paper_line: String::new(),
+            paper_rule: String::new(),
+            paper_green: String::new(),
+            paper_leaf: String::new(),
+            paper_wash: String::new(),
+            paper_ink2: String::new(),
+            paper_fold: String::new(),
+            paper_inside: String::new(),
+            code_night: String::new(),
+            code_ink: String::new(),
+            code_key: String::new(),
+            code_text: String::new(),
+            code_note: String::new(),
+            drive_body: String::new(),
+            drive_shade: String::new(),
+            drive_dark: String::new(),
+            card: String::new(),
+            dot_green: String::new(),
+            dot_orange: String::new(),
+            dot_purple: String::new(),
+            dot_blue: String::new(),
+            dot_gray: String::new(),
             manor: std::array::from_fn(|_| String::new()),
         }
     }
@@ -915,7 +986,7 @@ impl Palette {
         self.on_picture = self.text.clone();
     }
 
-    /// The tokens both looks share: the window dots and the system colours.
+    /// The tokens both looks share: the window dots, the system colours and what Files draws with.
     fn system(dark: bool) -> Self {
         let pick = |light: &str, dark_hex: &str| if dark { dark_hex } else { light }.to_owned();
         Self {
@@ -934,6 +1005,32 @@ impl Palette {
             sys_purple: pick("#CB30E0", "#DB34F2"),
             sys_pink: pick("#FF2D55", "#FF375F"),
             sys_gray: "#8E8E93".into(),
+            folder_back: pick("#2C6049", "#3F7A60"),
+            folder_front: pick("#4F9073", "#74B497"),
+            folder_edge: pick("#8FC4AC", "#A9D6C0"),
+            paper: "#FFFFFF".into(),
+            paper_ink: "#26332E".into(),
+            paper_line: "#C3CCC8".into(),
+            paper_rule: "#E3E8E6".into(),
+            paper_green: "#2C6049".into(),
+            paper_leaf: "#A9C6B8".into(),
+            paper_wash: "#E8F0EC".into(),
+            paper_ink2: "#4C5A54".into(),
+            paper_fold: "#D3DBD8".into(),
+            paper_inside: "#C9D6D0".into(),
+            code_night: "#151C27".into(),
+            code_ink: "#C9D3DC".into(),
+            code_key: "#93CDB1".into(),
+            code_text: "#F0CFA0".into(),
+            code_note: "#7C8A98".into(),
+            drive_body: "#E9ECEB".into(),
+            drive_shade: "#C9CFCD".into(),
+            drive_dark: "#8D9693".into(),
+            dot_green: pick("#12793A", "#30D158"),
+            dot_orange: pick("#B04E00", "#FF9230"),
+            dot_purple: pick("#A31BB8", "#DB34F2"),
+            dot_blue: pick("#005FC4", "#0091FF"),
+            dot_gray: pick("#5C6166", "#8E8E93"),
             ..Self::blank()
         }
     }
@@ -1008,6 +1105,11 @@ impl Palette {
             }
         };
         // Linen's answers to Frost's tokens, from what it draws today.
+        palette.card = if dark {
+            palette.raised.clone()
+        } else {
+            "#FFFFFF".into()
+        };
         palette.set_manor(Design::Linen, dark);
         palette.glass_thin = palette.bar.clone();
         palette.glass = rgba(&palette.surface, 0.94);
@@ -1186,6 +1288,7 @@ impl Palette {
             }
         };
         palette.island_accent = "#93CDB1".into();
+        palette.card = if dark { "#212B3B" } else { "#FFFFFF" }.into();
         let (control_on, glow) = match (dark, name) {
             (true, _) => ("#464F5E", dark_hex),
             // The design's own light behind things; its accent by day is a deep green.
@@ -1315,6 +1418,34 @@ impl Palette {
             ("sys_purple", &self.sys_purple),
             ("sys_pink", &self.sys_pink),
             ("sys_gray", &self.sys_gray),
+            ("folder_back", &self.folder_back),
+            ("folder_front", &self.folder_front),
+            ("folder_edge", &self.folder_edge),
+            ("paper", &self.paper),
+            ("paper_ink", &self.paper_ink),
+            ("paper_line", &self.paper_line),
+            ("paper_rule", &self.paper_rule),
+            ("paper_green", &self.paper_green),
+            ("paper_leaf", &self.paper_leaf),
+            ("paper_wash", &self.paper_wash),
+            ("code_night", &self.code_night),
+            ("code_ink", &self.code_ink),
+            ("code_key", &self.code_key),
+            ("code_text", &self.code_text),
+            ("code_note", &self.code_note),
+            ("drive_body", &self.drive_body),
+            ("drive_shade", &self.drive_shade),
+            ("drive_dark", &self.drive_dark),
+            // Added tokens go last: `faded` takes the first token of a value.
+            ("card", &self.card),
+            ("dot_green", &self.dot_green),
+            ("dot_orange", &self.dot_orange),
+            ("dot_purple", &self.dot_purple),
+            ("dot_blue", &self.dot_blue),
+            ("dot_gray", &self.dot_gray),
+            ("paper_ink2", &self.paper_ink2),
+            ("paper_fold", &self.paper_fold),
+            ("paper_inside", &self.paper_inside),
         ];
         std::array::from_fn(|at| {
             shared.get(at).copied().unwrap_or_else(|| {
@@ -1362,6 +1493,7 @@ pub fn lengths(skin: Design) -> String {
   --radius-card: {card};
   --radius-control: {control};
   --radius-capsule: 999px;
+  --radius-tiny: 2px;
   --radius-dock: {dock};
   --space-1: 4px;
   --space-2: 8px;
@@ -2578,7 +2710,11 @@ windowcontrols:not(.autark-controls) button.close:hover {
                             let rest = over(&p.track, ground);
                             let hover = mix(&p.text, &rest, 0.1);
                             check(&format!("text on track over {ground_name}"), &p.text, &rest);
-                            check(&format!("text on a hovered track over {ground_name}"), &p.text, &hover);
+                            check(
+                                &format!("text on a hovered track over {ground_name}"),
+                                &p.text,
+                                &hover,
+                            );
                         }
                         // A button's fill is translucent (Linen, Frost light) or opaque (Frost dark): what the
                         // text sits on is the fill over each ground. Text on a button is text, text2 or danger
@@ -2925,11 +3061,213 @@ windowcontrols:not(.autark-controls) button.close:hover {
         }
     }
 
+    /// Each look and mode, with the look's own wallpaper.
+    fn own_looks() -> impl Iterator<Item = (Theme, Palette)> {
+        [(Design::Linen, "linen"), (Design::Frost, "frost")]
+            .into_iter()
+            .flat_map(|(design, wallpaper)| {
+                [Mode::Light, Mode::Dark].map(|theme| {
+                    let theme = Theme {
+                        design,
+                        theme,
+                        wallpaper: wallpaper.into(),
+                        ..Theme::default()
+                    };
+                    let palette = theme.palette();
+                    (theme, palette)
+                })
+            })
+    }
+
+    #[test]
+    fn notes_have_a_card_and_five_folder_dots() {
+        for design in [Design::Linen, Design::Frost] {
+            let [day, night] = [Mode::Light, Mode::Dark].map(|theme| {
+                Theme {
+                    design,
+                    theme,
+                    ..Theme::default()
+                }
+                .palette()
+            });
+            for (name, light, dark) in [
+                ("dot_green", "#12793A", "#30D158"),
+                ("dot_orange", "#B04E00", "#FF9230"),
+                ("dot_purple", "#A31BB8", "#DB34F2"),
+                ("dot_blue", "#005FC4", "#0091FF"),
+                ("dot_gray", "#5C6166", "#8E8E93"),
+            ] {
+                assert_eq!(token(&day, name), light, "{design:?} {name}");
+                assert_eq!(token(&night, name), dark, "{design:?} {name}");
+                assert!(
+                    day.gtk_css()
+                        .contains(&format!("@define-color {name} {light};\n"))
+                );
+            }
+            assert_eq!(token(&day, "card"), "#FFFFFF", "{design:?}");
+            // At night the sheet is Frost's drawn blue-grey, and Linen's own warm one.
+            let want = match design {
+                Design::Frost => "#212B3B",
+                Design::Linen => night.raised.as_str(),
+            };
+            assert_eq!(token(&night, "card"), want, "{design:?}");
+        }
+    }
+
+    #[test]
+    fn ink_reads_on_a_card() {
+        for (theme, palette) in own_looks() {
+            for ink in ["text", "text2", "text3"] {
+                let ratio = contrast_ratio(token(&palette, ink), token(&palette, "card"));
+                assert!(
+                    ratio >= 4.5,
+                    "{:?} {:?}: {ink} on card is {ratio:.2}",
+                    theme.design,
+                    theme.theme
+                );
+            }
+        }
+    }
+
+    /// The picture's ground is the veil over the wallpaper. As the design's `contrast.mjs` does, every pixel of the
+    /// look's own scene is tried. (A dot is a mark, so 3:1; over another scene or a photo it may be less.)
+    #[test]
+    fn the_folder_dots_are_seen_on_the_picture() {
+        use gtk::cairo::{Context, Format, ImageSurface};
+
+        for (theme, palette) in own_looks() {
+            let scene =
+                crate::wallpaper::scene_for(&theme.wallpaper, theme.theme == Mode::Dark).unwrap();
+            let mut surface = ImageSurface::create(Format::ARgb32, 96, 60).unwrap();
+            crate::wallpaper::draw(&Context::new(&surface).unwrap(), scene, 96.0, 60.0);
+            let grounds: Vec<String> = surface
+                .data()
+                .unwrap()
+                .chunks(4)
+                .map(|p| {
+                    let pixel = format!("#{:02X}{:02X}{:02X}", p[2], p[1], p[0]);
+                    over(token(&palette, "veil"), &pixel)
+                })
+                .collect();
+            for dot in [
+                "dot_green",
+                "dot_orange",
+                "dot_purple",
+                "dot_blue",
+                "dot_gray",
+            ] {
+                let least = grounds
+                    .iter()
+                    .map(|ground| contrast_ratio(token(&palette, dot), ground))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    least >= 3.0,
+                    "{:?} {:?}: {dot} on the picture is {least:.2}",
+                    theme.design,
+                    theme.theme
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folders_follow_the_theme_and_paper_code_and_drives_do_not() {
+        for design in [Design::Linen, Design::Frost] {
+            let [day, night] = [Mode::Light, Mode::Dark].map(|theme| {
+                Theme {
+                    design,
+                    theme,
+                    ..Theme::default()
+                }
+                .palette()
+            });
+            for (name, light, dark) in [
+                ("folder_back", "#2C6049", "#3F7A60"),
+                ("folder_front", "#4F9073", "#74B497"),
+                ("folder_edge", "#8FC4AC", "#A9D6C0"),
+            ] {
+                assert_eq!(token(&day, name), light, "{design:?} {name}");
+                assert_eq!(token(&night, name), dark, "{design:?} {name}");
+            }
+            for (name, value) in [
+                ("paper", "#FFFFFF"),
+                ("paper_ink", "#26332E"),
+                ("paper_line", "#C3CCC8"),
+                ("paper_rule", "#E3E8E6"),
+                ("paper_green", "#2C6049"),
+                ("paper_leaf", "#A9C6B8"),
+                ("paper_wash", "#E8F0EC"),
+                ("paper_ink2", "#4C5A54"),
+                ("paper_fold", "#D3DBD8"),
+                ("paper_inside", "#C9D6D0"),
+                ("code_night", "#151C27"),
+                ("code_ink", "#C9D3DC"),
+                ("code_key", "#93CDB1"),
+                ("code_text", "#F0CFA0"),
+                ("code_note", "#7C8A98"),
+                ("drive_body", "#E9ECEB"),
+                ("drive_shade", "#C9CFCD"),
+                ("drive_dark", "#8D9693"),
+            ] {
+                assert_eq!(token(&day, name), value, "{design:?} {name}");
+                assert_eq!(token(&night, name), value, "{design:?} {name}");
+            }
+        }
+    }
+
+    /// 4.5:1 for words and what reads as words, 3:1 for a sign or a quieter mark.
+    #[test]
+    fn ink_reads_on_a_folder_and_on_paper() {
+        for design in [Design::Linen, Design::Frost] {
+            for theme in [Mode::Light, Mode::Dark] {
+                let palette = Theme {
+                    design,
+                    theme,
+                    ..Theme::default()
+                }
+                .palette();
+                for (ink, ground, least) in [
+                    // The emblem of a place, on the folder's front.
+                    ("paper_ink", "folder_front", 3.0),
+                    ("paper_ink", "paper", 4.5),
+                    ("paper_ink", "paper_wash", 4.5),
+                    ("paper_ink2", "paper", 4.5),
+                    ("paper_green", "paper", 4.5),
+                    ("paper_green", "paper_wash", 4.5),
+                    ("code_ink", "code_night", 4.5),
+                    ("code_key", "code_night", 4.5),
+                    ("code_text", "code_night", 4.5),
+                    ("code_note", "code_night", 3.0),
+                ] {
+                    let ratio = contrast_ratio(token(&palette, ink), token(&palette, ground));
+                    assert!(
+                        ratio >= least,
+                        "{design:?} {theme:?}: {ink} on {ground} is {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A page's picture is drawn by `kit::picture`, for any app, in either look.
+    #[test]
+    fn both_app_sheets_draw_a_pages_picture() {
+        for design in [Design::Linen, Design::Frost] {
+            let sheet = crate::app::sheet(design);
+            for rule in [
+                ".picture { border-radius: 12px; border: 1px solid @border; }",
+                ".picture-veil { background-color: @veil; }",
+            ] {
+                assert!(sheet.contains(rule), "{design:?}: {rule}");
+            }
+        }
+    }
+
     #[test]
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 98);
+        assert_eq!(tokens.len(), 125);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();
@@ -3000,6 +3338,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
                 "dur-fast",
                 "dur",
                 "dur-spring",
+                "radius-tiny",
             ] {
                 assert!(css.contains(&format!("--{name}: ")), "{name}");
             }
@@ -3015,6 +3354,10 @@ windowcontrols:not(.autark-controls) button.close:hover {
         assert!(frost.contains("--radius-dock: 24px;"));
         assert!(frost.contains("--bar-height: 32px;"));
         assert!(frost.contains("--radius-sheet: 8px;"));
+        // Tiny pictures, such as what shows inside a folder.
+        for css in [&linen, &frost] {
+            assert!(css.contains("--radius-tiny: 2px;"), "{css}");
+        }
         assert!(frost.contains("--row-height: 28px;"));
         assert!(frost.contains("--menu-row: 22px;"));
         assert!(frost.contains("--shadow-panel: 0 10px 32px rgba(0, 0, 0, 0.25);"));
