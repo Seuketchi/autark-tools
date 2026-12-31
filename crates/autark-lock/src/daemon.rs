@@ -29,6 +29,10 @@ const WARN_WAIT: Duration = Duration::from_secs(60);
 /// How long after a lock screen that did not come up at the start, or that crashed and could not be started again, the
 /// next one is tried.
 const RETRY: Duration = Duration::from_secs(30);
+/// How long after a try at the start that another program's lock refused, or that failed after such a one, the next is.
+const HELD_AGAIN: Duration = Duration::from_secs(1);
+/// How many tries in a row may fail after a refused one before the start gives the lock screen up.
+const HELD_FAILURES: u32 = 3;
 /// How many tries are `RETRY` apart. One that keeps crashing fills the log and the disk with dumps, so after those the
 /// wait doubles with each, up to `SLOWEST` times `RETRY`.
 const QUICK_TRIES: u32 = 10;
@@ -41,11 +45,17 @@ struct Pace {
     ask: Duration,
     /// For a lock screen that would not come up.
     retry: Duration,
+    /// Between tries at the start while another program holds the lock.
+    held: Duration,
+    /// How long a try at the start has.
+    start: Duration,
 }
 
 const PACE: Pace = Pace {
     ask: ASK_AGAIN,
     retry: RETRY,
+    held: HELD_AGAIN,
+    start: START_WAIT,
 };
 
 #[zbus::proxy(
@@ -493,6 +503,7 @@ async fn run_on<'a>(
         };
         let mut hint = Hint::new(&session);
         let mut retry = Retry::new(pace.retry);
+        let mut start = StartWait::new(pace);
         if lost {
             // logind may still have the hint from before.
             hint.told = None;
@@ -503,27 +514,26 @@ async fn run_on<'a>(
         } else if locked {
             // Whoever unlocked it, or will, has given the password: how the login went no longer matters.
             hint.tell(screen.locked()).await;
-        } else if wants_lock(Reason::SessionStart, &facts, lock_on_sleep) {
-            let locking = hint.lock(&mut screen, START_WAIT).await;
-            if locking != Locking::Locked {
-                if ends_unlocked(&facts) {
-                    // A session that needed the lock and cannot have it is ended, never left open.
-                    eprintln!(
-                        "lock: the lock screen did not come up ({locking:?}); ending the session"
-                    );
-                    session.terminate().await?;
-                    return Ok(());
-                }
-                warn("The lock screen could not start again").await;
-                retry.later();
-            }
+        } else if wants_lock(Reason::SessionStart, &facts, lock_on_sleep)
+            && let Some(locking) = start.attempt(&mut hint, &mut screen).await
+            && not_locked(&session, &facts, locking, &mut retry, &warn).await?
+        {
+            return Ok(());
         }
 
         // Until no signal can come any more.
         loop {
             retry.settle(&screen);
+            if screen.holds() {
+                start.over();
+            }
             futures_util::select! {
                 () = &mut retry.due => retry.now(&mut hint, &mut screen, SLEEP_WAIT).await,
+                () = &mut start.due => if let Some(locking) = start.attempt(&mut hint, &mut screen).await
+                    && not_locked(&session, &facts, locking, &mut retry, &warn).await?
+                {
+                    return Ok(());
+                },
                 // The setting may have changed since, or the laptop may be going to sleep again.
                 () = &mut again => if hold(lock_on_sleep, delay.is_some(), asleep) == Hold::Take {
                     delay = hold_delay(&manager, &mut again).await;
@@ -544,6 +554,8 @@ async fn run_on<'a>(
                 heard = said.next() => {
                     let Some((run, word)) = heard else { continue };
                     if hint.heard(&mut screen, run, word).await
+                        // While the start waits, its own tries do this.
+                        && !start.waiting()
                         && hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked
                     {
                         warn("The lock screen could not start again").await;
@@ -554,10 +566,11 @@ async fn run_on<'a>(
                         break;
                     }
                     retry.afresh();
-                    if wants_lock(Reason::LockRequest, &facts, lock_on_sleep)
-                        && hint.lock(&mut screen, SLEEP_WAIT).await != Locking::Locked
-                    {
-                        warn("The screen could not be locked").await;
+                    if wants_lock(Reason::LockRequest, &facts, lock_on_sleep) {
+                        let locking = hint.lock(&mut screen, SLEEP_WAIT).await;
+                        if warns(locking, start.waiting()) {
+                            warn("The screen could not be locked").await;
+                        }
                     }
                 }
                 signal = sleeps.next() => {
@@ -575,7 +588,9 @@ async fn run_on<'a>(
                         continue;
                     }
                     if signal.args()?.start {
-                        lock_for_sleep(&mut hint, &mut screen, &mut delay, SLEEP_WAIT, &warn).await;
+                        let waiting = start.waiting();
+                        lock_for_sleep(&mut hint, &mut screen, &mut delay, SLEEP_WAIT, waiting, &warn)
+                            .await;
                     } else {
                         wake(&mut screen, &mut delay, hold_delay(&manager, &mut again)).await;
                     }
@@ -585,6 +600,94 @@ async fn run_on<'a>(
         eprintln!("lock: the system bus closed the connection; locking until it is back");
         (connection, lost) = (None, true);
         screen.sleeping(false);
+    }
+}
+
+/// The lock screen did not come up at the start. A session that needed the lock and cannot have it is ended, never left
+/// open: true then. One the person logged in to is warned of, and tried again later.
+async fn not_locked(
+    session: &SessionProxy<'_>,
+    facts: &SessionFacts,
+    locking: Locking,
+    retry: &mut Retry,
+    warn: &impl AsyncFn(&str),
+) -> zbus::Result<bool> {
+    if ends_unlocked(facts) {
+        eprintln!("lock: the lock screen did not come up ({locking:?}); ending the session");
+        session.terminate().await?;
+        return Ok(true);
+    }
+    warn("The lock screen could not start again").await;
+    retry.later();
+    Ok(false)
+}
+
+/// The lock at the start of the session while another program holds it. The compositor then refuses ours: the session is
+/// locked, and is not ended. It is tried again until our lock screen is up, or fails `HELD_FAILURES` times in a row for
+/// anything but a held lock.
+struct StartWait {
+    pause: Duration,
+    /// How long each try has.
+    wait: Duration,
+    /// Never ready while there is no wait.
+    due: Timer,
+    /// The tries that failed since the last refused one. None while there is no wait.
+    failures: Option<u32>,
+    /// Whether the last try was refused. The next one has nothing new to log.
+    refused: bool,
+}
+
+impl StartWait {
+    fn new(pace: Pace) -> Self {
+        Self {
+            pause: pace.held,
+            wait: pace.start,
+            due: Timer::terminated(),
+            failures: None,
+            refused: false,
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.failures.is_some()
+    }
+
+    fn over(&mut self) {
+        self.due = Timer::terminated();
+        self.failures = None;
+        self.refused = false;
+    }
+
+    /// One try, setting the next if the wait goes on. What it came to if the lock screen did not come up and nothing says
+    /// that the lock is held.
+    async fn attempt(&mut self, hint: &mut Hint<'_>, screen: &mut Screen) -> Option<Locking> {
+        screen.hush(self.refused);
+        let locking = hint.lock(screen, self.wait).await;
+        screen.hush(false);
+        self.refused = locking == Locking::Held;
+        match (locking, self.failures) {
+            (Locking::Locked, _) => {
+                self.over();
+                return None;
+            }
+            (Locking::Held, failures) => {
+                if failures.is_none() {
+                    eprintln!(
+                        "lock: another lock screen holds the lock (an autostart line that runs autark-lock?); waiting for it"
+                    );
+                }
+                self.failures = Some(0);
+            }
+            (_, Some(failures)) if failures + 1 < HELD_FAILURES => {
+                self.failures = Some(failures + 1);
+            }
+            _ => {
+                self.over();
+                return Some(locking);
+            }
+        }
+        self.due = timer(self.pause);
+        None
     }
 }
 
@@ -662,12 +765,19 @@ impl Retry {
     }
 }
 
+/// Whether a lock that was asked for and came to `locking` is warned of. While the start waits for a lock another program
+/// holds, finding it held is no news.
+fn warns(locking: Locking, waiting: bool) -> bool {
+    locking != Locking::Locked && !(waiting && locking == Locking::Held)
+}
+
 /// Locks the screen before sleep and lets go of the sleep `delay`.
 async fn lock_for_sleep<D>(
     hint: &mut Hint<'_>,
     screen: &mut Screen,
     delay: &mut Option<D>,
     wait: Duration,
+    waiting: bool,
     warn: impl AsyncFnOnce(&str),
 ) {
     screen.sleeping(true);
@@ -683,7 +793,7 @@ async fn lock_for_sleep<D>(
     // Sleep may go ahead once the screen is locked, or once locking has failed: logind would not wait longer anyway.
     // Nothing else comes before this.
     *delay = None;
-    if locking != Locking::Locked {
+    if warns(locking, waiting) {
         warn("The screen could not be locked before sleep").await;
     }
 }
@@ -953,6 +1063,8 @@ pub mod tests {
         told: Arc<Mutex<Vec<bool>>>,
         /// What the daemon warned the person of.
         warnings: Arc<Mutex<Vec<String>>>,
+        /// How often the daemon ended the session.
+        terminated: Arc<Mutex<usize>>,
     }
 
     impl FakeLogind {
@@ -1067,6 +1179,10 @@ pub mod tests {
             self.0.told.lock().unwrap().push(locked);
         }
 
+        fn terminate(&self) {
+            *self.0.terminated.lock().unwrap() += 1;
+        }
+
         #[zbus(signal)]
         async fn lock(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
     }
@@ -1098,6 +1214,7 @@ pub mod tests {
             delays: Arc::default(),
             told: Arc::default(),
             warnings: Arc::default(),
+            terminated: Arc::default(),
         };
         let ended = gtk::glib::MainContext::new().block_on(async {
             let connection = logind.serve().await;
@@ -1312,6 +1429,8 @@ pub mod tests {
     const SOON: Pace = Pace {
         ask: Duration::from_millis(100),
         retry: Duration::from_millis(100),
+        held: Duration::from_millis(100),
+        start: START_WAIT,
     };
 
     #[test]
@@ -1444,6 +1563,198 @@ pub mod tests {
         });
         assert!(ended.is_none(), "{ended:?}");
         std::fs::remove_file(&runs).unwrap();
+    }
+
+    /// A lock screen that runs `script`, in which `$n` is the number of this run and `$err` is where each run writes where
+    /// its stderr goes; and the files of runs and of those.
+    fn numbered(name: &str, script: &str) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        let file = |kind| {
+            let path = std::env::temp_dir().join(format!(
+                "autark-lock-{kind}-{name}-{}",
+                std::process::id()
+            ));
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let (runs, err) = (file("runs"), file("err"));
+        let script = format!(
+            "echo run >> {0}; n=$(wc -l < {0}); err={1}; readlink /proc/$$/fd/2 >> $err; {script}",
+            runs.display(),
+            err.display()
+        );
+        (script, runs, err)
+    }
+
+    /// For each run so far, whether its stderr was thrown away.
+    fn hushed(err: &std::path::Path) -> Vec<bool> {
+        let targets = std::fs::read_to_string(err).unwrap();
+        targets.lines().map(|line| line == "/dev/null").collect()
+    }
+
+    fn terminated(logind: &FakeLogind) -> usize {
+        *logind.terminated.lock().unwrap()
+    }
+
+    #[test]
+    fn a_lock_held_by_another_program_is_waited_for_and_taken_when_it_goes() {
+        let (script, runs, err) = numbered(
+            "goes",
+            "[ $n -le 3 ] && { echo held; exit 1; }; sleep 0.5; echo locked; exec sleep 3",
+        );
+        let ended = with_daemon_at(SOON, &script, Silent::Nothing, async |logind, _| {
+            until("three refused tries", || count(&runs) >= 3).await;
+            assert_eq!(*logind.told.lock().unwrap(), [] as [bool; 0]);
+            until("the hint", || *logind.told.lock().unwrap() == [true]).await;
+            a_while().await;
+            assert_eq!(count(&runs), 4);
+            assert_eq!(terminated(logind), 0);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn a_lock_that_stays_held_is_tried_at_a_set_pace_and_the_session_is_never_ended() {
+        let (script, runs, err) = numbered("stays", "echo held; exit 1");
+        let ended = with_daemon_at(SOON, &script, Silent::Nothing, async |logind, _| {
+            until("a first try", || count(&runs) >= 1).await;
+            let since = std::time::Instant::now();
+            until("eight more", || count(&runs) >= 9).await;
+            assert!(since.elapsed() >= Duration::from_millis(600), "too fast");
+            assert!(since.elapsed() < Duration::from_millis(3000), "too slow");
+            assert_eq!(terminated(logind), 0);
+            // Only the first of them may fill the log.
+            assert_eq!(hushed(&err)[..4], [false, true, true, true]);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn a_session_nothing_has_locked_is_ended_after_two_starts() {
+        let (script, runs, err) = numbered("none", "exit 1");
+        let ended = with_daemon_at(SOON, &script, Silent::Nothing, async |logind, _| {
+            until("the end of the session", || terminated(logind) == 1).await;
+            std::future::pending::<()>().await;
+        });
+        assert!(matches!(ended, Some(Ok(()))), "{ended:?}");
+        assert_eq!(count(&runs), 2);
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn the_third_failure_in_a_row_after_held_ends_the_session() {
+        let (script, runs, err) = numbered("third", "[ $n -eq 1 ] && echo held; exit 1");
+        let ended = with_daemon_at(SOON, &script, Silent::Nothing, async |logind, _| {
+            until("the end of the session", || terminated(logind) == 1).await;
+            std::future::pending::<()>().await;
+        });
+        assert!(matches!(ended, Some(Ok(()))), "{ended:?}");
+        // The refused one, then three tries of two starts each.
+        assert_eq!(count(&runs), 7);
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn held_again_starts_the_count_of_failures_over() {
+        let (script, runs, err) = numbered(
+            "over",
+            "{ [ $n -eq 1 ] || [ $n -eq 6 ] || [ $n -ge 11 ]; } && echo held; exit 1",
+        );
+        let ended = with_daemon_at(SOON, &script, Silent::Nothing, async |logind, _| {
+            until("held a third time", || count(&runs) >= 13).await;
+            assert_eq!(terminated(logind), 0);
+            // Thrown away only on the try that follows a refused one.
+            let (no, yes) = (false, true);
+            assert_eq!(
+                hushed(&err)[..11],
+                [no, yes, yes, no, no, no, yes, yes, no, no, no]
+            );
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn a_slow_try_that_ends_while_waiting_leaves_the_next_to_the_wait() {
+        let (script, runs, err) = numbered(
+            "slow",
+            "[ $n -eq 2 ] && { sleep 0.5; exit 1; }; echo held; exit 1",
+        );
+        // The second try has long given up on its lock screen when that ends.
+        let pace = Pace {
+            start: Duration::from_millis(200),
+            held: Duration::from_secs(2),
+            ..SOON
+        };
+        let ended = with_daemon_at(pace, &script, Silent::Nothing, async |logind, _| {
+            until("the second try", || count(&runs) == 2).await;
+            // It has ended by now, and the next try is not due.
+            gtk::glib::timeout_future(Duration::from_millis(1300)).await;
+            assert_eq!(count(&runs), 2);
+            until("the next try", || count(&runs) == 3).await;
+            assert_eq!(terminated(logind), 0);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn a_lock_request_and_sleep_while_waiting_warn_of_nothing() {
+        let (script, runs, err) = numbered("asked", "echo held; exit 1");
+        // Nothing but what is asked for starts a lock screen.
+        let pace = Pace {
+            held: WAIT,
+            ..SOON
+        };
+        let ended = with_daemon_at(pace, &script, Silent::Nothing, async |logind, emitter| {
+            logind.until((1, true)).await;
+            until("the first try", || count(&runs) == 1).await;
+            let session =
+                zbus::object_server::SignalEmitter::new(emitter.connection(), SESSION).unwrap();
+            FakeProperties::lock(&session).await.unwrap();
+            until("the asked-for try", || count(&runs) == 2).await;
+            FakeLogind::prepare_for_sleep(emitter, true).await.unwrap();
+            logind.until((1, false)).await;
+            a_while().await;
+            assert_eq!(count(&runs), 3);
+            assert_eq!(terminated(logind), 0);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
+    }
+
+    #[test]
+    fn the_wait_is_over_once_an_asked_for_lock_screen_holds() {
+        let (script, runs, err) = numbered(
+            "asked-up",
+            "[ $n -eq 1 ] && { echo held; exit 1; }; echo locked; sleep 0.3; echo unlocked",
+        );
+        let pace = Pace {
+            held: Duration::from_secs(1),
+            ..SOON
+        };
+        let ended = with_daemon_at(pace, &script, Silent::Nothing, async |logind, emitter| {
+            logind.until((1, true)).await;
+            until("the first try", || count(&runs) == 1).await;
+            let session =
+                zbus::object_server::SignalEmitter::new(emitter.connection(), SESSION).unwrap();
+            FakeProperties::lock(&session).await.unwrap();
+            until("the unlock", || *logind.told.lock().unwrap() == [true, false]).await;
+            // Past the time the wait would have tried again.
+            gtk::glib::timeout_future(Duration::from_millis(1500)).await;
+            assert_eq!(count(&runs), 2);
+        });
+        assert!(ended.is_none(), "{ended:?}");
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(&err).unwrap();
     }
 
     #[test]
@@ -1638,7 +1949,7 @@ pub mod tests {
                     told = Some(summary.to_owned());
                 };
                 let wait = Duration::from_millis(500);
-                lock_for_sleep(hint, screen, &mut delay, wait, warn).await;
+                lock_for_sleep(hint, screen, &mut delay, wait, false, warn).await;
                 assert!(delay.is_none());
                 assert_eq!(told.is_none(), locks, "{script}");
             });
@@ -1700,7 +2011,7 @@ pub mod tests {
             async |logind, screen, hint| {
                 assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
                 let mut delay = Some(());
-                lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+                lock_for_sleep(hint, screen, &mut delay, WAIT, false, async |_: &str| {}).await;
                 assert!(delay.is_none());
                 for _ in 0..2 {
                     let (run, word) = screen.said().recv().await.unwrap();
@@ -1727,7 +2038,7 @@ pub mod tests {
             with_logind(&script, async |_, screen, hint| {
                 assert_eq!(hint.lock(screen, WAIT).await, Locking::Locked);
                 let mut delay = Some(());
-                lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+                lock_for_sleep(hint, screen, &mut delay, WAIT, false, async |_: &str| {}).await;
                 assert!(delay.is_none());
                 let started = std::fs::read_to_string(&runs).unwrap().lines().count();
                 assert_eq!(started, 2, "{end}");
@@ -1742,12 +2053,12 @@ pub mod tests {
         with_logind("echo locked; exec sleep 2", async |_, screen, hint| {
             let mut delay = Some(());
             let asked = std::time::Instant::now();
-            lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+            lock_for_sleep(hint, screen, &mut delay, WAIT, false, async |_: &str| {}).await;
             // It has only just come up, so nobody can have typed a password.
             assert!(asked.elapsed() < Duration::from_millis(400));
             let mut delay = Some(());
             let asked = std::time::Instant::now();
-            lock_for_sleep(hint, screen, &mut delay, WAIT, async |_: &str| {}).await;
+            lock_for_sleep(hint, screen, &mut delay, WAIT, false, async |_: &str| {}).await;
             assert!(asked.elapsed() < Duration::from_millis(900));
             assert!(delay.is_none() && screen.holds());
         });
