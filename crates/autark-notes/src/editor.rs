@@ -18,6 +18,79 @@ pub type Callback<T> = RefCell<Option<Box<dyn Fn(T)>>>;
 /// A tag over a stretch of the text: start and end in characters, and the tag's name.
 type Mark = (usize, usize, &'static str);
 
+/// The space between lines. All of it goes over a line, and none under one: GTK looks a point under a line's text up
+/// by the line's whole length, hidden characters counted, as if it were the length shown, and aborts when that runs
+/// past the lines that follow (`gtk_text_layout_get_iter_at_position`). Every pointer move, click and drag asks it.
+/// With the text's own height it makes the drawn 28 from line to line.
+const GAP: i32 = 9;
+/// The same between the display lines of one wrapped line.
+const WRAPPED: i32 = 5;
+/// From a task's box to its words: the box and the space after it.
+const TASK_WORDS: i32 = 26;
+/// A column of a drawn table is at least this wide: the first, and each of the others.
+const COLUMNS: (i32, i32) = (64, 120);
+/// Room at the ends of a line for the pill of a link there.
+const EDGE: i32 = 2;
+/// From a quote's bar to its words.
+const QUOTE_INDENT: i32 = 15;
+/// How small the source under a check box is set.
+const DRAWN_SCALE: f64 = 0.6;
+
+/// Something at a place in the view: its name, and where it is, in the view's own coordinates.
+pub type Placed = Option<(String, gdk::Rectangle)>;
+
+mod body {
+    use std::cell::RefCell;
+
+    use gtk::glib;
+    use gtk::subclass::prelude::*;
+
+    /// Draws what lies under the text, in the text's own coordinates.
+    type Under = Box<dyn Fn(&gtk::Snapshot)>;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct Body {
+            pub under: RefCell<Option<Under>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Body {
+            const NAME: &'static str = "AutarkNotesBody";
+            type Type = super::Body;
+            type ParentType = gtk::TextView;
+        }
+
+        impl ObjectImpl for Body {}
+        impl WidgetImpl for Body {}
+
+        impl TextViewImpl for Body {
+            fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
+                if layer == gtk::TextViewLayer::BelowText
+                    && let Some(under) = &*self.under.borrow()
+                {
+                    under(&snapshot);
+                }
+            }
+        }
+    }
+
+    glib::wrapper! {
+        /// A text view with the rounded pills of links and tags, and the bar of a quote, under its text.
+        pub struct Body(ObjectSubclass<imp::Body>)
+            @extends gtk::TextView, gtk::Widget,
+            @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Scrollable;
+    }
+
+    impl Body {
+        pub fn set_under(&self, under: impl Fn(&gtk::Snapshot) + 'static) {
+            *self.imp().under.borrow_mut() = Some(Box::new(under));
+        }
+    }
+}
+
 pub struct Editor {
     pub widget: gtk::ScrolledWindow,
     pub title: gtk::Entry,
@@ -49,6 +122,8 @@ pub struct Editor {
     /// What the find bar looks for, and where it was found, as character ranges.
     query: RefCell<String>,
     matches: RefCell<Vec<(usize, usize)>>,
+    /// Whether a scroll to the cursor is waiting for its frame.
+    revealing: Cell<bool>,
     /// The tags the text was last given, and the edits since, so a key restyles only what it changed.
     painted: RefCell<Vec<Mark>>,
     edit: Cell<Option<Edit>>,
@@ -56,6 +131,12 @@ pub struct Editor {
     on_edit: Callback<()>,
     on_link: Callback<(String, bool)>,
     on_rename: Callback<String>,
+    on_bracket: Callback<Placed>,
+    /// Where the open `[[` last reported begins, and what was typed after it.
+    bracket: RefCell<Option<(usize, String)>>,
+    on_point: Callback<Placed>,
+    /// Where the link the pointer is on begins.
+    pointed: Cell<Option<usize>>,
 }
 
 impl Editor {
@@ -63,16 +144,20 @@ impl Editor {
         let title = gtk::Entry::builder().placeholder_text("Title").build();
         title.add_css_class("title");
         let buffer = gtk::TextBuffer::new(None);
-        let view = gtk::TextView::builder()
-            .buffer(&buffer)
-            .wrap_mode(gtk::WrapMode::WordChar)
-            .pixels_below_lines(6)
-            .vexpand(true)
-            .build();
+        let body: body::Body = glib::Object::new();
+        let view: gtk::TextView = body.clone().upcast();
+        view.set_buffer(Some(&buffer));
+        view.set_wrap_mode(gtk::WrapMode::WordChar);
+        view.set_pixels_above_lines(GAP);
+        view.set_pixels_inside_wrap(WRAPPED);
+        view.set_left_margin(EDGE);
+        view.set_right_margin(EDGE);
+        view.set_vexpand(true);
         view.add_css_class("body");
         create_tags(&view);
 
-        let article = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        // The first line has its gap over it, which is what stands between it and the title.
+        let article = gtk::Box::new(gtk::Orientation::Vertical, 0);
         article.add_css_class("article");
         let overlay = gtk::Overlay::builder().vexpand(true).child(&view).build();
         article.append(&title);
@@ -82,8 +167,15 @@ impl Editor {
             .vexpand(true)
             .child(&article)
             .build();
+        // The viewport would bring the whole text into sight as it takes the keyboard, which for a note longer than
+        // the window is its end: a click near the top of one would jump there. The note scrolls to the cursor instead
+        // (`reveal_cursor`).
+        if let Some(viewport) = widget.child().and_downcast::<gtk::Viewport>() {
+            viewport.set_scroll_to_focus(false);
+        }
 
         let editor = Rc::new(Self {
+            revealing: Cell::new(false),
             widget,
             title,
             view,
@@ -108,8 +200,18 @@ impl Editor {
             on_edit: RefCell::default(),
             on_link: RefCell::default(),
             on_rename: RefCell::default(),
+            on_bracket: RefCell::default(),
+            bracket: RefCell::default(),
+            on_point: RefCell::default(),
+            pointed: Cell::new(None),
         });
         *editor.this.borrow_mut() = Rc::downgrade(&editor);
+        let weak = Rc::downgrade(&editor);
+        body.set_under(move |snapshot| {
+            if let Some(editor) = weak.upgrade() {
+                editor.draw_under(snapshot);
+            }
+        });
         editor.connect();
         editor
     }
@@ -139,17 +241,29 @@ impl Editor {
                 return;
             }
             editor.highlight();
+            // What was pointed at may have moved from under the pointer.
+            editor.report_point(None);
             if let Some(on_edit) = &*editor.on_edit.borrow() {
                 on_edit(());
             }
+            editor.check_bracket();
         });
 
         let weak = Rc::downgrade(self);
         self.buffer.connect_cursor_position_notify(move |_| {
             if let Some(editor) = weak.upgrade() {
                 editor.follow_cursor();
+                editor.check_bracket();
+                if !editor.loading.get() && editor.view.has_focus() {
+                    editor.reveal_cursor();
+                }
             }
         });
+
+        let focus = gtk::EventControllerFocus::new();
+        let scrolled = self.widget.vadjustment();
+        focus.connect_enter(move |_| scrolled.set_value(scrolled.lower()));
+        self.title.add_controller(focus);
 
         let focus = gtk::EventControllerFocus::new();
         let weak = Rc::downgrade(self);
@@ -163,6 +277,7 @@ impl Editor {
             if let Some(editor) = weak.upgrade() {
                 editor.editing.set(None);
                 editor.highlight();
+                editor.report_bracket(None);
             }
         });
         self.view.add_controller(focus);
@@ -251,11 +366,15 @@ impl Editor {
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         motion.connect_motion(move |_, x, y| {
-            let Some(editor) = weak.upgrade() else { return };
-            let clickable = editor.span_at(x, y).is_some();
-            editor
-                .view
-                .set_cursor_from_name(Some(if clickable { "pointer" } else { "text" }));
+            if let Some(editor) = weak.upgrade() {
+                editor.point(x, y);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.report_point(None);
+            }
         });
         self.view.add_controller(motion);
 
@@ -322,6 +441,8 @@ impl Editor {
         self.editing.set(None);
         self.restyle(true);
         self.widget.vadjustment().set_value(0.0);
+        self.report_bracket(None);
+        self.report_point(None);
     }
 
     /// Replaces the text after it changed on disk, keeping the cursor where it was.
@@ -334,6 +455,7 @@ impl Editor {
             .place_cursor(&self.buffer.iter_at_offset(offset));
         self.loading.set(false);
         self.restyle(true);
+        self.report_point(None);
     }
 
     pub fn text(&self) -> String {
@@ -363,11 +485,18 @@ impl Editor {
         } = markdown::analyse(&text, self.editing.get(), &self.title.text());
         self.concealed.replace(concealed);
         let matches = find_all(&text, &self.query.borrow());
-        let marks: Vec<Mark> = spans
+        let mut marks: Vec<Mark> = spans
             .iter()
             .map(|span| (span.start, span.end, tag_name(&span.style)))
-            .chain(matches.iter().map(|&(start, end)| (start, end, "match")))
+            .chain(
+                markdown::spacing(&text, self.editing.get())
+                    .into_iter()
+                    .map(|(start, end, space)| (start, end, space_tag(space))),
+            )
             .collect();
+        // In the text's order, so that what is the same before and after an edit lines up (`restyle_range`).
+        marks.sort_by_key(|mark| mark.0);
+        marks.extend(matches.iter().map(|&(start, end)| (start, end, "match")));
         let edits = self.edits.replace(0);
         let edit = self.edit.take();
         let range = if everything || edits > 1 {
@@ -394,11 +523,24 @@ impl Editor {
         self.spans.replace(spans);
         self.matches.replace(matches);
         self.painted.replace(marks);
+        self.paint_pointed();
+        if everything {
+            // The pills of a note just loaded are drawn by where its lines were taken to be, before GTK had worked
+            // out their heights, and nothing else draws them again: once more, when it has.
+            let view = self.view.clone();
+            glib::idle_add_local_once(move || view.queue_draw());
+        }
     }
 
     /// Marks every place `query` appears, ignoring case, and returns how many there are.
     pub fn find(&self, query: &str) -> usize {
         self.query.replace(query.to_owned());
+        // While it looks, the selection is the match it is on, and is drawn filled (editor.css).
+        if query.is_empty() {
+            self.view.remove_css_class("finding");
+        } else {
+            self.view.add_css_class("finding");
+        }
         self.highlight();
         self.matches.borrow().len()
     }
@@ -426,8 +568,49 @@ impl Editor {
             self.buffer.iter_at_offset(end as i32),
         );
         self.buffer.select_range(&from, &to);
-        let mut from = from;
-        self.view.scroll_to_iter(&mut from, 0.1, false, 0.0, 0.0);
+        // As on the cursor's line: what is drawn over its source (a table, a check box) gives way, to show the match.
+        let line = Some(from.line() as usize);
+        if self.editing.replace(line) != line {
+            self.highlight();
+        }
+        self.reveal_cursor();
+    }
+
+    /// Scrolls the note until the cursor is in sight. The text is not what scrolls (the title goes with it), so GTK's
+    /// own ways of doing this move nothing. It is done once what was typed or revealed has been laid out: from the
+    /// second frame on, as soon as the page is as tall as the cursor is low.
+    fn reveal_cursor(&self) {
+        if self.revealing.replace(true) {
+            return;
+        }
+        let weak = self.this.borrow().clone();
+        let frames = Cell::new(0);
+        self.view.add_tick_callback(move |view, _| {
+            let frame = frames.replace(frames.get() + 1);
+            if frame == 0 {
+                return glib::ControlFlow::Continue;
+            }
+            let Some(editor) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let buffer = &editor.buffer;
+            let cursor = buffer.iter_at_offset(buffer.cursor_position());
+            let at = view.cursor_locations(Some(&cursor)).0;
+            let (x, y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, at.x(), at.y());
+            let point = gtk::graphene::Point::new(x as f32, y as f32);
+            if let Some(point) = view.compute_point(&editor.widget, &point) {
+                let scrolled = editor.widget.vadjustment();
+                let top = scrolled.value() + f64::from(point.y());
+                let bottom = top + f64::from(at.height());
+                if bottom > scrolled.upper() && frame < 10 {
+                    return glib::ControlFlow::Continue;
+                }
+                // A little of the lines around it too.
+                scrolled.clamp_page(top - 8.0, bottom + 8.0);
+            }
+            editor.revealing.set(false);
+            glib::ControlFlow::Break
+        });
     }
 
     pub fn replace_match(&self, index: usize, with: &str) {
@@ -568,7 +751,7 @@ impl Editor {
         // Shown now, whether or not the view has the focus to say so.
         self.editing.set(Some(line));
         self.highlight();
-        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
+        self.reveal_cursor();
         true
     }
 
@@ -675,6 +858,9 @@ impl Editor {
             self.overlay.remove_overlay(&check.button);
         }
         self.syncing.set(false);
+        if !boxes.is_empty() {
+            self.fit_task_marks();
+        }
 
         let same =
             |a: &Table, b: &Table| a.header == b.header && a.rows == b.rows && a.align == b.align;
@@ -732,9 +918,39 @@ impl Editor {
             gtk::glib::idle_add_local_once(move || {
                 if let Some(editor) = weak.upgrade() {
                     editor.replacing.set(false);
+                    // By now the view has its font, which a note loaded before the window was up did not.
+                    if !editor.layer.borrow().checks.is_empty() {
+                        editor.fit_task_marks();
+                    }
                     editor.overlay.queue_allocate();
                 }
             });
+        }
+    }
+
+    /// Spreads the unseen `- [ ] ` under a task's box so that its words start where they are drawn.
+    fn fit_task_marks(&self) {
+        let Some(tag) = self.buffer.tag_table().lookup("drawn") else {
+            return;
+        };
+        let layout = self.view.create_pango_layout(Some("- [ ] "));
+        // As the tags set it: all of it small, and the `[ ]` in the check box's face.
+        let set = pango::AttrList::new();
+        set.insert(pango::AttrFloat::new_scale(DRAWN_SCALE));
+        let mut mono = pango::AttrString::new_family("Geist Mono, monospace");
+        let mut bold = pango::AttrInt::new_weight(pango::Weight::Bold);
+        for attr in [&mut mono as &mut pango::Attribute, &mut bold] {
+            attr.set_start_index(2);
+            attr.set_end_index(5);
+        }
+        set.insert(mono);
+        set.insert(bold);
+        layout.set_attributes(Some(&set));
+        let short = TASK_WORDS * pango::SCALE - layout.size().0;
+        // Six characters, each as much further on.
+        let spacing = (short / 6).max(0);
+        if tag.letter_spacing() != spacing {
+            tag.set_letter_spacing(spacing);
         }
     }
 
@@ -790,7 +1006,8 @@ impl Editor {
             .view
             .iter_location(&self.buffer.iter_at_line(drawn.table.first as i32)?)
             .x();
-        let (x, y) = window(left, top);
+        // A line's text starts under its gap.
+        let (x, y) = window(left, top + self.view.pixels_above_lines());
         let (_, natural, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
         let width = natural.min(self.view.width() - x).max(1);
         // Each row as tall as the line of text under it.
@@ -823,6 +1040,238 @@ impl Editor {
 }
 
 /// A grid of labels for `table`, and a widget in each of its rows to size.
+/// What is drawn under the text, and the two hooks for what pops up over it.
+impl Editor {
+    /// Calls `f` as a `[[` is typed into, with what has been typed of the name and where the cursor is; and with
+    /// nothing once the cursor is out of it. Nothing in code.
+    pub fn connect_bracket(&self, f: impl Fn(Placed) + 'static) {
+        *self.on_bracket.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Calls `f` as the pointer comes to a link to a note, with the note's name and the link's place, and with
+    /// nothing once it is off it.
+    pub fn connect_point(&self, f: impl Fn(Placed) + 'static) {
+        *self.on_point.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Puts `[[name]]` where a `[[` is being typed into, with the cursor after it, as one step to undo.
+    pub fn complete(&self, name: &str) {
+        let cursor = self.buffer.cursor_position() as usize;
+        let Some((from, to, with)) = markdown::completion(&self.text(), cursor, name) else {
+            return;
+        };
+        self.replace_range(from, to, &with);
+        let after = from + with.chars().count();
+        self.buffer
+            .place_cursor(&self.buffer.iter_at_offset(after as i32));
+    }
+
+    /// A rectangle of the text's, in the view's own coordinates.
+    fn in_view(&self, at: gdk::Rectangle) -> gdk::Rectangle {
+        let (x, y) = self
+            .view
+            .buffer_to_window_coords(gtk::TextWindowType::Widget, at.x(), at.y());
+        gdk::Rectangle::new(x, y, at.width(), at.height())
+    }
+
+    fn check_bracket(&self) {
+        if self.loading.get() || self.deferring.get() {
+            return;
+        }
+        let cursor = self.buffer.cursor_position();
+        let open = (self.view.has_focus() && !self.buffer.has_selection())
+            .then(|| markdown::open_link(&self.text(), cursor as usize))
+            .flatten();
+        self.report_bracket(open);
+    }
+
+    fn report_bracket(&self, open: Option<(usize, String)>) {
+        if *self.bracket.borrow() == open {
+            return;
+        }
+        self.bracket.replace(open.clone());
+        if let Some(on_bracket) = &*self.on_bracket.borrow() {
+            on_bracket(open.map(|(_, typed)| {
+                let cursor = self.buffer.iter_at_offset(self.buffer.cursor_position());
+                (typed, self.in_view(self.view.iter_location(&cursor)))
+            }));
+        }
+    }
+
+    /// The pointer is at a point of the view.
+    fn point(&self, x: f64, y: f64) {
+        let span = self.span_at(x, y);
+        self.view
+            .set_cursor_from_name(Some(if span.is_some() { "pointer" } else { "text" }));
+        self.report_point(span);
+    }
+
+    fn report_point(&self, span: Option<Span>) {
+        let link = span.and_then(|span| match span.style {
+            Style::Link(target) => Some((target, span.start, span.end)),
+            _ => None,
+        });
+        let start = link.as_ref().map(|&(_, start, _)| start);
+        if self.pointed.replace(start) == start {
+            return;
+        }
+        self.paint_pointed();
+        self.view.queue_draw();
+        if let Some(on_point) = &*self.on_point.borrow() {
+            on_point(link.and_then(|(target, start, end)| {
+                let first = self.rects(start, end).into_iter().next()?;
+                Some((target, self.in_view(first)))
+            }));
+        }
+    }
+
+    /// Writes the words of the link pointed at in the colour that reads on the accent, which `draw_under` fills its
+    /// pill with. Only a colour, so no line changes its height.
+    fn paint_pointed(&self) {
+        let (start, end) = self.buffer.bounds();
+        self.buffer.remove_tag_by_name("pointed", &start, &end);
+        let Some(at) = self.pointed.get() else { return };
+        let spans = self.spans.borrow();
+        let link = spans
+            .iter()
+            .find(|span| span.start == at && matches!(span.style, Style::Link(_)));
+        if let Some(link) = link {
+            self.buffer.apply_tag_by_name(
+                "pointed",
+                &self.buffer.iter_at_offset(link.start as i32),
+                &self.buffer.iter_at_offset(link.end as i32),
+            );
+        }
+    }
+
+    /// Where the characters from `start` to `end` are, one rectangle for each display line they are on, in the text's
+    /// coordinates.
+    fn rects(&self, start: usize, end: usize) -> Vec<gdk::Rectangle> {
+        // Not `iter_location`: it counts the hidden characters before a place on its line as shown ones.
+        let cursor = |at: &gtk::TextIter| self.view.cursor_locations(Some(at)).0;
+        let end = self.buffer.iter_at_offset(end as i32);
+        let mut at = self.buffer.iter_at_offset(start as i32);
+        let mut found = Vec::new();
+        while at.offset() < end.offset() {
+            let first = cursor(&at);
+            let mut next = at;
+            let wraps = self.view.forward_display_line(&mut next)
+                && next.offset() > at.offset()
+                && next.offset() <= end.offset();
+            let right = if wraps {
+                let mut last = next;
+                last.backward_char();
+                // The space a line wraps at is not of the words; a word broken there is, to its last letter.
+                let letter = if last.char().is_whitespace() {
+                    0
+                } else {
+                    self.view.iter_location(&last).width()
+                };
+                cursor(&last).x() + letter
+            } else {
+                cursor(&end).x()
+            };
+            found.push(gdk::Rectangle::new(
+                first.x(),
+                first.y(),
+                (right - first.x()).max(0),
+                first.height(),
+            ));
+            if !wraps {
+                break;
+            }
+            at = next;
+        }
+        found
+    }
+
+    fn draw_under(&self, snapshot: &gtk::Snapshot) {
+        let look = theme::look();
+        let colours = tag_colours(&look.palette, &theme::now);
+        let colour = |tag: &str, paint: Paint| {
+            colours
+                .iter()
+                .find(|(name, how, _)| *name == tag && *how == paint)
+                .and_then(|(_, _, colour)| gdk::RGBA::parse(colour).ok())
+        };
+        let (Some(pill), Some(bar)) = (
+            colour("link", Paint::Background),
+            colour("bullet", Paint::Foreground),
+        ) else {
+            return;
+        };
+        let fill = |x: f32, y: f32, width: f32, height: f32, radius: f32, colour: &gdk::RGBA| {
+            let at = gtk::graphene::Rect::new(x, y, width, height);
+            snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(at, radius));
+            snapshot.append_color(colour, &at);
+            snapshot.pop();
+        };
+        // The quote's bar, unbroken over the lines of one quote.
+        let mut quote: Option<(i32, i32, i32)> = None;
+        let mut left = 0;
+        let bar_of = |(_, top, bottom): (i32, i32, i32), left: i32| {
+            fill(
+                left as f32,
+                top as f32 - 2.5,
+                3.0,
+                (bottom - top) as f32 + 5.0,
+                1.5,
+                &bar,
+            );
+        };
+        for span in self.spans.borrow().iter() {
+            match span.style {
+                Style::Link(_) | Style::Url(_) | Style::Tag => {
+                    let pointed = matches!(span.style, Style::Link(_))
+                        && self.pointed.get() == Some(span.start);
+                    for at in self.rects(span.start, span.end) {
+                        fill(
+                            at.x() as f32 - 2.0,
+                            at.y() as f32 - 2.0,
+                            at.width() as f32 + 4.0,
+                            at.height() as f32 + 4.0,
+                            4.0,
+                            // The accent is the quote bar's colour too.
+                            if pointed { &bar } else { &pill },
+                        );
+                    }
+                }
+                Style::Quote => {
+                    let from = self.buffer.iter_at_offset(span.start as i32);
+                    let (y, height) = self.view.line_yrange(&from);
+                    let words = self.view.iter_location(&from);
+                    let top = words.y();
+                    let beside = words.x() - QUOTE_INDENT;
+                    quote = Some(match quote {
+                        Some((line, first, _)) if line + 1 == from.line() => {
+                            (from.line(), first, y + height)
+                        }
+                        other => {
+                            if let Some(done) = other {
+                                bar_of(done, left);
+                            }
+                            left = beside;
+                            (from.line(), top, y + height)
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(done) = quote {
+            bar_of(done, left);
+        }
+    }
+}
+
+fn space_tag(space: markdown::Space) -> &'static str {
+    match space {
+        markdown::Space::Gap => "gap",
+        markdown::Space::NextTask => "next-task",
+        markdown::Space::NextQuote => "next-quote",
+    }
+}
+
 fn build_table(table: &Table) -> (gtk::Grid, Vec<gtk::Widget>) {
     let grid = gtk::Grid::new();
     grid.add_css_class("md-table");
@@ -831,6 +1280,8 @@ fn build_table(table: &Table) -> (gtk::Grid, Vec<gtk::Widget>) {
     grid.set_halign(gtk::Align::Start);
     grid.set_valign(gtk::Align::Start);
     let columns = table.header.len() as i32;
+    // Only where they cannot make a table wider than the note.
+    let wide = columns <= 4;
     let cell = |text: &str, column: usize, row: i32, class: &str| {
         let label = gtk::Label::builder()
             .label(text)
@@ -843,6 +1294,11 @@ fn build_table(table: &Table) -> (gtk::Grid, Vec<gtk::Widget>) {
             .ellipsize(pango::EllipsizeMode::End)
             .max_width_chars(36)
             .single_line_mode(true)
+            .width_request(match column {
+                _ if !wide => -1,
+                0 => COLUMNS.0,
+                _ => COLUMNS.1,
+            })
             .vexpand(true)
             .build();
         label.add_css_class(class);
@@ -968,20 +1424,23 @@ fn create_tags(view: &gtk::TextView) {
         table.add(&tag);
         tag
     };
-    for (name, scale) in [("h1", 1.6), ("h2", 1.25), ("h3", 1.1)] {
+    // Of the 15 px text: 24, 19 and 16.5.
+    for (name, scale) in [("h1", 1.6), ("h2", 19.0 / 15.0), ("h3", 1.1)] {
         let heading = tag(name);
         heading.set_scale(scale);
         heading.set_weight(600);
-        heading.set_pixels_above_lines(8);
+        heading.set_pixels_above_lines(GAP + 5);
     }
-    tag("bold").set_weight(700);
+    tag("bold").set_weight(600);
     tag("italic").set_style(pango::Style::Italic);
     let code = tag("code");
     code.set_family(Some("Geist Mono, monospace"));
-    tag("quote").set_left_margin(14);
-    for name in ["link", "tag"] {
-        tag(name).set_weight(500);
-    }
+    // The bar and the space to the words; further from what is above it than a line of text.
+    let quote = tag("quote");
+    quote.set_left_margin(EDGE + QUOTE_INDENT);
+    quote.set_pixels_above_lines(GAP + 8);
+    tag("link");
+    tag("tag");
     tag("hidden").set_invisible(true);
     // Syntax on the line being edited, dimmed by `tag_colours`.
     tag("marker");
@@ -990,15 +1449,25 @@ fn create_tags(view: &gtk::TextView) {
     checkbox.set_family(Some("Geist Mono, monospace"));
     checkbox.set_weight(700);
     tag("done").set_strikethrough(true);
+    // Find matches, used by the find bar. Made before the tags below: a match in what is drawn over stays unseen.
+    tag("match");
     // Source that something is drawn over: the text stays, for the cursor and the selection, but in the colour of the
     // page (see `tag_colours`). Made after the tags above so it wins over their colours.
-    // The `- [ ]` under a check box takes about as much room as the box.
-    tag("drawn").set_scale(0.6);
+    // The `- [ ]` under a check box is spread to end where the task's words start (`fit_task_marks`).
+    tag("drawn").set_scale(DRAWN_SCALE);
     tag("table");
-    // The row under the header is only a line.
-    tag("rule").set_scale(0.3);
-    // Find matches, used by the find bar.
-    tag("match");
+    // The row under the header is only a line, which the header's cells draw.
+    let rule = tag("rule");
+    rule.set_scale(0.1);
+    rule.set_pixels_above_lines(0);
+    // Made after "quote" and the headings, so these win over their space.
+    let gap = tag("gap");
+    gap.set_scale(0.2);
+    gap.set_pixels_above_lines(0);
+    tag("next-task").set_pixels_above_lines(GAP + 4);
+    tag("next-quote").set_pixels_above_lines(GAP);
+    // The pointed-at link's words (`paint_pointed`). Made after "link", so its colour wins.
+    tag("pointed");
     // The tags' colours, from the theme, again whenever it changes, and on every frame of a flip between light and
     // dark so that they fade with the rest of the window.
     let weak = buffer.downgrade();
@@ -1032,28 +1501,26 @@ fn tag_colours(
     );
     let mut colours = vec![
         ("code", Paint::Background, code),
-        ("quote", Paint::Foreground, shade(&palette.text2)),
+        ("quote", Paint::Foreground, shade(&palette.text)),
     ];
     for name in ["link", "tag"] {
         colours.push((name, Paint::Foreground, shade(&palette.accent_text)));
         colours.push((name, Paint::Background, shade(&palette.accent_soft)));
     }
     for (name, colour) in [
-        ("marker", &palette.text3),
+        ("marker", &palette.text2),
         ("bullet", &palette.accent),
         ("checkbox", &palette.accent_text),
-        ("done", &palette.text3),
+        ("done", &palette.text2),
     ] {
         colours.push((name, Paint::Foreground, shade(colour)));
     }
     for name in ["drawn", "table", "rule"] {
         colours.push((name, Paint::Foreground, shade(&palette.surface)));
     }
-    colours.push((
-        "match",
-        Paint::Background,
-        theme::mix(&shade(&palette.warning), &shade(&palette.surface), 0.3),
-    ));
+    colours.push(("pointed", Paint::Foreground, shade(&palette.on_accent)));
+    colours.push(("match", Paint::Foreground, shade(&palette.accent_text)));
+    colours.push(("match", Paint::Background, shade(&palette.accent_soft)));
     colours
 }
 
@@ -1065,6 +1532,8 @@ fn colour_tags(buffer: &gtk::TextBuffer, palette: &Palette) {
         };
         match paint {
             Paint::Foreground => tag.set_foreground(Some(&colour)),
+            // A pill is drawn round, under the text (`draw_under`), where a tag could only fill a square.
+            Paint::Background if matches!(name, "link" | "tag") => {}
             Paint::Background => tag.set_background(Some(&colour)),
         }
     }
@@ -1195,6 +1664,22 @@ mod tests {
         assert!(plain.contains(&("link", Paint::Background, palette.accent_soft.clone())));
     }
 
+    /// As the design draws a find: the others tinted. The one the bar is on is the selection (editor.css).
+    #[test]
+    fn a_match_is_tinted_with_the_accent() {
+        let palette = autark_common::theme::Theme::default().palette();
+        let colours = tag_colours(&palette, &str::to_owned);
+        for (name, paint, colour) in [
+            ("match", Paint::Foreground, &palette.accent_text),
+            ("match", Paint::Background, &palette.accent_soft),
+        ] {
+            assert!(
+                colours.contains(&(name, paint, colour.clone())),
+                "{name} {paint:?}: {colours:?}"
+            );
+        }
+    }
+
     #[test]
     fn find_ignores_case_and_counts_characters() {
         assert_eq!(
@@ -1203,5 +1688,352 @@ mod tests {
         );
         assert_eq!(find_all("aaaa", "aa"), [(0, 2), (2, 4)]);
         assert!(find_all("text", "").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod widgets {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gtk::prelude::*;
+
+    use super::{Editor, Placed, TASK_WORDS};
+
+    /// Lets the text view lay its lines out.
+    fn settle() {
+        let context = gtk::glib::MainContext::default();
+        for _ in 0..30 {
+            while context.iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The editor in a window of its own, with `text` loaded and the text focused.
+    fn shown(text: &str) -> (Rc<Editor>, gtk::Window) {
+        crate::load_css();
+        let editor = Editor::new();
+        let window = gtk::Window::builder()
+            .default_width(640)
+            .default_height(700)
+            .child(&editor.widget)
+            .build();
+        window.add_css_class("notes");
+        editor.load("N", text);
+        window.present();
+        editor.view.grab_focus();
+        settle();
+        (editor, window)
+    }
+
+    /// Looks up every pixel of the text the way GTK does for a pointer that moves, clicks or drags there. (A wrong
+    /// lookup aborts the process.) Returns how many points had text under them.
+    fn hit_everywhere(editor: &Editor) -> usize {
+        let view = &editor.view;
+        let (top, height) = view.line_yrange(&editor.buffer.end_iter());
+        let mut hits = 0;
+        for y in -20..top + height + 40 {
+            let (line, line_top) = view.line_at_y(y);
+            let (_, line_height) = view.line_yrange(&line);
+            for x in [-10, 0, 30, 90, 250, 590, 2000] {
+                for found in [
+                    view.iter_at_location(x, y),
+                    view.iter_at_position(x, y).map(|(at, _)| at),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    hits += 1;
+                    if (line_top..line_top + line_height).contains(&y) {
+                        assert_eq!(found.line(), line.line(), "at {x},{y}");
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    /// Markdown that is hidden must not stop a point of the note from being looked up: GTK aborts over the space
+    /// under a line of text with hidden characters, depending on how long the lines after it are.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn every_point_of_a_note_with_hidden_markdown_can_be_pointed_at() {
+        let notes = [
+            "Intro.\n\n## This week\n\nText.",
+            "Intro.\n\nSee [[Compost]]\n\nText.",
+            "Intro.\n\n- [x] Turn the [[Compost]]\n- [ ] Stake\n\n> Water in the **morning**.\n\n```\ncode\n```\n\nThe last line, a long one.\n```\nx\n```",
+            "# N\n\n| A | B |\n|---|---|\n| [[one]] | 2 |\n\n### *Small* `print` and https://example.org/a/long/address\nplain words follow here",
+            // Thin empty lines, and tasks and quotes under one another.
+            "Intro [[a]].\n\n\n> q\n> [[r]]\n\n- [ ] x\n- [ ] [[y]]\n\n## [[z]]\n\n| A |\n|---|\n| 1 |\n\nA [[b]].",
+        ];
+        for text in notes {
+            let (editor, window) = shown(text);
+            assert!(hit_everywhere(&editor) > 0, "{text:?}");
+            gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+            settle();
+            assert!(hit_everywhere(&editor) > 0, "{text:?} unfocused");
+            window.destroy();
+        }
+    }
+
+    /// What a hook was told, the names only.
+    fn heard(hook: impl FnOnce(Box<dyn Fn(Placed)>)) -> Rc<RefCell<Vec<Option<String>>>> {
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        let into = heard.clone();
+        hook(Box::new(move |placed: Placed| {
+            into.borrow_mut().push(placed.map(|(name, _)| name));
+        }));
+        heard
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_bracket_is_reported_as_it_is_typed_and_not_in_code() {
+        let (editor, window) = shown("Text\n\n```\ncode\n```\n");
+        let told = heard(|f| editor.connect_bracket(f));
+        editor.buffer.place_cursor(&editor.buffer.iter_at_offset(4));
+        editor.buffer.insert_at_cursor(" [[");
+        editor.buffer.insert_at_cursor("Co");
+        assert_eq!(*told.borrow(), [Some(String::new()), Some("Co".to_owned())]);
+        editor.complete("Compost");
+        assert!(editor.text().starts_with("Text [[Compost]]\n"));
+        assert_eq!(editor.buffer.cursor_position(), 16);
+        assert_eq!(told.borrow().last(), Some(&None));
+        told.borrow_mut().clear();
+        let code = editor.buffer.iter_at_line(3).expect("the code's line");
+        editor.buffer.place_cursor(&code);
+        editor.buffer.insert_at_cursor("[[x");
+        assert!(told.borrow().is_empty(), "{told:?}");
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_link_under_the_pointer_is_reported_with_its_note() {
+        let (editor, window) = shown("See [[Compost]] or https://example.org today.");
+        let told = heard(|f| editor.connect_point(f));
+        let over = |offset: i32| {
+            let at = editor.buffer.iter_at_offset(offset);
+            let at = editor.in_view(editor.view.iter_location(&at));
+            let (x, y) = (at.x() + 1, at.y() + at.height() / 2);
+            editor.point(x.into(), y.into());
+        };
+        over(7);
+        over(8);
+        // A web address is not a note.
+        over(22);
+        assert_eq!(*told.borrow(), [Some("Compost".to_owned()), None]);
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_links_pill_is_under_its_words_with_the_brackets_hidden() {
+        // The second name wraps onto a second display line.
+        for name in ["Compost", &"Compost heap ".repeat(9)] {
+            let pill = |before: &str, after: &str| {
+                let text = format!("Intro.\n\n{before}{name}{after} now.");
+                let (editor, window) = shown(&text);
+                let start = 8 + before.chars().count();
+                let at = editor.rects(start, start + name.chars().count());
+                window.destroy();
+                at.iter()
+                    .map(|at| (at.x(), at.y(), at.width(), at.height()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(pill("See [[", "]]"), pill("See ", ""), "{name}");
+        }
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_match_under_a_drawn_table_is_unseen_until_find_is_on_it() {
+        let (editor, window) =
+            shown("Bed one\n\n| Bed | Now |\n|---|---|\n| 1 | Kale |\n\n- [ ] Dig a bed");
+        let under = |at: i32| {
+            let tags = editor.buffer.iter_at_offset(at).tags();
+            let names: Vec<_> = tags.iter().filter_map(|tag| tag.name()).collect();
+            names.iter().any(|name| name == "table" || name == "drawn")
+        };
+        // The colour of what is drawn over (the page's own) wins over a match's.
+        let tags = editor.buffer.tag_table();
+        let priority = |name| tags.lookup(name).expect("a tag").priority();
+        assert!(priority("match") < priority("table").min(priority("drawn")));
+        // As from the find bar: the text does not have the keyboard.
+        editor.title.grab_focus();
+        settle();
+        assert_eq!(editor.find("bed"), 3);
+        assert!(under(11), "the table is drawn over its header");
+        editor.select_match(1);
+        assert!(!under(11), "the line Find is on shows what it holds");
+        editor.select_match(0);
+        assert!(under(11), "and it is drawn over again");
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn the_selection_is_filled_with_the_accent_only_while_find_looks() {
+        let (editor, window) = shown("bed one, bed two");
+        assert!(!editor.view.has_css_class("finding"));
+        editor.find("bed");
+        assert!(editor.view.has_css_class("finding"));
+        editor.find("");
+        assert!(!editor.view.has_css_class("finding"));
+        window.destroy();
+    }
+
+    /// The cursor's top and bottom within what of the note is on screen, as the scrolled window shows it.
+    fn cursor_on_screen(editor: &Editor) -> bool {
+        let cursor = editor
+            .buffer
+            .iter_at_offset(editor.buffer.cursor_position());
+        let at = editor.view.cursor_locations(Some(&cursor)).0;
+        let (x, y) =
+            editor
+                .view
+                .buffer_to_window_coords(gtk::TextWindowType::Widget, at.x(), at.y());
+        let in_scroller = editor
+            .view
+            .compute_point(
+                &editor.widget,
+                &gtk::graphene::Point::new(x as f32, y as f32),
+            )
+            .expect("in the scrolled window");
+        let top = f64::from(in_scroller.y());
+        top >= 0.0 && top + f64::from(at.height()) <= f64::from(editor.widget.height())
+    }
+
+    /// A note longer than the window.
+    fn long() -> String {
+        "A line of the note.\n".repeat(200) + "needle"
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_long_note_stays_where_it_is_when_its_text_or_title_takes_the_keyboard() {
+        let (editor, window) = shown(&long());
+        let scrolled = editor.widget.vadjustment();
+        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        editor.view.grab_focus();
+        settle();
+        assert_eq!(scrolled.value(), 0.0, "the text took the keyboard");
+        scrolled.set_value(600.0);
+        gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        editor.view.grab_focus();
+        settle();
+        assert_eq!(scrolled.value(), 600.0, "and again, further down");
+        editor.title.grab_focus();
+        settle();
+        assert_eq!(scrolled.value(), 0.0, "the title is brought into sight");
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn the_note_scrolls_to_keep_the_cursor_in_sight_and_to_show_a_match() {
+        let (editor, window) = shown(&long());
+        editor.buffer.place_cursor(&editor.buffer.end_iter());
+        settle();
+        assert!(cursor_on_screen(&editor), "moved to the end");
+        for _ in 0..5 {
+            editor.buffer.insert_at_cursor("\nmore");
+        }
+        settle();
+        assert!(
+            cursor_on_screen(&editor),
+            "typed past the foot of the window"
+        );
+        editor.widget.vadjustment().set_value(0.0);
+        // As from the find bar: the text does not have the keyboard.
+        editor.title.grab_focus();
+        assert_eq!(editor.find("needle"), 1);
+        editor.select_match(0);
+        settle();
+        assert!(cursor_on_screen(&editor), "the match found");
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn the_pointed_link_is_painted_until_the_pointer_or_the_text_moves() {
+        let (editor, window) = shown("Intro.\n\nSee [[Compost]] now.");
+        // The C of Compost.
+        let at = editor.buffer.iter_at_offset(14);
+        let painted = || {
+            let tag = editor.buffer.tag_table().lookup("pointed").expect("a tag");
+            editor.buffer.iter_at_offset(14).has_tag(&tag)
+        };
+        let line = editor.view.line_yrange(&at);
+        let place = editor.in_view(editor.view.iter_location(&at));
+        let point = || {
+            editor.point(
+                (place.x() + 1).into(),
+                (place.y() + place.height() / 2).into(),
+            )
+        };
+        point();
+        assert!(painted());
+        settle();
+        assert_eq!(
+            editor.view.line_yrange(&editor.buffer.iter_at_offset(14)),
+            line
+        );
+        editor.point(0.0, 0.0);
+        assert!(!painted());
+        point();
+        editor.buffer.insert_at_cursor("x");
+        let tag = editor.buffer.tag_table().lookup("pointed").expect("a tag");
+        assert!(!editor.buffer.iter_at_offset(15).has_tag(&tag));
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_tasks_words_start_where_they_are_drawn_and_its_tick_changes_only_its_mark() {
+        let text = "Intro.\n\n- [ ] Stake the [[Tomatoes]]\n- [x] Turn";
+        let (editor, window) = shown(text);
+        let x = |line: i32, along: i32| {
+            let mut at = editor.buffer.iter_at_line(line).expect("a line");
+            at.forward_chars(along);
+            editor.view.iter_location(&at).x()
+        };
+        for line in [2, 3] {
+            let words = x(line, 6) - x(line, 0);
+            assert!(
+                (TASK_WORDS - 1..=TASK_WORDS + 1).contains(&words),
+                "{words}"
+            );
+        }
+        // The `[` of the first task.
+        editor.set_checked(10, true);
+        settle();
+        assert_eq!(editor.text(), text.replacen("[ ]", "[x]", 1));
+        window.destroy();
+    }
+
+    /// A table is drawn over its source, each row on the line of text it stands for.
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_drawn_table_sits_on_its_lines() {
+        let (editor, window) =
+            shown("Intro.\n\n## Beds\n\n| Bed | Now |\n|---|---|\n| 1 | Kale |\n\nAfter.");
+        let layer = editor.layer.borrow();
+        let table = layer.tables.first().expect("a table");
+        for (row, line) in [(0, 4), (2, 6)] {
+            let cell = table.grid.child_at(0, row).expect("a cell");
+            let at = cell
+                .compute_point(&editor.view, &gtk::graphene::Point::new(0.0, 0.0))
+                .expect("in the view");
+            let iter = editor.buffer.iter_at_line(line).expect("a line");
+            let text = editor.view.iter_location(&iter);
+            let (_, y) =
+                editor
+                    .view
+                    .buffer_to_window_coords(gtk::TextWindowType::Widget, 0, text.y());
+            assert_eq!(at.y() as i32, y, "row {row}");
+        }
+        drop(layer);
+        window.destroy();
     }
 }

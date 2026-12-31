@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# file-changed-outside.png: another program rewrites the script, then Ctrl+S.
+variant=full
+size=820x640
+open=$HOME/Documents/copy-notes.sh
+steps='sleep:1;outside:../Documents/copy-notes.sh;key:<ctrl> KEY_S;sleep:3'

@@ -1,0 +1,188 @@
+/* The note itself: title, text, tasks and tables. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) .article {
+  padding: 20px 38px;
+}
+
+/* In half a screen, 28 px to each side of the words. */
+window:not(.frost) .narrow .article {
+  padding-left: 26px;
+  padding-right: 26px;
+}
+
+window:not(.frost) entry.title {
+  min-height: 0;
+  margin: 0 2px -4px;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  outline: none;
+  font-size: 30px;
+  font-weight: 600;
+  color: @text;
+}
+
+window:not(.frost) textview.body,
+window:not(.frost) textview.body text {
+  background: none;
+  color: @text;
+  font-size: 15px;
+}
+
+window:not(.frost) textview.body text selection {
+  background-color: alpha(@accent, 0.22);
+  color: @text;
+}
+
+/* The match the find bar is on. */
+window:not(.frost) textview.body.finding text selection {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+/* Tasks and tables drawn over the note's text */
+window:not(.frost) checkbutton.task {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+/* 18 px with its edge. */
+window:not(.frost) checkbutton.task check {
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  border: 1px solid @text2;
+  border-radius: 4px;
+  background-image: none;
+  background-color: @card;
+  -gtk-icon-size: 12px;
+}
+
+window:not(.frost) checkbutton.task check:checked {
+  background-image: none;
+  background-color: @accent;
+  border-color: @accent;
+  color: @on_accent;
+}
+
+window:not(.frost) .md-table {
+  font-size: 15px;
+  color: @text;
+}
+
+/* A hairline under each row, 4 px above the next one's words. It is drawn in the cell, not at its edge: a cell is as
+   high as the line of text it covers. */
+window:not(.frost) .md-table label {
+  padding: 0 14px 0 0;
+  background-image: linear-gradient(to top, transparent 4px, @border 4px, @border 5px, transparent 5px);
+}
+
+window:not(.frost) .md-table label.th {
+  font-weight: 600;
+  color: @text2;
+  background-image: linear-gradient(to top, transparent 4px, alpha(@text2, 0.5) 4px, alpha(@text2, 0.5) 5px,
+    transparent 5px);
+}
+
+window:not(.frost) .md-table separator.md-rule {
+  min-height: 0;
+  background: none;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+/* The note */
+window.notes.frost .article {
+  padding: 20px 38px;
+}
+
+window.notes.frost .narrow .article {
+  padding-left: 26px;
+  padding-right: 26px;
+}
+
+window.notes.frost entry.title,
+window.notes.frost entry.title:focus-within {
+  min-height: 0;
+  margin: 0 2px -4px;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  outline: none;
+  font-size: 30px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.notes.frost textview.body,
+window.notes.frost textview.body text {
+  background: none;
+  color: @text;
+  font-size: 15px;
+}
+
+window.notes.frost textview.body text selection {
+  background-color: alpha(@accent, 0.22);
+  color: @text;
+}
+
+/* The match the find bar is on. */
+window.notes.frost textview.body.finding text selection {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+/* Tasks and tables drawn over the note's text */
+window.notes.frost checkbutton.task {
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+/* 18 px with its edge. */
+window.notes.frost checkbutton.task check {
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  border: 1px solid @text2;
+  border-radius: 4px;
+  background-image: none;
+  background-color: @card;
+  -gtk-icon-size: 12px;
+}
+
+window.notes.frost checkbutton.task check:checked {
+  background-image: none;
+  background-color: @accent;
+  border-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.frost .md-table {
+  font-size: 15px;
+  color: @text;
+}
+
+/* A hairline under each row, 4 px above the next one's words. It is drawn in the cell, not at its edge: a cell is as
+   high as the line of text it covers. */
+window.notes.frost .md-table label {
+  padding: 0 14px 0 0;
+  background-image: linear-gradient(to top, transparent 4px, @border 4px, @border 5px, transparent 5px);
+}
+
+window.notes.frost .md-table label.th {
+  font-weight: 600;
+  color: @text2;
+  background-image: linear-gradient(to top, transparent 4px, alpha(@text2, 0.5) 4px, alpha(@text2, 0.5) 5px,
+    transparent 5px);
+}
+
+window.notes.frost .md-table separator.md-rule {
+  min-height: 0;
+  background: none;
+}

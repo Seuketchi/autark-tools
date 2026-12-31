@@ -31,9 +31,12 @@ fn last_vault_file() -> PathBuf {
     state.join("autark/notes-vault")
 }
 
+/// The folder last opened, there or not: a drive that is not plugged in is said to be missing, not passed over.
 pub fn last_vault() -> Option<PathBuf> {
     let text = std::fs::read_to_string(last_vault_file()).ok()?;
-    Some(PathBuf::from(text.trim())).filter(|path| path.is_dir())
+    Some(text.trim())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 pub fn remember_vault(root: &std::path::Path) {

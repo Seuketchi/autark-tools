@@ -23,33 +23,19 @@ use std::time::{Duration, Instant};
 /// A link is followed, so the file it points at is replaced and the link stays a link (dotfiles kept in a repo stay
 /// there). The new file keeps the old one's permissions, so a private (0600) file stays private.
 pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    write_atomically_as(path, contents, None)
+}
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+/// [`write_atomically`], where a file that isn't there yet (a copy, a deleted file made again) gets the mode `new`.
+pub fn write_atomically_as(path: &Path, contents: &[u8], new: Option<u32>) -> io::Result<()> {
+    use std::io::Write;
+
     let path = &link_target(path);
     let mode = std::fs::metadata(path)
         .ok()
-        .map(|metadata| metadata.permissions().mode() & 0o7777);
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (temporary, mut file) = loop {
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temporary =
-            path.with_file_name(format!(".{name}.{}.{unique}.saving", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => break (temporary, file),
-            // Left by another process with the same id, long ago: take the next number.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
+        .map(|metadata| metadata.permissions().mode() & 0o7777)
+        .or(new);
+    let (temporary, mut file) = temporary_beside(path, mode)?;
     let saved = mode
         .map_or(Ok(()), |mode| {
             ignore_unsupported(file.set_permissions(std::fs::Permissions::from_mode(mode)))
@@ -73,6 +59,36 @@ pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = std::fs::File::open(folder).and_then(|folder| folder.sync_all());
     }
     Ok(())
+}
+
+/// A new file beside `path`, under a name of its own, for what is to become `path` with `mode`. It is never open to
+/// more than the finished file will be: the owner's part of `mode` until that is set, or with no mode to set, what
+/// any new file gets (0666 less the umask).
+fn temporary_beside(path: &Path, mode: Option<u32>) -> io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    loop {
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary =
+            path.with_file_name(format!(".{name}.{}.{unique}.saving", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode.map_or(0o666, |mode| mode & 0o600))
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            // Left by another process with the same id, long ago: take the next number.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Where `path` ends up once its links are followed; `path` itself when it isn't a link. A link to a file that isn't
@@ -1514,6 +1530,37 @@ mod tests {
             .read_exact_at(&mut first, 0)
             .unwrap();
         assert_eq!(first, [1; 4]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_temporary_of_a_write_is_never_open_to_more_than_the_file() {
+        let dir = scratch("temporary-mode");
+        for mode in [0o755, 0o644, 0o600, 0o400] {
+            let (at, file) = temporary_beside(&dir.join("f"), Some(mode)).unwrap();
+            let made = file.metadata().unwrap().mode() & 0o777;
+            assert_eq!(made & !(mode & 0o600), 0, "{made:o} for {mode:o}");
+            std::fs::remove_file(at).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_gets_the_mode_given_and_one_that_is_there_keeps_its_own() {
+        let dir = scratch("new-mode");
+        let mode = |path: &Path| path.metadata().unwrap().mode() & 0o777;
+        for want in [0o600, 0o400, 0o755] {
+            let path = dir.join(format!("{want:o}"));
+            write_atomically_as(&path, b"x", Some(want)).unwrap();
+            assert_eq!(mode(&path), want);
+            write_atomically_as(&path, b"y", Some(0o666)).unwrap();
+            assert_eq!(mode(&path), want);
+            assert_eq!(std::fs::read(&path).unwrap(), b"y");
+        }
+        // With no mode to keep or given: as any new file is made.
+        std::fs::write(dir.join("plain"), "x").unwrap();
+        write_atomically(&dir.join("atomic"), b"x").unwrap();
+        assert_eq!(mode(&dir.join("atomic")), mode(&dir.join("plain")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

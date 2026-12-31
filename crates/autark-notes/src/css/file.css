@@ -1,0 +1,116 @@
+/* A single file opened on its own (`autark-notes <file>`): its header, its text and its find bar, which is otherwise
+   the note's (find.css). Linen: every rule is for a window without `frost`. */
+
+window.notes.file:not(.frost) .toolbar {
+  padding: 10px 12px;
+  border-bottom: 1px solid alpha(@text, 0.08);
+}
+
+window.notes.file:not(.frost) .file-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+window.notes.file:not(.frost) .unsaved-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+  background-color: @accent;
+}
+
+window.notes.file:not(.frost) .toolbar button.save {
+  min-height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background-image: none;
+  background-color: alpha(@text, 0.06);
+  box-shadow: none;
+  color: @text;
+  font-weight: 600;
+}
+
+window.notes.file:not(.frost) .toolbar button.save.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.file:not(.frost) .toolbar button.square {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+
+window.notes.file:not(.frost) textview.code {
+  font-family: "Geist Mono", "JetBrains Mono", monospace;
+  font-size: 13px;
+  padding: 16px 20px;
+  background: none;
+  color: @text;
+}
+
+window.notes.file:not(.frost) .find {
+  padding: 8px 12px;
+  border-bottom: 1px solid alpha(@text, 0.08);
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.file.frost .main,
+window.notes.file.frost scrolledwindow {
+  background-color: @surface;
+}
+
+window.notes.file.frost .file-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.notes.file.frost .unsaved-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+  background-color: @accent;
+}
+
+window.notes.file.frost .toolbar button.save {
+  min-height: 30px;
+  padding: 0 var(--space-3);
+  border: none;
+  border-radius: var(--radius-control);
+  background-image: none;
+  background-color: @control;
+  box-shadow: none;
+  color: @text;
+  font-weight: 600;
+}
+
+window.notes.file.frost .toolbar button.save.suggested-action {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+window.notes.file.frost .toolbar button.square {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+  color: @text;
+}
+
+window.notes.file.frost .toolbar button.square:hover {
+  background-color: @control;
+}
+
+window.notes.file.frost textview.code {
+  padding: var(--space-4) var(--space-5);
+  background: none;
+  font-family: "Geist Mono", "JetBrains Mono", monospace;
+  font-size: 13px;
+  color: @text;
+}
+
+window.notes.file.frost .find {
+  padding: var(--space-2) var(--space-3);
+}

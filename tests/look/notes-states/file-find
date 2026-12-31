@@ -1,0 +1,7 @@
+# shellcheck shell=sh disable=SC2034
+# file-find.png: “notes” looked for, on the second of four, with “papers” to put in its place.
+variant=full
+size=820x640
+open=$HOME/Documents/copy-notes.sh
+steps='key:<ctrl> KEY_F;sleep:0.5;type:notes;sleep:0.5;click:300,111;type:papers;sleep:0.3;click:300,75;key:KEY_ENTER;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='key:<ctrl> KEY_F;sleep:0.5;type:notes;sleep:0.5;click:300,131;type:papers;sleep:0.3;click:300,94;key:KEY_ENTER;sleep:3'

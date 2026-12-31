@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# folders-folder.png: the Garden folder.
+variant=full
+size=1240x760
+steps='click:60,131;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='click:66,106;sleep:3'

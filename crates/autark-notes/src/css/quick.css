@@ -1,0 +1,162 @@
+/* Quick open. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) .switcher {
+  border-radius: var(--radius-window);
+  background-color: alpha(@shadow, 0.3);
+}
+
+window:not(.frost) .switcher .quick-panel {
+  margin-top: 96px;
+  border-radius: 14px;
+  border: 1px solid alpha(@text, 0.10);
+  background-color: @surface;
+  box-shadow: 0 30px 80px alpha(@shadow, 0.22);
+}
+
+window:not(.frost) .switcher .quick-find {
+  padding: 12px;
+}
+
+window:not(.frost) .switcher entry {
+  min-height: 40px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 9px;
+  background-color: alpha(@text, 0.06);
+  box-shadow: none;
+  outline: none;
+  color: @text;
+  font-size: 15px;
+}
+
+window:not(.frost) .quick-find entry image {
+  margin-right: 8px;
+  color: @text2;
+}
+
+window:not(.frost) .switcher button.result {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+}
+
+window:not(.frost) .switcher button.result.selected {
+  background-color: @accent_soft;
+}
+
+window:not(.frost) .switcher .folder-dot {
+  min-width: 10px;
+  min-height: 10px;
+}
+
+window:not(.frost) .quick-panel .folder-name {
+  font-size: 12px;
+  color: @text3;
+}
+
+window:not(.frost) .switcher button.result.selected .folder-name {
+  color: @text2;
+}
+
+window:not(.frost) .switcher .quick-show {
+  border-left: 1px solid alpha(@text, 0.08);
+  border-radius: 0 13px 13px 0;
+  background-color: alpha(@text, 0.03);
+}
+
+window:not(.frost) .switcher .quick-blank {
+  border: 1px solid alpha(@text, 0.10);
+  border-radius: 8px;
+  background-color: @surface;
+  box-shadow: 0 6px 18px alpha(@shadow, 0.16);
+  color: @accent_text;
+}
+
+window:not(.frost) .switcher .quick-does {
+  margin-bottom: 28px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .switcher {
+  border-radius: var(--radius-window);
+  background-color: alpha(@shadow, 0.3);
+}
+
+/* A panel over the sheet, inside the window, where the compositor has nothing to blur: a solid fill */
+window.notes.frost .switcher .quick-panel {
+  margin-top: 96px;
+  border: 1px solid @glass_line;
+  border-radius: var(--radius-panel);
+  background-color: @surface;
+  box-shadow: var(--shadow-panel);
+}
+
+window.notes.frost .switcher .quick-find {
+  padding: var(--space-3);
+}
+
+window.notes.frost .switcher entry {
+  min-height: 40px;
+  font-size: 15px;
+}
+
+window.notes.frost .quick-find entry image {
+  margin-right: var(--space-2);
+  color: @text2;
+}
+
+window.notes.frost .switcher button.result {
+  min-height: 34px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-control);
+  background: none;
+  font-weight: 400;
+}
+
+window.notes.frost .switcher .folder-dot {
+  min-width: 10px;
+  min-height: 10px;
+}
+
+window.notes.frost .quick-panel .folder-name {
+  font-size: 12px;
+  color: @text2;
+}
+
+/* The picked row is filled with the accent, as the current row is in the window's lists. */
+window.notes.frost .switcher button.result.selected {
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}
+
+window.notes.frost .switcher button.result.selected .folder-dot {
+  box-shadow: 0 0 0 1px @on_accent;
+}
+
+window.notes.frost .switcher button.result.selected .folder-name {
+  color: @on_accent;
+  font-weight: 400;
+}
+
+window.notes.frost .switcher .quick-show {
+  border-radius: 0 var(--radius-panel) var(--radius-panel) 0;
+  background-color: @ground;
+}
+
+window.notes.frost .switcher .quick-blank {
+  border: 1px solid @border;
+  border-radius: var(--radius-control);
+  background-color: @card;
+  box-shadow: var(--shadow-panel);
+  color: @accent_text;
+}
+
+window.notes.frost .switcher .quick-does {
+  margin-bottom: 28px;
+  font-size: 12px;
+  font-weight: 500;
+}

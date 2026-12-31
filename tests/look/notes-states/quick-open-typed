@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# quick-open-typed.png: “so” typed: the matches and Create.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;key:<ctrl> KEY_O;sleep:0.5;type:so;sleep:5'

@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# note-no-links.png: Birthdays, which links to nothing and that nothing links to. Opened as note-main opens its note.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Birthdays;sleep:0.3;key:KEY_ENTER;sleep:5'

@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# folders-new-note.png: Garden picked in the sidebar, and a new note made in it.
+variant=full
+size=1240x760
+steps='click:60,131;sleep:2;key:<ctrl> KEY_N;sleep:5'
+[ "${LOOK:-}" != linen ] || steps='click:66,106;sleep:2;key:<ctrl> KEY_N;sleep:5'

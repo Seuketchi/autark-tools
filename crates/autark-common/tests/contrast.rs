@@ -32,11 +32,14 @@ const MARKS: [(&str, &str); 5] = [
 const LEFT_OUT: [(&str, &str); 13] = [
     ("autark-files/src/css/views.css", " .folder-icon"),
     ("autark-files/src/css/sidebar.css", " .glyph"),
-    ("autark-notes/src/notes.css", "button.folder image"),
-    ("autark-notes/src/notes.css", "button.folder:hover image"),
-    ("autark-notes/src/notes.css", "button.note image"),
-    ("autark-notes/src/notes.css", "button.note:hover image"),
-    ("autark-notes/src/notes.css", "button.note.current image"),
+    ("autark-notes/src/css/sidebar.css", "button.folder image"),
+    (
+        "autark-notes/src/css/sidebar.css",
+        "button.folder:hover image",
+    ),
+    ("autark-notes/src/css/list.css", "button.note image"),
+    ("autark-notes/src/css/list.css", "button.note:hover image"),
+    ("autark-notes/src/css/list.css", "button.note.current image"),
     ("autark-notifyd/src/notifyd.css", ".meter"),
     // Headings between the rows: they cannot be selected.
     ("autark-contacts/src/contacts.css", "row:selected .letter"),

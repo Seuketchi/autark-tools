@@ -1,0 +1,97 @@
+/* First run, reading the folder, and a folder that cannot be opened. Linen: every rule is for a window without `frost`. */
+
+/* A picture that is the whole page has the page's own corners. */
+window:not(.frost) .first .picture.filling {
+  border-radius: 8px;
+}
+
+window:not(.frost) .first .first-title {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 38px;
+}
+
+window:not(.frost) .first .first-hint {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+window:not(.frost) .first button.primary,
+window:not(.frost) .first button.first-other {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+/* The second way on: a button of paper. */
+window:not(.frost) .first button.first-other {
+  border: 1px solid @bubble_line;
+  border-radius: 6px;
+  background-image: none;
+  background-color: @card;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+  font-weight: 500;
+}
+
+window:not(.frost) .first progressbar > trough {
+  min-height: 6px;
+  border: none;
+  border-radius: 999px;
+  background-color: @track;
+}
+
+window:not(.frost) .first progressbar > trough > progress {
+  min-height: 6px;
+  border: none;
+  border-radius: 999px;
+  background-color: @accent;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .first .picture.filling {
+  border-radius: var(--radius-sheet);
+}
+
+window.notes.frost .first .first-title {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 38px;
+}
+
+window.notes.frost .first .first-hint {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+window.notes.frost .first button.primary,
+window.notes.frost .first button.first-other {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+window.notes.frost .first button.first-other {
+  border: 1px solid @bubble_line;
+  border-radius: var(--radius-sheet);
+  background-image: none;
+  background-color: @card;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+  font-weight: 500;
+}
+
+window.notes.frost .first progressbar > trough {
+  min-height: 6px;
+  border: none;
+  border-radius: 999px;
+  background-color: @track;
+}
+
+window.notes.frost .first progressbar > trough > progress {
+  min-height: 6px;
+  border: none;
+  border-radius: 999px;
+  background-color: @accent;
+}

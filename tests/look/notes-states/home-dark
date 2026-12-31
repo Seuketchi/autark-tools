@@ -1,0 +1,4 @@
+# shellcheck shell=sh disable=SC2034
+# home-dark.png: home-main by night (`notes.sh home-dark home-dark dark`).
+variant=full
+size=1240x760

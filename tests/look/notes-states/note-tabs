@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# note-tabs.png: three notes in tabs, Kitchen garden showing.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;key:<ctrl> KEY_T;sleep:0.5;type:House jobs;sleep:0.3;key:KEY_ENTER;sleep:2;key:<ctrl> KEY_T;sleep:0.5;type:Camiguin;sleep:0.3;key:KEY_ENTER;sleep:2;key:<ctrl> KEY_PAGEDOWN;sleep:5'

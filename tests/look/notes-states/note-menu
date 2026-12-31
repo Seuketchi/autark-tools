@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# note-menu.png: the "…" menu over the note.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:1085,26;sleep:2'
+[ "${LOOK:-}" != linen ] || steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:948,26;sleep:2'

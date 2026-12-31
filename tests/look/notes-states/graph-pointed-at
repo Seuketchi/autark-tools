@@ -1,0 +1,7 @@
+# shellcheck shell=sh disable=SC2034
+# graph-pointed-at.png: the pointer on House jobs' dot: its links lit, the rest faint, and its card.
+variant=full
+size=1240x760
+steps='click:1196,26;sleep:2;move:472,213;sleep:2'
+# Linen's window buttons are where Frost has the switch.
+[ "${LOOK:-}" != linen ] || steps='click:1071,26;sleep:2;move:472,213;sleep:2'

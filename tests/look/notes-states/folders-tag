@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# folders-tag.png: the notes tagged #garden.
+variant=full
+size=1240x760
+steps='click:51,345;sleep:3'
+[ "${LOOK:-}" != linen ] || steps='click:177,310;sleep:3'

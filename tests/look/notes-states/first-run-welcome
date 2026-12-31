@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# first-run-welcome.png: no folder of notes yet, and nothing says where one is.
+variant=first-run
+size=1240x760
+steps='sleep:2'

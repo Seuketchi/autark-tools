@@ -1,0 +1,130 @@
+/* The search page. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) .search-page .found-count {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window:not(.frost) .search-page .found-under {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window:not(.frost) .search-page button.primary {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+window:not(.frost) .search-page .found {
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @surface;
+}
+
+window:not(.frost) .search-page button.found-row {
+  min-height: 60px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: @text;
+  font-weight: 400;
+}
+
+window:not(.frost) .search-page button.found-row:not(:first-child) {
+  border-top: 1px solid @border;
+}
+
+window:not(.frost) .search-page button.found-row:hover {
+  background-color: alpha(@text, 0.05);
+}
+
+/* The one Enter opens. */
+window:not(.frost) .search-page button.found-row:first-child {
+  background-color: @accent_soft;
+}
+
+window:not(.frost) .search-page button.found-row:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+window:not(.frost) .search-page .found-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+window:not(.frost) .search-page .found-line,
+window:not(.frost) .search-page .found-where,
+window:not(.frost) .search-page .found-when {
+  color: @text2;
+  font-size: 12px;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .search-page .found-count {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window.notes.frost .search-page .found-under {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window.notes.frost .search-page button.primary {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+window.notes.frost .search-page .found {
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @surface;
+}
+
+window.notes.frost .search-page button.found-row {
+  min-height: 60px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: @text;
+  font-weight: 400;
+}
+
+window.notes.frost .search-page button.found-row:not(:first-child) {
+  border-top: 1px solid @border;
+}
+
+window.notes.frost .search-page button.found-row:hover {
+  background-color: alpha(@text, 0.05);
+}
+
+window.notes.frost .search-page button.found-row:first-child {
+  background-color: @accent_soft;
+}
+
+window.notes.frost .search-page button.found-row:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: -2px;
+}
+
+window.notes.frost .search-page .found-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+window.notes.frost .search-page .found-line,
+window.notes.frost .search-page .found-where,
+window.notes.frost .search-page .found-when {
+  color: @text2;
+  font-size: 12px;
+}

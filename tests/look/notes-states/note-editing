@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# note-editing.png: the cursor at the end of the quote's line, which shows its Markdown.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:900,432;sleep:5'

@@ -1820,11 +1820,26 @@ mod style {
             .unwrap_or_else(|| hex.to_owned())
     }
 
-    /// Paints with a `#RRGGBB` token at `alpha`. While light and dark fade into each other, a token of the palette
-    /// is painted as far between its old and new colour as the stylesheets are.
-    pub fn set_source(cr: &gtk::cairo::Context, hex: &str, alpha: f64) {
-        let [r, g, b] = super::rgb(&now(hex));
-        cr.set_source_rgba(r, g, b, alpha);
+    /// Paints with a `#RRGGBB` token at `alpha`, or with one of the see-through `rgba()` tokens at `alpha` of its own.
+    /// While light and dark fade into each other, a `#RRGGBB` token of the palette is painted as far between its old
+    /// and new colour as the stylesheets are.
+    pub fn set_source(cr: &gtk::cairo::Context, token: &str, alpha: f64) {
+        let token = now(token);
+        match token
+            .starts_with("rgba(")
+            .then(|| gtk::gdk::RGBA::parse(token.as_str()))
+        {
+            Some(Ok(colour)) => cr.set_source_rgba(
+                colour.red().into(),
+                colour.green().into(),
+                colour.blue().into(),
+                alpha * f64::from(colour.alpha()),
+            ),
+            _ => {
+                let [r, g, b] = super::rgb(&token);
+                cr.set_source_rgba(r, g, b, alpha);
+            }
+        }
     }
 
     /// Loads `css` for the whole display with the theme's tokens, and keeps it current. This is the shell's way
@@ -3577,6 +3592,25 @@ mod listening {
         assert_eq!(listeners(), before, "both went with it");
         on_change(|_| {});
         assert_eq!(listeners(), before + 1, "a plain listener stays");
+    }
+
+    /// Linen's track is `rgba()`, not `#RRGGBB`: painted as itself, at `alpha` of its own.
+    #[test]
+    fn a_see_through_token_is_painted_as_itself() {
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).unwrap();
+        let cr = gtk::cairo::Context::new(&surface).unwrap();
+        let painted = |token: &str, alpha: f64| {
+            set_source(&cr, token, alpha);
+            let source = gtk::cairo::SolidPattern::try_from(cr.source()).unwrap();
+            let (r, g, b, a) = source.rgba().unwrap();
+            [r * 255.0, g * 255.0, b * 255.0, a].map(|part| (part * 100.0).round() / 100.0)
+        };
+        assert_eq!(
+            painted("rgba(38, 36, 31, 0.12)", 1.0),
+            [38.0, 36.0, 31.0, 0.12]
+        );
+        assert_eq!(painted("rgba(38,36,31,0.5)", 0.5), [38.0, 36.0, 31.0, 0.25]);
+        assert_eq!(painted("#26241f", 0.5), [38.0, 36.0, 31.0, 0.5]);
     }
 
     /// Out of a fade a colour is itself.

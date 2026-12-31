@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2034
+# quick-open-create.png: a name no note has: Create and the blank sheet.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;key:<ctrl> KEY_O;sleep:0.5;type:Sundial;sleep:5'

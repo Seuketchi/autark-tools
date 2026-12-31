@@ -4,7 +4,9 @@
 //! `autark-notes [folder]` opens that folder; otherwise `vault` from notes.toml, the last vault
 //! opened, or `~/Notes`. `autark-notes <file>` opens one plain-text file on its own, with no vault.
 
+mod colours;
 mod config;
+mod dialog;
 mod editor;
 mod file;
 mod graph;
@@ -12,6 +14,7 @@ mod markdown;
 #[cfg(test)]
 #[path = "../../autark-common/testing/pane_check.rs"]
 mod pane_check;
+mod paper;
 mod save;
 mod state;
 mod switcher;
@@ -25,6 +28,36 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
+/// The app's style sheets: `(file, its text)`, and all of them as one sheet.
+macro_rules! sheets {
+    ($($path:literal),+) => {
+        #[cfg(test)]
+        const SHEETS: &[(&str, &str)] = &[$(($path, include_str!($path))),+];
+        const CSS: &str = concat!($(include_str!($path)),+);
+    };
+}
+// file.css comes first: where the one pane's rules weigh the same as its own, the pane's win.
+sheets!(
+    "css/file.css",
+    "css/shell.css",
+    "css/sidebar.css",
+    "css/list.css",
+    "css/editor.css",
+    "css/linking.css",
+    "css/foot.css",
+    "css/tabs.css",
+    "css/find.css",
+    "css/cards.css",
+    "css/paper.css",
+    "css/map.css",
+    "css/graph.css",
+    "css/home.css",
+    "css/folder.css",
+    "css/search.css",
+    "css/quick.css",
+    "css/first.css"
+);
+
 fn main() -> glib::ExitCode {
     // Every `autark-notes …` comes here, to the copy already running if there is one, so the file it names is the
     // one you get, whatever was opened first.
@@ -33,7 +66,7 @@ fn main() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     app.connect_startup(|_| load_css());
-    let notes: RefCell<Option<Rc<window::Notes>>> = RefCell::default();
+    let notes = Kept::default();
     let files: RefCell<Vec<(PathBuf, glib::WeakRef<gtk::ApplicationWindow>)>> = RefCell::default();
     app.connect_command_line(move |app, line| {
         let arg = line
@@ -50,27 +83,35 @@ fn main() -> glib::ExitCode {
                     window.present();
                 }
             }
-            Target::Vault(folder) => {
-                if let Some(notes) = &*notes.borrow() {
-                    if let Some(folder) = folder.filter(|folder| *folder != notes.root()) {
-                        notes.set_vault(&folder);
-                    }
-                    notes.window.present();
-                    return glib::ExitCode::SUCCESS;
-                }
-                let root = vault_root(folder);
-                if let Err(err) = std::fs::create_dir_all(&root) {
-                    eprintln!("notes: {}: {err}", root.display());
-                }
-                config::remember_vault(&root);
-                let window = window::Notes::new(app, &root);
-                window.window.present();
-                notes.replace(Some(window));
-            }
+            Target::Vault(folder) => show_vault(app, &notes, folder),
         }
         glib::ExitCode::SUCCESS
     });
     app.run()
+}
+
+/// The Notes window while there is one.
+type Kept = Rc<RefCell<Option<Rc<window::Notes>>>>;
+
+/// Brings up the Notes window, on `folder` if one is named.
+fn show_vault(app: &gtk::Application, kept: &Kept, folder: Option<PathBuf>) {
+    let open = kept.borrow().clone();
+    if let Some(notes) = open {
+        if let Some(folder) = folder {
+            notes.open_named(&folder);
+        }
+        notes.window.present();
+        return;
+    }
+    let notes = window::open::open(app, folder);
+    // A closed window is gone for good: the next time, Notes is opened afresh.
+    let forget = kept.clone();
+    // Not `destroy`, which waits for the last reference, and one of them is in `kept`.
+    notes.window.connect_unrealize(move |_| {
+        forget.take();
+    });
+    notes.window.present();
+    kept.replace(Some(notes));
 }
 
 /// What a command line asks for.
@@ -109,17 +150,8 @@ fn open_window<W, L>(
         .and_then(|(_, window)| live(window))
 }
 
-fn vault_root(arg: Option<PathBuf>) -> PathBuf {
-    let config: config::Notes = autark_common::config::load("notes");
-    let root = arg
-        .or_else(|| config.vault.as_deref().map(config::expand))
-        .or_else(config::last_vault)
-        .unwrap_or_else(|| config::home().join("Notes"));
-    std::path::absolute(&root).unwrap_or(root)
-}
-
 fn load_css() {
-    autark_common::app::install(include_str!("notes.css"));
+    autark_common::app::install(CSS);
 }
 
 #[cfg(test)]
@@ -178,6 +210,47 @@ mod tests {
         assert_eq!(open_window(&mut open, |w| *w, Path::new("/n/c.txt")), None);
     }
 
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn notes_closed_while_a_file_window_is_up_opens_afresh() {
+        let app = gtk::Application::new(None::<&str>, Default::default());
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let root = std::env::temp_dir().join(format!("autark-notes-again-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let settle = || while glib::MainContext::default().iteration(false) {};
+        let kept = Kept::default();
+        show_vault(&app, &kept, Some(root.clone()));
+        let first = kept.borrow().as_ref().expect("Notes").window.clone();
+        settle();
+        first.close();
+        settle();
+        assert!(kept.borrow().is_none(), "the closed Notes is still kept");
+        show_vault(&app, &kept, None);
+        settle();
+        let second = kept.borrow().as_ref().expect("Notes").window.clone();
+        assert_ne!(first, second, "the closed window was shown again");
+        assert!(second.is_visible());
+        // The application holds it, so closing a file's window does not quit from under it.
+        assert!(app.windows().contains(second.upcast_ref()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_note_is_filled_with_the_accent_in_linen() {
+        let (_, css) = SHEETS
+            .iter()
+            .find(|(file, _)| *file == "css/home.css")
+            .expect("Home's sheet");
+        let linen = css.split("/* Frost:").next().unwrap();
+        let rule = linen
+            .split_once("window:not(.frost) .home-page button.open-lit {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .expect("a rule for Open note")
+            .0;
+        assert!(rule.contains("background-color: @accent;"), "{rule}");
+        assert!(rule.contains("color: @on_accent;"), "{rule}");
+    }
+
     /// The selectors of every rule in `css`, comments dropped.
     fn selectors(css: &str) -> Vec<String> {
         let mut plain = String::new();
@@ -199,19 +272,24 @@ mod tests {
 
     #[test]
     fn linen_rules_stay_out_of_frost_and_frost_rules_out_of_linen() {
-        let css = include_str!("notes.css");
-        let at = css.find("/* Frost:").expect("a Frost section");
-        let (linen, frost) = css.split_at(at);
-        for selector in selectors(linen) {
-            assert!(selector.contains(":not(.frost)"), "{selector}");
+        let mut in_frost = 0;
+        for (file, css) in SHEETS {
+            let at = css
+                .find("/* Frost:")
+                .unwrap_or_else(|| panic!("{file}: a Frost section"));
+            let (linen, frost) = css.split_at(at);
+            for selector in selectors(linen) {
+                assert!(selector.contains(":not(.frost)"), "{file}: {selector}");
+            }
+            let frost = selectors(frost);
+            in_frost += frost.len();
+            for selector in frost {
+                assert!(
+                    selector.starts_with("window.notes.") && selector.contains(".frost"),
+                    "{file}: {selector}"
+                );
+            }
         }
-        let frost = selectors(frost);
-        assert!(frost.len() > 20);
-        for selector in frost {
-            assert!(
-                selector.starts_with("window.notes.") && selector.contains(".frost"),
-                "{selector}"
-            );
-        }
+        assert!(in_frost > 20);
     }
 }

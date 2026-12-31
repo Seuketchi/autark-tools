@@ -1,0 +1,122 @@
+/* The folder, tag and empty pages. Linen: every rule is for a window without `frost`. */
+
+/* The places the cards stand in add nothing round them. */
+window:not(.frost) .folder-page flowboxchild {
+  padding: 0;
+  border-radius: 8px;
+  background: none;
+}
+
+window:not(.frost) .folder-page .folder-name {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window:not(.frost) .folder-page .folder-count {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window:not(.frost) .blank-sheet {
+  border: 1px solid @bubble_line;
+  border-radius: 8px;
+  background-color: @card;
+  box-shadow: 0 10px 24px alpha(@shadow, 0.24);
+  color: @accent_text;
+}
+
+window:not(.frost) .empty-page .no-notes {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+/* The empty vault says it larger. */
+window:not(.frost) .empty-page .whole-vault .no-notes {
+  font-size: 30px;
+  line-height: 38px;
+}
+
+window:not(.frost) .empty-page .no-notes-hint {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+window:not(.frost) .empty-page button.primary,
+window:not(.frost) .empty-page button.other-folder {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+/* The second way on: a button of paper. */
+window:not(.frost) .empty-page button.other-folder {
+  border: 1px solid @bubble_line;
+  border-radius: 6px;
+  background-image: none;
+  background-color: @card;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+  font-weight: 500;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .folder-page flowboxchild {
+  padding: 0;
+  border-radius: var(--radius-sheet);
+  background: none;
+}
+
+window.notes.frost .folder-page .folder-name {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window.notes.frost .folder-page .folder-count {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window.notes.frost .blank-sheet {
+  border: 1px solid @bubble_line;
+  border-radius: var(--radius-sheet);
+  background-color: @card;
+  box-shadow: 0 10px 24px alpha(@shadow, 0.24);
+  color: @accent_text;
+}
+
+window.notes.frost .empty-page .no-notes {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 26px;
+}
+
+window.notes.frost .empty-page .whole-vault .no-notes {
+  font-size: 30px;
+  line-height: 38px;
+}
+
+window.notes.frost .empty-page .no-notes-hint {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+window.notes.frost .empty-page button.primary,
+window.notes.frost .empty-page button.other-folder {
+  min-height: 30px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+
+window.notes.frost .empty-page button.other-folder {
+  border: 1px solid @bubble_line;
+  border-radius: var(--radius-sheet);
+  background-image: none;
+  background-color: @card;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+  font-weight: 500;
+}

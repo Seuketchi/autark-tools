@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# note-half-screen.png: the note in half a screen.
+variant=full
+size=960x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;sleep:3'

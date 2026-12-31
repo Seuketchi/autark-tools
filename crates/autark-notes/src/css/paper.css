@@ -1,0 +1,209 @@
+/* Notes drawn as paper. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) button.paper {
+  padding: 0;
+  border: 1px solid @border;
+  border-radius: 8px;
+  background-image: none;
+  background-color: @card;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+  font-weight: 400;
+}
+
+window:not(.frost) button.paper:hover {
+  border-color: @accent;
+  box-shadow: 0 0 0 1px @accent, 0 10px 24px alpha(@shadow, 0.24);
+}
+
+window:not(.frost) popover.peek > contents {
+  padding: 0;
+  border: 2px solid @accent;
+  border-radius: 8px;
+  background-color: @card;
+  box-shadow: 0 10px 24px alpha(@shadow, 0.24);
+  color: @text;
+}
+
+window:not(.frost) .paper-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+window:not(.frost) .paper-words {
+  color: @text2;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window:not(.frost) .paper-struck {
+  text-decoration: line-through;
+}
+
+window:not(.frost) .paper-tiny {
+  color: @text2;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+window:not(.frost) .paper-figure {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window:not(.frost) .paper-pin {
+  color: @accent_text;
+  -gtk-icon-size: 14px;
+}
+
+window:not(.frost) .paper-tick {
+  min-width: 12px;
+  min-height: 12px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px @text2;
+}
+
+window:not(.frost) .paper-tick.paper-done {
+  background-color: @accent;
+  box-shadow: none;
+}
+
+window:not(.frost) .paper-bullet {
+  min-width: 4px;
+  min-height: 4px;
+  margin: 0 4px;
+  border-radius: 999px;
+  background-color: @accent;
+}
+
+window:not(.frost) .folder-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+}
+
+window:not(.frost) .folder-dot.dot-green {
+  background-color: @dot_green;
+}
+
+window:not(.frost) .folder-dot.dot-orange {
+  background-color: @dot_orange;
+}
+
+window:not(.frost) .folder-dot.dot-purple {
+  background-color: @dot_purple;
+}
+
+window:not(.frost) .folder-dot.dot-blue {
+  background-color: @dot_blue;
+}
+
+window:not(.frost) .folder-dot.dot-gray {
+  background-color: @dot_gray;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost button.paper {
+  padding: 0;
+  border: 1px solid @border;
+  border-radius: var(--radius-sheet);
+  background-image: none;
+  background-color: @card;
+  box-shadow: 0 2px 6px alpha(@shadow, 0.16);
+  color: @text;
+  font-weight: 400;
+}
+
+window.notes.frost button.paper:hover {
+  border-color: @accent;
+  box-shadow: 0 0 0 1px @accent, 0 10px 24px alpha(@shadow, 0.24);
+}
+
+window.notes.frost popover.peek > contents {
+  padding: 0;
+  border: 2px solid @accent;
+  border-radius: var(--radius-sheet);
+  background-color: @card;
+  box-shadow: 0 10px 24px alpha(@shadow, 0.24);
+  color: @text;
+}
+
+window.notes.frost .paper-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+window.notes.frost .paper-words {
+  color: @text2;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+window.notes.frost .paper-struck {
+  text-decoration: line-through;
+}
+
+window.notes.frost .paper-tiny {
+  color: @text2;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+window.notes.frost .paper-figure {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.notes.frost .paper-pin {
+  color: @accent_text;
+  -gtk-icon-size: 14px;
+}
+
+window.notes.frost .paper-tick {
+  min-width: 12px;
+  min-height: 12px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px @text2;
+}
+
+window.notes.frost .paper-tick.paper-done {
+  background-color: @accent;
+  box-shadow: none;
+}
+
+window.notes.frost .paper-bullet {
+  min-width: 4px;
+  min-height: 4px;
+  margin: 0 4px;
+  border-radius: 999px;
+  background-color: @accent;
+}
+
+window.notes.frost .folder-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+}
+
+window.notes.frost .folder-dot.dot-green {
+  background-color: @dot_green;
+}
+
+window.notes.frost .folder-dot.dot-orange {
+  background-color: @dot_orange;
+}
+
+window.notes.frost .folder-dot.dot-purple {
+  background-color: @dot_purple;
+}
+
+window.notes.frost .folder-dot.dot-blue {
+  background-color: @dot_blue;
+}
+
+window.notes.frost .folder-dot.dot-gray {
+  background-color: @dot_gray;
+}

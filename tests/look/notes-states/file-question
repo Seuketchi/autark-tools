@@ -1,0 +1,6 @@
+# shellcheck shell=sh disable=SC2034
+# file-question.png: the window closed by its red light with the text not saved.
+variant=full
+size=820x640
+open=$HOME/Documents/copy-notes.sh
+steps='click:600,320;type:x;key:KEY_BACKSPACE;click:26,26;sleep:3'

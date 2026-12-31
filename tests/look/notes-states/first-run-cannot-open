@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# first-run-cannot-open.png: notes.toml names a folder that is not there.
+variant=missing
+size=1240x760
+steps='sleep:2'

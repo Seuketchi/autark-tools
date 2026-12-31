@@ -1,0 +1,5 @@
+# shellcheck shell=sh disable=SC2016,SC2034
+# saving-changed-outside.png: another program writes the note before what was typed is saved.
+variant=full
+size=1240x760
+steps='key:<ctrl> KEY_O;sleep:0.5;type:Kitchen garden;sleep:0.3;key:KEY_ENTER;sleep:2;click:900,125;type:x;outside:Garden/Kitchen garden.md;sleep:3'

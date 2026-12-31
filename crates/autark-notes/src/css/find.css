@@ -1,0 +1,72 @@
+/* Find and replace. Linen: every rule is for a window without `frost`. */
+
+window:not(.frost) .find {
+  padding: 10px 44px;
+  border-bottom: 1px solid alpha(@text, 0.08);
+  background-color: @raised;
+}
+
+window:not(.frost) .find entry {
+  min-height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px;
+  background-color: alpha(@text, 0.06);
+  box-shadow: none;
+  outline: none;
+  color: @text;
+}
+
+window:not(.frost) .find button {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+}
+
+window:not(.frost) .find button:hover {
+  background-color: alpha(@text, 0.06);
+}
+
+window:not(.frost) .find .count {
+  font-size: 12px;
+  color: @text3;
+  margin: 0 6px;
+}
+
+/* Frost: rules start `window.notes.` and use tokens and var() only. */
+
+window.notes.frost .find {
+  padding: var(--space-2) var(--space-4);
+  background-color: @raised;
+}
+
+window.notes.frost .find entry {
+  min-height: 30px;
+  border-radius: var(--radius-control);
+}
+
+window.notes.frost .find button.filled {
+  min-height: 30px;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-control);
+  background-color: @control;
+  font-weight: 400;
+}
+
+window.notes.frost .find button.square {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  background: none;
+}
+
+window.notes.frost .find button.square:hover {
+  background-color: @control;
+}
+
+window.notes.frost .find .count {
+  min-width: 56px;
+  font-size: 12px;
+  color: @text2;
+}

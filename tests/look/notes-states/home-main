@@ -1,0 +1,4 @@
+# shellcheck shell=sh disable=SC2034
+# home-main.png: the window as it opens, with the sample notes. Home, with the last note written lit.
+variant=full
+size=1240x760
