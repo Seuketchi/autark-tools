@@ -31,6 +31,8 @@ const TASK_WORDS: i32 = 26;
 const COLUMNS: (i32, i32) = (64, 120);
 /// Room at the ends of a line for the pill of a link there.
 const EDGE: i32 = 2;
+/// The most frames a scroll to the cursor follows it while the note is laid out: four seconds at 60 Hz.
+const REVEAL_FRAMES: i32 = 240;
 /// From a quote's bar to its words.
 const QUOTE_INDENT: i32 = 15;
 /// How small the source under a check box is set.
@@ -577,14 +579,17 @@ impl Editor {
     }
 
     /// Scrolls the note until the cursor is in sight. The text is not what scrolls (the title goes with it), so GTK's
-    /// own ways of doing this move nothing. It is done once what was typed or revealed has been laid out: from the
-    /// second frame on, as soon as the page is as tall as the cursor is low.
+    /// own ways of doing this move nothing. It is done once what was typed or revealed has been laid out, from the
+    /// second frame on. In a very long note just opened the lines above are measured over many frames, moving the
+    /// cursor down as they are: it is followed until it is where it was the frame before and the page is as tall as it
+    /// is low, or for [`REVEAL_FRAMES`].
     fn reveal_cursor(&self) {
         if self.revealing.replace(true) {
             return;
         }
         let weak = self.this.borrow().clone();
         let frames = Cell::new(0);
+        let last = Cell::new(None);
         self.view.add_tick_callback(move |view, _| {
             let frame = frames.replace(frames.get() + 1);
             if frame == 0 {
@@ -602,11 +607,12 @@ impl Editor {
                 let scrolled = editor.widget.vadjustment();
                 let top = scrolled.value() + f64::from(point.y());
                 let bottom = top + f64::from(at.height());
-                if bottom > scrolled.upper() && frame < 10 {
-                    return glib::ControlFlow::Continue;
-                }
+                let still = last.replace(Some(top)) == Some(top);
                 // A little of the lines around it too.
                 scrolled.clamp_page(top - 8.0, bottom + 8.0);
+                if (!still || bottom > scrolled.upper()) && frame < REVEAL_FRAMES {
+                    return glib::ControlFlow::Continue;
+                }
             }
             editor.revealing.set(false);
             glib::ControlFlow::Break
@@ -1950,6 +1956,23 @@ mod widgets {
         assert_eq!(editor.find("needle"), 1);
         editor.select_match(0);
         settle();
+        assert!(cursor_on_screen(&editor), "the match found");
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_match_far_down_a_very_long_note_just_opened_is_brought_into_sight() {
+        let (editor, window) = shown("");
+        let part = "## A heading\n\nA line of the note, long enough to go on to a second one in a window as narrow as this, and \
+            then some more words.\n";
+        editor.load("N", &(part.repeat(3000) + "needle"));
+        // At once, before the lines above the match have been measured.
+        assert_eq!(editor.find("needle"), 1);
+        editor.select_match(0);
+        for _ in 0..12 {
+            settle();
+        }
         assert!(cursor_on_screen(&editor), "the match found");
         window.destroy();
     }

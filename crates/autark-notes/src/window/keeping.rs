@@ -24,6 +24,8 @@ pub(super) struct State {
     reading: Cell<bool>,
     /// Something changed after that read began: it is read once more.
     again: Cell<bool>,
+    /// The copy of another program's version that a save which then failed has made.
+    theirs: save::Made,
 }
 
 /// Which notes are held and when each was written: a read begun before this changed is old news.
@@ -288,7 +290,10 @@ impl Notes {
         // With the whole folder gone, nothing is made in its place.
         let there = root.is_dir();
         let saved = if there {
-            save::save(&full, &text, &last_read, &self.mode, || theirs_full.clone())
+            let made = &self.keeping.theirs;
+            save::save(&full, &text, &last_read, &self.mode, made, || {
+                theirs_full.clone()
+            })
         } else {
             Err(std::io::ErrorKind::NotFound.into())
         };
@@ -337,9 +342,14 @@ impl Notes {
             note.modified = SystemTime::now();
         }
         if let Some(kept) = kept {
+            // An earlier try's copy, when that one made it, and it may have been listed since.
+            let theirs = kept
+                .strip_prefix(&root)
+                .map_or(theirs, |kept| kept.to_string_lossy().into_owned());
             // What isn't text is kept as a file, but is no note to list or open.
             let outside = read_text(&kept).ok();
-            if let Some(outside) = &outside {
+            let listed = self.vault.borrow().get(&theirs).is_some();
+            if let Some(outside) = outside.as_ref().filter(|_| !listed) {
                 self.add_note(&theirs, outside);
             }
             let name = theirs
@@ -500,10 +510,14 @@ impl Notes {
                     return;
                 }
                 // No new name, of the note or of a folder, that a link to it would end inside.
-                let problem = path
-                    .trim_end_matches(".md")
-                    .split('/')
-                    .find_map(|part| title_problem(part, false));
+                let mut parts = path.trim_end_matches(".md").rsplit('/');
+                let name = parts.next().unwrap_or_default();
+                // A folder's last “]” has a “/” after it, not the link's end.
+                let problem = title_problem(name, false).or_else(|| {
+                    parts.find_map(|folder| {
+                        title_problem(folder.strip_suffix(']').unwrap_or(folder), false)
+                    })
+                });
                 if let Some(problem) = problem {
                     self.not_made(&path, &sentence(problem));
                     return;
@@ -603,20 +617,35 @@ impl Notes {
         // Which links go to it is told while it still has its old name. One note at a time is read as it is on disk now,
         // relinked and written: another program may have written in it since the folder was read, or since the note
         // before it was done.
+        // Those whose links could not be updated.
+        let mut left = Vec::new();
         let relinked: Vec<(String, String)> = {
             let vault = self.vault.borrow();
             let mut done = Vec::new();
-            for note in vault.backlinks(&old_path) {
-                let full = vault.full_path(&note.path);
-                let Ok(on_disk) = read_text(&full) else {
-                    continue;
+            let others = vault.backlinks(&old_path).into_iter();
+            let others = others.map(|note| (note, vault.full_path(&note.path)));
+            // The note's links to itself too, in its file under the new name.
+            let own = vault.get(&old_path).map(|note| (note, new_full.clone()));
+            for (note, full) in others.chain(own) {
+                let written = match read_text(&full) {
+                    Ok(on_disk) => match vault.relink(&on_disk, &old_path, title) {
+                        Some(text) => {
+                            write(&full, &text).map(|()| done.push((note.path.clone(), text)))
+                        }
+                        None => Ok(()),
+                    },
+                    // Gone since the folder was read, and its links with it.
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
                 };
-                let Some(text) = vault.relink(&on_disk, &old_path, title) else {
-                    continue;
-                };
-                match write(&full, &text) {
-                    Ok(()) => done.push((note.path.clone(), text)),
-                    Err(err) => eprintln!("notes: updating links in {}: {err}", note.path),
+                if let Err(err) = written {
+                    eprintln!("notes: updating links in {}: {err}", note.path);
+                    let name = if note.path == old_path {
+                        title
+                    } else {
+                        &note.title
+                    };
+                    left.push(format!("“{name}”"));
                 }
             }
             done
@@ -627,7 +656,13 @@ impl Notes {
                 note.path = new_path.clone();
                 note.title = title.to_owned();
             }
-            for (path, text) in relinked {
+            for (mut path, text) in relinked {
+                // The note's own: what is on screen is brought up to its file, or the next save would undo it.
+                if path == old_path {
+                    self.editor.reload(&text);
+                    self.last_read.replace(text.clone());
+                    path = new_path.clone();
+                }
                 if let Some(note) = vault.get_mut(&path) {
                     note.set_text(text);
                 }
@@ -663,6 +698,18 @@ impl Notes {
         self.refresh_sidebar();
         self.refresh_list();
         self.refresh_backlinks();
+        if !left.is_empty() {
+            let title = format!("Couldn’t update the links to “{title}”");
+            // A card can't hold hundreds of names.
+            let more = left.len().saturating_sub(5);
+            left.truncate(5);
+            let mut names = left.join(", ");
+            if more > 0 {
+                names = format!("{names} and {more} more");
+            }
+            let body = format!("They still say “{old_title}” in {names}.");
+            self.show_notice(Tone::Warning, &title, &body, None, true);
+        }
     }
 
     /// Says why the note keeps its name.
@@ -911,8 +958,10 @@ fn title_problem(title: &str, taken: bool) -> Option<&'static str> {
         Some("a note needs a name")
     } else if title.contains('/') {
         Some("a name can't have “/” in it")
-    } else if title.contains(['#', '|']) || title.contains("]]") {
-        Some("a name can't have “#”, “|” or “]]” in it, which would break links to it")
+    } else if title.contains(['#', '|']) || title.contains("]]") || title.ends_with(']') {
+        Some(
+            "a name can't have “#”, “|” or “]]” in it or end in “]”, which would break links to it",
+        )
     } else if title.starts_with('.') {
         Some("a name starting with “.” would hide the note")
     } else if taken {
@@ -935,14 +984,17 @@ mod tests {
             Some("a name can't have “/” in it")
         );
         assert!(title_problem(".hidden", false).is_some());
-        // Marks a link ends at.
-        for title in ["C#", "a|b", "x]]"] {
+        // Marks a link ends at. A last “]” runs into the link's own.
+        for title in ["C#", "a|b", "x]]", "Plan [draft]"] {
             assert_eq!(
                 title_problem(title, false),
-                Some("a name can't have “#”, “|” or “]]” in it, which would break links to it"),
+                Some(
+                    "a name can't have “#”, “|” or “]]” in it or end in “]”, which would break links to it"
+                ),
                 "{title}"
             );
         }
+        assert_eq!(title_problem("[draft] Plan", false), None);
         assert_eq!(
             title_problem("Plan", true),
             Some("another note already has that name")
@@ -1421,6 +1473,125 @@ mod widgets {
         std::fs::write(root.join("A.md"), "see [[B]] and what sync added").unwrap();
         notes.rename("C");
         assert_eq!(read(root.join("A.md")), "see [[C]] and what sync added");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn links_a_rename_could_not_update_are_said_on_a_card() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = app();
+        let root = vault(
+            "relink-shut",
+            &[
+                ("Shut/A.md", "see [[B]]"),
+                ("Shut/C.md", "[[B|too]]"),
+                ("Free.md", "[[B]]"),
+                ("B.md", "b"),
+            ],
+        );
+        let notes = notes(&app, &root);
+        notes.open("B.md");
+        let shut = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join("Shut"), mode).unwrap();
+        };
+        shut(0o500);
+        notes.rename("New");
+        shut(0o700);
+        assert_eq!(read(root.join("Free.md")), "[[New]]");
+        assert_eq!(read(root.join("Shut/A.md")), "see [[B]]");
+        let said = notes.cards.said();
+        assert!(
+            said.starts_with("Couldn’t update the links to “New”"),
+            "{said}"
+        );
+        assert!(said.contains("still say “B” in “A”, “C”."), "{said}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_renamed_notes_links_to_itself_follow_it() {
+        let app = app();
+        let root = vault(
+            "relink-own",
+            &[("Plan.md", "see [[Plan#Top]] and [[Plan|me]]")],
+        );
+        let notes = notes(&app, &root);
+        notes.open("Plan.md");
+        notes.editor.title.set_text("Budget");
+        notes.commit_title();
+        let renamed = "see [[Budget#Top]] and [[Budget|me]]";
+        assert_eq!(read(root.join("Budget.md")), renamed);
+        assert_eq!(notes.editor.text(), renamed);
+        // What is typed next is saved over the new links, with nothing taken for another program's change.
+        typed(&notes, " and more");
+        assert!(notes.save());
+        assert_eq!(read(root.join("Budget.md")), format!("{renamed} and more"));
+        assert_eq!(
+            std::fs::read_dir(&root)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "md")
+                })
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn a_folder_ending_in_a_bracket_still_takes_new_notes() {
+        let app = app();
+        let root = vault("bracket-folder", &[("Old [2025]/A.md", "a")]);
+        let notes = notes(&app, &root);
+        notes.follow("Old [2025]/New", false);
+        assert!(
+            root.join("Old [2025]/New.md").exists(),
+            "{}",
+            notes.cards.said()
+        );
+        // With the “/” after it, “x]]” still ends a link.
+        notes.follow("x]]/New", false);
+        assert!(!root.join("x]]").exists(), "made a folder a link ends in");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a Wayland display"]
+    fn the_card_names_the_first_five_notes_and_counts_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let app = app();
+        let linking: Vec<String> = ('A'..='H').map(|n| format!("Shut/{n}.md")).collect();
+        let mut files: Vec<(&str, &str)> = linking
+            .iter()
+            .map(|path| (path.as_str(), "[[Old]]"))
+            .collect();
+        files.push(("Old.md", "old"));
+        let root = vault("relink-many", &files);
+        let notes = notes(&app, &root);
+        notes.open("Old.md");
+        let shut = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join("Shut"), mode).unwrap();
+        };
+        shut(0o500);
+        notes.rename("New");
+        shut(0o700);
+        let said = notes.cards.said();
+        assert!(
+            said.contains("in “A”, “B”, “C”, “D”, “E” and 3 more."),
+            "{said}"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

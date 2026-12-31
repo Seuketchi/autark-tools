@@ -2,7 +2,7 @@
 //! as a copy before ours is written, and text that can't be written at all (a full disk, a folder moved away) is kept
 //! as a recovery copy.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 
 use autark_common::files::write_atomically_as;
 
+/// The last copy made of another program's version and not yet told of: the file it is of, and where it is. A save that
+/// fails after making it leaves it for the next try, which makes no second copy of the same bytes.
+pub type Made = RefCell<Option<(PathBuf, PathBuf)>>;
+
 /// Writes `text` to `path`. `last_read` is what the file held when we last read or wrote it: if it
 /// now holds something else, and not `text` either, another program changed it, and that version is written to
 /// `theirs` first. Returns where their version went, if it had to be kept. Nothing of ours is written if their
-/// version couldn't be kept.
+/// version couldn't be kept. A copy an earlier try made of the same version, noted in `made`, is that place.
 ///
 /// `mode` is the permissions the file was last seen with, brought up to date here. Their copy gets them, and so does a
 /// file that has been deleted and is made again.
@@ -22,14 +26,28 @@ pub fn save(
     text: &str,
     last_read: &str,
     mode: &Cell<u32>,
+    made: &Made,
     theirs: impl FnOnce() -> PathBuf,
 ) -> io::Result<Option<PathBuf>> {
     mode.set(mode_of(path, mode.get()));
     let kept = match std::fs::read(path) {
         Ok(on_disk) if on_disk != last_read.as_bytes() && on_disk != text.as_bytes() => {
-            let at = theirs();
-            write_atomically_as(&at, &on_disk, Some(mode.get() & 0o777))?;
-            Some(at)
+            let already = made
+                .borrow()
+                .as_ref()
+                .filter(|(of, at)| {
+                    of == path && std::fs::read(at).is_ok_and(|copy| copy == on_disk)
+                })
+                .map(|(_, at)| at.clone());
+            Some(match already {
+                Some(at) => at,
+                None => {
+                    let at = theirs();
+                    write_atomically_as(&at, &on_disk, Some(mode.get() & 0o777))?;
+                    made.replace(Some((path.to_owned(), at.clone())));
+                    at
+                }
+            })
         }
         Ok(_) => None,
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -37,6 +55,7 @@ pub fn save(
         Err(err) => return Err(err),
     };
     write_atomically_as(path, text.as_bytes(), Some(mode.get()))?;
+    made.replace(None);
     Ok(kept)
 }
 
@@ -127,7 +146,10 @@ mod tests {
             set_mode(&note, want);
             let seen = Cell::new(0o644);
             let theirs = dir.join(format!("{want:o} theirs.md"));
-            save(&note, "typed", "old", &seen, || theirs.clone()).unwrap();
+            save(&note, "typed", "old", &seen, &Made::default(), || {
+                theirs.clone()
+            })
+            .unwrap();
             assert_eq!((mode(&note), mode(&theirs), seen.get()), (want, want, want));
             let copy = keep(&recovery, "Plan.md", "typed", None, want).unwrap();
             assert_eq!(mode(&copy), want);
@@ -149,7 +171,15 @@ mod tests {
     fn a_deleted_file_is_made_again_as_private_as_it_was() {
         let dir = temp("again");
         let note = dir.join("Plan.md");
-        save(&note, "typed", "as read", &known(), || unreachable!()).unwrap();
+        save(
+            &note,
+            "typed",
+            "as read",
+            &known(),
+            &Made::default(),
+            || unreachable!(),
+        )
+        .unwrap();
         assert_eq!(mode(&note), 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -160,9 +190,14 @@ mod tests {
         let note = dir.join("Plan.md");
         std::fs::write(&note, "from git").unwrap();
         let theirs = dir.join("Plan (changed outside).md");
-        let kept = save(&note, "typed here", "as we read it", &known(), || {
-            theirs.clone()
-        })
+        let kept = save(
+            &note,
+            "typed here",
+            "as we read it",
+            &known(),
+            &Made::default(),
+            || theirs.clone(),
+        )
         .unwrap();
         assert_eq!(kept.as_deref(), Some(theirs.as_path()));
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "from git");
@@ -175,13 +210,29 @@ mod tests {
         let dir = temp("same");
         let note = dir.join("Plan.md");
         std::fs::write(&note, "as we read it").unwrap();
-        let kept = save(&note, "typed", "as we read it", &known(), || unreachable!()).unwrap();
+        let kept = save(
+            &note,
+            "typed",
+            "as we read it",
+            &known(),
+            &Made::default(),
+            || unreachable!(),
+        )
+        .unwrap();
         assert_eq!(kept, None);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "typed");
         // Gone outside: written again, nothing to keep.
         std::fs::remove_file(&note).unwrap();
         assert_eq!(
-            save(&note, "again", "typed", &known(), || unreachable!()).unwrap(),
+            save(
+                &note,
+                "again",
+                "typed",
+                &known(),
+                &Made::default(),
+                || unreachable!()
+            )
+            .unwrap(),
             None
         );
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "again");
@@ -194,7 +245,12 @@ mod tests {
         let note = dir.join("Plan.md");
         std::fs::write(&note, "from sync").unwrap();
         let nowhere = dir.join("gone/Plan (changed outside).md");
-        assert!(save(&note, "typed", "old", &known(), || nowhere).is_err());
+        assert!(
+            save(&note, "typed", "old", &known(), &Made::default(), || {
+                nowhere
+            })
+            .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "from sync");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -207,7 +263,17 @@ mod tests {
         let shut = |mode| std::fs::set_permissions(&note, std::fs::Permissions::from_mode(mode));
         shut(0o000).unwrap();
         // The folder takes new files, so a rename over the note would go through.
-        assert!(save(&note, "typed", "old", &known(), || unreachable!()).is_err());
+        assert!(
+            save(
+                &note,
+                "typed",
+                "old",
+                &known(),
+                &Made::default(),
+                || unreachable!()
+            )
+            .is_err()
+        );
         shut(0o600).unwrap();
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "from sync");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -218,7 +284,17 @@ mod tests {
         let dir = temp("recovery");
         // The folder was moved away by another program.
         let note = dir.join("moved/Plan.md");
-        assert!(save(&note, "typed", "", &known(), || unreachable!()).is_err());
+        assert!(
+            save(
+                &note,
+                "typed",
+                "",
+                &known(),
+                &Made::default(),
+                || unreachable!()
+            )
+            .is_err()
+        );
         let recovery = dir.join("recovery");
         let copy = keep(&recovery, "Plan.md", "typed", None, 0o600).unwrap();
         assert!(copy.starts_with(&recovery));

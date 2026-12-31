@@ -211,19 +211,24 @@ impl Vault {
             .notes
             .iter()
             .any(|note| note.path != path && note.title.to_lowercase() == title.to_lowercase());
+        // Links are looked for where there is no code, and rewritten in the text itself.
+        let prose = without_code_blocks(text);
         let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        let mut changed = false;
-        while let Some(start) = rest.find("[[") {
-            out.push_str(&rest[..start + 2]);
-            rest = &rest[start + 2..];
-            let Some(end) = rest.find("]]") else {
-                break;
+        let (mut copied, mut from) = (0, 0);
+        while let Some(found) = prose[from..].find("[[") {
+            let start = from + found + 2;
+            let line = prose[start..].split('\n').next().unwrap_or_default();
+            let Some(length) = line.find("]]") else {
+                from = start;
+                continue;
             };
-            let inner = &rest[..end];
+            from = start + length + 2;
+            let inner = &text[start..start + length];
             let split = inner.find(['#', '|']).unwrap_or(inner.len());
             let target = inner[..split].trim();
             if self.resolve(target).is_some_and(|note| note.path == path) {
+                out.push_str(&text[copied..start]);
+                copied = start + split;
                 let written = match target.rsplit_once('/') {
                     Some((written, _)) => written,
                     None if shared => folder,
@@ -237,15 +242,9 @@ impl Vault {
                 if target.ends_with(".md") {
                     out.push_str(".md");
                 }
-                out.push_str(&inner[split..]);
-                changed = true;
-            } else {
-                out.push_str(inner);
             }
-            rest = &rest[end..];
         }
-        out.push_str(rest);
-        changed.then_some(out)
+        (copied > 0).then(|| out + &text[copied..])
     }
 }
 
@@ -325,15 +324,39 @@ fn prose_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// A line with inline code spans blanked out, so links and tags inside them don't count.
+/// A line with inline code spans blanked out, so links and tags inside them don't count. It stays as long, byte for
+/// byte, and keeps its line break.
 fn without_code(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut in_code = false;
-    for c in line.chars() {
-        if c == '`' {
+    for (at, c) in line.char_indices() {
+        // One that nothing closes is a letter like any other, as the editor has it.
+        if c == '`' && (in_code || line[at + 1..].contains('`')) {
             in_code = !in_code;
         }
-        out.push(if in_code || c == '`' { ' ' } else { c });
+        if (in_code || c == '`') && c != '\n' {
+            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `text` with its code blanked the same way: the fenced blocks and inline spans after any front matter.
+fn without_code_blocks(text: &str) -> String {
+    let body = split_front_matter(text).1;
+    let mut out = text[..text.len() - body.len()].to_owned();
+    let mut fenced = false;
+    for line in body.split_inclusive('\n') {
+        let fence = line.trim_start().starts_with("```");
+        fenced ^= fence;
+        if fence || fenced {
+            // All of it, byte for byte, whatever it holds.
+            out.extend(line.bytes().map(|b| if b == b'\n' { '\n' } else { ' ' }));
+        } else {
+            out.push_str(&without_code(line));
+        }
     }
     out
 }
@@ -571,6 +594,46 @@ mod tests {
             "[[Assistant]] and [[Assistant#Memory]] and [[Assistant|the assistant]] but not [[Kithara]]"
         );
         assert_eq!(vault.relink("[[Other]]", "Kith.md", "X"), None);
+    }
+
+    #[test]
+    fn relink_leaves_code_as_it_is() {
+        let mut vault = Vault::empty(Path::new("/notes"));
+        vault.notes = vec![note("Old.md", "")];
+        let text = |name: &str| {
+            format!(
+                "---\nup: \"[[{name}]]\"\n---\n[[{name}]]\r\n```\n[[Old]]\n```\nécrit `é [[Old]]` puis [[{name}|the `old` one]]\n\
+                 ``` sh\n[[Old]]"
+            )
+        };
+        assert_eq!(
+            vault.relink(&text("Old"), "Old.md", "New").unwrap(),
+            text("New")
+        );
+        assert_eq!(
+            vault.relink("`[[Old]]`\n```\n[[Old]]\n```\n", "Old.md", "New"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_backtick_nothing_closes_is_a_letter_and_none_in_a_fence_ends_it() {
+        let text = |name: &str| {
+            format!(
+                "[[{name}]]\npress the ` key, see [[{name}]]\n```\nwrite `[[Old]]` here\nlet a = `x; [[Old]]\n```\n"
+            )
+        };
+        let mut vault = Vault::empty(Path::new("/notes"));
+        vault.notes = vec![
+            note("Old.md", ""),
+            note("L.md", "press the ` key, see [[Old]]"),
+        ];
+        // Such a link counts, so the note it is in is one a rename looks at.
+        assert_eq!(vault.notes[1].links, ["Old"]);
+        assert_eq!(
+            vault.relink(&text("Old"), "Old.md", "New").unwrap(),
+            text("New")
+        );
     }
 
     #[test]
