@@ -498,7 +498,7 @@ if [ -n "$XDP" ] && command -v bwrap dbus-run-session > /dev/null; then
   I=org.freedesktop.impl.portal
   printf '[preferred]\ndefault=wlr;*\n%s.Inhibit=none\n' "$I" > "$W/sys/wayfire-portals.conf"
   printf '[portal]\nDBusName=%s.desktop.wlr\nInterfaces=%s.Screenshot;%s.ScreenCast;\nUseIn=wlroots;sway;Wayfire;\n' "$I" "$I" "$I" > "$W/sys/portals/wlr.portal"
-  printf '[portal]\nDBusName=%s.desktop.gtk\nInterfaces=%s.FileChooser;%s.Notification;\nUseIn=gnome\n' "$I" "$I" "$I" > "$W/sys/portals/gtk.portal"
+  printf '[portal]\nDBusName=%s.desktop.gtk\nInterfaces=%s.FileChooser;%s.Notification;%s.Inhibit;\nUseIn=gnome\n' "$I" "$I" "$I" "$I" > "$W/sys/portals/gtk.portal"
   picks=$(env -i PATH=/usr/bin HOME="$W/home" XDG_RUNTIME_DIR="$W/run" XDG_CURRENT_DESKTOP=Wayfire \
     bwrap --dev-bind / / --bind "$W/sys" /usr/share/xdg-desktop-portal dbus-run-session -- timeout 3 "$XDP" -v 2>&1 |
     sed -n 's/.*\(Using\|Choosing\) \([a-z]*\)\.portal for org\.freedesktop\.impl\.portal\.\([A-Za-z]*\).*/\3=\2/p' | sort -u)
@@ -508,6 +508,8 @@ if [ -n "$picks" ]; then
   lacks "portals: and to nobody else" "$picks" "FileChooser=gtk"
   has "portals: screen sharing still goes to wlr" "$picks" "ScreenCast=wlr"
   has "portals: and notifications to gtk" "$picks" "Notification=gtk"
+  # Ours names no default: from 1.21.1 the frontend goes on to Wayfire's, an older one would stop at ours.
+  lacks "portals: and Inhibit to nobody, as Wayfire's says" "$picks" "Inhibit="
 else ok "portals: no xdg-desktop-portal that can be run here, so who it picks is not checked"; fi
 
 # ---- --enable, and a rollback that disables ------------------------------------------------------------------------------------

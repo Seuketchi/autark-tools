@@ -63,5 +63,6 @@ markup.
 - **The preview shows a subset of Markdown** (above): no tables, no images, no nested quotes, no HTML.
 - **Saving on quit:** the bar writes the pad when the page stops being shown, but a bar that is killed with the page
   open loses at most the last 0.8 s of typing.
-- **The export dialog is a layer-shell window's child.** It is the GTK file dialog (through the desktop portal where
-  there is one); where it cannot be shown, nothing is exported and the pads are unharmed.
+- **The export dialog is a window of its own**, with no parent: the Island is a layer surface, which GTK can't hand to
+  the desktop portal (see `file-picker.md`). It is the GTK file dialog (through the portal where there is one); where it
+  cannot be shown, nothing is exported and the pads are unharmed.

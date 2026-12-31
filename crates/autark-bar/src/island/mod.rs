@@ -273,8 +273,11 @@ struct Ui {
     window: gtk::ApplicationWindow,
     /// The module grid shows in the card, in place of a page.
     grid_open: Cell<bool>,
-    /// A page has a file dialog open (see [`PageEvent::Dialog`]): it has the keyboard, and no surface covers it.
+    /// A page has a file dialog open (see [`PageEvent::Dialog`]): the card is folded away, and if it is asked for all the
+    /// same, the dialog keeps the keyboard and no surface over the screen covers it.
     dialog: Cell<bool>,
+    /// What had the keyboard when the card folded for a dialog.
+    focus: RefCell<Option<gtk::Widget>>,
     /// How the keep-awake hold stood when the pages were last told (none: not yet).
     hold_told: Cell<Option<bool>>,
     /// Redraws the minutes of a keep-awake hold; there only while a hold is shown.
@@ -583,6 +586,7 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
         window: window.clone(),
         grid_open: Cell::new(false),
         dialog: Cell::new(false),
+        focus: RefCell::default(),
         hold_told: Cell::new(None),
         hold_timer: RefCell::new(None),
         watches: RefCell::default(),
@@ -1072,7 +1076,7 @@ fn wire_hooks(ui: &Rc<Ui>) {
                     PageEvent::Hold(on) => dispatch(&ui, Input::Hold(on)),
                     PageEvent::Dialog(on) => {
                         ui.dialog.set(on);
-                        dispatch(&ui, Input::Hold(on));
+                        dispatch(&ui, Input::Dialog(on));
                     }
                 }
             });
@@ -1271,12 +1275,25 @@ fn render(ui: &Rc<Ui>) {
         };
         ui.body_fade.to(1.0, delay, shared::FAST);
         update_card(ui, &core);
+        if let Some(widget) = ui.focus.take() {
+            widget.grab_focus();
+        }
     } else {
         // It fades out while the notch shrinks, and leaves the tree at the settle.
         ui.body_fade.to(0.0, Duration::ZERO, shared::FAST);
-        ui.page_shown.set(None);
-        for (_, page) in &ui.card.pages {
-            page.set_active(false);
+        if core.island.folded() {
+            // Out of a dialog's way, not closed: the pages stay as they are (what is selected, a preview). The widget that
+            // has the keyboard loses it when the body leaves the tree, so it is noted for the card's return.
+            let mut focus = ui.focus.borrow_mut();
+            if focus.is_none() {
+                *focus = gtk::prelude::GtkWindowExt::focus(&ui.window);
+            }
+        } else {
+            ui.focus.take();
+            ui.page_shown.set(None);
+            for (_, page) in &ui.card.pages {
+                page.set_active(false);
+            }
         }
     }
     let holding = core.keep.active();
