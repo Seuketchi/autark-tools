@@ -39,7 +39,8 @@ trait Power {
     fn suspend(&self, interactive: bool) -> zbus::Result<()>;
 }
 
-/// The compositor refused to lock or has no session lock: the exit is a failure, so `--daemon` knows nothing is locked.
+/// There is no lock: the exit is a failure. Only the word "held" says that another program holds the lock; without it
+/// `--daemon` takes it that nothing is locked.
 static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Misses allowed before each further one makes the next try wait.
@@ -165,13 +166,12 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
         println!("locked");
         let _ = std::io::stdout().flush();
     });
+    // Whether the compositor was asked to lock. Only then does a lock that fails mean that another program holds it: the
+    // library also fails one it never sent, such as when it was loaded after libwayland-client.
+    let asked = Rc::new(Cell::new(false));
     instance.connect_failed({
-        let app = app.clone();
-        move |_| {
-            eprintln!("lock: the compositor refused to lock (is another lock screen running?)");
-            REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
-            app.quit();
-        }
+        let (app, asked) = (app.clone(), asked.clone());
+        move |_| not_locked(&app, asked.get())
     });
     instance.connect_unlocked({
         let app = app.clone();
@@ -195,18 +195,28 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
         groups: RefCell::default(),
     });
     instance.connect_monitor({
-        let (app, lock) = (app.clone(), lock.clone());
+        let (app, lock, asked) = (app.clone(), lock.clone(), asked.clone());
         move |instance, monitor| {
+            // The library names the monitors only once the request is sent, and the refusal can arrive while a window is
+            // being put on one.
+            asked.set(true);
             let window = window(&app, &lock);
             instance.assign_window_to_monitor(&window, monitor);
         }
     });
-    if !instance.lock() {
+    // Checked first, to say it plainly.
+    if !gtk4_session_lock::is_supported() {
         eprintln!("lock: the compositor doesn't support ext-session-lock");
         REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
         app.quit();
         return;
     }
+    if !instance.lock() {
+        not_locked(app, asked.get());
+        return;
+    }
+    // With no monitor none was named, and the request was sent all the same.
+    asked.set(true);
     glib::spawn_future_local({
         let lock = lock.clone();
         async move {
@@ -257,6 +267,22 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
             }
         });
     }
+}
+
+/// The lock failed. If the compositor was `asked`, it refused because another program holds the lock; if not, nothing says
+/// that the screen is locked. The signal and what `lock` returns may both bring us here, and it is said once.
+fn not_locked(app: &gtk::Application, asked: bool) {
+    if !REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if asked {
+            // `--daemon` waits for a lock that is held, and ends the session for want of one.
+            println!("held");
+            let _ = std::io::stdout().flush();
+            eprintln!("lock: the compositor refused to lock: another lock screen holds the lock");
+        } else {
+            eprintln!("lock: not locked: the compositor was never asked for the lock");
+        }
+    }
+    app.quit();
 }
 
 /// One monitor's lock screen: date and time, notifications, the user, the password field, and power buttons.
