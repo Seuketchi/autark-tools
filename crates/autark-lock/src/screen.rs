@@ -13,6 +13,7 @@ use futures_util::FutureExt;
 pub enum Said {
     Locked,
     Unlocked,
+    Held,
     Ended,
 }
 
@@ -21,6 +22,8 @@ pub enum Said {
 pub enum Locking {
     /// The screen is locked: a run that is up has said so and hasn't said "unlocked".
     Locked,
+    /// The compositor refused a run: another program's lock screen holds the lock.
+    Held,
     /// Two starts ended, or could not start, without locking.
     Failed,
     /// It runs but did not say "locked" in time.
@@ -62,6 +65,7 @@ pub struct Screen {
     up: bool,
     /// What the current run has said.
     said_locked: bool,
+    said_held: bool,
     unlocked: bool,
     /// Whether the screen is locked. A run that ends without "unlocked" leaves it so: the compositor sees to that.
     locked: bool,
@@ -70,6 +74,8 @@ pub struct Screen {
     /// Until when an unlock came too late: someone had asked for a lock already.
     keep_until: Option<Instant>,
     restarts: Vec<Instant>,
+    /// Whether the runs started now have their stderr thrown away.
+    hushed: bool,
     sender: async_channel::Sender<(u64, Said)>,
     receiver: async_channel::Receiver<(u64, Said)>,
 }
@@ -83,8 +89,10 @@ impl Screen {
             run: 0,
             up: false,
             said_locked: false,
+            said_held: false,
             unlocked: false,
             locked: false,
+            hushed: false,
             asleep: None,
             keep_until: None,
             restarts: Vec::new(),
@@ -117,6 +125,11 @@ impl Screen {
         self.run
     }
 
+    /// Throws away the stderr of the runs started from now on, or no longer does.
+    pub fn hush(&mut self, hushed: bool) {
+        self.hushed = hushed;
+    }
+
     /// Whether a run is up that has locked the screen and not unlocked it, so there is a place to type.
     pub fn holds(&self) -> bool {
         self.up && self.said_locked && !self.unlocked
@@ -137,9 +150,15 @@ impl Screen {
         let Some((program, args)) = self.command.split_first() else {
             return false;
         };
+        let stderr = if self.hushed {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        };
         let mut child = match Command::new(program)
             .args(args)
             .stdout(Stdio::piped())
+            .stderr(stderr)
             .spawn()
         {
             Ok(child) => child,
@@ -151,6 +170,7 @@ impl Screen {
         self.run += 1;
         self.up = true;
         self.said_locked = false;
+        self.said_held = false;
         self.unlocked = false;
         self.keep_until = None;
         let (run, sender, stdout) = (self.run, self.sender.clone(), child.stdout.take());
@@ -160,6 +180,7 @@ impl Screen {
                     let said = match line.as_deref().map(str::trim) {
                         Ok("locked") => Said::Locked,
                         Ok("unlocked") => Said::Unlocked,
+                        Ok("held") => Said::Held,
                         Ok(_) => continue,
                         Err(_) => break,
                     };
@@ -186,6 +207,8 @@ impl Screen {
                 self.unlocked = true;
                 self.locked = false;
             }
+            // Another program's lock, not ours: it says nothing about `locked`.
+            Said::Held => self.said_held = true,
             Said::Ended => self.up = false,
         }
         true
@@ -193,7 +216,7 @@ impl Screen {
 
     /// Makes sure the screen is locked, and waits up to `wait` in all for a lock screen to say so. One that is up and
     /// locked is enough, one still starting is waited for, and one that has unlocked is followed by a new one. A run
-    /// that ends before it has locked is started once more.
+    /// that ends before it has locked is started once more, unless it said that the lock is held.
     pub async fn lock(&mut self, wait: Duration) -> Locking {
         let until = Instant::now() + wait;
         // An "unlocked" or an end may still be waiting for `heard`.
@@ -221,11 +244,19 @@ impl Screen {
             }
             while self.up && !self.said_locked {
                 if !self.hear(until).await {
-                    return Locking::Slow;
+                    if !self.said_held {
+                        return Locking::Slow;
+                    }
+                    // It is on its way out: nothing more it says counts.
+                    self.run += 1;
+                    self.up = false;
                 }
             }
             if self.up {
                 return Locking::Locked;
+            }
+            if self.said_held {
+                return Locking::Held;
             }
         }
     }
@@ -612,6 +643,32 @@ mod tests {
             );
             assert!(asked.elapsed() < Duration::from_millis(2300));
             assert!(!screen.locked());
+        });
+    }
+
+    #[test]
+    fn a_refused_lock_screen_is_held_after_one_start() {
+        let (mut screen, runs) = first_then("held", "echo held; exit 1", "echo held; exit 1");
+        block_on(async {
+            for starts in [1, 2] {
+                assert_eq!(screen.lock(WAIT).await, Locking::Held);
+                assert_eq!(runs.count(), starts);
+                assert!(!screen.up() && !screen.locked());
+            }
+        });
+    }
+
+    #[test]
+    fn a_refused_lock_screen_that_is_slow_to_end_leaves_no_word_behind() {
+        let mut screen = sh("echo held; exec sleep 1");
+        let said = screen.said();
+        block_on(async {
+            assert_eq!(screen.lock(Duration::from_millis(300)).await, Locking::Held);
+            assert!(!screen.up() && !screen.locked());
+            // Its end, when it comes, is no crash of a lock screen.
+            let (run, word) = said.recv().await.unwrap();
+            assert_eq!(word, Said::Ended);
+            assert!(!screen.heard(run, word));
         });
     }
 

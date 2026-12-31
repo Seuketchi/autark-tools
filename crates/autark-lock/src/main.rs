@@ -39,7 +39,8 @@ trait Power {
     fn suspend(&self, interactive: bool) -> zbus::Result<()>;
 }
 
-/// The compositor refused to lock or has no session lock: the exit is a failure, so `--daemon` knows nothing is locked.
+/// There is no lock: the exit is a failure. Only the word "held" says that another program holds the lock; without it
+/// `--daemon` takes it that nothing is locked.
 static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Misses allowed before each further one makes the next try wait.
@@ -167,11 +168,7 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
     });
     instance.connect_failed({
         let app = app.clone();
-        move |_| {
-            eprintln!("lock: the compositor refused to lock (is another lock screen running?)");
-            REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
-            app.quit();
-        }
+        move |_| held(&app)
     });
     instance.connect_unlocked({
         let app = app.clone();
@@ -201,10 +198,15 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
             instance.assign_window_to_monitor(&window, monitor);
         }
     });
-    if !instance.lock() {
+    // Asked first: after this, a lock that fails was refused because someone holds it.
+    if !gtk4_session_lock::is_supported() {
         eprintln!("lock: the compositor doesn't support ext-session-lock");
         REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
         app.quit();
+        return;
+    }
+    if !instance.lock() {
+        held(app);
         return;
     }
     glib::spawn_future_local({
@@ -257,6 +259,18 @@ fn start(app: &gtk::Application, config: Rc<config::Lock>) {
             }
         });
     }
+}
+
+/// The compositor refused the lock, as another program holds it. It may say so both by the signal and by what `lock`
+/// returns, and is passed on once.
+fn held(app: &gtk::Application) {
+    if !REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // `--daemon` waits for a lock that is held, and ends the session for want of one.
+        println!("held");
+        let _ = std::io::stdout().flush();
+        eprintln!("lock: the compositor refused to lock: another lock screen holds the lock");
+    }
+    app.quit();
 }
 
 /// One monitor's lock screen: date and time, notifications, the user, the password field, and power buttons.
