@@ -60,8 +60,9 @@ pub struct Entry {
 }
 
 impl Dav {
-    /// `server` is the address the account signed in to: what signs it in is sent there (or to its provider's
-    /// documented other host) and nowhere else, whatever the server's replies name.
+    /// `server` is the address the account signed in to: what signs it in is sent there (or to the other host its
+    /// provider is seen in practice to use, for iCloud in Mozilla bug 1854779) and nowhere else, whatever the
+    /// server's replies name.
     pub fn new(auth: Auth, server: &str) -> Dav {
         Dav {
             auth,

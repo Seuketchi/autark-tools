@@ -92,8 +92,8 @@ pub fn refused_to(message: &str) -> Option<&str> {
     before.rsplit(' ').next()
 }
 
-/// Whether `host` is where a provider keeps an account that signed in at `server`. iCloud documents one such
-/// move: from `contacts.icloud.com` (or `caldav`) to a numbered host of the same service, such as
+/// Whether `host` is where a provider keeps an account that signed in at `server`. One such move is seen in
+/// practice (Mozilla bug 1854779): iCloud sends `contacts.icloud.com` on to a numbered host, such as
 /// `p34-contacts.icloud.com`. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.
 fn providers_own(server: &str, host: &str) -> bool {
     ["contacts.icloud.com", "caldav.icloud.com"]
@@ -111,7 +111,7 @@ fn providers_own(server: &str, host: &str) -> bool {
 }
 
 /// An account's password or token goes to the server it signed in to (the same scheme, host and port) and to
-/// its provider's own other host, whatever a redirect or a reply names. Anywhere else is refused, as is `http` for
+/// its provider's own other host (see [`providers_own`]), whatever a redirect or a reply names. Anywhere else is refused, as is `http` for
 /// an account signed in over `https`.
 fn may_send(server: &str, url: &str) -> Result<(), String> {
     let (home, to) = (parse(server)?, parse(url)?);
