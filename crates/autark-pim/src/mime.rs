@@ -78,11 +78,13 @@ pub struct Attachment {
 }
 
 /// A file's name as it is safe to show and to save: a control character, or a mark that turns the direction of what
-/// follows (which can make a program read as a PDF), becomes "_".
+/// follows (which can make a program read as a PDF), becomes "_". The left-to-right and right-to-left marks of honest
+/// Hebrew and Arabic names are only left out.
 pub fn file_name(name: &str) -> String {
     name.chars()
+        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}'))
         .map(|c| match c {
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
             c if c.is_control() => '_',
             c => c,
         })
@@ -233,7 +235,8 @@ fn part(headers: &[(String, String)], body: &[u8], message: &mut Message, depth:
         if depth == DEEPEST {
             message.attachments.push(Attachment {
                 name: "attachment".to_owned(),
-                content_type: kind,
+                // Not as a multipart: a forward would send it as one with no boundary.
+                content_type: "application/octet-stream".to_owned(),
                 data: body.to_vec(),
             });
             return;
@@ -762,15 +765,18 @@ mod tests {
         // U+202E shows what follows backwards: this one would read as ending "exe.pdf".
         let raw = "Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"a\u{202e}fdp.exe\u{7}\"\r\n\r\nx\r\n";
         assert_eq!(parse(raw.as_bytes()).attachments[0].name, "a_fdp.exe_");
-        for mark in [
-            '\u{200e}', '\u{200f}', '\u{202a}', '\u{2066}', '\u{2069}', '\n',
-        ] {
+        let named = |name: &str| {
             let raw = format!(
                 "Content-Type: image/png; name=\"=?utf-8?B?{}?=\"\r\n\r\nx\r\n",
-                STANDARD.encode(format!("a{mark}b"))
+                STANDARD.encode(name)
             );
-            assert_eq!(parse(raw.as_bytes()).attachments[0].name, "a_b", "{mark:?}");
+            parse(raw.as_bytes()).attachments.remove(0).name
+        };
+        for mark in ['\u{202a}', '\u{2066}', '\u{2069}', '\n'] {
+            assert_eq!(named(&format!("a{mark}b")), "a_b", "{mark:?}");
         }
+        // The marks that honest Hebrew and Arabic names carry turn nothing round: they are left out.
+        assert_eq!(named("\u{200f}תמונה\u{200e}.png"), "תמונה.png");
     }
 
     #[test]
@@ -797,6 +803,11 @@ mod tests {
         assert_eq!(message.subject, "hi");
         // What lies deeper is kept as a file, not thrown away.
         assert_eq!(message.attachments.len(), 1);
+        // Not as a multipart: a forward would send it as one with no boundary.
+        assert_eq!(
+            message.attachments[0].content_type,
+            "application/octet-stream"
+        );
         assert!(
             message.attachments[0]
                 .data

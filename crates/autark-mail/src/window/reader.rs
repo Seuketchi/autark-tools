@@ -209,10 +209,7 @@ fn draw_pending(me: &Rc<Mail>) {
 /// Draws `message`, `uid` in `folder` of account `account`, into the empty reader.
 pub(super) fn draw(me: &Rc<Mail>, account: usize, folder: String, uid: u32, message: Message) {
     let message = Rc::new(message);
-    let (from, address) = match message.from.as_slice() {
-        [one] if !one.name.is_empty() => (one.name.clone(), one.email.clone()),
-        all => (people(all), String::new()),
-    };
+    let (from, address) = sender(&message.from);
     let head = letterhead(&Head {
         subject: &message.subject,
         from: &from,
@@ -455,7 +452,7 @@ async fn list_again(me: &Rc<Mail>, account: usize, folder: String) {
 /// What a message's head says.
 struct Head<'a> {
     subject: &'a str,
-    /// The sender's name, or their address when there is no name; the address apart, when there is one.
+    /// The sender's name, and their address apart: it is shown whole whatever the name. Either may be empty.
     from: &'a str,
     address: &'a str,
     to: &'a [Address],
@@ -468,12 +465,19 @@ struct Letterhead {
     card: gtk::Overlay,
     /// The sender's face, and the smaller one for a narrow page.
     faces: [gtk::Overlay; 2],
+    /// The sender's name and address: side by side, and one over the other on a narrow page.
+    sender: gtk::Box,
 }
 
 /// The head of the letter: the sender's face, the subject, who and when, on the day's picture.
 fn letterhead(head: &Head) -> Letterhead {
-    let initials = kit::initials(head.from);
-    let colour = kit::face_colour(head.from, theme::MAIL_FACES);
+    let known = if head.from.is_empty() {
+        head.address
+    } else {
+        head.from
+    };
+    let initials = kit::initials(known);
+    let colour = kit::face_colour(known, theme::MAIL_FACES);
     let faces = [64, 40].map(|size| {
         let face = kit::face(&initials, colour, size);
         face.set_valign(gtk::Align::Start);
@@ -483,19 +487,23 @@ fn letterhead(head: &Head) -> Letterhead {
     faces[1].set_visible(false);
     let words = gtk::Box::new(gtk::Orientation::Vertical, 4);
     words.set_hexpand(true);
-    let line = |text: &str, class: &str| {
+    let whole = |text: &str, class: &str| {
         let label = gtk::Label::builder()
             .label(text)
             .xalign(0.0)
+            .valign(gtk::Align::Baseline)
             .wrap(true)
             .wrap_mode(pango::WrapMode::WordChar)
-            // A stranger chooses how long each is, and the head does not scroll.
-            .lines(4)
-            .ellipsize(pango::EllipsizeMode::End)
             .selectable(head.selectable)
             .build();
         label.add_css_class(class);
-        words.append(&label);
+        label
+    };
+    // A stranger chooses how long a subject or a name is, and the head does not scroll.
+    let cut = |text: &str, class: &str| {
+        let label = whole(text, class);
+        label.set_lines(4);
+        label.set_ellipsize(pango::EllipsizeMode::End);
         label
     };
     let subject = if head.subject.is_empty() {
@@ -503,27 +511,23 @@ fn letterhead(head: &Head) -> Letterhead {
     } else {
         head.subject
     };
-    line(subject, "subject");
-    let name = if head.from.is_empty() {
-        "(no sender)"
-    } else {
-        head.from
-    };
-    if head.address.is_empty() {
-        line(name, "from");
-    } else {
-        let from = line(&format!("{name}  {}", head.address), "from");
-        // The address is set plainer than the name before it.
-        let look = pango::AttrList::new();
-        let start = u32::try_from(name.len()).unwrap_or(u32::MAX);
-        let mut plain = pango::AttrInt::new_weight(pango::Weight::Normal);
-        plain.set_start_index(start);
-        look.insert(plain);
-        let mut small = pango::AttrFloat::new_scale(13.0 / 14.0);
-        small.set_start_index(start);
-        look.insert(small);
-        from.set_attributes(Some(&look));
+    words.append(&cut(subject, "subject"));
+    // A label each, so that no name can push the address out of sight.
+    let sender = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    if !head.from.is_empty() {
+        sender.append(&cut(head.from, "from"));
     }
+    if !head.address.is_empty() {
+        let class = if head.from.is_empty() {
+            "from"
+        } else {
+            "address"
+        };
+        sender.append(&whole(head.address, class));
+    } else if head.from.is_empty() {
+        sender.append(&cut("(no sender)", "from"));
+    }
+    words.append(&sender);
     for (word, list) in [("To", head.to), ("Cc", head.cc)] {
         if list.is_empty() {
             continue;
@@ -534,14 +538,18 @@ fn letterhead(head: &Head) -> Letterhead {
         } else {
             list.len()
         };
-        line(&format!("{word} {}", people(&list[..named])), "meta");
+        // Not cut: each name and address is already no longer than a line of the head may show.
+        words.append(&whole(
+            &format!("{word} {}", people(&list[..named])),
+            "meta",
+        ));
         if named < list.len() {
             words.append(&others(word, list, list.len() - named));
         }
     }
     let date = logic::long_date(head.date, autark_common::hours::twelve());
     if !date.is_empty() {
-        line(&date, "meta");
+        words.append(&cut(&date, "meta"));
     }
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 20);
     content.add_css_class("head");
@@ -553,12 +561,71 @@ fn letterhead(head: &Head) -> Letterhead {
     card.add_css_class("letterhead");
     card.add_overlay(&content);
     card.set_measure_overlay(&content, true);
-    Letterhead { card, faces }
+    Letterhead {
+        card,
+        faces,
+        sender,
+    }
 }
 
-fn people(list: &[Address]) -> String {
-    list.iter().map(person).collect::<Vec<_>>().join(", ")
+/// The sender's name and address, each for its own label. Several senders have no one name: they are listed where
+/// the address goes, which is not cut.
+fn sender(from: &[Address]) -> (String, String) {
+    match from {
+        [one] => (
+            one.name.clone(),
+            middle_out(&plain(&one.email), LONGEST_ADDRESS),
+        ),
+        all if all.len() > NAMED + 1 => {
+            let more = all.len() - NAMED;
+            let list = format!("{} and {more} others", people(&all[..NAMED]));
+            (String::new(), list)
+        }
+        all => (String::new(), people(all)),
+    }
 }
+
+/// A line of people in the head. A name that is too long loses its end and an address its middle, so that every
+/// address is on show with its domain.
+fn people(list: &[Address]) -> String {
+    let shown = list.iter().map(|address| {
+        let email = middle_out(&plain(&address.email), LONGEST_LISTED_ADDRESS);
+        if address.name.is_empty() {
+            return email;
+        }
+        let name = plain(&address.name);
+        match name.char_indices().nth(LONGEST_LISTED_NAME) {
+            Some((end, _)) => format!("{}… <{email}>", &name[..end]),
+            None => format!("{name} <{email}>"),
+        }
+    });
+    shown.collect::<Vec<_>>().join(", ")
+}
+
+/// `text` on one line, without the marks that would turn round what is written after it.
+fn plain(text: &str) -> String {
+    (text.chars())
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `text` in at most `most` characters: where it is longer, what goes is before its last two thirds.
+fn middle_out(text: &str, most: usize) -> String {
+    let length = text.chars().count();
+    if length <= most {
+        return text.to_owned();
+    }
+    let start = most / 3;
+    let kept = text.chars().take(start).chain(['…']);
+    kept.chain(text.chars().skip(length - (most - start - 1)))
+        .collect()
+}
+
+/// The longest address mail can carry (RFC 5321), and the longest a name and an address are shown among others.
+const LONGEST_ADDRESS: usize = 254;
+const LONGEST_LISTED_NAME: usize = 48;
+const LONGEST_LISTED_ADDRESS: usize = 72;
 
 fn person(address: &Address) -> String {
     if address.name.is_empty() {
@@ -672,15 +739,24 @@ fn follow_width(head: &Letterhead, actions: Option<Actions>) {
         .build();
     head.card.add_overlay(&probe);
     let faces = head.faces.clone().map(|face| face.downgrade());
+    let sender = head.sender.downgrade();
     let words: Vec<_> = (actions.map(|actions| actions.words).unwrap_or_default())
         .into_iter()
         .map(|(button, words)| (button.downgrade(), words.downgrade()))
         .collect();
     probe.connect_resize(move |_, width, _| {
         let narrow = width < NARROW;
-        let (faces, words) = (faces.clone(), words.clone());
+        let (faces, words, sender) = (faces.clone(), words.clone(), sender.clone());
         // Not while the page is being laid out.
         glib::idle_add_local_once(move || {
+            if let Some(sender) = sender.upgrade() {
+                sender.set_orientation(if narrow {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+                sender.set_spacing(if narrow { 2 } else { 8 });
+            }
             for (face, shown) in faces.iter().zip([!narrow, narrow]) {
                 if let Some(face) = face.upgrade() {
                     face.set_visible(shown);
@@ -1122,6 +1198,117 @@ mod tests {
         });
         let tall = head.card.measure(gtk::Orientation::Vertical, 800).0;
         assert!(tall < 500, "{tall} high");
+    }
+
+    /// Every label at or under `root`.
+    fn labels(root: &impl IsA<gtk::Widget>) -> Vec<gtk::Label> {
+        let root = root.upcast_ref::<gtk::Widget>();
+        let own = root.clone().downcast::<gtk::Label>().ok();
+        let under = std::iter::successors(root.first_child(), gtk::Widget::next_sibling)
+            .flat_map(|child| labels(&child));
+        own.into_iter().chain(under).collect()
+    }
+
+    /// The head laid out in a window `width` wide, and its labels that say `words`.
+    fn laid_out(head: &Letterhead, width: i32, words: &str) -> (gtk::Window, Vec<gtk::Label>) {
+        follow_width(head, None);
+        let window = gtk::Window::builder()
+            .child(&head.card)
+            .default_width(width)
+            .build();
+        window.present();
+        // The page is made narrow or wide only after its first layout.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            gtk::glib::MainContext::default().iteration(false);
+        }
+        let told = (labels(&head.card).into_iter())
+            .filter(|label| label.text().contains(words))
+            .collect();
+        (window, told)
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_address_is_on_show_whatever_the_name() {
+        gtk::init().expect("a private display");
+        // A name as long as a stranger cares to write, which starts by passing for an address.
+        let name = format!(
+            "Your Bank service at yourbank.example {}",
+            "please read this carefully ".repeat(25)
+        );
+        let eve = [Address {
+            name,
+            email: "eve@evil.example".to_owned(),
+        }];
+        for width in [900, 360] {
+            let (from, address) = sender(&eve);
+            let head = letterhead(&Head {
+                subject: "Hello",
+                from: &from,
+                address: &address,
+                to: &eve,
+                cc: &eve,
+                date: "",
+                selectable: true,
+            });
+            let (window, told) = laid_out(&head, width, "eve@evil.example");
+            assert_eq!(told.len(), 3, "From, To and Cc, {width} wide");
+            for label in told {
+                assert!(label.is_mapped() && label.width() > 0);
+                assert!(
+                    !label.layout().is_ellipsized(),
+                    "cut away, {width} wide: {}",
+                    label.text()
+                );
+            }
+            window.destroy();
+        }
+        // Nor do several senders, the first with such a name, hide the others. And an address longer than mail can
+        // carry keeps its domain and does not take the page.
+        let two = [
+            eve[0].clone(),
+            Address {
+                name: String::new(),
+                email: "mallory@evil.example".to_owned(),
+            },
+        ];
+        let endless = [Address {
+            name: "Ada".to_owned(),
+            email: format!("{}@evil.example", "a".repeat(20_000)),
+        }];
+        // A mark in a name would write the address after it backwards.
+        let turned = [Address {
+            name: "\u{202e}knab".to_owned(),
+            email: "eve@evil.example".to_owned(),
+        }];
+        for (from, words) in [
+            (&two[..], "eve@evil.example"),
+            (&two[..], "mallory@evil.example"),
+            (&endless[..], "@evil.example"),
+        ] {
+            let (name, address) = sender(from);
+            let head = letterhead(&Head {
+                subject: "Hello",
+                from: &name,
+                address: &address,
+                to: &turned,
+                cc: &[],
+                date: "",
+                selectable: true,
+            });
+            let (window, told) = laid_out(&head, 360, words);
+            let sent = (told.iter())
+                .find(|label| !label.text().starts_with("To "))
+                .expect("the sender's address");
+            assert!(!sent.layout().is_ellipsized(), "{}", sent.text());
+            let tall = head.card.measure(gtk::Orientation::Vertical, 360).0;
+            assert!(tall < 600, "{tall} high");
+            assert!(labels(&head.card).iter().all(
+                |label| !label.text().starts_with("To ") || !label.text().contains('\u{202e}')
+            ));
+            window.destroy();
+        }
     }
 
     #[test]
