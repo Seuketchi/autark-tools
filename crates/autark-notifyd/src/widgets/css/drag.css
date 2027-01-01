@@ -1,0 +1,45 @@
+/* What the pointer has hold of (edit/drag.rs): the corner to pull, the card in the hand, and where it would land. */
+window.edit-widgets .edit-grip {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+window.edit-widgets.open .edit-grip {
+  opacity: 1;
+}
+
+window.edit-widgets .edit-target {
+  border: 2px solid @accent;
+  border-radius: 12px;
+  background-color: alpha(@accent, 0.14);
+}
+
+/* Lifted off the desktop. */
+window.edit-widgets button.edit-lifted .widget-slot {
+  box-shadow:
+    0 0 0 1px @glass_line,
+    0 16px 40px alpha(black, 0.35);
+}
+
+/* Nothing is done to a widget while a corner is pulled, or while they are on their way to their places; edit/drag.rs
+   has these take no press meanwhile. */
+window.edit-widgets.open.pulling button.edit-remove,
+window.edit-widgets.open.moving button.edit-remove,
+window.edit-widgets.open.pulling .edit-grip,
+window.edit-widgets.open.moving .edit-grip,
+window.edit-widgets.pulling .edit-sizes,
+window.edit-widgets.moving .edit-sizes {
+  opacity: 0;
+  transition: none;
+}
+
+/* A card of a new size fades in. */
+@keyframes edit-fresh {
+  from {
+    opacity: 0;
+  }
+}
+
+window.edit-widgets .edit-fresh > * {
+  animation: edit-fresh 150ms ease;
+}

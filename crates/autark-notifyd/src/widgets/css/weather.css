@@ -1,0 +1,78 @@
+/* Weather: the sky edge to edge once read, so the card has no padding of its own then. */
+.widget-card.weather.read {
+  padding: 0;
+}
+
+.weather .sky {
+  background-image:
+    radial-gradient(ellipse farthest-side at 85% 0%, alpha(@dot_blue, 0.3), alpha(@dot_blue, 0)),
+    radial-gradient(ellipse farthest-side at 0% 100%, alpha(@sys_purple, 0.16), alpha(@sys_purple, 0)),
+    linear-gradient(alpha(@sys_blue, 0.1), alpha(@sys_cyan, 0.06));
+}
+
+window.desktop-widgets.behind .widget-slot .sky {
+  background-image: none;
+}
+
+.weather .place {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.weather .temperature {
+  font-size: 44px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.weather.large .temperature {
+  font-size: 64px;
+}
+
+.weather .condition,
+.weather .low,
+.weather .high {
+  font-size: 12px;
+}
+
+.weather.medium .low,
+.weather.medium .high,
+.weather.large .low,
+.weather.large .high {
+  font-weight: 500;
+}
+
+.weather .hour,
+.weather-source {
+  font-size: 11px;
+}
+
+/* Open-Meteo asks to be named, not to be looked at. */
+.weather-source {
+  min-height: 0;
+  padding: 0;
+  font-weight: normal;
+  color: @accent_text;
+}
+
+.weather .off-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.weather .weather-set {
+  min-height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 6px;
+  background-image: none;
+  background-color: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.desktop-widgets.behind .widget-slot .weather-set {
+  background-color: @behind_control;
+}

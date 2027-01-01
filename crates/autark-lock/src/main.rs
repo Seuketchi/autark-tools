@@ -6,7 +6,6 @@
 
 mod auth;
 mod backdrop;
-mod blur;
 mod config;
 mod daemon;
 mod fingerprint;

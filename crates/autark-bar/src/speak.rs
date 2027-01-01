@@ -265,7 +265,10 @@ mod tests {
             overruled.is_empty(),
             "names GTK says something else for: {overruled:#?}"
         );
-        assert_eq!(tree::name_of(&plane).as_deref(), Some("Airplane mode is on"));
+        assert_eq!(
+            tree::name_of(&plane).as_deref(),
+            Some("Airplane mode is on")
+        );
         assert_eq!(tree::name_of(&lock).as_deref(), Some("VPN is connected"));
         // Rows whose strength, lock and check mark are only drawn say them in words.
         let name_of = |text: &str| tree::name_of(&button_showing(root, text));
@@ -292,7 +295,7 @@ mod tests {
             "Next track",
             "Password for Cafe",
             "Stop recording",
-            "Notification centre",
+            "Notifications",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),

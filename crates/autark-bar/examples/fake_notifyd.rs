@@ -73,6 +73,7 @@ impl Control {
         actions: Vec<(String, String)>,
         urgency: u8,
         timeout_ms: u32,
+        transient: bool,
     ) -> zbus::Result<()>;
 }
 
@@ -167,7 +168,7 @@ fn main() {
                     1 => ("Clock", "lucide-clock-symbolic", "Timer finished", "The 25 minute focus session is over.", Vec::new()),
                     _ => ("Files", "lucide-folder-symbolic", "Copy finished", "", Vec::new()),
                 };
-                Control::banner(&emitter, 10 + n, app, icon, summary, body, actions, 1, 0).await?;
+                Control::banner(&emitter, 10 + n, app, icon, summary, body, actions, 1, 0, false).await?;
             }
         }
         std::future::pending::<()>().await;

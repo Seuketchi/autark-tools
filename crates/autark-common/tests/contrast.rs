@@ -18,10 +18,36 @@ const TEXT: f64 = 4.5;
 const MARK: f64 = 3.0;
 
 /// Rules for something that is not text: a selector ending in one of these needs [`MARK`].
-const MARKS: [(&str, &str); 5] = [
+const MARKS: [(&str, &str); 12] = [
     ("autark-bar/src/bar.css", ".logo"),
     ("autark-bar/src/island/pages/tiles.css", ".island-glyph"),
     ("autark-player/src/player.css", ".glyph"),
+    // The sign in a widget's header.
+    ("autark-notifyd/src/widgets/css/desktop.css", ".widget-tile"),
+    (
+        "autark-notifyd/src/widgets/css/desktop.css",
+        ".widget-tile.sys_blue",
+    ),
+    (
+        "autark-notifyd/src/widgets/css/desktop.css",
+        ".widget-tile.sys_indigo",
+    ),
+    // The Manor's header signs in their own colours: an icon on a tile, beside the widget's name.
+    (
+        "autark-notifyd/src/widgets/css/manor.css",
+        ".widget-tile.sys_red",
+    ),
+    (
+        "autark-notifyd/src/widgets/css/manor.css",
+        ".widget-tile.sys_purple",
+    ),
+    // The same signs in gray while the Manor has nothing to show.
+    (
+        "autark-notifyd/src/widgets/css/manor.css",
+        ".resting .widget-tile",
+    ),
+    // The larger sign beside why there is nothing: an icon, with the words next to it.
+    ("autark-notifyd/src/widgets/css/manor.css", ".manor-why"),
     ("autark-settings/src/settings.css", ".mark"),
     // An app's icon in the picture of the launcher's results.
     ("autark-settings/src/css/launcher.css", ".mini-tile"),
@@ -375,6 +401,103 @@ fn text_reads_in_every_stylesheet() {
         found.extend(failures(&file, &std::fs::read_to_string(&path).unwrap()));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// The darkest and lightest spot of a look's own wallpaper.
+fn wallpaper_ends(wallpaper: &str, dark: bool) -> [String; 2] {
+    use gtk::cairo::{Context, Format, ImageSurface};
+
+    let scene = autark_common::wallpaper::scene_for(wallpaper, dark).unwrap();
+    let mut surface = ImageSurface::create(Format::ARgb32, 96, 60).unwrap();
+    autark_common::wallpaper::draw(&Context::new(&surface).unwrap(), scene, 96.0, 60.0);
+    let mut pixels: Vec<String> = surface
+        .data()
+        .unwrap()
+        .chunks(4)
+        .map(|p| format!("#{:02X}{:02X}{:02X}", p[2], p[1], p[0]))
+        .collect();
+    pixels.sort_by(|a, b| contrast_ratio(a, "#000000").total_cmp(&contrast_ratio(b, "#000000")));
+    [pixels.remove(0), pixels.pop().unwrap()]
+}
+
+/// As the design's `contrast.mjs`: a widget is glass, so its words are tried over the darkest and the lightest spot
+/// of each wallpaper, in front of the windows and behind them. No stylesheet says which fill lies on the wallpaper,
+/// so this is worked out here from the tokens.
+#[test]
+fn widgets_read_over_the_wallpapers_in_front_and_behind() {
+    let mut failures = Vec::new();
+    for (design, mode) in [Design::Linen, Design::Frost]
+        .into_iter()
+        .flat_map(|design| [Mode::Light, Mode::Dark].map(|mode| (design, mode)))
+    {
+        let accent = match design {
+            Design::Linen => "sage",
+            Design::Frost => "green",
+        };
+        let palette = Theme {
+            design,
+            theme: mode,
+            accent: accent.into(),
+            ..Theme::default()
+        }
+        .palette();
+        for (wallpaper, behind) in ["linen", "frost"]
+            .into_iter()
+            .flat_map(|wallpaper| [false, true].map(|behind| (wallpaper, behind)))
+        {
+            let token = |name: &str| {
+                let name = if behind {
+                    format!("behind_{name}")
+                } else {
+                    name.to_owned()
+                };
+                let tokens = palette.tokens();
+                // Behind, only what changes has a token of its own.
+                let found = tokens
+                    .iter()
+                    .find(|(token, _)| *token == name)
+                    .or_else(|| {
+                        let front = name.strip_prefix("behind_")?;
+                        tokens.iter().find(|(token, _)| *token == front)
+                    })
+                    .unwrap_or_else(|| panic!("no token {name}"))
+                    .1
+                    .to_owned();
+                colour(&found, &palette).unwrap_or_else(|| panic!("{name} is no colour: {found}"))
+            };
+            let lay = |name: &str, under: &str| {
+                let (hex, alpha) = token(name);
+                mix(&hex, under, alpha)
+            };
+            let cards =
+                wallpaper_ends(wallpaper, mode == Mode::Dark).map(|spot| lay("widget", &spot));
+            let mut say = |what: &str, ink: &str, grounds: &[String], wanted: f64| {
+                let least = grounds
+                    .iter()
+                    .map(|ground| contrast_ratio(&lay(ink, ground), ground))
+                    .fold(f64::INFINITY, f64::min);
+                if least < wanted {
+                    failures.push(format!(
+                        "{design:?} {mode:?} {wallpaper}{}: {what} is {least:.2} ({wanted})",
+                        if behind { " behind" } else { "" }
+                    ));
+                }
+            };
+            for ink in ["text", "text2", "accent_text", "danger"] {
+                say(&format!("{ink} on a widget"), ink, &cards, TEXT);
+            }
+            for line in ["accent", "dot_blue", "danger"] {
+                say(&format!("{line} as a line"), line, &cards, MARK);
+            }
+            let on = |fill: &str| cards.clone().map(|card| lay(fill, &card));
+            say("text on a chip", "text", &on("control"), TEXT);
+            say("on_event on dot_blue", "on_event", &on("dot_blue"), TEXT);
+            say("on_accent on accent", "on_accent", &on("accent"), TEXT);
+            let plates = on("alert").map(|alert| lay("card", &alert));
+            say("orange on the plate", "dot_orange", &plates, MARK);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Faces are drawn with cairo and not from a stylesheet, so their colours are checked here.

@@ -1,7 +1,7 @@
 //! The Island's banners: a notification that `autark-notifyd` hands over (the `Banner` signal of `org.autark.Notifications1`,
 //! sent while the Island is on the bus) shown as a wide strip that grows out of the notch, with the app's icon, the summary,
 //! the body in two lines, the action buttons and a close button. A click on the words opens the notification, a button runs
-//! its action, the close button, Escape or a swipe puts the banner away (the notification stays in the centre), and the
+//! its action, the close button, Escape or a swipe puts the banner away (the notification stays kept), and the
 //! pointer on it holds it.
 //!
 //! [`Queue`] is the decisions and holds no widgets and no clock: the time comes in with each call, and [`Queue::deadline`]
@@ -63,6 +63,8 @@ pub struct Notice {
     pub urgency: u8,
     /// How long it stays; `None` until dismissed.
     pub timeout: Option<Duration>,
+    /// Kept nowhere: no list of notifications has it.
+    pub transient: bool,
 }
 
 impl Notice {
@@ -98,6 +100,8 @@ pub struct Queue {
     waiting: VecDeque<Notice>,
     hover: bool,
     blocked: bool,
+    /// The list of notifications is on screen (see [`Queue::set_listed`]).
+    listed: bool,
     /// When the critical banner shown gives the notch to what waits behind it (see [`CRITICAL_TURN`]).
     turn: Option<Instant>,
     /// The ids of the banners (not critical ones) that came while blocked: what "while you were away" counts, also the ones
@@ -119,8 +123,38 @@ impl Queue {
         self.blocked
     }
 
+    pub fn listed(&self) -> bool {
+        self.listed
+    }
+
+    /// While the Notifications page is on screen a banner for a notification it lists has nothing to add: those waiting
+    /// go, and one that arrives is not queued. A transient one is in no list, so it waits as any does. A critical one is no
+    /// different here; its sound is notifyd's.
+    pub fn set_listed(&mut self, listed: bool) {
+        if self.listed == listed {
+            return;
+        }
+        self.listed = listed;
+        // What waited while the list was open is never folded into "while you were away": it is in no list to be read in.
+        self.missed.clear();
+        if listed {
+            // The one on the notch goes back to the front of the line, as when the notch is blocked.
+            if let Some((banner, _)) = self.current.take() {
+                self.waiting.push_front(banner);
+            }
+            self.turn = None;
+            self.waiting.retain(|banner| banner.transient);
+            self.away = 0;
+        }
+    }
+
     /// A banner arrives: it shows at once when nothing does, replaces one with its id, else waits.
     pub fn push(&mut self, banner: Notice, now: Instant) {
+        if self.listed && !banner.transient {
+            // It takes the place of a transient one of its id that still waits.
+            self.close(banner.id, now);
+            return;
+        }
         if let Some((shown, until)) = &mut self.current
             && shown.id == banner.id
         {
@@ -157,7 +191,7 @@ impl Queue {
 
     /// Keeps the line to [`QUEUE`]: the oldest waiting banner that is not critical goes first (the "while you were away"
     /// line last of those, it carries a count), and a critical one only when nothing else is left to drop. A banner dropped
-    /// while blocked stays in the count of the away line (its id is in `missed`); the notification itself stays in the centre.
+    /// while blocked stays in the count of the away line (its id is in `missed`); the notification itself stays kept.
     fn trim(&mut self) {
         while self.waiting.len() > QUEUE {
             let at = self
@@ -301,6 +335,7 @@ fn away_notice(count: usize) -> Notice {
         actions: Vec::new(),
         urgency: 1,
         timeout: Some(AWAY_STAY),
+        transient: false,
     }
 }
 
@@ -328,6 +363,7 @@ trait Banners {
         actions: Vec<(String, String)>,
         urgency: u8,
         timeout_ms: u32,
+        transient: bool,
     ) -> zbus::Result<()>;
     #[zbus(signal)]
     fn banner_closed(&self, id: u32) -> zbus::Result<()>;
@@ -358,6 +394,7 @@ pub async fn follow(events: async_channel::Sender<Event>) -> zbus::Result<()> {
                 actions: a.actions.clone(),
                 urgency: a.urgency,
                 timeout: (a.timeout_ms > 0).then(|| Duration::from_millis(u64::from(a.timeout_ms))),
+                transient: a.transient,
             }))
         });
     let closed = proxy
@@ -588,7 +625,7 @@ impl Banners {
     }
 }
 
-/// The button that puts a banner away (the notification stays in the centre), for a pointer that has no swipe and an
+/// The button that puts a banner away (the notification stays kept), for a pointer that has no swipe and an
 /// Island that has no keyboard for Escape. It is labelled for the screen reader and by a tooltip.
 pub fn close_button(on_close: impl Fn() + 'static) -> gtk::Button {
     let button = gtk::Button::from_icon_name("window-close-symbolic");
@@ -628,6 +665,7 @@ pub(crate) fn sample() -> gtk::Widget {
             actions: vec![("reply".into(), "Reply".into())],
             urgency: 1,
             timeout: None,
+            transient: false,
         },
         more: 0,
     }));
@@ -652,6 +690,7 @@ mod tests {
             actions: Vec::new(),
             urgency,
             timeout,
+            transient: false,
         }
     }
 
@@ -779,6 +818,39 @@ mod tests {
         let view = q.view().unwrap();
         assert_eq!((view.banner.id, view.more), (1, 1));
         assert_eq!(q.deadline(), Some(t + secs(605)));
+    }
+
+    #[test]
+    fn only_what_no_list_has_waits_for_the_notch_while_the_list_is_on_screen() {
+        let transient = |id| Notice {
+            transient: true,
+            ..normal(id)
+        };
+        let (mut q, t) = (Queue::default(), Instant::now());
+        q.push(transient(1), t);
+        q.push(banner(2, CRITICAL, None), t);
+        q.set_blocked(true, t);
+        for id in 3..=5 {
+            q.push(normal(id), t);
+        }
+        q.push(transient(6), t);
+        q.set_listed(true);
+        q.push(normal(7), t);
+        for id in 8..=10 {
+            q.push(transient(id), t);
+        }
+        // Its replacement is kept, so the list has it.
+        q.push(normal(10), t);
+        q.set_listed(false);
+        q.set_blocked(false, t + secs(60));
+        // One by one: a line that only counted them would be the last anyone heard of them.
+        for id in [1, 6, 8, 9] {
+            assert_eq!(shown(&q), Some(id));
+            q.dismiss(t + secs(61));
+        }
+        assert_eq!(shown(&q), None);
+        q.push(normal(11), t + secs(62));
+        assert_eq!(shown(&q), Some(11));
     }
 
     #[test]

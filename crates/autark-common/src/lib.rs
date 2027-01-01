@@ -1,15 +1,20 @@
 //! Shared code: config loading, D-Bus helpers and Linen theme tokens.
 
 #[cfg(feature = "style")]
+pub mod a11y;
+#[cfg(feature = "style")]
 pub mod app;
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod backlight;
+pub mod blur;
 #[cfg(feature = "changes")]
 pub mod changes;
 #[cfg(feature = "style")]
 pub mod chrome;
 pub mod config;
+#[cfg(feature = "desk")]
+pub mod desk;
 pub mod desktop;
 pub mod files;
 pub mod frames;
@@ -20,6 +25,7 @@ pub mod hours;
 pub mod kit;
 #[cfg(feature = "launch")]
 pub mod launch;
+pub mod markdown;
 pub mod motion;
 #[cfg(feature = "outside")]
 pub mod outside;

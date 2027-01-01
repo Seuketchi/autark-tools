@@ -31,6 +31,8 @@ const MARGIN: i32 = 6;
 const MENU_OFFSET: i32 = 31;
 /// How long the pointer must be gone before a hiding dock goes.
 const HIDE_AFTER: Duration = Duration::from_millis(400);
+/// How long the compositor has to give the dock the keyboard it asked for before the dock looks whether it will.
+const KEYS_WITHIN: Duration = Duration::from_millis(250);
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
@@ -283,8 +285,9 @@ fn start(app: &gtk::Application) {
     let watched = Rc::downgrade(&dock);
     match toplevels::watch(move |windows| {
         if let Some(dock) = watched.upgrade() {
-            // An event that changes nothing the dock shows is let go.
-            if *dock.windows.borrow() == windows {
+            // An event that changes nothing the dock shows is let go, once there is a dock to show: at a login with no
+            // window open, the first report is the empty list the dock starts with.
+            if dock.built.borrow().is_some() && *dock.windows.borrow() == windows {
                 return;
             }
             *dock.windows.borrow_mut() = windows.to_vec();
@@ -663,12 +666,34 @@ impl Dock {
     }
 
     /// Gives the dock the keyboard, shown, with its first icon focused.
-    fn take_keyboard(&self) {
+    fn take_keyboard(self: &Rc<Self>) {
         self.window.set_keyboard_mode(KeyboardMode::Exclusive);
         self.show();
         if let Some(item) = self.items.borrow().first() {
             item.grab_focus();
         }
+        let dock = Rc::downgrade(self);
+        glib::timeout_add_local_once(KEYS_WITHIN, move || {
+            if let Some(dock) = dock.upgrade() {
+                dock.take_back_unanswered();
+            }
+        });
+    }
+
+    /// A surface that holds the keyboard for itself, as the widgets' edit mode does, leaves the request standing: the
+    /// dock would get the keys when that one closes, with nobody asking for them by then. So it is taken back.
+    fn take_back_unanswered(self: &Rc<Self>) {
+        // Returns once the compositor has dealt with all it was asked: a slow one is waited for, not taken for a no.
+        WidgetExt::display(&self.window).sync();
+        let dock = Rc::downgrade(self);
+        // After GTK has handled what came back with that.
+        glib::idle_add_local_once(move || {
+            if let Some(dock) = dock.upgrade()
+                && !dock.window.is_active()
+            {
+                dock.let_go_of_keyboard();
+            }
+        });
     }
 
     /// Gives the keyboard back to the windows, and lets a hiding dock go.
@@ -1234,6 +1259,9 @@ fn set_input_region(
     );
     if last.replace(key) != key {
         surface.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&rectangle)));
+        // GTK hands it to the compositor with the next frame. This may come after the last one: without another, a still
+        // dock would keep the old region, and miss the clicks on its new icons.
+        window.queue_draw();
     }
 }
 

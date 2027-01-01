@@ -1,5 +1,4 @@
-//! A notification card, the same in banners and the centre: icon, app and time, summary, body,
-//! and action buttons.
+//! A banner's card: icon, app and time, summary, body, and action buttons.
 
 use std::rc::Rc;
 use std::time::SystemTime;

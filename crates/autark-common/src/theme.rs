@@ -673,7 +673,47 @@ pub const MAIL_FACES: std::ops::Range<usize> = 0..7;
 pub const CONTACT_FACES: std::ops::Range<usize> = 7..13;
 
 /// The tokens before the Manor's.
-const SHARED: usize = 85;
+const SHARED: usize = 92;
+
+/// The tokens a desktop widget changes to while a window is in front: every colour gives way to the ink on clear
+/// glass. Each is `behind_` and the name of the token it stands in for; what has none stays as it is.
+pub const BEHIND: [&str; 35] = [
+    "behind_widget",
+    "behind_surface",
+    "behind_border",
+    "behind_text",
+    "behind_text2",
+    "behind_accent",
+    "behind_on_accent",
+    "behind_accent_soft",
+    "behind_accent_text",
+    "behind_glass_edge",
+    "behind_glass_line",
+    "behind_glass_shadow",
+    "behind_control",
+    "behind_track",
+    "behind_knob",
+    "behind_sys_blue",
+    "behind_sys_gray",
+    "behind_sys_cyan",
+    "behind_sys_red",
+    "behind_sys_orange",
+    "behind_sys_purple",
+    "behind_sys_green",
+    "behind_sys_indigo",
+    "behind_sys_yellow",
+    "behind_danger",
+    "behind_warning",
+    "behind_bubble_line",
+    "behind_card",
+    "behind_alert",
+    "behind_sun",
+    "behind_dot_blue",
+    "behind_on_event",
+    "behind_dot_orange",
+    "behind_cold",
+    "behind_cloud",
+];
 
 /// The colour tokens of a look, as `#RRGGBB` or CSS colour strings. [`Palette::gtk_css`] emits them all as
 /// `@define-color` lines, so a stylesheet says `@glass` and gets the right one in either look.
@@ -811,6 +851,22 @@ pub struct Palette {
     pub dot_blue: String,
     /// A note in no folder.
     pub dot_gray: String,
+    /// A desktop widget's own glass.
+    pub widget: String,
+    /// What is kept cold: the Fridge's drawing.
+    pub cold: String,
+    /// A cloud in the weather's sky.
+    pub cloud: String,
+    /// Words on a `dot_blue` fill: an event in Coming up.
+    pub on_event: String,
+    /// The sun on the clock's day line and in the weather's sky.
+    pub sun: String,
+    /// The plate under something to look at soon.
+    pub alert: String,
+    /// Under a widget's glass.
+    pub glass_shadow: String,
+    /// What [`BEHIND`]'s tokens are in this theme: a widget while a window is in front.
+    pub behind: [String; BEHIND.len()],
     /// [`MANOR`]'s colours in this theme, then in the Island.
     pub manor: [String; 2 * MANOR.len()],
 }
@@ -949,6 +1005,14 @@ impl Palette {
             dot_purple: String::new(),
             dot_blue: String::new(),
             dot_gray: String::new(),
+            widget: String::new(),
+            cold: String::new(),
+            cloud: String::new(),
+            on_event: String::new(),
+            sun: String::new(),
+            alert: String::new(),
+            glass_shadow: String::new(),
+            behind: std::array::from_fn(|_| String::new()),
             manor: std::array::from_fn(|_| String::new()),
         }
     }
@@ -965,6 +1029,66 @@ impl Palette {
         self.manor = std::array::from_fn(|at| {
             let dark = dark || at >= MANOR.len();
             css(MANOR[at % MANOR.len()].2[look(dark)])
+        });
+    }
+
+    /// The desktop widgets' tokens, after the rest of the look. No fill is more see-through than `floor`. Frost's are
+    /// the design's; Linen has no drawing, so its are derived from its surface and its ink.
+    fn set_widgets(&mut self, design: Design, dark: bool, floor: f64) {
+        let pick = |light: &str, night: &str| if dark { night } else { light }.to_owned();
+        let frost = design == Design::Frost;
+        let surface = self.surface.clone();
+        self.widget = rgba(&surface, floor.max(if dark { 0.90 } else { 0.92 }));
+        (self.cold, self.alert) = if frost {
+            (pick("#DCEAF6", "#22344C"), pick("#FCEDE6", "#3A2A2B"))
+        } else {
+            (
+                mix(&self.sys_blue, &surface, if dark { 0.20 } else { 0.14 }),
+                mix(&self.sys_orange, &surface, if dark { 0.16 } else { 0.12 }),
+            )
+        };
+        self.cloud = if dark {
+            if frost { "#C9D4E4" } else { "#D9D3C9" }.to_owned()
+        } else {
+            rgba("#FFFFFF", 0.95)
+        };
+        self.on_event = match (dark, frost) {
+            (false, _) => "#FFFFFF".to_owned(),
+            (true, true) => "#0B1524".to_owned(),
+            (true, false) => surface.clone(),
+        };
+        self.sun = pick("#F2A33A", "#FFD08A");
+        self.glass_shadow = rgba("#000000", if dark { 0.35 } else { 0.25 });
+
+        let paper = if dark { surface } else { "#FFFFFF".to_owned() };
+        let ink = |alpha: f64| rgba(&self.text, alpha);
+        let tint = match (frost, dark) {
+            (true, false) => "#F7F9F9",
+            (true, true) => "#1B2B4A",
+            (false, _) => &self.surface,
+        };
+        self.behind = BEHIND.map(|name| match name {
+            "behind_widget" => rgba(tint, floor.max(if dark { 0.50 } else { 0.45 })),
+            "behind_surface" | "behind_glass_shadow" => "transparent".to_owned(),
+            "behind_border" | "behind_track" => ink(0.18),
+            "behind_text" | "behind_text2" | "behind_accent_text" | "behind_danger"
+            | "behind_warning" | "behind_dot_orange" => self.text.clone(),
+            "behind_accent" | "behind_dot_blue" => ink(0.75),
+            "behind_on_accent" | "behind_on_event" | "behind_knob" => paper.clone(),
+            "behind_accent_soft" => ink(if dark { 0.10 } else { 0.08 }),
+            "behind_glass_edge" => rgba("#FFFFFF", if dark { 0.24 } else { 0.60 }),
+            "behind_glass_line" if dark => rgba("#000000", 0.18),
+            "behind_glass_line" => rgba("#1C2A33", 0.08),
+            "behind_control" => ink(if dark { 0.12 } else { 0.09 }),
+            "behind_bubble_line" if frost => pick("#3A4642", "#1B2B4A"),
+            "behind_bubble_line" => pick("#4A453F", "#3A3731"),
+            "behind_card" => rgba("#FFFFFF", if dark { 0.08 } else { 0.30 }),
+            "behind_alert" | "behind_cold" => ink(if dark { 0.08 } else { 0.07 }),
+            "behind_sun" => "#FFFFFF".to_owned(),
+            "behind_cloud" if frost => pick("#65727A", "#8E9BB3"),
+            "behind_cloud" => pick("#736E66", "#9A948A"),
+            // The system colours.
+            _ => ink(if dark { 0.80 } else { 0.65 }),
         });
     }
 
@@ -1135,6 +1259,7 @@ impl Palette {
         palette.veil = rgba(&palette.surface, 0.70);
         palette.legible_accent_text(dark, None);
         palette.set_on_danger();
+        palette.set_widgets(Design::Linen, dark, if contrast { 0.92 } else { 0.0 });
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#CFC8BD", "#B3AC9F", "#5A554D", "#7D776C")
@@ -1301,6 +1426,7 @@ impl Palette {
         palette.legible_accent_text(dark, (!dark).then_some(card.as_str()));
         palette.set_on_danger();
         palette.set_manor(Design::Frost, dark);
+        palette.set_widgets(Design::Frost, dark, floor);
         if contrast {
             let (text2, text3, border, faint) = if dark {
                 ("#D1D1D6", "#AEAEB2", "#636366", "#7C7C80")
@@ -1358,7 +1484,7 @@ impl Palette {
             .collect()
     }
 
-    pub fn tokens(&self) -> [(&'static str, &str); SHARED + 2 * MANOR.len()] {
+    pub fn tokens(&self) -> [(&'static str, &str); SHARED + 2 * MANOR.len() + BEHIND.len()] {
         let shared: [(&'static str, &str); SHARED] = [
             ("ground", &self.ground),
             ("surface", &self.surface),
@@ -1443,6 +1569,13 @@ impl Palette {
             ("dot_purple", &self.dot_purple),
             ("dot_blue", &self.dot_blue),
             ("dot_gray", &self.dot_gray),
+            ("widget", &self.widget),
+            ("cold", &self.cold),
+            ("cloud", &self.cloud),
+            ("on_event", &self.on_event),
+            ("sun", &self.sun),
+            ("alert", &self.alert),
+            ("glass_shadow", &self.glass_shadow),
             ("paper_ink2", &self.paper_ink2),
             ("paper_fold", &self.paper_fold),
             ("paper_inside", &self.paper_inside),
@@ -1450,6 +1583,9 @@ impl Palette {
         std::array::from_fn(|at| {
             shared.get(at).copied().unwrap_or_else(|| {
                 let at = at - SHARED;
+                if let Some(behind) = at.checked_sub(2 * MANOR.len()) {
+                    return (BEHIND[behind], self.behind[behind].as_str());
+                }
                 let (name, island, _) = MANOR[at % MANOR.len()];
                 let name = if at < MANOR.len() { name } else { island };
                 (name, self.manor[at].as_str())
@@ -3094,6 +3230,170 @@ windowcontrols:not(.autark-controls) button.close:hover {
             })
     }
 
+    /// The desktop widgets' tokens are the design's: a card's own glass, and what every colour becomes while a window
+    /// is in front.
+    #[test]
+    fn widgets_have_the_designs_tokens_in_front_and_behind() {
+        let day = Palette::frost(false, "green", false, true);
+        let night = Palette::frost(true, "green", false, true);
+        for (name, light, dark) in [
+            (
+                "widget",
+                "rgba(252, 252, 251, 0.92)",
+                "rgba(21, 28, 39, 0.90)",
+            ),
+            ("cold", "#DCEAF6", "#22344C"),
+            ("cloud", "rgba(255, 255, 255, 0.95)", "#C9D4E4"),
+            ("on_event", "#FFFFFF", "#0B1524"),
+            ("sun", "#F2A33A", "#FFD08A"),
+            ("alert", "#FCEDE6", "#3A2A2B"),
+            ("glass_shadow", "rgba(0, 0, 0, 0.25)", "rgba(0, 0, 0, 0.35)"),
+            (
+                "behind_widget",
+                "rgba(247, 249, 249, 0.45)",
+                "rgba(27, 43, 74, 0.50)",
+            ),
+            ("behind_surface", "transparent", "transparent"),
+            (
+                "behind_border",
+                "rgba(23, 32, 29, 0.18)",
+                "rgba(241, 244, 245, 0.18)",
+            ),
+            ("behind_text", "#17201D", "#F1F4F5"),
+            ("behind_text2", "#17201D", "#F1F4F5"),
+            (
+                "behind_accent",
+                "rgba(23, 32, 29, 0.75)",
+                "rgba(241, 244, 245, 0.75)",
+            ),
+            ("behind_on_accent", "#FFFFFF", "#151C27"),
+            (
+                "behind_accent_soft",
+                "rgba(23, 32, 29, 0.08)",
+                "rgba(241, 244, 245, 0.10)",
+            ),
+            ("behind_accent_text", "#17201D", "#F1F4F5"),
+            (
+                "behind_glass_edge",
+                "rgba(255, 255, 255, 0.60)",
+                "rgba(255, 255, 255, 0.24)",
+            ),
+            (
+                "behind_glass_line",
+                "rgba(28, 42, 51, 0.08)",
+                "rgba(0, 0, 0, 0.18)",
+            ),
+            ("behind_glass_shadow", "transparent", "transparent"),
+            (
+                "behind_control",
+                "rgba(23, 32, 29, 0.09)",
+                "rgba(241, 244, 245, 0.12)",
+            ),
+            (
+                "behind_track",
+                "rgba(23, 32, 29, 0.18)",
+                "rgba(241, 244, 245, 0.18)",
+            ),
+            ("behind_knob", "#FFFFFF", "#151C27"),
+            (
+                "behind_sys_blue",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_gray",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_cyan",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_red",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_orange",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_purple",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_green",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_indigo",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            (
+                "behind_sys_yellow",
+                "rgba(23, 32, 29, 0.65)",
+                "rgba(241, 244, 245, 0.80)",
+            ),
+            ("behind_danger", "#17201D", "#F1F4F5"),
+            ("behind_warning", "#17201D", "#F1F4F5"),
+            ("behind_bubble_line", "#3A4642", "#1B2B4A"),
+            (
+                "behind_card",
+                "rgba(255, 255, 255, 0.30)",
+                "rgba(255, 255, 255, 0.08)",
+            ),
+            (
+                "behind_alert",
+                "rgba(23, 32, 29, 0.07)",
+                "rgba(241, 244, 245, 0.08)",
+            ),
+            ("behind_sun", "#FFFFFF", "#FFFFFF"),
+            (
+                "behind_dot_blue",
+                "rgba(23, 32, 29, 0.75)",
+                "rgba(241, 244, 245, 0.75)",
+            ),
+            ("behind_on_event", "#FFFFFF", "#151C27"),
+            ("behind_dot_orange", "#17201D", "#F1F4F5"),
+            (
+                "behind_cold",
+                "rgba(23, 32, 29, 0.07)",
+                "rgba(241, 244, 245, 0.08)",
+            ),
+            ("behind_cloud", "#65727A", "#8E9BB3"),
+        ] {
+            assert_eq!(token(&day, name), light, "{name} by day");
+            assert_eq!(token(&night, name), dark, "{name} by night");
+        }
+        // More contrast leaves less of the wallpaper in a card, in front and behind.
+        let clear = Palette::frost(true, "green", true, true);
+        assert!(alpha_of(token(&clear, "widget")) >= 0.92);
+        assert!(alpha_of(token(&clear, "behind_widget")) >= 0.92);
+    }
+
+    /// Linen has no drawing of its own: its widget tokens are derived from its surface and its ink.
+    #[test]
+    fn linen_derives_the_widget_tokens() {
+        for dark in [false, true] {
+            let linen = Palette::linen(dark, "sage", false);
+            let card = token(&linen, "widget");
+            assert_eq!(over(card, &linen.surface), linen.surface);
+            assert_eq!(token(&linen, "behind_text"), linen.text);
+            assert_eq!(
+                token(&linen, "behind_on_accent"),
+                token(&linen, "behind_on_event")
+            );
+            assert!(alpha_of(token(&linen, "behind_widget")) <= 0.50);
+            assert!(alpha_of(token(&Palette::linen(dark, "sage", true), "behind_widget")) >= 0.92);
+        }
+    }
+
     #[test]
     fn notes_have_a_card_and_five_folder_dots() {
         for design in [Design::Linen, Design::Frost] {
@@ -3282,7 +3582,7 @@ windowcontrols:not(.autark-controls) button.close:hover {
     fn tokens_are_unique_and_all_emitted() {
         let palette = Palette::frost(true, "blue", false, true);
         let tokens = palette.tokens();
-        assert_eq!(tokens.len(), 125);
+        assert_eq!(tokens.len(), 167);
         let mut names: Vec<_> = tokens.iter().map(|(name, _)| *name).collect();
         names.sort_unstable();
         names.dedup();

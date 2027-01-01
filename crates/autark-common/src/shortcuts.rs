@@ -862,7 +862,7 @@ const KNOWN: &[Action] = &[
     ),
     Action::command(
         "System",
-        "Notification centre",
+        "Notifications",
         Runs("org.autark.Notifications1"),
         "autark_notification_centre",
         "gdbus call --session --dest org.autark.Notifications1 --object-path /org/autark/Notifications --method org.autark.Notifications1.Toggle",

@@ -1,0 +1,27 @@
+/* Resources: a figure and the last minute of it. */
+.resources .name {
+  font-size: 12px;
+}
+
+.resources .value {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.resources.small .value {
+  font-size: 28px;
+  font-weight: 500;
+}
+
+.resources.medium .name,
+.resources.small .name {
+  color: @text2;
+}
+
+.resources.large .name {
+  font-size: 13px;
+}
+
+.resources.small .graph {
+  margin: 0 -14px -14px;
+}

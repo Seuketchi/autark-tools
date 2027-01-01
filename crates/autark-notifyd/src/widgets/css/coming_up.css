@@ -1,0 +1,38 @@
+/* Coming up. */
+.manor-in {
+  font-size: 12px;
+  font-weight: 500;
+  color: @accent_text;
+}
+
+.manor-card .manor-event {
+  padding: 0 10px;
+  border-radius: 6px;
+  background-color: @dot_blue;
+}
+
+.manor-card .manor-event label {
+  color: @on_event;
+  font-size: 12px;
+}
+
+.manor-card .manor-event .manor-event-title {
+  font-weight: 600;
+}
+
+.manor-card.coming separator {
+  min-height: 1px;
+  background-color: @border;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-event {
+  background-color: @behind_dot_blue;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-event label {
+  color: @behind_on_event;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card.coming separator {
+  background-color: @behind_border;
+}

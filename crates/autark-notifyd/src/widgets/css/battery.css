@@ -1,0 +1,65 @@
+/* Battery: a ring a device; the large card draws the laptop's in a panel of its own. */
+.battery .level {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.battery .name {
+  font-size: 11px;
+  color: @text2;
+}
+
+.battery .device {
+  min-height: 46px;
+}
+
+.battery .device .name {
+  font-size: 13px;
+  font-weight: 500;
+  color: @text;
+}
+
+.battery .device .level {
+  font-weight: normal;
+  color: @text2;
+}
+
+/* No more than three classes, so that the look behind a window still wins. */
+.battery .level.low {
+  color: @danger;
+}
+
+.battery separator {
+  min-height: 1px;
+  background-color: @track;
+}
+
+.battery .panel {
+  border-radius: 8px;
+  background-color: @cold;
+  background-image: radial-gradient(ellipse farthest-side at 85% 0%, alpha(@dot_blue, 0.2), alpha(@dot_blue, 0));
+}
+
+window.desktop-widgets.behind .widget-slot .battery .panel {
+  background-color: @behind_cold;
+  background-image: none;
+}
+
+window.desktop-widgets.behind .widget-slot .battery separator {
+  background-color: @behind_track;
+}
+
+.battery .whose {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.battery .big {
+  font-size: 44px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.battery .status {
+  font-size: 12px;
+}

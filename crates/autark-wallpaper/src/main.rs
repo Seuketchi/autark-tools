@@ -10,13 +10,15 @@
 //! its light ones in the dark) is drawn too, once, so that a flip has nothing left to draw.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
-use autark_common::{motion, theme, wallpaper};
+use autark_common::{files, motion, theme, wallpaper};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use toml_edit::{DocumentMut, Item};
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()
@@ -346,7 +348,7 @@ fn background(app: &gtk::Application, monitor: &gdk::Monitor, name: &str) -> Rc<
     background
 }
 
-/// What the desktop's right-click menu offers: a label and the command it runs.
+/// The desktop's right-click menu under the widgets' two lines: a label and the command it runs.
 const MENU: [(&str, &[&str]); 5] = [
     ("Change Wallpaper", &["autark-settings", "dock"]),
     ("Display Settings", &["autark-settings", "display"]),
@@ -355,6 +357,189 @@ const MENU: [(&str, &[&str]); 5] = [
     ("Settings", &["autark-settings"]),
 ];
 
+/// The widgets' state file, which `autark-notifyd` keeps and watches: `$XDG_STATE_HOME/autark/widgets.toml`.
+fn widgets_file() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state"));
+    state.join("autark/widgets.toml")
+}
+
+/// The file as it stands; an empty one if there is none yet.
+fn widgets_document(path: &Path) -> Result<DocumentMut, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text
+            .parse()
+            .map_err(|error: toml_edit::TomlError| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Whether the widgets are on the desktop.
+fn widgets_shown(path: &Path) -> bool {
+    widgets_document(path)
+        .ok()
+        .and_then(|document| document.get("desktop")?.as_bool())
+        .unwrap_or(false)
+}
+
+/// How long the menu waits for another program that is writing the widgets' file; the desktop is held still meanwhile.
+const TURN: Duration = Duration::from_millis(500);
+
+/// Writes `desktop` and leaves the rest of the file as it is, in turn with notifyd and Settings, which write it too.
+/// A file that can't be read or parsed is not written over, as that would lose the layout.
+fn show_widgets(path: &Path, shown: bool) -> Result<(), String> {
+    files::locked(path, TURN, || {
+        let mut document = widgets_document(path)?;
+        match document.get_mut("desktop").and_then(Item::as_value_mut) {
+            // The comment after the old value stays.
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = shown.into();
+                *old.decor_mut() = decor;
+            }
+            None => {
+                document.insert("desktop", toml_edit::value(shown));
+            }
+        }
+        files::write_atomically(path, document.to_string().as_bytes())
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|error| error.to_string())?
+}
+
+/// Asks `autark-notifyd` for edit mode, where widgets are added, moved and removed.
+fn edit_widgets() {
+    glib::spawn_future_local(async {
+        match zbus::Connection::session().await {
+            Ok(bus) => ask_for_edit_widgets(&bus).await,
+            Err(error) => eprintln!("autark-wallpaper: Edit widgets: {error}"),
+        }
+    });
+}
+
+async fn ask_for_edit_widgets(bus: &zbus::Connection) {
+    let asked = bus
+        .call_method(
+            Some("org.autark.Notifications1"),
+            "/org/autark/Notifications",
+            Some("org.autark.Notifications1"),
+            "EditWidgets",
+            &(),
+        )
+        .await;
+    if let Err(error) = asked {
+        let why = format!("autark-notifyd did not answer: {error}");
+        tell_failure(bus, "Edit widgets could not be opened", &why).await;
+    }
+}
+
+/// Says in a notification that a line of the menu did not do its work: nobody reads this process's log.
+async fn tell_failure(bus: &zbus::Connection, summary: &str, why: &str) {
+    let hints: std::collections::HashMap<&str, zbus::Variant<'_>> = Default::default();
+    let sent = bus
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "Autark",
+                0u32,
+                "dialog-error",
+                summary,
+                why,
+                Vec::<&str>::new(),
+                hints,
+                -1i32,
+            ),
+        )
+        .await;
+    if let Err(error) = sent {
+        eprintln!("autark-wallpaper: {summary}: {why} (not said: {error})");
+    }
+}
+
+fn run(command: &[&str]) {
+    let command: Vec<&std::ffi::OsStr> = command.iter().map(std::ffi::OsStr::new).collect();
+    if let Err(error) = gtk::gio::Subprocess::newv(&command, gtk::gio::SubprocessFlags::NONE) {
+        eprintln!(
+            "autark-wallpaper: {}: {error}",
+            command[0].to_string_lossy()
+        );
+    }
+}
+
+/// A line of the menu, its words after a tick's place, which is filled while a line that has a tick is on.
+fn line(popover: &gtk::Popover, label: &str, ticked: Option<bool>) -> gtk::Button {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let tick = gtk::Image::from_icon_name("object-select-symbolic");
+    tick.set_opacity(if ticked == Some(true) { 1.0 } else { 0.0 });
+    content.append(&tick);
+    content.append(&gtk::Label::builder().label(label).xalign(0.0).build());
+    let role = match ticked {
+        Some(_) => gtk::AccessibleRole::MenuItemCheckbox,
+        None => gtk::AccessibleRole::Button,
+    };
+    let button = gtk::Button::builder()
+        .child(&content)
+        .accessible_role(role)
+        .build();
+    button.add_css_class("flat");
+    button.update_property(&[gtk::accessible::Property::Label(label)]);
+    if let Some(on) = ticked {
+        let checked = if on {
+            gtk::AccessibleTristate::True
+        } else {
+            gtk::AccessibleTristate::False
+        };
+        button.update_state(&[gtk::accessible::State::Checked(checked)]);
+    }
+    button.connect_clicked({
+        let popover = popover.downgrade();
+        move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        }
+    });
+    button
+}
+
+/// What the menu holds: the widgets' two lines, as `widgets` has them now, and under a rule the rest.
+fn lines(popover: &gtk::Popover, widgets: &Path) -> gtk::Box {
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let edit = line(popover, "Edit widgets…", None);
+    edit.connect_clicked(|_| edit_widgets());
+    list.append(&edit);
+    let shown = widgets_shown(widgets);
+    let show = line(popover, "Show widgets on the desktop", Some(shown));
+    let widgets = widgets.to_owned();
+    show.connect_clicked(move |_| {
+        let Err(error) = show_widgets(&widgets, !shown) else {
+            return;
+        };
+        let why = format!("{}: {error}", widgets.display());
+        glib::spawn_future_local(async move {
+            let summary = "The widgets could not be switched";
+            match zbus::Connection::session().await {
+                Ok(bus) => tell_failure(&bus, summary, &why).await,
+                Err(error) => eprintln!("autark-wallpaper: {summary}: {why} (no bus: {error})"),
+            }
+        });
+    });
+    list.append(&show);
+    list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    for (label, command) in MENU {
+        let button = line(popover, label, None);
+        button.connect_clicked(move |_| run(command));
+        list.append(&button);
+    }
+    list
+}
+
 /// The menu at the pointer, gone once a choice is made or a click lands elsewhere.
 fn menu(window: &gtk::ApplicationWindow, x: f64, y: f64) {
     let popover = gtk::Popover::new();
@@ -362,29 +547,7 @@ fn menu(window: &gtk::ApplicationWindow, x: f64, y: f64) {
     popover.set_has_arrow(false);
     popover.set_halign(gtk::Align::Start);
     popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    for (label, command) in MENU {
-        let button = gtk::Button::with_label(label);
-        button.add_css_class("flat");
-        button.connect_clicked({
-            let popover = popover.clone();
-            move |_| {
-                popover.popdown();
-                let command: Vec<&std::ffi::OsStr> =
-                    command.iter().map(std::ffi::OsStr::new).collect();
-                if let Err(error) =
-                    gtk::gio::Subprocess::newv(&command, gtk::gio::SubprocessFlags::NONE)
-                {
-                    eprintln!(
-                        "autark-wallpaper: {}: {error}",
-                        command[0].to_string_lossy()
-                    );
-                }
-            }
-        });
-        list.append(&button);
-    }
-    popover.set_child(Some(&list));
+    popover.set_child(Some(&lines(&popover, &widgets_file())));
     popover.connect_closed(|popover| {
         let popover = popover.clone();
         glib::idle_add_local_once(move || popover.unparent());
@@ -394,6 +557,11 @@ fn menu(window: &gtk::ApplicationWindow, x: f64, y: f64) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::io::BufRead;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -403,6 +571,255 @@ mod tests {
             .find(|(label, _)| *label == "Change Wallpaper")
             .expect("in the desktop's menu");
         assert_eq!(command, ["autark-settings", "dock"]);
+    }
+
+    const STATE: &str = "# mine\nhidden = [\"manor-meal\"]\ndesktop = false # for now\nlayout = [\n    \
+                         { kind = \"clock\", size = \"large\", column = 0, row = 0 },\n]\n";
+
+    /// A folder of this test's own, and the widgets' file in it.
+    fn widgets_in(name: &str, text: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("autark-wallpaper-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("widgets.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn the_switch_writes_only_desktop_and_keeps_the_layout() {
+        let path = widgets_in("switch", STATE);
+        assert!(!widgets_shown(&path));
+        show_widgets(&path, true).unwrap();
+        assert_eq!(read(&path), STATE.replace("false", "true"));
+        assert!(widgets_shown(&path));
+        show_widgets(&path, false).unwrap();
+        assert_eq!(read(&path), STATE);
+
+        // As a hand would write it: the key goes above the tables.
+        let tables = "[[layout]]\nkind = \"note\"\nsize = \"large\"\ncolumn = 3\nrow = 0\n";
+        let path = widgets_in("tables", tables);
+        show_widgets(&path, true).unwrap();
+        assert_eq!(read(&path), format!("desktop = true\n{tables}"));
+    }
+
+    #[test]
+    fn the_switch_and_another_writer_lose_nothing_of_each_others() {
+        let path = widgets_in("turns", "desktop = false\nweather = false\n");
+        for round in 0..60 {
+            let on = round % 2 == 0;
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|writers| {
+                writers.spawn(|| {
+                    together.wait();
+                    show_widgets(&path, on).unwrap();
+                });
+                // As notifyd writes: under the lock, its own key.
+                writers.spawn(|| {
+                    together.wait();
+                    files::locked(&path, Duration::from_secs(2), || {
+                        let mut document = widgets_document(&path).unwrap();
+                        document["weather"] = toml_edit::value(on);
+                        files::write_atomically(&path, document.to_string().as_bytes()).unwrap();
+                    })
+                    .unwrap();
+                });
+            });
+            assert_eq!(
+                read(&path),
+                format!("desktop = {on}\nweather = {on}\n"),
+                "round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_switch_gives_up_on_a_file_another_program_holds() {
+        let path = widgets_in("held", "desktop = false\n");
+        let (held, holding) = std::sync::mpsc::channel();
+        std::thread::scope(|other| {
+            other.spawn(|| {
+                files::locked(&path, Duration::ZERO, || {
+                    held.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(1500));
+                })
+                .unwrap();
+            });
+            holding.recv().unwrap();
+            let why = show_widgets(&path, true).expect_err("not while it is held");
+            assert_eq!(why, "another program is writing it");
+            assert_eq!(read(&path), "desktop = false\n");
+        });
+    }
+
+    #[test]
+    fn with_no_file_yet_the_switch_makes_one() {
+        let path = widgets_in("none", "")
+            .with_file_name("new")
+            .join("widgets.toml");
+        assert!(!widgets_shown(&path));
+        show_widgets(&path, true).unwrap();
+        assert_eq!(read(&path), "desktop = true\n");
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_left_as_it_is() {
+        let path = widgets_in("broken", "desktop = tru\n");
+        assert!(show_widgets(&path, true).is_err());
+        assert_eq!(read(&path), "desktop = tru\n");
+    }
+
+    /// A bus of the test's own, stopped when this drops.
+    struct Bus(std::process::Child, String);
+
+    impl Bus {
+        fn start() -> Self {
+            let mut daemon = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("dbus-daemon");
+            let mut address = String::new();
+            std::io::BufReader::new(daemon.stdout.take().expect("its output"))
+                .read_line(&mut address)
+                .expect("its address");
+            Self(daemon, address.trim().to_owned())
+        }
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// What it was told: each notification's summary and body.
+    #[derive(Clone, Default)]
+    struct Notifications(Arc<Mutex<Vec<(String, String)>>>);
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl Notifications {
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &self,
+            _app_name: String,
+            _replaces_id: u32,
+            _app_icon: String,
+            summary: String,
+            body: String,
+            _actions: Vec<String>,
+            _hints: HashMap<String, zbus::OwnedVariant>,
+            _expire_timeout: i32,
+        ) -> u32 {
+            self.0.lock().unwrap().push((summary, body));
+            1
+        }
+    }
+
+    /// Serves `told` as the notification server of the bus that `builder` connects to.
+    async fn serve(
+        builder: zbus::connection::Builder<'_>,
+        told: &Notifications,
+    ) -> zbus::Connection {
+        builder
+            .serve_at("/org/freedesktop/Notifications", told.clone())
+            .name("org.freedesktop.Notifications")
+            .build()
+            .await
+            .expect("on the bus, with no other notification server on it")
+    }
+
+    #[test]
+    fn edit_widgets_with_nothing_to_answer_it_is_said_in_a_notification() {
+        let bus = Bus::start();
+        let told = Notifications::default();
+        glib::MainContext::new().block_on(async {
+            let address = bus.1.as_str();
+            let _server = serve(zbus::connection::Builder::address(address), &told).await;
+            let ours = zbus::connection::Builder::address(address)
+                .build()
+                .await
+                .expect("connected");
+            ask_for_edit_widgets(&ours).await;
+        });
+        let told = told.0.lock().unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, "Edit widgets could not be opened");
+        assert!(
+            told[0].1.starts_with("autark-notifyd did not answer: "),
+            "{told:?}"
+        );
+    }
+
+    /// The menu's buttons, top to bottom: words, and the tick's opacity.
+    fn buttons(list: &gtk::Box) -> Vec<(String, gtk::Button, f64)> {
+        std::iter::successors(list.first_child(), gtk::Widget::next_sibling)
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .map(|button| {
+                let content = button.child().expect("its line");
+                let tick = content.first_child().expect("a tick's place");
+                let words = tick.next_sibling().and_downcast::<gtk::Label>();
+                let words = words.expect("words").text().to_string();
+                (words, button, tick.opacity())
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display"]
+    fn the_widgets_lines_come_first_and_the_tick_follows_the_file() {
+        gtk::init().expect("a display");
+        let path = widgets_in("menu", STATE);
+        let popover = gtk::Popover::new();
+        let open = || buttons(&lines(&popover, &path));
+        let words: Vec<String> = open().into_iter().map(|(words, ..)| words).collect();
+        assert_eq!(
+            words,
+            [
+                "Edit widgets…",
+                "Show widgets on the desktop",
+                "Change Wallpaper",
+                "Display Settings",
+                "Open Files",
+                "Activity",
+                "Settings",
+            ]
+        );
+        let (_, switch, tick) = open().swap_remove(1);
+        assert_eq!(tick, 0.0);
+        switch.emit_clicked();
+        assert_eq!(read(&path), STATE.replace("false", "true"));
+        let (_, switch, tick) = open().swap_remove(1);
+        assert_eq!(tick, 1.0);
+        switch.emit_clicked();
+        assert_eq!(read(&path), STATE);
+
+        // A file that does not parse is left alone, and that is said.
+        let told = Notifications::default();
+        let _server =
+            glib::MainContext::new().block_on(serve(zbus::connection::Builder::session(), &told));
+        std::fs::write(&path, "desktop = tru\n").unwrap();
+        let (_, switch, _) = open().swap_remove(1);
+        switch.emit_clicked();
+        let end = Instant::now() + Duration::from_secs(10);
+        while told.0.lock().unwrap().is_empty() {
+            assert!(Instant::now() < end, "nothing was said");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let told = told.0.lock().unwrap();
+        assert_eq!(told[0].0, "The widgets could not be switched");
+        assert!(
+            told[0].1.starts_with(&format!("{}: ", path.display())),
+            "{told:?}"
+        );
+        assert_eq!(read(&path), "desktop = tru\n");
     }
 
     #[test]

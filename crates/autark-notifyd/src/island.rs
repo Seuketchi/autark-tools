@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use zbus::object_server::SignalEmitter;
 
 use crate::server::{self, Notification};
 
@@ -45,6 +46,47 @@ pub fn banner_timeout(notification: &Notification, default_seconds: u32) -> Opti
     }))
 }
 
+/// Hands `notification`'s banner to the Island, to stay for `timeout` (`None`: until it is dismissed).
+pub async fn send_banner(
+    connection: &zbus::Connection,
+    notification: &Notification,
+    timeout: Option<Duration>,
+) {
+    let n = notification;
+    if let Ok(emitter) = SignalEmitter::new(connection, server::CONTROL_PATH) {
+        let _ = server::Control::banner(
+            &emitter,
+            n.id,
+            &n.app_name,
+            &n.icon,
+            &n.summary,
+            &n.body,
+            n.actions.clone(),
+            n.urgency,
+            timeout.map_or(0, |t| t.as_millis().clamp(1, u128::from(u32::MAX)) as u32),
+            n.transient,
+        )
+        .await;
+    }
+}
+
+/// What `Toggle` does, the bar's button and the shortcut: the Island opens on its Notifications page, and closes it when
+/// that page is showing. With no Island there is no page, and nothing happens.
+pub async fn toggle(connection: &zbus::Connection, present: bool) -> zbus::Result<()> {
+    if present {
+        connection
+            .call_method(
+                Some(NAME),
+                "/org/autark/Island",
+                Some(NAME),
+                "Open",
+                &("notifications",),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Reports whether the Island has an owner now and each time that changes, until the connection ends.
 pub async fn watch(connection: zbus::Connection, changed: impl Fn(bool)) -> zbus::Result<()> {
     let bus = zbus::fdo::DBusProxy::new(&connection).await?;
@@ -65,6 +107,64 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
 
+    /// A bus daemon of the test's own, stopped when dropped, and its address.
+    struct Bus(std::process::Child, String);
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn private_bus() -> Bus {
+        use std::io::BufRead;
+
+        let mut child = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon");
+        let mut address = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        Bus(child, address.trim().to_owned())
+    }
+
+    /// The Island's `Open`, saying which pages were asked for.
+    struct Island(async_channel::Sender<String>);
+
+    #[zbus::interface(name = "org.autark.Island1")]
+    impl Island {
+        async fn open(&self, page: &str) {
+            let _ = self.0.send(page.to_owned()).await;
+        }
+    }
+
+    #[test]
+    fn toggle_opens_the_islands_notifications_page_and_does_nothing_with_no_island() {
+        let bus = private_bus();
+        let (pages, opened) = async_channel::unbounded();
+        zbus::block_on(async {
+            let _island = zbus::connection::Builder::address(bus.1.as_str())
+                .name(NAME)
+                .serve_at("/org/autark/Island", Island(pages))
+                .build()
+                .await
+                .unwrap();
+            let daemon = zbus::connection::Builder::address(bus.1.as_str())
+                .build()
+                .await
+                .unwrap();
+            toggle(&daemon, false).await.unwrap();
+            assert!(opened.is_empty(), "with no Island there is no page");
+            toggle(&daemon, true).await.unwrap();
+        });
+        assert_eq!(opened.try_recv().as_deref(), Ok("notifications"));
+        assert!(opened.is_empty());
+    }
+
     fn note(timeout: i32, urgency: u8) -> Notification {
         Notification {
             id: 1,
@@ -82,6 +182,50 @@ mod tests {
             resident: false,
             received: SystemTime::UNIX_EPOCH,
         }
+    }
+
+    #[test]
+    fn the_banner_signal_says_when_a_notification_is_not_kept() {
+        type Banner = (
+            u32,
+            String,
+            String,
+            String,
+            String,
+            Vec<(String, String)>,
+            u8,
+            u32,
+            bool,
+        );
+        let bus = private_bus();
+        zbus::block_on(async {
+            let island = zbus::connection::Builder::address(bus.1.as_str())
+                .build()
+                .await
+                .unwrap();
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .member("Banner")
+                .build()
+                .unwrap();
+            let mut heard = zbus::MessageStream::for_match_rule(rule, &island, None)
+                .await
+                .unwrap();
+            let daemon = zbus::connection::Builder::address(bus.1.as_str())
+                .build()
+                .await
+                .unwrap();
+            for transient in [false, true] {
+                let notification = Notification {
+                    transient,
+                    ..note(-1, 1)
+                };
+                send_banner(&daemon, &notification, None).await;
+                let signal = heard.next().await.unwrap().unwrap();
+                let banner: Banner = signal.body().deserialize().expect("with the flag");
+                assert_eq!(banner.8, transient);
+            }
+        });
     }
 
     #[test]

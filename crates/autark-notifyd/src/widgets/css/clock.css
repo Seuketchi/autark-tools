@@ -1,0 +1,72 @@
+/* Clock: the day's line under a sky, edge to edge, so the card has no padding of its own. */
+.widget-card.clock {
+  padding: 0;
+}
+
+.clock .sky {
+  background-image:
+    radial-gradient(ellipse farthest-side at 85% 0%, alpha(@dot_blue, 0.3), alpha(@dot_blue, 0)),
+    radial-gradient(ellipse farthest-side at 0% 100%, alpha(@sys_purple, 0.16), alpha(@sys_purple, 0)),
+    linear-gradient(alpha(@sys_blue, 0.1), alpha(@sys_cyan, 0.06));
+}
+
+window.desktop-widgets.behind .widget-slot .sky {
+  background-image: none;
+}
+
+.clock .weekday {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clock .time {
+  font-size: 44px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.clock.large .time {
+  font-size: 64px;
+}
+
+.clock .ampm {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.clock .date {
+  font-size: 12px;
+}
+
+.clock.medium .date,
+.clock.large .date {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clock .week {
+  font-size: 12px;
+}
+
+.clock .hour {
+  font-size: 11px;
+}
+
+.clock .calendar .day-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: @text2;
+}
+
+.clock .calendar .day {
+  font-size: 12px;
+}
+
+.clock .calendar .today {
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 12px;
+  background-color: @accent;
+  color: @on_accent;
+  font-weight: 600;
+}

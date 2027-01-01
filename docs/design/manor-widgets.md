@@ -1,5 +1,10 @@
 # Autark Manor widgets: spec for direction D, "Manor at home, rich" (read-only v1)
 
+**The Widgets tab is gone.** It went with the notification panel. The Manor's cards are on the desktop now, drawn as the
+desktop's widgets are (`crates/autark-notifyd/src/widgets/manor/`), and this file's colours, sizes and checks for the
+tab are the record of the first design, not of what is drawn. Never money or approvals still holds for the desktop. The
+Island's page is as written here.
+
 File: `autark-manor-widgets.figcraft`, same folder. No images are exported, at the owner's request.
 Direction D joins A (the wall's warm colours, Figtree, big light numerals, round shapes) with C's detail (the day line, power by the hour, progress and budget bars).
 Read from `origin/main` 815dca7. The local checkout (`monitor-session-apps`) is older and has no Island.

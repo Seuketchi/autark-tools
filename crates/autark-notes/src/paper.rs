@@ -4,6 +4,7 @@
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::time::SystemTime;
 
+use autark_common::markdown::{body, task};
 use autark_common::{hours, kit, theme};
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
@@ -112,7 +113,7 @@ pub fn peek(
 /// How many of the note's tasks are done, and how many it has. Front matter and code blocks have none.
 pub fn tasks(text: &str) -> (usize, usize) {
     body(text)
-        .filter_map(task)
+        .filter_map(|(_, line)| task(line))
         .fold((0, 0), |(done, total), (ticked, _)| {
             (done + usize::from(ticked), total + 1)
         })
@@ -294,7 +295,7 @@ fn shown(text: &str) -> Vec<Line> {
     let mut shown: Vec<Line> = Vec::new();
     // Whether the next line of words carries on the last entry.
     let mut open = false;
-    for line in body(text) {
+    for (_, line) in body(text) {
         let trimmed = line.trim();
         let heading = trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' ');
         let rule = trimmed.len() >= 3 && trimmed.chars().all(|c| "-*_ ".contains(c));
@@ -339,35 +340,6 @@ fn shown(text: &str) -> Vec<Line> {
         }
     }
     shown
-}
-
-/// The note's lines without its front matter and its code blocks.
-fn body(text: &str) -> impl Iterator<Item = &str> {
-    let mut lines = text.lines();
-    let front = lines
-        .next()
-        .filter(|first| first.trim_end() == "---")
-        .and_then(|_| lines.position(|line| line.trim_end() == "---"))
-        .map_or(0, |end| end + 2);
-    let mut fenced = false;
-    text.lines().skip(front).filter(move |line| {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            return false;
-        }
-        !fenced
-    })
-}
-
-/// A checklist item's mark and words, as the editor reads one.
-fn task(line: &str) -> Option<(bool, &str)> {
-    let rest = line.trim_start().strip_prefix("- [")?;
-    let done = match rest.chars().next()? {
-        ' ' => false,
-        'x' | 'X' => true,
-        _ => return None,
-    };
-    Some((done, rest[1..].strip_prefix(']')?.trim()))
 }
 
 /// The words of a list item, bulleted or numbered.

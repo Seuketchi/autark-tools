@@ -4,8 +4,8 @@
 //! asks first, inside the page.
 //!
 //! Nothing is read from the bus while the page is not the one shown: `set_active(true)` lists what is kept and listens for
-//! `KeptChanged`, and `set_active(false)` drops both and the cards. There is no timer. Nothing is mirrored into the closed
-//! Island: notifyd draws its own banners, and showing each one twice is not wanted.
+//! `KeptChanged`, and `set_active(false)` drops both and the cards. There is no timer. A notification that arrives
+//! shows as a banner (see [`super::super::banner`]), but not while this page lists it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,6 +17,9 @@ use gtk::prelude::*;
 
 use super::clipboard::ago;
 use super::{ModulePage, PageEvent};
+
+/// This page's module.
+pub const PAGE: &str = "notifications";
 
 /// The page, or `None` while it is not built.
 pub fn page() -> Option<Rc<dyn ModulePage>> {
@@ -274,8 +277,7 @@ impl Page {
             }
             Err(err) => {
                 eprintln!("island: notifications page: {err}");
-                self.empty
-                    .set_text("The notification centre is not running");
+                self.empty.set_text("Notifications are not running");
                 Vec::new()
             }
         };

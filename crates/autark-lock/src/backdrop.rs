@@ -2,7 +2,7 @@
 //!
 //! The session-lock hides every other surface, so the compositor has no wallpaper to blur behind the lock; the lock
 //! draws it itself. The wallpaper (a scene, or a picture) is drawn at an eighth of the screen's size, blurred (see
-//! [`crate::blur`]) and stretched back up, and kept for as long as the size, the wallpaper and the look stay the
+//! [`autark_common::blur`]) and stretched back up, and kept for as long as the size, the wallpaper and the look stay the
 //! same. It is only a picture behind the form: nothing in it can take a click or the keyboard.
 
 use std::cell::RefCell;
@@ -70,7 +70,7 @@ fn blurred(name: &str, dark: bool, width: i32, height: i32) -> Option<cairo::Ima
     }
     {
         let mut data = surface.data().ok()?;
-        crate::blur::box_blur(
+        autark_common::blur::box_blur(
             &mut data,
             small_width as usize,
             small_height as usize,

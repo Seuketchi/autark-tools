@@ -1,440 +1,501 @@
-//! Widgets, built in: the centre's Widgets view and the optional desktop layer. Each source is
-//! read only while something shows it.
+//! Widgets on the desktop. Here is what they share: the settings, and each source, read at the pace its widgets
+//! need and not at all otherwise.
 
 mod battery;
 mod clock;
+mod desktop;
+mod edit;
+mod frame;
+mod glass;
+mod grid;
 mod manor;
+mod menu;
 mod note;
+mod pace;
 mod resources;
 mod settings;
 mod weather;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
+use autark_common::desk::{self, Rect};
+use futures_util::StreamExt;
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gio, glib};
-use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use crate::config::{Location, Notifyd};
+use crate::config::{self, Location, Notifyd};
 use crate::shared::Shared;
-use resources::Feed;
-use settings::Settings;
+pub use desktop::window as desktop;
+pub use edit::open as edit;
+use glass::Glass;
+use grid::Place;
+use pace::{Over, Pace, Reader};
+use settings::{Keeper, Kept, Settings};
 
-/// How often batteries are reread while shown.
-const REFRESH: Duration = Duration::from_secs(30);
-const WEATHER_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Every widget's stylesheet, one for each part.
+pub const CSS: &str = concat!(
+    include_str!("css/desktop.css"),
+    include_str!("css/clock.css"),
+    include_str!("css/weather.css"),
+    include_str!("css/battery.css"),
+    include_str!("css/resources.css"),
+    include_str!("css/note.css"),
+    include_str!("css/manor.css"),
+    include_str!("css/coming_up.css"),
+    include_str!("css/chores.css"),
+    include_str!("css/fridge.css"),
+    include_str!("css/power.css"),
+    include_str!("css/meal.css"),
+    include_str!("css/groceries.css"),
+    include_str!("css/edit.css"),
+    include_str!("css/drag.css"),
+    include_str!("css/menu.css"),
+);
+
+/// The look with a window in front, for a picture of it with no window there.
+const BEHIND: &str = "AUTARK_WIDGETS_BEHIND";
+
+#[derive(Default)]
+struct Readers {
+    /// Hears what lies over the widgets.
+    over: Reader,
+    clock: Reader,
+    battery: Reader,
+    resources: Reader,
+    weather: Reader,
+    manor: Reader,
+}
 
 pub struct Sources {
     now: Shared<glib::DateTime>,
-    batteries: Shared<Vec<battery::Battery>>,
-    feed: Shared<Feed>,
+    /// None until read.
+    batteries: Shared<battery::Read>,
+    feed: Shared<resources::Feed>,
     note: Rc<note::Source>,
     weather: Shared<Option<weather::Weather>>,
     manor: manor::Feed,
     settings: Shared<Settings>,
-    location: Option<Location>,
-    /// Dropped to stop what runs while the widgets are shown.
-    showing: RefCell<Option<async_channel::Sender<()>>>,
-    weather_fetched: Cell<Option<Instant>>,
-    /// Dropped to stop watching the manor, which is what has the wall read.
-    manor_watch: RefCell<Option<async_channel::Sender<()>>>,
+    location: WeatherAt,
+    /// Kept across pauses, so that switching the widgets off and on does not fetch again.
+    weather_fetched: Rc<Cell<Option<SystemTime>>>,
+    /// What lies over the widgets, which sets how fast they are read.
+    over: RefCell<Over>,
+    /// Whether a window is in front of them.
+    behind: Shared<bool>,
+    /// Edit mode is open.
+    editing: Shared<bool>,
+    /// The session is locked.
+    locked: Shared<bool>,
+    /// Where the widgets are drawn, and on what glass: the desktop's and edit mode's alike.
+    stage: Shared<desktop::Stage>,
+    glass: Glass,
+    /// The choices' file, read and written in turn.
+    choices: async_channel::Sender<Job<Kept>>,
+    keeper: Keeper,
+    /// The last choice did not reach `widgets.toml`.
+    unsaved: Shared<bool>,
+    readers: Readers,
+    me: Weak<Self>,
     _watch: RefCell<Option<autark_common::watch::Watch>>,
-    me: Weak<Sources>,
+    _config: RefCell<Option<autark_common::watch::Watch>>,
+}
+
+/// Where the weather is asked for, as `notifyd.toml` has it now.
+struct WeatherAt(RefCell<Option<Location>>);
+
+impl WeatherAt {
+    fn is_some(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    /// The place now. A copy: it can change while the daemon runs. Named for what clock.rs and weather.rs call.
+    fn as_ref(&self) -> Option<Location> {
+        self.0.borrow().clone()
+    }
 }
 
 impl Sources {
     pub fn new(config: &Notifyd) -> Rc<Self> {
+        settings::upgrade();
+        let (choices, chosen) = async_channel::unbounded();
         let sources = Rc::new_cyclic(|me| Self {
             now: clock::source(),
-            batteries: Shared::new(Vec::new()),
-            feed: Shared::new(Feed::Waiting),
+            batteries: Shared::new(None),
+            feed: Shared::new(resources::Feed::Waiting),
             note: note::Source::new(config.note.clone()),
             weather: Shared::new(None),
             manor: Shared::new(None),
             settings: Shared::new(Settings::load()),
-            location: config.weather.clone(),
-            showing: RefCell::default(),
-            weather_fetched: Cell::new(None),
-            manor_watch: RefCell::default(),
-            _watch: RefCell::default(),
+            location: WeatherAt(RefCell::new(config.weather.clone())),
+            weather_fetched: Rc::default(),
+            over: RefCell::default(),
+            behind: Shared::new(std::env::var_os(BEHIND).is_some()),
+            editing: Shared::new(false),
+            locked: Shared::new(false),
+            stage: Shared::new(desktop::Stage::default()),
+            glass: Glass::default(),
+            choices: choices.clone(),
+            keeper: Keeper::default(),
+            unsaved: Shared::new(false),
+            readers: Readers::default(),
             me: me.clone(),
+            _watch: RefCell::default(),
+            _config: RefCell::default(),
         });
-        let me = Rc::downgrade(&sources);
-        *sources._watch.borrow_mut() = Some(autark_common::watch::files(
-            &[settings::file()],
-            move || {
+        let me = sources.me.clone();
+        *sources._config.borrow_mut() = Some(config::follow_weather(
+            autark_common::config::paths("notifyd"),
+            config.weather.clone(),
+            move |to| {
                 if let Some(sources) = me.upgrade() {
-                    let settings = Settings::load();
-                    if settings != sources.settings.get() {
-                        sources.settings.set(settings);
-                        sources.update_manor();
-                    }
+                    sources.move_weather(to);
                 }
             },
         ));
-        manor::install_icons();
-        sources.update_manor();
+        let me = sources.me.clone();
+        glib::spawn_future_local(in_turn(chosen, move |kept| {
+            if let Some(sources) = me.upgrade() {
+                sources.took(kept);
+            }
+        }));
+        let keeper = sources.keeper.clone();
+        *sources._watch.borrow_mut() = Some(autark_common::watch::files(
+            &[settings::file()],
+            move || {
+                let keeper = keeper.clone();
+                // The other end is gone only with the daemon.
+                let _ = choices.try_send(Box::new(move || keeper.look(&settings::file())));
+            },
+        ));
+        frame::install_icons();
+        sources.read();
         sources
     }
 
-    /// Watches the manor while one of its cards can be on screen, in the centre or on the desktop, and not otherwise.
-    fn update_manor(&self) {
-        let settings = self.settings.get();
-        let on_screen = self.showing.borrow().is_some() || settings.desktop;
-        let wanted = on_screen
-            && manor::Kind::ALL
-                .iter()
-                .any(|kind| settings.shows(kind.key()));
-        if !wanted {
-            self.manor_watch.take();
-        } else if self.manor_watch.borrow().is_none() {
-            let (stop, stopped) = async_channel::bounded(1);
-            *self.manor_watch.borrow_mut() = Some(stop);
-            glib::spawn_future_local(manor::follow(self.manor.clone(), stopped));
+    /// What a read or a write of `widgets.toml` brought back.
+    fn took(&self, kept: Kept) {
+        if self.unsaved.get() != kept.unsaved {
+            self.unsaved.set(kept.unsaved);
+        }
+        if let Some(settings) = kept.show
+            && settings != self.settings.get()
+        {
+            self.apply(settings);
         }
     }
 
-    /// Starts or stops reading for the centre's Widgets view.
-    pub fn set_shown(&self, shown: bool) {
-        if !shown {
-            // Closing the channel ends every loop waiting on it.
-            self.showing.take();
-            self.update_manor();
-            return;
+    /// The note, read again while it is out: else nothing of it is shown.
+    fn reread_note(&self) {
+        if self.settings.with(|settings| settings.on_desktop("note")) {
+            self.note.reload();
         }
-        if self.showing.borrow().is_some() {
-            return;
-        }
-        let (stop, stopped) = async_channel::bounded(1);
-        *self.showing.borrow_mut() = Some(stop);
-        self.update_manor();
-        if self.manor_watch.borrow().is_none() {
-            glib::spawn_future_local(manor::peek(self.manor.clone()));
-        }
-        self.now.set(clock::local_now());
-        self.note.reload();
-        self.update_weather();
-        glib::spawn_future_local(resources::follow(self.feed.clone(), stopped.clone()));
-        let me = self.me.clone();
-        glib::spawn_future_local(async move {
-            let system = zbus::Connection::system().await;
-            loop {
-                let Some(sources) = me.upgrade() else { return };
-                if let Ok(system) = &system {
-                    match battery::read(system).await {
-                        Ok(batteries) => sources.batteries.set(batteries),
-                        Err(err) => {
-                            eprintln!("notifyd: reading batteries from UPower: {err}");
-                            sources.batteries.set(Vec::new());
-                        }
-                    }
-                }
-                drop(sources);
-                let wait = std::pin::pin!(glib::timeout_future(REFRESH));
-                if let futures_util::future::Either::Right(_) =
-                    futures_util::future::select(wait, std::pin::pin!(stopped.recv())).await
-                {
-                    return;
-                }
+    }
+
+    fn apply(&self, settings: Settings) {
+        self.settings.set(settings);
+        self.reread_note();
+        self.read();
+    }
+
+    /// What was read is of the old place: the new one is asked for at once, or as soon as the widgets show.
+    fn move_weather(&self, to: Option<Location>) {
+        self.location.0.replace(to);
+        self.weather.set(None);
+        self.weather_fetched.set(None);
+        self.readers
+            .weather
+            .obey(Pace::Stopped, |_| std::future::ready(()));
+        // The card also says whether there is a place at all: it is drawn again.
+        self.apply(self.settings.get());
+    }
+
+    /// Edit mode has opened or closed. The note is looked for again at both.
+    fn set_editing(&self, on: bool) {
+        self.reread_note();
+        self.look_over(|over| over.editing = on);
+    }
+
+    /// The desktop has drawn its widgets at these places.
+    fn cards_drawn(&self, cards: Vec<Rect>) {
+        self.look_over(|over| over.cards = cards);
+    }
+
+    /// Takes in what now lies over the widgets: they step back or come forward, and are read accordingly.
+    fn look_over(&self, change: impl FnOnce(&mut Over)) {
+        change(&mut self.over.borrow_mut());
+        let editing = {
+            let mut over = self.over.borrow_mut();
+            // Edit mode does not outlast a lock, or a full-screen window over it.
+            over.editing &= over.locked != Some(true) && !over.full_screen(self.stage.get().screen);
+            over.editing
+        };
+        if self.editing.get() != editing {
+            self.editing.set(editing);
+            if !editing && self.unsaved.get() {
+                self.save_again();
             }
+        }
+        let locked = self.over.borrow().locked == Some(true);
+        if self.locked.get() != locked {
+            self.locked.set(locked);
+        }
+        let behind = self.over.borrow().behind() || std::env::var_os(BEHIND).is_some();
+        if self.behind.get() != behind {
+            self.behind.set(behind);
+        }
+        self.read();
+    }
+
+    /// Tries a choice that could not be saved once more, off the main loop as the first time.
+    fn save_again(&self) {
+        let (keeper, shown) = (self.keeper.clone(), self.settings.get());
+        // The other end is gone only with the daemon.
+        let _ = self
+            .choices
+            .try_send(Box::new(move || keeper.retry(&settings::file(), shown)));
+    }
+
+    /// Sets each source to the pace its widgets need, under what lies over them.
+    fn read(&self) {
+        let desktop = self.settings.with(|settings| settings.desktop);
+        // With the widgets off nobody is asked what lies over them, and what was last heard goes stale.
+        if !desktop {
+            let mut over = self.over.borrow_mut();
+            over.windows = None;
+            over.locked = None;
+        }
+        let me = self.me.clone();
+        let listening = if desktop { Pace::Full } else { Pace::Stopped };
+        self.readers.over.obey(listening, |_| listen(me));
+        let mut wanted = self
+            .settings
+            .with(|settings| pace::wanted(settings, self.location.is_some()));
+        if self.over.borrow().editing {
+            wanted = pace::for_gallery(wanted);
+        }
+        let paces = pace::paces(wanted, self.over.borrow().pace());
+        self.readers
+            .clock
+            .obey(paces.clock, |_| clock::read(self.now.clone()));
+        self.readers.battery.obey(paces.battery, |pace| {
+            battery::follow(self.batteries.clone(), pace)
         });
+        self.readers.resources.obey(paces.resources, |pace| {
+            resources::follow(self.feed.clone(), pace)
+        });
+        self.readers.weather.obey(paces.weather, |_| {
+            weather::read(
+                self.weather.clone(),
+                self.location.as_ref(),
+                self.weather_fetched.clone(),
+            )
+        });
+        self.readers
+            .manor
+            .obey(paces.manor, |_| manor::follow(self.manor.clone()));
     }
 
-    fn weather_on(&self) -> bool {
-        self.settings.get().weather && self.location.is_some()
+    /// The card of the widget at `place`; none for one this version does not know.
+    fn card(&self, place: &Place) -> Option<gtk::Widget> {
+        let size = place.size;
+        let card = match place.kind.as_str() {
+            "clock" => clock::card(self, size),
+            "weather" => weather::card(self, size),
+            "battery" => battery::card(self, size),
+            "resources" => resources::card(self, size),
+            "note" => note::card(self, size),
+            key => {
+                let kind = manor::Kind::ALL
+                    .into_iter()
+                    .find(|kind| kind.key() == key)?;
+                manor::card(self, size, kind)
+            }
+        };
+        Some(card.upcast())
     }
 
-    fn update_weather(&self) {
-        let Some(location) = self.location.clone().filter(|_| self.weather_on()) else {
-            self.weather.set(None);
+    /// A choice made on the desktop: applied at once, then written down off the main loop, so that a disk that does
+    /// not answer holds neither the widgets nor the keyboard edit mode has. Says what `change` did.
+    fn change_settings<T>(&self, change: impl Fn(&mut Settings) -> T + Send + 'static) -> T {
+        let shown = self.settings.get();
+        let mut settings = shown.clone();
+        let made = change(&mut settings);
+        self.settings.set(settings);
+        self.reread_note();
+        self.read();
+        let keeper = self.keeper.clone();
+        // The other end is gone only with the daemon.
+        let _ = self.choices.try_send(Box::new(move || {
+            keeper.change(&settings::file(), shown, |settings| {
+                change(settings);
+            })
+        }));
+        made
+    }
+}
+
+/// Something to be done off the main loop, and what it made.
+type Job<T> = Box<dyn FnOnce() -> T + Send>;
+
+/// Runs each of `jobs` off the main loop, one after another, and hands `took` what the last one waiting made: what an
+/// earlier one made would put back what has been chosen since.
+async fn in_turn<T: Send + 'static>(
+    jobs: async_channel::Receiver<Job<T>>,
+    mut took: impl FnMut(T),
+) {
+    while let Ok(job) = jobs.recv().await {
+        match gtk::gio::spawn_blocking(job).await {
+            Ok(made) if jobs.is_empty() => took(made),
+            Ok(_) => {}
+            Err(_) => {
+                eprintln!("notifyd: widgets: a read or write off the main loop failed")
+            }
+        }
+    }
+}
+
+/// The longest the widgets wait, unread, to hear what lies over them.
+const UNHEARD: Duration = Duration::from_secs(1);
+/// The first wait before logind is asked again, doubling up to `LONGEST`.
+const AGAIN: Duration = Duration::from_secs(1);
+const LONGEST: Duration = Duration::from_secs(60);
+
+/// Hears from Wayfire which windows lie over the desktop, and from logind whether the session is locked, until
+/// dropped. A screen switched off with no lock (autark-power's `lock_after = -1`) is not heard of: neither Wayfire's
+/// IPC nor logind says so, and the widgets go on being read.
+async fn listen(sources: Weak<Sources>) {
+    let unheard = async {
+        glib::timeout_future(UNHEARD).await;
+        if let Some(sources) = sources.upgrade() {
+            sources.look_over(Over::give_up);
+        }
+    };
+    futures_util::future::join3(follow_windows(&sources), follow_lock(&sources), unheard).await;
+}
+
+/// Takes in the windows over the desktop each time they may have changed (see `desk::follow`).
+async fn follow_windows(sources: &Weak<Sources>) {
+    let (tell, told) = async_channel::unbounded();
+    let follower = desk::follow(desk::socket, desk::Waits::default(), move |windows| {
+        let _ = tell.send_blocking(windows);
+    });
+    // Stops following when this is dropped.
+    let _follower = match follower {
+        Ok(follower) => follower,
+        Err(err) => {
+            eprintln!("notifyd: which windows lie over the widgets: {err}");
+            return;
+        }
+    };
+    while let Ok(windows) = told.recv().await {
+        let Some(sources) = sources.upgrade() else {
             return;
         };
-        if self
-            .weather_fetched
-            .get()
-            .is_some_and(|at| at.elapsed() < WEATHER_EVERY)
+        sources.look_over(|over| over.windows_heard(windows));
+    }
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait Manager {
+    fn get_session(&self, session_id: &str) -> zbus::Result<zbus::OwnedObjectPath>;
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.login1.Session",
+    default_service = "org.freedesktop.login1"
+)]
+trait Session {
+    #[zbus(property)]
+    fn locked_hint(&self) -> zbus::Result<bool>;
+}
+
+/// Follows the session's `LockedHint`, which the lock screen sets, for good: what fails or goes is asked again.
+async fn follow_lock(sources: &Weak<Sources>) {
+    let mut wait = AGAIN;
+    let mut said = false;
+    loop {
+        let mut heard = false;
+        if let Err(err) = hear_lock(sources, &mut heard).await
+            && !said
         {
-            return;
+            eprintln!("notifyd: whether the session is locked: {err}");
+            said = true;
         }
-        self.weather_fetched.set(Some(Instant::now()));
-        let me = self.me.clone();
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || weather::fetch(&location)).await;
-            let Some(sources) = me.upgrade() else { return };
-            match result {
-                Ok(Ok(weather)) if sources.weather_on() => sources.weather.set(Some(weather)),
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    eprintln!("notifyd: weather from Open-Meteo: {err}");
-                    sources.weather_fetched.set(None);
-                }
-                Err(_) => sources.weather_fetched.set(None),
-            }
-        });
-    }
-
-    fn change_settings(&self, change: impl FnOnce(&mut Settings)) {
-        let mut settings = self.settings.get();
-        change(&mut settings);
-        settings.save();
-        self.settings.set(settings);
-        self.update_manor();
+        if heard {
+            (wait, said) = (AGAIN, false);
+        }
+        let Some(sources) = sources.upgrade() else {
+            return;
+        };
+        // A lock heard of before no longer holds: widgets left asleep on it would stay so.
+        sources.look_over(|over| over.locked = Some(false));
+        drop(sources);
+        glib::timeout_future(wait).await;
+        wait = (wait * 2).min(LONGEST);
     }
 }
 
-/// A small grey heading, as on every card.
-pub fn caption(text: &str) -> gtk::Label {
-    let label = gtk::Label::builder().label(text).xalign(0.0).build();
-    label.add_css_class("caption");
-    label
-}
-
-/// Shows `widget` while `shown` says so, rechecked whenever `settings` or `extra` changes.
-fn show_while<T: 'static>(
-    widget: &impl IsA<gtk::Widget>,
-    settings: &Shared<Settings>,
-    extra: &Shared<T>,
-    shown: impl Fn(&Settings, &T) -> bool + 'static,
-) {
-    let shown = Rc::new(shown);
-    let (settings_now, extra_now) = (settings.clone(), extra.clone());
-    let check = Rc::new(move |widget: &gtk::Widget| {
-        let visible = settings_now.with(|settings| extra_now.with(|extra| shown(settings, extra)));
-        widget.set_visible(visible);
-    });
-    let widget = widget.clone().upcast::<gtk::Widget>();
-    let first = check.clone();
-    settings.watch(&widget, move |widget, _| first(widget));
-    extra.watch(&widget, move |widget, _| check(widget));
-}
-
-/// The centre's Widgets view.
-/// The Widgets view, and its Edit widgets button.
-pub fn page(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
-    let settings = &sources.settings;
-    let clock = clock::view(&sources.now, false);
-    show_while(&clock, settings, settings, |settings, _| {
-        settings.shows("clock")
-    });
-
-    let batteries = battery::view(&sources.batteries);
-    show_while(
-        &batteries,
-        settings,
-        &sources.batteries,
-        |settings, batteries| settings.shows("battery") && !batteries.is_empty(),
-    );
-    let resources = resources::view(&sources.feed);
-    show_while(&resources, settings, settings, |settings, _| {
-        settings.shows("resources")
-    });
-    let pair = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    pair.set_homogeneous(true);
-    pair.append(&batteries);
-    pair.append(&resources);
-
-    let weather = weather::view(&sources.weather);
-    let note = note::view(&sources.note.note);
-    show_while(&note, settings, settings, |settings, _| {
-        settings.shows("note")
-    });
-
-    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    page.add_css_class("widgets");
-    page.append(&clock);
-    page.append(&manor::column(
-        &manor::Kind::ALL,
-        &sources.manor,
-        &sources.now,
-        settings,
-    ));
-    page.append(&pair);
-    page.append(&weather);
-    page.append(&note);
-    let (footer, edit) = footer(sources);
-    page.append(&footer);
-    (page, edit)
-}
-
-fn footer(sources: &Rc<Sources>) -> (gtk::Box, gtk::MenuButton) {
-    let note = gtk::Label::builder()
-        .xalign(0.0)
-        .hexpand(true)
-        .wrap(true)
-        .build();
-    note.add_css_class("detail");
-    let edit = gtk::MenuButton::builder()
-        .label("Edit widgets")
-        .popover(&edit_popover(sources))
-        .build();
-    edit.add_css_class("edit");
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    footer.add_css_class("footer");
-    footer.append(&note);
-    footer.append(&edit);
-    let has_location = sources.location.is_some();
-    sources.settings.watch(&note, move |note, settings| {
-        note.set_label(if settings.weather && has_location {
-            "Weather from Open-Meteo"
-        } else {
-            "Weather is off: it sends your location"
-        });
-    });
-    (footer, edit)
-}
-
-type OnSwitch = Box<dyn Fn(&Sources, bool)>;
-
-fn edit_popover(sources: &Rc<Sources>) -> gtk::Popover {
-    let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    list.add_css_class("edit-list");
-    let settings = sources.settings.get();
-    let row = |name: &str, active: bool, on_change: OnSwitch| {
-        let label = gtk::Label::builder()
-            .label(name)
-            .xalign(0.0)
-            .hexpand(true)
-            .build();
-        let switch = gtk::Switch::builder()
-            .active(active)
-            .valign(gtk::Align::Center)
-            .build();
-        manor::speak(&switch, name);
-        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        line.add_css_class("edit-row");
-        line.append(&label);
-        line.append(&switch);
-        let me = Rc::downgrade(sources);
-        switch.connect_active_notify(move |switch| {
-            if let Some(sources) = me.upgrade() {
-                on_change(&sources, switch.is_active());
-            }
-        });
-        (line, switch)
-    };
-    let toggle = |kind: &'static str| -> OnSwitch {
-        Box::new(move |sources, on| {
-            sources.change_settings(|settings| {
-                settings.hidden.retain(|hidden| hidden != kind);
-                if !on {
-                    settings.hidden.push(kind.to_owned());
-                }
-            })
-        })
-    };
-    for (kind, name) in settings::KINDS {
-        let (line, _) = row(name, settings.shows(kind), toggle(kind));
-        list.append(&line);
+/// One connection's worth of `LockedHint`, until it ends or logind changes hands. `heard` says it did answer.
+async fn hear_lock(sources: &Weak<Sources>, heard: &mut bool) -> zbus::Result<()> {
+    let connection = zbus::Connection::system().await?;
+    // The user's session on the screen, for a service of the user's, which is in none itself.
+    let path = ManagerProxy::new(&connection)
+        .await?
+        .get_session("auto")
+        .await?;
+    let session = SessionProxy::builder(&connection)
+        .path(path)
+        .build()
+        .await?;
+    let owners = session.inner().receive_owner_changed().await?;
+    // Says what it is now, then each change.
+    let changes = session.receive_locked_hint_changed().await;
+    let mut events = futures_util::stream::select(changes.map(Some), owners.map(|_| None));
+    while let Some(Some(change)) = events.next().await {
+        let locked = change.get().await?;
+        *heard = true;
+        let Some(sources) = sources.upgrade() else {
+            break;
+        };
+        sources.look_over(|over| over.locked = Some(locked));
     }
-    for kind in manor::Kind::ALL {
-        let (line, _) = row(kind.name(), settings.shows(kind.key()), toggle(kind.key()));
-        // With no manor account there is nothing to switch.
-        sources.manor.watch(&line, |line, snapshot| {
-            line.set_visible(manor::has_account(snapshot.as_ref()));
-        });
-        list.append(&line);
-    }
-    let (weather, switch) = row(
-        "Weather",
-        settings.weather,
-        Box::new(|sources, on| {
-            sources.change_settings(|settings| settings.weather = on);
-            sources.weather_fetched.set(None);
-            sources.update_weather();
-        }),
-    );
-    if sources.location.is_none() {
-        switch.set_sensitive(false);
-        weather.set_tooltip_text(Some(
-            "Set [weather] with your latitude and longitude in notifyd.toml first",
-        ));
-    }
-    list.append(&weather);
-    list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let (desktop, _) = row(
-        "Show on desktop",
-        settings.desktop,
-        Box::new(|sources, on| sources.change_settings(|settings| settings.desktop = on)),
-    );
-    list.append(&desktop);
-
-    let popover = gtk::Popover::builder().child(&list).build();
-    popover.add_css_class("edit-widgets");
-    popover
+    Ok(())
 }
 
-/// The desktop layer: the clock and the pinned note at the top left, under every window, and the manor's cards in
-/// two columns beside them: in one they would not fit a screen.
-pub fn desktop(app: &gtk::Application, sources: &Rc<Sources>) -> gtk::ApplicationWindow {
-    let window = gtk::ApplicationWindow::new(app);
-    window.init_layer_shell();
-    window.set_layer(Layer::Bottom);
-    window.set_namespace(Some("autark-desktop-widgets"));
-    window.set_anchor(Edge::Top, true);
-    window.set_anchor(Edge::Left, true);
-    window.set_margin(Edge::Top, 28);
-    window.set_margin(Edge::Left, 32);
-    window.set_keyboard_mode(KeyboardMode::None);
-    window.add_css_class("notifications");
-    window.add_css_class("desktop-widgets");
-    crate::frost::mark(&window, false);
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
-    let settings = &sources.settings;
-    let clock = clock::view(&sources.now, true);
-    show_while(&clock, settings, settings, |settings, _| {
-        settings.shows("clock")
-    });
-    let note = note::desktop_view(&sources.note.note);
-    show_while(&note, settings, &sources.note.note, |settings, note| {
-        settings.shows("note") && note.is_some()
-    });
-    let column = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    column.set_size_request(344, -1);
-    column.set_valign(gtk::Align::Start);
-    column.append(&clock);
-    column.append(&note);
-    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 14);
-    columns.append(&column);
-    use manor::Kind;
-    for kinds in [
-        &[Kind::ComingUp, Kind::Chores, Kind::Fridge, Kind::Power][..],
-        &[Kind::Meal, Kind::Groceries][..],
-    ] {
-        let cards = manor::column(kinds, &sources.manor, &sources.now, settings);
-        cards.set_size_request(344, -1);
-        cards.set_valign(gtk::Align::Start);
-        columns.append(&cards);
+    use super::*;
+
+    #[test]
+    fn choices_are_made_in_turn_off_this_thread_and_only_the_last_one_waiting_is_taken() {
+        let (ask, asked) = async_channel::unbounded::<Job<u32>>();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let here = thread::current().id();
+        for n in 1..=3 {
+            let ran = ran.clone();
+            ask.try_send(Box::new(move || {
+                ran.lock()
+                    .unwrap()
+                    .push((n, thread::current().id() != here));
+                // One that fails does not end the turns.
+                assert_ne!(n, 2, "a job that fails");
+                n
+            }))
+            .unwrap();
+        }
+        ask.close();
+        let mut taken = Vec::new();
+        glib::MainContext::new().block_on(in_turn(asked, |n| taken.push(n)));
+        assert_eq!(*ran.lock().unwrap(), [(1, true), (2, true), (3, true)]);
+        assert_eq!(taken, [3]);
     }
-    window.set_child(Some(&columns));
-
-    // Looked at again whenever the settings, the note or the manor change.
-    let shows = {
-        let (window, settings, note, feed) = (
-            window.downgrade(),
-            settings.clone(),
-            sources.note.note.clone(),
-            sources.manor.clone(),
-        );
-        Rc::new(move || {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let manor = feed.with(|snapshot| manor::has_account(snapshot.as_ref()));
-            let visible = settings.with(|settings| {
-                settings.desktop
-                    && (settings.shows("clock")
-                        || (settings.shows("note") && note.with(|note| note.is_some()))
-                        || (manor && Kind::ALL.iter().any(|kind| settings.shows(kind.key()))))
-            });
-            window.set_visible(visible);
-        })
-    };
-    let again = shows.clone();
-    settings.watch(&window, move |_, _| again());
-    let again = shows.clone();
-    sources.note.note.watch(&window, move |_, _| again());
-    sources.manor.watch(&window, move |_, _| shows());
-    window
 }

@@ -1,5 +1,5 @@
 //! The `org.freedesktop.Notifications` service apps send to, and `org.autark.Notifications1`,
-//! which the bar calls to open the centre and the lock screen reads the kept notifications from.
+//! which the bar, the Island and the lock screen use: the kept notifications, and what to do with them.
 //! Methods run on zbus's thread and hand events to GTK.
 
 #![allow(clippy::too_many_arguments)] // the Banner signal carries the whole notification
@@ -37,11 +37,11 @@ pub struct Notification {
     pub urgency: u8,
     /// In milliseconds: -1 leaves it to us, 0 never expires.
     pub timeout: i32,
-    /// Shown as a banner only, never kept in the centre.
+    /// Shown as a banner only, never kept.
     pub transient: bool,
     /// The sender plays its own sound, or wants none.
     pub silent: bool,
-    /// Kept in the centre without a banner or a chime: Autark's own `x-autark-quiet` hint, for results that
+    /// Kept without a banner or a chime: Autark's own `x-autark-quiet` hint, for results that
     /// aren't urgent.
     pub quiet: bool,
     /// What to open for an action key, as URIs: the `x-autark-open` hint (`a{ss}`), so the buttons work after
@@ -108,7 +108,7 @@ pub fn ids(kept: &[Notification]) -> Vec<u32> {
     kept.iter().map(|kept| kept.id).collect()
 }
 
-/// How many notifications the centre keeps; past it the oldest go.
+/// How many notifications are kept; past it the oldest go.
 pub const MAX_KEPT: usize = 100;
 
 /// Drops the oldest of `kept` (newest first) past `max`, and returns their ids.
@@ -305,25 +305,25 @@ pub type KeptItem = (u32, String, String, String, String, i64);
 
 pub struct Control {
     pub events: Sender<Event>,
-    /// The centre's notifications, newest first, copied over whenever they change.
+    /// The kept notifications, newest first, copied over whenever they change.
     pub kept: Arc<Mutex<Vec<KeptItem>>>,
-    /// Whether Focus is on, as the centre keeps it.
+    /// Whether Focus is on.
     pub focus: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.autark.Notifications1")]
 impl Control {
-    /// Opens the notification centre, or closes it if open.
+    /// Opens the Island's Notifications page, or closes it if it is showing. Nothing happens with the Island off.
     async fn toggle(&self) {
         let _ = self.events.send(Event::Toggle).await;
     }
 
-    /// Opens the centre on its Widgets view with Edit widgets showing.
+    /// Edit mode for the desktop's widgets, which turns them on if they are off.
     async fn edit_widgets(&self) {
         let _ = self.events.send(Event::EditWidgets).await;
     }
 
-    /// Focus (do not disturb) on or off, as its toggle in the centre does.
+    /// Focus (do not disturb) on or off.
     async fn set_focus(&self, on: bool) {
         let _ = self.events.send(Event::Focus(on)).await;
     }
@@ -334,7 +334,7 @@ impl Control {
         self.focus.load(Ordering::Relaxed)
     }
 
-    /// The notifications kept in the centre, newest first.
+    /// The kept notifications, newest first.
     fn kept(&self) -> Vec<Kept> {
         self.kept
             .lock()
@@ -368,7 +368,7 @@ impl Control {
         let _ = self.events.send(Event::Dismiss(id)).await;
     }
 
-    /// Dismisses every kept notification, as the centre's Clear all does.
+    /// Dismisses every kept notification, as the Island's Clear all does.
     async fn clear(&self) {
         let _ = self.events.send(Event::Clear).await;
     }
@@ -388,7 +388,8 @@ impl Control {
     /// A banner for the Island to show, sent instead of drawing one in the corner while the Island is on the bus: the id, the
     /// app's name, the icon (a name or a path; the notification's own picture when it came with one), the words, the actions
     /// as pairs of key and label, the urgency (0 low, 1 normal, 2 critical) and how long it stays in milliseconds (0: until
-    /// it is dismissed). A banner with an id the Island shows already replaces it.
+    /// it is dismissed), and whether it is transient: then it is not kept, so no list has it. A banner with an id the Island
+    /// shows already replaces it.
     #[zbus(signal)]
     pub async fn banner(
         emitter: &SignalEmitter<'_>,
@@ -400,6 +401,7 @@ impl Control {
         actions: Vec<(String, String)>,
         urgency: u8,
         timeout_ms: u32,
+        transient: bool,
     ) -> zbus::Result<()>;
 
     /// The notification of a banner is gone (dismissed, closed by its app, or cleared): the Island takes its banner down.
@@ -435,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn the_centre_keeps_the_newest_hundred_and_says_which_went() {
+    fn the_newest_hundred_are_kept_and_it_says_which_went() {
         let mut kept: Vec<Notification> = (1..=105).rev().map(note).collect();
         assert_eq!(trim(&mut kept, MAX_KEPT), [5, 4, 3, 2, 1]);
         assert_eq!(kept.len(), MAX_KEPT);

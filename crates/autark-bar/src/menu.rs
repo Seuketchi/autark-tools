@@ -1,4 +1,4 @@
-//! Bar items that open a panel when clicked, styled like the notification centre's cards.
+//! Bar items that open a panel when clicked, styled like notification cards.
 //!
 //! A panel appears over `FAST`: it fades in, drawn in the popover's `snapshot`, so the popup's size never changes and
 //! nothing but the frame clock drives it. It is the popover itself that is faded, not its child: the black card with

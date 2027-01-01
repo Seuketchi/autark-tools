@@ -1,6 +1,6 @@
-//! A box blur on a small picture, for the Frost lock screen's wallpaper: the wallpaper is drawn at an eighth of the
-//! size, blurred here in three passes (which together are close to a Gaussian), and drawn back up to fill the screen.
-//! The picture is cairo's ARGB32, so four bytes a pixel; the blur treats the channels alike.
+//! A box blur on a small picture: a wallpaper is drawn at an eighth of the size, blurred here in three passes (which
+//! together are close to a Gaussian), and drawn back up to fill the screen. The picture is cairo's ARGB32, so four
+//! bytes a pixel; the blur treats the channels alike.
 
 /// Blurs `px`, `width` by `height` pixels of four bytes, with a box of `radius` pixels either side, `passes` times
 /// over, each way. The edges repeat their last pixel. A radius of 0 changes nothing.

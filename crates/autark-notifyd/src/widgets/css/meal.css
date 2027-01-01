@@ -1,0 +1,53 @@
+/* Tonight's meal: a plate on its table. */
+.manor-card .manor-table {
+  border-radius: 8px;
+  background-color: @alert;
+}
+
+.manor-card .manor-plate {
+  min-width: 55px;
+  min-height: 55px;
+  border: 1.5px solid @border;
+  border-radius: 999px;
+  background-color: @card;
+  /* The well. */
+  outline: 1px solid @border;
+  outline-offset: -8px;
+  color: @dot_orange;
+}
+
+.manor-card .manor-plate.large {
+  min-width: 89px;
+  min-height: 89px;
+}
+
+.manor-card .manor-table.empty {
+  background-color: @control;
+}
+
+.manor-card .manor-table.empty .manor-plate {
+  border: 1.5px dashed @text2;
+  background-color: transparent;
+  outline-style: none;
+  color: @text2;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-table {
+  background-color: @behind_alert;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-plate {
+  border-color: @behind_border;
+  background-color: @behind_card;
+  outline-color: @behind_border;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-table.empty {
+  background-color: @behind_control;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-table.empty .manor-plate {
+  color: @behind_text;
+  border-color: @behind_text2;
+  background-color: transparent;
+}

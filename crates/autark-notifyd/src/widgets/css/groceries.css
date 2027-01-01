@@ -1,0 +1,13 @@
+/* Groceries: the large card's list has a line between two things. */
+.manor-card .manor-line {
+  min-height: 1px;
+  background-color: @border;
+}
+
+.manor-card .manor-headline.later {
+  color: @text2;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-line {
+  background-color: @behind_border;
+}

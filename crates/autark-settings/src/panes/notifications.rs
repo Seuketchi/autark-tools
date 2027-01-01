@@ -26,7 +26,7 @@ trait Notifications {
     /// The daemon never signals it, so it is read each time.
     #[zbus(property(emits_changed_signal = "false"))]
     fn focus(&self) -> zbus::Result<bool>;
-    /// What waits in the centre: app, icon, summary, body and when.
+    /// The kept notifications: app, icon, summary, body and when.
     fn kept(&self) -> zbus::Result<Vec<(String, String, String, String, i64)>>;
 }
 
@@ -82,14 +82,20 @@ fn make() -> (gtk::Widget, Rc<Shown>) {
                     picture.heard(Some((on, waiting)));
                 }
                 report(result.map(drop).map_err(|error| {
-                    bus::message(error, "The notification centre (autark-notifyd)")
+                    bus::message(error, "The notification service (autark-notifyd)")
                 }));
             });
         }
     });
     // Until the daemon answers there is nothing to switch.
     focus.set_sensitive(false);
-    now.append(&ui::row("Focus", Some("Keep banners and sounds quiet; everything waits in the notification centre (Super+Shift+N)"), &focus));
+    let island = config::get_bool(&config::read("island"), "enabled").unwrap_or(true);
+    let waits = if island {
+        "Keep banners and sounds quiet; everything waits on the Island's Notifications page (Super+Shift+N)"
+    } else {
+        "Keep banners and sounds quiet; with the Island off there is no list of them on the desktop, only on the lock screen"
+    };
+    now.append(&ui::row("Focus", Some(waits), &focus));
     column.append(&picture.frame);
     let gone = gtk::Box::new(gtk::Orientation::Vertical, 0);
     gone.set_visible(false);
@@ -178,7 +184,7 @@ fn make() -> (gtk::Widget, Rc<Shown>) {
         .collect();
     banners.append(&ui::row(
         "Banners at once",
-        Some("Older ones go straight to the centre"),
+        Some("Older ones leave the screen and are kept"),
         &ui::choice(&counts, &max.to_string(), {
             let set = set.clone();
             let picture = shown_picture.clone();
@@ -300,7 +306,7 @@ struct Shown {
 }
 
 impl Shown {
-    /// What the daemon said (Focus, and how many wait in the centre), or `None` when it isn't running.
+    /// What the daemon said (Focus, and how many wait), or `None` when it isn't running.
     fn heard(&self, daemon: Option<(bool, usize)>) {
         self.gone.set_visible(daemon.is_none());
         self.focus.set_sensitive(daemon.is_some());
@@ -464,14 +470,15 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display and a throwaway HOME"]
-    fn under_focus_the_picture_says_how_many_wait_in_the_centre() {
+    fn under_focus_the_picture_says_how_many_wait() {
         let (window, page, shown) = open("");
         shown.heard(Some((true, 3)));
         settle(600);
         let words = said(&page);
+        assert!(words.iter().any(|s| s == "3 waiting"), "{words:?}");
         assert!(
-            words.iter().any(|s| s == "3 waiting in the centre"),
-            "{words:?}"
+            !words.iter().any(|s| s.contains("centre")),
+            "there is no centre any more: {words:?}"
         );
         assert!(
             !words.iter().any(|s| s == "Files"),
@@ -481,6 +488,32 @@ mod tests {
         settle(600);
         assert!(said(&page).iter().any(|s| s == "Nothing waiting"));
         window.close();
+    }
+
+    #[test]
+    #[ignore = "needs a display and a throwaway HOME"]
+    fn the_focus_row_points_to_the_islands_list_only_while_there_is_an_island() {
+        let file = config::path("island");
+        assert!(file.starts_with("/tmp"), "not the real {}", file.display());
+        std::fs::create_dir_all(file.parent().expect("a folder")).unwrap();
+        for (island, words) in [
+            (
+                "enabled = false\n",
+                "Keep banners and sounds quiet; with the Island off there is no list of them on the desktop, only on the lock screen",
+            ),
+            (
+                "enabled = true\n",
+                "Keep banners and sounds quiet; everything waits on the Island's Notifications page (Super+Shift+N)",
+            ),
+        ] {
+            std::fs::write(&file, island).unwrap();
+            let (window, page, _shown) = open("");
+            settle(500);
+            let said = said(&page);
+            assert!(said.iter().any(|s| s == words), "{island}: {said:?}");
+            window.close();
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
