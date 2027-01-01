@@ -14,6 +14,7 @@ use gtk::prelude::*;
 use crate::mpris::{Command, Hub};
 
 pub mod agents;
+pub mod assistant;
 pub mod camera;
 pub mod captures;
 pub mod clipboard;
@@ -117,6 +118,11 @@ pub trait ModulePage {
     /// under it (see `super::motion::FACE_WIDTH`).
     fn face(&self) -> bool {
         false
+    }
+
+    /// Whether the pages' icons are under its open face.
+    fn face_has_icons(&self) -> bool {
+        true
     }
 
     /// Escape: close the page's own layer (a search, a month grid, an options view) and say so; false if there is none,

@@ -24,6 +24,7 @@ pub mod config;
 pub mod cover;
 pub mod fader;
 pub mod grid;
+pub mod light;
 pub mod live;
 pub mod motion;
 pub mod pages;
@@ -73,6 +74,8 @@ struct Core {
     /// A recording is going on and the player that plays, as the sources last said.
     recording: bool,
     media: Summary,
+    /// The voice assistant that is connected, as it last said.
+    assistant: Option<bus::Assistant>,
 }
 
 impl Core {
@@ -85,6 +88,7 @@ impl Core {
             media: self.media.present && self.media.playing,
             agents: self.agents.working > 0,
             keep_awake: self.keep.active(),
+            assistant: self.assistant.as_ref().and_then(|a| a.state),
         }
     }
 }
@@ -143,7 +147,7 @@ struct StripRow {
 /// while a notice has its line).
 struct StripRows {
     root: gtk::Box,
-    rows: [StripRow; 6],
+    rows: [StripRow; 7],
 }
 
 impl StripRows {
@@ -249,6 +253,8 @@ struct Card {
     pages: Vec<(&'static str, Rc<dyn ModulePage>)>,
     /// The Now Playing page, which also takes the players' summary.
     music: Rc<pages::Music>,
+    /// The assistant's page, which also takes what the assistant says.
+    assistant: Rc<pages::assistant::Page>,
     grid: Rc<Grid>,
     /// The lines shown now, so the labels are replaced only when they change.
     shown: RefCell<Vec<String>>,
@@ -603,6 +609,7 @@ fn build(launch: &Launch, config: config::Island) -> std::rc::Weak<Ui> {
             timer: None,
             recording: recording.get(),
             media: Summary::default(),
+            assistant: None,
         }),
         root,
         head: head.clone(),
@@ -1036,14 +1043,36 @@ fn handle(ui: &Rc<Ui>, request: bus::Request) {
         bus::Request::ShowGrid => show_grid(ui),
         bus::Request::Close => dispatch(ui, Input::Escape),
         bus::Request::Quiet(on) => dispatch(ui, Input::Quiet(on)),
+        bus::Request::Assistant(said) => hear_assistant(ui, said),
+    }
+}
+
+/// Takes in what the assistant says. Its card closes with it when it leaves.
+fn hear_assistant(ui: &Rc<Ui>, said: Option<bus::Assistant>) {
+    if ui.core.borrow().assistant == said {
+        return;
+    }
+    let gone = said.is_none()
+        && ui.core.borrow().island.view().mode == Mode::Expanded
+        && shown_page(ui).is_some_and(|(id, _)| id == pages::assistant::PAGE);
+    ui.card.assistant.set(said.as_ref());
+    ui.core.borrow_mut().assistant = said;
+    if gone {
+        dispatch(ui, Input::Escape);
+    } else {
+        render(ui);
     }
 }
 
 /// Takes the name `org.autark.Island1` and acts on the calls on the main thread.
 fn serve_bus(ui: &Rc<Ui>) {
     let (sender, receiver) = async_channel::unbounded();
+    let (switch, switched) = async_channel::unbounded();
+    ui.card.assistant.connect_switched(move |on| {
+        let _ = switch.try_send(on);
+    });
     let serving = glib::spawn_future_local(async move {
-        if let Err(err) = bus::serve(sender).await {
+        if let Err(err) = bus::serve(sender, switched).await {
             eprintln!("island: {}: {err}", bus::NAME);
         }
     });
@@ -1138,7 +1167,24 @@ fn set_pulse(ui: &Rc<Ui>, working: bool) {
     set_class(&ui.signs.agent, pulse::DIM, ui.pulse.borrow().dim());
 }
 
-/// Starts or stops the 4 Hz beat of the wave: a timer only while music plays.
+/// Lights the closed capsule's edge while the assistant listens, as strongly as the beat says.
+fn light_edge(ui: &Ui) {
+    let listening = {
+        let core = ui.core.borrow();
+        core.live(0).assistant == Some(live::Assistant::Listening)
+            && core.island.view().mode == Mode::Rest
+            && !core.island.quiet()
+            && !ui.cover.get().covered()
+            && ui.banners.borrow().view().is_none()
+    };
+    ui.root.set_light(if listening {
+        light::glow(ui.signs.phase())
+    } else {
+        0.0
+    });
+}
+
+/// Starts or stops the 4 Hz beat of the wave and of the assistant's light: a timer only while music plays or it talks.
 fn set_beat(ui: &Rc<Ui>, needed: bool) {
     let mut timer = ui.beat_timer.borrow_mut();
     match pulse::transition(timer.is_some(), needed) {
@@ -1149,6 +1195,8 @@ fn set_beat(ui: &Rc<Ui>, needed: bool) {
                     return glib::ControlFlow::Break;
                 };
                 ui.signs.step();
+                ui.card.assistant.step();
+                light_edge(&ui);
                 glib::ControlFlow::Continue
             }));
         }
@@ -1262,7 +1310,13 @@ fn render(ui: &Rc<Ui>) {
     ui.strip_rows.show(if in_strip { &strip.rows } else { &[] });
     let acting = in_strip && (strip.act.is_some() || !strip.rows.is_empty());
     set_record_timer(ui, live.recording && in_strip);
-    ui.root.set_class("live", live.any());
+    ui.root.set_class("live", live.wide());
+    if let Some(assistant) = &core.assistant
+        && let Some(state) = assistant.state
+    {
+        let compact = view.mode == Mode::Rest;
+        ui.signs.set_assistant(state, &assistant.words, compact);
+    }
     if view.mode == Mode::Rest {
         ui.signs.apply(&live.compact_slots(), true);
     } else {
@@ -1312,11 +1366,12 @@ fn render(ui: &Rc<Ui>) {
     if view.mode == Mode::Expanded {
         ui.root.set_class("face", face);
         ui.card.header.set_visible(!face);
-        ui.card.icons.set_visible(face);
+        let icons = shown_page(ui).is_none_or(|(_, page)| page.face_has_icons());
+        ui.card.icons.set_visible(face && icons);
     }
     let head = head_shown(
         view.mode,
-        live.any(),
+        live.wide(),
         &strip.words,
         face,
         view.notice.is_some(),
@@ -1337,18 +1392,19 @@ fn render(ui: &Rc<Ui>) {
     drop(core);
     // Covered, the notch stays small and unseen, so that the strip at the top is all that listens.
     if covered {
-        place(ui, Mode::Rest, false, false, live.any(), false, false);
+        place(ui, Mode::Rest, false, false, live.wide(), false, false);
     } else {
         place(
             ui,
             view.mode,
             banner.is_some(),
             acting,
-            live.any(),
+            live.wide(),
             face,
             quiet,
         );
     }
+    light_edge(ui);
     if ui.hold_told.replace(Some(holding)) != Some(holding) {
         for (_, page) in &ui.card.pages {
             page.keep_awake_changed(holding);
@@ -1364,9 +1420,10 @@ const BARE_TOP: i32 = 10;
 const FACE_PAGES: [&str; 5] = ["clipboard", "files", "captures", "scratchpad", "manor"];
 
 /// Whether the wave's beat is wanted: only where the wave is drawn, which is in the head of the strip or of an open
-/// page. The closed capsule has none, and nothing moves under a full-screen window.
+/// page. The closed capsule has none. A talking assistant moves wherever it is drawn. Nothing does under a full-screen window.
 fn beat_needed(live: &Live, mode: Mode, head: bool, covered: bool) -> bool {
-    live.needs_beat() && mode != Mode::Rest && head && !covered
+    let wave = live.needs_beat() && mode != Mode::Rest && head;
+    (wave || live.assistant_moves()) && !covered
 }
 
 /// Whether the head (the signs and one line) is there. The closed capsule is the head; the open card has it only with
@@ -1409,11 +1466,16 @@ fn side_page(ui: &Ui, right: bool) -> Option<&'static str> {
         .take(2)
         .collect();
     let live = ui.core.borrow().live(signs.len());
+    // The ring of an assistant that waits is at the left end alone: the rest of the capsule opens what it always did.
+    if right && !live.wide() {
+        return None;
+    }
     live.page_at(right, |kind| match kind {
         Kind::Page => signs.first().copied(),
         Kind::OtherPage => signs.get(1).copied(),
         Kind::Media => Some(music::PAGE),
         Kind::Agents => Some(agents::PAGE),
+        Kind::Assistant => Some(pages::assistant::PAGE),
         Kind::Recording | Kind::KeepAwake => None,
     })
 }
@@ -1462,6 +1524,18 @@ fn say(
                 .text(now)
                 .map(|left| format!("Keeping awake · {left}")),
         ),
+        Kind::Assistant => core.assistant.as_ref().map(|assistant| {
+            let talking = assistant.state.is_some_and(live::Assistant::busy);
+            let words = if talking && !assistant.words.is_empty() {
+                &assistant.words
+            } else {
+                &assistant.name
+            };
+            Say {
+                words: words.clone(),
+                act: None,
+            }
+        }),
     }
 }
 
@@ -1744,6 +1818,8 @@ fn build_card(
         (agents::PAGE, Rc::new(pages::Agents::new(agents_height))),
     ];
     pages.extend(pages::built());
+    let assistant = pages::assistant::Page::new();
+    pages.push((pages::assistant::PAGE, assistant.clone()));
     let mut extras = Vec::new();
     for (id, page) in &pages {
         if let Some(extra) = page.title_extra() {
@@ -1831,6 +1907,7 @@ fn build_card(
         lines,
         pages,
         music,
+        assistant,
         grid,
         shown: RefCell::default(),
         quicks,

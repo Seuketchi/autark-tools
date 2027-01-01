@@ -16,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use gtk::gdk;
 use gtk::glib;
 use gtk::graphene;
 use gtk::gsk;
@@ -167,6 +168,14 @@ impl Stage {
                     widget.remove_css_class(class);
                 }
             }
+        }
+    }
+
+    /// Lights the capsule's edge from inside, 0 (not at all) to 1: an assistant listens. Silver on the black, drawn inside the
+    /// capsule's outline, so that nothing of it is on the bar.
+    pub fn set_light(&self, light: f64) {
+        if self.imp().light.replace(light) != light {
+            self.queue_draw();
         }
     }
 
@@ -366,6 +375,8 @@ mod imp {
         pub fade_drive: Drive,
         /// Out of sight: see [`super::Stage::set_covered`].
         pub covered: Cell<bool>,
+        /// How strong the light at the capsule's edge is: see [`super::Stage::set_light`].
+        pub light: Cell<f64>,
         pub settled: RefCell<Option<Box<dyn Fn()>>>,
         /// The window's width and the rectangles that take the pointer, as last laid out, and who wants to hear when they change.
         pub taking: RefCell<(i32, Vec<InputRect>)>,
@@ -659,12 +670,31 @@ mod imp {
             if let Some(shape) = self.shape.get()
                 && let Some(bounds) = shape.compute_bounds(&*obj)
             {
-                snapshot.push_rounded_clip(&outline(&bounds, corner_radius(height) as f32));
+                let edge = outline(&bounds, corner_radius(height) as f32);
+                snapshot.push_rounded_clip(&edge);
                 obj.snapshot_child(shape, snapshot);
                 if let Some(content) = &*self.content.borrow() {
                     obj.snapshot_child(content, snapshot);
                 }
                 snapshot.pop();
+                let light = self.light.get() as f32;
+                if light > 0.0 {
+                    let silver = |alpha| gdk::RGBA::new(0.87, 0.88, 0.93, alpha * light);
+                    // Ring inside ring, each weaker: a blurred shadow shows its seams where the ends are this round.
+                    for (ring, alpha) in [0.95, 0.34, 0.24, 0.17, 0.12, 0.08, 0.05, 0.03]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let inset = ring as f32;
+                        let ring = bounds.inset_r(inset, inset);
+                        let round = (corner_radius(height) as f32 - inset).max(0.0);
+                        snapshot.append_border(
+                            &outline(&ring, round),
+                            &[1.0; 4],
+                            &[silver(alpha); 4],
+                        );
+                    }
+                }
             }
         }
     }
