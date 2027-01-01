@@ -585,6 +585,22 @@ mod tests {
     }
 
     #[test]
+    fn a_line_break_in_an_address_adds_nothing_to_the_next_request() {
+        let principal = multistatus(
+            "<d:response><d:href>/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/p/ HTTP/1.1\r\nX-Injected: 1\r\nX-Rest:</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+        );
+        let (port, seen) = serve(vec![("PROPFIND", "/", 207, "", principal)]);
+        let base = format!("http://127.0.0.1:{port}/");
+        let found = signed_in(&base).discover(&base);
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|request| !request.contains("\nX-Injected")),
+            "{seen:?}"
+        );
+        assert!(found.is_err(), "{found:?}");
+    }
+
+    #[test]
     fn a_redirect_on_the_same_server_is_followed() {
         let (port, seen) = serve(vec![
             ("PROPFIND", "/new/", 207, "", multistatus("")),

@@ -36,6 +36,10 @@ struct Url {
 }
 
 fn parse(url: &str) -> Result<Url, String> {
+    // A server names some of these. One with a line break would add lines of its own to the request.
+    if url.contains(|c: char| c.is_control() || c == ' ') {
+        return Err("an address with a space or a control character in it isn't used".to_owned());
+    }
     let (secure, rest) = match url.split_once("://") {
         Some(("https", rest)) => (true, rest),
         Some(("http", rest)) => (false, rest),
@@ -370,6 +374,14 @@ mod tests {
             (true, "cal.example.com", 8443, "/dav/a?x=1")
         );
         assert_eq!(parse("http://localhost").unwrap().target, "/");
+        for url in [
+            "https://x.example/a b",
+            "https://x.example/a\r\nX: y",
+            "https://x.example/a\tb",
+            "https://x .example/",
+        ] {
+            assert!(parse(url).is_err(), "{url:?}");
+        }
         assert!(parse("https://me:pw@host/").is_err() && parse("ftp://x/").is_err());
         assert!(
             once("GET", "http://example.com/", &[], b"")
