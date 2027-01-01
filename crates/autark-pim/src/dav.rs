@@ -114,8 +114,9 @@ impl Dav {
     }
 
     /// The account's address books, found from `base`: the server's address, which is where the current
-    /// user's principal is asked for.
-    pub fn discover(&self, base: &str) -> Result<Vec<Collection>, String> {
+    /// user's principal is asked for. `None` when the server names no home set: that is not a
+    /// server saying it has no books.
+    pub fn discover(&self, base: &str) -> Result<Option<Vec<Collection>>, String> {
         let principal = self.multistatus("PROPFIND", base, "0", PRINCIPAL)?;
         let principal_url = principal
             .iter()
@@ -127,7 +128,7 @@ impl Dav {
             .iter()
             .find_map(|entry| entry.props.get("addressbook-home-set"))
         else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let home = absolute(&principal_url, home);
         let mut found = Vec::new();
@@ -155,7 +156,7 @@ impl Dav {
                 });
             found.push(Collection { url, name });
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Every contact of an address book.
@@ -550,7 +551,7 @@ mod tests {
             user: "ada".into(),
             password: "pw".into(),
         });
-        let found = dav.discover(&base).unwrap();
+        let found = dav.discover(&base).unwrap().unwrap();
         assert_eq!(
             found,
             vec![Collection {

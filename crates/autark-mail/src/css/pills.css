@@ -1,0 +1,45 @@
+/* To and Cc as pills. Frost and Linen both, tokens only. */
+window.compose .pills {
+  padding: 4px 0;
+}
+
+window.compose .pills .pill {
+  padding: 2px 10px 2px 2px;
+  border-radius: 999px;
+  background-color: @control;
+}
+
+window.compose .pills .pill > label {
+  font-size: 12px;
+  font-weight: 500;
+  color: @text;
+}
+
+/* The face is the button that takes the pill off. */
+window.compose .pills .pill button.off {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: none;
+  box-shadow: none;
+}
+
+window.compose .pills .pill button.off:focus-visible {
+  outline: 2px solid @accent;
+}
+
+window.compose .pills .pill .cross {
+  opacity: 0;
+}
+
+window.compose .pills .pill:hover .cross,
+window.compose .pills .pill button.off:focus-visible .cross {
+  opacity: 1;
+}
+
+window.compose .pills .pill:hover .face,
+window.compose .pills .pill button.off:focus-visible .face {
+  opacity: 0;
+}

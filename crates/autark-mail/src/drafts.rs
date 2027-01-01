@@ -2,6 +2,7 @@
 //! closed compose window, a closed Mail or a crash never loses the text. A draft's file goes when it is sent or
 //! discarded. Also how a draft starts: new, a reply, or a forward with the message's attachments.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,13 @@ pub struct Draft {
     pub attachments: Vec<Attachment>,
     /// When it was last kept, in seconds since 1970.
     pub saved: u64,
+    /// The name to show for an address in To or Cc. Never sent.
+    pub names: BTreeMap<String, String>,
+    /// It was handed to the server and no answer said whether it went.
+    pub unsure: bool,
+    /// The `Message-ID` it was last handed over with: sending again what may have gone keeps it, so that whoever
+    /// gets both can tell.
+    pub message_id: String,
 }
 
 impl Draft {
@@ -72,10 +80,15 @@ impl Draft {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let names = (to.iter().chain(&cc))
+            .filter(|a| !a.name.is_empty())
+            .map(|a| (a.email.clone(), a.name.clone()))
+            .collect();
         Self {
             account,
             to: join(&to),
             cc: join(&cc),
+            names,
             subject: logic::reply_subject(&message.subject),
             body: logic::quote(message),
             in_reply_to: message.message_id.clone(),
@@ -90,8 +103,8 @@ impl Draft {
                 name: String::new(),
                 email: email.to_owned(),
             },
-            to: logic::addresses(&self.to),
-            cc: logic::addresses(&self.cc),
+            to: everyone(&self.to),
+            cc: everyone(&self.cc),
             subject: self.subject.trim().to_owned(),
             text: self.body.clone(),
             in_reply_to: self.in_reply_to.clone(),
@@ -100,6 +113,91 @@ impl Draft {
             ..Outgoing::default()
         }
     }
+}
+
+/// The entries of a To or Cc line: what stands between the commas that are not inside quotes or angle brackets.
+pub(crate) fn entries(line: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let (mut from, mut quoted, mut angle) = (0, false, false);
+    for (at, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            ',' if !quoted && !angle => {
+                found.push(&line[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    found.push(&line[from..]);
+    found.retain(|entry| !entry.trim().is_empty());
+    found.iter().map(|entry| entry.trim()).collect()
+}
+
+/// `entry` as one address, `name@host` or `Name <name@host>`, if it is one and nothing else.
+fn address(entry: &str) -> Option<Address> {
+    let (name, email) = match entry.strip_suffix('>') {
+        Some(rest) => rest.rsplit_once('<')?,
+        None => ("", entry),
+    };
+    let (name, email) = (name.trim(), email.trim());
+    let part_of_an_address =
+        |c: char| !c.is_whitespace() && !c.is_control() && !"<>(),;:\"".contains(c);
+    let (local, host) = email.split_once('@')?;
+    let fine = !local.is_empty()
+        && is_a_host(host)
+        && email.chars().all(part_of_an_address)
+        // A quote or a bracket left open would have swallowed the entries after it.
+        && name.matches('"').count() % 2 == 0
+        && !name.contains(['<', '>']);
+    if !fine {
+        return None;
+    }
+    let name = name.trim_matches('"').trim();
+    // The header is written without quotes: a plain name with a comma and the like in it would read as more
+    // people, so such a name stays behind. (Other letters are encoded, which hides it.)
+    let split =
+        name.is_ascii() && name.contains(['(', ')', ',', ';', ':', '@', '\\', '[', ']', '"']);
+    Some(Address {
+        name: if split {
+            String::new()
+        } else {
+            name.to_owned()
+        },
+        email: email.to_owned(),
+    })
+}
+
+/// A name of letters, digits, dots and hyphens, or an address in brackets: nothing else stands after the `@`,
+/// so `?subject=` and the like never go along.
+fn is_a_host(host: &str) -> bool {
+    let named = |c: char| c.is_alphanumeric() || c == '.' || c == '-';
+    let numbered = (host.strip_prefix('['))
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inner| !inner.is_empty() && !inner.contains(['@', '[', ']']));
+    !host.is_empty() && (numbered || host.chars().all(named))
+}
+
+/// Who a To or Cc line names, or the first entry of it that is not an address.
+pub fn recipients(line: &str) -> Result<Vec<Address>, String> {
+    (entries(line).into_iter())
+        .map(|entry| address(entry).ok_or_else(|| entry.to_owned()))
+        .collect()
+}
+
+/// Every entry of a line, so that none is left out of a message: one that is not an address goes as it stands,
+/// for the server to refuse.
+pub fn everyone(line: &str) -> Vec<Address> {
+    (entries(line).into_iter())
+        .map(|entry| {
+            address(entry).unwrap_or_else(|| Address {
+                name: String::new(),
+                email: entry.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// The most the attached files of one message may hold in all, before they are encoded (Base64 adds a third):
@@ -282,16 +380,22 @@ pub fn load(dir: &Path) -> Vec<Draft> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".json")?.to_owned();
-            file_of(dir, &id)?;
-            let text = std::fs::read(entry.path()).ok()?;
-            let draft: Draft = serde_json::from_slice(&text).ok()?;
-            // The file's name is its id, whatever the file says.
-            Some(Draft { id, ..draft })
+            read(dir, name.strip_suffix(".json")?)
         })
         .collect();
     drafts.sort_by(|a, b| b.saved.cmp(&a.saved).then(a.id.cmp(&b.id)));
     drafts
+}
+
+/// The draft kept as `id`, as it is on disk now, if there is one that can be read.
+pub fn read(dir: &Path, id: &str) -> Option<Draft> {
+    let text = std::fs::read(file_of(dir, id)?).ok()?;
+    let draft: Draft = serde_json::from_slice(&text).ok()?;
+    // The file's name is its id, whatever the file says.
+    Some(Draft {
+        id: id.to_owned(),
+        ..draft
+    })
 }
 
 /// Forgets a draft: sent or discarded.
@@ -473,6 +577,119 @@ mod tests {
                 ..Draft::default()
             }
             .is_blank()
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_not_an_address_is_named_never_dropped() {
+        for (line, bad) in [
+            ("bob", "bob"),
+            ("a@x.org, bob, c@y.org", "bob"),
+            ("a@x.org; b@y.org", "a@x.org; b@y.org"),
+            ("Sam <sam>", "Sam <sam>"),
+            ("<a@x.org> b@y.org", "<a@x.org> b@y.org"),
+            ("Sam <a@x.org> <b@y.org>", "Sam <a@x.org> <b@y.org>"),
+            ("a@x.org b@y.org", "a@x.org b@y.org"),
+            ("@x.org", "@x.org"),
+            ("sam@", "sam@"),
+            ("a@b@c", "a@b@c"),
+            ("\"Sam@x.org", "\"Sam@x.org"),
+        ] {
+            assert_eq!(recipients(line), Err(bad.to_owned()), "{line:?}");
+        }
+        assert_eq!(recipients(" , ,, ").map(|list| list.len()), Ok(0));
+        let list = recipients("a@x.org,, \"Doe, John\" <j@x.org> , Zoë <z@x.org>,").unwrap();
+        // A name with a comma can't be written into the header as it is (it would read as two people): the address
+        // goes without it.
+        let said: Vec<(&str, &str)> = (list.iter())
+            .map(|a| (a.name.as_str(), a.email.as_str()))
+            .collect();
+        assert_eq!(said, [("", "a@x.org"), ("", "j@x.org"), ("Zoë", "z@x.org")]);
+        // Nothing is left out of the message either, whatever was not checked.
+        let draft = Draft {
+            to: "a@x.org, bob".into(),
+            ..Draft::default()
+        };
+        let emails: Vec<String> = (draft.outgoing("me@x.org", "<1@x>".into()).to.iter())
+            .map(|a| a.email.clone())
+            .collect();
+        assert_eq!(emails, ["a@x.org", "bob"]);
+    }
+
+    #[test]
+    fn every_field_of_a_draft_reaches_the_wire() {
+        let draft = Draft {
+            from: "ada@x.org".into(),
+            to: "\"Doe, John\" <j@x.org>, sam@x.org".into(),
+            cc: "Bea <bea@x.org>".into(),
+            subject: " Plans ".into(),
+            body: "See the plan.".into(),
+            in_reply_to: "<7@y.org>".into(),
+            attachments: vec![pdf()],
+            names: [("sam@x.org".to_owned(), "Sam Never-Sent".to_owned())].into(),
+            ..Draft::default()
+        };
+        let message = draft.outgoing("ada@x.org", "<1@x.org>".into());
+        let wire = autark_pim::mime::build(&message);
+        let header = |name: &str| {
+            wire.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+                .unwrap_or_else(|| panic!("no {name} in {wire}"))
+        };
+        assert_eq!(header("From"), "ada@x.org");
+        // A name with a comma in it must not read as two people.
+        let to: Vec<String> = (Address::parse_list(header("To")).into_iter())
+            .map(|a| a.email)
+            .collect();
+        assert_eq!(to, ["j@x.org", "sam@x.org"]);
+        assert_eq!(header("Cc"), "Bea <bea@x.org>");
+        assert_eq!(header("Subject"), "Plans");
+        assert_eq!(header("In-Reply-To"), "<7@y.org>");
+        assert_eq!(header("Message-ID"), "<1@x.org>");
+        assert!(wire.contains("See the plan.") && wire.contains("filename=\"plan.pdf\""));
+        assert!(!wire.contains("Never-Sent"), "shown names stay here");
+    }
+
+    #[test]
+    fn an_old_draft_file_loads_and_a_send_of_unknown_outcome_is_remembered() {
+        let dir = folder("old");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("old.json"),
+            r#"{"id":"old","from":"ada@x.org","to":"sam@x.org","body":"hi","saved":5}"#,
+        )
+        .unwrap();
+        let old = load(&dir).remove(0);
+        assert!(!old.unsure && old.names.is_empty());
+        save(
+            &dir,
+            &Draft {
+                unsure: true,
+                ..old
+            },
+        )
+        .unwrap();
+        assert!(load(&dir)[0].unsure);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_keeps_the_names_to_show() {
+        let message = Message {
+            from: vec![Address {
+                name: "Luca Bianchi".into(),
+                email: "luca@x.org".into(),
+            }],
+            cc: vec![Address {
+                name: String::new(),
+                email: "bare@x.org".into(),
+            }],
+            ..Message::default()
+        };
+        let draft = Draft::reply(0, &message, "me@x.org", true);
+        assert_eq!(
+            draft.names,
+            [("luca@x.org".to_owned(), "Luca Bianchi".to_owned())].into()
         );
     }
 

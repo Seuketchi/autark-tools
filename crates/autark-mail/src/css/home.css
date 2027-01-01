@@ -1,0 +1,95 @@
+/* Home. Frost and Linen both, tokens only. */
+
+window.mail .reader .home-page {
+  padding: 24px;
+}
+
+/* The letters and the cards keep their own spacing. */
+window.mail .reader .home flowboxchild {
+  padding: 0;
+}
+
+window.mail .reader .home-page label.count {
+  font-size: 26px;
+  font-weight: 700;
+  color: @heading;
+}
+
+window.mail .reader .home-page label.by {
+  font-size: 14px;
+  color: @text;
+}
+
+/* A letter is its drawing and its words, not a button's fill. */
+window.mail .reader button.letter,
+window.mail .reader button.letter:hover,
+window.mail .reader button.letter:active {
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: @text;
+}
+
+window.mail .reader button.letter label {
+  font-weight: 400;
+}
+
+window.mail .reader button.letter label.from,
+window.mail .reader button.letter label.when,
+window.mail .reader button.letter label.first {
+  font-size: 14px;
+}
+
+window.mail .reader button.letter label.headline {
+  font-size: 20px;
+  font-weight: 600;
+  color: @heading;
+}
+
+window.mail .reader button.letter label.small-from {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.mail .reader button.letter label.small-subject {
+  font-size: 12px;
+}
+
+window.mail .reader button.letter label.small-when {
+  font-size: 11px;
+}
+
+/* An account, or the unsent drafts. */
+window.mail .reader button.card {
+  padding: 14px;
+  border: 1px solid @border;
+  border-radius: 12px;
+  background-color: @surface;
+  background-image: none;
+  box-shadow: none;
+}
+
+window.mail .reader button.card:hover {
+  background-color: @control;
+}
+
+window.mail .reader button.card label.card-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: @text;
+}
+
+window.mail .reader button.card label.card-line {
+  font-size: 12px;
+  font-weight: 400;
+  color: @text2;
+}
+
+/* The sheet that rises out of a pressed letter: paper, in the light look and at night. */
+window.mail .reader .unfolding {
+  padding: 12px;
+  border-radius: 6px;
+  background-color: @paper;
+  color: @paper_ink;
+}

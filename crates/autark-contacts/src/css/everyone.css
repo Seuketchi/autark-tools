@@ -1,0 +1,124 @@
+/* The opening page, and the pages for when there is nobody. Frost and Linen both, tokens only. */
+
+window.contacts .everyone-picture {
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.contacts .everyone-title {
+  font-size: 20px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.contacts .everyone-picture button.glass {
+  min-height: 30px;
+  border: 1px solid @bubble_line;
+  background-image: none;
+  background-color: @bubble;
+  color: @text;
+}
+
+/* A circle: the ground its people stand on. */
+window.contacts .everyone-picture button.halo {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  box-shadow: none;
+  background-image: none;
+  background-color: alpha(@sys_blue, 0.1);
+}
+
+window.contacts .everyone-picture button.halo.hot {
+  border-color: @accent;
+  background-color: alpha(@accent, 0.2);
+}
+
+window.contacts .everyone-picture button.who {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 9999px;
+  background: none;
+  box-shadow: 0 0 0 2px @bubble_line;
+}
+
+window.contacts .everyone-picture button.who.today {
+  box-shadow: 0 0 0 3px @accent;
+}
+
+window.contacts .everyone-picture button.who:focus-visible,
+window.contacts .everyone-picture button.pill:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: 3px;
+}
+
+window.contacts .everyone-picture button.pill {
+  min-height: 24px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 9999px;
+  background-image: none;
+  background-color: @bubble;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.contacts .everyone-picture button.pill.hot {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+/* The circles not pointed at step back. */
+window.contacts .everyone-picture .back {
+  opacity: 0.4;
+}
+
+window.contacts .everyone-picture .cake {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: 9999px;
+  background-color: @accent;
+}
+
+window.contacts .everyone-picture .cake > * {
+  margin: 3px;
+}
+
+window.contacts .everyone-picture .cake.gone {
+  opacity: 0;
+}
+
+window.contacts .everyone-picture .more {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 9999px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.contacts .everyone-picture .state-disc {
+  border-radius: 9999px;
+  background-color: @accent;
+}
+
+window.contacts .everyone-picture .state-disc.bad {
+  background-color: @surface;
+}
+
+/* The row that makes the first group. */
+window.contacts .everyone-new {
+  margin-top: var(--space-3);
+}
+
+window.contacts .everyone-new button {
+  color: @text;
+}

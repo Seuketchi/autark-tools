@@ -69,15 +69,31 @@ pub fn accounts() -> Result<Vec<Account>, String> {
 fn open(account: &Account) -> Result<Imap<tls::Stream>, String> {
     let (host, port) = host_port(&account.imap, 993)?;
     let creds = credentials(account)?;
-    let mut session =
-        imap::connect(&host, port).map_err(|why| format!("{}: {why}", account.name))?;
+    let failed = |why: String| format!("{}: {why}", account.name);
+    // Told apart from what goes wrong later: a server that can't be connected to is being offline.
+    let stream =
+        tls::tcp(&host, port).map_err(|why| failed(format!("{}{why}", logic::CANT_REACH)))?;
+    let mut session = tls::wrap(&host, stream)
+        .and_then(Imap::new)
+        .map_err(failed)?;
     let signed_in = if creds.oauth {
         session.login_oauth(&creds.user, &creds.secret)
     } else {
         session.login(&creds.user, &creds.secret)
     };
-    signed_in.map_err(|why| format!("{}: {why}", account.name))?;
+    signed_in.map_err(|why| failed(refusal(why)))?;
     Ok(session)
+}
+
+/// A server's no to signing in, said as that. Not when it says the trouble is its own (RFC 5530).
+fn refusal(why: String) -> String {
+    let upper = why.to_ascii_uppercase();
+    let its_own = ["[UNAVAILABLE]", "[INUSE]", "[LIMIT]", "[SERVERBUG]"];
+    if why.starts_with("the server refused: ") && !its_own.iter().any(|code| upper.contains(code)) {
+        format!("sign-in refused: {why}")
+    } else {
+        why
+    }
 }
 
 /// How long a signed-in session may sit unused before it is dropped instead of reused: servers close idle
@@ -285,7 +301,7 @@ fn newest<S: Io>(
     count: usize,
 ) -> Result<Vec<Summary>, String> {
     session.select(folder)?;
-    let uids = session.search("ALL")?;
+    let uids = listed(session, "")?;
     let newest: Vec<u32> = uids.iter().rev().take(count).rev().copied().collect();
     let mut list = session.summaries(&newest)?;
     list.reverse();
@@ -314,15 +330,78 @@ fn page_in<S: Io>(
     count: usize,
 ) -> Result<logic::Page, String> {
     session.select(folder)?;
-    let uids = if query.trim().is_empty() {
-        session.search("ALL")?
-    } else {
-        session.search_text(query)?
-    };
+    let uids = listed(session, query)?;
     let (chosen, more) = logic::page_of(&uids, below, count);
     let mut summaries = session.summaries(&chosen)?;
     summaries.sort_by_key(|summary| std::cmp::Reverse(summary.uid));
     Ok(logic::Page { summaries, more })
+}
+
+/// The numbers to list of the open folder: all of it, or what holds `query`. Without `MOVE` a deleted or moved
+/// message can stay where it was, marked (no `UIDPLUS`, or an expunge refused): those are left out.
+fn listed<S: Io>(session: &mut Imap<S>, query: &str) -> Result<Vec<u32>, String> {
+    let kept = !session.has("MOVE");
+    if query.trim().is_empty() {
+        return session.search(if kept { "UNDELETED" } else { "ALL" });
+    }
+    let mut found = session.search_text(query)?;
+    if kept {
+        let there = session.search("UNDELETED")?;
+        found.retain(|uid| there.binary_search(uid).is_ok());
+    }
+    Ok(found)
+}
+
+/// How many unread messages the Inbox holds.
+pub fn unread(account: &Account) -> Result<usize, String> {
+    with_session(account, Kind::Read, |session| unread_in(session, "INBOX"))
+}
+
+fn unread_in<S: Io>(session: &mut Imap<S>, folder: &str) -> Result<usize, String> {
+    session.select(folder)?;
+    Ok(session.search("UNSEEN UNDELETED")?.len())
+}
+
+/// Account (and server), folder, number and Message-ID: what tells one message's words from another's.
+type WordsKey = (String, String, u32, String);
+
+/// The first words already fetched.
+#[derive(Default)]
+struct Words(Mutex<HashMap<WordsKey, String>>);
+
+impl Words {
+    fn get(
+        &self,
+        key: WordsKey,
+        fetch: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        let cache = || {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if let Some(words) = cache().get(&key) {
+            return Ok(words.clone());
+        }
+        // Not held while it is fetched: that waits on the network.
+        let words = fetch()?;
+        cache().insert(key, words.clone());
+        Ok(words)
+    }
+}
+
+/// The first words of a listed message, fetched once and kept while the app runs. The message stays unread.
+pub fn first_words(account: &Account, folder: &str, summary: &Summary) -> Result<String, String> {
+    static WORDS: OnceLock<Words> = OnceLock::new();
+    let key = (
+        key_of(account),
+        folder.to_owned(),
+        summary.uid,
+        summary.message_id.clone(),
+    );
+    WORDS.get_or_init(Words::default).get(key, || {
+        peek(account, folder, summary.uid).map(|message| logic::first_words(&message))
+    })
 }
 
 /// Calls `changed` each time the accounts service says its accounts changed: one added in Settings shows here.
@@ -371,26 +450,115 @@ pub fn read(account: &Account, folder: &str, uid: u32) -> Result<Message, String
 
 /// Reads a message and leaves it as it was: unread stays unread.
 pub fn peek(account: &Account, folder: &str, uid: u32) -> Result<Message, String> {
-    with_session(account, Kind::Read, |session| {
-        session.select(folder)?;
-        session.fetch(uid).map(|raw| mime::parse(&raw))
+    with_session(account, Kind::Read, |session| peek_in(session, folder, uid))
+}
+
+fn peek_in<S: Io>(session: &mut Imap<S>, folder: &str, uid: u32) -> Result<Message, String> {
+    session.select(folder)?;
+    session.fetch(uid).map(|raw| mime::parse(&raw))
+}
+
+/// The Trash a message in `folder` is deleted to.
+fn trash_for<S: Io>(session: &mut Imap<S>, folder: &str) -> Result<String, String> {
+    let folders = session.folders()?;
+    let target = logic::trash_of(&folders)
+        .ok_or("this account has no Trash folder")?
+        .name
+        .clone();
+    if target == folder {
+        return Err("it is already in the Trash".to_owned());
+    }
+    Ok(target)
+}
+
+/// What it takes to put a deleted message back.
+#[derive(Clone, Debug)]
+pub struct Undo {
+    account: Account,
+    moved: Moved,
+}
+
+#[derive(Clone, Debug)]
+struct Moved {
+    folder: String,
+    trash: String,
+    /// The Trash's `UIDVALIDITY` and the message's number there, when the server said.
+    copy: Option<(u32, u32)>,
+    message_id: String,
+}
+
+/// `trash`, keeping what `untrash` needs. `shown` is the `Message-ID` of the message the person asked about:
+/// where `uid` now has another, nothing is moved.
+pub fn trash_for_undo(
+    account: &Account,
+    folder: &str,
+    uid: u32,
+    shown: &str,
+) -> Result<Undo, String> {
+    let moved = with_session(account, Kind::Change, |session| {
+        trash_for_undo_in(session, folder, uid, shown)
+    })?;
+    Ok(Undo {
+        account: account.clone(),
+        moved,
     })
 }
 
-/// Moves a message to the account's trash folder.
-pub fn trash(account: &Account, folder: &str, uid: u32) -> Result<(), String> {
-    with_session(account, Kind::Change, |session| {
-        let folders = session.folders()?;
-        let target = logic::trash_of(&folders)
-            .ok_or("this account has no Trash folder")?
-            .name
-            .clone();
-        if target == folder {
-            return Err("it is already in the Trash".to_owned());
-        }
-        session.select(folder)?;
-        session.move_to(uid, &target)
+fn trash_for_undo_in<S: Io>(
+    session: &mut Imap<S>,
+    folder: &str,
+    uid: u32,
+    shown: &str,
+) -> Result<Moved, String> {
+    let trash = trash_for(session, folder)?;
+    session.select(folder)?;
+    // Moving a number that is gone succeeds and does nothing, so look first.
+    let message_id = session
+        .summaries(&[uid])?
+        .into_iter()
+        .filter(|summary| summary.uid == uid)
+        .max_by_key(|summary| summary.message_id.len())
+        .ok_or("that message isn't there any more")?
+        .message_id;
+    // A folder the server has renumbered since it was read gives the number to another message.
+    if message_id != shown {
+        return Err("that message isn't there any more: refresh and try again".to_owned());
+    }
+    let copy = session.move_with_uid(uid, &trash)?;
+    Ok(Moved {
+        folder: folder.to_owned(),
+        trash,
+        copy,
+        message_id,
     })
+}
+
+/// Moves a deleted message back from the Trash, when it can be told which one it is; otherwise says where it is
+/// and moves nothing.
+pub fn untrash(undo: &Undo) -> Result<(), String> {
+    with_session(&undo.account, Kind::Change, |session| {
+        untrash_in(session, &undo.moved)
+    })
+}
+
+fn untrash_in<S: Io>(session: &mut Imap<S>, moved: &Moved) -> Result<(), String> {
+    let mailbox = session.select(&moved.trash)?;
+    let there = match moved.copy {
+        // The number only means this message while the Trash has not been renumbered.
+        Some((validity, uid)) if validity == mailbox.uid_validity => vec![uid],
+        _ => session.find_message_id(&moved.message_id)?,
+    };
+    let mut same: Vec<u32> = session
+        .summaries(&there)?
+        .into_iter()
+        .filter(|summary| there.contains(&summary.uid) && summary.message_id == moved.message_id)
+        .map(|summary| summary.uid)
+        .collect();
+    same.dedup();
+    let [uid] = same[..] else {
+        return Err("it is in the Trash: move it back from there".to_owned());
+    };
+    session.move_to(uid, &moved.folder)
 }
 
 /// Sends `message` from `account`, then files a copy in Sent (Gmail does that itself). Once the message has gone the
@@ -420,8 +588,15 @@ pub fn send(account: &Account, mut message: Outgoing) -> Result<logic::Sent, Str
             password: creds.secret.clone(),
         }
     };
-    smtp::send(&host, port, &login, &message.from.email, &recipients, &text)
-        .map_err(|why| format!("{}: {why}", account.name))?;
+    smtp::send(&host, port, &login, &message.from.email, &recipients, &text).map_err(|why| {
+        // As `tls::tcp` words a server that can't be connected to.
+        let mark = if why.starts_with(&format!("{host}:{port}: ")) {
+            logic::CANT_REACH
+        } else {
+            ""
+        };
+        format!("{}: {mark}{why}", account.name)
+    })?;
     if account.provider != "google" {
         // The message has gone; a failure to file the copy is worth saying, not failing over.
         let filed = with_session(account, Kind::Change, |session| {
@@ -812,5 +987,293 @@ mod tests {
         rig.run(|session| session.folders()).unwrap();
         rig.pool.close(Duration::from_secs(2));
         assert!(rig.pool.slots().is_empty());
+    }
+
+    /// A server that answers each command by `answer` (`{t}` stands for the command's tag) and keeps what it was told.
+    struct Told {
+        out: VecDeque<u8>,
+        commands: Arc<Mutex<Vec<String>>>,
+        capabilities: &'static str,
+        answer: Box<dyn Fn(&str) -> String>,
+    }
+
+    impl Read for Told {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = buf.len().min(self.out.len());
+            for (slot, byte) in buf.iter_mut().zip(self.out.drain(..count)) {
+                *slot = byte;
+            }
+            Ok(count)
+        }
+    }
+
+    impl Write for Told {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(buf).into_owned();
+            let (tag, command) = text.trim_end().split_once(' ').unwrap();
+            let reply = if command == "CAPABILITY" {
+                format!("* CAPABILITY {}\r\n{tag} OK done\r\n", self.capabilities)
+            } else {
+                self.commands.lock().unwrap().push(command.to_owned());
+                (self.answer)(command).replace("{t}", tag)
+            };
+            self.out.extend(reply.bytes());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type Commands = Arc<Mutex<Vec<String>>>;
+
+    const NEW: &str = "IMAP4rev1 MOVE UIDPLUS";
+    const OLD: &str = "IMAP4rev1";
+
+    fn told(
+        capabilities: &'static str,
+        answer: impl Fn(&str) -> String + 'static,
+    ) -> (Imap<Told>, Commands) {
+        let commands = Commands::default();
+        let server = Told {
+            out: "* OK ready\r\n".bytes().collect(),
+            commands: commands.clone(),
+            capabilities,
+            answer: Box::new(answer),
+        };
+        (Imap::new(server).unwrap(), commands)
+    }
+
+    fn sent(commands: &Commands) -> Vec<String> {
+        commands.lock().unwrap().clone()
+    }
+
+    fn headers(uid: u32, id: &str) -> String {
+        let head = format!("Message-ID: {id}\r\n\r\n");
+        format!(
+            "* 1 FETCH (UID {uid} BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] {{{}}}\r\n{head})\r\n",
+            head.len()
+        )
+    }
+
+    /// A mailbox with a Trash of validity 77, where message 5 of the Inbox (`<m5@x>`) goes to 40 (said when `says`),
+    /// and a search by ID finds `found`, all of them with that ID.
+    fn bin(says: bool, found: &'static [u32]) -> (Imap<Told>, Commands) {
+        told(NEW, move |command| {
+            let words: Vec<&str> = command.split(' ').collect();
+            match (words[0], words.get(1).copied().unwrap_or_default()) {
+                ("LIST", _) => "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\Trash) \"/\" \"Trash\"\r\n{t} OK\r\n".to_owned(),
+                ("SELECT", _) => "* OK [UIDVALIDITY 77] ok\r\n{t} OK\r\n".to_owned(),
+                ("UID", "SEARCH") => {
+                    let found: String = found.iter().map(|uid| format!(" {uid}")).collect();
+                    format!("* SEARCH{found}\r\n{{t}} OK\r\n")
+                }
+                ("UID", "FETCH") => {
+                    let reply: String = words[2]
+                        .split(',')
+                        .map(|uid| headers(uid.parse().unwrap(), "<m5@x>"))
+                        .collect();
+                    // A server may tell of another message's flags while it answers.
+                    format!("{reply}* 9 FETCH (UID 99 FLAGS (\\Seen))\r\n{{t}} OK\r\n")
+                }
+                ("UID", "MOVE") if says && words[2] == "5" => "* OK [COPYUID 77 5 40] moved\r\n{t} OK\r\n".to_owned(),
+                _ => "{t} OK\r\n".to_owned(),
+            }
+        })
+    }
+
+    fn moves(commands: &Commands) -> Vec<String> {
+        sent(commands)
+            .into_iter()
+            .filter(|command| command.starts_with("UID MOVE") || command.starts_with("UID COPY"))
+            .collect()
+    }
+
+    #[test]
+    fn undo_moves_back_the_message_the_server_says_it_put_in_the_trash() {
+        let (mut session, commands) = bin(true, &[41, 42]);
+        let moved = trash_for_undo_in(&mut session, "INBOX", 5, "<m5@x>").unwrap();
+        untrash_in(&mut session, &moved).unwrap();
+        assert_eq!(
+            moves(&commands),
+            vec!["UID MOVE 5 \"Trash\"", "UID MOVE 40 \"INBOX\""]
+        );
+        // The number was enough: nothing was searched for.
+        assert!(!sent(&commands).iter().any(|c| c.starts_with("UID SEARCH")));
+    }
+
+    #[test]
+    fn undo_without_a_number_takes_the_one_message_with_that_id() {
+        let (mut session, commands) = bin(false, &[41]);
+        let moved = trash_for_undo_in(&mut session, "INBOX", 5, "<m5@x>").unwrap();
+        untrash_in(&mut session, &moved).unwrap();
+        assert!(
+            sent(&commands)
+                .contains(&"UID SEARCH UNDELETED HEADER Message-ID \"<m5@x>\"".to_owned())
+        );
+        assert_eq!(moves(&commands)[1], "UID MOVE 41 \"INBOX\"");
+    }
+
+    #[test]
+    fn undo_leaves_the_trash_alone_when_it_cannot_tell_which() {
+        for found in [&[][..], &[41, 42][..]] {
+            let (mut session, commands) = bin(false, found);
+            let moved = trash_for_undo_in(&mut session, "INBOX", 5, "<m5@x>").unwrap();
+            let why = untrash_in(&mut session, &moved).unwrap_err();
+            assert!(why.contains("in the Trash"), "{why}");
+            assert_eq!(moves(&commands).len(), 1, "{found:?}");
+        }
+        // No ID to go by, and a Trash that was renumbered since the number was given.
+        let (mut session, commands) = bin(true, &[]);
+        let mut moved = trash_for_undo_in(&mut session, "INBOX", 5, "<m5@x>").unwrap();
+        moved.copy = Some((76, 40));
+        moved.message_id.clear();
+        assert!(untrash_in(&mut session, &moved).is_err());
+        assert_eq!(moves(&commands).len(), 1);
+    }
+
+    #[test]
+    fn a_refused_expunge_does_not_list_the_moved_message_again() {
+        let marked = Arc::new(Mutex::new(false));
+        let mark = marked.clone();
+        let (mut session, commands) = told("IMAP4rev1 UIDPLUS", move |command| {
+            let deleted = *mark.lock().unwrap();
+            if command.starts_with("LIST") {
+                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\Trash) \"/\" \"Trash\"\r\n{t} OK\r\n".to_owned()
+            } else if command.starts_with("UID SEARCH") {
+                let found = if command.contains("UNDELETED") && deleted {
+                    ""
+                } else {
+                    " 5"
+                };
+                format!("* SEARCH{found}\r\n{{t}} OK\r\n")
+            } else if command.starts_with("UID FETCH") {
+                format!("{}{{t}} OK\r\n", headers(5, "<m5@x>"))
+            } else if command.starts_with("UID STORE") {
+                *mark.lock().unwrap() = true;
+                "{t} OK\r\n".to_owned()
+            } else if command.starts_with("UID EXPUNGE") {
+                "{t} NO not now\r\n".to_owned()
+            } else {
+                "{t} OK\r\n".to_owned()
+            }
+        });
+        trash_for_undo_in(&mut session, "INBOX", 5, "<m5@x>").unwrap();
+        let page = page_in(&mut session, "INBOX", "", None, 100).unwrap();
+        // Listed again, a second Delete would copy it to the Trash again.
+        assert!(page.summaries.is_empty());
+        assert_eq!(moves(&commands).len(), 1);
+    }
+
+    #[test]
+    fn a_number_that_now_means_another_message_is_not_deleted() {
+        // The folder was renumbered: the message on the page had another ID than what 5 is now.
+        let (mut session, commands) = bin(true, &[]);
+        let why = trash_for_undo_in(&mut session, "INBOX", 5, "<read@x>").unwrap_err();
+        assert!(why.contains("isn't there"), "{why}");
+        assert!(moves(&commands).is_empty());
+    }
+
+    #[test]
+    fn deleting_is_refused_where_there_is_nothing_to_delete_to_or_from() {
+        let (mut session, commands) = bin(true, &[]);
+        let why = trash_for_undo_in(&mut session, "Trash", 5, "<m5@x>").unwrap_err();
+        assert!(why.contains("already in the Trash"), "{why}");
+        let (mut empty, gone) = told(NEW, |command| {
+            if command.starts_with("LIST") {
+                "* LIST (\\Trash) \"/\" \"Trash\"\r\n{t} OK\r\n".to_owned()
+            } else {
+                "{t} OK\r\n".to_owned()
+            }
+        });
+        let why = trash_for_undo_in(&mut empty, "INBOX", 5, "<m5@x>").unwrap_err();
+        assert!(why.contains("isn't there"), "{why}");
+        assert!(moves(&commands).is_empty() && moves(&gone).is_empty());
+    }
+
+    #[test]
+    fn peeking_leaves_a_message_unread() {
+        let (mut session, commands) = told(NEW, |command| {
+            if command.starts_with("UID FETCH") {
+                "* 1 FETCH (UID 5 BODY[] {5}\r\nhello)\r\n{t} OK\r\n".to_owned()
+            } else {
+                "{t} OK\r\n".to_owned()
+            }
+        });
+        peek_in(&mut session, "INBOX", 5).unwrap();
+        assert_eq!(
+            sent(&commands),
+            vec!["SELECT \"INBOX\"", "UID FETCH 5 (BODY.PEEK[])"]
+        );
+    }
+
+    #[test]
+    fn first_words_are_fetched_once_for_each_message() {
+        let words = Words::default();
+        let fetched = AtomicUsize::new(0);
+        let get = |uid: u32, id: &str| {
+            words.get(("ada".into(), "INBOX".into(), uid, id.into()), || {
+                fetched.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("words of {uid}"))
+            })
+        };
+        assert_eq!(get(1, "<a>"), Ok("words of 1".to_owned()));
+        assert_eq!(get(1, "<a>"), Ok("words of 1".to_owned()));
+        assert_eq!(fetched.load(Ordering::SeqCst), 1);
+        // The same number with another message's ID is another message.
+        get(1, "<b>").unwrap();
+        assert_eq!(fetched.load(Ordering::SeqCst), 2);
+        // A failure is not remembered.
+        let key = ("ada".to_owned(), "INBOX".to_owned(), 2, String::new());
+        assert!(words.get(key.clone(), || Err("no".into())).is_err());
+        assert_eq!(words.get(key, || Ok("yes".into())), Ok("yes".to_owned()));
+    }
+
+    #[test]
+    fn unread_is_what_the_server_finds_unseen() {
+        let (mut session, commands) = told(NEW, |command| {
+            if command.starts_with("UID SEARCH") {
+                "* SEARCH 2 7 9\r\n{t} OK\r\n".to_owned()
+            } else {
+                "{t} OK\r\n".to_owned()
+            }
+        });
+        assert_eq!(unread_in(&mut session, "INBOX"), Ok(3));
+        assert_eq!(sent(&commands)[1], "UID SEARCH UNSEEN UNDELETED");
+    }
+
+    #[test]
+    fn a_server_that_keeps_deleted_messages_marked_does_not_list_them() {
+        let answer = |command: &str| {
+            if command.starts_with("UID SEARCH UNDELETED") {
+                "* SEARCH 1 3\r\n{t} OK\r\n".to_owned()
+            } else if command.starts_with("UID SEARCH") {
+                "* SEARCH 1 2 3\r\n{t} OK\r\n".to_owned()
+            } else {
+                "{t} OK\r\n".to_owned()
+            }
+        };
+        let (mut old, _) = told(OLD, answer);
+        assert_eq!(listed(&mut old, ""), Ok(vec![1, 3]));
+        assert_eq!(listed(&mut old, "tide"), Ok(vec![1, 3]));
+        let (mut new, commands) = told(NEW, answer);
+        assert_eq!(listed(&mut new, ""), Ok(vec![1, 2, 3]));
+        assert_eq!(sent(&commands), vec!["UID SEARCH ALL"]);
+    }
+
+    #[test]
+    fn a_refused_password_reads_as_a_sign_in_refusal() {
+        let refused = "the server refused: NO [AUTHENTICATIONFAILED] Invalid credentials";
+        assert_eq!(
+            refusal(refused.to_owned()),
+            format!("sign-in refused: {refused}")
+        );
+        for other in [
+            "the server refused: NO [UNAVAILABLE] try later",
+            "the server closed the connection",
+            "sign-in refused: NO",
+        ] {
+            assert_eq!(refusal(other.to_owned()), other);
+        }
     }
 }

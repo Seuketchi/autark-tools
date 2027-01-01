@@ -77,6 +77,18 @@ pub struct Attachment {
     pub data: Vec<u8>,
 }
 
+/// A file's name as it is safe to show and to save: a control character, or a mark that turns the direction of what
+/// follows (which can make a program read as a PDF), becomes "_".
+pub fn file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
 /// The type to send a file under, from its name's ending; anything not known goes as `application/octet-stream`,
 /// which a mail app saves instead of trying to show. Web pages and SVG (which can hold script) are never named as
 /// what they are, for that reason.
@@ -136,7 +148,8 @@ fn split_message(raw: &[u8]) -> (Vec<(String, String)>, &[u8]) {
         Some((at, gap)) => (&raw[..at], &raw[at + gap..]),
         None => (raw, &raw[raw.len()..]),
     };
-    let text = String::from_utf8_lossy(head);
+    // No NUL in anything read (see `decode_charset`).
+    let text = String::from_utf8_lossy(head).replace('\0', "");
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         if line.starts_with([' ', '\t']) {
@@ -201,21 +214,33 @@ pub fn parse(raw: &[u8]) -> Message {
         in_reply_to: header(&headers, "in-reply-to").to_owned(),
         ..Default::default()
     };
-    part(&headers, body, &mut message);
+    part(&headers, body, &mut message, 0);
     message
 }
 
-/// Adds one part (and its children) to `message`.
-fn part(headers: &[(String, String)], body: &[u8], message: &mut Message) {
+/// How many multiparts inside multiparts are opened. Real mail has a handful; each one costs stack and another
+/// pass over the text, and a stranger chooses how many there are.
+const DEEPEST: usize = 50;
+
+/// Adds one part (and its children) to `message`; `depth` is how many multiparts it is inside.
+fn part(headers: &[(String, String)], body: &[u8], message: &mut Message, depth: usize) {
     let (kind, params) = content_type(if header(headers, "content-type").is_empty() {
         "text/plain"
     } else {
         header(headers, "content-type")
     });
     if let Some(boundary) = param(&params, "boundary").filter(|_| kind.starts_with("multipart/")) {
+        if depth == DEEPEST {
+            message.attachments.push(Attachment {
+                name: "attachment".to_owned(),
+                content_type: kind,
+                data: body.to_vec(),
+            });
+            return;
+        }
         for child in multipart(body, boundary) {
             let (child_headers, child_body) = split_message(child);
-            part(&child_headers, child_body, message);
+            part(&child_headers, child_body, message, depth + 1);
         }
         return;
     }
@@ -230,7 +255,7 @@ fn part(headers: &[(String, String)], body: &[u8], message: &mut Message) {
         || (!kind.starts_with("text/") && !kind.starts_with("multipart/"));
     if attached {
         message.attachments.push(Attachment {
-            name: name.unwrap_or_else(|| "attachment".to_owned()),
+            name: name.map_or_else(|| "attachment".to_owned(), |name| file_name(&name)),
             content_type: kind,
             data,
         });
@@ -333,12 +358,16 @@ fn hex(byte: u8) -> Option<u8> {
     (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
+/// The bytes as text, with no NUL in it: what shows a message stops at one, so a single NUL would hide all that
+/// follows it, on screen and in what a reply quotes.
 fn decode_charset(data: &[u8], charset: &str) -> String {
-    match charset.to_ascii_lowercase().as_str() {
+    let mut text = match charset.to_ascii_lowercase().as_str() {
         "iso-8859-1" | "latin1" | "us-ascii" | "ascii" => data.iter().map(|b| *b as char).collect(),
         "windows-1252" | "cp1252" => data.iter().map(|b| windows_1252(*b)).collect(),
         _ => String::from_utf8_lossy(data).into_owned(),
-    }
+    };
+    text.retain(|c| c != '\0');
+    text
 }
 
 fn windows_1252(byte: u8) -> char {
@@ -399,12 +428,20 @@ pub fn decode_words(text: &str) -> String {
     out
 }
 
+/// How far into a word its end is looked for. The standard stops a word at 75 bytes; this is for mailers that don't.
+/// Without a limit, a header of very many words that never end is searched to its end at each of them.
+const LONGEST_WORD: usize = 4096;
+
 /// One encoded word at the start of `text`: its text and how many bytes it took.
 fn word(text: &str) -> Option<(String, usize)> {
     let inner = text.strip_prefix("=?")?;
     let mut fields = inner.splitn(3, '?');
     let (charset, encoding, rest) = (fields.next()?, fields.next()?, fields.next()?);
-    let end = rest.find("?=")?;
+    let mut near = rest.len().min(LONGEST_WORD);
+    while !rest.is_char_boundary(near) {
+        near -= 1;
+    }
+    let end = rest[..near].find("?=")?;
     let payload = &rest[..end];
     let bytes = match encoding.to_ascii_uppercase().as_str() {
         "B" => STANDARD.decode(payload).ok()?,
@@ -695,6 +732,76 @@ mod tests {
         assert_eq!(
             message.html.as_deref(),
             Some("<a href=\"https://x.org/confirm?token=abcdef&amp;id=7\">Confirm</a>")
+        );
+    }
+
+    #[test]
+    fn a_nul_is_taken_out_of_what_is_read() {
+        // A text view stops at one: the rest of a message would not show, nor be quoted in a reply.
+        let message = parse(b"From: =?utf-8?Q?A=00da?= <a@x.org>\r\nSubject: =?utf-8?Q?a=00b?=\0c\r\n\r\nhello\0 world\r\n");
+        assert_eq!(message.text.trim(), "hello world");
+        assert_eq!(message.subject, "abc");
+        assert_eq!(message.from[0].name, "Ada");
+    }
+
+    #[test]
+    fn a_subject_of_unfinished_words_is_read_quickly() {
+        // Each "=?" had the whole rest of the subject searched for its end, there or not.
+        for tail in ["", "?="] {
+            let raw = format!("Subject: {}{tail}\r\n\r\n", "=?a?B?! ".repeat(62_500));
+            let began = std::time::Instant::now();
+            let message = parse(raw.as_bytes());
+            let took = began.elapsed();
+            assert!(took.as_secs() < 2, "with {tail:?} it took {took:?}");
+            assert!(message.subject.starts_with("=?a?B?! =?a?B?!"));
+        }
+    }
+
+    #[test]
+    fn a_file_name_cannot_turn_its_own_ending_round() {
+        // U+202E shows what follows backwards: this one would read as ending "exe.pdf".
+        let raw = "Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"a\u{202e}fdp.exe\u{7}\"\r\n\r\nx\r\n";
+        assert_eq!(parse(raw.as_bytes()).attachments[0].name, "a_fdp.exe_");
+        for mark in [
+            '\u{200e}', '\u{200f}', '\u{202a}', '\u{2066}', '\u{2069}', '\n',
+        ] {
+            let raw = format!(
+                "Content-Type: image/png; name=\"=?utf-8?B?{}?=\"\r\n\r\nx\r\n",
+                STANDARD.encode(format!("a{mark}b"))
+            );
+            assert_eq!(parse(raw.as_bytes()).attachments[0].name, "a_b", "{mark:?}");
+        }
+    }
+
+    #[test]
+    fn parts_inside_parts_are_followed_only_so_far() {
+        // As a stranger can send it: 20,000 multiparts, each in the one before, read on a thread with the standard
+        // 2 MiB stack, as the apps read.
+        let depth = 20_000;
+        let mut raw = String::from("Subject: hi\r\n");
+        for level in 0..depth {
+            raw.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=b{level}x\r\n\r\n--b{level}x\r\n"
+            ));
+        }
+        raw.push_str("\r\nhello\r\n");
+        for level in (0..depth).rev() {
+            raw.push_str(&format!("--b{level}x--\r\n"));
+        }
+        let message = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse(raw.as_bytes()))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(message.subject, "hi");
+        // What lies deeper is kept as a file, not thrown away.
+        assert_eq!(message.attachments.len(), 1);
+        assert!(
+            message.attachments[0]
+                .data
+                .windows(5)
+                .any(|at| at == b"hello")
         );
     }
 }

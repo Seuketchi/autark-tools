@@ -1,0 +1,169 @@
+/* A group's page, its questions, and what is dragged. Frost and Linen both, tokens only. */
+
+window.contacts .group-picture {
+  border: 1px solid @border;
+  border-radius: 12px;
+}
+
+window.contacts .group-picture.over {
+  border: 2px solid @accent;
+}
+
+window.contacts .group-faces {
+  padding: 43px 16px 20px;
+}
+
+window.contacts .group-faces > box.group-row + box.group-row {
+  margin-top: 14px;
+}
+
+window.contacts .group-faces .group-actions {
+  margin: 4px 8px 0;
+}
+
+window.contacts .group-empty {
+  padding: 16px 24px 21px;
+}
+
+window.contacts .group-empty .group-actions {
+  margin-top: 10px;
+}
+
+window.contacts button.member {
+  min-width: 132px;
+  padding: 0 4px;
+  border: none;
+  background: none;
+  box-shadow: none;
+}
+
+window.contacts button.member .face {
+  border-radius: 9999px;
+  box-shadow: 0 0 0 2px @bubble_line;
+}
+
+window.contacts button.member:focus-visible {
+  outline: 2px solid @accent;
+  outline-offset: 2px;
+}
+
+window.contacts .group-faces .member-name,
+window.contacts .group-faces label.more {
+  padding: 1px 8px;
+  border-radius: 9999px;
+  background-color: @bubble;
+  color: @text;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.contacts .group-picture .group-actions button.glass,
+window.contacts .group-picture .group-actions menubutton.glass > button {
+  min-height: 30px;
+  border: 1px solid @bubble_line;
+  background-image: none;
+  background-color: @bubble;
+  color: @text;
+}
+
+window.contacts .group-title {
+  font-size: 20px;
+  font-weight: 600;
+  color: @text;
+}
+
+window.contacts .group-disc {
+  padding: 16px;
+  border-radius: 9999px;
+  background-color: @accent;
+  box-shadow: 0 0 0 10px alpha(@sys_blue, 0.12);
+}
+
+window.contacts .group-ring {
+  padding: 16px;
+  border: 2px solid alpha(@sys_blue, 0.6);
+  border-radius: 9999px;
+}
+
+window.contacts .group-ring-far {
+  padding: 15px;
+  border: 1px solid alpha(@sys_blue, 0.35);
+  border-radius: 9999px;
+}
+
+/* The questions are windows of their own. */
+.question .group-coming {
+  min-height: 72px;
+  padding: 20px;
+  border-radius: 12px;
+  background-color: alpha(@sys_blue, 0.1);
+  background-image: radial-gradient(circle closest-side, alpha(@sys_blue, 0.08) 98%, transparent 100%);
+}
+
+.question list.group-offered {
+  border: 1px solid @border;
+  border-radius: 8px;
+}
+
+.question list.group-offered > row {
+  padding: 6px 12px;
+}
+
+.question list.group-offered > label {
+  padding: 16px 12px;
+}
+
+.question list.group-offered check {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 9999px;
+}
+
+.question list.group-offered check:checked {
+  border-color: @accent;
+  background-image: none;
+  background-color: @accent;
+  color: @on_accent;
+}
+
+.question .group-coming .face {
+  border-radius: 9999px;
+  box-shadow: 0 0 0 2px @bubble_line;
+}
+
+.question list.group-offered > row.ticked {
+  background-color: alpha(@accent, 0.15);
+}
+
+.question list.group-offered label.sub {
+  font-size: 12px;
+}
+
+.question .group-wrong {
+  color: @warning;
+}
+
+.drag-pill {
+  padding: 6px 16px 6px 6px;
+  border: 1px solid @border;
+  border-radius: 9999px;
+  background-color: @surface;
+  color: @text;
+  font-weight: 500;
+}
+
+/* Someone who has just joined: down to their place with a little spring. */
+@keyframes joining {
+  from {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+window.contacts button.joining {
+  animation: joining 300ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}

@@ -4,7 +4,7 @@
 use autark_pim::mime::{Address, Outgoing};
 use serde_json::json;
 
-use crate::{backend, logic};
+use crate::{backend, drafts, logic};
 
 pub const PATH: &str = "/org/autark/Mail1";
 
@@ -20,6 +20,47 @@ fn account(id: &str) -> zbus::fdo::Result<autark_accounts::model::Account> {
         .into_iter()
         .find(|account| account.id == id)
         .ok_or_else(|| failed(format!("no mail account called “{id}”")))
+}
+
+/// Why `Send` didn't send, or can't say whether it did. `Failed` is the bus's usual error; `MayHaveGone` has a name of
+/// its own, so no caller takes it for a message that stayed and sends it again.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org")]
+enum SendError {
+    #[zbus(name = "freedesktop.DBus.Error.Failed")]
+    Failed(String),
+    #[zbus(name = "autark.Mail1.Error.MayHaveGone")]
+    MayHaveGone(String),
+}
+
+impl SendError {
+    fn of(why: String) -> Self {
+        if logic::may_have_gone(&why) {
+            Self::MayHaveGone(why)
+        } else {
+            Self::Failed(why)
+        }
+    }
+}
+
+impl From<zbus::fdo::Error> for SendError {
+    fn from(err: zbus::fdo::Error) -> Self {
+        let why = zbus::DBusError::description(&err).unwrap_or_default();
+        Self::Failed(why.to_owned())
+    }
+}
+
+/// Who `Send`'s To and Cc lines name. Every entry goes with the message or none does: one that is no address is named,
+/// never left out.
+fn people(to: &str, cc: &str) -> Result<(Vec<Address>, Vec<Address>), String> {
+    let line = |line: &str, name: &str| {
+        drafts::recipients(line).map_err(|bad| format!("“{bad}” in {name} isn't an address."))
+    };
+    let (to, cc) = (line(to, "To")?, line(cc, "Cc")?);
+    if to.is_empty() {
+        return Err("add someone to send it to".to_owned());
+    }
+    Ok((to, cc))
 }
 
 #[zbus::interface(name = "org.autark.Mail1")]
@@ -82,7 +123,8 @@ impl Service {
         Ok(message_json(&message))
     }
 
-    /// Sends a plain-text message from `account`. `to` and `cc` are address lists such as `a@x.org, b@y.org`.
+    /// Sends a plain-text message from `account`. `to` and `cc` are address lists such as `a@x.org, b@y.org`. The error
+    /// `org.autark.Mail1.Error.MayHaveGone` means it may have gone: look before sending it again.
     async fn send(
         &self,
         account: String,
@@ -90,12 +132,9 @@ impl Service {
         cc: String,
         subject: String,
         body: String,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), SendError> {
         let account = account_by(&account).await?;
-        let (to, cc) = (logic::addresses(&to), logic::addresses(&cc));
-        if to.is_empty() {
-            return Err(failed("add someone to send it to".to_owned()));
-        }
+        let (to, cc) = people(&to, &cc).map_err(SendError::Failed)?;
         let message = Outgoing {
             from: Address {
                 name: String::new(),
@@ -111,7 +150,7 @@ impl Service {
         // Once it has gone it is a success, even with no copy filed in Sent: a failure would invite a second send.
         let sent = blocking::unblock(move || backend::send(&account, message))
             .await
-            .map_err(failed)?;
+            .map_err(SendError::of)?;
         if let logic::Sent::NoCopy(why) = sent {
             eprintln!("mail: sent, but no copy was put in Sent: {why}");
         }
@@ -146,4 +185,38 @@ fn message_json(message: &autark_pim::mime::Message) -> String {
             .collect::<Vec<_>>()
     };
     json!({ "from": names(&message.from), "to": names(&message.to), "subject": message.subject, "date": message.date, "text": text, "attachments": message.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>() }).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use zbus::DBusError;
+
+    use super::*;
+
+    #[test]
+    fn every_entry_of_to_and_cc_goes_or_is_named() {
+        let (to, cc) = people("a@x.org, Bo <b@x.org>", "c@x.org").unwrap();
+        let emails: Vec<&str> = to.iter().chain(&cc).map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, ["a@x.org", "b@x.org", "c@x.org"]);
+        for (to, cc, said) in [
+            ("a@x.org, bob", "", "“bob” in To isn't an address."),
+            (
+                "a@x.org",
+                "carol, d@x.org",
+                "“carol” in Cc isn't an address.",
+            ),
+            ("", "c@x.org", "add someone to send it to"),
+        ] {
+            assert_eq!(people(to, cc).unwrap_err(), said, "{to:?} {cc:?}");
+        }
+    }
+
+    #[test]
+    fn a_send_that_may_have_gone_has_an_error_of_its_own() {
+        let unsure = format!("Google: {} (eof)", autark_pim::smtp::MAY_HAVE_GONE);
+        let name = |why: &str| SendError::of(why.to_owned()).name().to_string();
+        assert_eq!(name(&unsure), "org.autark.Mail1.Error.MayHaveGone");
+        let refused = "Google: the server said: 554 spam";
+        assert_eq!(name(refused), "org.freedesktop.DBus.Error.Failed");
+    }
 }

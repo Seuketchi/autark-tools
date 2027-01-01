@@ -1,0 +1,146 @@
+/* The contact card. Frost and Linen both, tokens only; by night the card takes the dark ones, which card.rs writes. */
+
+window.contacts .hero {
+  border-radius: 12px;
+}
+
+window.contacts .hero .ink {
+  color: @text;
+}
+
+window.contacts .hero .hero-name {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+window.contacts .hero .hero-org {
+  font-size: 14px;
+}
+
+window.contacts .hero flowboxchild {
+  padding: 0;
+}
+
+window.contacts .hero .hero-chip {
+  min-height: 22px;
+  padding: 0 10px;
+  border: 1px solid @bubble_line;
+  border-radius: 9999px;
+  background-color: @bubble;
+  font-size: 12px;
+}
+
+window.contacts .hero button {
+  min-height: 30px;
+}
+
+window.contacts .hero button.glass,
+window.contacts .hero menubutton.glass > button {
+  border: 1px solid @bubble_line;
+  background-image: none;
+  background-color: @bubble;
+  box-shadow: none;
+  color: @text;
+}
+
+window.contacts .hero menubutton.glass > button {
+  min-width: 30px;
+  padding: 0;
+}
+
+window.contacts .hero .dial .clock {
+  font-size: 28px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+
+window.contacts .hero .dial .place {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+window.contacts .hero .compared {
+  font-size: 12px;
+}
+
+window.contacts .hero .hero-line {
+  min-height: 42px;
+  padding: 0 14px;
+  border: 1px solid @bubble_line;
+  border-radius: 8px;
+  background-color: @bubble;
+}
+
+window.contacts .hero .line-clock {
+  font-size: 17px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+
+window.contacts .detail .card-heading {
+  margin-top: 16px;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+window.contacts .card-rows {
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @surface;
+}
+
+window.contacts .card-row {
+  min-height: 42px;
+  padding: 0 16px 0 18px;
+}
+
+window.contacts .card-row.two {
+  min-height: 48px;
+}
+
+window.contacts .card-row + .card-row {
+  border-top: 1px solid @border;
+}
+
+window.contacts .card-row .note,
+window.contacts .card-row .kind {
+  color: @text2;
+  font-size: 12px;
+}
+
+window.contacts .card-row .kind.copied {
+  color: @accent_text;
+}
+
+window.contacts .card-row button {
+  min-height: 30px;
+}
+
+window.contacts .card-notice {
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border: 1px solid @border;
+  border-radius: 10px;
+  background-color: @surface;
+}
+
+window.contacts .card-notice .notice-title {
+  color: @warning;
+  font-weight: 500;
+}
+
+window.contacts .card-notice .notice-body {
+  color: @text2;
+  font-size: 12px;
+}
+
+window.contacts popover .card-menu {
+  min-width: 184px;
+}
+
+window.contacts popover .card-menu button {
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  font-weight: normal;
+}

@@ -83,7 +83,8 @@ impl Service {
         Ok(uid)
     }
 
-    /// Deletes the contact whose `resource` a search gave.
+    /// Deletes the contact whose `resource` a search gave, as it is held now: a change synced since that search goes
+    /// with it.
     async fn delete(&self, resource: String) -> zbus::fdo::Result<()> {
         let backend = self.backend.clone();
         blocking::unblock(move || backend.delete(&resource))
