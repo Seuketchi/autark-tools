@@ -94,9 +94,9 @@ pub fn refused_to(message: &str) -> Option<&str> {
 
 /// Whether `host` is where a provider keeps an account that signed in at `server`. One such move is seen in
 /// practice (Mozilla bug 1854779): iCloud sends `contacts.icloud.com` on to a numbered host, such as
-/// `p34-contacts.icloud.com`. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.
+/// `p34-contacts.icloud.com`, and its `.com.cn` service in mainland China is taken to do the same. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.
 fn providers_own(server: &str, host: &str) -> bool {
-    ["contacts.icloud.com", "caldav.icloud.com"]
+    ["contacts.icloud.com", "contacts.icloud.com.cn"]
         .iter()
         .any(|service| {
             server.eq_ignore_ascii_case(service)
@@ -323,10 +323,16 @@ mod tests {
         ] {
             assert!(!may(icloud, url), "{url}");
         }
-        assert!(may(
+        // Nothing here speaks CalDAV.
+        assert!(!may(
             "https://caldav.icloud.com/",
             "https://p07-caldav.icloud.com/"
         ));
+        // iCloud in mainland China, which moves the same way and never across to the other.
+        let china = "https://contacts.icloud.com.cn/";
+        assert!(may(china, "https://p34-contacts.icloud.com.cn/1/card/"));
+        assert!(!may(china, "https://p34-contacts.icloud.com/"));
+        assert!(!may(icloud, "https://p34-contacts.icloud.com.cn/"));
         // Only an account at iCloud itself has numbered hosts.
         assert!(!may(
             "https://contacts.example.org/",
