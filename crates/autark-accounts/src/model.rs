@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use autark_common::files::write_atomically_as;
 use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
@@ -135,6 +136,14 @@ pub(crate) fn try_load(path: &Path) -> Result<File, String> {
         Err(err) => Err(err.to_string()),
     }
     .map_err(|why| format!("{}: {why}", path.display()))
+}
+
+/// How the accounts service begins what it says of a file it can't read.
+pub const UNREADABLE: &str = "Your accounts can't be read";
+
+/// Whether an error from the accounts service means that accounts.toml can't be read, which is not "no accounts".
+pub fn is_unreadable(message: &str) -> bool {
+    message.contains(UNREADABLE)
 }
 
 /// The accounts file at `path`; an empty one if it can't be read. For looking only: before a change, read it with
@@ -266,8 +275,7 @@ pub fn save(file: &File) -> Result<(), String> {
 }
 
 pub fn save_to(path: &Path, file: &File) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
@@ -279,18 +287,13 @@ pub fn save_to(path: &Path, file: &File) -> Result<(), String> {
         Err(err) => Err(err.to_string()),
     }
     .map_err(|err| format!("{}: {err}", path.display()))?;
-    let temporary = path.with_extension("toml.new");
-    // It holds a client secret, so it is made private rather than made private afterwards. One that a save cut short
-    // left behind goes first; if it can't, making the new one says why.
-    let _ = std::fs::remove_file(&temporary);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut new| new.write_all(text.as_bytes()))
-        .map_err(|err| format!("{}: {err}", temporary.display()))?;
-    std::fs::rename(&temporary, path).map_err(|err| format!("{}: {err}", path.display()))
+    // It holds a client secret, so only its owner may read it. The shared write keeps a file's permissions, so one
+    // made by hand is closed first; a new one is private from its first byte.
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => write_atomically_as(path, text.as_bytes(), Some(0o600)),
+    }
+    .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// An id from the address and provider that no other account has: `ada-gmail`, `ada-gmail-2`.
@@ -484,6 +487,28 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(load_from(&path), file);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A save goes the way the other apps' saves do (synced, and through a link to where the file is kept), and the
+    /// file stays its owner's alone.
+    #[test]
+    fn a_save_goes_through_a_link_and_the_file_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = written("linked", BY_HAND.as_bytes());
+        let kept = path.with_file_name("dotfiles.toml");
+        std::fs::rename(&path, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &path).unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut file = load_from(&path);
+        file.google.client_secret = "another".to_owned();
+        save_to(&path, &file).unwrap();
+
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(load_from(&kept), file);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     /// A file at a path of its own, holding `text`.

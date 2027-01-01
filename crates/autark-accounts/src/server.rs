@@ -339,8 +339,13 @@ impl Accounts {
 
 #[zbus::interface(name = "org.autark.Accounts1")]
 impl Accounts {
-    async fn list(&self) -> String {
-        serde_json::to_string(&self.load().account).unwrap_or_else(|_| "[]".to_owned())
+    async fn list(&self) -> zbus::fdo::Result<String> {
+        // A file that can't be read, taken for empty, would show in every app as no accounts at all.
+        let accounts = self
+            .read()
+            .map_err(|why| failed(format!("{}. {why}", model::UNREADABLE)))?
+            .account;
+        Ok(serde_json::to_string(&accounts).unwrap_or_else(|_| "[]".to_owned()))
     }
 
     async fn add_oauth(
@@ -545,6 +550,23 @@ impl Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_listed_as_no_accounts() {
+        let dir = std::env::temp_dir().join(format!("autark-accounts-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("accounts.toml");
+        std::fs::write(&file, "[[account]]\nid = \"half").unwrap();
+        let accounts = Accounts {
+            file: file.clone(),
+            ..Accounts::new()
+        };
+        let listed = async_io::block_on(accounts.list());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let why = listed.unwrap_err().to_string();
+        assert!(why.contains("Your accounts can't be read"), "{why}");
+        assert!(why.contains("accounts.toml: line 2: "), "{why}");
+    }
 
     #[test]
     fn only_autarks_own_apps_may_ask() {
@@ -1175,9 +1197,11 @@ mod tests {
                     let file = file.clone();
                     Box::new(move || std::fs::write(file, "half").unwrap())
                 };
+                let folder = file.parent().unwrap().to_owned();
+                let mode = |mode| std::os::unix::fs::PermissionsExt::from_mode(mode);
                 let unwritable = {
-                    let in_the_way = file.with_extension("toml.new");
-                    Box::new(move || std::fs::create_dir(in_the_way).unwrap())
+                    let (folder, closed) = (folder.clone(), mode(0o500));
+                    Box::new(move || std::fs::set_permissions(folder, closed).unwrap())
                 };
                 for after_store in [taken, broken, unwritable] {
                     std::fs::write(&file, &good).unwrap();
@@ -1188,7 +1212,7 @@ mod tests {
                 }
 
                 // One that was there before this call stays, though storing replaced it.
-                std::fs::remove_dir(file.with_extension("toml.new")).unwrap();
+                std::fs::set_permissions(folder, mode(0o700)).unwrap();
                 std::fs::write(&file, &good).unwrap();
                 secrets::store(&world.connection, id, "password", "old", "old")
                     .await
@@ -1241,11 +1265,11 @@ mod tests {
                 let Some(mut world) = World::start().await else {
                     return;
                 };
-                assert!(!world.accounts.list().await.contains("sign_in_expired"));
+                assert!(!world.accounts.list().await.unwrap().contains("sign_in_expired"));
                 let why = world.ask().await.unwrap_err();
                 assert!(why.contains("Token has been expired or revoked."), "{why}");
                 assert!(world.expired());
-                assert!(world.accounts.list().await.contains(r#""sign_in_expired":true"#));
+                assert!(world.accounts.list().await.unwrap().contains(r#""sign_in_expired":true"#));
                 assert!(world.told().await);
                 // Asked again, refused again: nothing new to say.
                 assert!(world.ask().await.is_err());

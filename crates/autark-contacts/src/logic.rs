@@ -126,6 +126,8 @@ pub fn reason(why: &str) -> String {
 pub fn plain_error(why: &str) -> String {
     if autark_accounts::secrets::is_locked(why) {
         "The keyring is locked.".to_owned()
+    } else if autark_accounts::model::is_unreadable(why) {
+        "Your accounts can't be read. Check accounts.toml.".to_owned()
     } else if why.contains("ServiceUnknown") || why.contains("NameHasNoOwner") {
         "Accounts isn't running. Try again.".to_owned()
     } else if why.contains("the session bus") {
@@ -344,6 +346,12 @@ mod tests {
         let said = plain_error(&long);
         assert!(said.chars().count() <= 81 && said.ends_with('…') && !said.contains('\n'));
         assert_eq!(plain_error("Fastmail: 401"), "Fastmail: 401");
+        assert_eq!(
+            plain_error(
+                "the accounts service: org.freedesktop.DBus.Error.Failed: Your accounts can't be read. /home/alex/.config/autark/accounts.toml: line 2: expected a value"
+            ),
+            "Your accounts can't be read. Check accounts.toml."
+        );
         // Only the service being absent is "isn't running": any other error that names it says what it says.
         let other = "org.autark.Accounts1: no account called “x”";
         assert_eq!(plain_error(other), other);

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_channel::{Receiver, Sender};
 use async_io::Timer;
 use autark_accounts::client::{AccountsChangedStream, AccountsProxy};
-use autark_accounts::model::{Account, Auth, manor, manor_token};
+use autark_accounts::model::{Account, Auth, UNREADABLE, is_unreadable, manor, manor_token};
 use autark_accounts::secrets::is_locked;
 use futures_util::StreamExt;
 use zbus::fdo::{DBusProxy, NameOwnerChangedStream};
@@ -283,9 +283,12 @@ impl Link {
             }
             Err(err) => {
                 eprintln!("manor: the accounts service: {err}");
-                shared
-                    .report(State::Offline, "the accounts service didn't answer")
-                    .await;
+                let why = if is_unreadable(&err.to_string()) {
+                    UNREADABLE
+                } else {
+                    "the accounts service didn't answer"
+                };
+                shared.report(State::Offline, why).await;
                 return self.retry(config);
             }
         };
