@@ -1,8 +1,8 @@
 //! What the Island shows while it is closed: which live activities there are and where their signs go. No widgets and no
 //! clock, so the choices are tested without a compositor.
 //!
-//! Six things can be live, in this order: a recording, up to two pages' own signs (a timer running, a download), music
-//! playing, an agent at work and a keep-awake hold. The song takes the *lead* (the sign at the Island's left end),
+//! Seven things can be live, in this order: a recording, up to two pages' own signs (a timer running, a download), music
+//! playing, an agent at work, a keep-awake hold and a voice assistant (which leads while it is in a conversation). The song takes the *lead* (the sign at the Island's left end),
 //! else the first that is not a page's; all the others are the *trail* at its right end, so that a song is always at the
 //! left and a timer at the right, in the closed capsule as in the strip. The strip also has the song's sound wave at the
 //! right end; the closed capsule has none (see [`Live::compact_slots`]).
@@ -33,6 +33,49 @@ pub enum Kind {
     Media,
     Agents,
     KeepAwake,
+    /// A voice assistant that is connected (see [`Assistant`]).
+    Assistant,
+}
+
+/// What a voice assistant is doing, as it says over the bus (see [`super::bus`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assistant {
+    /// Waiting to be called: a dim ring, and nothing moves.
+    Waiting,
+    /// It was called and hears the person.
+    Listening,
+    /// It is finding the answer.
+    Finding,
+    Speaking,
+    /// It was called by a voice it does not know.
+    Stranger,
+}
+
+impl Assistant {
+    /// The state a word of the bus stands for.
+    pub fn named(word: &str) -> Option<Assistant> {
+        Some(match word {
+            "waiting" => Assistant::Waiting,
+            "listening" => Assistant::Listening,
+            "finding" => Assistant::Finding,
+            "speaking" => Assistant::Speaking,
+            "stranger" => Assistant::Stranger,
+            _ => return None,
+        })
+    }
+
+    /// Whether it is in a conversation: it then has the closed capsule to itself.
+    pub fn busy(self) -> bool {
+        self != Assistant::Waiting
+    }
+
+    /// Whether its sign moves, by steps of [`BEAT`].
+    pub fn moves(self) -> bool {
+        matches!(
+            self,
+            Assistant::Listening | Assistant::Finding | Assistant::Speaking
+        )
+    }
 }
 
 /// A sign in the notch.
@@ -54,6 +97,10 @@ pub enum Glyph {
     Agent,
     /// A cup, for keep-awake.
     Cup,
+    /// The assistant's ring, with its words in the closed capsule.
+    Assistant,
+    /// The line of light while the assistant speaks.
+    Voice,
 }
 
 impl Kind {
@@ -66,6 +113,7 @@ impl Kind {
             Kind::Media => Glyph::App,
             Kind::Agents => Glyph::Agent,
             Kind::KeepAwake => Glyph::Cup,
+            Kind::Assistant => Glyph::Assistant,
         }
     }
 }
@@ -82,6 +130,8 @@ pub struct Live {
     pub media: bool,
     pub agents: bool,
     pub keep_awake: bool,
+    /// What a connected assistant is doing; none while there is none, or it is turned off.
+    pub assistant: Option<Assistant>,
 }
 
 /// Where the signs go.
@@ -102,19 +152,40 @@ impl Live {
             (Kind::Media, self.media),
             (Kind::Agents, self.agents),
             (Kind::KeepAwake, self.keep_awake),
+            (Kind::Assistant, self.assistant.is_some()),
         ]
         .into_iter()
         .filter_map(|(kind, on)| on.then_some(kind))
         .collect()
     }
 
+    #[cfg(test)]
     pub fn any(&self) -> bool {
         !self.kinds().is_empty()
     }
 
-    /// The thing whose sign sits at the left end: the song, else the first that is not a page's, which keeps to the
+    /// Whether the assistant is in a conversation.
+    pub fn talking(&self) -> bool {
+        self.assistant.is_some_and(Assistant::busy)
+    }
+
+    /// Whether the closed capsule is the wide one: with anything live, but not for an assistant that only waits, whose
+    /// ring fits in the small one.
+    pub fn wide(&self) -> bool {
+        self.talking() || self.kinds().iter().any(|kind| *kind != Kind::Assistant)
+    }
+
+    /// The line of light, while the assistant speaks.
+    fn voice(&self) -> Option<Glyph> {
+        (self.assistant == Some(Assistant::Speaking)).then_some(Glyph::Voice)
+    }
+
+    /// The thing whose sign sits at the left end: the assistant in a conversation, else the song, else the first that is not a page's, which keeps to the
     /// right.
     fn left(&self) -> Option<Kind> {
+        if self.talking() {
+            return Some(Kind::Assistant);
+        }
         if self.media {
             return Some(Kind::Media);
         }
@@ -146,13 +217,23 @@ impl Live {
         let wave = self.media.then_some(Glyph::Wave);
         Slots {
             lead: self.left().map(Kind::sign),
-            trail: wave.into_iter().chain(self.others()).collect(),
+            trail: (self.voice().into_iter())
+                .chain(wave)
+                .chain(self.others())
+                .collect(),
         }
     }
 
     /// Where the signs go in the closed capsule: the song at the left, as its art and title with no wave, so that it
     /// holds still; the pages' signs (a timer, a download) at the right.
+    /// An assistant in a conversation has the capsule to itself; the others' signs are back when it is done.
     pub fn compact_slots(&self) -> Slots {
+        if self.talking() {
+            return Slots {
+                lead: Some(Glyph::Assistant),
+                trail: self.voice().into_iter().collect(),
+            };
+        }
         Slots {
             lead: self.left().map(|kind| match kind {
                 Kind::Media => Glyph::Track,
@@ -175,6 +256,11 @@ impl Live {
     /// Whether the [`BEAT`] timer has anything to move: music playing.
     pub fn needs_beat(&self) -> bool {
         self.media
+    }
+
+    /// Whether the assistant's sign moves on that timer, which it does in the closed capsule too.
+    pub fn assistant_moves(&self) -> bool {
+        self.assistant.is_some_and(Assistant::moves)
     }
 
     /// The lines of the live things, the left end's first, so that the first one is the lead's. `say` gives what
@@ -241,6 +327,7 @@ impl Kind {
             Kind::Media => "Playing",
             Kind::Agents => "Agent working",
             Kind::KeepAwake => "Keeping awake",
+            Kind::Assistant => "Assistant",
         };
         Say {
             words: words.to_owned(),
@@ -292,6 +379,63 @@ mod tests {
         assert!(!live.any());
         assert_eq!(live.slots(), Slots::default());
         assert!(!live.needs_beat());
+    }
+
+    #[test]
+    fn a_waiting_assistant_is_a_still_ring_in_the_small_capsule() {
+        let live = Live {
+            assistant: Some(Assistant::Waiting),
+            ..Live::default()
+        };
+        assert_eq!(live.compact_slots().lead, Some(Glyph::Assistant));
+        assert!(!live.wide() && !live.assistant_moves() && !live.needs_beat());
+        // Beside a song it goes to the right, and the song keeps its place.
+        let song = Live {
+            media: true,
+            ..live
+        };
+        assert!(song.wide());
+        assert_eq!(song.compact_slots().lead, Some(Glyph::Track));
+        assert_eq!(song.compact_slots().trail, vec![Glyph::Assistant]);
+    }
+
+    #[test]
+    fn a_talking_assistant_has_the_capsule_to_itself_and_gives_it_back() {
+        let busy = |assistant| Live {
+            recording: true,
+            page: true,
+            media: true,
+            assistant: Some(assistant),
+            ..Live::default()
+        };
+        for state in [
+            Assistant::Listening,
+            Assistant::Finding,
+            Assistant::Stranger,
+        ] {
+            let slots = busy(state).compact_slots();
+            assert_eq!((slots.lead, slots.trail), (Some(Glyph::Assistant), vec![]));
+        }
+        assert_eq!(
+            busy(Assistant::Speaking).compact_slots().trail,
+            vec![Glyph::Voice]
+        );
+        // The strip still has everything.
+        assert_eq!(
+            busy(Assistant::Speaking).slots().trail,
+            vec![
+                Glyph::Voice,
+                Glyph::Wave,
+                Glyph::Rec,
+                Glyph::Page,
+                Glyph::App
+            ]
+        );
+        assert_eq!(
+            busy(Assistant::Waiting).compact_slots().lead,
+            Some(Glyph::Track)
+        );
+        assert!(!Assistant::Stranger.moves());
     }
 
     #[test]
@@ -365,6 +509,7 @@ mod tests {
             media: true,
             agents: true,
             keep_awake: true,
+            assistant: Some(Assistant::Waiting),
         };
         let slots = all.slots();
         let mut seen = slots.trail.clone();
@@ -382,7 +527,8 @@ mod tests {
                 Glyph::Page,
                 Glyph::OtherPage,
                 Glyph::Agent,
-                Glyph::Cup
+                Glyph::Cup,
+                Glyph::Assistant
             ]
         );
     }
@@ -452,6 +598,7 @@ mod tests {
             media: true,
             agents: true,
             keep_awake: true,
+            assistant: None,
         };
         assert_eq!(
             compact(all),
@@ -554,6 +701,7 @@ mod tests {
             Kind::Media => say("Band – Song", Some(Act::Skip)),
             Kind::Agents => say("2 agents working", None),
             Kind::KeepAwake => say("Keeping awake · 5 min", None),
+            Kind::Assistant => say("Ada", None),
         }
     }
 
@@ -606,6 +754,7 @@ mod tests {
             media: true,
             agents: true,
             keep_awake: true,
+            assistant: None,
         };
         let strip = strip(all.lines(everything), None, false);
         assert_eq!(strip.words, "Band – Song");

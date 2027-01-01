@@ -229,6 +229,7 @@ mod tests {
             ("card", super::super::sample_card()),
             ("strip and banner", super::super::sample_strip()),
             ("agents", pages::agents::sample()),
+            ("assistant", pages::assistant::sample()),
             ("camera", pages::camera::sample()),
             ("captures", pages::captures::sample(&dir)),
             ("clipboard", pages::clipboard::sample()),

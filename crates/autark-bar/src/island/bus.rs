@@ -8,14 +8,21 @@
 //! - `Quiet(b)`: `true` closes the card and the strip and holds banners and pages back, `false` lets them come again. The
 //!   launcher asks for it while it is open. Quiet also ends when whoever asked leaves the bus, so it must be asked on a
 //!   connection that is kept.
+//! - `Assistant(name, state, words, answer)`: a voice assistant says what it is doing. `state` is `waiting`, `listening`,
+//!   `finding`, `speaking`, `stranger` (a voice it does not know) or `off` (connected, but not listening); `words` go in the
+//!   closed Island and `answer` is its last answer, for its card. It is shown until whoever said it leaves the bus, so it must
+//!   be said on a connection that is kept.
+//! - `AssistantListen(b)`, a signal: the person turned its listening on or off on the card. The assistant does it, and says
+//!   its new state.
 //!
 //! The calls are forwarded to the main thread over a channel; nothing here touches a widget.
 
 use futures_util::StreamExt;
-use futures_util::future::{Either, select};
+use futures_util::future::{Either, select, try_join3};
 use zbus::names::UniqueName;
+use zbus::object_server::SignalEmitter;
 
-use super::registry;
+use super::{live, registry};
 
 pub const NAME: &str = "org.autark.Island1";
 pub const PATH: &str = "/org/autark/Island";
@@ -28,6 +35,42 @@ pub enum Request {
     Close,
     /// The launcher is open (`true`), or nothing asks for quiet any more.
     Quiet(bool),
+    /// What the assistant is doing, or nothing once it has left the bus.
+    Assistant(Option<Assistant>),
+}
+
+/// A connected voice assistant, in its own words.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Assistant {
+    pub name: String,
+    /// None: it is turned off.
+    pub state: Option<live::Assistant>,
+    pub words: String,
+    pub answer: String,
+}
+
+/// `text` on one line, cut to `most` characters: what another program sends is never laid out whole.
+fn short(text: &str, most: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(most).collect()
+}
+
+/// What `Assistant(…)` was given, or why it is refused.
+fn assistant(name: &str, state: &str, words: &str, answer: &str) -> Result<Assistant, String> {
+    let state = match state {
+        "off" => None,
+        word => Some(live::Assistant::named(word).ok_or(format!("no such state: {word}"))?),
+    };
+    let name = short(name, 24);
+    if name.is_empty() {
+        return Err("an assistant has a name".to_owned());
+    }
+    Ok(Assistant {
+        name,
+        state,
+        words: short(words, 120),
+        answer: short(answer, 600),
+    })
 }
 
 /// The id of the module `name` stands for: its id, or its shortcut letter (either case). Nothing for anything else.
@@ -66,6 +109,8 @@ struct Island1 {
     requests: async_channel::Sender<Request>,
     /// Who asked for quiet last, or nobody once it was taken back (see [`release_when_gone`]).
     holder: async_channel::Sender<Option<UniqueName<'static>>>,
+    /// Who the assistant is (see [`release_when_gone`]).
+    assistant: async_channel::Sender<Option<UniqueName<'static>>>,
 }
 
 #[zbus::interface(name = "org.autark.Island1")]
@@ -95,6 +140,26 @@ impl Island1 {
         let _ = self.holder.send(holder).await;
         Ok(())
     }
+
+    async fn assistant(
+        &self,
+        name: &str,
+        state: &str,
+        words: &str,
+        answer: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let said = assistant(name, state, words, answer).map_err(zbus::fdo::Error::InvalidArgs)?;
+        self.send(Request::Assistant(Some(said))).await?;
+        let _ = self
+            .assistant
+            .send(header.sender().map(UniqueName::to_owned))
+            .await;
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn assistant_listen(emitter: &SignalEmitter<'_>, on: bool) -> zbus::Result<()>;
 }
 
 impl Island1 {
@@ -107,9 +172,12 @@ impl Island1 {
 }
 
 /// Takes the name and serves the calls until the process ends. Run it on the main context; the requests come out of
-/// `requests`' other end.
-pub async fn serve(requests: async_channel::Sender<Request>) -> zbus::Result<()> {
-    serve_on(zbus::connection::Builder::session(), requests).await
+/// `requests`' other end, and what the person does to the assistant's switch goes in at `switched`'s.
+pub async fn serve(
+    requests: async_channel::Sender<Request>,
+    switched: async_channel::Receiver<bool>,
+) -> zbus::Result<()> {
+    serve_on(zbus::connection::Builder::session(), requests, switched).await
 }
 
 /// [`serve`] on the bus `builder` connects to. The connection is held by this future alone: when it is dropped (the task is
@@ -117,24 +185,39 @@ pub async fn serve(requests: async_channel::Sender<Request>) -> zbus::Result<()>
 async fn serve_on(
     builder: zbus::connection::Builder<'_>,
     requests: async_channel::Sender<Request>,
+    switched: async_channel::Receiver<bool>,
 ) -> zbus::Result<()> {
     let (holder, held) = async_channel::unbounded();
+    let (assistant, assisting) = async_channel::unbounded();
     let island = Island1 {
         requests: requests.clone(),
         holder,
+        assistant,
     };
     let connection = builder.name(NAME).serve_at(PATH, island).build().await?;
-    release_when_gone(&connection, held, requests).await?;
+    let emitter = SignalEmitter::new(&connection, PATH)?;
+    try_join3(
+        release_when_gone(&connection, held, &requests, Request::Quiet(false)),
+        release_when_gone(&connection, assisting, &requests, Request::Assistant(None)),
+        async {
+            while let Ok(on) = switched.recv().await {
+                Island1::assistant_listen(&emitter, on).await?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
     std::future::pending::<()>().await;
     Ok(())
 }
 
-/// Ends the quiet of a caller that left the bus without taking it back: a launcher that died must not leave the Island
-/// mute. Only the holder's name is listened for, so other programs coming and going wake nothing.
+/// Asks for `gone` when a caller leaves the bus without taking back what it asked: a launcher that died must not leave the
+/// Island mute, nor an assistant that died its sign. Only the holder's name is listened for, so other programs coming and going wake nothing.
 async fn release_when_gone(
     connection: &zbus::Connection,
     held: async_channel::Receiver<Option<UniqueName<'static>>>,
-    requests: async_channel::Sender<Request>,
+    requests: &async_channel::Sender<Request>,
+    gone_request: Request,
 ) -> zbus::Result<()> {
     let dbus = zbus::fdo::DBusProxy::new(connection).await?;
     let mut word = held.recv().await;
@@ -157,7 +240,7 @@ async fn release_when_gone(
             }
         }
         // The other end is gone only with the Island.
-        let _ = requests.send(Request::Quiet(false)).await;
+        let _ = requests.send(gone_request.clone()).await;
         word = held.recv().await;
     }
     Ok(())
@@ -205,6 +288,56 @@ mod tests {
     }
 
     #[test]
+    fn an_assistants_words_are_checked_and_cut() {
+        let said = assistant("  Ada ", "speaking", "It is\n  six.", &"a ".repeat(900)).unwrap();
+        assert_eq!(said.name, "Ada");
+        assert_eq!(said.state, Some(live::Assistant::Speaking));
+        assert_eq!(said.words, "It is six.");
+        assert_eq!(said.answer.chars().count(), 600);
+        assert_eq!(assistant("Ada", "off", "", "").unwrap().state, None);
+        assert!(assistant("Ada", "dancing", "", "").is_err());
+        assert!(assistant(" ", "waiting", "", "").is_err());
+    }
+
+    #[test]
+    fn an_assistant_is_shown_until_it_leaves_the_bus_and_hears_its_switch() {
+        let (_daemon, address) = private_bus();
+        let (requests, heard) = async_channel::unbounded();
+        let (switch, switched) = async_channel::unbounded();
+        let serving = address.clone();
+        std::thread::spawn(move || {
+            zbus::block_on(serve_on(
+                zbus::connection::Builder::address(serving.as_str()),
+                requests,
+                switched,
+            ))
+        });
+        let caller =
+            zbus::block_on(zbus::connection::Builder::address(address.as_str()).build()).unwrap();
+        let args = ("Ada", "waiting", "", "");
+        for _ in 0..500 {
+            let said = caller.call_method(Some(NAME), PATH, Some(NAME), "Assistant", &args);
+            if zbus::block_on(said).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            matches!(next(&heard), Request::Assistant(Some(a)) if a.state == Some(live::Assistant::Waiting))
+        );
+        let on = zbus::block_on(async {
+            let proxy = zbus::Proxy::new(&caller, NAME, PATH, NAME).await.unwrap();
+            let mut signals = proxy.receive_signal("AssistantListen").await.unwrap();
+            switch.send(false).await.unwrap();
+            let signal = signals.next().await.unwrap();
+            signal.body().deserialize::<bool>().unwrap()
+        });
+        assert!(!on);
+        zbus::block_on(caller.close()).unwrap();
+        assert_eq!(next(&heard), Request::Assistant(None));
+    }
+
+    #[test]
     fn quiet_lasts_until_it_is_taken_back_or_its_caller_leaves_the_bus() {
         let (_daemon, address) = private_bus();
         let (requests, heard) = async_channel::unbounded();
@@ -213,6 +346,7 @@ mod tests {
             zbus::block_on(serve_on(
                 zbus::connection::Builder::address(serving.as_str()),
                 requests,
+                async_channel::unbounded().1,
             ))
         });
         let connect = || {
@@ -269,6 +403,7 @@ mod tests {
             let serving = Box::pin(serve_on(
                 zbus::connection::Builder::address(address.as_str()),
                 requests,
+                async_channel::unbounded().1,
             ));
             // The name is taken while the future is polled...
             let Either::Right((owned, serving)) =

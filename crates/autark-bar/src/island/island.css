@@ -588,3 +588,48 @@ window.island {
   outline: none;
   box-shadow: 0 0 0 2px @island_accent;
 }
+
+/* The voice assistant: its words are dimmer for a voice it does not know, and its card's answer is a step under its name.
+   Both are over 10:1 on the black. */
+.island-assistant-quiet {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.island-assistant-answer {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+/* White with a black knob when on, as everything on the black is white. */
+.island-stage switch.island-assistant-switch {
+  min-width: 44px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.24);
+  background-image: none;
+  box-shadow: none;
+}
+
+.island-stage switch.island-assistant-switch:checked {
+  background-color: #ffffff;
+}
+
+.island-stage switch.island-assistant-switch image {
+  color: transparent;
+}
+
+.island-stage switch.island-assistant-switch > slider {
+  min-width: 18px;
+  min-height: 18px;
+  margin: 3px;
+  border: none;
+  border-radius: 9px;
+  background-color: #ffffff;
+  background-image: none;
+  box-shadow: none;
+}
+
+.island-stage switch.island-assistant-switch:checked > slider {
+  background-color: #000000;
+}

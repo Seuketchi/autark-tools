@@ -10,7 +10,8 @@ use std::rc::Rc;
 
 use gtk::prelude::*;
 
-use super::live::{Glyph, Slots};
+use super::light;
+use super::live::{Assistant, Glyph, Slots};
 use super::pages::LiveSign;
 use super::pages::music::Art;
 
@@ -75,6 +76,14 @@ const PAGE_TEXT_CHARS: i32 = 10;
 const TRACK_CHARS: i32 = 7;
 /// The round art of a song in the closed capsule.
 const TRACK_ART_PX: i32 = 16;
+
+/// How many characters of the assistant's words fit in the closed capsule, beside its ring and the line of its voice.
+const ASSISTANT_CHARS: i32 = 22;
+/// The box its ring is drawn in: the capsule's height, so that the light round it is not cut.
+const RING_W: i32 = 22;
+const RING_H: i32 = 24;
+const VOICE_W: i32 = 46;
+const VOICE_H: i32 = 16;
 
 const WAVE_W: i32 = 18;
 const WAVE_H: i32 = 14;
@@ -150,6 +159,12 @@ pub struct Signs {
     wave: gtk::DrawingArea,
     rec: gtk::DrawingArea,
     cup: gtk::Image,
+    /// The assistant: its ring and, in a conversation, its words; and the line of its voice.
+    assistant: gtk::Box,
+    ring: gtk::DrawingArea,
+    said: gtk::Label,
+    voice: gtk::DrawingArea,
+    assistant_state: Rc<Cell<Assistant>>,
     /// The signs of the pages that have one, two at most.
     pages: [PageSign; 2],
     phase: Rc<Cell<u32>>,
@@ -206,6 +221,35 @@ impl Signs {
         let cup = gtk::Image::from_icon_name("lucide-coffee-symbolic");
         cup.set_pixel_size(14);
         cup.add_css_class("island-cup");
+        let assistant_state = Rc::new(Cell::new(Assistant::Waiting));
+        let ring = drawing(RING_W, RING_H, "island-ring");
+        ring.set_draw_func({
+            let (state, phase) = (assistant_state.clone(), phase.clone());
+            move |_, cr, width, height| {
+                light::ring(
+                    cr,
+                    f64::from(width),
+                    f64::from(height),
+                    state.get(),
+                    phase.get(),
+                );
+            }
+        });
+        let voice = drawing(VOICE_W, VOICE_H, "island-voice");
+        voice.set_draw_func({
+            let phase = phase.clone();
+            move |_, cr, width, height| {
+                let size = (f64::from(width), f64::from(height));
+                light::voice(cr, (0.0, 0.0), size, phase.get());
+            }
+        });
+        let said = gtk::Label::new(None);
+        said.add_css_class("island-text");
+        said.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        said.set_max_width_chars(ASSISTANT_CHARS);
+        let assistant = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        assistant.append(&ring);
+        assistant.append(&said);
         let agent = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         agent.add_css_class("island-dot");
         agent.set_valign(gtk::Align::Center);
@@ -224,6 +268,11 @@ impl Signs {
             wave: wave_area,
             rec,
             cup,
+            assistant,
+            ring,
+            said,
+            voice,
+            assistant_state,
             pages: [PageSign::new(), PageSign::new()],
             phase,
             app_of: RefCell::default(),
@@ -240,6 +289,8 @@ impl Signs {
             Glyph::Wave => self.wave.clone().upcast(),
             Glyph::Agent => self.agent.clone().upcast(),
             Glyph::Cup => self.cup.clone().upcast(),
+            Glyph::Assistant => self.assistant.clone().upcast(),
+            Glyph::Voice => self.voice.clone().upcast(),
             Glyph::Page => self.pages[0].root.clone().upcast(),
             Glyph::OtherPage => self.pages[1].root.clone().upcast(),
         }
@@ -250,6 +301,31 @@ impl Signs {
         if let Some(page) = self.pages.get(at) {
             page.set(sign);
         }
+    }
+
+    /// What the assistant is doing, and its words, which only the closed capsule has (`compact`): the strip says them on its
+    /// own line.
+    pub fn set_assistant(&self, state: Assistant, words: &str, compact: bool) {
+        if self.assistant_state.replace(state) != state {
+            self.ring.queue_draw();
+            if state == Assistant::Stranger {
+                self.said.add_css_class("island-assistant-quiet");
+            } else {
+                self.said.remove_css_class("island-assistant-quiet");
+            }
+        }
+        let shown = compact && state.busy() && !words.is_empty();
+        if shown && self.said.label() != words {
+            self.said.set_label(words);
+        }
+        if self.said.is_visible() != shown {
+            self.said.set_visible(shown);
+        }
+    }
+
+    /// The beat as it stands.
+    pub fn phase(&self) -> u32 {
+        self.phase.get()
     }
 
     /// The cover's place in the closed capsule, which the music page fills.
@@ -343,6 +419,12 @@ impl Signs {
         let shown = self.shown.borrow();
         if shown.contains(&Glyph::Wave) {
             self.wave.queue_draw();
+        }
+        if shown.contains(&Glyph::Assistant) && self.assistant_state.get().moves() {
+            self.ring.queue_draw();
+        }
+        if shown.contains(&Glyph::Voice) {
+            self.voice.queue_draw();
         }
     }
 }

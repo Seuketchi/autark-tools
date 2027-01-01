@@ -136,9 +136,19 @@ pub static MODULES: [Module; 15] = [
     },
 ];
 
+/// The page of a connected voice assistant. It is no tile of the grid, whose fifteen fill its rows: its ring in the capsule
+/// opens it, and so does `Open` by its id.
+pub static ASSISTANT: Module = Module {
+    id: "assistant",
+    title: "Assistant",
+    icon: "lucide-mic-symbolic",
+    key: 'a',
+    words: &[],
+};
+
 /// The module with this id.
 pub fn module(id: &str) -> Option<&'static Module> {
-    MODULES.iter().find(|m| m.id == id)
+    (MODULES.iter().chain([&ASSISTANT])).find(|m| m.id == id)
 }
 
 /// The module whose shortcut letter this is (either case).
@@ -307,6 +317,8 @@ mod tests {
         assert_eq!(module_by_key('h').map(|m| m.id), Some("manor"));
         assert_eq!(module_by_key('o'), None);
         assert_eq!(module("nothing"), None);
+        // The assistant's page has an id, and neither a tile nor a letter.
+        assert!(module("assistant").is_some() && module_by_key('a').is_none());
     }
 
     #[test]
