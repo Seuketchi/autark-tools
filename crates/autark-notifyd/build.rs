@@ -1,4 +1,4 @@
-//! Compiles `icons/lucide/*.svg` into a GResource (`$OUT_DIR/icons.gresource`) that `src/widgets/manor.rs` registers. Each file is
+//! Compiles `icons/lucide/*.svg` into a GResource (`$OUT_DIR/icons.gresource`) that `src/widgets/frame.rs` registers. Each file is
 //! named in it `lucide-<name>-symbolic.svg`, which is the name GTK is asked for and what makes it take the text's colour.
 
 use std::path::PathBuf;

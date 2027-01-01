@@ -5,7 +5,7 @@ use autark_common::theme::Design;
 use autark_common::theme::{self, Look};
 use gtk::prelude::*;
 
-/// A banner or centre card's width under Frost; Linen's is [`crate::WIDTH`].
+/// A banner's width under Frost; Linen's is [`crate::WIDTH`].
 pub const WIDTH: i32 = 344;
 
 /// How many cards peek out behind a stack's front.
@@ -42,23 +42,20 @@ pub fn mark(window: &gtk::ApplicationWindow, sized: bool) {
     });
 }
 
-/// What a notification does in a list where those from one app stack.
+/// What a banner does where those from one app stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     /// The only one from its app.
     Alone,
-    /// The newest of several, drawn with `behind` cards peeking out under it; `more` are hidden.
-    Front { behind: usize, more: usize },
-    /// Under the front of a stack that is closed.
+    /// The newest of several, drawn with `behind` cards peeking out under it; the rest are hidden.
+    Front { behind: usize },
+    /// Under the front of a stack.
     Hidden,
-    /// One of a stack that is open; `first` is the newest, which gets the "Show less".
-    Open { first: bool },
 }
 
 /// The slot of each notification, given the app of each, newest first. A stack is every notification of one app;
-/// it sits where its newest member is. `open` says whether an app's stack is spread out. Notifications with no
-/// app name never stack.
-pub fn stacks(apps: &[&str], open: impl Fn(&str) -> bool) -> Vec<Slot> {
+/// it sits where its newest member is. Notifications with no app name never stack.
+pub fn stacks(apps: &[&str]) -> Vec<Slot> {
     apps.iter()
         .enumerate()
         .map(|(index, app)| {
@@ -67,14 +64,11 @@ pub fn stacks(apps: &[&str], open: impl Fn(&str) -> bool) -> Vec<Slot> {
             if count < 2 {
                 return Slot::Alone;
             }
-            let first = !apps[..index].iter().any(|other| same(other));
-            match (open(app), first) {
-                (true, first) => Slot::Open { first },
-                (false, true) => Slot::Front {
-                    behind: (count - 1).min(BEHIND),
-                    more: count - 1,
-                },
-                (false, false) => Slot::Hidden,
+            if apps[..index].iter().any(|other| same(other)) {
+                return Slot::Hidden;
+            }
+            Slot::Front {
+                behind: (count - 1).min(BEHIND),
             }
         })
         .collect()
@@ -93,48 +87,34 @@ pub fn stack_class(behind: usize) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    fn closed(_: &str) -> bool {
-        false
-    }
-
     #[test]
     fn one_from_an_app_is_alone() {
-        assert_eq!(stacks(&["Files"], closed), [Slot::Alone]);
-        assert_eq!(
-            stacks(&["Files", "Mail", "Clock"], closed),
-            [Slot::Alone; 3]
-        );
+        assert_eq!(stacks(&["Files"]), [Slot::Alone]);
+        assert_eq!(stacks(&["Files", "Mail", "Clock"]), [Slot::Alone; 3]);
     }
 
     #[test]
     fn three_from_one_app_stack_under_the_newest() {
         assert_eq!(
-            stacks(&["Files", "Files", "Files"], closed),
-            [
-                Slot::Front { behind: 2, more: 2 },
-                Slot::Hidden,
-                Slot::Hidden
-            ]
+            stacks(&["Files", "Files", "Files"]),
+            [Slot::Front { behind: 2 }, Slot::Hidden, Slot::Hidden]
         );
     }
 
     #[test]
     fn two_peek_one_card_and_many_peek_two() {
-        assert_eq!(
-            stacks(&["Files", "Files"], closed)[0],
-            Slot::Front { behind: 1, more: 1 }
-        );
+        assert_eq!(stacks(&["Files", "Files"])[0], Slot::Front { behind: 1 });
         let many = ["Files"; 6];
-        assert_eq!(stacks(&many, closed)[0], Slot::Front { behind: 2, more: 5 });
+        assert_eq!(stacks(&many)[0], Slot::Front { behind: 2 });
     }
 
     #[test]
     fn a_stack_sits_where_its_newest_member_is() {
         assert_eq!(
-            stacks(&["Mail", "Files", "Mail", "Files", "Clock"], closed),
+            stacks(&["Mail", "Files", "Mail", "Files", "Clock"]),
             [
-                Slot::Front { behind: 1, more: 1 },
-                Slot::Front { behind: 1, more: 1 },
+                Slot::Front { behind: 1 },
+                Slot::Front { behind: 1 },
                 Slot::Hidden,
                 Slot::Hidden,
                 Slot::Alone
@@ -143,21 +123,8 @@ mod tests {
     }
 
     #[test]
-    fn an_open_stack_shows_every_card() {
-        let open = |app: &str| app == "Files";
-        assert_eq!(
-            stacks(&["Files", "Mail", "Files"], open),
-            [
-                Slot::Open { first: true },
-                Slot::Alone,
-                Slot::Open { first: false }
-            ]
-        );
-    }
-
-    #[test]
     fn notifications_with_no_app_never_stack() {
-        assert_eq!(stacks(&["", ""], closed), [Slot::Alone; 2]);
+        assert_eq!(stacks(&["", ""]), [Slot::Alone; 2]);
     }
 
     #[test]
@@ -270,8 +237,8 @@ mod tests {
             .collect()
     }
 
-    /// The selectors that match an element of a Frost window, weakest first: a banner or the centre, or with
-    /// `desktop` the desktop's widgets.
+    /// The selectors that match an element of a Frost window, weakest first: a banner, or with `desktop` the
+    /// desktop's widgets.
     fn frost(selectors: &[String], desktop: bool) -> Vec<String> {
         let window = if desktop {
             ".frost.desktop-widgets"
@@ -290,23 +257,19 @@ mod tests {
     }
 
     #[test]
-    fn frosts_banners_and_centre_are_glass_and_the_desktops_widgets_as_before() {
+    fn frosts_banners_are_glass_and_the_desktops_widgets_as_before() {
         let rules = rules(include_str!("notifyd.css"));
         let said = |element: &str, desktop: bool, property: &str| {
             value(&rules, &frost(&[element.to_owned()], desktop), property)
         };
-        for element in [".card", ".header", ".none", ".footer", ".stack-toggle"] {
-            assert_eq!(
-                said(element, false, "background-color").as_deref(),
-                Some("@glass"),
-                "{element}"
-            );
-            assert_eq!(
-                said(element, true, "background-color").as_deref(),
-                Some("alpha(@surface, 0.92)"),
-                "{element} on the desktop"
-            );
-        }
+        assert_eq!(
+            said(".card", false, "background-color").as_deref(),
+            Some("@glass")
+        );
+        assert_eq!(
+            said(".card", true, "background-color").as_deref(),
+            Some("alpha(@surface, 0.92)")
+        );
         assert_eq!(
             said(".card", false, "border-radius").as_deref(),
             Some("var(--radius-panel)")
@@ -314,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn frosts_stack_peeks_and_meters_are_drawn_for_glass() {
+    fn frosts_stack_peeks_are_drawn_for_glass() {
         let rules = rules(include_str!("notifyd.css"));
         let said = |elements: &[&str], desktop: bool, property: &str| {
             let elements: Vec<String> = elements.iter().map(|e| e.to_string()).collect();
@@ -332,87 +295,33 @@ mod tests {
                 );
             }
         }
-        // An accent on glass can be faint, so the centre's meters are the main ink; the desktop's stay.
-        for meter in [&[".meter"][..], &[".meter", ".meter.power"][..]] {
-            assert_eq!(said(meter, false, "color"), "@text", "{meter:?}");
-        }
-        assert_eq!(said(&[".meter"], true, "color"), "@accent");
-        assert_eq!(said(&[".meter", ".meter.power"], true, "color"), "@warning");
     }
 
-    /// #78 V4: all text of the centre (and the banners and desktop widgets, which share its stylesheet) reads at
-    /// 4.5:1 whatever the wallpaper is, a black photo or a white one included.
+    /// #78 V4: a banner's text reads at 4.5:1 whatever the wallpaper is, a black photo or a white one included.
     #[test]
-    fn centre_text_reads_on_a_black_and_a_white_wallpaper() {
-        // Each case is the elements from the wallpaper up, separated by `|`; an element is the selectors that match
-        // it, separated by `+`. The last one's colour is the text's.
-        const CARD: &str = ".card";
-        const LARGE: &str = ".card+.large.card";
-        let mut cases: Vec<String> = [
-            ".header|.header .heading",
-            ".header|.clear",
-            ".none",
-            ".footer|.footer .detail",
-            ".footer|.footer .edit > button",
-            ".switch|.switch button",
-            ".switch|.switch button:checked",
-            ".stack-toggle",
-            ".card|.clock .weekday",
-            ".card|.quick .tile-label",
+    fn a_banners_text_reads_on_a_black_and_a_white_wallpaper() {
+        // Each case is the elements from the wallpaper up, separated by `|`; the last one's colour is the text's.
+        let cases = [
+            ".card|.card .meta",
+            ".card|.card .summary",
+            ".card|.card .body",
+            ".card|.card .close",
+            ".card|.card .when",
             ".card|.card .action",
             ".card|.card .tile",
-            ".card|.quick .toggle",
-            ".card|.quick .toggle|.quick .toggle .state",
-            ".card|.quick .toggle:checked",
-            ".card|.quick .toggle:checked|.quick .toggle .state+.quick .toggle:checked .state",
-            ".card|.quick .tile-state",
-            ".card|.clock .calendar .today",
-            ".card+.large.card|.clock .calendar .today",
-        ]
-        .map(str::to_owned)
-        .into();
-        for card in [CARD, LARGE] {
-            for text in [
-                ".card .meta",
-                ".card .summary",
-                ".card .body",
-                ".card .close",
-                ".card .when",
-                ".caption",
-                ".widget .name",
-                ".widget .detail",
-                ".widget .value",
-                ".ring-number",
-                ".clock .weekday",
-                ".clock .date",
-                ".clock .calendar .day-name",
-                ".note .item",
-                ".note .item.done",
-            ] {
-                cases.push(format!("{card}|{text}"));
-            }
-        }
+        ];
         let mut failures = Vec::new();
-        // The desktop's widgets are the same windows' rules with one more class, and are filled differently.
-        for (look, desktop) in themes()
-            .into_iter()
-            .flat_map(|look| [(look.clone(), false), (look, true)])
-        {
+        for look in themes() {
             let palette = look.palette();
             let rules = rules(&theme::adjust(include_str!("notifyd.css"), &look));
-            for case in &cases {
-                // Linen's tile has its state inside the button; Frost's is under it (`.tile-state`).
-                if look.design == Design::Frost && case.contains(".state") {
-                    continue;
-                }
+            for case in cases {
                 for wallpaper in ["#000000", "#FFFFFF"] {
                     let mut under = wallpaper.to_owned();
                     let mut ink = value(&rules, &["window.notifications".to_owned()], "color");
                     for element in case.split('|') {
-                        let mut selectors: Vec<String> =
-                            element.split('+').map(str::to_owned).collect();
+                        let mut selectors = vec![element.to_owned()];
                         if look.design == Design::Frost {
-                            selectors = frost(&selectors, desktop);
+                            selectors = frost(&selectors, false);
                         }
                         if let Some(value) = value(&rules, &selectors, "background-color")
                             && let Some((hex, alpha)) = paint(&value, &palette)
@@ -425,59 +334,10 @@ mod tests {
                     let ratio = theme::contrast_ratio(&ink, &under);
                     if ratio < 4.5 {
                         failures.push(format!(
-                            "{:?} {:?} {} contrast={} desktop={desktop} over {wallpaper}: {case}: {ink} on {under} is {ratio:.2}",
+                            "{:?} {:?} {} contrast={} over {wallpaper}: {case}: {ink} on {under} is {ratio:.2}",
                             look.design, look.theme, look.accent, look.contrast
                         ));
                     }
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    /// Which half of the Notifications / Widgets switch is pressed can be seen: its fill or its ring stands 3:1 off
-    /// the track, over a black or a white wallpaper (WCAG's floor for a state that is not text).
-    #[test]
-    fn the_pressed_half_of_the_switch_stands_off_its_track() {
-        let mut failures = Vec::new();
-        for look in themes() {
-            let palette = look.palette();
-            let rules = rules(&theme::adjust(include_str!("notifyd.css"), &look));
-            let element = |selector: &str| {
-                let mut selectors = vec![selector.to_owned()];
-                if look.design == Design::Frost {
-                    selectors.push(format!(".frost {selector}"));
-                }
-                selectors
-            };
-            let checked = element(".switch button:checked");
-            for wallpaper in ["#000000", "#FFFFFF"] {
-                let over = |value: Option<String>, under: &str| {
-                    value
-                        .and_then(|value| paint(&value, &palette))
-                        .map_or(under.to_owned(), |(hex, alpha)| {
-                            theme::mix(&hex, under, alpha)
-                        })
-                };
-                let track = over(
-                    value(&rules, &element(".switch"), "background-color"),
-                    wallpaper,
-                );
-                let fill = over(value(&rules, &checked, "background-color"), &track);
-                // A ring is an `inset 0 0 0 <width> <colour>` among the shadows.
-                let ring = value(&rules, &checked, "box-shadow").and_then(|shadows| {
-                    let (_, after) = shadows.split_once("inset 0 0 0 ")?;
-                    let (_, colour) = after.split_once(' ')?;
-                    Some(colour.split(", ").next()?.to_owned())
-                });
-                let ring = over(ring, &track);
-                let ratio =
-                    theme::contrast_ratio(&fill, &track).max(theme::contrast_ratio(&ring, &track));
-                if ratio < 3.0 {
-                    failures.push(format!(
-                        "{:?} {:?} {} contrast={} over {wallpaper}: pressed {fill} (ring {ring}) on {track} is {ratio:.2}",
-                        look.design, look.theme, look.accent, look.contrast
-                    ));
                 }
             }
         }

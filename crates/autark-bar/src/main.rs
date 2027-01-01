@@ -1,4 +1,4 @@
-//! Top bar: app menu, clock, battery, the Control Center (which holds Wi-Fi and sound), notification centre button,
+//! Top bar: app menu, clock, battery, the Control Center (which holds Wi-Fi and sound), notifications button,
 //! a plane while airplane mode is on, and a Recording item while the screen is being recorded. The island (a small
 //! overlay under the bar) is in `island/`; `autark-bar --island-only` runs it alone, which is how it is tried out
 //! without a second bar.

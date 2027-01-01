@@ -1,4 +1,4 @@
-//! The notifications kept in the centre, under the clock: one card per app, newest first, at most three.
+//! The kept notifications, under the clock: one card per app, newest first, at most three.
 //! Without `notification_text` a card says only which app and how many; with it, the newest one's summary
 //! and body, and how many more. They come from `autark-notifyd` and follow it while locked.
 
@@ -236,7 +236,7 @@ pub fn hide_codes(text: &str) -> String {
     out
 }
 
-/// The app's icon from a path or the icon theme, else a tile with its initial, as the centre does.
+/// The app's icon from a path or the icon theme, else a tile with its initial, as on a banner.
 /// The theme icon name in a notification's icon, if it is one. A file (a path or a `file://` link) is never opened in
 /// the lock: a broken or huge picture could stall or crash it, so such a card gets the app's initial.
 pub fn theme_icon(icon: &str) -> Option<&str> {

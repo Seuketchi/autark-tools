@@ -134,10 +134,7 @@ mod tests {
             has("Sound and display", "Mute the microphone"),
             ["KEY_MICMUTE"]
         );
-        assert_eq!(
-            has("System", "Notification centre"),
-            ["<super> <shift> KEY_N"]
-        );
+        assert_eq!(has("System", "Notifications"), ["<super> <shift> KEY_N"]);
     }
 
     #[test]

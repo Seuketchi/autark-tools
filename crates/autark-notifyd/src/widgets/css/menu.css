@@ -1,0 +1,40 @@
+/* A widget's menu (menu.rs), on the menu glass. */
+popover.widget-menu > contents {
+  min-width: 232px;
+  padding: 6px;
+  border-radius: 10px;
+  background-color: @glass_menu;
+  box-shadow:
+    0 0 0 1px @glass_line,
+    0 10px 30px @glass_shadow;
+  color: @text;
+}
+
+popover.widget-menu button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  font-weight: 400;
+  outline: none;
+}
+
+popover.widget-menu button:hover,
+popover.widget-menu button:focus-visible {
+  background-color: @accent;
+  color: @on_accent;
+}
+
+popover.widget-menu button:disabled {
+  background: none;
+  color: @text2;
+  opacity: 0.6;
+}
+
+popover.widget-menu separator {
+  min-height: 1px;
+  margin: 4px 8px;
+  background-color: @border;
+}

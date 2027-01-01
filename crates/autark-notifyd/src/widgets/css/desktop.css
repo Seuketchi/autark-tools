@@ -1,0 +1,138 @@
+/* A widget on the desktop: its glass, its card and the states they share. A card is a place of its own, cut to it. */
+.widget-slot {
+  border-radius: 12px;
+  box-shadow:
+    0 0 0 1px @glass_line,
+    0 6px 18px @glass_shadow;
+}
+
+.widget-slot > *,
+.widget-slot > .manor-card {
+  border-radius: 12px;
+}
+
+.widget-slot > * {
+  box-shadow:
+    inset 0 1px 0 @glass_edge,
+    inset 0 0 0 1px @glass_rim;
+}
+
+.widget-card,
+.frost .widget-card {
+  padding: 14px;
+  border-radius: 12px;
+  background-color: @widget;
+}
+
+/* A widget comes alive in 200 ms, the standard ease, and steps back behind a window in 150. */
+.widget-slot,
+.widget-slot > *,
+.widget-slot label,
+.widget-slot image,
+.widget-slot .meter {
+  transition:
+    background-color 200ms ease,
+    color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+/* With a window in front: one ink on clear glass, and no lift. */
+window.desktop-widgets.behind .widget-slot,
+window.desktop-widgets.behind .widget-slot > *,
+window.desktop-widgets.behind .widget-slot label,
+window.desktop-widgets.behind .widget-slot image,
+window.desktop-widgets.behind .widget-slot .meter {
+  transition-duration: 150ms;
+}
+
+window.desktop-widgets.behind .widget-slot {
+  box-shadow: 0 0 0 1px @behind_glass_line;
+}
+
+window.desktop-widgets.behind .widget-slot > * {
+  background-color: @behind_widget;
+  background-image: none;
+  border-color: transparent;
+  box-shadow: inset 0 1px 0 @behind_glass_edge;
+}
+
+window.desktop-widgets.behind .widget-slot label,
+window.desktop-widgets.behind .widget-slot image {
+  color: @behind_text;
+}
+
+window.desktop-widgets.behind .widget-slot .meter {
+  color: @behind_accent;
+}
+
+/* Words on a fill of their own need the fill to step back with them. */
+window.desktop-widgets.behind .widget-slot .manor-pill,
+window.desktop-widgets.behind .widget-slot .manor-countdown,
+window.desktop-widgets.behind .widget-slot .manor-chip {
+  background-color: @behind_control;
+}
+
+window.desktop-widgets.behind .widget-slot .calendar .today {
+  background-color: @behind_accent;
+  color: @behind_on_accent;
+}
+
+/* The sign on a tile of its widget's colour: white where that is seen, near-black on the light ones. */
+.widget-tile {
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 6px;
+  background-color: @sys_gray;
+  color: white;
+}
+
+.widget-tile.sys_blue {
+  background-color: @sys_blue;
+  color: white;
+}
+
+.widget-tile.sys_green {
+  background-color: @sys_green;
+  color: #1D1D1F;
+}
+
+.widget-tile.sys_indigo {
+  background-color: @sys_indigo;
+  color: white;
+}
+
+.widget-tile.sys_yellow {
+  background-color: @sys_yellow;
+  color: #1D1D1F;
+}
+
+window.desktop-widgets.behind .widget-slot .widget-tile {
+  background-color: @behind_sys_gray;
+  color: @behind_on_accent;
+}
+
+window.desktop-widgets.behind .widget-slot .widget-tile.sys_blue {
+  background-color: @behind_sys_blue;
+}
+
+window.desktop-widgets.behind .widget-slot .widget-tile.sys_green {
+  background-color: @behind_sys_green;
+}
+
+window.desktop-widgets.behind .widget-slot .widget-tile.sys_indigo {
+  background-color: @behind_sys_indigo;
+}
+
+window.desktop-widgets.behind .widget-slot .widget-tile.sys_yellow {
+  background-color: @behind_sys_yellow;
+}
+
+.widget-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.widget-quiet {
+  font-size: 12px;
+  color: @text2;
+}

@@ -1,0 +1,134 @@
+/* What the Manor's cards share: the widgets' own card (desktop.css), headed by a tile of the widget's colour. */
+.manor-card .widget-tile.sys_red,
+.manor-card .widget-tile.sys_purple {
+  background-color: @sys_red;
+  color: white;
+}
+
+.manor-card .widget-tile.sys_purple {
+  background-color: @sys_purple;
+}
+
+.manor-card .widget-tile.sys_cyan {
+  background-color: @sys_cyan;
+  color: #1D1D1F;
+}
+
+.manor-card .widget-tile.sys_orange {
+  background-color: @sys_orange;
+  color: #1D1D1F;
+}
+
+/* Nothing to show from the Manor: its widgets lose their colour. */
+.manor-card.resting .widget-tile {
+  background-color: @sys_gray;
+  color: white;
+}
+
+.manor-card .manor-why {
+  min-width: 36px;
+  min-height: 36px;
+  border-radius: 8px;
+  background-color: @sys_gray;
+  color: white;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-why {
+  background-color: @behind_sys_gray;
+  color: @behind_on_accent;
+}
+
+.manor-strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.manor-said,
+.manor-row,
+.manor-title {
+  font-size: 13px;
+}
+
+.manor-said,
+.manor-row.later {
+  color: @text2;
+}
+
+.manor-title {
+  font-weight: 600;
+}
+
+.manor-empty,
+.manor-detail {
+  font-size: 12px;
+  color: @text2;
+}
+
+.manor-time {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.manor-hour {
+  font-size: 11px;
+  color: @text2;
+}
+
+.manor-figure,
+.manor-number {
+  font-size: 32px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.manor-number {
+  font-size: 28px;
+}
+
+.manor-number.big {
+  font-size: 44px;
+}
+
+.manor-headline {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.manor-pill,
+.manor-chip {
+  padding: 2px 8px;
+  border-radius: 12px;
+  background-color: @control;
+  font-size: 12px;
+}
+
+.manor-pill {
+  color: @text2;
+}
+
+.manor-card .manor-button {
+  min-height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 6px;
+  background-image: none;
+  background-color: @control;
+  box-shadow: none;
+  color: @text;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-button {
+  background-color: @behind_control;
+}
+
+/* The chips with nothing on them. */
+.manor-card .manor-blank {
+  border-radius: 12px;
+  background-color: @control;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-blank {
+  background-color: @behind_control;
+}

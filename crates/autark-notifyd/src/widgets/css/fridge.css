@@ -1,0 +1,28 @@
+/* The fridge. */
+.manor-card .manor-cool {
+  border-radius: 8px;
+  background-color: @cold;
+}
+
+.manor-card .manor-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 4px;
+  background-color: @accent;
+}
+
+.manor-card .manor-dot.idle {
+  background-color: @sys_gray;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-cool {
+  background-color: @behind_cold;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-dot {
+  background-color: @behind_accent;
+}
+
+window.desktop-widgets.behind .widget-slot .manor-card .manor-dot.idle {
+  background-color: @behind_sys_gray;
+}

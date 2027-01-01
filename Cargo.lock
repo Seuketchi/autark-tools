@@ -497,6 +497,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "toml_edit",
  "ureq",
  "zbus",
 ]
@@ -748,6 +749,8 @@ dependencies = [
  "autark-common",
  "gtk4",
  "gtk4-layer-shell",
+ "toml_edit",
+ "zbus",
 ]
 
 [[package]]

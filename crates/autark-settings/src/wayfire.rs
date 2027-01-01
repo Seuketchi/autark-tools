@@ -362,7 +362,7 @@ pub fn describe_use(command: &str) -> (String, String) {
             None => opens("The Island", "the Island"),
         },
         ("gdbus", rest) if rest.iter().any(|w| w.ends_with("Notifications1.Toggle")) => {
-            opens("The notification centre", "the notification centre")
+            opens("Notifications", "notifications")
         }
         ("autark-calc", _) => opens("Calculator", "Calculator"),
         ("autark-keys", _) => opens("Shortcuts", "Shortcuts"),
@@ -1071,6 +1071,12 @@ restore = <super> KEY_DOWN
         assert_eq!(
             describe_command("autark-launch --app autark-notes -- autark-notes"),
             "opens Notes"
+        );
+        assert_eq!(
+            describe_command(
+                "gdbus call --session --dest org.autark.Notifications1 --object-path /org/autark/Notifications --method org.autark.Notifications1.Toggle"
+            ),
+            "opens notifications"
         );
     }
 

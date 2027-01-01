@@ -1,6 +1,6 @@
 //! `autark-osd volume up|down|mute`, `autark-osd mic mute`, `autark-osd brightness up|down`, `autark-osd screens`, `autark-osd touchpad`,
-//! `autark-osd bluetooth`: what the volume, mute, microphone, brightness, projection, touchpad and Bluetooth keys run. It makes the change and shows the result as a pop-up, so a press is visible: a transient notification (never kept in
-//! the notification centre) that replaces the last one of its kind, with a bar, through `org.freedesktop.Notifications`.
+//! `autark-osd bluetooth`: what the volume, mute, microphone, brightness, projection, touchpad and Bluetooth keys run. It makes the change and shows the result as a pop-up, so a press is visible: a transient notification (never
+//! kept) that replaces the last one of its kind, with a bar, through `org.freedesktop.Notifications`.
 
 use std::collections::HashMap;
 use std::path::Path;

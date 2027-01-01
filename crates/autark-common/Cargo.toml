@@ -13,6 +13,8 @@ toplevels = ["dep:glib", "dep:glib-unix", "dep:wayland-client", "dep:wayland-pro
 watch = ["dep:gio", "dep:glib"]
 # Sound through PipeWire: devices and levels, the microphone's level and the sound effects.
 audio = ["dep:pipewire", "dep:async-channel", "dep:serde_json"]
+# Which windows lie over the desktop, from Wayfire's IPC, for the widgets (see `desk`).
+desk = ["dep:gio", "dep:glib", "dep:serde_json"]
 # Watching config files from a daemon, with inotify and async-io.
 changes = ["dep:async-io"]
 # Loading a GTK tool's stylesheet with the theme's colours, restyled live (see `theme::install`).
@@ -43,9 +45,9 @@ zbus = { version = "6.0.0", optional = true }
 futures-lite = { version = "2.6.1", optional = true }
 
 [dev-dependencies]
-# `cargo test -p autark-common` covers `launch`, `audio`, `style` and `outside` without `--features`, and the examples
+# `cargo test -p autark-common` covers `launch`, `audio`, `style`, `outside` and `desk` without `--features`, and the examples
 # (autark-gallery needs `style`) build in a workspace build.
-autark-common = { path = ".", features = ["launch", "audio", "style", "outside"] }
+autark-common = { path = ".", features = ["launch", "audio", "style", "outside", "desk"] }
 futures-lite = "2.6.1"
 zbus = { version = "6.0.0", features = ["p2p"] }
 

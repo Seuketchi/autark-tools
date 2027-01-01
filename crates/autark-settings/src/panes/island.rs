@@ -67,7 +67,13 @@ pub fn build() -> gtk::Widget {
             kept
         }
     });
-    group.append(&ui::row("Show the Island", None, &enabled));
+    group.append(&ui::row(
+        "Show the Island",
+        Some(
+            "With it off there is no list of notifications on the desktop, only on the lock screen",
+        ),
+        &enabled,
+    ));
     let height = agents_height(config::get_int(&island, "agents_height"));
     let value = ui::value(&format!("{height} px"));
     value.set_width_chars(6);
@@ -384,6 +390,10 @@ mod tests {
         };
         let locked = |text: &str| above(text).any(|widget| widget.has_css_class("locked"));
         assert!(!locked("Show the Island"));
+        // Said at the switch that takes the list away.
+        let off =
+            "With it off there is no list of notifications on the desktop, only on the lock screen";
+        assert!(labelled(&page, off).is_some());
         assert!(locked("AI Agents page height") && locked("Compact cards"));
         let row = above("Show the Island")
             .find(|widget| widget.has_css_class("row"))

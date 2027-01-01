@@ -1,0 +1,80 @@
+/* The pinned note: its name, which opens Notes, and boxes you can tick. */
+.note .open,
+.note .item {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  color: @text;
+  font-size: 13px;
+  font-weight: normal;
+}
+
+.note .behind-sign {
+  opacity: 0;
+}
+
+.note .said {
+  font-size: 12px;
+  color: @text2;
+}
+
+.note.small .item,
+.note.small .line {
+  font-size: 12px;
+}
+
+/* 18 across, its edge included. */
+.note .tick {
+  min-width: 15px;
+  min-height: 15px;
+  border: 1.5px solid @text2;
+  border-radius: 4px;
+  background-color: @card;
+}
+
+.note .item.done {
+  color: @text2;
+}
+
+.note .item.done label {
+  text-decoration: line-through;
+}
+
+.note .item.done .tick {
+  border-color: @accent;
+  background-color: @accent;
+}
+
+.note .item.done .tick image {
+  color: @on_accent;
+}
+
+.note .line {
+  font-size: 13px;
+}
+
+/* Behind a window: the pencil for Notes' coloured icon, and the boxes in the one ink. */
+window.desktop-widgets.behind .widget-slot .note .notes-app {
+  opacity: 0;
+}
+
+window.desktop-widgets.behind .widget-slot .note .behind-sign {
+  opacity: 1;
+}
+
+window.desktop-widgets.behind .widget-slot .note .tick {
+  border-color: @behind_text2;
+  background-color: @behind_card;
+}
+
+window.desktop-widgets.behind .widget-slot .note .item.done .tick {
+  border-color: @behind_accent;
+  background-color: @behind_accent;
+}
+
+window.desktop-widgets.behind .widget-slot .note .item.done .tick image {
+  color: @behind_on_accent;
+}

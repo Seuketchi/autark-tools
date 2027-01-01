@@ -1,0 +1,174 @@
+/* Edit mode: the free places, what can be done to each widget, and the gallery. In 200 ms, and out the same way. */
+window.edit-widgets .edit-places {
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+window.edit-widgets.open .edit-places {
+  opacity: 1;
+}
+
+/* A widget to pick. The ring says which one keys and size buttons act on. */
+window.edit-widgets button.edit-widget {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+
+window.edit-widgets button.edit-widget.picked {
+  box-shadow: 0 0 0 4px @accent;
+}
+
+window.edit-widgets button.edit-remove {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid @border;
+  border-radius: 14px;
+  background: @surface;
+  box-shadow: 0 2px 8px @glass_shadow;
+  color: @text;
+  opacity: 0;
+  transform: scale(0.1);
+  transition:
+    opacity 150ms ease,
+    transform 200ms ease;
+}
+
+window.edit-widgets.open button.edit-remove {
+  opacity: 1;
+  transform: none;
+}
+
+/* Small, Medium, Large, and the gallery's two halves: one of them is pressed in. */
+window.edit-widgets .edit-choice {
+  padding: 2px;
+  border-radius: 8px;
+  background-color: @control;
+}
+
+window.edit-widgets .edit-choice button {
+  min-height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  box-shadow: none;
+  font-weight: 400;
+}
+
+window.edit-widgets .edit-choice button:checked {
+  background-color: @control_on;
+  box-shadow: 0 1px 3px @glass_shadow;
+  font-weight: 600;
+}
+
+window.edit-widgets .edit-sizes {
+  padding: 4px;
+  border-radius: 10px;
+  background-color: @glass_menu;
+  box-shadow:
+    0 0 0 1px @glass_line,
+    0 6px 18px @glass_shadow;
+}
+
+window.edit-widgets .edit-sheet {
+  border-radius: 12px;
+  transform: translateY(300px);
+  transition: transform 200ms ease;
+}
+
+window.edit-widgets.open .edit-sheet {
+  transform: none;
+}
+
+/* Stepped down to its header, for what lies under it: LOWERED in edit/mod.rs. */
+window.edit-widgets.open .edit-sheet.lowered {
+  transform: translateY(220px);
+}
+
+window.edit-widgets .edit-gallery {
+  padding: 16px 12px 6px;
+  border-radius: 12px;
+  background-color: @glass_window;
+  box-shadow:
+    0 0 0 1px @glass_line,
+    inset 0 1px 0 @glass_edge;
+}
+
+/* In line with the cards below, whose row keeps room for their focus ring. */
+.edit-header {
+  padding: 0 4px;
+}
+
+.edit-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.edit-how {
+  font-size: 12px;
+}
+
+window.edit-widgets button.edit-done {
+  min-height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 6px;
+  background: @accent;
+  box-shadow: none;
+  color: @on_accent;
+  font-weight: 500;
+}
+
+.edit-items {
+  padding: 4px;
+}
+
+window.edit-widgets button.edit-item {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+
+window.edit-widgets button.edit-item:disabled {
+  background: none;
+  color: @text;
+}
+
+window.edit-widgets button.edit-item:disabled .widget-slot {
+  opacity: 0.45;
+}
+
+window.edit-widgets button.edit-item:focus-visible .widget-slot {
+  box-shadow: 0 0 0 4px @accent;
+}
+
+window.edit-widgets button.edit-done:focus-visible,
+window.edit-widgets .edit-choice button:focus-visible {
+  outline: 3px solid @accent;
+  outline-offset: 1px;
+}
+
+.edit-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.edit-item:disabled .edit-name {
+  font-weight: 400;
+}
+
+.edit-figure {
+  font-size: 28px;
+  font-weight: 500;
+}

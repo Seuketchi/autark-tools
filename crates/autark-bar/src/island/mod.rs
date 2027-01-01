@@ -1204,11 +1204,21 @@ fn render(ui: &Rc<Ui>) {
         cover.covered()
     };
     ui.root.set_covered(covered);
-    // Banners wait while the card is open, the screen is covered or the launcher is open, and come when that ends.
+    // Banners wait while the card is open, the screen is covered or the launcher is open, and come when that ends. With
+    // the list of notifications open none waits: each is in it.
     let quiet = core.island.quiet();
     let blocked = view.mode == Mode::Expanded || covered || quiet;
-    if ui.banners.borrow().blocked() != blocked {
-        ui.banners.borrow_mut().set_blocked(blocked, now);
+    let listed = view.mode == Mode::Expanded
+        && shown_page(ui).is_some_and(|(id, _)| id == pages::notifications::PAGE);
+    let changed = {
+        let banners = ui.banners.borrow();
+        (banners.blocked(), banners.listed()) != (blocked, listed)
+    };
+    if changed {
+        let mut banners = ui.banners.borrow_mut();
+        banners.set_listed(listed);
+        banners.set_blocked(blocked, now);
+        drop(banners);
         banner_schedule(ui);
     }
     let banner = ui.banners.borrow().view();
@@ -2613,5 +2623,103 @@ mod tests {
             weak.upgrade().is_none(),
             "something still holds the Island after it was taken down"
         );
+    }
+
+    #[test]
+    #[ignore = "needs a Wayland display and a bus of its own (tests/look/session.sh)"]
+    fn no_banner_waits_for_a_notification_the_open_page_lists() {
+        use super::*;
+
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        assert!(
+            runtime.starts_with("/tmp/lk."),
+            "this builds the Island: run it in the private desktop of tests/look/session.sh, not in the live session"
+        );
+        gtk::init().expect("a display");
+        let app = gtk::Application::builder()
+            .application_id("org.autark.IslandTest")
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gtk::gio::Cancellable::NONE).unwrap();
+        let launch = Launch {
+            app,
+            recording: Shared::new(false),
+            fullscreen: Shared::new(false),
+        };
+        // notifyd as far as banners go: its name, and the `Banner` signal as it sends it.
+        let notifyd = zbus::block_on(async {
+            zbus::connection::Builder::session()
+                .name("org.autark.Notifications1")
+                .build()
+                .await
+        })
+        .expect("the name, with no notifyd on this bus");
+        let weak = build(&launch, config::Island::default());
+        let context = glib::MainContext::default();
+        let settle = || {
+            for _ in 0..30 {
+                while context.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle();
+        let ui = weak.upgrade().expect("the Island is built");
+        let sends = |id: u32, transient: bool| {
+            zbus::block_on(notifyd.emit_signal(
+                None::<&str>,
+                "/org/autark/Notifications",
+                "org.autark.Notifications1",
+                "Banner",
+                &(
+                    id,
+                    "Mail",
+                    "",
+                    format!("Message {id}"),
+                    "",
+                    Vec::<(String, String)>::new(),
+                    banner::CRITICAL,
+                    0u32,
+                    transient,
+                ),
+            ))
+            .expect("sent");
+            settle();
+        };
+        let arrives = |id| sends(id, false);
+        let on_the_notch = || ui.banners.borrow().view().map(|view| view.banner.id);
+        let close = || {
+            dispatch(&ui, Input::Escape);
+            settle();
+        };
+
+        // One is on the notch and one behind it when the page opens, and two come while it is open. Those its list has
+        // are done with; a transient one is in no list, so it waits.
+        arrives(1);
+        sends(2, true);
+        assert_eq!(on_the_notch(), Some(1));
+        open_page(&ui, pages::notifications::PAGE);
+        settle();
+        arrives(3);
+        sends(7, true);
+        close();
+        for waited in [Some(2), Some(7), None] {
+            assert_eq!(on_the_notch(), waited);
+            banner_apply(&ui, |queue, now| queue.dismiss(now));
+        }
+        arrives(4);
+        assert_eq!(
+            on_the_notch(),
+            Some(4),
+            "banners come again once it is closed"
+        );
+        banner_apply(&ui, |queue, now| queue.dismiss(now));
+
+        // Behind any other page they wait, as before.
+        show_grid(&ui);
+        settle();
+        arrives(5);
+        close();
+        assert_eq!(on_the_notch(), Some(5));
+        teardown(&ui);
     }
 }

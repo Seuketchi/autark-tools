@@ -361,7 +361,7 @@ impl Picture {
         };
         self.waiting.set_label(&match waiting {
             0 => "Nothing waiting".to_owned(),
-            count => format!("{count} waiting in the centre"),
+            count => format!("{count} waiting"),
         });
         self.change(|state| (state.running, state.focus) = (true, focus));
         if !before.running {

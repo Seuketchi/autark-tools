@@ -16,7 +16,7 @@ The order is `quick::buttons()`; `stage::slots` fills left, right, left, right a
 ## Where we differ on purpose
 
 - **Keep awake and Notifications have no satellite.** Keep awake is the tile on the Controls and Tools pages: a click opens a
-  menu of lengths (30 min, 1 h, 2 h, 4 h) under the card, and a click while a hold runs ends it. The notification centre is
+  menu of lengths (30 min, 1 h, 2 h, 4 h) under the card, and a click while a hold runs ends it. Kept notifications are
   the Notifications page of the grid. (Before this the Tools tile started an hour at once; it now asks for the length.)
 - The grid button is the satellite only: the card's top row does not repeat it.
 

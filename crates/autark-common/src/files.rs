@@ -61,6 +61,37 @@ pub fn write_atomically_as(path: &Path, contents: &[u8], new: Option<u32>) -> io
     Ok(())
 }
 
+/// Runs `change` while holding the lock on `path`: an `flock` on `<name>.lock` beside it, so that those who each read
+/// the file, change it and write it do so in turn and none puts back what another wrote. Waits up to `wait` for
+/// whoever holds it, then gives up with `TimedOut`, and `change` is not run. It blocks: not for a main loop.
+pub fn locked<T>(path: &Path, wait: Duration, change: impl FnOnce() -> T) -> io::Result<T> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".lock");
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(beside)?;
+    let began = Instant::now();
+    loop {
+        match lock.try_lock() {
+            // Let go as the file is closed, on the way out.
+            Ok(()) => return Ok(change()),
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another program is writing it",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
 /// A new file beside `path`, under a name of its own, for what is to become `path` with `mode`. It is never open to
 /// more than the finished file will be: the owner's part of `mode` until that is set, or with no mode to set, what
 /// any new file gets (0666 less the umask).
@@ -94,6 +125,12 @@ fn temporary_beside(path: &Path, mode: Option<u32>) -> io::Result<(PathBuf, std:
 /// Where `path` ends up once its links are followed; `path` itself when it isn't a link. A link to a file that isn't
 /// there yet gives that file, so writing makes it. Links are followed up to 40 deep, as the kernel does.
 fn link_target(path: &Path) -> PathBuf {
+    link_chain(path).pop().unwrap_or_else(|| path.to_owned())
+}
+
+/// `path`, and what it leads to link by link: the last is where it ends up.
+pub(crate) fn link_chain(path: &Path) -> Vec<PathBuf> {
+    let mut chain = vec![path.to_owned()];
     let mut path = path.to_owned();
     for _ in 0..40 {
         let Ok(target) = std::fs::read_link(&path) else {
@@ -103,8 +140,9 @@ fn link_target(path: &Path) -> PathBuf {
             Some(parent) if target.is_relative() => parent.join(target),
             _ => target,
         };
+        chain.push(path.clone());
     }
-    path
+    chain
 }
 
 /// `name` in `dir` if it's free, otherwise "name 2", "name 3"… with any extension kept after
@@ -1402,6 +1440,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Holds the lock on `path` on a thread of its own, for `hold`; back once it is held.
+    fn held(path: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
+        let (took, taken) = std::sync::mpsc::channel();
+        let path = path.to_owned();
+        let holder = std::thread::spawn(move || {
+            locked(&path, Duration::ZERO, || {
+                took.send(()).unwrap();
+                std::thread::sleep(hold);
+            })
+            .unwrap();
+        });
+        taken.recv().unwrap();
+        holder
+    }
+
+    #[test]
+    fn a_held_lock_is_given_up_on_and_nothing_is_run() {
+        // A folder that isn't there yet.
+        let path = scratch("locked").join("state/widgets.toml");
+        let holder = held(&path, Duration::from_millis(600));
+        let mut ran = false;
+        let got = locked(&path, Duration::from_millis(50), || ran = true);
+        assert_eq!(got.map_err(|err| err.kind()), Err(io::ErrorKind::TimedOut));
+        assert!(!ran);
+        holder.join().unwrap();
+        assert!(locked(&path, Duration::ZERO, || ran = true).is_ok() && ran);
+        // The file itself is the writer's to make.
+        assert!(!path.exists() && path.with_file_name("widgets.toml.lock").exists());
+    }
+
+    #[test]
+    fn a_lock_is_waited_for() {
+        let path = scratch("waited").join("widgets.toml");
+        let holder = held(&path, Duration::from_millis(200));
+        let began = Instant::now();
+        assert_eq!(locked(&path, Duration::from_secs(5), || 7).unwrap(), 7);
+        assert!(began.elapsed() >= Duration::from_millis(150));
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn writers_taking_turns_lose_nothing() {
+        let path = scratch("turns").join("count");
+        std::fs::write(&path, "0").unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        locked(&path, Duration::from_secs(10), || {
+                            let count: u32 =
+                                std::fs::read_to_string(&path).unwrap().parse().unwrap();
+                            std::thread::sleep(Duration::from_millis(1));
+                            write_atomically(&path, (count + 1).to_string().as_bytes()).unwrap();
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "40");
     }
 
     fn attribute(path: &Path, name: &str) -> Option<Vec<u8>> {

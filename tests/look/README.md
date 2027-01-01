@@ -27,7 +27,9 @@ identical except for the bar's clock text.
   "Notes on a fake laptop" below.
 - `pim.sh` is how Mail and Contacts are shot and tested: **never `shoot.sh`** or a hand-started `autark-mail` or
   `autark-contacts`, which would reach real accounts. See "Mail and Contacts on a fake laptop" below.
-- `sandbox.sh` is the bubblewrap part `settings.sh`, `files.sh`, `notes.sh` and `pim.sh` share; its head says what a script gives
+- `widgets.sh` is how the desktop widgets are shot and measured: **never a hand-started `autark-notifyd`**, which reads the
+  real batteries, notes, Manor and weather. See "Widgets on a fake laptop" below.
+- `sandbox.sh` is the bubblewrap part `settings.sh`, `files.sh`, `notes.sh`, `pim.sh` and `widgets.sh` share; its head says what a script gives
   it.
 - `session.sh` is the private desktop: its own session bus, `HOME` and short `XDG_RUNTIME_DIR`, and a headless Wayfire
   with `blur`, `session-lock` and `stipc`. Source it from any script that needs one. It unsets the real session's
@@ -59,7 +61,8 @@ identical except for the bar's clock text.
 - The auto theme is shot with mode `auto`: `NIGHT=0|1` is the flag `autark-nightlight` writes before anything starts, and a
   `night:0` / `night:1` step in `STEPS` flips it the way the daemon does (a rename over the file, then
   `examples/write_gtk_settings`, which writes the GTK settings and `gtk-4.0/gtk.css` as the daemon does), to see the look follow
-  live. `WIDGETS=1` adds the desktop clock and calendar. For example
+  live. `WIDGETS=1` adds the desktop widgets on a private system bus, over an empty made-up `HOME`: none of your notes
+  shows (for the widgets themselves use `widgets.sh`). For example
   `LOOK=frost NIGHT=0 NAME=auto-flip-night WIDGETS=1 STEPS='night:1;sleep:2' tests/look/shoot.sh desktop auto`
   (it needs `cargo build -p autark-common --example write_gtk_settings` too).
 - `decor.sh [frost|linen] [light|dark]` is Autark's own Wayfire title bars (`plugins/autark-decor`, built with meson into
@@ -79,6 +82,9 @@ identical except for the bar's clock text.
 - `dock-clicks.sh` clicks a dock icon 20 times with the pointer still while its window's title changes ten times a
   second, and counts the clicks that worked; then Enter after the dock's `focus` action, Keep in Dock and Quit. It needs
   `cargo build -p autark-dock --bins --examples`; `SHOT=file.png` also saves the icon's menu.
+- `dock-login.sh` starts the dock with no window open, as a login does, on each side of the screen, and checks that the
+  pinned apps show and take their room, and that a dock set to hide takes none and comes only for the pointer. It needs
+  `cargo build -p autark-dock -p autark-shot`; `DOCK=` runs another build of the dock.
 - `dock-minimise.sh` minimises and restores windows in slow motion and works out from a picture on the way where each one
   is going: its icon in the dock (shown, hidden or on the left), or the middle of the edge for a window on another
   monitor. A click on the icon has to bring the window back. It needs
@@ -196,3 +202,22 @@ says `window:New message`:
 ```sh
 STEPS='click:580,25;window:New message;type:hello' tests/look/pim.sh write mail before   # 1360x1368
 ```
+
+## Widgets on a fake laptop
+
+```sh
+cargo build -p autark-notifyd -p autark-wallpaper -p autark-shot -p autark-bar -p autark-dock
+cargo build -p autark-notifyd --examples && cargo build -p autark-bar --example fake_stats
+tests/look/widgets.sh desktop                  # -> tests/look/out/desktop.png, 3840x2160 (1920x1080 at 2)
+MODE=dark BATTERY=low MANOR=offline tests/look/widgets.sh desktop
+WINDOWS='300 200 900 600' tests/look/widgets.sh desktop        # a real window over some of the widgets
+tests/look/widgets.sh selftest                 # the sandbox, the stand-ins and the clock hold what they say
+tests/power/widgets.sh                         # nothing happens while they are covered or the screen is locked
+```
+
+The sandbox is the one of Settings above. Inside is ada's made-up home with a pinned note, a location and a made-up
+weather reply (`prep/widgets.sh`), and stand-ins on the private buses for UPower, logind (`LockedHint`), autark-manor
+(fed by `autark-manor/tests/fixtures`) and autark-stats. The clock stands at `AUTARK_WIDGETS_NOW` (the design's Monday
+28 December 2026, 16:20 at +08:00), so two shots of one state are the same picture. A state is a file in
+`widgets-states/`, read as shell; the head of `widgets.sh` lists what it can set, and the same name in capitals sets it
+from outside.

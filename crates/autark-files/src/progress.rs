@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use autark_common::files::Progress;
-use autark_common::{kit, motion, theme};
+use autark_common::{a11y, kit, motion, theme};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 
@@ -540,7 +540,8 @@ impl Card {
             trip.end(failed);
         }
         // Said aloud: the card may come and go without the keyboard ever being on it.
-        self.root.announce(
+        a11y::announce(
+            &self.root,
             &format!("{says}. {more}"),
             gtk::AccessibleAnnouncementPriority::Medium,
         );

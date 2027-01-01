@@ -5,7 +5,7 @@
 # One of the four shell UI programs: these used to start bare from Wayfire's autostart to stay in the login session's scope
 # for the K1 Gate, which went with Kith.
 [Unit]
-Description=Notifications: banners and the notification centre
+Description=Notifications: banners and desktop widgets
 After=graphical-session.target dbus.socket
 PartOf=graphical-session.target
 # Ten starts in a minute and systemd stops trying (a display that is gone, say).

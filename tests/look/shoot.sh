@@ -80,6 +80,9 @@ start=$(date +%s)
 
 # A shot is only good if nothing outlives it: a leftover process fails the run, whatever the shot says.
 trap 'session_stop; [ -z "$LK_LEFT" ] || exit 1' EXIT INT TERM
+# notifyd asks the system bus for the batteries: wherever it runs it gets one of its own, never this computer's.
+case $surface in notify | notify-stack | notify-picture) export LK_SYSTEM_BUS=1 ;; esac
+[ "${WIDGETS:-}" != 1 ] || export LK_SYSTEM_BUS=1
 session_start "$mode"
 
 # The auto theme's flag, as autark-nightlight writes it: a temporary file renamed over $XDG_RUNTIME_DIR/autark/night.

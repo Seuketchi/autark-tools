@@ -1,7 +1,6 @@
-//! Notification centre and org.freedesktop.Notifications service, with widgets.
+//! The org.freedesktop.Notifications service: banners, Focus and the kept notifications; and the desktop's widgets.
 
 mod card;
-mod centre;
 mod config;
 mod focus;
 mod frost;
@@ -91,13 +90,12 @@ fn start(app: &gtk::Application) {
                 }
             });
         }
-        // Stacked banners and the centre's cards follow the look when it changes.
+        // Stacked banners follow the look when it changes.
         {
             let daemon = Rc::downgrade(&daemon);
             autark_common::theme::on_change(move |_| {
                 if let Some(daemon) = daemon.upgrade() {
                     daemon.restack_banners();
-                    daemon.centre.refresh();
                 }
             });
         }
@@ -105,9 +103,11 @@ fn start(app: &gtk::Application) {
             match event {
                 Event::Notify(notification) => daemon.notify(notification),
                 Event::Close(id) => daemon.dismiss(id, server::CLOSED_BY_APP),
-                Event::Toggle => daemon.toggle_centre(),
-                Event::EditWidgets => daemon.centre.edit_widgets(),
-                Event::Focus(on) => daemon.centre.set_focus(on),
+                Event::Toggle => daemon.toggle_page(),
+                Event::EditWidgets => widgets::edit(&daemon.sources),
+                Event::Focus(on) => {
+                    focus::set(&daemon.do_not_disturb, focus::path().as_deref(), on)
+                }
                 Event::Dismiss(id) => daemon.dismiss(id, server::DISMISSED),
                 Event::Clear => daemon.clear(),
                 Event::Open(id) => daemon.open(id),
@@ -117,17 +117,17 @@ fn start(app: &gtk::Application) {
     });
 }
 
-pub struct Daemon {
+struct Daemon {
     connection: zbus::Connection,
     /// `notifyd.toml` as last read: it is followed while the daemon runs (see `follow_config`).
     config: RefCell<config::Notifyd>,
     _config_watch: RefCell<Option<autark_common::watch::Watch>>,
-    /// Kept for the centre, newest first.
+    /// Kept for the Island's page and the lock screen, newest first.
     notifications: RefCell<Vec<Notification>>,
     /// The same, as `org.autark.Notifications1.Kept` gives them to the lock screen.
     kept: Arc<Mutex<Vec<server::KeptItem>>>,
     /// Focus, shared with `org.autark.Notifications1`'s `Focus` property.
-    pub do_not_disturb: Arc<AtomicBool>,
+    do_not_disturb: Arc<AtomicBool>,
     /// Whether `org.autark.Island1` has an owner: then banners are the Island's (see `island.rs`).
     island: Cell<bool>,
     /// For the callbacks of a banner's exit.
@@ -139,11 +139,10 @@ pub struct Daemon {
     banner_apps: RefCell<HashMap<u32, String>>,
     /// The expiry timer of each transient banner handed to the Island, so a replacement cancels the one before.
     island_timers: RefCell<HashMap<u32, glib::SourceId>>,
-    centre: centre::Centre,
     handlers: Rc<card::Handlers>,
     _desktop: gtk::ApplicationWindow,
     /// Widgets hold only weak references to their sources.
-    _sources: Rc<widgets::Sources>,
+    sources: Rc<widgets::Sources>,
 }
 
 impl Daemon {
@@ -186,7 +185,6 @@ impl Daemon {
                 }),
             });
             let config = config::Notifyd::load();
-            let focus_on = focus.load(Ordering::Relaxed);
             let sources = widgets::Sources::new(&config);
             Self {
                 connection,
@@ -201,10 +199,9 @@ impl Daemon {
                 banners,
                 banner_apps: RefCell::default(),
                 island_timers: RefCell::default(),
-                centre: centre::Centre::new(app, daemon.clone(), &sources, focus_on),
                 handlers,
                 _desktop: widgets::desktop(app, &sources),
-                _sources: sources,
+                sources,
             }
         })
     }
@@ -239,14 +236,6 @@ impl Daemon {
         }
     }
 
-    pub fn notifications(&self) -> Vec<Notification> {
-        self.notifications.borrow().clone()
-    }
-
-    pub fn handlers(&self) -> Rc<card::Handlers> {
-        self.handlers.clone()
-    }
-
     fn notify(self: &Rc<Self>, notification: Notification) {
         let update;
         let dropped;
@@ -266,18 +255,16 @@ impl Daemon {
             self.banner_closed(id);
         }
         self.share_kept();
-        // With the centre open on them, new notifications show up there instead of as banners.
         let quiet = (self.do_not_disturb.load(Ordering::Relaxed)
             && notification.urgency != server::CRITICAL)
             || notification.quiet;
-        if !quiet && !self.centre.shows_notifications() {
+        if !quiet {
             self.present(&notification);
         }
         // A chime for something new; an update to one already shown (progress, say) comes quietly.
         if !quiet && !update && !notification.silent && notification.urgency != server::LOW {
             autark_common::audio::play(autark_common::audio::Effect::Alert);
         }
-        self.centre.refresh();
     }
 
     /// Shows a banner where it is shown now: in the Island when it is on the bus, else in the corner.
@@ -295,22 +282,9 @@ impl Daemon {
         let timeout = island::banner_timeout(notification, self.config.borrow().banner_seconds);
         let connection = self.connection.clone();
         let n = notification.clone();
-        glib::spawn_future_local(async move {
-            if let Ok(emitter) = SignalEmitter::new(&connection, server::CONTROL_PATH) {
-                let _ = server::Control::banner(
-                    &emitter,
-                    n.id,
-                    &n.app_name,
-                    &n.icon,
-                    &n.summary,
-                    &n.body,
-                    n.actions.clone(),
-                    n.urgency,
-                    timeout.map_or(0, |t| t.as_millis().clamp(1, u128::from(u32::MAX)) as u32),
-                )
-                .await;
-            }
-        });
+        glib::spawn_future_local(
+            async move { island::send_banner(&connection, &n, timeout).await },
+        );
         // A replacement brings its own timer: the one before must not say this id expired.
         if let Some(old) = self.island_timers.borrow_mut().remove(&notification.id) {
             old.remove();
@@ -457,7 +431,7 @@ impl Daemon {
             .collect();
         let slots = if frost::on() {
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            frost::stacks(&refs, |_| false)
+            frost::stacks(&refs)
         } else {
             vec![frost::Slot::Alone; cards.len()]
         };
@@ -485,30 +459,28 @@ impl Daemon {
         }
     }
 
-    /// Banners make way for the centre: everything they show is in it.
-    fn toggle_centre(&self) {
-        self.centre.toggle();
-        if self.centre.shows_notifications() {
-            while let Some(card) = self.banners.first_child() {
-                self.banners.remove(&card);
+    /// The bar's button and the shortcut: the Island's Notifications page.
+    fn toggle_page(&self) {
+        let (connection, present) = (self.connection.clone(), self.island.get());
+        glib::spawn_future_local(async move {
+            if let Err(err) = island::toggle(&connection, present).await {
+                eprintln!("notifyd: opening the Island's Notifications page: {err}");
             }
-            self.hide_if_empty();
-        }
+        });
     }
 
-    pub fn dismiss(&self, id: u32, reason: u32) {
+    fn dismiss(&self, id: u32, reason: u32) {
         self.notifications.borrow_mut().retain(|kept| kept.id != id);
         self.share_kept();
         self.remove_banner(id);
-        self.centre.refresh();
         self.emit_closed(id, reason);
         self.banner_closed(id);
         forget_image(id);
     }
 
-    /// Dismisses every kept notification in one step: the centre is drawn again and the lock screen told once, not once
-    /// per notification. Each sender still hears that its notification closed.
-    pub fn clear(&self) {
+    /// Dismisses every kept notification in one step: the Island and the lock screen are told once, not once per
+    /// notification. Each sender still hears that its notification closed.
+    fn clear(&self) {
         let ids = server::ids(&self.notifications.take());
         self.share_kept();
         for &id in &ids {
@@ -517,11 +489,10 @@ impl Daemon {
             self.banner_closed(id);
             forget_image(id);
         }
-        self.centre.refresh();
     }
 
     /// A button of a notification was pressed: its action runs, then it is dismissed unless it is `resident`.
-    pub fn press(&self, id: u32, key: &str) {
+    fn press(&self, id: u32, key: &str) {
         let dismiss = self
             .notifications
             .borrow()
@@ -552,7 +523,7 @@ impl Daemon {
         });
     }
 
-    /// Opens a kept notification as clicking its card does: runs what opening it runs, then dismisses it. An id that is not
+    /// Opens a kept notification as clicking its banner does: runs what opening it runs, then dismisses it. An id that is not
     /// kept is ignored.
     fn open(&self, id: u32) {
         let key = self
@@ -655,4 +626,5 @@ fn reveal_when_mapped(banner: &gtk::Revealer) {
 
 fn load_css() {
     autark_common::theme::install(include_str!("notifyd.css"));
+    autark_common::theme::install(widgets::CSS);
 }
