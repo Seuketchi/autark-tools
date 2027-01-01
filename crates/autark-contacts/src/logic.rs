@@ -123,9 +123,24 @@ pub fn reason(why: &str) -> String {
     said.to_owned()
 }
 
+/// What to do about a server that sent Contacts somewhere else: `whose` says which server.
+pub fn sent_elsewhere(whose: &str, why: &str) -> Option<String> {
+    let to = autark_pim::http::refused_to(why)?;
+    Some(match to.strip_prefix("https://") {
+        Some(host) => format!(
+            "{whose} server sends Contacts to {host}. If that is yours, set it as carddav in accounts.toml."
+        ),
+        None => format!(
+            "{whose} server sends Contacts to {to}, which isn’t protected. Your sign-in was not sent there."
+        ),
+    })
+}
+
 /// An error from the backend in plain words, for a label that must stay small; the original goes in a tooltip.
 pub fn plain_error(why: &str) -> String {
-    if autark_accounts::secrets::is_locked(why) {
+    if let Some(said) = sent_elsewhere("The", why) {
+        said
+    } else if autark_accounts::secrets::is_locked(why) {
         "The keyring is locked.".to_owned()
     } else if autark_accounts::model::is_unreadable(why) {
         "Your accounts can't be read. Check accounts.toml.".to_owned()
@@ -344,6 +359,25 @@ mod tests {
             .unwrap_err();
         assert!(!answer_lost(&why), "{why}");
         assert!(!reason(&why).contains("may have gone through"), "{why}");
+    }
+
+    #[test]
+    fn a_server_that_sends_contacts_elsewhere_is_said_with_what_to_do() {
+        let refusal = |url: &str| {
+            let auth = autark_pim::dav::Auth::Bearer("t".into());
+            autark_pim::dav::Dav::new(auth, "https://cloud.example.org/")
+                .delete(url, "1")
+                .unwrap_err()
+        };
+        assert_eq!(
+            plain_error(&refusal("https://www.cloud.example.org/dav/ada.vcf")),
+            "The server sends Contacts to www.cloud.example.org. If that is yours, set it as carddav in accounts.toml."
+        );
+        // An unprotected address is not one to set.
+        assert_eq!(
+            plain_error(&refusal("http://cloud.example.org/dav/ada.vcf")),
+            "The server sends Contacts to http://cloud.example.org, which isn’t protected. Your sign-in was not sent there."
+        );
     }
 
     #[test]

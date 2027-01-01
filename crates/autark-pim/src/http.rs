@@ -86,6 +86,12 @@ pub fn is_refused(message: &str) -> bool {
     message.contains(REFUSED)
 }
 
+/// The `scheme://host` a refusal to send names, if `message` is one.
+pub fn refused_to(message: &str) -> Option<&str> {
+    let (before, _) = message.split_once(REFUSED)?;
+    before.rsplit(' ').next()
+}
+
 /// Whether `host` is where a provider keeps an account that signed in at `server`. iCloud documents one such
 /// move: from `contacts.icloud.com` (or `caldav`) to a numbered host of the same service, such as
 /// `p34-contacts.icloud.com`. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.

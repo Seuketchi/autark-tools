@@ -80,14 +80,19 @@ fn count_line(shown: usize, total: usize) -> String {
 fn trouble(read: &[(&str, &str, Option<String>)], problems: &[String]) -> String {
     let mut lines: Vec<String> = read
         .iter()
-        .map(|(name, why, at)| match at {
-            _ if autark_accounts::secrets::is_locked(why) => logic::plain_error(why),
-            Some(at) => {
-                format!("{name} couldn’t be reached. Its people are as they were at {at}.")
+        .map(|(name, why, at)| {
+            if let Some(said) = logic::sent_elsewhere(&format!("{name}’s"), why) {
+                return said;
             }
-            None => {
-                let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(why);
-                format!("{name} couldn’t be reached. {}", logic::plain_error(why))
+            match at {
+                _ if autark_accounts::secrets::is_locked(why) => logic::plain_error(why),
+                Some(at) => {
+                    format!("{name} couldn’t be reached. Its people are as they were at {at}.")
+                }
+                None => {
+                    let why = why.strip_prefix(&format!("{name}: ")).unwrap_or(why);
+                    format!("{name} couldn’t be reached. {}", logic::plain_error(why))
+                }
             }
         })
         .collect();
@@ -900,6 +905,22 @@ mod frame {
         assert_eq!(view(false, false, false), up(true, true, false));
         assert_eq!(view(false, true, false), up(true, true, false));
         assert_eq!(view(false, false, true), up(true, true, true));
+    }
+
+    #[test]
+    fn the_foot_says_what_to_do_about_a_server_that_sends_contacts_elsewhere() {
+        let auth = autark_pim::dav::Auth::Bearer("t".into());
+        let refused = autark_pim::dav::Dav::new(auth, "https://cloud.example.org/")
+            .contacts("https://www.cloud.example.org/dav/")
+            .unwrap_err();
+        let why = format!("Home: {refused}");
+        // With people from before still shown, and with none.
+        for at in [Some("09:55".to_owned()), None] {
+            assert_eq!(
+                trouble(&[("Home", &why, at)], std::slice::from_ref(&why)),
+                "Home’s server sends Contacts to www.cloud.example.org. If that is yours, set it as carddav in accounts.toml."
+            );
+        }
     }
 
     #[test]
