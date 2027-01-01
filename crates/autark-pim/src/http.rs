@@ -40,21 +40,27 @@ fn parse(url: &str) -> Result<Url, String> {
     if url.contains(|c: char| c.is_control() || c == ' ') {
         return Err("an address with a space or a control character in it isn't used".to_owned());
     }
+    // One typed with a name and password in it is not repeated, which would put the password on screen.
+    let shown = if url.contains('@') {
+        "that address"
+    } else {
+        url
+    };
     let (secure, rest) = match url.split_once("://") {
         Some(("https", rest)) => (true, rest),
         Some(("http", rest)) => (false, rest),
-        _ => return Err(format!("{url}: not an http or https address")),
+        _ => return Err(format!("{shown}: not an http or https address")),
     };
     let (authority, target) = rest.find('/').map_or((rest, "/".to_owned()), |at| {
         (&rest[..at], rest[at..].to_owned())
     });
     if authority.contains('@') || authority.is_empty() {
-        return Err(format!("{url}: that isn't an address to connect to"));
+        return Err(format!("{shown}: that isn't an address to connect to"));
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (
             host.to_owned(),
-            port.parse().map_err(|_| format!("{url}: bad port"))?,
+            port.parse().map_err(|_| format!("{shown}: bad port"))?,
         ),
         None => (authority.to_owned(), if secure { 443 } else { 80 }),
     };
@@ -364,6 +370,20 @@ mod tests {
             "http://cloud.example.org isn't the server this account signs in to (https://cloud.example.org), \
              so your sign-in was not sent there"
         );
+    }
+
+    #[test]
+    fn a_password_typed_into_an_address_is_not_repeated() {
+        for url in [
+            "https://ada:hunter2@cloud.example.org/dav",
+            "htps://ada:hunter2@cloud.example.org/dav",
+            "ada:hunter2@cloud.example.org",
+            // A slash in the password ends the host early, and what is left reads as a bad port.
+            "https://ada:hunter2/more@cloud.example.org/",
+        ] {
+            let why = parse(url).err().expect(url);
+            assert!(!why.contains("hunter2") && !why.contains("ada"), "{why}");
+        }
     }
 
     #[test]
