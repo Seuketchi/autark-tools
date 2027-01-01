@@ -78,6 +78,14 @@ impl Url {
     }
 }
 
+/// What a refusal to send says of the address it names: nothing was sent there.
+pub const REFUSED: &str = " isn't the server this account signs in to";
+
+/// Whether an error is a refusal to send, so nothing was changed on any server.
+pub fn is_refused(message: &str) -> bool {
+    message.contains(REFUSED)
+}
+
 /// Whether `host` is where a provider keeps an account that signed in at `server`. iCloud documents one such
 /// move: from `contacts.icloud.com` (or `caldav`) to a numbered host of the same service, such as
 /// `p34-contacts.icloud.com`. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.
@@ -107,7 +115,7 @@ fn may_send(server: &str, url: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{} isn't the server this account signs in to ({}), so your sign-in was not sent there",
+        "{}{REFUSED} ({}), so your sign-in was not sent there",
         to.origin(),
         home.origin()
     ))

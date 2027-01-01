@@ -82,6 +82,7 @@ pub fn matches(contact: &Contact, query: &str) -> bool {
 pub fn answer_lost(why: &str) -> bool {
     (why.starts_with("http://") || why.starts_with("https://"))
         && !why.contains("the server answered")
+        && !autark_pim::http::is_refused(why)
 }
 
 /// Whether no connection was made, which is said as `host:port: …`.
@@ -332,6 +333,17 @@ mod tests {
         ] {
             assert_eq!(reason(&why), said, "{why}");
         }
+    }
+
+    #[test]
+    fn a_write_refused_before_it_was_sent_did_not_go_through() {
+        // Refused before anything is connected to.
+        let auth = autark_pim::dav::Auth::Bearer("t".into());
+        let why = autark_pim::dav::Dav::new(auth, "https://x.example/")
+            .delete("https://y.example/ada.vcf", "1")
+            .unwrap_err();
+        assert!(!answer_lost(&why), "{why}");
+        assert!(!reason(&why).contains("may have gone through"), "{why}");
     }
 
     #[test]

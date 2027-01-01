@@ -1422,6 +1422,18 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_refused_before_it_was_sent_says_nothing_changed() {
+        // Refused before anything is connected to.
+        let auth = autark_pim::dav::Auth::Bearer("t".into());
+        let why = autark_pim::dav::Dav::new(auth, "https://x.example/")
+            .delete("https://y.example/ada.vcf", "1")
+            .unwrap_err();
+        let said = not_deleted("Work", &why);
+        assert!(said.ends_with(" Nothing has changed."), "{said}");
+        assert_eq!(notice_title("Ada", &why), "Ada wasn’t deleted");
+    }
+
+    #[test]
     fn why_a_card_is_still_there_is_said_plainly() {
         assert_eq!(
             not_deleted("Work", backend::CHANGED),
