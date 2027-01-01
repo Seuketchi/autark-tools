@@ -129,6 +129,7 @@ name = "autark-accounts"
 version = "0.0.0"
 dependencies = [
  "async-io",
+ "autark-common",
  "base64 0.22.1",
  "blocking",
  "futures-util",

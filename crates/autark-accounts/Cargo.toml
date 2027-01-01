@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 async-io = "2.6.0"
 base64 = "0.22.1"
+autark-common = { version = "0.0.0", path = "../autark-common" }
 blocking = "1.7.0"
 futures-util = "0.3.34"
 percent-encoding = "2.3.2"

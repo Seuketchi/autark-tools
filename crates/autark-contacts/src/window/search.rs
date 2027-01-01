@@ -736,7 +736,7 @@ mod tests {
     fn over(id: &str, cards: &[(&str, &str)]) -> (Server, Rc<Contacts>) {
         let server = Server::new(cards);
         let backend = server.read(&["work"]);
-        backend.stand_in();
+        backend.stand_in(server.url(""));
         let app = check::frost_app(id, crate::css::SHEET);
         let me = Contacts::new(&app, Arc::new(backend));
         me.window.present();

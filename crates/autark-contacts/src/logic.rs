@@ -82,6 +82,7 @@ pub fn matches(contact: &Contact, query: &str) -> bool {
 pub fn answer_lost(why: &str) -> bool {
     (why.starts_with("http://") || why.starts_with("https://"))
         && !why.contains("the server answered")
+        && !autark_pim::http::is_refused(why)
 }
 
 /// Whether no connection was made, which is said as `host:port: …`.
@@ -122,10 +123,27 @@ pub fn reason(why: &str) -> String {
     said.to_owned()
 }
 
+/// What to do about a server that sent Contacts somewhere else: `whose` says which server.
+pub fn sent_elsewhere(whose: &str, why: &str) -> Option<String> {
+    let to = autark_pim::http::refused_to(why)?;
+    Some(match to.strip_prefix("https://") {
+        Some(host) => format!(
+            "{whose} server sends Contacts to {host}. If that is yours, set it as carddav in accounts.toml."
+        ),
+        None => format!(
+            "{whose} server sends Contacts to {to}, which isn’t protected. Your sign-in was not sent there."
+        ),
+    })
+}
+
 /// An error from the backend in plain words, for a label that must stay small; the original goes in a tooltip.
 pub fn plain_error(why: &str) -> String {
-    if autark_accounts::secrets::is_locked(why) {
+    if let Some(said) = sent_elsewhere("The", why) {
+        said
+    } else if autark_accounts::secrets::is_locked(why) {
         "The keyring is locked.".to_owned()
+    } else if autark_accounts::model::is_unreadable(why) {
+        "Your accounts can't be read. Check accounts.toml.".to_owned()
     } else if why.contains("ServiceUnknown") || why.contains("NameHasNoOwner") {
         "Accounts isn't running. Try again.".to_owned()
     } else if why.contains("the session bus") {
@@ -333,6 +351,36 @@ mod tests {
     }
 
     #[test]
+    fn a_write_refused_before_it_was_sent_did_not_go_through() {
+        // Refused before anything is connected to.
+        let auth = autark_pim::dav::Auth::Bearer("t".into());
+        let why = autark_pim::dav::Dav::new(auth, "https://x.example/")
+            .delete("https://y.example/ada.vcf", "1")
+            .unwrap_err();
+        assert!(!answer_lost(&why), "{why}");
+        assert!(!reason(&why).contains("may have gone through"), "{why}");
+    }
+
+    #[test]
+    fn a_server_that_sends_contacts_elsewhere_is_said_with_what_to_do() {
+        let refusal = |url: &str| {
+            let auth = autark_pim::dav::Auth::Bearer("t".into());
+            autark_pim::dav::Dav::new(auth, "https://cloud.example.org/")
+                .delete(url, "1")
+                .unwrap_err()
+        };
+        assert_eq!(
+            plain_error(&refusal("https://www.cloud.example.org/dav/ada.vcf")),
+            "The server sends Contacts to www.cloud.example.org. If that is yours, set it as carddav in accounts.toml."
+        );
+        // An unprotected address is not one to set.
+        assert_eq!(
+            plain_error(&refusal("http://cloud.example.org/dav/ada.vcf")),
+            "The server sends Contacts to http://cloud.example.org, which isn’t protected. Your sign-in was not sent there."
+        );
+    }
+
+    #[test]
     fn errors_are_said_in_plain_words() {
         let raw = "the accounts service: org.freedesktop.DBus.Error.ServiceUnknown: The name org.autark.Accounts1 was not provided by any .service files";
         assert_eq!(plain_error(raw), "Accounts isn't running. Try again.");
@@ -344,6 +392,12 @@ mod tests {
         let said = plain_error(&long);
         assert!(said.chars().count() <= 81 && said.ends_with('…') && !said.contains('\n'));
         assert_eq!(plain_error("Fastmail: 401"), "Fastmail: 401");
+        assert_eq!(
+            plain_error(
+                "the accounts service: org.freedesktop.DBus.Error.Failed: Your accounts can't be read. /home/alex/.config/autark/accounts.toml: line 2: expected a value"
+            ),
+            "Your accounts can't be read. Check accounts.toml."
+        );
         // Only the service being absent is "isn't running": any other error that names it says what it says.
         let other = "org.autark.Accounts1: no account called “x”";
         assert_eq!(plain_error(other), other);

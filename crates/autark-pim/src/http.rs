@@ -36,21 +36,31 @@ struct Url {
 }
 
 fn parse(url: &str) -> Result<Url, String> {
+    // A server names some of these. One with a line break would add lines of its own to the request.
+    if url.contains(|c: char| c.is_control() || c == ' ') {
+        return Err("an address with a space or a control character in it isn't used".to_owned());
+    }
+    // One typed with a name and password in it is not repeated, which would put the password on screen.
+    let shown = if url.contains('@') {
+        "that address"
+    } else {
+        url
+    };
     let (secure, rest) = match url.split_once("://") {
         Some(("https", rest)) => (true, rest),
         Some(("http", rest)) => (false, rest),
-        _ => return Err(format!("{url}: not an http or https address")),
+        _ => return Err(format!("{shown}: not an http or https address")),
     };
     let (authority, target) = rest.find('/').map_or((rest, "/".to_owned()), |at| {
         (&rest[..at], rest[at..].to_owned())
     });
     if authority.contains('@') || authority.is_empty() {
-        return Err(format!("{url}: that isn't an address to connect to"));
+        return Err(format!("{shown}: that isn't an address to connect to"));
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (
             host.to_owned(),
-            port.parse().map_err(|_| format!("{url}: bad port"))?,
+            port.parse().map_err(|_| format!("{shown}: bad port"))?,
         ),
         None => (authority.to_owned(), if secure { 443 } else { 80 }),
     };
@@ -62,8 +72,75 @@ fn parse(url: &str) -> Result<Url, String> {
     })
 }
 
-/// Sends the request and returns the final answer.
+impl Url {
+    /// `scheme://host`, with the port when it isn't the scheme's own.
+    fn origin(&self) -> String {
+        let (scheme, usual) = if self.secure {
+            ("https", 443)
+        } else {
+            ("http", 80)
+        };
+        if self.port == usual {
+            format!("{scheme}://{}", self.host)
+        } else {
+            format!("{scheme}://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// What a refusal to send says of the address it names: nothing was sent there.
+pub const REFUSED: &str = " isn't the server this account signs in to";
+
+/// Whether an error is a refusal to send, so nothing was changed on any server.
+pub fn is_refused(message: &str) -> bool {
+    message.contains(REFUSED)
+}
+
+/// The `scheme://host` a refusal to send names, if `message` is one.
+pub fn refused_to(message: &str) -> Option<&str> {
+    let (before, _) = message.split_once(REFUSED)?;
+    before.rsplit(' ').next()
+}
+
+/// Whether `host` is where a provider keeps an account that signed in at `server`. One such move is seen in
+/// practice (Mozilla bug 1854779): iCloud sends `contacts.icloud.com` on to a numbered host, such as
+/// `p34-contacts.icloud.com`, and its `.com.cn` service in mainland China is taken to do the same. Google's CardDAV stays on `www.googleapis.com`, and no other provider is known to move.
+fn providers_own(server: &str, host: &str) -> bool {
+    ["contacts.icloud.com", "contacts.icloud.com.cn"]
+        .iter()
+        .any(|service| {
+            server.eq_ignore_ascii_case(service)
+                && host
+                    .to_ascii_lowercase()
+                    .strip_suffix(service)
+                    .and_then(|rest| rest.strip_prefix('p')?.strip_suffix('-'))
+                    .is_some_and(|number| {
+                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+        })
+}
+
+/// An account's password or token goes to the server it signed in to (the same scheme, host and port) and to
+/// its provider's own other host (see [`providers_own`]), whatever a redirect or a reply names. Anywhere else is refused, as is `http` for
+/// an account signed in over `https`.
+fn may_send(server: &str, url: &str) -> Result<(), String> {
+    let (home, to) = (parse(server)?, parse(url)?);
+    let own = home.host.eq_ignore_ascii_case(&to.host)
+        || (to.secure && providers_own(&home.host, &to.host));
+    if own && home.secure == to.secure && home.port == to.port {
+        return Ok(());
+    }
+    Err(format!(
+        "{}{REFUSED} ({}), so your sign-in was not sent there",
+        to.origin(),
+        home.origin()
+    ))
+}
+
+/// Sends the request, with whatever `headers` sign it in, and returns the final answer. It goes to `server`, the
+/// account's own (see [`may_send`]): so does each redirect, or it is not followed.
 pub fn request(
+    server: &str,
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
@@ -71,6 +148,7 @@ pub fn request(
 ) -> Result<Response, String> {
     let mut url = url.to_owned();
     for _ in 0..=REDIRECTS {
+        may_send(server, &url)?;
         let response = once(method, &url, headers, body)?;
         if matches!(response.status, 301 | 302 | 307 | 308)
             && !response.header("location").is_empty()
@@ -235,6 +313,80 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_stays_with_its_own_server() {
+        let may = |server, url| may_send(server, url).is_ok();
+        let icloud = "https://contacts.icloud.com/";
+        assert!(may(icloud, "https://contacts.icloud.com:443/1/card/"));
+        assert!(may(icloud, "https://p34-contacts.icloud.com:443/1/card/"));
+        for url in [
+            "http://contacts.icloud.com/",
+            "http://p34-contacts.icloud.com/",
+            "http://p34-contacts.icloud.com:443/",
+            "https://p34-contacts.icloud.com:8443/",
+            "https://p34-caldav.icloud.com/",
+            "https://p-contacts.icloud.com/",
+            "https://px-contacts.icloud.com/",
+            "https://p34-contacts.icloud.com.example.org/",
+            "https://evil.p34-contacts.icloud.com/",
+            "https://contacts.icloud.com.example.org/",
+            "https://www.icloud.com/",
+        ] {
+            assert!(!may(icloud, url), "{url}");
+        }
+        // Nothing here speaks CalDAV.
+        assert!(!may(
+            "https://caldav.icloud.com/",
+            "https://p07-caldav.icloud.com/"
+        ));
+        // iCloud in mainland China, which moves the same way and never across to the other.
+        let china = "https://contacts.icloud.com.cn/";
+        assert!(may(china, "https://p34-contacts.icloud.com.cn/1/card/"));
+        assert!(!may(china, "https://p34-contacts.icloud.com/"));
+        assert!(!may(icloud, "https://p34-contacts.icloud.com.cn/"));
+        // Only an account at iCloud itself has numbered hosts.
+        assert!(!may(
+            "https://contacts.example.org/",
+            "https://p34-contacts.example.org/"
+        ));
+
+        let google = "https://www.googleapis.com/.well-known/carddav";
+        assert!(may(
+            google,
+            "https://www.googleapis.com/carddav/v1/principals/ada/"
+        ));
+        assert!(!may(google, "https://googleapis.com/"));
+        assert!(!may(google, "https://apidata.googleusercontent.com/"));
+
+        assert!(may(
+            "https://Cloud.Example.org/dav",
+            "https://cloud.example.org:443/x"
+        ));
+        assert!(!may(
+            "https://cloud.example.org/",
+            "https://cloud.example.org:8443/"
+        ));
+        assert_eq!(
+            may_send("https://cloud.example.org/", "http://cloud.example.org/x").unwrap_err(),
+            "http://cloud.example.org isn't the server this account signs in to (https://cloud.example.org), \
+             so your sign-in was not sent there"
+        );
+    }
+
+    #[test]
+    fn a_password_typed_into_an_address_is_not_repeated() {
+        for url in [
+            "https://ada:hunter2@cloud.example.org/dav",
+            "htps://ada:hunter2@cloud.example.org/dav",
+            "ada:hunter2@cloud.example.org",
+            // A slash in the password ends the host early, and what is left reads as a bad port.
+            "https://ada:hunter2/more@cloud.example.org/",
+        ] {
+            let why = parse(url).err().expect(url);
+            assert!(!why.contains("hunter2") && !why.contains("ada"), "{why}");
+        }
+    }
+
+    #[test]
     fn addresses() {
         let url = parse("https://cal.example.com:8443/dav/a?x=1").unwrap();
         assert_eq!(
@@ -242,6 +394,14 @@ mod tests {
             (true, "cal.example.com", 8443, "/dav/a?x=1")
         );
         assert_eq!(parse("http://localhost").unwrap().target, "/");
+        for url in [
+            "https://x.example/a b",
+            "https://x.example/a\r\nX: y",
+            "https://x.example/a\tb",
+            "https://x .example/",
+        ] {
+            assert!(parse(url).is_err(), "{url:?}");
+        }
         assert!(parse("https://me:pw@host/").is_err() && parse("ftp://x/").is_err());
         assert!(
             once("GET", "http://example.com/", &[], b"")

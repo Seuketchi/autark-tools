@@ -209,11 +209,18 @@ struct Accounts {
     /// The saved token; none is `TOKEN`.
     token: Arc<Mutex<Option<&'static str>>>,
     asked_for_token: Arc<AtomicUsize>,
+    /// accounts.toml can't be read.
+    unreadable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[zbus::interface(name = "org.autark.Accounts1")]
 impl Accounts {
-    fn list(&self) -> String {
+    fn list(&self) -> zbus::fdo::Result<String> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(zbus::fdo::Error::Failed(
+                "Your accounts can't be read. accounts.toml: line 2: expected a value".to_owned(),
+            ));
+        }
         let accounts: Vec<_> = self
             .address
             .lock()
@@ -226,7 +233,7 @@ impl Accounts {
                 account
             })
             .collect();
-        serde_json::to_string(&accounts).unwrap()
+        Ok(serde_json::to_string(&accounts).unwrap())
     }
 
     fn credentials(&self, _id: String) -> zbus::fdo::Result<(String, String, String)> {
@@ -631,6 +638,25 @@ fn a_page_that_fails_costs_only_its_own_tiles() {
             world.wall.says(answer);
             assert_eq!(reaches(&manor, state).await.summary, read.summary);
         }
+    });
+    service.stop();
+}
+
+#[test]
+fn accounts_that_cannot_be_read_are_said_to_be_and_the_manor_is_kept() {
+    let world = world!("unreadable");
+    let service = world.serve(world.config());
+    block_on(async {
+        let connection = world.connect();
+        let manor = ManorProxy::new(&connection).await.unwrap();
+        manor.watch().await.unwrap();
+        let read = reaches(&manor, State::Ok).await;
+
+        world.accounts.unreadable.store(true, Ordering::SeqCst);
+        world.accounts_changed().await;
+        let shown = reaches(&manor, State::Offline).await;
+        assert!(shown.problem.contains("can't be read"), "{}", shown.problem);
+        assert_eq!(shown.summary, read.summary);
     });
     service.stop();
 }
