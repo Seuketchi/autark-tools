@@ -165,6 +165,15 @@ fn failed(why: String) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(why)
 }
 
+/// What is said of an accounts file that can't be read, for the apps to word (`model::is_unreadable`).
+fn unreadable(why: String) -> zbus::fdo::Error {
+    failed(format!("{}. {why}", model::UNREADABLE))
+}
+
+fn refused(program: &str) -> zbus::fdo::Error {
+    zbus::fdo::Error::AccessDenied(format!("{program} may not ask for account credentials"))
+}
+
 /// Says that an account was added, removed or signed in again, or that its sign-in ran out. The change is made either
 /// way.
 async fn say_changed(emitter: &SignalEmitter<'_>) {
@@ -281,6 +290,17 @@ impl Accounts {
             .is_ok()
     }
 
+    /// The file, for `program` to be answered from. Only one that may ask for something is told that it can't be read.
+    fn file_for(&self, program: &str) -> zbus::fdo::Result<model::File> {
+        self.read().map_err(|why| {
+            if program == MANOR_ASKER || ASKERS.contains(&program) {
+                unreadable(why)
+            } else {
+                refused(program)
+            }
+        })
+    }
+
     /// An access token for an OAuth account: the one still good, else a new one from its refresh token.
     async fn access_token(
         &self,
@@ -341,10 +361,7 @@ impl Accounts {
 impl Accounts {
     async fn list(&self) -> zbus::fdo::Result<String> {
         // A file that can't be read, taken for empty, would show in every app as no accounts at all.
-        let accounts = self
-            .read()
-            .map_err(|why| failed(format!("{}. {why}", model::UNREADABLE)))?
-            .account;
+        let accounts = self.read().map_err(unreadable)?.account;
         Ok(serde_json::to_string(&accounts).unwrap_or_else(|_| "[]".to_owned()))
     }
 
@@ -504,7 +521,7 @@ impl Accounts {
         id: String,
     ) -> zbus::fdo::Result<(String, String, String)> {
         let program = program_of(connection, &header).await.map_err(failed)?;
-        let file = self.load();
+        let file = self.file_for(&program)?;
         let found: Option<Account> = file
             .account
             .iter()
@@ -516,9 +533,7 @@ impl Accounts {
             None => program == MANOR_ASKER || ASKERS.contains(&program.as_str()),
         };
         if !allowed {
-            return Err(zbus::fdo::Error::AccessDenied(format!(
-                "{program} may not ask for account credentials"
-            )));
+            return Err(refused(&program));
         }
         let account = found.ok_or_else(|| failed(format!("no account called “{id}”")))?;
         match account.auth {
@@ -566,6 +581,30 @@ mod tests {
         let why = listed.unwrap_err().to_string();
         assert!(why.contains("Your accounts can't be read"), "{why}");
         assert!(why.contains("accounts.toml: line 2: "), "{why}");
+    }
+
+    #[test]
+    fn only_a_program_that_may_ask_is_told_the_file_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("autark-accounts-ask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("accounts.toml");
+        std::fs::write(&file, "[[account]]\nid = \"half").unwrap();
+        let accounts = Accounts {
+            file: file.clone(),
+            ..Accounts::new()
+        };
+        let mail = accounts.file_for("autark-mail");
+        let manor = accounts.file_for(MANOR_ASKER);
+        let other = accounts.file_for("curl");
+        std::fs::remove_dir_all(&dir).unwrap();
+        for answer in [mail, manor] {
+            let why = answer.unwrap_err().to_string();
+            assert!(model::is_unreadable(&why), "{why}");
+        }
+        assert!(
+            matches!(other, Err(zbus::fdo::Error::AccessDenied(_))),
+            "{other:?}"
+        );
     }
 
     #[test]
